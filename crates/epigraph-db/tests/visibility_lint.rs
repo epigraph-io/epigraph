@@ -4858,6 +4858,21 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "admin_cascade.rs",
+        "reverted_plan",
+        "READ of `security_events`: the id of the privatization plan one recorded revert batch          names. Maintenance connection only, like `pending_replays`; no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "unchanged_while_held",
+        "READ of `claims` and `privatization_audit`: which of the given claims, those of one          plan's revert, have a cached belief folded before the plan moved them. Maintenance          connection only (the revert job and the replay); it returns ids the caller passed in.",
+    ),
+    (
+        "admin_cascade.rs",
+        "reverted_and_showing_their_cache",
+        "READ of `claims` and `privatization_audit`: which of the given claims an earlier batch          of one plan's revert gave back and show their cached belief as `truth_value`.          Maintenance connection only (the revert job and the replay); it returns ids the caller          passed in.",
+    ),
+    (
+        "admin_cascade.rs",
         "widening_act",
         "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
          for the replay of that act; for a batch of a plan's revert, from `privatization_audit`. \

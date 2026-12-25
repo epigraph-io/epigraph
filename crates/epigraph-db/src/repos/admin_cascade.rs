@@ -106,6 +106,87 @@ pub const EVENT_CONTINUED: &str = "cascade.widening_continued";
 /// `item.revert` records of the same transaction.
 pub const EVENT_PLAN_REVERTED: &str = "cascade.plan_reverted";
 
+/// The plan whose revert the row `event_id` records ([`EVENT_PLAN_REVERTED`]);
+/// `None` for any other event. Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn reverted_plan<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    event_id: Uuid,
+) -> Result<Option<Uuid>, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT (e.details->>'plan_id')::uuid FROM security_events e \
+          WHERE e.id = $1 AND e.success AND e.event_type = $2",
+    )
+    .bind(event_id)
+    .bind(EVENT_PLAN_REVERTED)
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// Which of `claims`, given back or being given back by `plan_id`, carry the
+/// cached belief they had when the plan took them: its fold time
+/// (`claims.belief_folded_at`, migration 415) is before the plan's own move of
+/// the claim began, and the fold time moves with every changed value.
+///
+/// A value a further input can leave as it is while the mass on the empty set
+/// changes (nothing left on ignorance, a certain interval included) proves
+/// nothing, and a claim with no cache has nothing to prove: neither is
+/// returned. Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unchanged_while_held<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    plan_id: Uuid,
+    claims: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    // belief-profile: allow-literal (rounding tolerance for no mass on ignorance)
+    Ok(sqlx::query_scalar(
+        "SELECT c.id FROM claims c \
+          WHERE c.id = ANY($2) \
+            AND c.pignistic_prob IS NOT NULL \
+            AND c.plausibility - c.belief > 1e-9 \
+            AND c.belief_folded_at < (SELECT min(a.created_at) FROM privatization_audit a \
+                                       WHERE a.plan_id = $1 AND a.entity_id = c.id \
+                                         AND a.kind = 'claim' \
+                                         AND a.action IN ('item.apply', 'item.reassign')) \
+          ORDER BY 1",
+    )
+    .bind(plan_id)
+    .bind(claims)
+    .fetch_all(executor)
+    .await?)
+}
+
+/// Which of `among` an earlier batch of `plan_id`'s revert gave back and still
+/// show their cached belief as `truth_value`, as that batch left them.
+/// Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn reverted_and_showing_their_cache<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    plan_id: Uuid,
+    among: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    // belief-profile: allow-literal (rounding tolerance when comparing a copy)
+    Ok(sqlx::query_scalar(
+        "SELECT c.id FROM claims c \
+          WHERE c.id = ANY($2) \
+            AND abs(c.truth_value - c.pignistic_prob) <= 1e-9 \
+            AND EXISTS (SELECT 1 FROM privatization_audit a \
+                         WHERE a.plan_id = $1 AND a.entity_id = c.id \
+                           AND a.kind = 'claim' AND a.action = 'item.revert') \
+          ORDER BY 1",
+    )
+    .bind(plan_id)
+    .bind(among)
+    .fetch_all(executor)
+    .await?)
+}
+
 /// Record that the caller's transaction reverted claims of `plan_id`
 /// ([`EVENT_PLAN_REVERTED`]); its `item.revert` records are written in the same
 /// transaction. Maintenance connection only. Returns the row's id.

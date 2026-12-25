@@ -2637,6 +2637,16 @@ meet. There is no re-derivation, no re-embedding, and no new code path — which
 is the single strongest argument for `restrict` being the default, and the
 reason it is said out loud here rather than left in a design document.
 
+The numbers go back with the claim. A cached belief nobody changed while the plan
+held the claim stays as it is, with what the claim gives to other claims. One
+that was changed is computed again, or judged, for the readers the claim has
+again, as publicize and share do. In both cases the revert copies the cached
+belief into `truth_value`, so a `truth_value` that somebody set by hand beside a
+cached belief is replaced by that belief, also when nothing was added while the
+plan held the claim. (A claim with no cached belief, and one at the deprecation
+marker, keep theirs.) The value a claim was created with is in its
+`claim.created` event.
+
 `restrict` is right for roughly 95% of privatizations. The threat it does not
 cover — `pg_dump`, physical and logical replicas, filesystem backups, anyone
 with the database role — is a **hosting** problem, and hosting has answers for

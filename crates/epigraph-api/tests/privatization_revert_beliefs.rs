@@ -168,8 +168,29 @@ async fn scoped_rows(pool: &PgPool, claim: Uuid) -> (Vec<(f64, f64)>, i64) {
     (folds, divergence)
 }
 
+/// Make `claim` a compound; its cache stays as written.
+async fn make_compound(pool: &PgPool, agent: Uuid, claim: Uuid, what: &str) {
+    let part =
+        viewer_fixture::seed_public_claim(pool, agent, &format!("part {claim} {what}")).await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
+    )
+    .bind(claim)
+    .bind(part)
+    .execute(pool)
+    .await
+    .expect("decomposes_to");
+}
+
 /// Store the two scoped folds a read would have left on `claim`.
 async fn store_scoped(pool: &PgPool, claim: Uuid) {
+    store_global_fold(pool, claim).await;
+    let frame = binary_frame(pool).await;
+    viewer_fixture::seed_divergence(pool, claim, frame, 0.4).await;
+}
+
+async fn store_global_fold(pool: &PgPool, claim: Uuid) {
     let frame = binary_frame(pool).await;
     sqlx::query(
         "INSERT INTO ds_combined_beliefs (frame_id, claim_id, scope_type, belief, plausibility, \
@@ -181,7 +202,6 @@ async fn store_scoped(pool: &PgPool, claim: Uuid) {
     .execute(pool)
     .await
     .expect("seed ds_combined_beliefs");
-    viewer_fixture::seed_divergence(pool, claim, frame, 0.4).await;
 }
 
 /// A public claim with one public BBA, its cache and `truth_value` written.
@@ -248,28 +268,53 @@ async fn replay(pool: &PgPool) -> epigraph_engine::admin_cascade::ReplayReport {
 /// each; `None` is the world without it.
 const WORLDS: [Option<f64>; 3] = [None, Some(0.5), Some(0.9)];
 
+/// `n` public claims with one BBA each, in id order, which is the order a plan
+/// takes them in; the reverse where `last_first`.
+async fn claims(pool: &PgPool, agent: Uuid, what: &str, n: usize, last_first: bool) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    for i in 0..n {
+        ids.push(claim(pool, agent, &format!("{what} {i}")).await);
+    }
+    ids.sort();
+    if last_first {
+        ids.reverse();
+    }
+    ids
+}
+
 /// The reverted claim, its scoped rows, and what it gives to a claim it bears
 /// on, whether that one comes back too (`Y`) or was public all along (`Z`).
+/// `Y` comes before the claim that feeds it where `fed_first`.
 ///
 /// A claim downstream keeps its `truth_value`: it is its evidence writer's, as in
-/// the other acts. One that comes back in the same batch gets it from its cache.
-async fn check_values(pool: &PgPool, scoped: Arc<ScopedPool>, batch: i64) {
+/// the other acts. One that comes back too gets it from its cache, whichever
+/// batch each of the two is in.
+async fn check_values(pool: &PgPool, scoped: Arc<ScopedPool>, batch: i64, fed_first: bool) {
+    let label = format!("batch={batch} fed_first={fed_first}");
     let world = fx::World::seed(pool).await;
     let agent = world.actor;
     let mut seen = Vec::new();
     let mut kept = Vec::new();
     for t in WORLDS {
-        let x = claim(pool, agent, &format!("reverted {t:?}")).await;
-        let y = claim(pool, agent, &format!("reverted, fed {t:?}")).await;
-        let z = claim(pool, agent, &format!("public, fed {t:?}")).await;
-        let plain = claim(pool, agent, &format!("reverted, plain {t:?}")).await;
+        let pair = claims(
+            pool,
+            agent,
+            &format!("reverted {label} {t:?}"),
+            2,
+            fed_first,
+        )
+        .await;
+        let (x, y) = (pair[0], pair[1]);
+        let z = claim(pool, agent, &format!("public, fed {label} {t:?}")).await;
+        let plain = claim(pool, agent, &format!("reverted, plain {label} {t:?}")).await;
         let mut edges = Vec::new();
         for to in [y, z] {
             let mut conn = pool.acquire().await.expect("acquire");
             edges.push((wire(&mut conn, pool, agent, x, to).await, to));
             refold(pool, to).await;
         }
-        let bare = viewer_fixture::seed_public_claim(pool, agent, &format!("bare {t:?}")).await;
+        let bare =
+            viewer_fixture::seed_public_claim(pool, agent, &format!("bare {label} {t:?}")).await;
         let plan = hold(pool, &world, &scoped, &[x, y, plain, bare]).await;
         if let Some(t) = t {
             evidence(pool, bare, agent, "1", t, true).await;
@@ -315,6 +360,7 @@ async fn check_values(pool: &PgPool, scoped: Arc<ScopedPool>, batch: i64) {
         }
         store_scoped(pool, x).await;
         let plain_before = numbers(pool, plain).await;
+        let z_before = numbers(pool, z).await;
 
         revert(pool, &world, &scoped, plan, &[x, y, plain, bare], batch).await;
 
@@ -330,7 +376,10 @@ async fn check_values(pool: &PgPool, scoped: Arc<ScopedPool>, batch: i64) {
             "{t:?}: its readers may be served none of its evidence"
         );
 
-        kept.push(same(&plain_before, &numbers(pool, plain).await));
+        kept.push(
+            same(&plain_before, &numbers(pool, plain).await)
+                && close(z_before.3, numbers(pool, z).await.3),
+        );
         seen.push((
             numbers(pool, x).await,
             scoped_rows(pool, x).await,
@@ -340,7 +389,8 @@ async fn check_values(pool: &PgPool, scoped: Arc<ScopedPool>, batch: i64) {
     }
     assert_eq!(
         kept, [true; 3],
-        "a claim that folds nothing hidden keeps its numbers"
+        "a claim that folds nothing hidden keeps its numbers, and one outside the plan its \
+         truth_value"
     );
     let mut wrong = Vec::new();
     for (i, s) in seen.iter().enumerate().skip(1) {
@@ -370,8 +420,7 @@ async fn check_values(pool: &PgPool, scoped: Arc<ScopedPool>, batch: i64) {
                 WORLDS[i], s.2, seen[0].2
             ));
         }
-        let one_batch = batch >= 4;
-        if !same(&cache(&s.3), &cache(&seen[0].3)) || (one_batch && !close(s.3 .3, seen[0].3 .3)) {
+        if !same(&s.3, &seen[0].3) {
             wrong.push(format!(
                 "{:?}: reverted, fed {:?}, not {:?}",
                 WORLDS[i], s.3, seen[0].3
@@ -380,13 +429,296 @@ async fn check_values(pool: &PgPool, scoped: Arc<ScopedPool>, batch: i64) {
     }
     assert_eq!(seen[0].1 .0.len(), 1, "the scoped fold is written afresh");
     assert_eq!(seen[0].1 .1, 0, "the divergence row is removed");
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty(), "{label}: {wrong:#?}");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_revert_gives_the_claims_readers_the_numbers_they_may_be_served(pool: PgPool) {
     let scoped = fx::scoped(&pool).await;
-    check_values(&pool, scoped, 50).await;
+    for batch in [50, 1] {
+        for fed_first in [true, false] {
+            check_values(&pool, Arc::clone(&scoped), batch, fed_first).await;
+        }
+    }
+}
+
+/// The BBAs of `claims`, as stored.
+async fn bbas(pool: &PgPool, claims: &[Uuid]) -> Vec<(Uuid, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT claim_id, masses FROM mass_functions WHERE claim_id = ANY($1) \
+          ORDER BY claim_id, masses::text",
+    )
+    .bind(claims)
+    .fetch_all(pool)
+    .await
+    .expect("the claims' BBAs")
+}
+
+/// A revert of claims nobody changed while the plan held them undoes the apply:
+/// their numbers and BBAs, a public claim's they feed, and the scoped folds are
+/// what they were, right after it and after the replay. Whatever batch each
+/// claim is in and whichever comes first, for ordinary claims and compounds, for
+/// a claim that feeds another and for claims that feed each other in a circle.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_of_claims_nobody_changed_is_exact(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let mut wrong = Vec::new();
+    for (n, circle) in [(2, false), (2, true), (3, true)] {
+        for compound in [false, true] {
+            for last_first in [true, false] {
+                for batch in [50, 1] {
+                    let what = format!(
+                        "n={n} circle={circle} compound={compound} last_first={last_first} \
+                         batch={batch}"
+                    );
+                    let held = claims(&pool, agent, &what, n, last_first).await;
+                    let public = claim(&pool, agent, &format!("public {what}")).await;
+                    let mut arcs: Vec<(Uuid, Uuid)> =
+                        held.windows(2).map(|w| (w[0], w[1])).collect();
+                    if circle {
+                        arcs.push((held[n - 1], held[0]));
+                    }
+                    arcs.push((held[n - 1], public));
+                    for (source, target) in arcs {
+                        let mut conn = pool.acquire().await.expect("acquire");
+                        wire(&mut conn, &pool, agent, source, target).await;
+                        drop(conn);
+                        refold(&pool, target).await;
+                    }
+                    for &c in &held {
+                        store_global_fold(&pool, c).await;
+                    }
+                    let plan = hold(&pool, &world, &scoped, &held).await;
+                    if compound {
+                        for &c in &held {
+                            make_compound(&pool, agent, c, &what).await;
+                        }
+                    }
+                    let all: Vec<Uuid> = held.iter().copied().chain([public]).collect();
+                    let mut before = Vec::new();
+                    for &c in &all {
+                        before.push((numbers(&pool, c).await, scoped_rows(&pool, c).await.0));
+                    }
+                    let given = bbas(&pool, &all).await;
+
+                    revert(&pool, &world, &scoped, plan, &held, batch).await;
+                    for after in ["revert", "replay"] {
+                        if after == "replay" {
+                            replay(&pool).await;
+                        }
+                        for (&c, (numbers_before, folds)) in all.iter().zip(&before) {
+                            let now = numbers(&pool, c).await;
+                            if !same(numbers_before, &now) {
+                                wrong.push(format!(
+                                    "{what}, after the {after}: {numbers_before:?}, then {now:?}"
+                                ));
+                            }
+                            // Until the replay a scoped fold may lack a claim of
+                            // a later batch, as downstream of any act.
+                            let now = scoped_rows(&pool, c).await.0;
+                            let kept = now.len() == folds.len()
+                                && now
+                                    .iter()
+                                    .zip(folds)
+                                    .all(|(a, b)| close(a.0, b.0) && close(a.1, b.1));
+                            if !kept && (after == "replay" || batch > 1) {
+                                wrong.push(format!(
+                                    "{what}, after the {after}: scoped {folds:?}, then {now:?}"
+                                ));
+                            }
+                        }
+                        if bbas(&pool, &all).await != given {
+                            wrong.push(format!("{what}, after the {after}: other BBAs"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Between two batches a claim that is back shows nothing of what was added
+/// while the plan held it, to it or to a claim of the next batch that feeds it.
+/// The next batch is stopped by a held claim; the plan is then aborted and
+/// reverted again, and ends as if it had never stopped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stopped_revert_shows_nothing_added_and_can_be_finished(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let mut between = Vec::new();
+    let mut ended = Vec::new();
+    for (t, authored) in WORLDS
+        .into_iter()
+        .map(|t| (t, false))
+        .chain([(Some(0.9), true)])
+    {
+        // The fed claim comes back first.
+        let what = format!("stopped {t:?} {authored}");
+        let pair = claims(&pool, agent, &what, 2, true).await;
+        let (x, y) = (pair[0], pair[1]);
+        let mut conn = pool.acquire().await.expect("acquire");
+        let edge = wire(&mut conn, &pool, agent, x, y).await;
+        refold(&pool, y).await;
+        let plan = hold(&pool, &world, &scoped, &[x, y]).await;
+        // Both are changed in every world; what differs is the mass.
+        for (c, t) in [(x, t.unwrap_or(0.2)), (y, t.unwrap_or(0.2))] {
+            evidence(&pool, c, agent, "1", t, true).await;
+            refold(&pool, c).await;
+        }
+        derive(&mut conn, &pool, agent, edge, x, y).await;
+        refold(&pool, y).await;
+        drop(conn);
+
+        let mut holder = pool.begin().await.expect("begin");
+        sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE")
+            .bind(x)
+            .execute(&mut *holder)
+            .await
+            .expect("hold");
+        let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+        let job = fx::revert_job(plan, world.actor, &correlation);
+        let stopped = fx::run_revert(&scoped, &job, 1).await;
+        assert!(stopped.is_err(), "PREMISE: the second batch cannot lock");
+        holder.rollback().await.expect("rollback");
+        assert_eq!(fx::tenancy(&pool, y).await.0, "public", "PREMISE");
+        assert_eq!(fx::tenancy(&pool, x).await.0, "group", "PREMISE");
+        between.push(numbers(&pool, y).await);
+        if authored {
+            sqlx::query("UPDATE claims SET truth_value = 0.91 WHERE id = $1")
+                .bind(y)
+                .execute(&pool)
+                .await
+                .expect("author");
+        }
+
+        sqlx::query("UPDATE privatization_plans SET state = 'failed' WHERE id = $1")
+            .bind(plan)
+            .execute(&pool)
+            .await
+            .expect("abort");
+        revert(&pool, &world, &scoped, plan, &[x, y], 1).await;
+        ended.push((numbers(&pool, x).await, numbers(&pool, y).await));
+    }
+    let authored = ended.pop().expect("the last world").1;
+    assert!(
+        close(authored.3, 0.91),
+        "a truth_value set since the claim came back stays: {authored:?}"
+    );
+    for (i, t) in WORLDS.iter().enumerate().skip(1) {
+        assert!(
+            same(&between[i], &between[0]),
+            "{t:?}, between the batches: {:?}, not {:?}",
+            between[i],
+            between[0]
+        );
+        assert!(
+            same(&ended[i].0, &ended[0].0) && same(&ended[i].1, &ended[0].1),
+            "{t:?}, at the end: {:?}, not {:?}",
+            ended[i],
+            ended[0]
+        );
+    }
+}
+
+/// A claim of the plan that lies past what the act itself repairs downstream
+/// gets its `truth_value` with its cache from the replay.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_brings_a_far_claims_truth_value_up_to_date(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let limit = epigraph_engine::retraction_cascade::MAX_ACT_DOWNSTREAM;
+    // The claims an act repairs are the first by id; the source is the last, so
+    // that the fed claim is back before it.
+    let all = claims(&pool, agent, "far", limit + 2, false).await;
+    let (x, y) = (all[limit + 1], all[limit]);
+    let mut conn = pool.acquire().await.expect("acquire");
+    let mut edge = None;
+    for &to in &all[..=limit] {
+        edge = Some(wire(&mut conn, &pool, agent, x, to).await);
+    }
+    refold(&pool, y).await;
+    let before = numbers(&pool, y).await;
+    let plan = hold(&pool, &world, &scoped, &[x, y]).await;
+    evidence(&pool, x, agent, "1", 0.9, true).await;
+    refold(&pool, x).await;
+    derive(&mut conn, &pool, agent, edge.expect("wired"), x, y).await;
+    refold(&pool, y).await;
+    drop(conn);
+    assert!(!same(&before, &numbers(&pool, y).await), "PREMISE: fed");
+
+    revert(&pool, &world, &scoped, plan, &[x, y], 1).await;
+    assert!(
+        !same(&before, &numbers(&pool, y).await),
+        "PREMISE: the act leaves it to the replay"
+    );
+    replay(&pool).await;
+    let after = numbers(&pool, y).await;
+    assert!(same(&before, &after), "{before:?}, then {after:?}");
+}
+
+/// A value that has nothing left on ignorance can stay while the mass on the
+/// empty set moves, so it does not count as unchanged.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_cache_that_dates_itself_counts_as_unchanged(pool: PgPool) {
+    use epigraph_db::repos::admin_cascade::unchanged_while_held;
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let kept = claim(&pool, agent, "kept").await;
+    let changed = claim(&pool, agent, "changed").await;
+    let bare = viewer_fixture::seed_public_claim(&pool, agent, "bare").await;
+    let certain = viewer_fixture::seed_public_claim(&pool, agent, "certain").await;
+    evidence(&pool, certain, agent, "0", 1.0, false).await;
+    refold(&pool, certain).await;
+    let split = viewer_fixture::seed_public_claim(&pool, agent, "split").await;
+    evidence(&pool, split, agent, "0", 0.5, false).await;
+    sqlx::query(
+        "UPDATE claims SET belief = 0.5, plausibility = 0.5, pignistic_prob = 0.5 WHERE id = $1",
+    )
+    .bind(split)
+    .execute(&pool)
+    .await
+    .expect("no mass on ignorance");
+    let all = [kept, changed, bare, certain, split];
+    let plan = hold(&pool, &world, &scoped, &all).await;
+    evidence(&pool, changed, agent, "1", 0.5, true).await;
+    refold(&pool, changed).await;
+    assert_eq!(
+        unchanged_while_held(&pool, plan, &all).await.expect("read"),
+        [kept]
+    );
+    assert!(
+        unchanged_while_held(&pool, Uuid::new_v4(), &all)
+            .await
+            .expect("read")
+            .is_empty(),
+        "a plan that never held it proves nothing"
+    );
+}
+
+/// A `truth_value` written while the plan held the claim, its cached belief
+/// not: the cached belief is what the claim goes back with.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unchanged_belief_replaces_a_truth_value_set_while_held(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let x = claim(&pool, world.actor, "set while held").await;
+    let before = numbers(&pool, x).await;
+    let plan = hold(&pool, &world, &scoped, &[x]).await;
+    sqlx::query("UPDATE claims SET truth_value = 0.91 WHERE id = $1")
+        .bind(x)
+        .execute(&pool)
+        .await
+        .expect("set");
+    assert!(!same(&numbers(&pool, x).await, &before), "PREMISE");
+    revert(&pool, &world, &scoped, plan, &[x], 50).await;
+    let after = numbers(&pool, x).await;
+    assert!(same(&after, &before), "{after:?}, not {before:?}");
 }
 
 /// The same with the job on the maintenance role, as it is deployed, and the
@@ -401,7 +733,7 @@ async fn a_revert_refolds_on_the_maintenance_role(pool: PgPool) {
     )
     .await
     .expect("a pool on the maintenance role");
-    check_values(&pool, Arc::new(scoped), 2).await;
+    check_values(&pool, Arc::new(scoped), 2, true).await;
 }
 
 /// A reverted compound cannot be refolded, so its cache is judged: one that
@@ -421,16 +753,7 @@ async fn a_revert_judges_a_compounds_cache(pool: PgPool) {
             refold(&pool, x).await;
         }
         // It becomes a compound with its cache written.
-        let part = viewer_fixture::seed_public_claim(&pool, agent, &format!("part {t:?}")).await;
-        sqlx::query(
-            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
-             VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
-        )
-        .bind(x)
-        .bind(part)
-        .execute(&pool)
-        .await
-        .expect("decomposes_to");
+        make_compound(&pool, agent, x, &format!("{t:?}")).await;
         let before = numbers(&pool, x).await;
         assert!(!vacuous(&before), "PREMISE");
 
