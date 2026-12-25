@@ -154,14 +154,10 @@ pub async fn publish_event(
         return Err(invalid_params("event_type cannot be empty"));
     }
     // Before any identity work, on every transport: a reserved type is the
-    // server's own record of a write (the assess route's `claim.assessed`),
-    // and a caller-filed one would be trusted as that record.
-    if EventRepository::is_reserved_type(&params.event_type) {
-        return Err(invalid_params(format!(
-            "event_type {:?} is reserved for the server's own records and cannot be \
-             published. Nothing was written.",
-            params.event_type
-        )));
+    // server's own record of a write, and a caller-filed one would be trusted
+    // as that record.
+    if let Some(refusal) = EventRepository::reserved_type_refusal(&params.event_type) {
+        return Err(invalid_params(refusal));
     }
 
     let requested = params

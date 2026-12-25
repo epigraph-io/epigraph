@@ -125,12 +125,17 @@ impl EventRepository {
     /// (`epigraph_api::routes::belief::submit_evidence`) for its own write.
     pub const BELIEF_UPDATED_EVENT_TYPE: &'static str = "belief.updated";
 
-    /// Event types that only a server write path may record. The caller-typed
-    /// publish surfaces (`POST /api/v1/events`, the MCP `publish_event` tool)
-    /// refuse them, because a reader trusts a record of one of these types as
-    /// the server's own account of a write: a caller-filed `claim.assessed`
-    /// would otherwise become "the previous record" of a slot and re-attribute
-    /// the next overwrite to whoever filed it.
+    /// Event types that only a server write path may record: every type this
+    /// workspace's own code writes. The caller-typed publish surfaces
+    /// (`POST /api/v1/events`, the MCP `publish_event` tool) refuse them with
+    /// [`Self::reserved_type_refusal`], because a reader takes a record of one
+    /// of these types as the server's own account of a write: the assess route
+    /// reads `claim.assessed` as "the previous record" of a slot, and an
+    /// ingest reads an agent's registered name from its `agent.registered`.
+    ///
+    /// `tests/server_event_types_classified.rs` holds the list to the code: a
+    /// new event type the server writes is added here, or to that test's list
+    /// of types a caller may publish too, with the reason.
     ///
     /// The database enforces `claim.assessed` too (migration 250's
     /// `events_assessment_guard`): outside a maintenance session it admits the
@@ -139,10 +144,33 @@ impl EventRepository {
     /// claim, frame and owner, with `actor_id` equal to `assessed_by`, and
     /// refuses every other spelling, read as this function reads it
     /// (`epigraph_event_type_norm`: Unicode whitespace trimmed, lower-cased).
-    /// A new reserved type needs its own database guard; this list does not
-    /// create one. `belief.updated` is reserved at the publish surfaces.
-    pub const RESERVED_EVENT_TYPES: &'static [&'static str] =
-        &[Self::ASSESSMENT_EVENT_TYPE, Self::BELIEF_UPDATED_EVENT_TYPE];
+    /// This list creates no database guard: the other types are reserved at
+    /// the publish surfaces.
+    #[rustfmt::skip]
+    pub const RESERVED_EVENT_TYPES: &'static [&'static str] = &[
+        Self::ASSESSMENT_EVENT_TYPE,
+        Self::BELIEF_UPDATED_EVENT_TYPE,
+        // Agents and claims.
+        "agent.registered",
+        "claim.created", "claim.superseded", "claim.challenged",
+        // Edges (`WriteRecord`).
+        "edge.added", "edge.updated", "edge.retired", "edge.deleted",
+        // The evidence route's records and alarms, and the conflict routes.
+        "evidence.submitted",
+        "frame.created", "frame.incomplete",
+        "conflict.detected", "conflict.genuine", "conflict.resolved",
+        "contradiction.predicted",
+        "divergence.spike", "silence.suspicious", "velocity.suspicious",
+        // Communities and workflows.
+        "community.formed",
+        "workflow.created", "workflow.deprecated",
+        // One per MCP tool call.
+        "tool.invoked",
+    ];
+
+    /// The code [`Self::reserved_type_refusal`] opens with. Raised by this
+    /// crate, never by the database, so it is not in `refusal_codes`.
+    pub const RESERVED_TYPE_REFUSED: &'static str = "EVT01";
 
     /// Event types whose rows [`Self::list`] returns only to the agent they
     /// name as actor (or to a maintenance `Bypass` viewer), never to another
@@ -167,6 +195,20 @@ impl EventRepository {
         Self::RESERVED_EVENT_TYPES
             .iter()
             .any(|r| t.eq_ignore_ascii_case(r))
+    }
+
+    /// The one refusal every caller-typed publish surface answers for a
+    /// reserved `event_type` ([`Self::is_reserved_type`]), or `None` when a
+    /// caller may publish it. Checked before anything is written.
+    #[must_use]
+    pub fn reserved_type_refusal(event_type: &str) -> Option<String> {
+        Self::is_reserved_type(event_type).then(|| {
+            format!(
+                "{}: event_type {event_type:?} is reserved for the server's own records and \
+                 cannot be published. Nothing was written.",
+                Self::RESERVED_TYPE_REFUSED
+            )
+        })
     }
 
     /// Insert a new event, auto-incrementing graph_version.

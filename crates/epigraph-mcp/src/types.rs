@@ -3491,7 +3491,9 @@ pub struct ListEventsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PublishEventParams {
-    #[schemars(description = "Event type (e.g. 'claim.created', 'analysis.completed')")]
+    #[schemars(
+        description = "Event type of your own (e.g. 'analysis.completed'). A type the server records itself (e.g. 'claim.created', 'agent.registered', 'edge.added') is refused."
+    )]
     pub event_type: String,
 
     #[schemars(

@@ -52,6 +52,11 @@ const CLAUSES: &[(&str, &str, &str)] = &[
         "the coded refusal a caller without owner-group control gets",
     ),
     (
+        "publish_event",
+        "the server records itself",
+        "a type the server records itself is refused with EVT01",
+    ),
+    (
         "retract_claim",
         "data.rule=\"not_claim_admin\"",
         "a writer of the owning group may not retract: it needs an admin",
