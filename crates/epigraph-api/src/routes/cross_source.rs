@@ -60,6 +60,8 @@ pub struct PendingCandidate {
     pub features: serde_json::Value,
     /// The verifier was last asked about the pair and gave no verdict.
     pub verifier_declined: bool,
+    /// The last call to the verifier about the pair failed.
+    pub verifier_failed: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
     pub matcher_run_id: Option<String>,
@@ -175,6 +177,7 @@ pub async fn get_cross_source_matches(
             score: r.score,
             features: r.features,
             verifier_declined: r.verifier_declined,
+            verifier_failed: r.verifier_failed,
             verifier_verdict: r.verifier_verdict,
             verifier_rationale: r.verifier_rationale,
             matcher_run_id: r.matcher_run_id.map(|u| u.to_string()),
@@ -217,6 +220,8 @@ pub struct PendingCandidateOut {
     pub score: f32,
     /// The verifier was last asked about the pair and gave no verdict.
     pub verifier_declined: bool,
+    /// The last call to the verifier about the pair failed.
+    pub verifier_failed: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
     pub created_at: String,
@@ -320,6 +325,7 @@ pub async fn list_candidates(
             claim_b: r.claim_b.to_string(),
             score: r.score,
             verifier_declined: r.verifier_declined,
+            verifier_failed: r.verifier_failed,
             verifier_verdict: r.verifier_verdict,
             verifier_rationale: r.verifier_rationale,
             created_at: r.created_at.to_rfc3339(),
@@ -353,7 +359,8 @@ pub struct DecideCandidateRequest {
 /// "STRUCTURAL_ENDPOINT", "claim_ids": [...]}`, the code MCP
 /// `decide_match_candidate` answers in its `data.code`. A promote of a
 /// candidate that the verifier declined when it was last asked is a 422
-/// `VerifierDeclined`, `details` `{"code": "VERIFIER_DECLINED"}`.
+/// `VerifierDeclined`, `details` `{"code": "VERIFIER_DECLINED"}`, and of one
+/// whose last call to it failed a 422 `VerifierFailed`, code `VERIFIER_FAILED`.
 #[cfg(feature = "db")]
 fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<(), ApiError> {
     match outcome {
@@ -399,6 +406,18 @@ fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<
             ),
             serde_json::json!({
                 "code": epigraph_db::repos::match_candidate::VERIFIER_DECLINED,
+            }),
+        )),
+        epigraph_db::DecideOutcome::VerifierFailed => Err(ApiError::refused_with(
+            crate::errors::RefusalStatus::UnprocessableEntity,
+            "VerifierFailed",
+            format!(
+                "cannot promote candidate {id}: the last call to the verifier about this pair \
+                 failed, so how the claims relate is not known; nothing was written. Reject it, \
+                 or promote it once it has a new verdict."
+            ),
+            serde_json::json!({
+                "code": epigraph_db::repos::match_candidate::VERIFIER_FAILED,
             }),
         )),
     }
