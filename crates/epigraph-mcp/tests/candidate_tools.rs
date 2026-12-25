@@ -31,6 +31,8 @@ struct World {
     author: Uuid,
     colleague: Uuid,
     reader: Uuid,
+    /// In no group with the others.
+    outsider: Uuid,
 }
 
 async fn world(pool: PgPool) -> World {
@@ -73,6 +75,7 @@ async fn world(pool: PgPool) -> World {
         .expect("seed membership");
         agents.push(agent);
     }
+    let (outsider, _) = fixture::seed_agent_with_group(&pool, "review-outsider").await;
     World {
         server,
         pool,
@@ -80,6 +83,7 @@ async fn world(pool: PgPool) -> World {
         author: agents[0],
         colleague: agents[1],
         reader: agents[2],
+        outsider,
     }
 }
 
@@ -551,5 +555,117 @@ async fn readers_mark_what_is_not_committed(pool: PgPool) {
         assert_eq!(mark(&walk["nodes"], "id", start), state);
         assert_eq!(mark(&walk["nodes"], "id", target), Value::Null);
         assert_eq!(mark(&walk["edges"], "target_id", target), link_state);
+    }
+}
+
+/// A link that waits for another group's review stops none of the tools that
+/// write it live, and committing it afterwards names the live one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_link_does_not_wait_for_another_groups_review(pool: PgPool) {
+    use epigraph_mcp::types::{
+        BatchLinkEpistemicEdge, BatchLinkEpistemicParams, DecideMatchCandidateParams,
+    };
+    let w = world(pool).await;
+    for tool in [
+        "link_epistemic",
+        "batch_link_epistemic",
+        "decide_match_candidate",
+    ] {
+        let mut ends = Vec::new();
+        for end in ["first", "second"] {
+            let text = format!("the {end} end for {tool}");
+            let id = fixture::seed_public_claim(&w.pool, w.author, &text).await;
+            ends.push(id);
+        }
+        ends.sort();
+        let (a, b) = (ends[0], ends[1]);
+        let relationship = "contradicts";
+        let stage = LinkEpistemicParams {
+            source_claim_id: b.to_string(),
+            target_claim_id: a.to_string(),
+            relationship: relationship.into(),
+            properties: None,
+        };
+        let out = candidates::stage_candidate_edge(
+            &w.server,
+            &w.viewer(w.outsider).await,
+            stage,
+            Some(&token(w.outsider)),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{tool}: stage: {e:?}"));
+        let staged = uuid(&json_of(&out)["edge_id"]);
+
+        let (viewer, auth) = (w.viewer(w.colleague).await, token(w.colleague));
+        let out = match tool {
+            "link_epistemic" => {
+                let params = LinkEpistemicParams {
+                    source_claim_id: a.to_string(),
+                    target_claim_id: b.to_string(),
+                    relationship: relationship.into(),
+                    properties: None,
+                };
+                tools::link_epistemic::link_epistemic(&w.server, &viewer, params, Some(&auth)).await
+            }
+            "batch_link_epistemic" => {
+                let params = BatchLinkEpistemicParams {
+                    edges: vec![BatchLinkEpistemicEdge {
+                        source_claim_id: a.to_string(),
+                        target_claim_id: b.to_string(),
+                        relationship: relationship.into(),
+                        properties: None,
+                    }],
+                    mode: None,
+                    dry_run: None,
+                };
+                tools::batch_link_epistemic::batch_link_epistemic(
+                    &w.server,
+                    &viewer,
+                    params,
+                    Some(&auth),
+                )
+                .await
+            }
+            _ => {
+                let pair: Uuid = sqlx::query_scalar(
+                    "INSERT INTO match_candidates (claim_a, claim_b, score, features, status, \
+                                                   verifier_verdict) \
+                     VALUES ($1, $2, 0.9, '{}', 'pending', 'contradicts') RETURNING id",
+                )
+                .bind(a)
+                .bind(b)
+                .fetch_one(&w.pool)
+                .await
+                .expect("a pending pair");
+                let params = DecideMatchCandidateParams {
+                    candidate_id: pair.to_string(),
+                    verdict: "promote".into(),
+                };
+                tools::matching::decide_match_candidate(&w.server, &viewer, params, Some(&auth))
+                    .await
+            }
+        }
+        .unwrap_or_else(|e| panic!("{tool}: {e:?}"));
+        assert!(
+            !json_of(&out).to_string().contains(&staged.to_string()),
+            "{tool}: {out:?}"
+        );
+        let live: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM edges WHERE relationship = 'contradicts' \
+                AND source_id IN ($1, $2) AND candidate_state = 'committed'",
+        )
+        .bind(a)
+        .bind(b)
+        .fetch_all(&w.pool)
+        .await
+        .expect("the live links");
+        assert_eq!(live.len(), 1, "{tool}");
+        assert!(w.queue(w.outsider).await.contains(&(staged, true)));
+        let out = w.decide(true, w.outsider, "commit", &[staged]).await;
+        assert_eq!(
+            out["live_twins"],
+            json!([{"id": staged, "live_id": live[0]}]),
+            "{tool}"
+        );
     }
 }

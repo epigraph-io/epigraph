@@ -12,6 +12,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::candidate_state::write_sees_sql;
 
 #[derive(Debug, Clone)]
 pub struct PaperRow {
@@ -823,9 +824,10 @@ impl PaperRepository {
                 AND e.source_type = 'paper' \
                 AND e.target_type = 'claim' \
                 AND e.relationship = 'asserts' \
-                AND c.candidate_state IS DISTINCT FROM 'rejected' \
+                AND (c.id IS NULL OR {counts}) \
                 AND {in_force} \
                 AND {marked}",
+            counts = write_sees_sql("c"),
             in_force = crate::repos::edge::EDGE_IN_FORCE,
             marked = crate::repos::ingest_written::ingest_written_edge_sql("e"),
         );
@@ -856,8 +858,8 @@ impl PaperRepository {
     /// PUBLIC rows (a public ingest's claims are owned by its author's group
     /// too, and a later non-public ingest must not fold into them). Oldest
     /// first, so a hash two rows share resolves to the same row every time.
-    /// A row waiting for review (migration 417) comes after every committed
-    /// one, and a rejected one is left out.
+    /// A row waiting for a review this session could give (migration 417) comes
+    /// after every committed one; every other candidate is left out.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -872,15 +874,16 @@ impl PaperRepository {
             return Ok(Vec::new());
         }
         // Runtime-checked, not `query!`: see `get_or_create`.
-        let rows: Vec<AssertedClaim> = sqlx::query_as(
+        let rows: Vec<AssertedClaim> = sqlx::query_as(&format!(
             "SELECT c.id, c.content_hash \
                FROM claims c \
               WHERE c.owner_group_id = $1 \
                 AND c.visibility::text <> 'public' \
                 AND (c.id = ANY($2) OR c.content_hash = ANY($3)) \
-                AND c.candidate_state <> 'rejected' \
+                AND {} \
               ORDER BY (c.candidate_state <> 'committed'), c.created_at, c.id",
-        )
+            write_sees_sql("c")
+        ))
         .bind(owner_group_id)
         .bind(ids)
         .bind(hashes)
@@ -937,7 +940,7 @@ impl PaperRepository {
                   WHERE e.source_type = 'paper' \
                     AND e.target_type = 'claim' \
                     AND e.relationship = 'asserts' \
-                    AND c.candidate_state <> 'rejected' \
+                    AND {counts} \
                     AND {in_force} \
                     AND {marked} \
              ) \
@@ -947,6 +950,7 @@ impl PaperRepository {
                 AND EXISTS (SELECT 1 FROM recorded g \
                              WHERE g.owner_group_id = $2 AND g.vis <> 'public') \
               ORDER BY r.created_at, r.id",
+            counts = write_sees_sql("c"),
             in_force = crate::repos::edge::EDGE_IN_FORCE,
             marked = crate::repos::ingest_written::ingest_written_edge_sql("e"),
         );

@@ -713,3 +713,79 @@ async fn readers_mark_what_is_not_committed(pool: PgPool) {
         assert_eq!(mark(rows, live), Value::Null);
     }
 }
+
+/// A candidate that waits for another group's review does not stop a live
+/// write: claim and link are written, the answer does not name the candidate,
+/// and committing it afterwards names the live row it repeats.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_write_does_not_wait_for_another_groups_review(pool: PgPool) {
+    let w = world(&pool).await;
+    let public = |text: String, agent: Uuid| json!({"content": text, "agent_id": agent, "visibility": "public"});
+    let mut pairs = Vec::new();
+    for (relationship, dedup) in [
+        ("supports", false),
+        ("supports", true),
+        ("contradicts", true),
+    ] {
+        let mut ends = Vec::new();
+        for end in ["source", "target"] {
+            let text = format!("the {end} for {relationship} {dedup}");
+            let (status, out) = w
+                .post("/api/v1/claims", w.author, public(text, w.author))
+                .await;
+            assert_eq!(status, 200, "{out}");
+            ends.push(id(&out));
+        }
+        pairs.push((relationship, dedup, ends[0], ends[1]));
+    }
+
+    // (kind, staged, live)
+    let mut written = Vec::new();
+    for (relationship, dedup, a, b) in pairs {
+        let (status, out) = w
+            .post(
+                "/api/v1/candidates/edges",
+                w.outsider,
+                json!({"source_id": a, "target_id": b, "relationship": relationship}),
+            )
+            .await;
+        assert_eq!(status, 201, "{out}");
+        let staged = id(&out);
+        let (status, out) = w.live_link(w.author, a, b, relationship, dedup).await;
+        assert_eq!(status, 201, "{relationship} {dedup}: {out}");
+        assert!(!out.to_string().contains(&staged.to_string()), "{out}");
+        written.push(("edges", staged, id(&out)));
+    }
+
+    // The staged claim names the live writer as its author.
+    let text = "the gate was open".to_string();
+    let (status, out) = w
+        .post(
+            "/api/v1/candidates/claims",
+            w.outsider,
+            public(text.clone(), w.author),
+        )
+        .await;
+    assert_eq!(status, 200, "{out}");
+    let staged = id(&out);
+    let (status, out) = w
+        .post("/api/v1/claims", w.author, public(text, w.author))
+        .await;
+    assert_eq!(status, 200, "{out}");
+    assert!(!out.to_string().contains(&staged.to_string()), "{out}");
+    written.push(("claims", staged, id(&out)));
+
+    for (kind, staged, live) in written {
+        assert_ne!(staged, live);
+        assert_eq!(state(&pool, kind, live).await.0, "committed", "{kind}");
+        assert_eq!(state(&pool, kind, staged).await.0, "candidate", "{kind}");
+        let out = w.decide(kind, w.outsider, "commit", &[staged]).await;
+        assert_eq!(out["decided"], json!([staged]), "{out}");
+        assert_eq!(
+            out["live_twins"],
+            json!([{"id": staged, "live_id": live}]),
+            "{out}"
+        );
+        assert_eq!(state(&pool, kind, live).await.0, "committed", "{kind}");
+    }
+}

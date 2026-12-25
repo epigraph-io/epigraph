@@ -242,22 +242,21 @@ pub(crate) async fn insert_attested_conn(
     on_conflict_do_nothing: bool,
 ) -> Result<Option<crate::repos::edge::EdgeRow>, DbError> {
     use sqlx::Acquire;
+    let counts = crate::repos::candidate_state::write_sees_sql("edges");
     let guard_sql = match guard {
         SymmetricGuard::None => String::new(),
         SymmetricGuard::InForce => format!(
             " WHERE NOT EXISTS (SELECT 1 FROM edges \
                  WHERE ((source_id = $2 AND target_id = $4) \
                      OR (source_id = $4 AND target_id = $2)) \
-                   AND relationship = ANY($14) AND {} AND {})",
-            crate::repos::edge::EDGE_IN_FORCE_UNALIASED,
-            crate::repos::edge::EDGE_NOT_REJECTED_UNALIASED
+                   AND relationship = ANY($14) AND {} AND {counts})",
+            crate::repos::edge::EDGE_IN_FORCE_UNALIASED
         ),
         SymmetricGuard::AnyState => format!(
             " WHERE NOT EXISTS (SELECT 1 FROM edges \
                  WHERE ((source_id = $2 AND target_id = $4) \
                      OR (source_id = $4 AND target_id = $2)) \
-                   AND relationship = ANY($14) AND {})",
-            crate::repos::edge::EDGE_NOT_REJECTED_UNALIASED
+                   AND relationship = ANY($14) AND {counts})"
         ),
     };
     let conflict = if on_conflict_do_nothing {

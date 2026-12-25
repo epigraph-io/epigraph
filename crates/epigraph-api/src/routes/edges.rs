@@ -900,8 +900,9 @@ pub async fn stage_candidate_edge(
 
 /// The body of [`create_edge`], whose caller has checked the scope.
 ///
-/// A live write of a link that is waiting for review is refused (409) with the
-/// candidate's id, when the caller can see it; a rejected one does not stop it.
+/// A live write of a link that is waiting for a review the caller could give is
+/// refused (409) with the candidate's id. A link that waits for somebody else,
+/// or was rejected, does not stop it.
 ///
 /// `staged` stores the edge as a candidate: it is refused (409) if the link
 /// already exists, and nothing is wired for it. The request must dedup

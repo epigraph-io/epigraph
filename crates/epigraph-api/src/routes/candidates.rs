@@ -103,6 +103,16 @@ pub struct DecideCandidatesResponse {
     pub wired_edges: Vec<Uuid>,
     /// The claims whose cached belief was refolded for it.
     pub refolded_targets: Vec<Uuid>,
+    /// The committed rows that repeat one already live.
+    pub live_twins: Vec<LiveTwinItem>,
+}
+
+/// A row a commit made live, and the oldest other live row the caller can read
+/// that says the same (the same text, or the same link). Both stand.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct LiveTwinItem {
+    pub id: Uuid,
+    pub live_id: Uuid,
 }
 
 fn invalid((field, reason): (&'static str, String)) -> ApiError {
@@ -148,7 +158,7 @@ pub async fn list_queue(
             .items
             .into_iter()
             .map(|r| CandidateItem {
-                can_decide: r.decidable_by(&viewer),
+                can_decide: r.can_decide,
                 kind: r.kind,
                 id: r.id,
                 content: r.content,
@@ -217,5 +227,13 @@ async fn decide(
         not_decided: report.not_decided,
         wired_edges: report.outcome.wired_edges,
         refolded_targets: report.outcome.refolded_targets,
+        live_twins: report
+            .live_twins
+            .into_iter()
+            .map(|t| LiveTwinItem {
+                id: t.id,
+                live_id: t.live_id,
+            })
+            .collect(),
     }))
 }

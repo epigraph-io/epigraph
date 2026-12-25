@@ -74,7 +74,7 @@ pub async fn list_candidates(
                     "id": r.id,
                     "owner_group_id": r.owner_group_id,
                     "created_at": r.created_at,
-                    "can_decide": r.decidable_by(viewer),
+                    "can_decide": r.can_decide,
                 });
                 if r.kind == CandidateKind::Claim.as_str() {
                     row["content"] = serde_json::json!(r.content);
@@ -158,6 +158,7 @@ async fn decide(
         "not_decided": report.not_decided,
         "wired_edges": report.outcome.wired_edges,
         "refolded_targets": report.outcome.refolded_targets,
+        "live_twins": report.live_twins,
     }))
 }
 

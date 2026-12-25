@@ -1,6 +1,7 @@
 //! Edge repository for LPG-style relationships
 
 use crate::errors::DbError;
+use crate::repos::candidate_state::write_sees_sql;
 use crate::repos::edge_signature::{
     insert_attested_conn, new_attestation, EdgeSigningKey, SymmetricGuard,
 };
@@ -148,11 +149,6 @@ pub const EDGE_IN_FORCE: &str = "(e.valid_to IS NULL OR e.valid_to > now())";
 /// greppable and a reviewer can see every enforcement site by searching for
 /// `EDGE_IN_FORCE`.
 pub const EDGE_IN_FORCE_UNALIASED: &str = "(valid_to IS NULL OR valid_to > now())";
-
-/// What an edge dedup probe matches: every row but a REJECTED candidate
-/// (migration 417). A rejected link is a record, not the link: a live write of
-/// the same link inserts its own row and leaves the rejected one as it is.
-pub(crate) const EDGE_NOT_REJECTED_UNALIASED: &str = "candidate_state <> 'rejected'";
 
 /// One live BBA an in-force `claim -> claim` edge gives, as
 /// [`EdgeRepository::live_edge_bbas_sourced_by`] reads it.
@@ -1400,6 +1396,7 @@ impl EdgeRepository {
         // grows a duplicate every time a caller without read access re-asserts
         // a link that is already there. PR-16 owns the write-side authorization
         // that decides whether the caller may create the edge at all.
+        let counts = write_sees_sql("e");
         let sql = match probe {
             DedupProbe::InForce => format!(
                 "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (in-force rows).\n\
@@ -1408,21 +1405,22 @@ impl EdgeRepository {
                         e.candidate_state = 'candidate' \
                    FROM edges e \
                   WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
-                    AND {EDGE_IN_FORCE} AND e.candidate_state <> 'rejected' \
+                    AND {EDGE_IN_FORCE} AND {counts} \
                   ORDER BY (e.candidate_state <> 'committed') \
                   LIMIT 1"
             ),
-            DedupProbe::AnyState => "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path \
+            DedupProbe::AnyState => format!(
+                "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path \
                  (retracted rows included).\n\
                  SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
                         e.relationship, e.properties, e.valid_from, e.valid_to, \
                         e.candidate_state = 'candidate' \
                    FROM edges e \
                   WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
-                    AND e.candidate_state <> 'rejected' \
+                    AND {counts} \
                   ORDER BY (e.candidate_state <> 'committed'), (e.valid_to IS NULL OR e.valid_to > now()) DESC, e.created_at, e.id \
                   LIMIT 1"
-                .to_string(),
+            ),
             DedupProbe::IngestPrincipal(_) => {
                 let by = crate::repos::ingest_written::ingest_written_by_sql("e");
                 let marked = crate::repos::ingest_written::ingest_written_edge_sql("e");
@@ -1436,7 +1434,7 @@ impl EdgeRepository {
                             e.candidate_state = 'candidate' \
                        FROM edges e \
                       WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
-                        AND e.candidate_state <> 'rejected' \
+                        AND {counts} \
                         AND ({stops} OR NOT {marked}) \
                       ORDER BY COALESCE({by} = $4, false) DESC, {EDGE_IN_FORCE} DESC, \
                                e.created_at, e.id \
@@ -1780,7 +1778,8 @@ impl EdgeRepository {
             }
             return Ok(inserted);
         }
-        let result = sqlx::query(
+        let counts = write_sees_sql("edges");
+        let result = sqlx::query(&format!(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties)
              SELECT $1, 'claim', $2, 'claim', $3, $4
@@ -1789,10 +1788,10 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($5)
-                   AND candidate_state <> 'rejected'
+                   AND {counts}
              )
-             ON CONFLICT DO NOTHING",
-        )
+             ON CONFLICT DO NOTHING"
+        ))
         .bind(a)
         .bind(b)
         .bind(canonical_relationship(relationship))
@@ -1810,7 +1809,8 @@ impl EdgeRepository {
 
     /// Refuse a live write of the claim link `a -relationship-> b` (either
     /// direction when `symmetric`) when the only such link in force this
-    /// session can see is a candidate waiting for review.
+    /// session can see is a candidate waiting for review that this session
+    /// could decide ([`write_sees_sql`]).
     async fn refuse_waiting_link(
         conn: &mut sqlx::PgConnection,
         a: Uuid,
@@ -1818,6 +1818,7 @@ impl EdgeRepository {
         relationship: &str,
         symmetric: bool,
     ) -> Result<(), DbError> {
+        let counts = write_sees_sql("edges");
         let probe = format!(
             "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path; row security on the \
              caller's session decides which rows it sees.\n\
@@ -1826,7 +1827,7 @@ impl EdgeRepository {
                   OR ($4 AND source_id = $2 AND target_id = $1)) \
                 AND source_type = 'claim' AND target_type = 'claim' \
                 AND relationship = ANY($3) \
-                AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED} \
+                AND {EDGE_IN_FORCE_UNALIASED} AND {counts} \
               ORDER BY (candidate_state <> 'committed') LIMIT 1"
         );
         let existing: Option<(Uuid, bool)> = sqlx::query_as(&probe)
@@ -1845,7 +1846,7 @@ impl EdgeRepository {
     /// The waiting-candidate check of the deduplicating creates, for a writer
     /// that inserts unconditionally (`POST /api/v1/edges` without
     /// `if_not_exists`, which may repeat a committed link): refuses the live
-    /// write of a claim link that is waiting for review.
+    /// write of a claim link that is waiting for the writer's own review.
     ///
     /// # Errors
     /// `DbError::Refused` (state, [`DbError::waiting_candidate_id`]) when the
@@ -1982,6 +1983,7 @@ impl EdgeRepository {
         // new edge, never a silent `false` onto the retracted row. 091's
         // `edges_alternative_of_symmetric_uniq` covers `valid_to IS NULL` rows
         // only, so the new row does not conflict with the retracted one.
+        let counts = write_sees_sql("edges");
         let insert = format!(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties)
@@ -1991,7 +1993,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($5)
-                   AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
+                   AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
              )
              ON CONFLICT DO NOTHING
              RETURNING id"
@@ -2021,6 +2023,7 @@ impl EdgeRepository {
         relationship: &str,
     ) -> Result<(Uuid, bool), DbError> {
         // Dedup hit — surface the id of the existing symmetric edge in force.
+        let counts = write_sees_sql("edges");
         let probe = format!(
             "-- VISIBILITY-EXEMPT: symmetric-dedup probe inside a WRITE path;
              -- same reasoning as `create_or_get`'s.
@@ -2028,7 +2031,7 @@ impl EdgeRepository {
              WHERE ((source_id = $1 AND target_id = $2)
                  OR (source_id = $2 AND target_id = $1))
                AND relationship = ANY($3)
-               AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
+               AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
              ORDER BY (candidate_state <> 'committed')
              LIMIT 1"
         );
@@ -2144,6 +2147,7 @@ impl EdgeRepository {
         // `was_created = false` onto the retracted row. 090's
         // `edges_symmetric_relationship_uniq` covers matcher-sourced
         // `valid_to IS NULL` rows only, so the new row does not conflict.
+        let counts = write_sees_sql("edges");
         let insert = format!(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties)
@@ -2153,7 +2157,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($5)
-                   AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
+                   AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
              )
              RETURNING id, source_id, target_id"
         );
@@ -2187,12 +2191,13 @@ impl EdgeRepository {
     ) -> Result<SymmetricEdgeUpsert, DbError> {
         // Dedup hit — surface the existing row in force AS STORED, which may be
         // the reverse of the caller's (a, b).
+        let counts = write_sees_sql("edges");
         let probe = format!(
             "SELECT id, source_id, target_id, candidate_state = 'candidate' FROM edges
              WHERE ((source_id = $1 AND target_id = $2)
                  OR (source_id = $2 AND target_id = $1))
                AND relationship = ANY($3)
-               AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
+               AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
              ORDER BY (candidate_state <> 'committed')
              LIMIT 1"
         );
@@ -2312,6 +2317,7 @@ impl EdgeRepository {
 
         // In force only (migration 120), as the other link-tool forms: a
         // retracted edge asserted again is a new edge.
+        let counts = write_sees_sql("edges");
         let insert = format!(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties, valid_from, valid_to)
@@ -2321,7 +2327,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($7)
-                   AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
+                   AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
              )
              RETURNING id, source_id, source_type, target_id, target_type,
                        relationship, properties, valid_from, valid_to"
@@ -2353,6 +2359,7 @@ impl EdgeRepository {
         relationship: &str,
     ) -> Result<(EdgeRow, bool), DbError> {
         Self::refuse_waiting_link(conn, a, b, relationship, true).await?;
+        let counts = write_sees_sql("edges");
         let probe = format!(
             "-- VISIBILITY-EXEMPT: symmetric-dedup probe inside a WRITE path;
              -- same reasoning as `create_or_get`'s.
@@ -2362,7 +2369,7 @@ impl EdgeRepository {
               WHERE ((source_id = $1 AND target_id = $2)
                   OR (source_id = $2 AND target_id = $1))
                 AND relationship = ANY($3)
-                AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
+                AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
               ORDER BY (candidate_state <> 'committed')
               LIMIT 1"
         );

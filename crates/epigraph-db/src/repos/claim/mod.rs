@@ -1,6 +1,7 @@
 //! Claim repository for database operations
 
 use crate::errors::DbError;
+use crate::repos::candidate_state::write_sees_sql;
 use crate::repos::claim_embedding::{drop_space_vectors_cte, LOCK_CLAIM_TO_RETIRE};
 use crate::repos::claim_role::is_compound_sql;
 use crate::repos::edge_signature::EdgeSigningKey;
@@ -2943,23 +2944,25 @@ impl ClaimRepository {
     /// misses: unlocked first (a hit returns without taking the dedup lock),
     /// then again under the lock, where its answer decides the insert.
     ///
-    /// A rejected candidate (migration 417) is not a match; a committed row is
-    /// preferred over a waiting one, which is answered as `waiting` says.
+    /// Of the candidates (migration 417) only one this session could decide is
+    /// a match ([`write_sees_sql`]); a committed row is preferred over it, and
+    /// it is answered as `waiting` says.
     async fn find_by_content_hash_legacy_conn(
         conn: &mut sqlx::PgConnection,
         content_hash: &[u8],
         waiting: OnWaiting,
     ) -> Result<Option<Claim>, DbError> {
-        let existing = sqlx::query_as::<_, ClaimRow>(concat!(
-            "-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.\n",
-            "SELECT ",
+        let sql = format!(
+            "-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.\n\
+             SELECT {} FROM claims WHERE content_hash = $1 AND {} \
+              ORDER BY (candidate_state <> 'committed') LIMIT 1",
             claim_row_columns!("claims"),
-            " FROM claims WHERE content_hash = $1 AND candidate_state <> 'rejected' \
-              ORDER BY (candidate_state <> 'committed') LIMIT 1"
-        ))
-        .bind(content_hash)
-        .fetch_optional(&mut *conn)
-        .await?;
+            write_sees_sql("claims")
+        );
+        let existing = sqlx::query_as::<_, ClaimRow>(&sql)
+            .bind(content_hash)
+            .fetch_optional(&mut *conn)
+            .await?;
 
         let existing = existing.map(ClaimRow::into_claim).transpose()?;
         if let (OnWaiting::Refuse, Some(claim)) = (waiting, &existing) {
@@ -7296,8 +7299,10 @@ impl ClaimRepository {
     /// edge creation in the same transaction.
     ///
     /// This is the probe of a live write, so candidates (migration 417) answer
-    /// as one: a rejected row is not a match, and a row waiting for review is
-    /// a refusal unless a committed one exists too.
+    /// as one: a row waiting for a review this session could give is a refusal
+    /// unless a committed one exists too, and no other candidate is a match
+    /// ([`write_sees_sql`]). `agent_id` does not say who wrote a row (a claim
+    /// names its author, not its writer), so it does not decide this.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails;
@@ -7310,16 +7315,13 @@ impl ClaimRepository {
         agent_id: Uuid,
     ) -> Result<Option<Claim>, DbError> {
         let sql = viewer.splice(
-            concat!(
-                "SELECT ",
+            &format!(
+                "SELECT {} FROM claims \
+                  WHERE content_hash = $1 AND agent_id = $2 AND {} \
+                    /* {{VISIBILITY:claims}} */ \
+                  ORDER BY (candidate_state <> 'committed') LIMIT 1",
                 claim_row_columns!("claims"),
-                r#"
-               FROM claims
-               WHERE content_hash = $1 AND agent_id = $2
-                 AND candidate_state <> 'rejected'
-                 /* {VISIBILITY:claims} */
-               ORDER BY (candidate_state <> 'committed')
-               LIMIT 1"#
+                write_sees_sql("claims")
             ),
             3,
         );
@@ -7357,11 +7359,14 @@ impl ClaimRepository {
         owner_group: Uuid,
     ) -> Result<Option<Uuid>, DbError> {
         let sql = viewer.splice(
-            "SELECT c.id FROM claims c \
-              WHERE c.content_hash = $1 AND c.owner_group_id = $2 \
-                AND COALESCE(c.is_current, true) AND c.candidate_state <> 'rejected' \
-                /* {VISIBILITY:c} */ \
-              ORDER BY (c.candidate_state <> 'committed'), c.created_at, c.id LIMIT 1",
+            &format!(
+                "SELECT c.id FROM claims c \
+                  WHERE c.content_hash = $1 AND c.owner_group_id = $2 \
+                    AND COALESCE(c.is_current, true) AND {} \
+                    /* {{VISIBILITY:c}} */ \
+                  ORDER BY (c.candidate_state <> 'committed'), c.created_at, c.id LIMIT 1",
+                write_sees_sql("c")
+            ),
             3,
         );
         let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
@@ -7561,7 +7566,7 @@ impl ClaimRepository {
         // before the lock calls run: a volatile target-list function is
         // evaluated after the sort below it (PostgreSQL postpones it past the
         // Sort node), which `claim_dedup_lock_order.rs` measures.
-        let locked: Vec<(i32,)> = sqlx::query_as(
+        let locked: Vec<(i32,)> = sqlx::query_as(&format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path. The probe is create_conn's unlocked dedup find (a hit takes no lock); it decides only which locks to take and discloses nothing to a caller.
             SELECT k.key,
                    pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), k.key)::text
@@ -7569,9 +7574,10 @@ impl ClaimRepository {
                       FROM unnest($1::bytea[], $2::uuid[]) AS p(h, a)
                      WHERE NOT ($3 AND EXISTS (SELECT 1 FROM claims c
                                                 WHERE c.content_hash = p.h
-                                                  AND c.candidate_state <> 'rejected'))) k
+                                                  AND {}))) k
              ORDER BY k.key"#,
-        )
+            write_sees_sql("c")
+        ))
         .bind(&hashes)
         .bind(&agents)
         .bind(skip_existing_content)
@@ -10939,14 +10945,15 @@ impl ClaimRepository {
         // inserted again (novelty-gate style), so a retried merge is idempotent
         // instead of minting a second row. Runs under the pair lock taken above,
         // so a concurrent merge's committed row is visible here. Candidates
-        // answer as in `find_by_content_hash_and_agent`: a rejected row is no
-        // match, one waiting for review refuses the merge.
-        let existing: Option<Uuid> = sqlx::query_scalar(
+        // answer as in `find_by_content_hash_and_agent`: one this session could
+        // decide refuses the merge, no other is a match.
+        let existing: Option<Uuid> = sqlx::query_scalar(&format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
              SELECT id FROM claims WHERE content_hash = $1 AND agent_id = $2
-                AND candidate_state <> 'rejected'
+                AND {}
               ORDER BY (candidate_state <> 'committed') LIMIT 1"#,
-        )
+            write_sees_sql("claims")
+        ))
         .bind(content_hash.as_slice())
         .bind(acting_agent_id)
         .fetch_optional(&mut *tx)

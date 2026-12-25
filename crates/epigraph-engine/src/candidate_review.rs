@@ -33,7 +33,7 @@
 use std::collections::BTreeSet;
 
 use epigraph_db::{
-    CandidateDecision, CandidateKind, CandidateStateRepository, DbError, DecidedEdge,
+    CandidateDecision, CandidateKind, CandidateStateRepository, DbError, DecidedEdge, LiveTwin,
 };
 use uuid::Uuid;
 
@@ -307,6 +307,10 @@ pub struct ReviewReport {
     /// candidate, not writable by the reviewer, or not there. Which of the
     /// three is not told, so an id the reviewer cannot read is not confirmed.
     pub not_decided: Vec<Uuid>,
+    /// The rows a commit made live although another live row the reviewer can
+    /// read already said the same. Both stand; the reviewer is told so one of
+    /// them can be retired.
+    pub live_twins: Vec<LiveTwin>,
 }
 
 impl ReviewRequest {
@@ -383,7 +387,13 @@ impl ReviewRequest {
             }
         };
         let decided: BTreeSet<Uuid> = outcome.decided.iter().copied().collect();
+        let live_twins = if self.decision == CandidateDecision::Commit {
+            CandidateStateRepository::live_twins(conn, viewer, self.kind, &outcome.decided).await?
+        } else {
+            Vec::new()
+        };
         Ok(ReviewReport {
+            live_twins,
             not_decided: self
                 .ids
                 .iter()

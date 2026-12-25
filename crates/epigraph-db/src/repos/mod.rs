@@ -193,7 +193,7 @@ pub use authored_by::{
 };
 pub use candidate_state::{
     CandidateDecision, CandidateKind, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
-    UncommittedRows,
+    LiveTwin, UncommittedRows,
 };
 pub use challenge::{ChallengeRepository, ChallengeRow, GapChallengeRow};
 pub use claim::{
