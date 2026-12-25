@@ -34,6 +34,7 @@
 //!   `backfill-evidence-edges` / `reverse-evidence-edges`,
 //!   `reown-workflow-edges` / `reverse-workflow-edges`,
 //!   `retract-reciprocal-edges` / `reverse-reciprocal-edges`,
+//!   `retire-repeated-edges` / `reverse-repeated-edges`,
 //!   `split-paper` / `reverse-split-paper`,
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
 //!   `scope-authors` / `reverse-scope-authors`,
@@ -75,9 +76,11 @@
 //! committed and recorded. Their dry run exits 0 and prints what it holds.
 //! `reverse-ingest-markers`, `reverse-retirement-types`,
 //! `reverse-evidence-edges`, `reverse-reciprocal-edges`,
-//! `reverse-merge-papers` and `reverse-scope-authors` exit 3, dry run or not,
+//! `reverse-repeated-edges`, `reverse-merge-papers` and
+//! `reverse-scope-authors` exit 3, dry run or not,
 //! when a recorded row was held, kept or no longer matched. A row an earlier reversal of the same manifest
 //! put back no longer matches either, so a repeated reversal exits 3.
+//! `retire-repeated-edges --apply` exits 3 when a listed edge was left in force.
 //! `scope-authors --apply` and `reverse-scope-authors` also exit 3 when an edge
 //! joins a node of the run to a row outside the group (an ingest in flight).
 //! `arm-operator-binding --apply` exits 1 when the census of unbound
@@ -324,9 +327,10 @@ use epigraph_cli::operator::{
     evidence_strip, factor_audit, frame_belief_profile, group_role, hallucination_screen,
     hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
     paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
-    reown_seed, reown_workflows, restrict, retire_link, reverse, role_agent, role_restore,
-    scope_authors, split_paper, split_plans, system_agent, team_authority_reader, team_group,
-    type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
+    reown_seed, reown_workflows, repeated_edges, restrict, retire_link, reverse, role_agent,
+    role_restore, scope_authors, split_paper, split_plans, system_agent, team_authority_reader,
+    team_group, type_retirements, withdraw_claims, workflow_edges, workflow_submitter,
+    write_scopes,
 };
 use epigraph_cli::operator::{backfill_snapshot_groups, reown_oauth_clients};
 use std::path::PathBuf;
@@ -2324,6 +2328,71 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Retire every in-force edge that repeats another in-force edge of the
+    /// same source, target and relationship, keeping one (backlog 54ae8f50).
+    /// A row that says anything the kept row does not (another ingest,
+    /// position, pipeline, rationale, reader or signer) stays in force and is
+    /// listed with the reason; a repeat that keys a live BBA is held. Dry run
+    /// (default) is read-only and writes the repeats' ids to `--list-out`;
+    /// `--apply` retires the ids of `--list`. Nothing is deleted. Before the
+    /// first `--apply`, every binary that writes edges (API, MCP, ingest) must
+    /// run this build or a later one: an older one does not record a fact again
+    /// once a row of it is retired. Run it when supersessions are quiet: both
+    /// lock the same edges. Exit 2 means the run stopped at a failed batch,
+    /// which the output names; the batches before it stand. Take a new dry run
+    /// and apply its list with a new manifest; keep both manifests. Reversed by
+    /// `reverse-repeated-edges --manifest`.
+    RetireRepeatedEdges {
+        /// A relationship, exactly as stored (repeatable): authored, AUTHORED,
+        /// asserts, ingested_claim, processed_by, cites, qualifies, supports
+        /// or decomposes_to.
+        #[arg(long = "relationship", required = true)]
+        relationships: Vec<String>,
+        /// Dry run: write the repeats' edge ids, one per line, to this new file.
+        #[arg(long)]
+        list_out: Option<PathBuf>,
+        /// Under `--apply`, the reviewed list: only these edges are retired.
+        #[arg(long)]
+        list: Option<PathBuf>,
+        /// Retire. Without it, the census only (read-only).
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the number of ids in `--list`.
+        #[arg(long)]
+        confirm_count: Option<u64>,
+        /// Where to write the undo manifest (must not exist; nor may
+        /// `<file>.claims`, the touched claims). Required under `--apply`.
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit rows). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Edges per transaction.
+        #[arg(long, default_value_t = 200)]
+        batch_size: usize,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for the read-only census.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+    },
+    /// Reverse a `retire-repeated-edges` run from its manifest: put back in
+    /// force exactly the edges it retired, each only while it carries the
+    /// exact `valid_to` the run left. A repeat whose kept edge was withdrawn
+    /// since is held; one restored on a claim that is no longer current is
+    /// listed. Dry run rolls back.
+    ReverseRepeatedEdges {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Commit. Without it, every batch is rolled back.
+        #[arg(long)]
+        apply: bool,
+        /// `lock_timeout` for each batch.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+    },
     /// Split a placeholder-keyed paper that merged several works into one
     /// paper per work (backlog 4ef74e83): each work's thesis subtrees move to
     /// a new `urn:epigraph:doc:` paper, their `asserts` edges and
@@ -3948,6 +4017,36 @@ async fn main_inner() -> anyhow::Result<i32> {
             statement_timeout: statement_timeout.clone(),
         };
         reciprocal_edges::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    let repeated_opts = if let Command::RetireRepeatedEdges {
+        relationships,
+        list_out,
+        list,
+        apply,
+        confirm_count,
+        manifest_out,
+        reason,
+        batch_size,
+        lock_timeout,
+        statement_timeout,
+    } = &cli.command
+    {
+        let o = repeated_edges::Options {
+            relationships: relationships.clone(),
+            list_out: list_out.clone(),
+            list: list.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            manifest_out: manifest_out.clone(),
+            reason: reason.clone(),
+            batch_size: *batch_size,
+            lock_timeout: lock_timeout.clone(),
+            statement_timeout: statement_timeout.clone(),
+        };
+        repeated_edges::validate(&o)?;
         Some(o)
     } else {
         None
@@ -5933,6 +6032,27 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout,
         } => {
             let r = reciprocal_edges::reverse(
+                &mut conn,
+                &manifest,
+                apply,
+                &lock_timeout,
+                &db.session_user,
+                &mut stdout,
+            )
+            .await?;
+            Ok(r.exit_code())
+        }
+        Command::RetireRepeatedEdges { .. } => {
+            let opts = repeated_opts.expect("built above");
+            let r = repeated_edges::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
+            Ok(r.exit_code())
+        }
+        Command::ReverseRepeatedEdges {
+            manifest,
+            apply,
+            lock_timeout,
+        } => {
+            let r = repeated_edges::reverse(
                 &mut conn,
                 &manifest,
                 apply,

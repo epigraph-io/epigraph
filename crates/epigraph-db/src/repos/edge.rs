@@ -512,7 +512,72 @@ async fn lock_executes_target(
     Ok(())
 }
 
+/// Key class of the per-claim link lock: the first key of
+/// `pg_advisory_xact_lock(hashtext(LINK_ENDPOINT_LOCK), hashtext(<claim id>))`.
+const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
+
+/// Before a create-or-get claim link probes for an edge in force, take both
+/// endpoints' link locks in SHARE mode (backlog 54ae8f50), held to the end of
+/// the writer's transaction. A supersession cascade holds the same lock
+/// EXCLUSIVELY on the claim it moves edges onto
+/// ([`EdgeRepository::lock_link_endpoint_for_repoint`]), so of a link and a
+/// cascade that state one fact, the second waits and then sees the first's
+/// edge: the cascade leaves its twin on the retired claim, the link returns the
+/// moved edge. Link writers do not wait for each other.
+///
+/// Claim-to-claim links only: they are what a cascade moves and what the link
+/// tools repeat. The document ingest's walks (retracted rows count as present)
+/// take none, so a large document does not fill the lock table.
+///
+/// In a transaction only; the probe that follows must be a statement of its
+/// own, whose snapshot is taken after the wait.
+///
+/// The order a caller keeps: LINK FIRST, then write the endpoints' claim rows
+/// (belief, labels, retirement). A cascade onto a chain's head holds the
+/// exclusive lock while it waits for the chain's rows, so a transaction that
+/// updated an existing head's row and then links that head deadlocks with it.
+/// A claim the transaction itself inserted is exempt: no cascade can name it.
+async fn lock_link_endpoints(
+    conn: &mut sqlx::PgConnection,
+    source: (Uuid, &str),
+    target: (Uuid, &str),
+) -> Result<(), DbError> {
+    if source.1 != "claim" || target.1 != "claim" {
+        return Ok(());
+    }
+    // One order for every writer, two statements: a single SELECT over a set
+    // does not promise the order it locks in.
+    for id in [source.0.min(target.0), source.0.max(target.0)] {
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext($1), hashtext($2::uuid::text))")
+            .bind(LINK_ENDPOINT_LOCK)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 impl EdgeRepository {
+    /// The exclusive half of the per-claim link lock (`lock_link_endpoints`): a
+    /// supersession cascade takes it on the claim it is about to move edges
+    /// onto, and holds it to the end of its transaction. Links that name the
+    /// claim and are in flight commit first; later ones wait and then see the
+    /// moved edges. One key per cascade.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_link_endpoint_for_repoint(
+        conn: &mut sqlx::PgConnection,
+        claim: Uuid,
+    ) -> Result<(), DbError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))")
+            .bind(LINK_ENDPOINT_LOCK)
+            .bind(claim)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     /// The subset of `ids` that name an edge `viewer` cannot read: the edge
     /// twin of [`crate::ClaimRepository::hidden_claim_ids`], over migration
     /// 450's `epigraph_edge_tenancy_by_ids` and the viewer's own edge predicate
@@ -1319,6 +1384,10 @@ impl EdgeRepository {
         use sqlx::Acquire;
         let mut tx = conn.begin().await?;
         lock_executes_target(&mut tx, relationship, target_type, target_id).await?;
+        if probe == DedupProbe::InForce {
+            lock_link_endpoints(&mut tx, (source_id, source_type), (target_id, target_type))
+                .await?;
+        }
 
         // VISIBILITY-EXEMPT (both spellings): dedup probe inside a WRITE path
         // (`create_or_get`). It must see an existing edge regardless of who is
@@ -1342,6 +1411,7 @@ impl EdgeRepository {
                         e.relationship, e.properties, e.valid_from, e.valid_to \
                    FROM edges e \
                   WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
+                  ORDER BY (e.valid_to IS NULL OR e.valid_to > now()) DESC, e.created_at, e.id \
                   LIMIT 1"
                 .to_string(),
             DedupProbe::IngestPrincipal(_) => {
@@ -1680,6 +1750,7 @@ impl EdgeRepository {
         relationship: &str,
         properties: serde_json::Value,
     ) -> Result<bool, DbError> {
+        lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
         if let Some(key) = key {
             let att = new_attestation(a, "claim", b, "claim", relationship, properties, None);
             return Ok(
@@ -1812,6 +1883,7 @@ impl EdgeRepository {
         relationship: &str,
         properties: serde_json::Value,
     ) -> Result<(Uuid, bool), DbError> {
+        lock_link_endpoints(conn, (a, endpoint_type), (b, endpoint_type)).await?;
         if let Some(key) = key {
             let att = new_attestation(
                 a,
@@ -1970,6 +2042,7 @@ impl EdgeRepository {
         relationship: &str,
         properties: serde_json::Value,
     ) -> Result<SymmetricEdgeUpsert, DbError> {
+        lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
         if let Some(key) = key {
             let att = new_attestation(a, "claim", b, "claim", relationship, properties, None);
             if let Some(row) =
@@ -2131,6 +2204,7 @@ impl EdgeRepository {
         valid_from: Option<chrono::DateTime<chrono::Utc>>,
         valid_to: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(EdgeRow, bool), DbError> {
+        lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
         if let Some(key) = key {
             let att = new_attestation(
                 a,

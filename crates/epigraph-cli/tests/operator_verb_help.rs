@@ -47,6 +47,14 @@ fn each_verbs_help_opens_with_its_own_description() {
             "List the workflows whose row, claims and `executes` edges",
         ),
         (
+            "retire-repeated-edges",
+            "Retire every in-force edge that repeats another",
+        ),
+        (
+            "reverse-repeated-edges",
+            "Reverse a `retire-repeated-edges` run from its manifest",
+        ),
+        (
             "withdraw-claims-reverse",
             "Reverse one applied `withdraw-claims` manifest",
         ),
@@ -123,4 +131,26 @@ fn the_snapshot_backfills_help_says_it_cannot_be_undone() {
         words.contains("THIS CANNOT BE UNDONE: a recorded group can never be changed or cleared"),
         "{help}"
     );
+}
+
+/// The operator must read, before an apply, which binaries go live first, when
+/// to run it and what to do after a batch failed.
+#[test]
+fn retire_repeated_edges_help_names_the_deploy_order_and_the_rerun() {
+    let out = Command::new(BIN)
+        .args(["retire-repeated-edges", "--help"])
+        .env_remove("DATABASE_URL")
+        .output()
+        .expect("spawn epigraph-operator");
+    let help = String::from_utf8_lossy(&out.stdout);
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for said in [
+        "Before the first `--apply`, every binary that writes edges (API, MCP, ingest) must run \
+         this build or a later one",
+        "Run it when supersessions are quiet",
+        "Exit 2 means the run stopped at a failed batch, which the output names; the batches before \
+         it stand. Take a new dry run and apply its list with a new manifest",
+    ] {
+        assert!(words.contains(said), "{said:?}\n{help}");
+    }
 }
