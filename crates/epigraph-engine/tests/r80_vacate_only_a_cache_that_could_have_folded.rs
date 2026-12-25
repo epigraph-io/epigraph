@@ -241,7 +241,8 @@ async fn legacy_cache_then_private_wire(pool: &PgPool, w: &World) -> (Uuid, Uuid
 /// Returns the target, the source and the edge.
 async fn folded_from_public_edge(pool: &PgPool, w: &World) -> (Uuid, Uuid, Uuid) {
     let target = claim(pool, w.author, w.author_group, "public", "public target").await;
-    let source = claim(pool, w.author, w.author_group, "public", "public source").await;
+    // The linker's group owns the source, so the linker may link from it (482).
+    let source = claim(pool, w.author, w.linker_group, "public", "public source").await;
     believe(pool, source, 0.7, 0.9).await;
     let before = legacy_cache(pool, target, w.binary).await;
     let edge = link(w, source, w.author, target).await;
