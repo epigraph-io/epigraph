@@ -440,3 +440,35 @@ async fn a_rol01_on_the_challenge_insert_is_the_callers_coded_denial(pool: PgPoo
     assert!(e.message.contains("ROL01"), "the code is named: {e:?}");
     assert_eq!(challenges_on(&pool, mine).await, 0, "nothing written");
 }
+
+/// The challenger's own open challenge, word for word, is refused by name on
+/// both transports, naming the open one, with nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_exact_duplicate_of_an_open_challenge_is_refused_by_name(pool: PgPool) {
+    let (server, _agent, viewer) = app_role_server(&pool).await;
+    let (author, author_group) =
+        fixture::seed_agent_with_group(&pool, "challenge-duplicate-author").await;
+    let claim = public_claim_in(&pool, author, author_group, "public, challenged twice").await;
+    let (_caller, token, caller_viewer) = seed_caller(&pool, &["claims:write"]).await;
+
+    for (arm, v, auth, rows) in [
+        ("stdio", &viewer, None, 1),
+        ("http", &caller_viewer, Some(&token), 2),
+    ] {
+        let first = challenge_claim(&server, v, params(claim), auth)
+            .await
+            .unwrap_or_else(|e| panic!("{arm}: the first lands: {e:?}"));
+        let e = challenge_claim(&server, v, params(claim), auth)
+            .await
+            .expect_err("the repeat is refused");
+        assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{arm}: {e:?}");
+        let data = e.data.clone().expect("the refusal carries data");
+        assert_eq!(data["error"], "duplicate_challenge", "{arm}: {data}");
+        assert_eq!(
+            data["challenge_id"],
+            ok_json(&first)["challenge_id"],
+            "{arm}: {data}"
+        );
+        assert_eq!(challenges_on(&pool, claim).await, rows, "{arm}");
+    }
+}

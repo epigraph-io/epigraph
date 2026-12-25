@@ -1,0 +1,53 @@
+# EpiGraph passkey confirmation check (epigraph-operator verify-confirmations,
+# epigraph-cli).
+#
+# A TEMPLATE: nothing in this repository installs it. Copy it, replace the
+# placeholders (the binary path, the service user, the environment file) and
+# install it by hand, without the `.example` suffix, as
+# /etc/systemd/system/epigraph-verify-confirmations.service, together with
+# epigraph-maintenance-alert@.service (docs/deploy.md, step 10).
+#
+# Re-verifies every stored passkey confirmation (elevation tickets and admin
+# acts) and records each one that does not verify, once, as a
+# `platform.confirmation_unverified` security event.
+#
+# The environment file (0600, owned by root) holds
+# EPIGRAPH_OPERATOR_MAINTENANCE_DSN (the maintenance login, not a superuser;
+# the operator CLI reads no other DSN) and EPIGRAPH_WEBAUTHN_RP_ID and
+# EPIGRAPH_WEBAUTHN_ORIGIN, the values the API's ceremonies ran under. Compare
+# both with the API's own environment before the first run, by hand or not: a
+# wrong value makes every genuine confirmation fail and records a lasting event
+# for each.
+#
+# No --since: a finding is reported on every run until it is dealt with, and
+# the check for a repeated challenge covers the whole history.
+
+[Unit]
+Description=EpiGraph passkey confirmation check
+After=network-online.target
+Wants=network-online.target
+OnFailure=epigraph-maintenance-alert@%n.service
+
+[Service]
+Type=oneshot
+User=epigraph-maintenance
+Group=epigraph-maintenance
+EnvironmentFile=/etc/epigraph/operator.env
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/epigraph-operator verify-confirmations
+# Exit 2 (a confirmation does not verify) and 1 (the run could not check) are
+# failures: never add them to SuccessExitStatus=. What to do on a finding is
+# in docs/deploy.md, "The offline confirmation verifier".
+TimeoutStartSec=15min
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077

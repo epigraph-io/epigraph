@@ -179,7 +179,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Acquire, PgConnection};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -1271,16 +1271,12 @@ struct ManifestOut {
 
 impl ManifestOut {
     fn create(path: &Path, header: &Value) -> anyhow::Result<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .with_context(|| {
-                format!(
-                    "creating manifest {} (it must not exist: a manifest is never overwritten)",
-                    path.display()
-                )
-            })?;
+        let file = super::create_private(path).with_context(|| {
+            format!(
+                "creating manifest {} (it must not exist: a manifest is never overwritten)",
+                path.display()
+            )
+        })?;
         let mut m = Self {
             file,
             path: path.to_path_buf(),
@@ -2183,6 +2179,18 @@ pub async fn reverse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Owner-only whatever the umask: the file names rows of every group.
+    #[test]
+    fn the_manifest_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("op-backfill-markers-{}.jsonl", Uuid::new_v4()));
+        ManifestOut::create(&path, &json!({"v": 1})).expect("create");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     fn failed() -> Report {
         Report {

@@ -101,6 +101,14 @@
 //! admissible to count is back at the prior, so its next live write is a cold
 //! start and records no divergence row.
 //!
+//! # The VOI score
+//!
+//! A hypothesis keeps the score computed when it was created, for the readers
+//! it was created for (`properties.voi_score`). A moved claim has other
+//! readers, so the act removes the score
+//! (`HypothesisRepository::clear_voi_scores_conn`). It is not recomputed: only
+//! a create computes it.
+//!
 //! # An operated agent is refused in the definer (migration 242)
 //!
 //! Neither act runs on an operated agent's own authority (share-with-team
@@ -281,8 +289,8 @@ use std::collections::{HashMap, HashSet};
 
 use epigraph_db::errors::RefusalKind;
 use epigraph_db::{
-    ClaimRepository, DbError, EdgeRepository, EvidenceRepository, ScopedBeliefRepository,
-    VisibilityActOutcome,
+    ClaimRepository, DbError, EdgeRepository, EvidenceRepository, HypothesisRepository,
+    ScopedBeliefRepository, VisibilityActOutcome,
 };
 pub use epigraph_db::{NarrowOutcome, NarrowTo};
 use uuid::Uuid;
@@ -492,7 +500,8 @@ async fn reach_of(
 /// Refold the cached belief of every claim the act reported `moved_outcome`
 /// for, refusing first if the session cannot write one of them, and the claims
 /// downstream of them (`reach`), then write each moved claim's scoped rows
-/// afresh at the keys it had before the act (`scoped`).
+/// afresh at the keys it had before the act (`scoped`). The VOI scores the
+/// moved claims carry are removed (see the module doc).
 async fn refold_moved(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -541,6 +550,7 @@ async fn refold_moved(
         left = widened.report.errors.len(),
         "{act}: claims downstream refolded"
     );
+    HypothesisRepository::clear_voi_scores_conn(&mut *conn, viewer, &moved).await?;
     for claim_id in moved {
         let admissible = widened.refolded.get(&claim_id).copied().unwrap_or(false);
         // The Beta track, rebuilt from the evidence the new audience may read

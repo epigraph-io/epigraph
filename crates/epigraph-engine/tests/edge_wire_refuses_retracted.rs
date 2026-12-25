@@ -13,7 +13,6 @@ mod fixture;
 
 use std::time::Duration;
 
-use epigraph_db::visibility::Viewer;
 use epigraph_db::PgPool;
 use epigraph_engine::edge_factor::{auto_wire_ds_for_edge, EdgeFactorOutcome};
 use uuid::Uuid;
@@ -21,7 +20,7 @@ use uuid::Uuid;
 struct World {
     /// Held: dropping it closes the pool the bypass viewer was minted from.
     _scoped: epigraph_db::ScopedPool,
-    viewer: Viewer,
+    viewer: fixture::BypassViewer,
     author: Uuid,
     source: Uuid,
     target: Uuid,

@@ -15,7 +15,6 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-#[macro_use]
 mod common;
 use common::*;
 
@@ -35,9 +34,8 @@ async fn cached_betp(pool: &sqlx::PgPool, claim_id: Uuid) -> f64 {
         .expect("pignistic_prob populated")
 }
 
-#[tokio::test]
-async fn cross_frame_supporting_evidence_does_not_drop_betp() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn cross_frame_supporting_evidence_does_not_drop_betp(pool: sqlx::PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
 
     let claim_id = seed_claim(

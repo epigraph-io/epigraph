@@ -42,6 +42,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+mod split_state;
 mod viewer_fixture;
 
 mod common;
@@ -257,6 +258,7 @@ use epigraph_api::middleware::bearer::{AuthContext, ViewerExtractor};
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::reasoning::{analyze as analyze_handler, AnalyzeRequest};
 use epigraph_api::state::{ApiConfig, AppState};
+use split_state::split_state;
 
 /// An `AuthContext` holding only `analysis:reasoning`, for `agent`.
 fn reasoning_auth(agent: Uuid) -> Extension<AuthContext> {
@@ -492,32 +494,15 @@ async fn analyze_excludes_a_claim_the_caller_cannot_read(pool: PgPool) {
 /// `#[sqlx::test]` connects as a superuser that bypasses row security, so on
 /// the router fixture a read reverted to `state.db_pool` is indistinguishable
 /// from one on `read_as`. Here the raw pool is a separate session downgraded
-/// to `epigraph_app` and never stamped, the instrument
-/// `shard6_routes_scoped_read.rs::split_state` uses (this is another copy of
-/// it, the duplication that file registers). On that session the row policies
+/// to `epigraph_app` and never stamped: [`split_state`]. On that session the row policies
 /// admit only public edges, so a reverted read loses the owner's own
 /// group-private edge while the spliced predicate would still have admitted it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn analyze_serves_the_owners_private_edge_from_the_stamped_connection(pool: PgPool) {
     let c = corpus(&pool).await;
 
-    let raw = viewer_fixture::downgraded_pool(&pool, "epigraph_app").await;
-    let raw_is_privileged: bool = sqlx::query_scalar(
-        "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
-    )
-    .fetch_one(&raw)
-    .await
-    .expect("role privileges on the raw pool");
-    assert!(
-        !raw_is_privileged,
-        "CALIBRATION: the raw pool must be subject to row security, or a read \
-         reverted onto it is invisible and this arm proves nothing"
-    );
-    let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(viewer_fixture::scoped_pool(&pool).await);
-
     let body = analyze_as(
-        state,
+        split_state(&pool).await,
         &pool,
         c.owner_agent,
         request(Some(vec![c.p1, c.p2, c.p3])),

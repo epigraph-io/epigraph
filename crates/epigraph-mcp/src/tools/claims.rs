@@ -1503,6 +1503,19 @@ pub async fn update_with_evidence(
     params: UpdateWithEvidenceParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    // The claim ROW (its labels, its truth_value) is written under
+    // `claims:write`, as on REST (PATCH /api/v1/claims/:id and .../labels),
+    // over and above the tool's own `evidence:write`. Stdio carries no token
+    // and has no scope gate. Labels are refused here, before anything of the
+    // request is resolved or written; the truth_value write is left out and
+    // reported.
+    let may_write_claim = auth.is_none_or(|a| a.has_scope("claims:write"));
+    if !params.labels.is_empty() && !may_write_claim {
+        return Err(crate::errors::denied(
+            "Forbidden: tool 'update_with_evidence' requires scope 'claims:write' to add labels; \
+             nothing was written. Resubmit without `labels`, or with a token that has the scope.",
+        ));
+    }
     // Refused, not clamped, before the claim is resolved or anything written.
     let strength = crate::errors::unit_interval("strength", params.strength)?;
     // Two addressing modes, exactly one required: id-mode (`claim_id`) or
@@ -1780,12 +1793,14 @@ pub async fn update_with_evidence(
     // MIGRATION 114: on a public claim the caller does not own, neither update
     // runs (labels were refused above) and `truth_after` reports the unchanged
     // value. The recombined DS belief is still returned below.
-    let after_truth = if foreign_claim {
-        claim.truth_value
-    } else {
+    // A token without `claims:write` leaves the claim row alone the same way.
+    let truth_written = !foreign_claim && may_write_claim;
+    let after_truth = if truth_written {
         TruthValue::clamped(ds.pignistic_prob)
+    } else {
+        claim.truth_value
     };
-    if foreign_claim {
+    if !truth_written {
         tx.commit().await.map_err(internal_error)?;
     } else {
         ClaimRepository::update_truth_value_conn(
@@ -1865,6 +1880,16 @@ pub async fn update_with_evidence(
             after_truth.value()
         ));
     }
+    if !foreign_claim && !truth_written {
+        warnings.push(
+            "truth_value was not written: that needs scope claims:write, which this token does \
+             not have. The evidence and its BBA are stored, and belief, plausibility and \
+             pignistic_prob in this response include them. Sending this evidence again is \
+             refused as a repeat and does not write truth_value; the next new evidence sent \
+             with claims:write writes it from the recombined belief."
+                .to_string(),
+        );
+    }
     // Migration 114: a non-owner refreshes a claim's cached belief only on the
     // frame the cache already carries, and seeds one only on `binary_truth`
     // when the claim has no cache at all. When that refused the write, the
@@ -1935,7 +1960,7 @@ pub async fn update_with_evidence(
         truth_before: before,
         pignistic_before: pre_pignistic,
         truth_after: after_truth.value(),
-        truth_written: !foreign_claim,
+        truth_written,
         evidence_owner: if foreign_claim {
             "writer"
         } else {
@@ -2609,12 +2634,21 @@ pub const EVIDENCE_DATA_ALREADY_ON_CLAIM_RULE: &str = "evidence_data_already_on_
 /// change. A dataset rides on its own evidence row, so it needs its own
 /// `evidence_data` too.
 fn evidence_data_already_on_claim(claim_id: Uuid) -> McpError {
-    let mut err = invalid_params(format!(
-        "claim {claim_id} already exists with this content and already holds this \
-         evidence_data, so the new evidence row duplicates one it has; nothing was written. \
-         To attach more evidence (a dataset included), give it its own evidence_data, \
-         e.g. a one-line description of the run"
-    ));
+    duplicate_evidence(
+        claim_id,
+        format!(
+            "claim {claim_id} already exists with this content and already holds this \
+             evidence_data, so the new evidence row duplicates one it has; nothing was written. \
+             To attach more evidence (a dataset included), give it its own evidence_data, \
+             e.g. a one-line description of the run"
+        ),
+    )
+}
+
+/// `INVALID_PARAMS` with `message` and the `duplicate_evidence` data every
+/// refusal of a repeated evidence body carries.
+fn duplicate_evidence(claim_id: Uuid, message: String) -> McpError {
+    let mut err = invalid_params(message);
     if let Some(serde_json::Value::Object(data)) = err.data.as_mut() {
         data.insert("error".into(), "duplicate_evidence".into());
         data.insert("rule".into(), EVIDENCE_DATA_ALREADY_ON_CLAIM_RULE.into());
@@ -2659,7 +2693,34 @@ fn evidence_attach_no_home_group(claim_id: Uuid) -> McpError {
     }
 }
 
-/// Map the error of `update_with_evidence`'s evidence INSERT: the uncoded
+/// The named refusal for an attach (`update_with_evidence`, a flat
+/// `report_workflow_outcome`) whose evidence body the claim already holds in
+/// the tenancy the new row would have: `EvidenceRepository`'s own
+/// de-duplication, `DbError::DuplicateKey` with no constraint. The same
+/// `data` as [`evidence_data_already_on_claim`]; `remedy` says what to change.
+/// `None` for any other error, a real unique violation included.
+pub(crate) fn repeated_evidence_refusal(
+    e: &epigraph_db::DbError,
+    claim_id: Uuid,
+    remedy: &str,
+) -> Option<McpError> {
+    if !matches!(
+        e,
+        epigraph_db::DbError::DuplicateKey {
+            constraint: None,
+            ..
+        }
+    ) {
+        return None;
+    }
+    Some(duplicate_evidence(
+        claim_id,
+        format!("claim {claim_id} already holds this evidence; nothing was written. {remedy}"),
+    ))
+}
+
+/// Map the error of `update_with_evidence`'s evidence INSERT: a body the claim
+/// already holds is [`repeated_evidence_refusal`]; the uncoded
 /// row-security refusal on `evidence` is [`evidence_not_writer`] on a claim
 /// that is not foreign-public, and [`evidence_attach_no_home_group`] on one
 /// that is (`foreign_claim`, measured on the same transaction before the
@@ -2682,7 +2743,12 @@ fn evidence_insert_error(e: epigraph_db::DbError, claim_id: Uuid, foreign_claim:
             evidence_not_writer(claim_id)
         };
     }
-    internal_error(e)
+    repeated_evidence_refusal(
+        &e,
+        claim_id,
+        "To attach more evidence, give it its own evidence_data",
+    )
+    .unwrap_or_else(|| internal_error(e))
 }
 
 /// The `data.rule` of [`label_not_writer`].
@@ -2984,6 +3050,33 @@ pub async fn query_undecomposed_claims(
 mod tests {
     // Nested in `tests` because `tests/no_inline_sql_in_tools.rs` requires the first
     // `#[cfg(test)]` in a tools file to introduce `mod tests` and be the last item.
+    mod repeated_evidence_tests {
+        use super::super::repeated_evidence_refusal;
+        use epigraph_db::DbError;
+        use uuid::Uuid;
+
+        fn duplicate_key(constraint: Option<&str>) -> DbError {
+            DbError::DuplicateKey {
+                entity: "Evidence".into(),
+                constraint: constraint.map(Into::into),
+            }
+        }
+
+        /// The repository's own de-duplication names no constraint and is the
+        /// caller's repeat. A unique violation the database raised names one:
+        /// it is not a repeated body, so it is left to the caller's mapping.
+        #[test]
+        fn only_the_repositorys_own_duplicate_is_a_repeated_body() {
+            let claim = Uuid::new_v4();
+            let refusal = repeated_evidence_refusal(&duplicate_key(None), claim, "remedy")
+                .expect("the repository's own de-duplication is named");
+            assert_eq!(refusal.data.expect("data")["error"], "duplicate_evidence");
+
+            let raised = duplicate_key(Some("evidence_pkey"));
+            assert!(repeated_evidence_refusal(&raised, claim, "remedy").is_none());
+        }
+    }
+
     mod dedup_block_tests {
         //! The lists `dedup_block` reports per path. Both arms are also measured
         //! end-to-end: the content-hash arm in `tests/dedup_response_signal.rs`,

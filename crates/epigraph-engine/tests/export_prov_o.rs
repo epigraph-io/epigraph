@@ -29,7 +29,6 @@ mod fixture;
 use epigraph_engine::export::prov::{
     export_provenance_prov_o, ProvExportLimits, RecordIriBase, PROV_NAMESPACE,
 };
-use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -38,28 +37,6 @@ const TEST_BASE: &str = "https://test.example";
 
 fn test_base() -> RecordIriBase {
     RecordIriBase::parse(TEST_BASE).expect("test base")
-}
-
-async fn try_test_pool() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = PgPoolOptions::new()
-        .max_connections(3)
-        .connect(&url)
-        .await
-        .ok()?;
-    sqlx::migrate!("../../migrations").run(&pool).await.expect("test DB migrations failed — likely a description/version mismatch with existing _sqlx_migrations; use a fresh DB");
-    Some(pool)
-}
-macro_rules! test_pool_or_skip {
-    () => {
-        match try_test_pool().await {
-            Some(p) => p,
-            None => {
-                eprintln!("Skipping DB test: DATABASE_URL not set");
-                return;
-            }
-        }
-    };
 }
 
 async fn insert_agent(pool: &PgPool) -> Uuid {
@@ -106,9 +83,8 @@ async fn insert_edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &s
     id
 }
 
-#[tokio::test]
-async fn export_maps_predicates_and_leaves_edges_relationship_column_unchanged() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn export_maps_predicates_and_leaves_edges_relationship_column_unchanged(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
 
     let agent = insert_agent(&pool).await;

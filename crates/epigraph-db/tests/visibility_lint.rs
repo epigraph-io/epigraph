@@ -1748,6 +1748,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "lock_public_plans_of_claims_conn",
+        "LOCKING READ of `workflows` and `edges` (`SELECT 1 ... ORDER BY w.id FOR UPDATE OF w`), \
+         returning nothing: `restrict_plan_items_conn` takes the public plans that execute the \
+         batch's claims before the claims, the order every plan edit takes them in. No `Viewer`, \
+         for `lock_claims_in_id_order_conn`'s reason: it must reach every row \
+         `restrict_plan_workflows_conn` may move on the same maintenance connection.",
+    ),
+    (
+        "privatization.rs",
         "restrict_claims_conn",
         "WRITE of `claims.visibility` and `claims.owner_group_id` — the whole of `restrict` mode. \
          This is a tenanted table, and it takes no `Viewer` because a viewer predicate on a \
@@ -2785,6 +2794,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          writer's own transaction. Reads nothing back and returns nothing.",
     ),
     (
+        "edge.rs",
+        "lock_link_endpoints",
+        "WRITE-PATH LOCK (backlog 54ae8f50), private to the create-or-get claim links: the shared \
+         half of the per-claim advisory link lock on both endpoints, on the writer's own \
+         transaction. Names no table, reads nothing back and returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_link_endpoint_for_repoint",
+        "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the supersession cascade: the \
+         exclusive half of the per-claim advisory link lock on the claim it re-points edges onto, \
+         on the cascade's own privileged transaction. Names no table, reads nothing back and \
+         returns nothing.",
+    ),
+    (
         "claim.rs",
         "lock_repoint_destination",
         "WRITE-PATH LOCK (backlog 449a2afb), private to the replacement cascades (supersede, \
@@ -2794,6 +2818,25 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          on the cascade's own privileged transaction, so a re-pointed `executes` edge serializes \
          against an `evolve_step` of the destination's lineage. Reads nothing back and returns \
          nothing.",
+    ),
+    (
+        "workflow.rs",
+        "lock_for_plan_edit",
+        "WRITE-PATH LOCK, not a disclosure. Moved here from EXECUTOR_WITHOUT_VIEWER when it became \
+         two statements on one connection: 237's definer locks the one `workflows` row \
+         `add_step`, `delete_step` or `evolve_step` is about to edit (`FOR UPDATE`), then an \
+         advisory lock is taken on the id the caller passed. Row security on the act's stamped \
+         connection bounds the row it can lock; the boolean says whether it did and reaches no \
+         response; the caller's authority is the workflow gate over the same id.",
+    ),
+    (
+        "workflow.rs",
+        "lock_plans_for_evolve",
+        "WRITE-PATH LOCK, not a disclosure: `lock_for_plan_edit`, id by id, on the plans whose \
+         step an `evolve_step` is about to replace, on the caller-stamped write transaction. The \
+         ids come from the act's own authority passes, and it returns nothing. Row security on \
+         that connection bounds the rows it can lock; the advisory lock beside each row is keyed \
+         on the id alone and tells the caller nothing.",
     ),
     (
         "workflow.rs",
@@ -3120,6 +3163,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "create_or_get_declaring_conn",
+        "WRITE, with the find-by-key around it: the existing `agents` row holding the key, or \
+         the INSERT of `create_conn` / `create_seed_derived_conn` in a savepoint. `agents` is \
+         not tenant-partitioned (as `create_conn`), so there is no read predicate to splice; its \
+         caller (`create_agent`) redacts a found row through the disclosure before serializing.",
+    ),
+    (
+        "agent.rs",
         "create_group_author_conn",
         "WRITE. INSERT INTO `agents` of a group author node (migration 405, backlog 34864fb5): \
          its `scope_group_id`, its scoped name key, a fresh non-verifier key. Row security on \
@@ -3432,6 +3483,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "retract_candidate_edges",
         "WRITE. The cascade's statements, unchecked; called only on a privileged session, \
          after its caller verified the privilege.",
+    ),
+    (
+        "match_candidate.rs",
+        "get_conn",
+        "`get` on the caller's connection: one `match_candidates` row by id, a table with no \
+         tenancy columns to filter on. `decide_candidate` uses it for a `claims:admin` retire and \
+         for the read-back of a row it just decided; every other arm reads through \
+         `get_readable_conn`, which takes the viewer.",
+    ),
+    (
+        "match_candidate.rs",
+        "reject_if_pending_conn",
+        "WRITE. The conditional flip of one `match_candidates` row to `rejected`; the table has \
+         no tenancy columns to filter on. Its caller read the candidate through the viewer first \
+         (`get_readable_conn`).",
     ),
     (
         "match_candidate.rs",
@@ -5561,6 +5627,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `ensure_binary_frame` can run inside the DS wiring's stamped transaction.",
     ),
     (
+        "context.rs",
+        "create",
+        "WRITE into `contexts`; same instance-wide REGISTRY argument as `frame.rs::create`. \
+         Widened so `create_context` writes on its caller's stamped transaction.",
+    ),
+    (
         "frame.rs",
         "create_refinement",
         "WRITE into `frames` (a refinement row); same instance-wide REGISTRY argument as \
@@ -5774,16 +5846,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          that follows (carries a `VISIBILITY-EXEMPT: WRITE path` note), on the ingest system \
          agent's stamped transaction that owns these claims; the caller's authority is the \
          workflow authority rule, not read visibility, so no caller viewer is spliced.",
-    ),
-    (
-        "workflow.rs",
-        "lock_for_plan_edit",
-        "READ of `workflows` only, `FOR UPDATE`: locks the one row `add_step` is about to \
-         extend, so two concurrent calls cannot take the same next `plan_index`. Since \
-         migration 183 (ruling R-74) `workflows` carries its plan's tenancy and row security, \
-         so the stamp of the connection it runs on bounds what it sees: it runs on the \
-         system-agent-stamped transaction; the caller's authority is \
-         `require_workflow_authority` over the same row.",
     ),
     (
         "workflow.rs",
@@ -6842,6 +6904,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::snapshot_at",
         ],
     ),
+    // write: the advisory lock on (claim, challenger), which reads no row; the open-challenge
+    // probe after it takes the viewer.
+    (
+        "challenge.rs",
+        "open_duplicate_of",
+        &["sqlx::query(SELECT).execute"],
+    ),
     // write: the lock a withdrawal takes before the row it updates (migration 471). The
     // definer locks, and says, nothing for a challenge the stamped session cannot read.
     (
@@ -6872,11 +6941,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then
-    // re-points the superseded claim's edges to the head of the chain the spliced read admitted.
+    // re-points the superseded claim's edges to the head of the chain the spliced read admitted;
+    // the two locks are advisory or `FOR KEY SHARE`, on that head, and read nothing back.
     (
         "claim.rs",
         "migrate_superseded_edges_to_head_conn",
-        &["migrate_superseded_edges", "require_privileged_session"],
+        &[
+            "EdgeRepository::lock_link_endpoint_for_repoint",
+            "lock_repoint_destination",
+            "migrate_superseded_edges",
+            "require_privileged_session",
+        ],
     ),
     // session: as `search_by_embedding_scoped_in_space` (below): the novelty gate's kNN (backlog
     // b00aa40e).

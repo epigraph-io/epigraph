@@ -14,7 +14,7 @@
 //! - `POST /api/v1/frames` — create a frame
 //! - `POST /api/v1/frames/:id/evidence` — submit mass function evidence
 //!
-//! # Tenancy: 14 of this file's 17 raw-pool sites are converted, and 3 are not
+//! # Tenancy: one handler keeps a raw-pool alias
 //!
 //! Conversion shard 4 against `D-PR17-request-path-never-stamps-session-gucs`
 //! (`epigraph-db/tests/no_unscoped_pool.rs`). Every site in this file is a
@@ -27,27 +27,20 @@
 //! which is what makes each response internally consistent: it describes the
 //! corpus this reader can see, not several corpora sampled a connection apart.
 //!
-//! **Three handlers are deliberately NOT converted, and the reason is not
-//! caution.** `create_frame`, `submit_evidence` and `refine_frame` each write
-//! through their alias. (`submit_evidence`'s own tier-A writes, the BBA, the
-//! frame assignment, the claim's cached belief, its Beta parameters, its
-//! global scoped belief and its edges, now go through ONE [`AppState::write_as`]
-//! transaction, and its best-effort derived rows after the commit through a
-//! second; its alias remains for unstamped reads and for the best-effort
-//! `events` inserts after the commit, `record_event`, which need no stamp:
-//! `events` carries no row security and the application role holds INSERT on
-//! it. `create_frame`'s `frame.created` event goes through its alias the same
-//! way.) `read_as` is documented
-//! read-only: `ScopedRead::commit`
-//! is not called by `Drop`, so under `SessionGucMode::Transaction` a write
-//! routed through it is rolled back on drop — a 200 with nothing persisted.
-//! `DerefMut<Target = PgConnection>` means that mistake COMPILES, so the
-//! prohibition cannot be delegated to the type checker. Their target is
-//! `ScopedPool::begin_as` plus 16b's `Viewer::splice_write`, which is a
-//! repo-signature change rather than an executor swap; `FrameRepository::create`
-//! and `::create_refinement` take no `Viewer` at all. That is a separate batch
-//! with its own evidence. The three sites stay COUNTED by the ratchet, which is
-//! why `routes/belief.rs` keeps a row there rather than being deleted.
+//! The writes never go through `read_as`: `ScopedRead::commit` is not called by
+//! `Drop`, so under `SessionGucMode::Transaction` a write routed through it is
+//! rolled back on drop, a 200 with nothing persisted, and
+//! `DerefMut<Target = PgConnection>` means that mistake compiles.
+//! `create_frame` (with its `frame.created` event) and `refine_frame` each write
+//! on one [`AppState::write_as`] transaction. `submit_evidence` writes its
+//! tier-A rows (the BBA, the frame assignment, the claim's cached belief, its
+//! Beta parameters, its global scoped belief and its edges) on one such
+//! transaction and its best-effort derived rows after the commit on a second.
+//! Its alias of the raw pool remains for reads and for the best-effort `events`
+//! inserts after the commit (`record_event`), which need no stamp: `events`
+//! carries no row security and the application role holds INSERT on it. That
+//! alias is the one site this file keeps in
+//! `epigraph-db/tests/no_unscoped_pool.rs` and in `tests/raw_pool_register.rs`.
 
 use crate::errors::ApiError;
 use crate::middleware::bearer::ViewerExtractor;
@@ -1121,6 +1114,7 @@ pub async fn conflict_batch(
 pub async fn create_frame(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Json(request): Json<CreateFrameRequest>,
 ) -> Result<(StatusCode, Json<FrameResponse>), ApiError> {
@@ -1146,19 +1140,19 @@ pub async fn create_frame(
         });
     }
 
-    let pool = &state.db_pool;
+    let mut tx = state.write_as(&viewer, "create_frame").await?;
     let row = epigraph_db::FrameRepository::create(
-        pool,
+        &mut *tx,
         &request.name,
         request.description.as_deref(),
         &request.hypotheses,
     )
     .await?;
 
-    // Emit frame.created event, persisted (backlog 8fcc36a0), best-effort on
-    // the pool the frame was written on.
-    let _ = epigraph_db::EventRepository::publish_or_log(
-        pool,
+    // Emit frame.created event, persisted (backlog 8fcc36a0), best-effort in a
+    // savepoint of the frame's transaction.
+    let _ = epigraph_db::EventRepository::publish_or_log_conn(
+        &mut tx,
         "frame.created",
         None,
         &serde_json::json!({
@@ -1168,6 +1162,7 @@ pub async fn create_frame(
         }),
     )
     .await;
+    tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(frame_to_response(row))))
 }
@@ -2376,7 +2371,7 @@ pub async fn submit_evidence(
     if cache_updated {
         record_event(
             pool,
-            "belief.updated",
+            epigraph_db::EventRepository::BELIEF_UPDATED_EVENT_TYPE,
             request.agent_id,
             serde_json::json!({
                 "claim_id": request.claim_id,
@@ -3207,10 +3202,10 @@ pub async fn refine_frame(
     Path(parent_id): Path<Uuid>,
     Json(request): Json<RefineFrameRequest>,
 ) -> Result<(StatusCode, Json<FrameResponse>), ApiError> {
-    let pool = &state.db_pool;
+    let mut tx = state.write_as(&viewer, "refine_frame").await?;
 
     // Validate parent frame exists and is refinable
-    let parent = epigraph_db::FrameRepository::get_by_id(pool, &viewer, parent_id)
+    let parent = epigraph_db::FrameRepository::get_by_id(&mut *tx, &viewer, parent_id)
         .await?
         .ok_or(ApiError::NotFound {
             entity: "frame".to_string(),
@@ -3247,13 +3242,14 @@ pub async fn refine_frame(
     }
 
     let row = epigraph_db::FrameRepository::create_refinement(
-        pool,
+        &mut *tx,
         parent_id,
         &request.name,
         request.description.as_deref(),
         &request.hypotheses,
     )
     .await?;
+    tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(frame_to_response(row))))
 }

@@ -1940,7 +1940,9 @@ pub struct UpdateResponse {
     /// evidence and its BBA are the caller's own rows (owned by the caller's
     /// group, public), the claim's DS belief cache (`belief` / `plausibility`
     /// / `pignistic_prob` below) is recombined over every writer's mass
-    /// functions, and the claim ROW's `truth_value` stays the owner's.
+    /// functions, and the claim ROW's `truth_value` stays the owner's. `false`
+    /// also over HTTP with a token that lacks `claims:write`: the evidence, its
+    /// BBA and the cache are written, and a warning names the scope.
     pub truth_written: bool,
     /// `"claim_owner"` when the caller could write the claim (the evidence
     /// inherits the claim's owner, as before), `"writer"` when it attached to a

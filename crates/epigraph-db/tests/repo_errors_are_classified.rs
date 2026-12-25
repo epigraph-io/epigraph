@@ -12,7 +12,7 @@
 //! one statement away, on a fresh database with no tenancy fixture.
 
 use chrono::Utc;
-use epigraph_db::{AnalysisRecord, AnalysisRepository, DbError};
+use epigraph_db::{AnalysisRepository, DbError, NewAnalysis};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -30,15 +30,14 @@ async fn seed_agent(pool: &PgPool) -> Uuid {
     id
 }
 
-fn analysis(agent_id: Uuid) -> AnalysisRecord {
-    AnalysisRecord {
+fn analysis(agent_id: Uuid) -> NewAnalysis {
+    NewAnalysis {
         id: Uuid::new_v4(),
         analysis_type: "comparison".to_string(),
         method_description: "9122935f probe".to_string(),
         inference_path: "novel".to_string(),
         constraints: None,
         coverage_context: serde_json::json!({}),
-        input_evidence_ids: Vec::new(),
         agent_id,
         properties: serde_json::json!({}),
         created_at: Utc::now(),
