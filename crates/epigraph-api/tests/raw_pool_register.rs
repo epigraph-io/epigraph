@@ -165,7 +165,7 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
     ("routes/papers.rs", "create_paper", 1, ReadsBeforeTheStamp,
         "resolves the caller's home group through a SECURITY DEFINER function, which may mint it; the write is stamped"),
     ("routes/policies.rs", "create_challenge", 2, ReadsBeforeTheStamp,
-        "resolves the registered system agent and its home group, whose viewer then stamps the write: the challenge is the system agent's, not the caller's"),
+        "resolves the registered system agent and its home group, the author and the owner of the challenge; the write is stamped with the caller's viewer"),
     ("routes/policies.rs", "get_challenge", 1, ReadOnly,
         "GET: reads one policy challenge, a public claim, by id"),
     ("routes/revoke_signature.rs", "revoke_claim_signature", 8, ToConvert,
