@@ -46,7 +46,7 @@ from pathlib import Path
 LOG = logging.getLogger("git_ingest_reconciler")
 DEFAULT_ENDPOINT = "http://127.0.0.1:8080"
 DEFAULT_WINDOW_MINUTES = 60
-DEFAULT_STATE_DIR = "/var/lib/epiclaw/git-ingest"
+DEFAULT_STATE_DIR = "/var/lib/epigraph-git-ingest"
 
 def gh_env(environ: dict | None = None) -> dict:
     """Build the env for `gh` subprocesses. If a read-only PAT is configured,

@@ -305,10 +305,10 @@ API, not GitHub — **no GitHub write scope is ever used**.
 
 ```bash
 # 1. Copy the template into the state dir and edit it (repos, endpoint, bin path):
-sudo mkdir -p /var/lib/epiclaw/git-ingest
+sudo mkdir -p /var/lib/epigraph-git-ingest
 sudo cp scripts/git_ingest_reconciler.config.example.toml \
-        /var/lib/epiclaw/git-ingest/config.toml
-sudo $EDITOR /var/lib/epiclaw/git-ingest/config.toml
+        /var/lib/epigraph-git-ingest/config.toml
+sudo $EDITOR /var/lib/epigraph-git-ingest/config.toml
 
 # 2. Build the ingester this config points at (or use the deployed release path):
 cargo build --bin ingest_git   # → .cargo-target/debug/ingest_git
@@ -316,14 +316,14 @@ cargo build --bin ingest_git   # → .cargo-target/debug/ingest_git
 # 3. Dry-run first (no API writes; proves discovery + range + argv end to end):
 EPIGRAPH_GIT_INGEST_GITHUB_PAT=ghp_readonly... \
   python3 scripts/git_ingest_reconciler.py \
-    --config /var/lib/epiclaw/git-ingest/config.toml --dry-run
+    --config /var/lib/epigraph-git-ingest/config.toml --dry-run
 ```
 
 **Cron** (every 15 min; a `fcntl` lock in `state_dir/.lock` prevents
 overlapping runs):
 
 ```
-*/15 * * * *  EPIGRAPH_GIT_INGEST_GITHUB_PAT=... /usr/bin/python3 <checkout>/scripts/git_ingest_reconciler.py --config /var/lib/epiclaw/git-ingest/config.toml >> /var/log/git-ingest.log 2>&1
+*/15 * * * *  EPIGRAPH_GIT_INGEST_GITHUB_PAT=... /usr/bin/python3 <checkout>/scripts/git_ingest_reconciler.py --config /var/lib/epigraph-git-ingest/config.toml >> /var/log/git-ingest.log 2>&1
 ```
 
 **Hard rule — do NOT enable the cron until Plan 2.5 is in prod**
