@@ -75,7 +75,8 @@ pub struct SecurityEventResponse {
 /// administrator's route.
 ///
 /// `details` is as stored, except that the row of a reopened claim
-/// (`claim.reopen.transitional`) does not name who had retired it, or for whom.
+/// (`claim.reopen.transitional`) does not name who had retired it, for
+/// whom, or its successor.
 #[cfg(feature = "db")]
 pub async fn query_security_events(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,

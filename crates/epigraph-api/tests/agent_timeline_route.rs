@@ -168,14 +168,14 @@ async fn a_timeline_is_for_its_agent_and_for_administrators(pool: PgPool) {
 
 /// A claim's reopen is audited under the agent that reopened it. That agent and
 /// an administrator read the row over HTTP from both routes, with the record
-/// that ended but not who had retired the claim, or for whom. The table keeps
-/// both.
+/// that ended but not who had retired the claim, for whom, or its successor.
+/// The table keeps all three.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_reopen_does_not_answer_who_had_retired_the_claim_or_for_whom(pool: PgPool) {
+async fn a_reopen_answers_the_ended_record_without_its_agents_or_successor(pool: PgPool) {
     const AUDIT: &[&str] = &["claims:read", "audit:read"];
     let router = router(&pool).await;
     let (operator, group) = viewer_fixture::seed_human_operator(&pool, "reopen-human").await;
-    let (retirer, _) = seed_agent_with_group(&pool, "reopen-retirer").await;
+    let (retirer, own) = seed_agent_with_group(&pool, "reopen-retirer").await;
     let (reopener, _) = seed_agent_with_group(&pool, "reopen-reopener").await;
     let (custodian, _) = seed_agent_with_group(&pool, "reopen-custodian").await;
     make_custodian(&pool, custodian).await;
@@ -200,20 +200,22 @@ async fn a_reopen_does_not_answer_who_had_retired_the_claim_or_for_whom(pool: Pg
         .expect("a writer of the group");
     }
     let claim = viewer_fixture::seed_group_claim(&pool, retirer, group, "reopen: x").await;
-    for (principal, set) in [
-        (
-            retirer,
-            "is_current = false, embedding = NULL, embedding_3072 = NULL, \
-             retired_kind = 'withdrawal', retired_cause = 'expired'",
-        ),
-        (reopener, "is_current = true"),
+    // In the retirer's own group, which neither reader belongs to.
+    let successor = viewer_fixture::seed_group_claim(&pool, retirer, own, "reopen: y").await;
+    let retire = format!(
+        "is_current = false, embedding = NULL, embedding_3072 = NULL, \
+         retired_kind = 'revision', retired_cause = 'update', retired_into = '{successor}'"
+    );
+    for (principal, groups, set) in [
+        (retirer, format!("{group},{own}"), retire.as_str()),
+        (reopener, group.to_string(), "is_current = true"),
     ] {
         let mut tx = pool.begin().await.expect("begin");
         sqlx::raw_sql(&format!(
             "SET LOCAL SESSION AUTHORIZATION epigraph_app; \
              SET LOCAL epigraph.principal_id = '{principal}'; \
-             SET LOCAL epigraph.group_ids = '{group}'; \
-             SET LOCAL epigraph.writable_group_ids = '{group}'; \
+             SET LOCAL epigraph.group_ids = '{groups}'; \
+             SET LOCAL epigraph.writable_group_ids = '{groups}'; \
              UPDATE claims SET {set} WHERE id = '{claim}'"
         ))
         .execute(&mut *tx)
@@ -230,15 +232,22 @@ async fn a_reopen_does_not_answer_who_had_retired_the_claim_or_for_whom(pool: Pg
     .await
     .expect("the audit row");
     assert_eq!(
-        (&prior["retired_by"], &prior["retired_on_behalf_of"]),
-        (&serde_json::json!(retirer), &serde_json::json!(operator)),
-        "the table keeps both"
+        [
+            &prior["retired_by"],
+            &prior["retired_on_behalf_of"],
+            &prior["retired_into"]
+        ],
+        [retirer, operator, successor]
+            .map(|id| serde_json::json!(id))
+            .each_ref(),
+        "the table keeps all three"
     );
     let mut answered = prior;
     let fields = answered.as_object_mut().expect("an object");
     fields.remove("retired_by");
     fields.remove("retired_on_behalf_of");
-    assert_eq!(answered["retired_cause"], "expired", "CALIBRATION");
+    fields.remove("retired_into");
+    assert_eq!(answered["retired_cause"], "update", "CALIBRATION");
 
     for (reader, who) in [(reopener, "the reopener"), (custodian, "a custodian")] {
         let (status, audit) = get(
@@ -265,10 +274,10 @@ async fn a_reopen_does_not_answer_who_had_retired_the_claim_or_for_whom(pool: Pg
             );
             assert_eq!(details["prior"], answered, "{who}, {route}");
             let text = body.to_string();
-            for agent in [retirer, operator] {
+            for id in [retirer, operator, successor] {
                 assert!(
-                    !text.contains(&agent.to_string()),
-                    "{who}, {route} names {agent}: {text}"
+                    !text.contains(&id.to_string()),
+                    "{who}, {route} names {id}: {text}"
                 );
             }
         }

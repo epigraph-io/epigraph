@@ -65,12 +65,13 @@ pub struct SecurityEventFilter {
 /// (`epigraph_claims_reopen_audit`, migrations 446 and 489).
 const EVENT_CLAIM_REOPENED: &str = "claim.reopen.transitional";
 
-/// The two agents a [`EVENT_CLAIM_REOPENED`] row keeps of the retirement that
-/// ended, in `details.prior`. The table is their only copy once the claim is
-/// current, and a read of it does not answer them: the row belongs to the
-/// agent that reopened the claim, and `get_claim` does not say who retired a
-/// claim, or for whom, either.
-const UNANSWERED_OF_PRIOR: [&str; 2] = ["retired_by", "retired_on_behalf_of"];
+/// The ids an [`EVENT_CLAIM_REOPENED`] row keeps of the retirement that ended,
+/// in `details.prior`: the retirer, the operator it acted for and the
+/// successor. The table is their only copy once the claim is current; a read
+/// answers them to no caller. `get_claim` does not name the two agents either,
+/// and names a successor only to a caller that can read it, which this read
+/// does not look up.
+const UNANSWERED_OF_PRIOR: [&str; 3] = ["retired_by", "retired_on_behalf_of", "retired_into"];
 
 /// `details` as [`SecurityEventRepository::query`] answers it.
 fn answered_details(event_type: &str, mut details: JsonValue) -> JsonValue {
@@ -374,8 +375,8 @@ impl SecurityEventRepository {
     ///
     /// Results are ordered by `created_at DESC` (most recent first). `details`
     /// is as stored, except that the row of a reopened claim is answered
-    /// without the two agents of the retirement that ended
-    /// ([`UNANSWERED_OF_PRIOR`]), to every caller.
+    /// without the retirer, the operator and the successor of the retirement
+    /// that ended ([`UNANSWERED_OF_PRIOR`]), to every caller.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the SELECT fails.
