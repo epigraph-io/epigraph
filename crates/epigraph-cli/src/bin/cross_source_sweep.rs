@@ -313,10 +313,11 @@ async fn main() -> anyhow::Result<()> {
             // `no_usable_verdict` below.
             "skipped_no_verdict": report.skipped_no_verdict,
             // Of those, the pairs the model left without a verdict in this
-            // run; how many of them are settled, the model being known to work;
-            // and the pairs an earlier run settled that way, which were not
-            // asked about.
+            // run; those of them that got no reply because their call failed; how
+            // many are settled, the model being known to work; and the pairs an
+            // earlier run settled that way, which were not asked about.
             "unanswered":      report.unanswered_pairs.len(),
+            "failed_pairs":    report.failed_pairs,
             "given_up":        report.given_up_pairs.len(),
             "declined_before": report.declined_before,
             // Verifier model calls, the cap on them, whether they reached it,

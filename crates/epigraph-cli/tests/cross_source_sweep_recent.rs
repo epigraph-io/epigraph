@@ -633,6 +633,8 @@ type Batches = Vec<Vec<(Uuid, Uuid)>>;
 /// the batches it was asked about.
 struct Refuses {
     refused: Vec<Uuid>,
+    /// Their calls fail instead.
+    fails: bool,
     asked: Arc<std::sync::Mutex<Batches>>,
 }
 
@@ -654,7 +656,7 @@ impl VerifierClient for Refuses {
             slots: vec![None; pairs.len()],
             unanswered: pairs.to_vec(),
             model_calls: 1,
-            ..VerifyReport::default()
+            call_failed: self.fails,
         })
     }
 
@@ -667,9 +669,9 @@ impl VerifierClient for Refuses {
 
     async fn ask_about_claim(&self, claim: Uuid) -> anyhow::Result<ClaimCheck> {
         Ok(ClaimCheck {
-            declined: self.refused.contains(&claim),
+            declined: self.refused.contains(&claim) && !self.fails,
             model_calls: 1,
-            call_failed: false,
+            call_failed: self.refused.contains(&claim) && self.fails,
         })
     }
 
@@ -691,6 +693,17 @@ async fn sweep_refusing(
     refused: &[Uuid],
     max_model_calls: usize,
 ) -> (anyhow::Result<RunReport>, Batches) {
+    sweep_without(pool, seeds, refused, false, max_model_calls).await
+}
+
+/// [`sweep_refusing`], where the calls about `refused` fail if `fails`.
+async fn sweep_without(
+    pool: &PgPool,
+    seeds: &[Uuid],
+    refused: &[Uuid],
+    fails: bool,
+    max_model_calls: usize,
+) -> (anyhow::Result<RunReport>, Batches) {
     let scoped = viewer_fixture::scoped_pool(pool).await;
     let mut session = scoped
         .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
@@ -705,6 +718,7 @@ async fn sweep_refusing(
             cfg: mid_band_config(),
             verifier: Box::new(Refuses {
                 refused: refused.to_vec(),
+                fails,
                 asked: Arc::clone(&asked),
             }),
             auto_promote: false,
@@ -781,6 +795,77 @@ async fn a_claim_with_many_matches(pool: &PgPool, peers: usize) -> [Uuid; 2] {
         }
     }
     [seeds[0], seeds[1]]
+}
+
+/// Everything a sweep recorded: the candidate rows of `claim`, and of the rest.
+async fn recorded(pool: &PgPool, claim: Uuid) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE $1 IN (claim_a, claim_b)), \
+                count(*) FILTER (WHERE $1 NOT IN (claim_a, claim_b)) FROM match_candidates",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("count")
+}
+
+/// One pair whose call always fails, in a batch with others: they get their
+/// verdicts, in one run or in as many as a low cap takes. The pair is reported,
+/// nothing is recorded about it, and its seed stays due.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_whose_call_fails_leaves_the_others_their_verdicts(pool: PgPool) {
+    let [claim, ordinary] = a_claim_with_many_matches(&pool, 12).await;
+    let failing: Uuid = sqlx::query_scalar(
+        "SELECT id FROM claims WHERE properties->>'paper_doi' LIKE '10.1/0-%' AND id <> $1 \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(claim)
+    .fetch_one(&pool)
+    .await
+    .expect("a match");
+    for (cap, most) in [(50, 1), (5, 12)] {
+        sqlx::query("DELETE FROM match_candidates")
+            .execute(&pool)
+            .await
+            .expect("reset");
+        for _ in 0..most {
+            let seeds = [claim, ordinary];
+            let (outcome, _) = sweep_without(&pool, &seeds, &[failing], true, cap).await;
+            if let Err(e) = &outcome {
+                assert!(e.is::<NoUsableVerdict>(), "{e}");
+            }
+            if recorded(&pool, failing).await == (0, 12) {
+                break;
+            }
+        }
+        assert_eq!(recorded(&pool, failing).await, (0, 12), "cap {cap}");
+        assert_eq!(due(&pool).await, vec![claim], "cap {cap}");
+    }
+
+    let (outcome, asked) = sweep_without(&pool, &[claim], &[failing], true, 50).await;
+    let report = outcome.expect("the model works, and stored verdicts were used");
+    assert_eq!(
+        asked.concat(),
+        report.failed_pairs,
+        "only that pair is asked"
+    );
+    assert_eq!(report.failed_pairs.len(), 1, "{report:?}");
+    assert_eq!(report.skipped_no_verdict, 1, "{report:?}");
+    assert_eq!(due(&pool).await, vec![claim]);
+}
+
+/// A claim whose calls all fail costs a run a few calls, however many matches it
+/// has, and the claim behind it is finished.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_whose_calls_fail_leaves_room_for_the_next(pool: PgPool) {
+    let [failing, _] = a_claim_with_many_matches(&pool, 12).await;
+    let seeds = due(&pool).await;
+    let (outcome, asked) = sweep_without(&pool, &seeds, &[failing], true, 50).await;
+    let report = outcome.expect("the ordinary claim has its verdict");
+    assert_eq!((report.staged, report.failed_pairs.len()), (1, 12));
+    assert!(report.model_calls <= 15, "{report:?} {asked:?}");
+    assert_eq!(recorded(&pool, failing).await, (0, 1));
+    assert_eq!(due(&pool).await, vec![failing]);
 }
 
 /// A claim the model always declines costs a run a few calls, however many
@@ -966,8 +1051,8 @@ async fn a_seed_with_an_unanswered_pair_stays_due(pool: PgPool) {
     assert_eq!(report.unanswered_pairs.len(), 1, "{report:?}");
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "a failed call is not repeated in smaller batches"
+        2,
+        "the pair without an answer is asked about once more, alone"
     );
 
     let due = select_recent_seeds(&pool, DAY, 200, &eligibility)

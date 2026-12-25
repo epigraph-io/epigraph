@@ -1026,6 +1026,26 @@ impl VerifierClient for Scripted {
     }
 }
 
+/// A model that stops working part way ends the run after a few failed calls and
+/// the control question. The pairs behind them are not asked about.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_model_that_fails_part_way_ends_the_run(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 7).await;
+    let mut script = vec![Answer::Same];
+    script.extend([Answer::CallFailed; 6]);
+    let (outcome, asked) =
+        run_on(&pool, &pairs, &script, usize::MAX, Some("v1"), false, false).await;
+    let report = outcome.expect("one verdict is a result");
+    assert_eq!(asked, vec![0, 1, 2, 3]);
+    assert_eq!(report.control_answered, Some(false), "{report:?}");
+    assert_eq!(
+        (report.failed_pairs.len(), report.unasked_pairs.len()),
+        (3, 3),
+        "{report:?}"
+    );
+    assert_eq!(stored(&pool, &pairs).await, vec![0]);
+}
+
 /// `n` seeds, each matched by one peer of its own, in the reverse of the order
 /// in which the blockers list their pairs.
 async fn seeds_with_a_peer_each(pool: &PgPool, n: usize) -> Vec<(Uuid, Uuid)> {

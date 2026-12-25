@@ -476,12 +476,12 @@ const FAULTS: [Fault; 8] = [
     Fault::FromOne,
     Fault::OtherWords,
     Fault::NoValid,
+    Fault::Texts,
 ];
 
 /// The control question is answered by a usable verdict on both of its pairs,
 /// and repeated once after a rate limit.
 #[sqlx::test(migrations = "../../migrations")]
-    Fault::Texts,
 async fn the_control_question_tells_a_working_model(pool: PgPool) {
     let ask = |model: Arc<Recorder>| {
         let client = RerankBridgesClient::with_config(pool.clone(), model.config());
@@ -531,7 +531,7 @@ async fn a_question_about_one_claim_tells_whether_it_is_declined(pool: PgPool) {
         };
         assert_eq!(
             ask(answering(fault), claims[0]).await,
-            (true, 1, false),
+            (true, calls, false),
             "{fault:?}"
         );
     }
@@ -624,19 +624,23 @@ async fn sweep_with(
     (outcome, due)
 }
 
-/// A model that replies without a usable verdict to everything uses up no claim,
-/// in whatever way it does so: the run fails after one call and the control
-/// question, every seed stays due, and no pair is noted. Once the model works
+/// A model that gives no usable verdict on anything uses up no claim, whether it
+/// replies in whatever way or every call fails: the run fails after one call and
+/// the control question, every seed stays due, and no pair is noted. Once the model works
 /// again, the same seeds are finished.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_model_that_does_not_work_uses_up_no_claim(pool: PgPool) {
     let seeds = matched_claims(&pool, &["first", "second", "third", "fourth"]).await;
-    for fault in FAULTS {
+    for fault in FAULTS.into_iter().chain([Fault::CallFails]) {
         let (outcome, due) = sweep_with(&pool, &answering(fault), &seeds).await;
         let err = outcome.expect_err("no usable verdict");
         let report = &err.downcast_ref::<NoUsableVerdict>().expect("kind").report;
         assert_eq!(report.model_calls, 2, "{fault:?}: {report:?}");
         assert_eq!(report.control_answered, Some(false), "{fault:?}");
+        if matches!(fault, Fault::CallFails) {
+            let (failed, unasked) = (&report.failed_pairs, &report.unasked_pairs);
+            assert_eq!((failed.len(), unasked.len()), (4, 0), "{report:?}");
+        }
         assert_eq!(due, 4, "{fault:?}");
         let noted: i64 = sqlx::query_scalar("SELECT count(*) FROM match_candidates")
             .fetch_one(&pool)
@@ -675,7 +679,7 @@ async fn runs_with_model_errors(pool: &PgPool) {
     let c = corpus(pool).await;
     table_of(pool, &[c.open]).await;
     println!("open claim: {}", c.open.0);
-    for fault in [Fault::NotJson, Fault::Refused, Fault::CallFails] {
+    for fault in FAULTS.into_iter().chain([Fault::CallFails]) {
         let model = answering(fault);
         let summary = rerank_candidates_table(pool, "scope_pairs", &model.config()).await;
         println!("{fault:?}: {summary:?}");
@@ -735,6 +739,16 @@ async fn the_text_of_a_model_error_is_not_printed(pool: PgPool) {
     ] {
         assert!(logged("a batch", reason, &open), "{reason:?}\n{text}");
     }
+    for reason in [
+        DiscardReason::RelationshipOutOfVocabulary,
+        DiscardReason::EntrySchemaMismatch,
+        DiscardReason::UnattributableEntry,
+    ] {
+        assert!(
+            logged("entry 0 of the reply", reason, ""),
+            "{reason:?}\n{text}"
+        );
+    }
     let odd = claim("odd claim: ");
     assert!(logged("a batch", DiscardReason::AnswerUnreadable, &odd));
     assert!(logged("a check question", DiscardReason::AnswerRefused, ""));
@@ -752,16 +766,6 @@ async fn a_pair_retired_after_the_read_is_not_sent(pool: PgPool) {
         fixture::seed_public_claim(&pool, agent, "late pair right").await,
     );
     embed(&pool, late.0, 20, 0.0).await;
-    for reason in [
-        DiscardReason::RelationshipOutOfVocabulary,
-        DiscardReason::EntrySchemaMismatch,
-        DiscardReason::UnattributableEntry,
-    ] {
-        assert!(
-            logged("entry 0 of the reply", reason, ""),
-            "{reason:?}\n{text}"
-        );
-    }
     embed(&pool, late.1, 20, 0.01).await;
     table_of(&pool, &[late, c.open]).await;
 

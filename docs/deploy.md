@@ -656,14 +656,26 @@ What a sweep does when the model gives no usable verdict on a pair:
   - Answered: the model works, so the declined pairs are noted on their
     `match_candidates` rows. The next run does not ask about them again and
     finishes their seeds. A claim the model always declines therefore fails one
-    run, or a few under a cap below about 10, and not every run.
+    run, or under a cap of a few calls up to one run per pair, and not every run.
   - Not answered: nothing is noted, no further pair is asked about, and every run
     exits 1 until the model or the prompt works again.
 - **On some pairs:** the run exits 0 and notes them (`given_up`). A seed is
   finished when another of its pairs has a verdict; otherwise the next run
   finishes it.
 - **A run with stored verdicts to use and nothing usable for the rest** exits 0
-  if no call failed and the control question was answered.
+  if the control question was answered.
+
+A call that fails (an HTTP error, or a rate limit on both tries) says nothing
+about its pairs. If the control question is answered, the batch is asked
+about again in parts, after the other batches, until the failing pair stands
+alone. The others get their verdicts; that pair is listed in `failed_pairs`,
+nothing is recorded about it, and its seed stays due and is asked about by the
+next run. Three failed calls in a row lead to the control question again, and a
+run on a model that no longer answers it stops there. A claim whose calls all
+fail is found by the same question as a declined one (below), and its other
+pairs then wait for the next run. Such a pair or claim takes about 10 to 15 calls
+of each run that takes its seed, so keep the cap well above that; under a cap of a
+few calls it can use up the whole run.
 
 A noted pair is `pending`, never rejected. It shows in the review queue with
 `verifier_declined: true`, and cannot be promoted until it has a new verdict (422,
