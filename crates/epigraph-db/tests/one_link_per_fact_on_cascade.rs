@@ -391,6 +391,71 @@ async fn edges_that_say_different_things_all_move(pool: PgPool) {
     }
 }
 
+/// A BBA is keyed on its edge. Of two identical edges the one that keys a live
+/// BBA moves, the newer one too, so the belief stays with the edge in force; a
+/// retracted BBA does not count. Outgoing and incoming.
+#[sqlx::test(migrations = "../../migrations")]
+async fn of_two_identical_edges_the_one_keying_a_live_bba_moves(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "bba-order").await;
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('bba-order', ARRAY['h0','h1']::text[]) \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("frame");
+    let a = claim_of(&pool, author, group, "A").await;
+    let mut pairs = Vec::new();
+    // `(outgoing, the edge that keys the BBA, the BBA is live)`.
+    for (out, keyed, live) in [
+        (true, 1, true),
+        (false, 1, true),
+        (true, 0, true),
+        (true, 1, false),
+    ] {
+        let b = claim_of(&pool, author, group, "B").await;
+        let (s, t) = if out { (a, b) } else { (b, a) };
+        let pair = [
+            edge(&pool, s, t, "supports").await,
+            edge(&pool, s, t, "supports").await,
+        ];
+        sqlx::query(
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, slot_kind, \
+                                         slot_id, masses, combination_method) \
+             VALUES ($1, $2, $3, 'edge', $4, '{\"0\": 0.6, \"0,1\": 0.4}'::jsonb, 'edge_factor')",
+        )
+        .bind(t)
+        .bind(frame)
+        .bind(author)
+        .bind(pair[keyed])
+        .execute(&pool)
+        .await
+        .expect("edge BBA");
+        if !live {
+            sqlx::query(
+                "UPDATE mass_functions SET retracted_at = now(), \
+                        retracted_by = source_agent_id, retract_reason = 'test' \
+                  WHERE slot_id = $1",
+            )
+            .bind(pair[keyed])
+            .execute(&pool)
+            .await
+            .expect("retract the BBA");
+        }
+        pairs.push((out, b, if live { keyed } else { 0 }, pair));
+    }
+
+    let a2 = supersede_act(&pool, author, group, a).await;
+    cascade(&pool, a, a2).await;
+
+    for (out, b, moves, pair) in pairs {
+        let at = |end: Uuid| if out { (end, b) } else { (b, end) };
+        let mut want = vec![at(a), at(a)];
+        want[moves] = at(a2);
+        assert_eq!(ends(&pool, &pair).await, want, "out={out}, moves={moves}");
+    }
+}
+
 /// Every `executes` edge is a place in its workflow's plan: all of them move,
 /// an exact copy included.
 #[sqlx::test(migrations = "../../migrations")]
