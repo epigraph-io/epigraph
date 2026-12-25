@@ -3370,6 +3370,7 @@ async fn document_factors_validate(
     command: &Command,
 ) -> anyhow::Result<Option<document_factors::Options>> {
     use epigraph_cli::belief_mode_check::{enforce_build_fold_or_exit, enforce_or_exit, RunIntent};
+    const BIN: &str = "epigraph-operator wire-document-factors";
     let (opts, writes, skew) = match command {
         Command::WireDocumentFactors {
             out,
@@ -3384,6 +3385,7 @@ async fn document_factors_validate(
             allow_mode_skew,
         } => {
             let o = document_factors::Options {
+                modes: document_factors::Modes::read(BIN).await,
                 apply: *apply,
                 confirm_edges: *confirm_edges,
                 confirm_claims: *confirm_claims,
@@ -3409,8 +3411,8 @@ async fn document_factors_validate(
     } else {
         RunIntent::WritesNothing
     };
-    enforce_or_exit("epigraph-operator wire-document-factors", intent, skew).await;
-    enforce_build_fold_or_exit("epigraph-operator wire-document-factors", intent);
+    enforce_or_exit(BIN, intent, skew).await;
+    enforce_build_fold_or_exit(BIN, intent);
     Ok(opts)
 }
 

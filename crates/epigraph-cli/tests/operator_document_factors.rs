@@ -79,6 +79,7 @@ impl Login {
             .env_remove("DATABASE_URL")
             .env_remove("MAINTENANCE_DATABASE_URL")
             .env_remove("PGOPTIONS")
+            .env("EPIGRAPH_API", "http://127.0.0.1:9")
             .env(DSN_ENV, &self.url);
         if let Some(options) = pgoptions {
             command.env("PGOPTIONS", options);
@@ -475,6 +476,8 @@ async fn an_applied_plan_is_what_a_fresh_ingest_stores_and_what_the_dry_run_said
         json!({"contradicts": 1, "supports": 6})
     );
     assert_eq!(left(&plan), &json!({}), "{plan}");
+    // No API server answers here, and the plan says so.
+    assert!(plan["belief_modes"]["not_as_the_api"].is_string(), "{plan}");
     for f in plan["factors"].as_array().expect("factors") {
         assert_eq!(id(&f["signer"]), author.agent, "{f}");
     }

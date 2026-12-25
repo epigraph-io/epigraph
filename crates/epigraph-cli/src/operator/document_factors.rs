@@ -90,6 +90,7 @@ use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
 use epigraph_db::repos::ingest_written::{ingest_written_by_sql, ingest_written_edge_sql};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, FrameRepository, MassFunctionRow};
+use epigraph_engine::belief_modes::{self, BeliefModes};
 use epigraph_engine::belief_profile::BeliefProfile;
 use epigraph_engine::edge_factor::{
     build_edge_bba, edge_intra_locality_factor, edge_source_is_intra, find_binary_frame,
@@ -101,6 +102,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
+
+use crate::belief_mode_check::{check_build_writes_fold, fetch_server_modes, resolve_api_base};
 
 /// The report's and the manifest's `operation`.
 pub const OPERATION: &str = "wire-document-factors";
@@ -395,9 +398,45 @@ fn count_by<K: Ord>(keys: impl Iterator<Item = K>) -> BTreeMap<K, u64> {
     out
 }
 
+/// The belief modes a plan was computed under. Its beliefs hold for a run under
+/// the same ones.
+#[derive(Debug, Clone, Serialize)]
+pub struct Modes {
+    pub this_process: BeliefModes,
+    /// Why these are not known to be the API server's, and the build's own.
+    pub not_as_the_api: Option<String>,
+}
+
+impl Modes {
+    /// This process's modes, compared with the API's (`EPIGRAPH_API`).
+    pub async fn read(bin: &str) -> Self {
+        let ours = belief_modes::current();
+        let api = resolve_api_base(
+            std::env::var("EPIGRAPH_API").ok(),
+            std::env::var("EPIGRAPH_API_URL").ok(),
+        );
+        let not_as_the_api = match fetch_server_modes(&reqwest::Client::new(), &api).await {
+            Err(why) => Some(format!("the API's could not be read: {why}")),
+            Ok(theirs) => {
+                let skew: Vec<String> = ours.skew(&theirs).iter().map(|s| s.to_string()).collect();
+                if skew.is_empty() {
+                    check_build_writes_fold(bin, ours).err()
+                } else {
+                    Some(format!("they differ from the API's: {}", skew.join("; ")))
+                }
+            }
+        };
+        Self {
+            this_process: *ours,
+            not_as_the_api,
+        }
+    }
+}
+
 /// The run's options.
 #[derive(Debug, Clone)]
 pub struct Options {
+    pub modes: Modes,
     pub apply: bool,
     /// Under `--apply`, the dry run's count of factors to store.
     pub confirm_edges: Option<u64>,
@@ -1337,13 +1376,14 @@ pub fn counts(p: &Plan) -> Value {
 
 /// The machine-readable report.
 #[must_use]
-pub fn report(p: &Plan, session_user: &str, read_only: bool) -> Value {
+pub fn report(p: &Plan, modes: &Modes, session_user: &str, read_only: bool) -> Value {
     json!({
         "operation": OPERATION,
         "version": VERSION,
         "created_at": Utc::now().to_rfc3339(),
         "session_user": session_user,
         "session_default_read_only": read_only,
+        "belief_modes": modes,
         "counts": counts(p),
         "factors": p.wires.iter().enumerate().map(|(n, w)| json!({
             "order": n,
@@ -1492,10 +1532,19 @@ pub async fn dry_run(
     for line in describe(&p) {
         writeln!(out, "{line}")?;
     }
+    match &o.modes.not_as_the_api {
+        None => writeln!(out, "belief modes: the API server's")?,
+        Some(why) => writeln!(
+            out,
+            "belief modes: NOT KNOWN to be the API server's, so the beliefs above hold only for \
+             this process's own ({}): {why}",
+            o.modes.this_process.summary()
+        )?,
+    }
     if let Some(path) = &o.out {
         let mut file =
             super::create_private(path).with_context(|| format!("creating {}", path.display()))?;
-        serde_json::to_writer_pretty(&mut file, &report(&p, session_user, read_only))?;
+        serde_json::to_writer_pretty(&mut file, &report(&p, &o.modes, session_user, read_only))?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         writeln!(out, "plan: {}", path.display())?;

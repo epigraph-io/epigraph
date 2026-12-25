@@ -4022,6 +4022,10 @@ of `epigraph_maintenance`; no superuser, no `BYPASSRLS`) in
 PGOPTIONS='-c default_transaction_read_only=on' epigraph-operator wire-document-factors --out <new file>
 ```
 
+Set `EPIGRAPH_API` and the server's belief settings as for the applied run. The
+summary's `belief modes:` line says whether they are the server's; do not
+approve a plan where they are not, because its beliefs would differ.
+
 It prints the counts and writes the whole plan as JSON to `--out` (mode 0600):
 every factor with its signer and the target's belief after it, every claim
 whose belief moves (before and after, largest change first), and every edge it
