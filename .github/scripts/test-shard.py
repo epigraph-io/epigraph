@@ -80,7 +80,9 @@ other gated job (`test-extra`, `lint-features`, the NON_LIGHT_JOBS, and the
 ci.yml jobs that read the plan's `mode` output). The diff is not consulted, so a migration or a
 `.github/` change on such a head is still light. These PRs reach `main` only
 through a staging PR (FULL_BRANCHES), whose full run is the authoritative
-one. The FULL_LABEL label still runs every shard on a light head. `check`
+one: ci.yml names a light run's gate `test (light plan)`, not `test`, so a
+light run never satisfies the required check. The FULL_LABEL label still runs
+every shard on a light head. `check`
 fails if a LIGHT_TARGETS entry is not a test target of its package.
 """
 
@@ -327,8 +329,9 @@ EXTRA_JOBS = {
 # tests/, services/ and migrations/ and drive three binaries, so it runs on
 # every full and affected plan (as it did while advisory) and is off only
 # where a light plan turns every such job off. Promoted from advisory to a
-# gate once it had been green on main (backlog 4ea6edba).
-NON_LIGHT_JOBS = ("python",)
+# gate once it had been green on main (backlog 4ea6edba). `kanban` runs the
+# tools/kanban suite under the same rule (backlog 360374dc).
+NON_LIGHT_JOBS = ("python", "kanban")
 
 # The runner for the shards when the SHARD_RUNS_ON variable is unset or
 # unusable, and always for a pull request from a fork.
