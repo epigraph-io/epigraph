@@ -38,7 +38,9 @@ fields in its `data`:
 ```
 
 `resolve_challenge` and `withdraw_challenge` have other words for a deadlock,
-and their `data` also names the challenge. `batch_submit_claims` answers per
+and their `data` also names the challenge. A share has words of its own for a
+claim that was joined to it while it ran and that another change holds: they
+open with `VIS04:`, and the code beside them is still `lock_conflict`. `batch_submit_claims` answers per
 entry: a refused entry has `code` and `retryable` beside its `error` and
 `kind`, nothing of that entry was kept, and that entry alone can be sent again.
 
@@ -54,7 +56,13 @@ send the same call again after a short pause, a bounded number of times.
   and every such tool (`crates/epigraph-mcp/src/errors.rs`, `ATTACH_TOOLS`),
   for a deadlock and for a wait that passed the session's `lock_timeout`;
 - the acts that settle a dispute (resolve or withdraw a challenge, resolve a
-  conflict) and those that publish, share or narrow claims, for a deadlock.
+  conflict) and those that publish, share or narrow claims, for a deadlock;
+- a share, preview included, for a late claim that another change holds.
+
+A `VIS04` refusal that says a claim changed owner or visibility meanwhile is
+not one of these: nothing was changed there either, but what the act would do
+may be different now, so it keeps the code `VIS04` and is looked at again
+before it is sent again.
 
 Any other route or tool answers a lost lock conflict as the server fault it is
 to it. The code and the sentences it goes with are defined once, in

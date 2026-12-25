@@ -549,7 +549,7 @@ Share and publicize **preview by default** (MCP and REST alike): the act runs on
   `PUT /api/v1/agents/me/default-group` and (209) `PUT /api/v1/agents/:id/default-group`, with
   the same bodies and the `claims:write` scope, on
   `AppState::write_as`. Refusals map by kind: 400 input, 403 authority, 409 state. An act that
-  lost a deadlock is a 409 with the code `lock_conflict`
+  lost a deadlock, or a share that met a late claim another change holds, is a 409 with the code `lock_conflict`
   (`docs/conventions/lock-conflict-retry.md`): nothing moved, send it again. A claim the
   caller cannot read is 404, exactly as a missing one.
 

@@ -39,6 +39,9 @@ mod fixture;
 #[path = "../../epigraph-db/tests/support/deadlock_fixture.rs"]
 mod deadlock;
 
+#[path = "../../epigraph-db/tests/support/late_claim_fixture.rs"]
+mod late_claim;
+
 mod common;
 use common::*;
 
@@ -2027,4 +2030,55 @@ async fn a_share_that_lost_a_deadlock_asks_for_a_retry(pool: PgPool) {
         );
     }
     share().await.expect("the retry shares both");
+}
+
+/// A share that met a claim joined to it while it ran, and held by another
+/// change, is refused with the code of a lost lock conflict, the preview too;
+/// nothing moved, and the retry then goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_that_met_a_busy_late_claim_asks_for_a_retry(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "alice").await;
+    let t = team(&pool, "a team").await;
+    add_member(&pool, t, alice, "admin").await;
+    let v = viewer(&pool, alice).await;
+    let own = token(alice);
+    for dry_run in [true, false] {
+        let pair = late_claim::draft(&pool, alice, home).await;
+        let late = fixture::seed_group_claim(&pool, alice, home, "late").await;
+        let share = || {
+            share_claims_with_team(
+                &s.server,
+                &v,
+                ShareClaimsWithTeamParams {
+                    claim_ids: vec![pair.1.to_string()],
+                    dry_run: Some(dry_run),
+                    group_id: t.to_string(),
+                    reason: "test".to_string(),
+                    ..Default::default()
+                },
+                Some(&own),
+            )
+        };
+        let err = late_claim::joined_meanwhile(&pool, pair, late, share())
+            .await
+            .expect_err("another change holds the late claim");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_REQUEST, "{err:?}");
+        assert_eq!(
+            err.message,
+            epigraph_core::lock_conflict::SHARE_LATE_CLAIM_RETRY
+        );
+        assert_eq!(
+            err.data,
+            Some(serde_json::json!({
+                "kind": "conflict", "code": "lock_conflict", "retryable": true
+            })),
+            "dry_run {dry_run}"
+        );
+        assert_eq!(
+            tenancy(&pool, "claims", pair.1).await,
+            ("group".to_string(), home)
+        );
+        share().await.expect("the retry goes through");
+    }
 }

@@ -4,14 +4,17 @@
 //! `PostgreSQL` ends one of two transactions that wait for each other, or a
 //! wait that passed the session's `lock_timeout`. When the write it ended was
 //! one transaction, nothing of it was kept and the same call can be sent
-//! again. The caller reads that in one of the two sentences here. A client
+//! again. The caller reads that in one of the sentences here. A client
 //! must not have to read English, and must not take another conflict for this
 //! one, so the machine-readable half of the answer carries
-//! `"code": "lock_conflict"` and `"retryable": true` with either sentence
+//! `"code": "lock_conflict"` and `"retryable": true` with any of them
 //! ([`mark`]): `details` in the REST answer, `data` in the MCP one.
 //!
-//! Both sentences promise that nothing was changed. A path that may have
-//! committed part of its work uses neither, and so never carries the code.
+//! A share answers for itself when a claim that joined it late is busy
+//! ([`SHARE_LATE_CLAIM_RETRY`]): it does not wait for that one.
+//!
+//! Every sentence promises that nothing was changed. A path that may have
+//! committed part of its work uses none, and so never carries the code.
 
 use serde_json::{Map, Value};
 
@@ -29,11 +32,20 @@ pub const LOCK_CONFLICT_RETRY: &str =
     "another change to the same claims was running at the same time, so the database stopped this \
      one; nothing was changed: retry the call";
 
-/// Whether `message` is one of the two sentences of a lost lock conflict,
-/// whole: a longer text that quotes one is another answer.
+/// What migration 479's `epigraph_lock_claims_for_share` raises (`40001`) when
+/// another change holds a claim that was joined to a share after the share
+/// took its locks. The words are the migration's, and must equal them. The
+/// other `VIS04` refusals are not here: there a claim's owner or audience did
+/// change, and the act has to be looked at again.
+pub const SHARE_LATE_CLAIM_RETRY: &str =
+    "VIS04: a claim next to these changed while share_claims_with_team ran; nothing was changed, \
+     retry";
+
+/// Whether `message` is one of the sentences of a lost lock conflict, whole:
+/// a longer text that quotes one is another answer.
 #[must_use]
 pub fn is_answer(message: &str) -> bool {
-    message == LOCK_CONFLICT_RETRY || message == DEADLOCK_RETRY
+    [LOCK_CONFLICT_RETRY, DEADLOCK_RETRY, SHARE_LATE_CLAIM_RETRY].contains(&message)
 }
 
 /// Adds `code` ([`LOCK_CONFLICT_CODE`]) and `retryable: true` to `details`
@@ -52,7 +64,7 @@ mod tests {
 
     #[test]
     fn only_a_lost_lock_conflict_is_marked() {
-        for message in [LOCK_CONFLICT_RETRY, DEADLOCK_RETRY] {
+        for message in [LOCK_CONFLICT_RETRY, DEADLOCK_RETRY, SHARE_LATE_CLAIM_RETRY] {
             let mut details = Map::new();
             details.insert("code".into(), Value::Null);
             mark(message, &mut details);
@@ -64,6 +76,9 @@ mod tests {
         for message in [
             "the claim is not current".to_string(),
             "retry".to_string(),
+            "VIS04: 1 of 2 claim(s) changed owner or visibility while share_claims_with_team ran; \
+             nothing was changed, retry"
+                .to_string(),
             format!("step 2: {LOCK_CONFLICT_RETRY}"),
         ] {
             let mut details = Map::new();
