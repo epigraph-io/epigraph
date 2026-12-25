@@ -134,6 +134,8 @@ async fn detailed_mode_adds_the_extra_counts_beside_the_same_mode_report(pool: P
             "claims",
             "claims_signed",
             "claims_unsigned",
+            "cross_source_last_scan_at",
+            "cross_source_never_scanned",
             "edges",
             "edges_signed",
             "edges_unsigned",
@@ -168,4 +170,105 @@ async fn detailed_mode_adds_the_extra_counts_beside_the_same_mode_report(pool: P
     assert_eq!(count(&after, "claims") - count(&before, "claims"), 2);
     assert_eq!(count(&after, "workflows") - count(&before, "workflows"), 1);
     assert_eq!(count(&after, "embeddings"), count(&before, "embeddings"));
+}
+
+/// The sweep status counts what the sweep can take and has not: a claim
+/// of each kind it never takes (unembedded, superseded, structural) leaves the
+/// count alone, and stamping a claim moves it out of the count and sets the
+/// time. A group-private claim is in neither number for a caller that cannot
+/// read it, and in both for its owner.
+#[sqlx::test(migrations = "../../migrations")]
+async fn detailed_mode_reports_the_cross_source_sweep(pool: PgPool) {
+    async fn sweep(
+        server: &epigraph_mcp::server::EpiGraphMcpFull,
+        viewer: &epigraph_db::visibility::Viewer,
+    ) -> (Option<chrono::DateTime<chrono::Utc>>, i64) {
+        let body = parse(
+            &system_stats(
+                server,
+                viewer,
+                SystemStatsParams {
+                    detailed: Some(true),
+                },
+            )
+            .await
+            .expect("system_stats detailed"),
+        );
+        let at = body["cross_source_last_scan_at"]
+            .as_str()
+            .map(|t| t.parse().expect("an RFC 3339 time"));
+        (at, count(&body, "cross_source_never_scanned"))
+    }
+    async fn embed(pool: &PgPool, id: Uuid) {
+        sqlx::query("UPDATE claims SET embedding = $2::vector WHERE id = $1")
+            .bind(id)
+            .bind(format!("[{}]", vec!["0.5"; 1536].join(",")))
+            .execute(pool)
+            .await
+            .expect("embed");
+    }
+    async fn stamp(pool: &PgPool, id: Uuid, at: &str) {
+        sqlx::query("UPDATE claims SET last_match_scan_at = $2::timestamptz WHERE id = $1")
+            .bind(id)
+            .bind(at)
+            .execute(pool)
+            .await
+            .expect("stamp");
+    }
+
+    let server = build_test_server(pool.clone());
+    let public = viewer_fixture::public_viewer(&pool).await;
+    let (owner, group) = viewer_fixture::seed_agent_with_group(&pool, "sweep-owner").await;
+    let owner_viewer = epigraph_db::visibility::Viewer::resolve(&pool, owner)
+        .await
+        .expect("owner viewer");
+    let (at, base) = sweep(&server, &public).await;
+    assert_eq!(at, None, "calibration: nothing was ever scanned");
+    assert_eq!(sweep(&server, &owner_viewer).await, (None, base));
+
+    // Never taken by the sweep, so never "waiting" for it.
+    let _unembedded = seed_claim(&pool, owner, &[]).await;
+    let superseded = seed_claim(&pool, owner, &[]).await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(superseded)
+        .execute(&pool)
+        .await
+        .expect("supersede");
+    for level in ["0", "1", "\"2\""] {
+        let structural = seed_claim(&pool, owner, &[]).await;
+        embed(&pool, structural).await;
+        sqlx::query(
+            "UPDATE claims SET properties = jsonb_build_object('level', $2::jsonb) WHERE id = $1",
+        )
+        .bind(structural)
+        .bind(level)
+        .execute(&pool)
+        .await
+        .expect("level");
+    }
+    assert_eq!(sweep(&server, &public).await, (None, base));
+
+    let first = seed_claim(&pool, owner, &[]).await;
+    let second = seed_claim(&pool, owner, &[]).await;
+    let private =
+        viewer_fixture::seed_group_claim(&pool, owner, group, "a private claim to sweep").await;
+    for id in [first, second, private] {
+        embed(&pool, id).await;
+    }
+    assert_eq!(sweep(&server, &public).await, (None, base + 2));
+    assert_eq!(sweep(&server, &owner_viewer).await, (None, base + 3));
+
+    let time = |t: &str| Some(t.parse::<chrono::DateTime<chrono::Utc>>().expect("time"));
+    let (early, late, latest) = (
+        "2026-01-02T03:04:05Z",
+        "2026-02-02T03:04:05Z",
+        "2026-03-02T03:04:05Z",
+    );
+    stamp(&pool, first, late).await;
+    stamp(&pool, second, early).await;
+    assert_eq!(sweep(&server, &public).await, (time(late), base));
+    assert_eq!(sweep(&server, &owner_viewer).await, (time(late), base + 1));
+    stamp(&pool, private, latest).await;
+    assert_eq!(sweep(&server, &public).await, (time(late), base));
+    assert_eq!(sweep(&server, &owner_viewer).await, (time(latest), base));
 }
