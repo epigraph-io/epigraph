@@ -3972,6 +3972,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE through migration 414's SECURITY DEFINER `epigraph_add_plan_member`: one public plan `executes` edge, attested at INSERT (the digest and v1 signature computed here, bound by the definer), re-made once over the stored row if the database rewrote a column. The definer re-checks the session principal's live workflow authority and stamps the plan's group; it returns only the row it wrote, so there is no read for a viewer to filter.",
     ),
     (
+        "edge_signature.rs",
+        "insert_plan_claim_link_by_definer_conn",
+        "WRITE through migration 482's SECURITY DEFINER `epigraph_add_plan_claim_link`: one link between two of a plan's own claims, attested at INSERT as above. The definer re-checks the session principal's live workflow authority and stamps the source claim's group; it returns only the row it wrote or the public link already there.",
+    ),
+    (
+        "edge.rs",
+        "create_plan_claim_link_signed_conn",
+        "WRITE PATH. A workflow edit's chain link: the ordinary signed INSERT, or 482's definer where the source claim's group is not the session's. Its one read asks only whether the target is public, to choose between them.",
+    ),
+    (
         "edge.rs",
         "retract_by_id",
         "WRITE. `UPDATE edges SET valid_to = now()` on one edge by primary key, on the caller's \

@@ -2291,10 +2291,17 @@ team, so there the writer's group owns the link, as below. Edges written before
 482 keep the owner they have, and so does a link whose source claim later moves
 to another owner. Batch writers report the refusal instead of failing: a document
 ingest writes everything else and lists the link under `refused_source_links`,
-and a promoted match candidate that is refused stays `pending`. A plan's chain
-edges start at the plan's own claims, so the audited `claims:admin` arm, which
-414 still admits to the `executes` edge, adds a step only to a plan whose claims
-the caller writes for or the world owns; otherwise the act is refused whole.
+and a promoted match candidate that is refused stays `pending`. 
+A workflow edit (`add_step`, a new generation) links the plan's own claims to
+each other, and who may edit a plan is the workflow gate's to say (435: a writer
+of the plan's owner group, or the audited `claims:admin` arm). Where that caller
+does not write for the source claim, the link goes through 482's
+`epigraph_add_plan_claim_link`, as the `executes` edge goes through 414's
+definer: it re-checks the live authority, takes only two claims in force in that
+plan whose source is the plan's own (owned by the plan's group, or a step, phase
+or thesis no other workflow executes), stamps the source claim's group and
+records the act in `security_events` (`workflows.plan_claim_link_write`). No link
+tool or route calls it. Retiring such a link stays its owner's act.
 
 **An edge with a workflow end: its source end's group (413).**
 

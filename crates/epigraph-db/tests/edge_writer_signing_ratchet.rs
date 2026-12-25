@@ -112,6 +112,8 @@ const CALLS: &[&str] = &[
     // twin taking the transport's key.
     "EdgeRepository::create_plan_member_by_definer_signed_conn(",
     "EdgeRepository::create_plan_members_by_definer_signed_conn(",
+    // A plan's own chain link (482): the ordinary signed twin, or its definer.
+    "EdgeRepository::create_plan_claim_link_signed_conn(",
 ];
 
 /// SQL entry points that INSERT an edge with an attestation the CALLER binds
@@ -119,7 +121,10 @@ const CALLS: &[&str] = &[
 /// one is an edge-emitting site, like a raw `INSERT INTO edges`.
 /// Matched as a CALL with bound arguments (`name($1`), so a register or
 /// a grant naming the function's signature is not a site.
-const DEFINER_EDGE_WRITERS: &[&str] = &["epigraph_add_plan_member($1"];
+const DEFINER_EDGE_WRITERS: &[&str] = &[
+    "epigraph_add_plan_member($1",
+    "epigraph_add_plan_claim_link($1",
+];
 
 /// The after-the-fact signing call: one way a [`Signed`] writer attests.
 const SIGN_CALL: &str = "sign_created_edge_conn";
@@ -384,6 +389,14 @@ const DB_REGISTER: &[DbSite] = &[
         count: 1,
         status: CallerAttested,
     },
+    // A workflow edit's link between two of a plan's own claims, attested by
+    // its caller (`edge_signature::insert_plan_claim_link_by_definer_conn`).
+    DbSite {
+        migration: "482_public_claim_links_source_owned.sql",
+        function: "epigraph_add_plan_claim_link",
+        count: 1,
+        status: CallerAttested,
+    },
 ];
 
 /// The inventory (backlog `dae795f8` step 1), measured.
@@ -626,6 +639,13 @@ const REGISTER: &[Site] = &[
     site(
         "crates/epigraph-db/src/repos/edge_signature.rs",
         "insert_plan_members_by_definer_conn",
+        1,
+        Signed,
+    ),
+    // The same for a plan's own chain link (482's definer).
+    site(
+        "crates/epigraph-db/src/repos/edge_signature.rs",
+        "insert_plan_claim_link_by_definer_conn",
         1,
         Signed,
     ),

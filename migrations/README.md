@@ -7901,11 +7901,17 @@ the commit that closes it. No block is open.
   md5-guarded, are re-stated to read it. NEW BEFORE INSERT trigger `edges_tenancy_source_claim_guard`
   (SECURITY INVOKER): a session that does not write for the source claim's group is refused `LNK01`
   (42501), and nothing is written; an agent whose human operator writes the team is admitted, by 392's
-  INSERT policy, but only a writer of the team patches or retires the link. Unchanged: a world-owned source claim (the writer's group, as 120),
+  INSERT policy, but only a writer of the team patches or retires the link. NEW SECURITY DEFINER
+  `epigraph_add_plan_claim_link`: a workflow edit's link out of a plan claim its caller does not write
+  for. It re-checks 435's edit authority (`WFO07`), takes only two public claims in force in that plan
+  (`WFO08`) whose source is the plan's own (else `LNK01`), stamps the source claim's group and writes
+  one `workflows.plan_claim_link_write` audit row. Unchanged: a world-owned source claim (the writer's
+  group, as 120), who may edit a workflow, that only a link's owner retires it,
   every edge with an evidence, synthesis or workflow end, `epigraph_edge_source_owned`, `writer_group_id`,
   and every visibility. **No backfill**: no row is rewritten. Pinned by
-  `epigraph-db/tests/claim_link_source_owned_482.rs`. **Deploy order:** migrate, then the binary: a 482
-  binary's privatization apply and revert call the new function (`42883` without it); an older binary on
+  `epigraph-db/tests/claim_link_source_owned_482.rs` and `workflow_plan_claim_link_482.rs`. **Deploy
+  order:** migrate, then the binary: a 482 binary's privatization apply and revert, and some workflow
+  edits, call the new functions (`42883` without them); an older binary on
   a 482 database answers `LNK01` without its class and fails a whole document ingest that meets it.
   Undo: `docs/runbooks/482-undo.sql`, after rolling the binaries back and BEFORE `455-undo.sql` and
   `413-undo.sql`, which refuse (55000) while 482 stands. **Validated on throwaway databases only.**

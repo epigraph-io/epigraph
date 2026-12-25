@@ -1014,6 +1014,92 @@ impl EdgeRepository {
         Ok(result)
     }
 
+    /// One link a workflow edit writes between two claims of plan `workflow_id`
+    /// (`decomposes_to`, `step_follows`, `phase_follows`, or a cross-reference
+    /// of a workflow extraction): the ordinary INSERT on the caller's stamp
+    /// wherever row security admits it. Where it would refuse with `LNK01`
+    /// (both claims public, the source owned by a team or person this session
+    /// does not write for, migration 482), the link goes through 482's SECURITY
+    /// DEFINER `epigraph_add_plan_claim_link`, which re-checks the session
+    /// principal's live workflow authority (a writer of the plan's owner
+    /// group, or, with `admin`, the audited `claims:admin` arm) and that the
+    /// source is the plan's own claim, and stamps the source claim's group.
+    ///
+    /// For the workflow tools' own plan edits only, after the workflow gate and
+    /// after both ends' `executes` edges are written. Never for a link tool,
+    /// whose `LNK01` stands.
+    ///
+    /// The dedup is [`Self::create_if_not_exists_signed_conn`]'s, or with
+    /// `any_state` [`Self::create_if_absent_including_retracted_signed_conn`]'s.
+    /// Returns the row and whether it was written.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` carrying the definer's refusal (`WFO07`: no live
+    /// workflow authority; `LNK01`: the source is not the plan's own claim;
+    /// `WFO08`: an end outside the plan; `WFO01` / `WFO09` / `AGS01`), nothing
+    /// written; otherwise as [`Self::create_signed_conn`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_plan_claim_link_signed_conn(
+        conn: &mut sqlx::PgConnection,
+        key: Option<EdgeSigningKey<'_>>,
+        workflow_id: Uuid,
+        source_id: Uuid,
+        target_id: Uuid,
+        relationship: &str,
+        properties: serde_json::Value,
+        admin: Option<crate::repos::edge_signature::PlanMemberAdminAct>,
+        any_state: bool,
+    ) -> Result<(EdgeRow, bool), DbError> {
+        let refused = !Self::link_sources_not_written(&mut *conn, &[source_id])
+            .await?
+            .is_empty()
+            // VISIBILITY-EXEMPT: the write path's own test of the target's
+            // visibility; a link to a private claim is that claim's group's.
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND visibility = 'public')",
+            )
+            .bind(target_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        if refused {
+            return crate::repos::edge_signature::insert_plan_claim_link_by_definer_conn(
+                conn,
+                key,
+                workflow_id,
+                new_attestation(
+                    source_id,
+                    "claim",
+                    target_id,
+                    "claim",
+                    relationship,
+                    properties,
+                    None,
+                ),
+                admin,
+                any_state,
+            )
+            .await;
+        }
+        Self::create_if_absent_conn(
+            conn,
+            key,
+            if any_state {
+                DedupProbe::AnyState
+            } else {
+                DedupProbe::InForce
+            },
+            source_id,
+            "claim",
+            target_id,
+            "claim",
+            relationship,
+            Some(properties),
+            None,
+            None,
+        )
+        .await
+    }
+
     /// [`Self::create_if_absent_including_retracted_conn`] on a pool.
     ///
     /// # Errors

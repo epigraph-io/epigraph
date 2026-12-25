@@ -2321,6 +2321,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // exists for, and its audit row is attributed to the principal (admitted
     // either way). The owner is load-bearing.
     ("epigraph_add_plan_member", 414),
+    // 482, a workflow edit's link out of a plan claim another group owns.
+    // Fails CLOSED under a non-member owner as 414's does: its INSERT of an
+    // edge owned by the source claim's group is refused by `edges_tenancy`'s
+    // WITH CHECK for exactly the callers it exists for. The owner is
+    // load-bearing.
+    ("epigraph_add_plan_claim_link", 482),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history
     // listing. It reads the FORCEd `agent_prompt_snapshots` and
@@ -4860,6 +4866,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "epigraph_add_plan_member",
         "public.epigraph_add_plan_member(uuid, uuid[], jsonb[], uuid[], \
          timestamp with time zone[], bytea[], bytea[], uuid, uuid, uuid, boolean)",
+        true,
+    ),
+    // 482: the same callers, for a link out of a plan claim they do not write
+    // for; without the grant every such workflow edit is 42501.
+    (
+        "epigraph_add_plan_claim_link",
+        "public.epigraph_add_plan_claim_link(uuid, uuid, uuid, text, jsonb, uuid, \
+         timestamp with time zone, bytea, bytea, uuid, uuid, uuid, boolean)",
         true,
     ),
     // 255: setting a paper's licence is a maintenance act; an app grant

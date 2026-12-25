@@ -655,6 +655,7 @@ struct Catalog {
     rule: bool,
     guard: bool,
     guard_trigger: bool,
+    plan_link: bool,
 }
 
 async fn catalog(pool: &PgPool) -> Catalog {
@@ -676,7 +677,9 @@ async fn catalog(pool: &PgPool) -> Catalog {
                     IS NOT NULL AS guard, \
                 EXISTS (SELECT 1 FROM pg_trigger \
                          WHERE tgrelid = 'public.edges'::regclass \
-                           AND tgname = 'edges_tenancy_source_claim_guard') AS guard_trigger",
+                           AND tgname = 'edges_tenancy_source_claim_guard') AS guard_trigger, \
+                EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'epigraph_add_plan_claim_link') \
+                    AS plan_link",
     )
     .fetch_one(pool)
     .await
@@ -690,7 +693,7 @@ fn undo_sql() -> String {
     .expect("the 482 undo runbook")
 }
 
-/// 482 changes two bodies and nothing else about those functions; its undo,
+/// 482 re-states two bodies and nothing else about those functions; its undo,
 /// run twice, returns the catalog below it, and the link is its writer's again.
 #[sqlx::test(migrations = false)]
 async fn the_482_undo_restores_413s_and_455s_functions(pool: PgPool) {
@@ -701,7 +704,7 @@ async fn the_482_undo_restores_413s_and_455s_functions(pool: PgPool) {
         (BODY_413_MD5, BODY_455_MD5),
         "CALIBRATION: 413's and 455's bodies below 482"
     );
-    assert!(!before.rule && !before.guard && !before.guard_trigger);
+    assert!(!before.rule && !before.guard && !before.guard_trigger && !before.plan_link);
 
     migrate(&pool, &up_to(MIGRATION_482)).await;
     let at = catalog(&pool).await;
@@ -711,7 +714,7 @@ async fn the_482_undo_restores_413s_and_455s_functions(pool: PgPool) {
         at.attributes, before.attributes,
         "search path, security, owner and ACL are kept"
     );
-    assert!(at.rule && at.guard && at.guard_trigger);
+    assert!(at.rule && at.guard && at.guard_trigger && at.plan_link);
 
     let undo = undo_sql();
     for run in 1..=2 {
@@ -787,11 +790,11 @@ async fn migration_482_refuses_over_a_body_that_is_not_413s(pool: PgPool) {
     assert_eq!(applied, None, "482 is not recorded as applied");
 }
 
-/// The rule is stated once: exactly the write-time stamp and publicize call
-/// it, and 413's predicate still does not cover a claim -> claim edge, so
+/// The rule is stated once: exactly the write-time stamp, publicize and the
+/// plan link definer (`workflow_plan_claim_link_482.rs`) call it, and 413's predicate still does not cover a claim -> claim edge, so
 /// `reown-workflow-edges` selects what it did.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_rule_is_read_by_the_stamp_and_publicize_only(pool: PgPool) {
+async fn the_rule_is_read_by_the_stamp_publicize_and_the_plan_link_only(pool: PgPool) {
     let callers: Vec<String> = sqlx::query_scalar(
         "SELECT p.proname::text FROM pg_proc p \
            JOIN pg_namespace n ON n.oid = p.pronamespace \
@@ -803,7 +806,11 @@ async fn the_rule_is_read_by_the_stamp_and_publicize_only(pool: PgPool) {
     .expect("read pg_proc");
     assert_eq!(
         callers,
-        ["epigraph_edges_tenancy", "epigraph_publicize_claims"]
+        [
+            "epigraph_add_plan_claim_link",
+            "epigraph_edges_tenancy",
+            "epigraph_publicize_claims"
+        ]
     );
     let covered: bool =
         sqlx::query_scalar("SELECT public.epigraph_edge_source_owned('claim', 'claim')")

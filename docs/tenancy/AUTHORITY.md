@@ -19,7 +19,7 @@ privileged role's reach comes from policy ARMS (section 3), not an attribute.
 |---|---|
 | the migrating login (`<migrator>`) | Provisioned by the deployment, not by a migration. Owns most tables and the invoker helpers. |
 | `epigraph_app` | The application DSN (`epigraph-api`, `epigraph-mcp`). Meets every policy, including the elevation arms (section 6). |
-| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 381 of the 387 SECURITY DEFINER functions. |
+| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 382 of the 388 SECURITY DEFINER functions. |
 | `epigraph_seed` | Test and seeding harnesses only. An explicit member (a superuser alone does not count, migration 216) may insert an undeclared row, which the require-tenancy triggers then stamp into the seed group instead of refusing; `epigraph_session_is_seed()` is the check. |
 | `epigraph_identity_attestor` | The host's agent-identity registrar (161). Its one privilege is EXECUTE on `epigraph_register_agent_identity`. |
 | `epigraph_bba_guard_owner` | Owns only `epigraph_mf_guard_grant`, `epigraph_mf_guard_consume` and `epigraph_mf_purge_granted` (251), so no maintenance login can forge the retracted-BBA purge ledger. |
@@ -125,7 +125,7 @@ A claim INSERT passes every one of these; none widens another.
 `epigraph_candidate_state_guard` (417): a stamped principal decides a candidate once (`CND04`).
 Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end (413) or
 claim -> claim (482, `LNK01`) edge is its SOURCE end's group's, an evidence-end one its writer's. 435:
-`epigraph_add_plan_member` needs an owner-group writer, `epigraph_retire_plan_members` an admin.
+`epigraph_add_plan_member` (482: `_plan_claim_link`) needs an owner-group writer, `epigraph_retire_plan_members` an admin.
 
 ## 6. Instance admin, the custodian role, and elevation
 

@@ -4,12 +4,14 @@
 -- (superuser) DSN.
 --
 -- READ FIRST: roll the binaries back to a build before 482 FIRST. A 482 binary
--- applies and reverts a privatization plan through the function this drops.
+-- applies and reverts a privatization plan, and writes some of a workflow
+-- edit's links, through functions this drops.
 --
 -- WHAT IT DOES: re-states 413's `epigraph_edges_tenancy` and 455's
 -- `epigraph_publicize_claims`, byte for byte (CREATE OR REPLACE keeps owner and
--- ACL), then drops the `LNK01` guard (trigger and function) and
--- `epigraph_edge_claim_source_owner`, which nothing else names then.
+-- ACL), then drops the `LNK01` guard (trigger and function),
+-- `epigraph_add_plan_claim_link` and `epigraph_edge_claim_source_owner`, which
+-- nothing else names then.
 --
 -- GUARD: it refuses (55000, nothing changed) unless both bodies are 482's, or
 -- both already 413's / 455's (then the re-statements are no-ops), so it never
@@ -48,6 +50,8 @@ END $$;
 
 DROP TRIGGER IF EXISTS edges_tenancy_source_claim_guard ON public.edges;
 DROP FUNCTION IF EXISTS public.epigraph_edges_source_claim_guard();
+DROP FUNCTION IF EXISTS public.epigraph_add_plan_claim_link(
+    uuid, uuid, uuid, text, jsonb, uuid, timestamptz, bytea, bytea, uuid, uuid, uuid, boolean);
 
 -- 413's body, byte for byte, on 447's search path.
 CREATE OR REPLACE FUNCTION public.epigraph_edges_tenancy() RETURNS trigger
