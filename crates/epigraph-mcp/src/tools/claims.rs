@@ -310,6 +310,53 @@ pub(crate) async fn submit_claim_response(
     finish_submission(server, viewer, sub, written, "submit_claim").await
 }
 
+/// `stage_candidate_claim`: [`submit_claim_response`]'s write with the claim
+/// stored as a candidate (migration 417, backlog d24e7189). It never adds to
+/// an existing claim: a near-duplicate or a repeat of the author's own claim
+/// is refused and nothing is written.
+pub(crate) async fn stage_claim_response(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: SubmitClaimParams,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<SubmitClaimResponse, McpError> {
+    const TOOL: &str = "stage_candidate_claim";
+    let already_there = |id: Uuid| {
+        invalid_params(format!(
+            "claim {id} already says this, so nothing was staged. Use update_with_evidence to \
+             add evidence to it, or change the content."
+        ))
+    };
+    let sub = match prepare_submission(server, viewer, params, auth).await? {
+        PreparedSubmission::NearDuplicate { existing_id, .. } => {
+            return Err(already_there(existing_id));
+        }
+        PreparedSubmission::Fresh(sub) => *sub,
+    };
+    let mut tx = crate::claim_helper::begin_author_stamped_tx_for(
+        server,
+        sub.author,
+        TOOL,
+        sub.tenancy.operator_grant.as_ref(),
+    )
+    .await?;
+    let granted =
+        crate::claim_helper::write_viewer(server, viewer, sub.author.agent_id(), &sub.tenancy)
+            .await?;
+    let viewer = granted.as_ref().unwrap_or(viewer);
+    let mut write = sub.to_write();
+    write.staged = true;
+    let written = write_submission(&mut tx, server, viewer, &write, TOOL)
+        .await
+        .map_err(write_submission_error)?;
+    if !written.was_created {
+        // Dropped, not committed: the existing claim is left as it is.
+        return Err(already_there(written.claim.id.as_uuid()));
+    }
+    tx.commit().await.map_err(internal_error)?;
+    finish_submission(server, viewer, sub, written, TOOL).await
+}
+
 /// The novelty gate matched `existing_id`: attach this submission's evidence
 /// to it as corroboration (`novelty_gate::corroborate`, backlog 4f4c6175) and
 /// answer with the existing claim, or, when the caller may not attach there
@@ -551,6 +598,7 @@ impl Submission {
             source_url: self.params.source_url.as_deref(),
             tenancy: &self.tenancy,
             gate: self.gate.properties(),
+            staged: false,
         }
     }
 }

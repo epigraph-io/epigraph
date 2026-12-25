@@ -471,6 +471,7 @@ pub async fn create_claim_idempotent(
         edge_key,
         decl,
         None,
+        false,
     )
     .await
 }
@@ -481,6 +482,9 @@ pub async fn create_claim_idempotent(
 /// backlog c9e81bb0), so `memory_health_stats` can aggregate the write path's
 /// classifications without a table of its own. `None` writes the edge as
 /// [`create_claim_idempotent`] does.
+///
+/// `staged` stores a claim this inserts as a candidate (migration 417, backlog
+/// d24e7189); its verb-edge is not one. An existing claim keeps its state.
 ///
 /// # Errors
 /// As [`create_claim_idempotent`].
@@ -494,6 +498,7 @@ pub async fn create_claim_idempotent_gated(
     edge_key: Option<EdgeSigningKey<'_>>,
     decl: epigraph_core::TenancyDecl,
     gate: Option<serde_json::Map<String, serde_json::Value>>,
+    staged: bool,
 ) -> Result<(Claim, bool), ServiceError> {
     // Tenancy declaration. Every MCP writer that reaches this helper
     // (`submit_claim`, `memorize`, `batch_submit_claims`) resolves it from the
@@ -508,10 +513,20 @@ pub async fn create_claim_idempotent_gated(
     // is `claim.agent_id`, the signer is `signer_agent_id`, and since D1 they
     // differ for every authenticated caller. `verify_claim` checks the stored
     // signature against the signer's key. `None` stores no signature, as before.
+    if staged {
+        epigraph_db::CandidateStateRepository::arm_candidate_writes(&mut *conn)
+            .await
+            .map_err(internal_error)?;
+    }
     let (claim, was_created) =
         ClaimRepository::create_or_get_signed(&mut *conn, viewer, claim, decl, signer_agent_id)
             .await
             .map_err(internal_error)?;
+    if staged {
+        epigraph_db::CandidateStateRepository::disarm_candidate_writes(&mut *conn)
+            .await
+            .map_err(internal_error)?;
+    }
 
     let mut properties = json!({"tool": tool_name, "was_created": was_created});
     if let (Some(gate), Some(props)) = (gate, properties.as_object_mut()) {
@@ -699,6 +714,8 @@ pub struct Submission<'a> {
     /// How the front end's write path classified this submission: the
     /// properties recorded on its verb-edge (backlog c9e81bb0).
     pub gate: serde_json::Map<String, serde_json::Value>,
+    /// Store the claim as a candidate for review (backlog d24e7189).
+    pub staged: bool,
 }
 
 /// What [`write_submission`] wrote.
@@ -838,6 +855,7 @@ pub async fn write_submission(
         Some(edge_key),
         sub.tenancy.decl,
         Some(sub.gate.clone()),
+        sub.staged,
     )
     .await?;
     let claim_uuid = claim.id.as_uuid();

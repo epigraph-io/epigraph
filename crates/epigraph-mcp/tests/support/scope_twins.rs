@@ -121,6 +121,7 @@ pub const TWINS: &[Twin] = &[
     same("list_challenges", "GET /api/v1/claims/:id/challenges", Http::SignedIn),
     same("list_events", "GET /api/v1/events", Http::SignedIn),
     same("list_frames", "GET /api/v1/frames", Http::SignedIn),
+    same("list_candidates", "GET /api/v1/candidates", READ),
     same("list_match_candidates", "GET /api/v1/match_candidates", READ),
     same("list_mcp_tools", "GET /api/v1/mcp/tools", Http::SignedIn),
     same("list_perspectives", "GET /api/v1/perspectives", Http::SignedIn),
@@ -147,6 +148,8 @@ pub const TWINS: &[Twin] = &[
     same("countersign_authorship", "POST /api/v1/papers/:id/authors/countersign", WRITE),
     same("create_frame", "POST /api/v1/frames", WRITE),
     same("create_perspective", "POST /api/v1/perspectives", WRITE),
+    same("decide_candidate_claims", "POST /api/v1/candidates/claims/decide", WRITE),
+    same("stage_candidate_claim", "POST /api/v1/candidates/claims", WRITE),
     same("decide_match_candidate", "POST /api/v1/match_candidates/:id/decide", Http::ForAct("claims:write", &["claims:admin"])),
     same("delete_step", "POST /api/v1/workflows/steps/delete", WRITE),
     same("deprecate_workflow", "DELETE /api/v1/workflows/:id", WRITE),
@@ -179,6 +182,8 @@ pub const TWINS: &[Twin] = &[
         "claims:write",
         "a pair of workflows: changing a workflow asks for claims:write, as add_step does",
     ),
+    same("decide_candidate_edges", "POST /api/v1/candidates/edges/decide", EDGES),
+    same("stage_candidate_edge", "POST /api/v1/candidates/edges", EDGES),
     same("link_epistemic", "POST /api/v1/edges", EDGES),
     // `asserts` (agent -> claim) is not a relationship of the hierarchical
     // route; `POST /api/v1/edges` writes it, for `edges:write` too.

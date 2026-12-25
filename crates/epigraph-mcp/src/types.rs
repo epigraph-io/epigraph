@@ -4177,6 +4177,32 @@ pub struct DecideMatchCandidateParams {
     pub verdict: String,
 }
 
+/// Params for `list_candidates` (backlog d24e7189).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListCandidatesParams {
+    #[schemars(description = "Optional: 'claim' or 'edge' to list one kind; both when omitted")]
+    pub kind: Option<String>,
+    #[schemars(description = "Rows per page (default 50, clamped to 1..=500)")]
+    pub limit: Option<i64>,
+    #[schemars(description = "The next_cursor of the page before, to read the next one")]
+    pub after: Option<String>,
+}
+
+/// Params for `decide_candidate_claims` and `decide_candidate_edges`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecideCandidatesParams {
+    #[schemars(
+        description = "1 to 500 candidate UUIDs of this tool's kind, from list_candidates. A repeated id counts once."
+    )]
+    pub ids: Vec<String>,
+    #[schemars(description = "'commit' or 'reject', applied to every id")]
+    pub decision: String,
+    #[schemars(
+        description = "Why, up to 2000 characters, stored with each row. Required to reject; optional to commit."
+    )]
+    pub reason: Option<String>,
+}
+
 /// Params for `retire_match_candidate`.
 ///
 /// Deliberately a SEPARATE tool from `decide_match_candidate` rather than a third

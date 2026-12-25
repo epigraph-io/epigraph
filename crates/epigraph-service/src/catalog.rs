@@ -98,6 +98,7 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("list_challenges", "claims:read"),
     ("list_events", "claims:read"),
     ("list_frames", "claims:read"),
+    ("list_candidates", "claims:read"),
     ("list_match_candidates", "claims:read"),
     // The caller's own intake reports (migration 207).
     ("list_my_bug_reports", "claims:read"),
@@ -169,6 +170,7 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("withdraw_challenge", "claims:write"),
     ("create_frame", "claims:write"),
     ("create_perspective", "claims:write"),
+    ("decide_candidate_claims", "claims:write"),
     ("decide_match_candidate", "claims:write"),
     ("delete_step", "claims:write"),
     ("deprecate_workflow", "claims:write"),
@@ -193,6 +195,7 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // reported with is a `report_hierarchical_outcome` write.
     ("start_workflow_run", "claims:write"),
     ("store_workflow", "claims:write"),
+    ("stage_candidate_claim", "claims:write"),
     ("submit_claim", "claims:write"),
     // Migration 207's write-only intake: the caller files into a group it
     // need not belong to, through the definer, and reads nothing back.
@@ -262,6 +265,7 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // link_hierarchical ask for `claims:write` as well when an end is a
     // workflow (`epigraph-mcp` `workflow_authority::require_workflow_edge_scope`).
     ("batch_link_epistemic", "edges:write"),
+    ("decide_candidate_edges", "edges:write"),
     ("link_alternative", "edges:write"),
     ("link_epistemic", "edges:write"),
     ("link_hierarchical", "edges:write"),
@@ -269,6 +273,7 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // merges properties, leaving the row and its audit trail intact. Its
     // sibling `delete_edge` is admin-gated below.
     ("patch_edge", "edges:write"),
+    ("stage_candidate_edge", "edges:write"),
     // ─── evidence:write ────────────────────────────────────────────────
     // The tools that write or withdraw belief evidence (backlog c2dbcf27).
     //

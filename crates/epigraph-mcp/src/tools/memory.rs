@@ -266,6 +266,7 @@ pub async fn memorize(
         Some(server.edge_signing_key().await?),
         tenancy.decl,
         Some(gate.properties()),
+        false,
     )
     .await
     .map_err(from_service)?;
