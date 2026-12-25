@@ -383,8 +383,11 @@ fn note_lock_conflict(mut e: McpError) -> McpError {
 
 /// The tools that attach a row to a claim (evidence, a reasoning trace, a
 /// challenge, a frame membership or a BBA) and answer a failed attach as their
-/// own failure. Each writes everything it reports on ONE transaction, so a
-/// lock conflict that ends the call left nothing behind.
+/// own failure. Each writes everything it answers a failure for on ONE
+/// transaction, so a lock conflict that ends the call left nothing behind.
+/// (`ingest_document` and `ingest_document_inline` wire belief best-effort
+/// after that commit: a failure there never ends the call, and the atoms left
+/// without a BBA are counted in the answer's `claims_missing_bba`.)
 /// `batch_submit_claims` does so per entry, and answers per entry: a refused
 /// entry left nothing, and the entries that landed are reported beside it.
 ///
