@@ -1,4 +1,4 @@
-//! Migration 443's `epigraph_revoke_claim_signature` (backlog 02962931), the
+//! Migration 498's `epigraph_revoke_claim_signature` (backlog 02962931), the
 //! arms the HTTP suite (`epigraph-api/tests/revoke_signature_app_role.rs`)
 //! cannot reach: a session with no principal, the concurrent interleavings, and
 //! the undo. The elevated session is `revoke_claim_signature_elevated.rs`'s.
@@ -239,7 +239,7 @@ async fn a_revocation_racing_a_re_sign_judges_the_new_signature(pool: PgPool) {
     }
 }
 
-/// The undo, run twice, drops the function and keeps the records; 443
+/// The undo, run twice, drops the function and keeps the records; 498
 /// re-applies.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_443_undo_drops_only_the_function(pool: PgPool) {
@@ -249,7 +249,7 @@ async fn the_443_undo_drops_only_the_function(pool: PgPool) {
         "revoked"
     );
     for _ in 0..2 {
-        sqlx::raw_sql(include_str!("../../../docs/runbooks/443-undo.sql"))
+        sqlx::raw_sql(include_str!("../../../docs/runbooks/498-undo.sql"))
             .execute(&pool)
             .await
             .expect("the undo");
@@ -259,11 +259,11 @@ async fn the_443_undo_drops_only_the_function(pool: PgPool) {
     assert_eq!(outcome(&pool, claim).await, (false, 1), "the record stays");
     let mut tx = pool.begin().await.expect("begin");
     sqlx::raw_sql(include_str!(
-        "../../../migrations/443_revoke_claim_signature.sql"
+        "../../../migrations/498_revoke_claim_signature.sql"
     ))
     .execute(&mut *tx)
     .await
-    .expect("443 re-applies");
+    .expect("498 re-applies");
     tx.commit().await.expect("commit");
     assert_eq!(
         revoke(pool.clone(), Some(revoker), client, claim).await,

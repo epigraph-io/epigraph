@@ -5544,9 +5544,9 @@ impl PrivatizationRepository {
         //   * `previous_signature = ce.pre_seal_signature`: the ORIGINAL was
         //     revoked by a revoke that read the row before the seal replaced
         //     it and nulled it after, leaving the revoked bytes in the stash.
-        //     A revoke through migration 443 locks the row before it reads it
+        //     A revoke through migration 498 locks the row before it reads it
         //     and cannot interleave so; this arm covers rows recorded by the
-        //     revoke route before 443, whose SELECT took no lock.
+        //     revoke route before 498, whose SELECT took no lock.
         //
         // Neither arm reads a clock: a revoke's `revoked_at` is its own
         // transaction's start, which can precede the seal's.

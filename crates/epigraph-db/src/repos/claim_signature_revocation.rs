@@ -1,4 +1,4 @@
-//! Revoking a claim's signature: the one caller of migration 443's
+//! Revoking a claim's signature: the one caller of migration 498's
 //! `epigraph_revoke_claim_signature` (backlog 02962931).
 //!
 //! The act is the `claims:revoke-signature` scope's, not claim control: the

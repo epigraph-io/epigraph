@@ -7893,7 +7893,7 @@ the commit that closes it. No block is open.
   (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
-- **443**: `revoke_claim_signature` (backlog 02962931).
+- **498**: `revoke_claim_signature` (backlog 02962931).
   `POST /api/v1/claims/:id/revoke-signature` cleared the signature on an unstamped application
   transaction, which `claims_tenancy` refuses, so on the application role it revoked nothing. Adds
   `epigraph_revoke_claim_signature(client, jti, claim, reason, superseded_by, expected_prefix)`,
@@ -7908,10 +7908,10 @@ the commit that closes it. No block is open.
   principal is a session setting, as for every rule keyed on it. No table, policy or existing
   function changes. Pinned by `epigraph-api/tests/revoke_signature_app_role.rs`,
   `epigraph-db/tests/revoke_claim_signature_443.rs`, `revoke_claim_signature_elevated.rs` and
-  `schema_contract.rs::migration_443_revoke_signature_definer_is_owned_and_granted`. Undo:
-  `docs/runbooks/443-undo.sql` (roll the binary back FIRST). **Deploy order:** migrate, then the
-  binary; the binary on a database below 443 fails each revocation (42883), nothing written.
-  **The scope must be granted explicitly.** 443 grants it to no one: a caller revokes only when its
+  `schema_contract.rs::migration_498_revoke_signature_definer_is_owned_and_granted`. Undo:
+  `docs/runbooks/498-undo.sql` (roll the binary back FIRST). **Deploy order:** migrate, then the
+  binary; the binary on a database below 498 fails each revocation (42883), nothing written.
+  **The scope must be granted explicitly.** 498 grants it to no one: a caller revokes only when its
   client record's `granted_scopes` hold `claims:revoke-signature`. 014 was a one-time backfill of the
   human clients of its day, and it may not have taken effect on a given database, so do not rely on
   it. **Predeploy check:** list the active `oauth_clients` that hold the scope.

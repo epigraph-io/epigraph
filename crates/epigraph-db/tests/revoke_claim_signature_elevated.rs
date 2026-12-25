@@ -1,4 +1,4 @@
-//! Migration 443's SGR01: the signature-revocation definer refuses an ELEVATED
+//! Migration 498's SGR01: the signature-revocation definer refuses an ELEVATED
 //! session (backlog 02962931).
 //!
 //! The definer is owned by the maintenance role, so 126's elevated no-write
