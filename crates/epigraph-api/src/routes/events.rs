@@ -290,7 +290,8 @@ impl EventListCursor {
 /// Request body for `POST /api/v1/events`.
 #[derive(Debug, Deserialize)]
 pub struct CreateEventRequest {
-    /// The kind of mutation (e.g. "claim.created")
+    /// The event type, one of the caller's own (e.g. "analysis.completed").
+    /// A type the server records itself is refused (`EVT01`).
     pub event_type: String,
     /// The agent that triggered the event, if attributable
     pub actor_id: Option<Uuid>,
@@ -768,6 +769,8 @@ pub(crate) async fn attributed_agent(
 ///
 /// Auto-generates `id`, `graph_version` (monotonic), and `created_at`.
 /// Validates that `event_type` is non-empty and payload is within size limits.
+/// A type the server records itself (`EventRepository::RESERVED_EVENT_TYPES`)
+/// is `400` (`EVT01`) with nothing written.
 ///
 /// The event's `actor_id` is the caller when the body names none, and a named
 /// actor must be the caller or an agent the caller speaks for
@@ -813,16 +816,13 @@ pub async fn create_event(
 
     #[cfg(feature = "db")]
     {
-        // A reserved type is the server's own record of a write (the assess
-        // route's `claim.assessed`): a caller-filed one would be trusted as
-        // that record. Without `db` there is no route that writes one.
-        if epigraph_db::EventRepository::is_reserved_type(&event_type) {
+        // A reserved type is the server's own record of a write: a caller-filed
+        // one would be trusted as that record. Without `db` there is no route
+        // that writes one.
+        if let Some(reason) = epigraph_db::EventRepository::reserved_type_refusal(&event_type) {
             return Err(ApiError::ValidationError {
                 field: "event_type".to_string(),
-                reason: format!(
-                    "event_type {event_type:?} is reserved for the server's own records \
-                     and cannot be published. Nothing was written."
-                ),
+                reason,
             });
         }
         // Who the event is attributed to, decided on the caller's stamped

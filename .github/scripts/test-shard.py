@@ -275,6 +275,8 @@ WALKERS = {
     # Every coded refusal in every crate's src against the refusal_codes
     # registry (#1168).
     "crates/epigraph-db/tests/refusal_code_matches_ratchet.rs": ("crates/*/src/*",),
+    # Every event type every crate's src writes, and that no migration writes one.
+    "crates/epigraph-db/tests/server_event_types_classified.rs": ("crates/*/src/*", "migrations/*"),
     # The walk of shared_test_pool_ratchet.rs (every Rust source under crates/
     # and the workspace tests/, backlog d69abba9) and write_gate_crates_lint.rs
     # (four crates' src, 47576915).

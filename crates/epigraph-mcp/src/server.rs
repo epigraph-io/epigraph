@@ -2671,7 +2671,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Manually publish an event to the graph event log for audit and traceability. Over an authenticated (HTTP) connection the event's actor is the calling agent: actor_id may be omitted (it defaults to you) and any other agent's id is refused with nothing written."
+        description = "Manually publish an event to the graph event log for audit and traceability. Over an authenticated (HTTP) connection the event's actor is the calling agent: actor_id may be omitted (it defaults to you) and any other agent's id is refused with nothing written. An event_type the server records itself (claim.created, agent.registered, edge.added and the like) is refused (EVT01) with nothing written."
     )]
     async fn publish_event(
         &self,
