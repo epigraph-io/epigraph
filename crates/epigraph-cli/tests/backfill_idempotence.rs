@@ -267,10 +267,10 @@ async fn verify_fails_while_the_maintenance_role_may_create_in_public(pool: PgPo
 /// table (RLS arrives in PR-17), so a non-bypass role would see every row
 /// anyway and the differential would be zero by construction. Both flags are
 /// named, not just FORCE: a policy filters every non-owner without `BYPASSRLS`,
-/// so ENABLE alone would already produce the differential. `GRANT
-/// epigraph_maintenance TO
-/// epigraph_admin` — a PR-17 deploy-runbook item, no migration — is what
-/// unblocks the real two-role form.
+/// so ENABLE alone would already produce the differential. The
+/// real two-role form needs a dedicated maintenance login that is a member of
+/// `epigraph_maintenance` (docs/deploy.md, "Create the maintenance login").
+/// `epigraph_admin` stays a separate role.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_backfill_updates_the_undeclared_row_and_leaves_a_declared_one_alone(pool: PgPool) {
     let (author, author_group) = fixture::seed_agent_with_group(&pool, "author").await;

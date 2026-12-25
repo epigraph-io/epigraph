@@ -150,15 +150,13 @@ anything added in 0.8.1–0.8.6 without confirming prod's patch version.
   FORCE. The fix is to move those three tools' queries onto the maintenance
   connection. Reasoned at `crates/epigraph-mcp/src/maintenance.rs` and pinned as
   an exemption in `no_unmaintained_dsn.rs`.
-- **PR-17 owes** `GRANT epigraph_maintenance TO epigraph_admin` as a deploy
-  runbook step (no migration), **together with the api job path's table
-  grants**. `epigraph_maintenance` is NOLOGIN and `epigraph_admin` is not a
-  member, so today no non-superuser role both connects and satisfies
-  `epigraph_bypass()`. This is also what blocks the two-role form of PR-15's
-  acceptance — see the note in
-  `crates/epigraph-cli/tests/backfill_idempotence.rs`. The grants half matters
-  because PR-15 moved the api's background job pool onto the maintenance DSN and
-  `assert_maintenance_privilege` probes bypass and row security but **not**
+- ~~**PR-17 owes** `GRANT epigraph_maintenance TO epigraph_admin`~~ —
+  **withdrawn 2026-12-25.** The two roles stay separate
+  (`F-ROLE-MERGE-A1` in `progress.json`). `docs/deploy.md` grants
+  `epigraph_maintenance` to a dedicated maintenance login instead. The api job
+  path's table grants are a separate matter, listed in the same document. They
+  matter because PR-15 moved the api's background job pool onto the maintenance
+  DSN and `assert_maintenance_privilege` probes bypass and row security but **not**
   table privileges; CI connects as the superuser, so nothing in the suite
   exercises the role switch.
 - **PR-17 owes** the type-level coupling of a bypass `Viewer` to its
