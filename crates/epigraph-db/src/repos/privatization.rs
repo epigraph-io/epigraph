@@ -4702,8 +4702,9 @@ impl PrivatizationRepository {
     ///    [`SEAL_DELETE_TABLES`], keeping the writer-owned rows of
     ///    [`SEAL_KEEPS_WRITER_OWNED`] (an outsider's challenge, ruling R-5).
     ///
-    /// Statements 1b and 7b clear the claim's stored cluster labels and its
-    /// graph-map membership rows ([`crate::repos::seal_map_rows`]).
+    /// Statement 1b clears the claim's stored cluster labels, 7b its graph
+    /// neighbourhoods' labels and its graph-map membership rows
+    /// ([`crate::repos::seal_map_rows`]).
     ///
     /// # Signatures: stashed, then re-signed (backlog aa366aa6)
     ///
@@ -5267,7 +5268,7 @@ impl PrivatizationRepository {
         }
 
         // 7b. The claims' places on the graph map (backlog 06cdffaa).
-        crate::repos::seal_map_rows::SealMapRowsRepository::delete_memberships_conn(
+        crate::repos::seal_map_rows::SealMapRowsRepository::clear_graph_rows_conn(
             conn,
             Some(&sealed),
         )

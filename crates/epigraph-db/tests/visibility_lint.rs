@@ -4355,21 +4355,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "clear_labels_at_seal_conn",
         "WRITE: replaces `cluster_labels.label`, a table with no tenancy column and no policy, with \
          a placeholder for the clusters of the claims a seal just sealed. Called only by \
-         `seal_claims_conn` inside its maintenance transaction. It returns `(run, cluster)` pairs, \
-         no text and no claim id; a viewer-filtered answer would leave the label of a cluster whose \
+         `seal_claims_conn` inside its maintenance transaction. It returns nothing; a viewer-filtered answer would leave the label of a cluster whose \
          members the viewer cannot read.",
     ),
     (
         "seal_map_rows.rs",
-        "clear_labels",
-        "WRITE, private: the one UPDATE of `cluster_labels` behind `clear_labels_at_seal_conn` and \
-         `clear_sealed_conn`; the reasons are theirs.",
-    ),
-    (
-        "seal_map_rows.rs",
-        "delete_memberships_conn",
-        "WRITE: DELETEs sealed claims' `claim_cluster_membership` and \
-         `claim_neighborhood_membership` rows and returns counts. Called by `seal_claims_conn`, \
+        "clear_graph_rows_conn",
+        "WRITE: replaces the labels of sealed claims' `graph_neighborhoods` rows and DELETEs those \
+         claims' `claim_cluster_membership` and `claim_neighborhood_membership` rows; it returns \
+         neighbourhood ids and counts. Called by `seal_claims_conn`, \
          bounded to the claims it sealed, and by `clear_sealed_conn`, both on the maintenance \
          connection. Which rows go depends on `claim_encryption`, not on who asks.",
     ),
@@ -4377,7 +4371,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "seal_map_rows.rs",
         "find_sealed_conn",
         "READ, corpus-wide maintenance enumerator behind the operator's dry run: `(run, cluster)` \
-         pairs of `cluster_labels` rows and two row counts, no text, no claim id. It has no caller \
+         pairs of `cluster_labels` rows, `graph_neighborhoods` ids and two row counts, no text, \
+         no claim id. It has no caller \
          to scope by, and must report exactly what `clear_sealed_conn` would clear.",
     ),
     (

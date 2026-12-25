@@ -525,12 +525,16 @@ async fn the_centroid_pass_lists_by_default_and_deletes_only_as_the_table_owner(
 /// `clear-sealed-map-rows` (backlog 06cdffaa), for claims sealed before the
 /// seal did this itself: without `--apply` it reports on the maintenance login
 /// and writes nothing; a blank `--reason` is refused; as the table owner it
-/// replaces the label of a cluster with a sealed member, deletes the sealed
-/// claim's graph rows, and writes one audit row; a second run finds nothing.
+/// replaces the labels of a run with a sealed member, a label whose source
+/// members cannot be told, and the sealed claim's neighbourhood name, deletes
+/// the sealed claim's graph rows, and writes one audit row that counts each; a
+/// label of the newest run, whose members are all readable, stays; a second
+/// run finds nothing.
 ///
 /// Verified to fail: with the dry run routed to the clear, the label is
 /// already a placeholder after the first run; with the audit row's write
-/// removed, no `operator.sealed_map_rows_cleared` row exists.
+/// removed, no `operator.sealed_map_rows_cleared` row exists; without
+/// `UNTRACED` the superseded run's label is neither reported nor replaced.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool: PgPool) {
     let world = fx::World::seed(&pool).await;
@@ -540,8 +544,16 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
         viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "beside").await;
     let other =
         viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "other").await;
+    let newest_member =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "newest").await;
     let run_id = clustering_run::run(&pool).await;
-    for (claim, cluster) in [(sealed, 0), (beside, 0), (other, 1)] {
+    let (superseded, newest) = (Uuid::new_v4(), Uuid::new_v4());
+    for (claim, run, cluster) in [
+        (sealed, run_id, 0),
+        (beside, run_id, 0),
+        (other, run_id, 1),
+        (newest_member, newest, 0),
+    ] {
         sqlx::query(
             "INSERT INTO claim_clusters (claim_id, cluster_id, centroid_distance, \
                 second_centroid_dist, boundary_ratio, silhouette_score, cluster_run_id) \
@@ -549,27 +561,34 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
         )
         .bind(claim)
         .bind(cluster)
-        .bind(run_id)
+        .bind(run)
         .execute(&pool)
         .await
         .expect("seed the k-means membership");
     }
     sqlx::query(
-        "INSERT INTO cluster_labels (cluster_run_id, cluster_id, label) \
-         VALUES ($1, 0, 'sealed; beside'), ($1, 1, 'other')",
+        "INSERT INTO cluster_labels (cluster_run_id, cluster_id, label, sample_count, created_at) \
+         VALUES ($1, 0, 'sealed; beside', 2, now() - interval '1 hour'), \
+                ($1, 1, 'other', 1, now() - interval '1 hour'), \
+                ($2, 0, 'Superseded Name', 1, now() - interval '2 hours'), \
+                ($3, 0, 'Newest Name', 1, now())",
     )
     .bind(run_id)
+    .bind(superseded)
+    .bind(newest)
     .execute(&pool)
     .await
     .expect("seed the labels");
     fx::encrypt_claim(&pool, sealed, world.target_group).await;
 
-    // (labels, sealed claim's graph rows, everyone else's graph rows)
+    // (labels by name, neighbourhood name last; sealed claim's graph rows;
+    // everyone else's graph rows)
     let state = || async {
         let labels: Vec<String> = sqlx::query_scalar(
-            "SELECT label FROM cluster_labels WHERE cluster_run_id = $1 ORDER BY cluster_id",
+            "SELECT label FROM (SELECT label, created_at, cluster_id FROM cluster_labels UNION ALL \
+               SELECT CASE WHEN label LIKE 'neighborhood-%' THEN 'neighborhood-' ELSE label END, \
+                      'infinity', 0 FROM graph_neighborhoods) l ORDER BY created_at, cluster_id",
         )
-        .bind(run_id)
         .fetch_all(&pool)
         .await
         .expect("labels");
@@ -600,7 +619,11 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
     assert_eq!(listed.code, 0, "{}", listed.show());
     for line in [
         label_line.as_str(),
-        "DRY RUN: found 1 cluster label(s)",
+        &format!("SEALED-MEMBER-LABEL\trun={run_id}\tcluster=1"),
+        &format!("UNTRACED-LABEL\trun={superseded}\tcluster=0"),
+        "DRY RUN: found 2 cluster label(s)\n",
+        "DRY RUN: found 1 cluster label(s) whose source members cannot be told",
+        "DRY RUN: found 1 neighborhood label(s)",
         "DRY RUN: found 1 claim_cluster_membership row(s)",
         "DRY RUN: found 1 claim_neighborhood_membership row(s)",
     ] {
@@ -621,11 +644,19 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
     assert_eq!(
         state().await,
         (
-            vec!["cluster-0".to_string(), "other".to_string()],
+            [
+                "cluster-0",
+                "cluster-0",
+                "cluster-1",
+                "Newest Name",
+                "neighborhood-"
+            ]
+            .map(String::from)
+            .to_vec(),
             0,
             before.2
         ),
-        "only the sealed claim's cluster label and graph rows change"
+        "the readable run's label and the other claims' graph rows stay"
     );
     let events: Vec<serde_json::Value> =
         sqlx::query_scalar("SELECT details FROM security_events WHERE event_type = $1")
@@ -635,7 +666,9 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
             .expect("read the audit rows");
     assert_eq!(events.len(), 1, "one audit row: {events:?}");
     assert_eq!(events[0]["reason"], REASON);
-    assert_eq!(events[0]["labels_replaced"], 1);
+    assert_eq!(events[0]["labels_replaced"], 2);
+    assert_eq!(events[0]["untraced_labels_replaced"], 1);
+    assert_eq!(events[0]["neighborhood_labels_replaced"], 1);
     assert_eq!(
         events[0]["memberships_deleted"],
         serde_json::json!({"claim_cluster_membership": 1, "claim_neighborhood_membership": 1})
@@ -643,7 +676,9 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
 
     let again = operator(&verb(REASON, false), &owner);
     assert!(
-        again.stdout.contains("found 0 cluster label(s)")
+        again.stdout.contains("found 0 cluster label(s)\n")
+            && again.stdout.contains("found 0 cluster label(s) whose")
+            && again.stdout.contains("found 0 neighborhood label(s)")
             && again.stdout.contains("found 0 claim_cluster_membership")
             && again
                 .stdout

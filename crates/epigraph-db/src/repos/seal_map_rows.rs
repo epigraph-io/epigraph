@@ -7,13 +7,21 @@
 //!   `scripts/evidential_clustering.py`, `scripts/refine_clusters.py`). The
 //!   seal replaces it with the scripts' own placeholder, `cluster-<id>`, which
 //!   `scripts/label_themes_llm.py` treats as "not labelled yet". The row stays,
-//!   so a label a script writes later lands as usual.
+//!   so a label a script writes later lands as usual. A label is kept only when
+//!   the members it was written from are known and none is sealed ([`UNTRACED`]):
+//!   `scripts/project_to_themes.py` is its one reader, and the LLM pass after a
+//!   projection names a placeholder from the theme's public members.
 //! * `claim_cluster_membership` (015) and `claim_neighborhood_membership` (026)
 //!   hold one row per claim and graph run. The seal deletes the sealed claims'
 //!   rows of every run, as it takes them out of their theme. The nightly run
 //!   leaves sealed claims out (`ClusterRunRepository::louvain_claim_nodes`; the
 //!   neighbourhood pass reads theme members, and a sealed claim has no theme),
 //!   and places an unsealed claim again.
+//! * `graph_neighborhoods.label` (026) is a name `label_themes_llm.py
+//!   --neighborhoods` writes from members' text. A neighbourhood's members are
+//!   written once, with it, so the membership row is the link: the label goes
+//!   back to the script's placeholder, `neighborhood-<..>`, before the row is
+//!   deleted.
 //!
 //! `claim_clusters` (the k-means membership) is READ here, to find the labels,
 //! as `PrivatizationRepository::sealed_only_cluster_centroids_conn` reads it to
@@ -47,6 +55,37 @@ const HAS_SEALED_MEMBER: &str = "\
              WHERE m.cluster_run_id = l.cluster_run_id AND m.cluster_id = l.cluster_id \
                AND ($1::uuid[] IS NULL OR m.claim_id = ANY($1::uuid[])))";
 
+/// Over `cluster_labels l`: a sealed claim is a member of ANY cluster of the
+/// label's run. For the one-off pass: an excerpt label may quote a claim that
+/// its run placed in a neighbouring cluster, and [`QUOTES_CLAIM`] needs the
+/// content.
+const HAS_SEALED_IN_RUN: &str = "\
+    EXISTS (SELECT 1 FROM public.claim_clusters m \
+              JOIN public.claim_encryption ce ON ce.claim_id = m.claim_id \
+             WHERE m.cluster_run_id = l.cluster_run_id)";
+
+/// Over `cluster_labels l`: the members the label was written from cannot be
+/// told from `claim_clusters`. That table holds one row per claim, so a claim
+/// leaves its cluster when a script splits it or clusters the claim in another
+/// run, and every script that does so writes labels in the same pass. A label
+/// is therefore traced only when no label is newer and its cluster still has
+/// the `sample_count` members recorded with it. This errs towards replacing: a
+/// label older than an unrelated split is replaced too.
+const UNTRACED: &str = "\
+    (EXISTS (SELECT 1 FROM public.cluster_labels n WHERE n.created_at > l.created_at) \
+     OR (SELECT count(*) FROM public.claim_clusters m \
+          WHERE m.cluster_run_id = l.cluster_run_id AND m.cluster_id = l.cluster_id) \
+        < greatest(l.sample_count, 1))";
+
+/// Over `graph_neighborhoods h`: a sealed claim of `$1` (NULL for all) is a
+/// member of a neighbourhood that has a name.
+const NAMED_WITH_SEALED_MEMBER: &str = "\
+    h.label NOT LIKE 'neighborhood-%' \
+    AND EXISTS (SELECT 1 FROM public.claim_neighborhood_membership m \
+                  JOIN public.claim_encryption ce ON ce.claim_id = m.claim_id \
+                 WHERE m.neighborhood_id = h.id \
+                   AND ($1::uuid[] IS NULL OR m.claim_id = ANY($1::uuid[])))";
+
 /// Over `cluster_labels l`: the label holds the excerpt the labelling scripts
 /// take of a claim of `$1` (`substring(content for 100)`, joined by `"; "`,
 /// after `evidential_clustering`'s `DS: `), matched as a whole excerpt.
@@ -62,19 +101,37 @@ const QUOTES_CLAIM: &str = "\
 /// The map rows sealed claims have, or had until a call here cleared them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SealedMapRows {
-    /// `(cluster_run_id, cluster_id)` of the labels, ordered.
+    /// `(cluster_run_id, cluster_id)` of the labels of runs that hold a sealed
+    /// claim, ordered.
     pub labels: Vec<(Uuid, i32)>,
+    /// The same, for the other labels whose source members cannot be told.
+    pub untraced_labels: Vec<(Uuid, i32)>,
+    /// The named graph neighbourhoods with a sealed member, ordered.
+    pub neighborhoods: Vec<Uuid>,
     /// `(table, rows)`, one entry per [`SEAL_DELETE_MAP_TABLES`], in its order.
     pub memberships: Vec<(&'static str, u64)>,
+}
+
+impl SealedMapRows {
+    fn with_labels(mut rows: Vec<(Uuid, i32, bool)>) -> Self {
+        rows.sort_unstable();
+        let (sealed, untraced): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.2);
+        let pairs = |v: Vec<(Uuid, i32, bool)>| v.into_iter().map(|r| (r.0, r.1)).collect();
+        Self {
+            labels: pairs(sealed),
+            untraced_labels: pairs(untraced),
+            ..Self::default()
+        }
+    }
 }
 
 /// The map rows a seal clears. See the module doc.
 pub struct SealMapRowsRepository;
 
 impl SealMapRowsRepository {
-    /// Replace the stored labels of the clusters `sealed` belong to, and any
-    /// stored label that quotes one of them, with the placeholder. Returns the
-    /// replaced `(cluster_run_id, cluster_id)`, ordered.
+    /// Replace with the placeholder the stored labels of the clusters `sealed`
+    /// belong to, any stored label that quotes one of them, and any whose
+    /// source members cannot be told ([`UNTRACED`]).
     ///
     /// The seal calls it after its `claim_encryption` INSERT and BEFORE it
     /// blanks `claims.content`, which [`QUOTES_CLAIM`] reads.
@@ -85,26 +142,42 @@ impl SealMapRowsRepository {
     pub async fn clear_labels_at_seal_conn(
         conn: &mut PgConnection,
         sealed: &[Uuid],
-    ) -> Result<Vec<(Uuid, i32)>, DbError> {
-        Self::clear_labels(
-            conn,
-            Some(sealed),
-            &format!("({HAS_SEALED_MEMBER} OR {QUOTES_CLAIM})"),
-        )
+    ) -> Result<(), DbError> {
+        sqlx::query(&format!(
+            "UPDATE public.cluster_labels l SET label = {PLACEHOLDER} \
+              WHERE l.label <> {PLACEHOLDER} \
+                AND ({HAS_SEALED_MEMBER} OR {QUOTES_CLAIM} OR {UNTRACED})"
+        ))
+        .bind(sealed)
+        .execute(&mut *conn)
         .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        Ok(())
     }
 
-    /// Delete the rows `claims` have in [`SEAL_DELETE_MAP_TABLES`], in every
-    /// run. `None` is every sealed claim. Returns the count per table.
+    /// Take `claims` off the graph map, in every run: their neighbourhoods'
+    /// labels become placeholders, then their [`SEAL_DELETE_MAP_TABLES`] rows
+    /// are deleted. `None` is every sealed claim. Returns the neighbourhoods
+    /// and the row count per table.
     ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault.
-    pub async fn delete_memberships_conn(
+    pub async fn clear_graph_rows_conn(
         conn: &mut PgConnection,
         claims: Option<&[Uuid]>,
-    ) -> Result<Vec<(&'static str, u64)>, DbError> {
-        let mut out = Vec::with_capacity(SEAL_DELETE_MAP_TABLES.len());
+    ) -> Result<(Vec<Uuid>, Vec<(&'static str, u64)>), DbError> {
+        let mut neighborhoods: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "UPDATE public.graph_neighborhoods h \
+                SET label = 'neighborhood-' || left(h.id::text, 8) \
+              WHERE {NAMED_WITH_SEALED_MEMBER} RETURNING h.id"
+        ))
+        .bind(claims)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        neighborhoods.sort_unstable();
+        let mut memberships = Vec::with_capacity(SEAL_DELETE_MAP_TABLES.len());
         for &table in SEAL_DELETE_MAP_TABLES {
             let deleted = sqlx::query(&format!(
                 "DELETE FROM public.{table} m USING public.claim_encryption ce \
@@ -115,9 +188,9 @@ impl SealMapRowsRepository {
             .execute(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
-            out.push((table, deleted.rows_affected()));
+            memberships.push((table, deleted.rows_affected()));
         }
-        Ok(out)
+        Ok((neighborhoods, memberships))
     }
 
     /// The map rows [`Self::clear_sealed_conn`] would clear. Reads only.
@@ -126,16 +199,23 @@ impl SealMapRowsRepository {
     ///
     /// [`DbError`] for a query fault.
     pub async fn find_sealed_conn(conn: &mut PgConnection) -> Result<SealedMapRows, DbError> {
-        let labels = sqlx::query_as::<_, (Uuid, i32)>(&format!(
-            "SELECT l.cluster_run_id, l.cluster_id FROM public.cluster_labels l \
-              WHERE l.label <> {PLACEHOLDER} AND {HAS_SEALED_MEMBER} \
-              ORDER BY l.cluster_run_id, l.cluster_id"
+        let labels = sqlx::query_as(&format!(
+            "SELECT l.cluster_run_id, l.cluster_id, {HAS_SEALED_IN_RUN} \
+               FROM public.cluster_labels l \
+              WHERE l.label <> {PLACEHOLDER} AND ({HAS_SEALED_IN_RUN} OR {UNTRACED})"
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        let mut found = SealedMapRows::with_labels(labels);
+        found.neighborhoods = sqlx::query_scalar(&format!(
+            "SELECT h.id FROM public.graph_neighborhoods h \
+              WHERE {NAMED_WITH_SEALED_MEMBER} ORDER BY h.id"
         ))
         .bind(None::<&[Uuid]>)
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
-        let mut memberships = Vec::with_capacity(SEAL_DELETE_MAP_TABLES.len());
         for &table in SEAL_DELETE_MAP_TABLES {
             let rows: i64 = sqlx::query_scalar(&format!(
                 "SELECT count(*) FROM public.{table} m \
@@ -144,44 +224,31 @@ impl SealMapRowsRepository {
             .fetch_one(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
-            memberships.push((table, rows.unsigned_abs()));
+            found.memberships.push((table, rows.unsigned_abs()));
         }
-        Ok(SealedMapRows {
-            labels,
-            memberships,
-        })
+        Ok(found)
     }
 
     /// Clear the map rows of EVERY sealed claim, in the caller's transaction,
     /// and return what was cleared: the one-off pass for claims sealed before
-    /// the seal did this itself. Labels are selected by cluster membership
-    /// ([`HAS_SEALED_MEMBER`]).
+    /// the seal did this itself. It replaces every label of a run that holds a
+    /// sealed claim ([`HAS_SEALED_IN_RUN`]) and every [`UNTRACED`] one.
     ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault (`42501` on a login without the grants).
     pub async fn clear_sealed_conn(conn: &mut PgConnection) -> Result<SealedMapRows, DbError> {
-        Ok(SealedMapRows {
-            labels: Self::clear_labels(conn, None, HAS_SEALED_MEMBER).await?,
-            memberships: Self::delete_memberships_conn(conn, None).await?,
-        })
-    }
-
-    async fn clear_labels(
-        conn: &mut PgConnection,
-        claims: Option<&[Uuid]>,
-        which: &str,
-    ) -> Result<Vec<(Uuid, i32)>, DbError> {
-        let mut cleared = sqlx::query_as::<_, (Uuid, i32)>(&format!(
+        let labels = sqlx::query_as(&format!(
             "UPDATE public.cluster_labels l SET label = {PLACEHOLDER} \
-              WHERE l.label <> {PLACEHOLDER} AND {which} \
-             RETURNING l.cluster_run_id, l.cluster_id"
+              WHERE l.label <> {PLACEHOLDER} AND ({HAS_SEALED_IN_RUN} OR {UNTRACED}) \
+             RETURNING l.cluster_run_id, l.cluster_id, {HAS_SEALED_IN_RUN}"
         ))
-        .bind(claims)
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
-        cleared.sort_unstable();
+        let mut cleared = SealedMapRows::with_labels(labels);
+        (cleared.neighborhoods, cleared.memberships) =
+            Self::clear_graph_rows_conn(conn, None).await?;
         Ok(cleared)
     }
 }

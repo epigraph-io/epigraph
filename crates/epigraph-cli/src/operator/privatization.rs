@@ -445,8 +445,9 @@ pub async fn purge_sealed_centroids(
 pub const MAP_ROWS_EVENT: &str = "operator.sealed_map_rows_cleared";
 
 /// The one-off pass of backlog 06cdffaa over the claim map: for every sealed
-/// claim, the stored labels of its clusters become placeholders and its graph
-/// membership rows go, as a seal now does itself
+/// claim, the stored labels of its clustering run and of its graph
+/// neighbourhoods become placeholders and its graph membership rows go; so do
+/// the cluster labels whose source members cannot be told
 /// ([`epigraph_db::repos::seal_map_rows`]). A dry run only READS; `apply`
 /// clears them and writes one [`MAP_ROWS_EVENT`] `security_events` row with the
 /// counts, the operator's origin and `reason`, in one transaction. Either way
@@ -474,6 +475,8 @@ pub async fn clear_sealed_map_rows(
         "command": "privatization clear-sealed-map-rows",
         "operator": super::restrict::operator_details(&mut tx).await?,
         "labels_replaced": cleared.labels.len(),
+        "untraced_labels_replaced": cleared.untraced_labels.len(),
+        "neighborhood_labels_replaced": cleared.neighborhoods.len(),
         "memberships_deleted": cleared
             .memberships
             .iter()
