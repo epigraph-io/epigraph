@@ -64,13 +64,30 @@ struct Args {
     #[arg(long)]
     seed: Option<String>,
 
-    /// Also write the full report as JSON to this path.
+    /// Also write the full report as JSON to this path (mode 0600).
     #[arg(long)]
     json: Option<std::path::PathBuf>,
 
     /// Print every labelled and unlabelled id, not only the counts.
     #[arg(long)]
     list: bool,
+}
+
+/// Write the report owner-only (0600, whatever the umask), also when it
+/// replaces a file: it lists atom ids read across every owner under bypass.
+fn write_report(path: &std::path::Path, json: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` applies to a new file only.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(json)
 }
 
 #[tokio::main]
@@ -141,7 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "atom faithfulness audit"
     );
     if let Some(path) = &args.json {
-        std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+        write_report(path, &serde_json::to_vec_pretty(&report)?)?;
     }
     if args.list {
         for id in &report.labelled {
@@ -162,4 +179,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_report_file_is_owner_only_new_or_replaced() {
+        let path = std::env::temp_dir().join(format!("atom_audit_{}.json", uuid::Uuid::new_v4()));
+        super::write_report(&path, b"first, longer").expect("new file");
+        assert_eq!(mode(&path), 0o600, "a new report");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        super::write_report(&path, b"second").expect("replace");
+        assert_eq!(mode(&path), 0o600, "a report replaced in place");
+        assert_eq!(std::fs::read(&path).expect("read"), b"second");
+        std::fs::remove_file(&path).expect("clean up");
+    }
 }
