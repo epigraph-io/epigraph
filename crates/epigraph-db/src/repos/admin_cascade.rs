@@ -24,6 +24,8 @@
 //! * [`EVENT_FAILED`]: the repair started on the maintenance connection and
 //!   failed; nothing of it committed. Replayable like a deferral.
 //! * [`EVENT_BELIEF`]: the belief re-derivation after an applied repair.
+//! * [`EVENT_CONTINUED`]: a widening act's repair that committed a part of its
+//!   work; it answers nothing, and the next replay goes on from it.
 //! * [`EVENT_RETIRED`]: an operator retired a pending cascade that will not
 //!   replay ([`retire_pending`]), or the maintenance connection closed one that
 //!   can never apply (outcome `obsolete`); it answers the pending rows like an
@@ -83,6 +85,13 @@ pub const EVENT_BELIEF_IDS: &str = "cascade.belief_rederived_ids";
 /// candidate was decided again, `epigraph_engine::admin_cascade`). Written on
 /// the maintenance connection only.
 pub const EVENT_RETIRED: &str = "cascade.retired";
+
+/// `security_events.event_type` of a widening act's repair that is not
+/// finished: what the passes so far leave to the next one
+/// ([`WideningProgress`]). Written in the transaction of the pass, on the
+/// maintenance connection only. It names claims the act's caller may not read,
+/// so its `agent_id` is NULL, and it answers no pending cascade.
+pub const EVENT_CONTINUED: &str = "cascade.widening_continued";
 
 /// Record a deferred cascade on the CALLER's session, through 117's
 /// `epigraph_record_cascade_deferral` definer, and return the row's id.
@@ -300,11 +309,16 @@ pub struct PendingSummary {
     /// `cascade.admin_failed` row of any pending cascade, stuck ones included;
     /// `None` when nothing is pending.
     pub oldest_age_s: Option<i64>,
-    /// Widening acts no replay has followed up yet
+    /// Widening acts whose follow-up has not finished
     /// ([`unwalked_widening_acts`]). They are not among `pending`.
     pub unwalked: i64,
     /// Seconds since the oldest of them; `None` when there is none.
     pub oldest_unwalked_age_s: Option<i64>,
+    /// Widening acts whose follow-up waits for a client transaction that is
+    /// still open ([`waiting_widening_acts`]).
+    pub waiting: i64,
+    /// Seconds the longest of them has waited; `None` when there is none.
+    pub oldest_waiting_age_s: Option<i64>,
 }
 
 /// [`PendingSummary`] over the same pending set [`pending_replays`] and
@@ -318,22 +332,28 @@ pub async fn pending_summary<'e, E: sqlx::PgExecutor<'e>>(
     max_failures: i64,
 ) -> Result<PendingSummary, DbError> {
     let sql = format!(
-        "{PENDING_CTE} SELECT count(*) FILTER (WHERE failures < $5), \
+        "{PENDING_CTE}, {waiting} \
+                       SELECT count(*) FILTER (WHERE failures < $5), \
                               count(*) FILTER (WHERE failures >= $5), \
                               floor(extract(epoch FROM now() - min(created_at)))::bigint, \
                               (SELECT count(*) {unwalked}), \
                               (SELECT floor(extract(epoch FROM now() - min(e.created_at)))::bigint \
-                                 {unwalked}) \
+                                 {unwalked}), \
+                              (SELECT count(*) FROM waiting), \
+                              (SELECT max(waited_s) FROM waiting) \
                          FROM counted",
         unwalked = unwalked_from(),
+        waiting = waiting_cte(),
     );
-    let (pending, stuck, oldest_age_s, unwalked, oldest_unwalked_age_s): (
-        i64,
-        i64,
-        Option<i64>,
-        i64,
-        Option<i64>,
-    ) = sqlx::query_as(&sql)
+    let (
+        pending,
+        stuck,
+        oldest_age_s,
+        unwalked,
+        oldest_unwalked_age_s,
+        waiting,
+        oldest_waiting_age_s,
+    ): (i64, i64, Option<i64>, i64, Option<i64>, i64, Option<i64>) = sqlx::query_as(&sql)
         .bind(EVENT_DEFERRED)
         .bind(EVENT_FAILED)
         .bind(EVENT_APPLIED)
@@ -347,6 +367,8 @@ pub async fn pending_summary<'e, E: sqlx::PgExecutor<'e>>(
         oldest_age_s,
         unwalked,
         oldest_unwalked_age_s,
+        waiting,
+        oldest_waiting_age_s,
     })
 }
 
@@ -377,8 +399,10 @@ fn unwalked_from() -> String {
 
 /// The audit rows of the two widening acts (publicize, share with a team) that
 /// no cascade of cause `widening` has answered or failed yet, `(id, agent)`,
-/// oldest first, from [`WIDENING_ACTS_FROM`] on. A failed one is a pending
-/// cascade like any other ([`pending_replays`]).
+/// from [`WIDENING_ACTS_FROM`] on: those with the fewest passes behind them
+/// ([`EVENT_CONTINUED`]) first, then oldest first, so a long repair holds no
+/// newer act out of the window. Those in `except` are left out. A failed one is
+/// a pending cascade like any other ([`pending_replays`]).
 ///
 /// Only the acts' own definers and a privileged session write these rows
 /// (migration 396). Runs on the maintenance connection.
@@ -388,12 +412,22 @@ fn unwalked_from() -> String {
 pub async fn unwalked_widening_acts<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     limit: i64,
+    except: &[Uuid],
 ) -> Result<Vec<(Uuid, Option<Uuid>)>, DbError> {
     let sql = format!(
-        "SELECT e.id, e.agent_id {} ORDER BY e.created_at, e.id LIMIT $1",
+        "SELECT e.id, e.agent_id {} AND e.id <> ALL ($2) \
+          ORDER BY (SELECT count(*) FROM security_events p \
+                     WHERE p.event_type = '{EVENT_CONTINUED}' \
+                       AND p.details->'trigger'->>'subject_id' = e.id::text), \
+                   e.created_at, e.id \
+          LIMIT $1",
         unwalked_from()
     );
-    Ok(sqlx::query_as(&sql).bind(limit).fetch_all(executor).await?)
+    Ok(sqlx::query_as(&sql)
+        .bind(limit)
+        .bind(except)
+        .fetch_all(executor)
+        .await?)
 }
 
 /// The claims widening act `event_id` moved, sorted, and when it ran; `None`
@@ -419,6 +453,185 @@ pub async fn widening_act<'e, E: sqlx::PgExecutor<'e>>(
     .bind(event_id)
     .fetch_optional(executor)
     .await?)
+}
+
+/// How far the repair of a widening act has come: the part of an
+/// [`EVENT_CONTINUED`] row's `details` the next pass reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WideningProgress {
+    /// The passes so far.
+    pub pass: i64,
+    /// The claims whose edges are still to be derived anew: the next pass
+    /// starts from them, and from the moved claims when there is none.
+    pub next: Vec<Uuid>,
+    /// Claims whose edges were derived anew already and that `next` leads back
+    /// to over a cycle: the next pass does not follow them again.
+    pub walked: Vec<Uuid>,
+    /// The rounds before this one. A round is a walk from the moved claims
+    /// until `next` is empty.
+    pub round: i64,
+    /// Whether this round has changed the cached belief of a claim so far.
+    pub changed: bool,
+    /// The client transactions that were open when this round began, or (with
+    /// `waiting`) that the next pass waits for: they may commit a BBA derived
+    /// from a value read before it changed. `None`: they are not listed yet.
+    pub writers: Option<Vec<i64>>,
+    /// Whether the next pass waits until `writers` have ended.
+    pub waiting: bool,
+}
+
+/// What the latest [`EVENT_CONTINUED`] row of widening act `event_id` holds;
+/// `None` when no pass has left one. Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query, `DbError::InvalidData` on a row
+/// that cannot be read.
+pub async fn widening_progress<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    event_id: Uuid,
+) -> Result<Option<WideningProgress>, DbError> {
+    let row: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT details->'progress' FROM security_events \
+          WHERE event_type = $1 AND details->'trigger'->>'subject_id' = $2 \
+          ORDER BY (details->'progress'->>'pass')::bigint DESC, created_at DESC, id LIMIT 1",
+    )
+    .bind(EVENT_CONTINUED)
+    .bind(event_id.to_string())
+    .fetch_optional(executor)
+    .await?;
+    row.map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| DbError::InvalidData {
+            reason: format!("the progress of widening act {event_id} is unreadable: {e}"),
+        })
+}
+
+/// `opn AS (...)`: the open client transactions that can have written a claim or
+/// a BBA, or hold a row a repair locks, by id and server process. Such a
+/// transaction has an id of its own and holds a lock on `claims`, `edges` or
+/// `mass_functions` that a plain read does not take: a writer's row locks and
+/// the foreign keys to `claims` both do. So one that only reads, one that has
+/// done nothing yet and one of a role that may not write are none.
+/// Read from `pg_locks`, which every role sees in full.
+const OPEN_WRITERS_CTE: &str = "\
+    lk AS MATERIALIZED (SELECT * FROM pg_locks WHERE granted), \
+    opn AS ( \
+        SELECT x.transactionid::text::bigint AS xid, x.pid \
+          FROM lk x \
+         WHERE x.locktype = 'transactionid' AND x.mode = 'ExclusiveLock' \
+           AND x.pid IS DISTINCT FROM pg_backend_pid() \
+           AND EXISTS (SELECT 1 FROM lk r \
+                        WHERE r.virtualtransaction = x.virtualtransaction \
+                          AND r.locktype = 'relation' \
+                          AND r.relation IN ('public.claims'::regclass, \
+                                             'public.edges'::regclass, \
+                                             'public.mass_functions'::regclass) \
+                          AND r.database = (SELECT d.oid FROM pg_database d \
+                                             WHERE d.datname = current_database()) \
+                          AND r.mode NOT IN ('AccessShareLock', 'ShareUpdateExclusiveLock')))";
+
+/// The open client transactions that can have written a claim or a BBA, or
+/// hold a row a repair locks (`OPEN_WRITERS_CTE`), this session's own left out. A transaction's
+/// savepoints are listed with it.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn open_writers<'e, E: sqlx::PgExecutor<'e>>(executor: E) -> Result<Vec<i64>, DbError> {
+    let sql = format!("WITH {OPEN_WRITERS_CTE} SELECT DISTINCT xid FROM opn ORDER BY 1");
+    Ok(sqlx::query_scalar(&sql).fetch_all(executor).await?)
+}
+
+/// Those of `writers` ([`open_writers`]) that have not ended.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn still_open<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    writers: &[i64],
+) -> Result<Vec<i64>, DbError> {
+    let sql = format!(
+        "WITH {OPEN_WRITERS_CTE} SELECT DISTINCT xid FROM opn WHERE xid = ANY($1) ORDER BY 1"
+    );
+    Ok(sqlx::query_scalar(&sql)
+        .bind(writers)
+        .fetch_all(executor)
+        .await?)
+}
+
+/// `lk`, `opn` and `waiting AS (...)`: the unanswered widening acts whose latest
+/// [`EVENT_CONTINUED`] row waits for a transaction that is still open, since
+/// when, and the server processes of those transactions.
+fn waiting_cte() -> String {
+    format!(
+        "{OPEN_WRITERS_CTE}, \
+         latest AS ( \
+            SELECT DISTINCT ON (p.details->'trigger'->>'subject_id') \
+                   p.details->'trigger'->>'subject_id' AS act, \
+                   p.details->'progress' AS progress, p.created_at \
+              FROM security_events p \
+             WHERE p.event_type = '{EVENT_CONTINUED}' \
+             ORDER BY p.details->'trigger'->>'subject_id', \
+                      (p.details->'progress'->>'pass')::bigint DESC, p.created_at DESC), \
+         waiting AS ( \
+            SELECT l.act::uuid AS act, \
+                   floor(extract(epoch FROM now() - l.created_at))::bigint AS waited_s, \
+                   array_remove(array_agg(DISTINCT o.pid), NULL) AS pids \
+              FROM latest l \
+             CROSS JOIN LATERAL jsonb_array_elements_text( \
+                   CASE WHEN l.progress->>'waiting' = 'true' \
+                         AND jsonb_typeof(l.progress->'writers') = 'array' \
+                        THEN l.progress->'writers' ELSE '[]'::jsonb END) AS w(xid) \
+              JOIN opn o ON o.xid = w.xid::bigint \
+             WHERE NOT EXISTS (SELECT 1 FROM security_events a \
+                                WHERE a.event_type IN ('{EVENT_APPLIED}', '{EVENT_RETIRED}') \
+                                  AND a.details->>'cause' = 'widening' \
+                                  AND a.details->'trigger'->>'subject_id' = l.act) \
+             GROUP BY l.act, l.created_at)"
+    )
+}
+
+/// A widening act whose follow-up waits for a client transaction that was open
+/// when it, or the last pass, changed a value, and still is.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
+pub struct WaitingAct {
+    /// The act's audit row.
+    pub act_event_id: Uuid,
+    /// How long it has waited for them, in seconds.
+    pub waited_s: i64,
+    /// The server processes (`pg_stat_activity.pid`) of those transactions.
+    pub pids: Vec<i32>,
+}
+
+/// The widening acts that wait for an open client transaction, the longest
+/// waiting first. Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn waiting_widening_acts<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+) -> Result<Vec<WaitingAct>, DbError> {
+    let sql = format!(
+        "WITH {} SELECT act AS act_event_id, waited_s, pids FROM waiting \
+          ORDER BY waited_s DESC, act",
+        waiting_cte()
+    );
+    Ok(sqlx::query_as(&sql).fetch_all(executor).await?)
+}
+
+/// Bound every lock wait of the caller's transaction to `ms` milliseconds.
+///
+/// # Errors
+/// `DbError::QueryFailed` if the setting is refused.
+pub async fn bound_lock_waits<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    ms: u32,
+) -> Result<(), DbError> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(ms.to_string())
+        .execute(executor)
+        .await?;
+    Ok(())
 }
 
 /// The claims every OPEN `edge_retract` row of `edge` recorded as its

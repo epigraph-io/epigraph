@@ -2395,10 +2395,24 @@ first; one that has failed `--max-failures` times (default 5; the timer passes
 `epigraph-cascade-replay.timer` as a non-superuser maintenance login, takes its
 own advisory lock (a concurrent run does nothing), and
 `--report-only` prints
-`{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s"}`
+`{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s","waiting","oldest_waiting_age_s"}`
 read-only for the staleness alert. `unwalked` counts the publicize and share
-acts the replay has not followed up yet (`share-with-team.md`, section 4.6);
-they are not among `pending`.
+acts the replay has not finished following up (`share-with-team.md`, section
+4.6); they are not among `pending`. The replay repairs up to 2,000 claims of an
+act per run. An act that reaches more goes on in the next run from where the
+last one stopped (a `cascade.widening_continued` row, `continued` in the run's
+report), which is no failure.
+
+A client transaction can hold a belief it derived from a value read before the
+act, and commit it after the replay. The replay therefore repairs what it sees
+at once, and answers the act only after a further walk that began once every
+such transaction had ended and changed nothing. Until then the act waits: it is
+counted in `waiting` (and still in `unwalked`), the run's report names the
+server processes it waits for, and it takes no slot of the run. Only
+transactions that can have written a belief count, and only those open when the
+value changed. A transaction that holds a claim, an edge or a BBA the replay has
+to lock is waited for in the same way. After an hour the CLI exits 2 with the act and the process ids,
+until that transaction ends; nothing has to be retired.
 
 **Maintenance work lives in timers and operator CLIs (D9).** Besides the
 replay: the job queue is drained by `drain_jobs` (`epigraph-jobs-drain.timer`);

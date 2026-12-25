@@ -2553,6 +2553,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "lock_share_home_group_conn",
+        "LOCK, on the widening act's own caller-STAMPED transaction: the advisory lock 456's \
+         definer takes, keyed by the session principal's own home group. Returns nothing and \
+         reads no claim; the viewer is spent on the stamp.",
+    ),
+    (
+        "claim_visibility.rs",
         "narrow_conn",
         "WRITE through 396's definer `epigraph_narrow_claims` on a STAMPED transaction: the \
          definer classifies every id against the session's own readable groups (an unreadable \
@@ -4816,6 +4823,38 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "READ of `security_events`: the id and principal of each publicize or share act no \
          cascade has followed up, for the replay. Maintenance connection only, like \
          `pending_replays`; it returns audit rows' ids, no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "widening_progress",
+        "READ of `security_events`: how far the replay of one publicize or share act has come, as \
+         its last pass recorded it. Maintenance connection only, like `pending_replays`; claim ids, \
+         no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "waiting_widening_acts",
+        "READ of `security_events` and `pg_locks`: the publicize and share acts whose replay waits \
+         for an open client transaction, and its server processes. Maintenance connection only, \
+         like `pending_replays`; no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "open_writers",
+        "READ of `pg_locks`: the ids of the open transactions that can have written a claim or a \
+         BBA. No tenant table is read.",
+    ),
+    (
+        "admin_cascade.rs",
+        "still_open",
+        "READ of `pg_locks`: which of the given transactions have not ended. No tenant table is \
+         read.",
+    ),
+    (
+        "admin_cascade.rs",
+        "bound_lock_waits",
+        "Sets `lock_timeout` for the caller's transaction, a `set_config` call. No table is read or \
+         written, so there is no row to filter.",
     ),
     (
         "admin_cascade.rs",
