@@ -115,7 +115,7 @@ const WATCHED: &[&str] = &[
     "default_decl_for_author_pool",
     // `ClaimRepository::resolve_write_decl` (claim_visibility.rs), the
     // visibility controls' write-time resolution: its first step is
-    // `default_decl_for_author`. Four callers, all registered.
+    // `default_decl_for_author`. Five callers, all registered.
     "resolve_write_decl",
     // `epigraph_service::workflow_outcome::write_outcome_companion` (backlog
     // c276b834): the outcome companion's write, whose first step is
@@ -343,6 +343,14 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
         1,
         "`submit_packet`, before its transaction, on a pool connection. Definer answer, as \
          `create_claim_core`'s.",
+    ),
+    (
+        "epigraph-api/src/routes/agents.rs",
+        "resolve_write_decl",
+        1,
+        "`GET /agents/author-naming` (backlog 95e46610): the submit's own resolution, asked \
+         before a client writes, on a stamped transaction that is always rolled back, so \
+         nothing it provisions stays. Definer answer.",
     ),
     (
         "epigraph-api/src/routes/conventions.rs",

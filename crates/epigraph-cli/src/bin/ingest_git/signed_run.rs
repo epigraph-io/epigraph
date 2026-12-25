@@ -514,10 +514,11 @@ async fn a_token_bound_to_no_human_is_what_the_refusal_names(pool: PgPool) {
     assert!(!err.contains(FIRST_AUTHOR), "{err}");
 }
 
-/// Where the binding is not armed the check stops only an orchestrator that
-/// does not exist, before the repository node; the ordinary run completes.
+/// Where the binding is not armed, an orchestrator that does not exist and an
+/// author whose claims would go to its own group are refused before the
+/// repository node too; the ordinary run completes.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_unarmed_server_refuses_only_an_unknown_orchestrator(pool: PgPool) {
+async fn an_unarmed_server_refuses_what_its_submit_would(pool: PgPool) {
     let fx = seed_unarmed(&pool).await;
     let (endpoint, token) = serve(&pool, &fx).await;
 
@@ -529,8 +530,69 @@ async fn an_unarmed_server_refuses_only_an_unknown_orchestrator(pool: PgPool) {
     let err = refused_unwritten(&pool, &args).await;
     assert!(err.contains("no such agent"), "{err}");
 
+    fx.commit_by(UNKNOWN_AUTHOR);
+    let args = fx.args(endpoint.clone(), token.clone());
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("1 of the 4 agents"), "{err}");
+    assert!(
+        err.contains(UNKNOWN_AUTHOR) && err.contains("does not write"),
+        "{err}"
+    );
+    fx.repo.git(&["reset", "-q", "--hard", "HEAD~1"]);
+
     run_pr_ingest(&fx.args(endpoint, token))
         .await
         .expect("the run completes on an unarmed server");
     assert_eq!(nodes(&pool, "commit").await.len(), 2);
+}
+
+/// A linked author whose claims are private by default: the submit refuses
+/// the group, not the author, and the run names the author before it writes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_whose_group_the_token_does_not_write_is_named_before_any_write(pool: PgPool) {
+    let fx = seed(&pool).await;
+    sqlx::query("UPDATE agents SET default_private = true WHERE id = $1")
+        .bind(fx.second_author)
+        .execute(&pool)
+        .await
+        .expect("a private default");
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let err = refused_unwritten(&pool, &fx.args(endpoint, token)).await;
+    assert!(err.contains("1 of the 4 agents"), "{err}");
+    assert!(
+        err.contains(SECOND_AUTHOR) && err.contains("does not write"),
+        "{err}"
+    );
+}
+
+/// Retiring an author's link does not turn the repeat of an ingested PR into a
+/// failure: it still succeeds and changes nothing. A PR with a new commit by
+/// that author is refused, and is not told to link the agent again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_author_stops_a_new_pr_and_not_the_repeat_of_an_ingested_one(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = fx.args(endpoint, token);
+    run_pr_ingest(&args).await.expect("the first run");
+    sqlx::query("SELECT * FROM public.epigraph_retire_operator_link($1, 'test', true)")
+        .bind(fx.second_author)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+
+    let before = graph(&pool).await;
+    run_pr_ingest(&args).await.expect("the repeat succeeds");
+    assert!(graph(&pool).await == before, "the repeat changed the graph");
+
+    fx.commit_by(SECOND_AUTHOR);
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(
+        err.contains(SECOND_AUTHOR) && err.contains("retired, which is permanent"),
+        "{err}"
+    );
+    assert!(
+        err.contains("`epigraph-operator link` leaves it retired")
+            && err.contains("new author key"),
+        "{err}"
+    );
 }
