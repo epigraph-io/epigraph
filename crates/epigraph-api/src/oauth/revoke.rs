@@ -14,12 +14,21 @@ use serde::Deserialize;
 use crate::errors::ApiError;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RevokeRequest {
     pub token: String,
     /// "access_token" or "refresh_token". Advisory only (RFC 7009 section
     /// 2.1): the endpoint tries every token type whatever this says.
     pub token_type_hint: Option<String>,
+}
+
+impl std::fmt::Debug for RevokeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevokeRequest")
+            .field("token", &"<redacted>")
+            .field("token_type_hint", &self.token_type_hint)
+            .finish_non_exhaustive()
+    }
 }
 
 /// RFC 7009 section 2.1 sends the request as
@@ -133,4 +142,22 @@ pub async fn revoke_endpoint(
 
     // RFC 7009: always return 200 OK regardless of whether the token existed
     Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::RevokeRequest;
+
+    #[test]
+    fn debug_leaves_out_the_revoked_token() {
+        let shown = format!(
+            "{:?}",
+            RevokeRequest {
+                token: "marker-value".into(),
+                token_type_hint: Some("refresh_token".into())
+            }
+        );
+        assert!(shown.contains("refresh_token"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 }

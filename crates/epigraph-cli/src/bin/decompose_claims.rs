@@ -721,13 +721,26 @@ fn resolve_service_credentials(
 /// service-client credentials. Never a bare empty string —
 /// [`resolve_auth_plan`] only returns this once at least one usable auth
 /// path exists.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum AuthPlan {
     UseToken(String),
     Mint {
         client_id: String,
         client_secret: String,
     },
+}
+
+impl std::fmt::Debug for AuthPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UseToken(_) => f.write_str("UseToken(<redacted>)"),
+            Self::Mint { client_id, .. } => f
+                .debug_struct("Mint")
+                .field("client_id", client_id)
+                .field("client_secret", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 /// Fail-fast reason: neither an explicit token nor a client-credentials pair
@@ -1819,6 +1832,26 @@ mod tests {
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn debug_leaves_out_the_token_of_an_auth_plan() {
+        let shown = format!("{:?}", AuthPlan::UseToken("marker-value".into()));
+        assert!(shown.contains("UseToken"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_client_secret_of_an_auth_plan() {
+        let shown = format!(
+            "{:?}",
+            AuthPlan::Mint {
+                client_id: "client-1".into(),
+                client_secret: "marker-value".into()
+            }
+        );
+        assert!(shown.contains("client-1"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     // --- mode resolution ---
 
