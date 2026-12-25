@@ -114,6 +114,7 @@ pub mod role_assignment;
 pub mod rulings_docket;
 pub mod run;
 pub mod scoped_belief;
+pub mod seal_map_rows;
 pub mod security_event;
 pub mod seed_posture;
 pub mod semantic_link;

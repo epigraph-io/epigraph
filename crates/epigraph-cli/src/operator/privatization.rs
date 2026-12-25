@@ -1,6 +1,7 @@
-//! `privatization abort|revert|purge-sealed-centroids`: the operator's
-//! recovery path for a privatization plan, and the one-off pass for cluster
-//! centroids an earlier seal left (backlogs bb682f72, 06cdffaa).
+//! `privatization abort|revert|purge-sealed-centroids|clear-sealed-map-rows`:
+//! the operator's recovery path for a privatization plan, and the one-off
+//! passes for cluster centroids, and for cluster labels and map membership
+//! rows, of claims sealed earlier (backlogs bb682f72, 06cdffaa).
 //!
 //! # Why an operator verb
 //!
@@ -64,6 +65,7 @@
 
 use anyhow::Context;
 use epigraph_db::repos::privatization::{PlanRow, PrivatizationRepository};
+use epigraph_db::repos::seal_map_rows::{SealMapRowsRepository, SealedMapRows};
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use epigraph_jobs::privatization::{self as lifecycle, DispatchKind};
 use sqlx::PgConnection;
@@ -449,4 +451,68 @@ pub async fn purge_sealed_centroids(
     .context("writing the audit row")?;
     tx.commit().await.context("commit")?;
     Ok(deleted)
+}
+
+/// The `security_events.event_type` of an applied map-row pass.
+pub const MAP_ROWS_EVENT: &str = "operator.sealed_map_rows_cleared";
+
+/// The one-off pass of backlog 06cdffaa over the claim map: for every sealed
+/// claim, the stored labels of its clustering run and of its graph
+/// neighbourhoods become placeholders and its graph membership rows go; so do
+/// the cluster labels whose source members cannot be told
+/// ([`epigraph_db::repos::seal_map_rows`]). A dry run only READS; `apply`
+/// clears them and writes one [`MAP_ROWS_EVENT`] `security_events` row with the
+/// counts, the operator's origin and `reason`, in one transaction. Either way
+/// it returns the rows. Run `--apply` as the table owner, as the seal runs.
+///
+/// # Errors
+/// A blank `reason` (before any statement), or a statement failed; nothing is
+/// written.
+pub async fn clear_sealed_map_rows(
+    conn: &mut PgConnection,
+    apply: bool,
+    reason: &str,
+) -> anyhow::Result<SealedMapRows> {
+    if reason.trim().is_empty() {
+        anyhow::bail!("--reason must say why (it is recorded in the audit row); nothing was done");
+    }
+    if !apply {
+        return Ok(SealMapRowsRepository::find_sealed_conn(conn).await?);
+    }
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let cleared = SealMapRowsRepository::clear_sealed_conn(&mut tx)
+        .await
+        .context("clearing the map rows (on a 42501, run --apply as the table owner)")?;
+    let details = serde_json::json!({
+        "command": "privatization clear-sealed-map-rows",
+        "operator": super::restrict::operator_details(&mut tx).await?,
+        "labels_replaced": cleared.labels.len(),
+        "untraced_labels_replaced": cleared.untraced_labels.len(),
+        "neighborhood_labels_replaced": cleared.neighborhoods.len(),
+        "memberships_deleted": cleared
+            .memberships
+            .iter()
+            .map(|(table, rows)| ((*table).to_string(), serde_json::json!(rows)))
+            .collect::<serde_json::Map<_, _>>(),
+        "reason": reason,
+    });
+    let (client_addr, _) = SecurityEventRepository::connection_origin_conn(&mut tx).await?;
+    SecurityEventRepository::log_conn(
+        &mut tx,
+        &SecurityEventRow {
+            id: Uuid::new_v4(),
+            event_type: MAP_ROWS_EVENT.to_string(),
+            agent_id: None,
+            success: Some(true),
+            details,
+            ip_address: client_addr,
+            user_agent: None,
+            correlation_id: None,
+            created_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .context("writing the audit row")?;
+    tx.commit().await.context("commit")?;
+    Ok(cleared)
 }
