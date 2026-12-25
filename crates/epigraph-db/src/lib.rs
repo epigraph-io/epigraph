@@ -140,7 +140,8 @@ pub use repos::{
 };
 pub use repos::{
     carries_dedup_identity_key, is_telemetry_shaped, reserved_edge_property_refusal,
-    workflow_source_edge_refusal, ActivityRepository, AdminClaimAction, AdminClaimWrite,
+    unreadable_parts_left_out, workflow_refusal, workflow_source_edge_refusal,
+    workflow_undo_needs_own_sign_in, ActivityRepository, AdminClaimAction, AdminClaimWrite,
     AdminToken, AgentKeyRepository, AgentKeyRow, AgentPublicProfile, AgentRepository,
     AlternativePairRow, AlternativeSetRepository, AnalysisRecord, AnalysisRepository,
     AssertionNonceRepository, AttestedKeyRow, AuthorOperator, BehavioralExecutionRepository,
@@ -188,12 +189,13 @@ pub use repos::{
     ThemeMemberRow, ThemeSummaryRow, TraceProvenanceStep, TripleRepository, TripleRow,
     UnmarkedDuplicate, WebhookSubscriptionRepository, WebhookSubscriptionRow,
     WorkflowExecutionRepository, WorkflowExecutionRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
-    WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository, WorkflowRunRepository,
-    WorkflowRunRow, DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING,
-    DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS,
-    NOT_EMBED_OPTED_OUT_PLAN_CLAIM, PRUNABLE_EVENT_TYPES, RESERVED_EDGE_PROPERTIES,
-    RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
-    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
+    WorkflowPlanToShare, WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository,
+    WorkflowRowOutcome, WorkflowRunRepository, WorkflowRunRow, DEDUP_IDENTITY_KEY_RESERVED,
+    DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
+    EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM, PRUNABLE_EVENT_TYPES,
+    RESERVED_EDGE_PROPERTIES, RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP,
+    RETRACTION_PROPERTY, SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING,
+    SUPERSEDE_ACT_TOOLS,
 };
 pub use repos::{
     create_ingest_author_edge_if_absent_conn, AuthorRecord, IngestAuthorRepository,

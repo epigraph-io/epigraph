@@ -1769,6 +1769,7 @@ async fn only_a_persons_own_token_shares_or_publicizes(pool: PgPool) {
             &s.server,
             &av,
             ShareClaimsWithTeamParams {
+                workflow_id: None,
                 claim_ids: vec![c.to_string()],
                 selection: None,
                 dry_run: Some(false),
@@ -1964,6 +1965,7 @@ async fn the_undo_a_share_returns_takes_every_moved_claim_back(pool: PgPool) {
             &s.server,
             &av,
             epigraph_mcp::types::NarrowClaimsParams {
+                workflow_ids: Vec::new(),
                 claim_ids,
                 to: "private".to_string(),
                 reason: "undo".to_string(),

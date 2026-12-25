@@ -999,3 +999,84 @@ async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
     assert_eq!(status, 200, "{body}");
     assert_eq!(tenancy(&pool, b).await, ("group".to_string(), home));
 }
+
+/// The REST twin of the MCP workflow share (migration 487): `workflow_id`
+/// moves the row with its plan, with a dry run first, and
+/// `/claims/narrow {workflow_ids}` takes both back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_a_workflow_over_http_and_take_it_back(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-wf-team").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-wf-alice").await;
+    add_member(&pool, t, alice, "writer").await;
+    let step = private_claim(&pool, alice, home, "http plan step").await;
+    let wf: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, owner_group_id, \
+                                visibility, metadata) \
+         VALUES (gen_random_uuid(), 'http-shared-plan', 0, 'goal', $1, 'group', \
+                 jsonb_build_object('epigraph_submitted_by', $2::text)) RETURNING id",
+    )
+    .bind(home)
+    .bind(alice)
+    .fetch_one(&pool)
+    .await
+    .expect("workflow");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'workflow', $2, 'claim', 'executes')",
+    )
+    .bind(wf)
+    .bind(step)
+    .execute(&pool)
+    .await
+    .expect("executes edge");
+    let owner = || async {
+        sqlx::query_scalar::<_, Uuid>("SELECT owner_group_id FROM workflows WHERE id = $1")
+            .bind(wf)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+    };
+    let path = "/api/v1/claims/share-with-team";
+    let req = |dry_run: bool| json!({"workflow_id": wf, "dry_run": dry_run, "group_id": t, "reason": "share"});
+
+    let (status, body) = send(addr, reqwest::Method::POST, path, alice, req(true)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["plan"]["effects"]["workflows"][0]["outcome"], "shared",
+        "{body}"
+    );
+    assert_eq!(owner().await, home, "a dry run moves nothing");
+
+    let (status, body) = send(
+        addr,
+        reqwest::Method::POST,
+        path,
+        alice,
+        json!({"workflow_id": wf, "claim_ids": [step], "group_id": t, "reason": "both"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    let (status, body) = send(addr, reqwest::Method::POST, path, alice, req(false)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["workflows"][0]["outcome"], "shared", "{body}");
+    assert_eq!(body["unreadable_parts_left_out"], false, "{body}");
+    assert_eq!(owner().await, t);
+    assert_eq!(tenancy(&pool, step).await, ("group".to_string(), t));
+
+    let (status, body) = send(
+        addr,
+        reqwest::Method::POST,
+        "/api/v1/claims/narrow",
+        alice,
+        json!({"claim_ids": body["undo"]["claim_ids"], "workflow_ids": body["undo"]["workflow_ids"],
+               "to": "private", "reason": "undo"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["workflows"][0]["outcome"], "returned", "{body}");
+    assert_eq!(body["unreadable_parts_left_out"], false, "{body}");
+    assert_eq!(owner().await, home);
+    assert_eq!(tenancy(&pool, step).await, ("group".to_string(), home));
+}

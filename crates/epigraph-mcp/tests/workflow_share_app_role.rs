@@ -1,0 +1,1907 @@
+//! A hierarchical workflow's row moves with its plan claims when they are
+//! shared with a team, and comes back with them (migration 487; backlogs
+//! 159c1462, b40a1dfc), on the APPLICATION ROLE.
+//!
+//! Every server is built from ONE `ScopedPool` downgraded to `epigraph_app`,
+//! and every "who can read it" question is asked on a connection of that pool
+//! stamped as the reader. Seeding runs on the superuser pool; the workflows are
+//! written by `ingest_workflow` and edited by `add_step` / `evolve_step`, so a
+//! plan here is a plan as the tools write it.
+//!
+//! What is pinned:
+//! * sharing by `workflow_id` moves every generation's row, its `executes`
+//!   edges and every plan claim, every version of a step included; a teammate
+//!   then finds the workflow and can add a step to it, a stranger sees nothing;
+//! * its dry run reports the same and changes nothing;
+//! * sharing the plan's claims by id moves the row too, once the team can read
+//!   the whole plan; a share of part of it leaves the row and says what is left;
+//! * a workflow whose claims were shared before its row followed is completed
+//!   by sharing it, with no claim left to move;
+//! * the refusals change nothing: half a plan handed to the definer, an
+//!   operated agent, a reader of home the team does not have, another person's
+//!   workflow, a `workflow_id` with another target;
+//! * the undo takes rows and claims back together, and is refused once a
+//!   teammate has built on the workflow, or it has a run record or outcome
+//!   report the share did not list;
+//! * an application session cannot write either audit event itself;
+//! * a narrowing without the person's own sign-in lists the rows that stay;
+//! * a generation or a plan claim the caller cannot read stays, is named
+//!   nowhere, and the answer says only that something was left out;
+//! * operation atoms stay, and a teammate's generation that repeats one needs it
+//!   shared too;
+//! * the share locks the row before any claim, as a plan edit does;
+//! * a step added while the share runs ends in the group the plan ends in, and
+//!   so does a generation ingested while it runs, or just before it.
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+mod common;
+use common::*;
+
+use epigraph_auth::{AuthContext, ClientType};
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode, WorkflowRepository};
+use epigraph_ingest::workflow::WorkflowExtraction;
+use epigraph_mcp::errors::McpError;
+use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools;
+use epigraph_mcp::tools::evolve_step::EvolveStepParams;
+use epigraph_mcp::tools::step_ops::AddStepParams;
+use epigraph_mcp::tools::visibility::{narrow_claims, share_claims_with_team};
+use epigraph_mcp::types::{
+    FindWorkflowHierarchicalParams, IngestWorkflowParams, NarrowClaimsParams, SelectionParams,
+    ShareClaimsWithTeamParams,
+};
+use serde_json::Value;
+use sqlx::PgPool;
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+struct AppRole {
+    server: EpiGraphMcpFull,
+    scoped: ScopedPool,
+}
+
+async fn app_role(pool: &PgPool) -> AppRole {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: every arm here is vacuous"
+    );
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let server = build_scoped_test_server(plain, scoped.clone());
+    server.server_agent_id().await.expect("server agent");
+    AppRole { server, scoped }
+}
+
+fn token(agent: Uuid) -> AuthContext {
+    AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: ClientType::Human,
+        scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+async fn viewer(pool: &PgPool, agent: Uuid) -> Viewer {
+    Viewer::resolve(pool, agent).await.expect("resolve")
+}
+
+/// A keyed TEAM group, with no members.
+async fn team(pool: &PgPool, label: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let key: Vec<u8> = id.as_bytes().iter().copied().cycle().take(32).collect();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, $2, 'did:epigraph:test-team:' || $1::text, $3, 'team')",
+    )
+    .bind(id)
+    .bind(label)
+    .bind(&key)
+    .execute(pool)
+    .await
+    .expect("seed team");
+    id
+}
+
+async fn add_member(pool: &PgPool, group: Uuid, agent: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+/// One plan of one phase and two steps, each with one operation.
+fn extraction(canonical: &str, generation: u32) -> WorkflowExtraction {
+    let step = |text: &str| {
+        serde_json::json!({
+            "compound": format!("{canonical}: {text}"),
+            "rationale": "because",
+            "operations": [format!("{canonical}: {text}, the operation")],
+            "generality": [1],
+            "confidence": 0.7
+        })
+    };
+    serde_json::from_value(serde_json::json!({
+        "source": {
+            "canonical_name": canonical,
+            "goal": format!("Shared plan {canonical}"),
+            "generation": generation,
+            "authors": [],
+        },
+        "thesis": format!("Shared plan thesis {canonical} {generation}"),
+        "thesis_derivation": "TopDown",
+        "phases": [{
+            "title": "Body",
+            "summary": format!("Shared plan phase {canonical} {generation}"),
+            "steps": [step(&format!("gather {generation}")), step("write it up")]
+        }],
+        "relationships": []
+    }))
+    .expect("workflow extraction")
+}
+
+/// `ingest_workflow` of [`extraction`] as `agent`, private to `home`.
+async fn ingest(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    home: Uuid,
+    canonical: &str,
+    generation: u32,
+) -> Uuid {
+    try_ingest(pool, s, agent, home, canonical, generation)
+        .await
+        .expect("ingest_workflow")
+}
+
+async fn try_ingest(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    home: Uuid,
+    canonical: &str,
+    generation: u32,
+) -> Result<Uuid, McpError> {
+    tools::workflow_ingest::ingest_workflow(
+        &s.server,
+        &viewer(pool, agent).await,
+        IngestWorkflowParams {
+            extraction: extraction(canonical, generation),
+            tenancy: Some(
+                serde_json::from_value(
+                    serde_json::json!({"visibility": "group", "owner_group_id": home}),
+                )
+                .expect("tenancy"),
+            ),
+            embed: Some(false),
+            force_new: None,
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .map(|out| parse_uuid_field(&first_text(&out), "workflow_id"))
+}
+
+async fn add_step(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    canonical: &str,
+    text: &str,
+) -> Result<Value, McpError> {
+    tools::step_ops::add_step(
+        &s.server,
+        &viewer(pool, agent).await,
+        AddStepParams {
+            canonical_name: canonical.to_string(),
+            step_text: text.to_string(),
+            position: None,
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .map(|r| first_text(&r))
+}
+
+/// The claims `workflows` execute at `levels`, retired versions of a step
+/// included.
+async fn plan_claims(pool: &PgPool, workflows: &[Uuid], operations: bool) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "WITH run AS (SELECT c.* FROM edges e JOIN claims c ON c.id = e.target_id \
+                       WHERE e.source_id = ANY($1) AND e.relationship = 'executes' \
+                         AND (c.properties ->> 'level' = '3') = $2) \
+         SELECT id FROM run UNION \
+         SELECT b.id FROM run JOIN claims b ON b.step_lineage_id = run.step_lineage_id \
+          WHERE NOT $2 ORDER BY 1",
+    )
+    .bind(workflows)
+    .bind(operations)
+    .fetch_all(pool)
+    .await
+    .expect("plan claims")
+}
+
+/// Every `(visibility, owner)` the rows, the `ids` and the rows' `executes`
+/// edges into them have.
+async fn pairs(pool: &PgPool, workflows: &[Uuid], ids: &[Uuid]) -> BTreeSet<(String, Uuid)> {
+    sqlx::query_as(
+        "SELECT visibility::text, owner_group_id FROM workflows WHERE id = ANY($1) \
+         UNION SELECT visibility::text, owner_group_id FROM claims WHERE id = ANY($2) \
+         UNION SELECT visibility::text, owner_group_id FROM edges \
+                WHERE source_id = ANY($1) AND relationship = 'executes' AND target_id = ANY($2)",
+    )
+    .bind(workflows)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .expect("pairs")
+    .into_iter()
+    .collect()
+}
+
+fn only(group: Uuid) -> BTreeSet<(String, Uuid)> {
+    BTreeSet::from([("group".to_string(), group)])
+}
+
+async fn row_owner(pool: &PgPool, workflow: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT owner_group_id FROM workflows WHERE id = $1")
+        .bind(workflow)
+        .fetch_one(pool)
+        .await
+        .expect("row")
+}
+
+/// Tenancy of everything, and the audit rows: what "nothing was changed" means.
+async fn image(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT 'w' || id || visibility || owner_group_id FROM workflows \
+         UNION ALL SELECT 'c' || id || visibility || owner_group_id FROM claims \
+         UNION ALL SELECT 'e' || id || visibility || owner_group_id FROM edges \
+         UNION ALL SELECT 's' || id || event_type FROM security_events \
+                    WHERE event_type LIKE 'workflow.%' OR event_type LIKE 'claim.%' ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("image")
+}
+
+async fn audits(pool: &PgPool, event_type: &str) -> Vec<(Option<Uuid>, Value)> {
+    sqlx::query_as("SELECT agent_id, details FROM security_events WHERE event_type = $1")
+        .bind(event_type)
+        .fetch_all(pool)
+        .await
+        .expect("audit rows")
+}
+
+/// The generations of `canonical` that `find_workflow_hierarchical` gives `agent`.
+async fn finds(pool: &PgPool, s: &AppRole, agent: Uuid, canonical: &str) -> usize {
+    let out = tools::workflow_hierarchical::find_workflow_hierarchical(
+        &s.server,
+        &viewer(pool, agent).await,
+        FindWorkflowHierarchicalParams {
+            query: canonical.to_string(),
+            limit: Some(20),
+            resolve_to_latest: None,
+            min_truth: Some(0.0),
+            portability: None,
+        },
+    )
+    .await
+    .expect("find");
+    first_text(&out)
+        .to_string()
+        .matches(&format!("\"canonical_name\":\"{canonical}\""))
+        .count()
+}
+
+struct Share<'a> {
+    claims: &'a [Uuid],
+    workflow: Option<Uuid>,
+    group: Uuid,
+    dry_run: bool,
+}
+
+async fn share(pool: &PgPool, s: &AppRole, agent: Uuid, p: Share<'_>) -> Result<Value, McpError> {
+    share_claims_with_team(
+        &s.server,
+        &viewer(pool, agent).await,
+        ShareClaimsWithTeamParams {
+            claim_ids: p.claims.iter().map(Uuid::to_string).collect(),
+            workflow_id: p.workflow.map(|w| w.to_string()),
+            dry_run: Some(p.dry_run),
+            group_id: p.group.to_string(),
+            reason: "the team runs this plan".to_string(),
+            ..ShareClaimsWithTeamParams::default()
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .map(|r| first_text(&r))
+}
+
+async fn share_workflow(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    workflow: Uuid,
+    group: Uuid,
+    dry_run: bool,
+) -> Result<Value, McpError> {
+    let p = Share {
+        claims: &[],
+        workflow: Some(workflow),
+        group,
+        dry_run,
+    };
+    share(pool, s, agent, p).await
+}
+
+async fn take_back(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    claims: Vec<String>,
+    workflows: Vec<String>,
+) -> Result<Value, McpError> {
+    narrow_claims(
+        &s.server,
+        &viewer(pool, agent).await,
+        NarrowClaimsParams {
+            claim_ids: claims,
+            workflow_ids: workflows,
+            to: "private".to_string(),
+            reason: "shared by mistake".to_string(),
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .map(|r| first_text(&r))
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    serde_json::from_value(v.clone()).unwrap_or_default()
+}
+
+fn uuids(v: &Value) -> BTreeSet<Uuid> {
+    strings(v)
+        .iter()
+        .map(|s| s.parse().expect("uuid"))
+        .collect()
+}
+
+/// `outcome` per workflow of a response's `workflows`.
+fn outcome_of(body: &Value, workflow: Uuid) -> String {
+    body["workflows"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|r| r["workflow_id"] == workflow.to_string())
+        })
+        .and_then(|r| r["outcome"].as_str())
+        .unwrap_or_else(|| panic!("no outcome for {workflow}: {body}"))
+        .to_string()
+}
+
+/// The claims and not the row, by the claims' own definer: a split plan.
+async fn share_claims_only(conn: &mut sqlx::PgConnection, ids: &[Uuid], group: Uuid) {
+    let outcomes: Vec<String> = sqlx::query_scalar(
+        "SELECT outcome FROM epigraph_share_claims_with_team($1, $2, 'claims only', true)",
+    )
+    .bind(ids)
+    .bind(group)
+    .fetch_all(conn)
+    .await
+    .expect("claims only");
+    assert!(
+        !outcomes.is_empty() && outcomes.iter().all(|o| o == "shared"),
+        "PRECONDITION: {outcomes:?}"
+    );
+}
+
+/// The return definer called on its own, without the claims.
+async fn return_outcomes(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    wf: Uuid,
+) -> Vec<epigraph_db::WorkflowRowOutcome> {
+    let v = viewer(pool, agent).await;
+    let mut conn = s.scoped.acquire_as(&v).await.expect("conn");
+    WorkflowRepository::return_rows_conn(&mut conn, &[wf], "rows only")
+        .await
+        .expect("an outcome")
+}
+
+/// [`return_outcomes`] as `(id, outcome)`.
+async fn return_rows(pool: &PgPool, s: &AppRole, agent: Uuid, wf: Uuid) -> Vec<(Uuid, String)> {
+    return_outcomes(pool, s, agent, wf)
+        .await
+        .into_iter()
+        .map(|r| (r.workflow_id, r.outcome))
+        .collect()
+}
+
+/// Evolve the "gather" step of `workflow`, generation `generation` of `name`.
+/// The `executes` edge stays on the old version; the new one, returned, belongs
+/// to the plan by its step lineage alone.
+async fn evolve_the_gather_step(
+    pool: &PgPool,
+    c: &Cast,
+    name: &str,
+    workflow: Uuid,
+    generation: u32,
+) -> Uuid {
+    let old: Uuid = sqlx::query_scalar(
+        "SELECT c.id FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_id = $1 AND e.relationship = 'executes' AND c.content LIKE $2 \
+            AND c.properties ->> 'level' = '2'",
+    )
+    .bind(workflow)
+    .bind(format!("%gather {generation}"))
+    .fetch_one(pool)
+    .await
+    .expect("step");
+    tools::evolve_step::evolve_step(
+        &c.s.server,
+        &viewer(pool, c.alice).await,
+        EvolveStepParams {
+            parent_id: old.to_string(),
+            canonical_name: None,
+            step_index: None,
+            step_lineage_id: String::new(),
+            content: format!("{name}: gather {generation}, and check it"),
+            edge_type: "supersedes".to_string(),
+            rationale: Some("refined".to_string()),
+            level: Some(2),
+        },
+        Some(&token(c.alice)),
+    )
+    .await
+    .expect("evolve_step");
+    let new: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT n.id FROM claims o JOIN claims n ON n.step_lineage_id = o.step_lineage_id \
+          WHERE o.id = $1 AND n.id <> o.id \
+            AND NOT EXISTS (SELECT 1 FROM edges e \
+                             WHERE e.target_id = n.id AND e.relationship = 'executes')",
+    )
+    .bind(old)
+    .fetch_all(pool)
+    .await
+    .expect("the new version");
+    assert_eq!(new.len(), 1, "PRECONDITION: {new:?}");
+    new[0]
+}
+
+/// Alice (a person), her home group, a team she writes, and a teammate.
+struct Cast {
+    s: AppRole,
+    alice: Uuid,
+    home: Uuid,
+    team: Uuid,
+    bob: Uuid,
+}
+
+async fn cast(pool: &PgPool, label: &str) -> Cast {
+    let s = app_role(pool).await;
+    let t = team(pool, &format!("{label}-team")).await;
+    let (alice, home) = fixture::seed_human_operator(pool, &format!("{label}-alice")).await;
+    let (bob, _) = fixture::seed_human_operator(pool, &format!("{label}-bob")).await;
+    add_member(pool, t, alice, "writer").await;
+    add_member(pool, t, bob, "writer").await;
+    Cast {
+        s,
+        alice,
+        home,
+        team: t,
+        bob,
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_shared_workflow_moves_whole_and_comes_back_whole(pool: PgPool) {
+    let c = cast(&pool, "wfs").await;
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "wfs-carol").await;
+    let name = "wfs-whole-plan";
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, name, 0).await;
+    let gen1 = ingest(&pool, &c.s, c.alice, c.home, name, 1).await;
+    let evolved = evolve_the_gather_step(&pool, &c, name, gen1, 1).await;
+
+    let rows = [gen0, gen1];
+    let plan = plan_claims(&pool, &rows, false).await;
+    let atoms = plan_claims(&pool, &rows, true).await;
+    assert!(
+        plan.contains(&evolved) && plan.len() >= 7,
+        "PRECONDITION: {plan:?}"
+    );
+    assert!(!atoms.is_empty(), "PRECONDITION");
+    assert_eq!(
+        pairs(&pool, &rows, &plan).await,
+        only(c.home),
+        "PRECONDITION"
+    );
+    assert_eq!(finds(&pool, &c.s, c.bob, name).await, 0, "PRECONDITION");
+
+    let before = image(&pool).await;
+    let dry = share_workflow(&pool, &c.s, c.alice, gen0, c.team, true)
+        .await
+        .expect("dry run");
+    assert_eq!(image(&pool).await, before, "a dry run changes nothing");
+    let effects = &dry["plan"]["effects"];
+    for row in rows {
+        assert_eq!(outcome_of(effects, row), "shared", "{dry}");
+    }
+    assert_eq!(
+        uuids(&dry["plan"]["workflow"]["operation_atoms_left"]),
+        atoms.iter().copied().collect(),
+        "the atoms are listed: {dry}"
+    );
+
+    let done = share_workflow(&pool, &c.s, c.alice, gen0, c.team, false)
+        .await
+        .expect("share");
+    assert_eq!(done["changed"], true, "{done}");
+    for row in rows {
+        assert_eq!(outcome_of(&done, row), "shared", "{done}");
+    }
+    assert_eq!(done["undo"], effects["undo"], "the dry run told the undo");
+    for said in [effects, &done] {
+        assert_eq!(said["unreadable_parts_left_out"], false, "{said}");
+    }
+    assert_eq!(uuids(&done["undo"]["workflow_ids"]), BTreeSet::from(rows));
+    assert_eq!(
+        pairs(&pool, &rows, &plan).await,
+        only(c.team),
+        "rows, claims and edges together"
+    );
+    assert_eq!(pairs(&pool, &[], &atoms).await, only(c.home), "atoms stay");
+    let logged = audits(&pool, "workflow.shared_with_team").await;
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].0, Some(c.alice));
+    assert_eq!(uuids(&logged[0].1["workflow_ids"]), BTreeSet::from(rows));
+
+    assert!(
+        finds(&pool, &c.s, c.bob, name).await > 0,
+        "a teammate finds it"
+    );
+    assert_eq!(
+        finds(&pool, &c.s, carol, name).await,
+        0,
+        "a stranger does not"
+    );
+
+    // The undo the share answered with.
+    let back = take_back(
+        &pool,
+        &c.s,
+        c.alice,
+        strings(&done["undo"]["claim_ids"]),
+        strings(&done["undo"]["workflow_ids"]),
+    )
+    .await
+    .expect("undo");
+    for row in rows {
+        assert_eq!(outcome_of(&back, row), "returned", "{back}");
+    }
+    assert_eq!(back["unreadable_parts_left_out"], false, "{back}");
+    assert_eq!(pairs(&pool, &rows, &plan).await, only(c.home));
+    assert_eq!(finds(&pool, &c.s, c.bob, name).await, 0);
+    assert_eq!(audits(&pool, "workflow.returned_from_team").await.len(), 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sharing_the_plans_claims_moves_the_row_once_the_plan_is_whole(pool: PgPool) {
+    let c = cast(&pool, "wfi").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfi-by-claims", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+    let (last, most) = plan.split_last().expect("claims");
+
+    let some = Share {
+        claims: most,
+        workflow: None,
+        group: c.team,
+        dry_run: false,
+    };
+    let part = share(&pool, &c.s, c.alice, some).await.expect("part");
+    assert_eq!(outcome_of(&part, wf), "refused_plan_behind", "{part}");
+    assert_eq!(
+        uuids(&part["workflows"][0]["claims_behind"]),
+        BTreeSet::from([*last]),
+        "{part}"
+    );
+    assert_eq!(
+        row_owner(&pool, wf).await,
+        c.home,
+        "half a plan moves no row"
+    );
+    assert_eq!(part["undo"].get("workflow_ids"), None, "{part}");
+
+    let rest = Share {
+        claims: &[*last],
+        workflow: None,
+        group: c.team,
+        dry_run: false,
+    };
+    let whole = share(&pool, &c.s, c.alice, rest).await.expect("rest");
+    assert_eq!(outcome_of(&whole, wf), "shared", "{whole}");
+    assert_eq!(pairs(&pool, &[wf], &plan).await, only(c.team));
+
+    // Taking one claim back leaves the row: the plan is not home.
+    let one = take_back(&pool, &c.s, c.alice, vec![last.to_string()], vec![])
+        .await
+        .expect("one claim back");
+    assert_eq!(outcome_of(&one, wf), "refused_plan_behind", "{one}");
+    assert_eq!(row_owner(&pool, wf).await, c.team);
+    // Naming the workflow then asks for all of it, or nothing.
+    let before = image(&pool).await;
+    let err = take_back(
+        &pool,
+        &c.s,
+        c.alice,
+        vec![most[0].to_string()],
+        vec![wf.to_string()],
+    )
+    .await
+    .expect_err("the rest of the plan is still the team's");
+    assert!(
+        err.message.contains("rest of") || err.message.contains("whole plan"),
+        "{err:?}"
+    );
+    assert_eq!(image(&pool).await, before);
+    let all = take_back(
+        &pool,
+        &c.s,
+        c.alice,
+        most.iter().map(Uuid::to_string).collect(),
+        vec![],
+    )
+    .await
+    .expect("the rest back");
+    assert_eq!(outcome_of(&all, wf), "returned", "{all}");
+    assert_eq!(pairs(&pool, &[wf], &plan).await, only(c.home));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_left_behind_by_an_earlier_share_is_moved_by_sharing_the_workflow(pool: PgPool) {
+    let c = cast(&pool, "wfl").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfl-left-behind", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+    // The claims alone, by their own definer: what a share did before 487.
+    let v = viewer(&pool, c.alice).await;
+    let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+    share_claims_only(&mut conn, &plan, c.team).await;
+    drop(conn);
+    assert_eq!(row_owner(&pool, wf).await, c.home, "PRECONDITION: split");
+    assert_eq!(finds(&pool, &c.s, c.bob, "wfl-left-behind").await, 0);
+
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("completes the share");
+    assert_eq!(done["changed"], true, "{done}");
+    assert_eq!(done["results"], serde_json::json!([]), "{done}");
+    assert_eq!(outcome_of(&done, wf), "shared", "{done}");
+    assert_eq!(pairs(&pool, &[wf], &plan).await, only(c.team));
+    assert!(finds(&pool, &c.s, c.bob, "wfl-left-behind").await > 0);
+
+    // Again: nothing to move, said so, nothing audited.
+    let before = image(&pool).await;
+    let again = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("again");
+    assert_eq!(again["changed"], false, "{again}");
+    assert_eq!(image(&pool).await, before);
+
+    // Two generations, one with its claims in the team: neither row moves alone.
+    let first = ingest(&pool, &c.s, c.alice, c.home, "wfl-generations", 0).await;
+    let second = ingest(&pool, &c.s, c.alice, c.home, "wfl-generations", 1).await;
+    let v = viewer(&pool, c.alice).await;
+    let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+    share_claims_only(
+        &mut conn,
+        &plan_claims(&pool, &[first], false).await,
+        c.team,
+    )
+    .await;
+    let out = WorkflowRepository::share_rows_conn(&mut conn, &[first], c.team, "rows")
+        .await
+        .expect("an outcome");
+    let said = |id: Uuid| {
+        out.iter()
+            .find(|r| r.workflow_id == id)
+            .map(|r| r.outcome.as_str())
+    };
+    assert_eq!(said(first), Some("refused_generation_behind"), "{out:?}");
+    assert_eq!(said(second), Some("refused_plan_behind"), "{out:?}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn what_may_not_move_is_refused_and_nothing_changes(pool: PgPool) {
+    let c = cast(&pool, "wfr").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfr-refused", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+
+    // The definer called directly, with every claim but one with the team.
+    {
+        let v = viewer(&pool, c.alice).await;
+        let mut tx = c.s.scoped.begin_as(&v).await.expect("tx");
+        share_claims_only(&mut tx, &plan[1..], c.team).await;
+        let out = WorkflowRepository::share_rows_conn(&mut tx, &[wf], c.team, "row only")
+            .await
+            .expect("an outcome");
+        assert_eq!(out[0].outcome, "refused_plan_behind", "{out:?}");
+        assert_eq!(out[0].claims_behind, vec![plan[0]], "{out:?}");
+        tx.rollback().await.expect("rollback");
+    }
+
+    // An operated agent of alice's, a writer of both groups: only that it is
+    // no person stops it.
+    let (crew, _) = fixture::seed_agent_with_group(&pool, "wfr-crew").await;
+    add_member(&pool, c.home, crew, "writer").await;
+    add_member(&pool, c.team, crew, "writer").await;
+    {
+        let mut conn = pool.acquire().await.expect("conn");
+        epigraph_db::AgentRepository::link_operator(&mut conn, crew, c.alice)
+            .await
+            .expect("link");
+    }
+    let before = image(&pool).await;
+    {
+        let v = viewer(&pool, crew).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let out = WorkflowRepository::share_rows_conn(&mut conn, &[wf], c.team, "agent")
+            .await
+            .expect("an outcome");
+        assert_eq!(out[0].outcome, "refused_not_human", "{out:?}");
+    }
+    // Bob does not read it: it answers as a missing one.
+    let missing = share_workflow(&pool, &c.s, c.bob, Uuid::new_v4(), c.team, false)
+        .await
+        .expect_err("missing");
+    let unread = share_workflow(&pool, &c.s, c.bob, wf, c.team, false)
+        .await
+        .expect_err("unreadable");
+    assert_eq!(missing.code, unread.code);
+    assert_eq!(
+        missing.message.split(' ').count(),
+        unread.message.split(' ').count(),
+        "{missing:?} / {unread:?}"
+    );
+    // A team alice only reads.
+    let elsewhere = team(&pool, "wfr-elsewhere").await;
+    add_member(&pool, elsewhere, c.alice, "reader").await;
+    share_workflow(&pool, &c.s, c.alice, wf, elsewhere, false)
+        .await
+        .expect_err("not a writer there");
+    {
+        let v = viewer(&pool, c.alice).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let out = WorkflowRepository::share_rows_conn(&mut conn, &[wf], elsewhere, "row")
+            .await
+            .expect("an outcome");
+        assert_eq!(out[0].outcome, "refused_not_team_writer", "{out:?}");
+    }
+    // One target only.
+    let both = Share {
+        claims: &plan[..1],
+        workflow: Some(wf),
+        group: c.team,
+        dry_run: false,
+    };
+    share(&pool, &c.s, c.alice, both)
+        .await
+        .expect_err("two targets");
+    let err = share_claims_with_team(
+        &c.s.server,
+        &viewer(&pool, c.alice).await,
+        ShareClaimsWithTeamParams {
+            workflow_id: Some(wf.to_string()),
+            selection: Some(SelectionParams {
+                root: plan[0].to_string(),
+                ..SelectionParams::default()
+            }),
+            dry_run: Some(false),
+            group_id: c.team.to_string(),
+            reason: "two".to_string(),
+            ..ShareClaimsWithTeamParams::default()
+        },
+        Some(&token(c.alice)),
+    )
+    .await
+    .expect_err("two targets");
+    assert!(err.message.contains("only one of them"), "{err:?}");
+    share_claims_with_team(
+        &c.s.server,
+        &viewer(&pool, c.alice).await,
+        ShareClaimsWithTeamParams {
+            workflow_id: Some(wf.to_string()),
+            hull: Some(false),
+            dry_run: Some(false),
+            group_id: c.team.to_string(),
+            reason: "no versions".to_string(),
+            ..ShareClaimsWithTeamParams::default()
+        },
+        Some(&token(c.alice)),
+    )
+    .await
+    .expect_err("a workflow moves with its step versions");
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+
+    // An edge of it is sealed for alice's home group.
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(c.home)
+    .execute(&pool)
+    .await
+    .expect("key epoch");
+    let sealed: Uuid = sqlx::query_scalar(
+        "INSERT INTO edge_encryption (edge_id, group_id, epoch, privacy_tier, encrypted_labels) \
+         SELECT id, $2, 0, 'fully_private', ''::bytea FROM edges \
+          WHERE source_id = $1 AND relationship = 'executes' LIMIT 1 RETURNING edge_id",
+    )
+    .bind(wf)
+    .bind(c.home)
+    .fetch_one(&pool)
+    .await
+    .expect("seal");
+    {
+        let v = viewer(&pool, c.alice).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let out = WorkflowRepository::share_rows_conn(&mut conn, &[wf], c.team, "row")
+            .await
+            .expect("an outcome");
+        assert_eq!(out[0].outcome, "refused_sealed_edge", "{out:?}");
+    }
+    sqlx::query("DELETE FROM edge_encryption WHERE edge_id = $1")
+        .bind(sealed)
+        .execute(&pool)
+        .await
+        .expect("unseal");
+
+    // A person linked to alice acts from her home group: only what they wrote.
+    let (carol, _) = fixture::seed_agent_with_group(&pool, "wfr-carol").await;
+    {
+        let mut conn = pool.acquire().await.expect("conn");
+        epigraph_db::AgentRepository::link_operator(&mut conn, carol, c.alice)
+            .await
+            .expect("link");
+    }
+    fixture::make_human_operator(&pool, carol).await;
+    add_member(&pool, c.team, carol, "writer").await;
+    let carols = ingest(&pool, &c.s, carol, c.home, "wfr-carols", 0).await;
+    {
+        let v = viewer(&pool, carol).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        for (row, want) in [(wf, "refused_not_author"), (carols, "refused_plan_behind")] {
+            let out = WorkflowRepository::share_rows_conn(&mut conn, &[row], c.team, "row")
+                .await
+                .expect("an outcome");
+            assert_eq!(out[0].outcome, want, "{out:?}");
+        }
+    }
+    let before = image(&pool).await;
+
+    // Somebody reads alice's home group and not the team.
+    let (dora, _) = fixture::seed_agent_with_group(&pool, "wfr-dora").await;
+    add_member(&pool, c.home, dora, "reader").await;
+    share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect_err("dora would lose it");
+    {
+        let v = viewer(&pool, c.alice).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let out = WorkflowRepository::share_rows_conn(&mut conn, &[wf], c.team, "row")
+            .await
+            .expect("an outcome");
+        assert_eq!(out[0].outcome, "refused_share_readers_losing", "{out:?}");
+    }
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_workflow_a_teammate_built_on_is_not_taken_back(pool: PgPool) {
+    let c = cast(&pool, "wfb").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfb-built-on", 0).await;
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("share");
+    // Not bob's to take back.
+    let before = image(&pool).await;
+    take_back(&pool, &c.s, c.bob, vec![], vec![wf.to_string()])
+        .await
+        .expect_err("bob did not share it");
+    // Bob's readable groups do not hold alice's home, and the share was hers.
+    let answer = |o: &str| vec![(wf, o.to_string())];
+    assert_eq!(
+        return_rows(&pool, &c.s, c.bob, wf).await,
+        answer("refused_not_own")
+    );
+    // The row does not go home ahead of its claims.
+    assert_eq!(
+        return_rows(&pool, &c.s, c.alice, wf).await,
+        answer("refused_plan_behind")
+    );
+    assert_eq!(image(&pool).await, before);
+    // A teammate's outcome report is a record the share did not list.
+    let report: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflow_outcome_reports \
+             (workflow_id, reporter_id, success, outcome_details, result) \
+         VALUES ($1, $2, true, 'it worked', '{}'::jsonb) RETURNING id",
+    )
+    .bind(wf)
+    .bind(c.bob)
+    .fetch_one(&pool)
+    .await
+    .expect("report");
+    assert_eq!(
+        return_rows(&pool, &c.s, c.alice, wf).await,
+        answer("refused_records_since")
+    );
+    sqlx::query("DELETE FROM workflow_outcome_reports WHERE id = $1")
+        .bind(report)
+        .execute(&pool)
+        .await
+        .expect("no report");
+    assert_eq!(image(&pool).await, before);
+
+    // Past the undo window, bob would lose the row.
+    {
+        sqlx::query("UPDATE share_settings SET undo_window = interval '0'")
+            .execute(&pool)
+            .await
+            .expect("no window");
+        let v = viewer(&pool, c.alice).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let out = WorkflowRepository::return_rows_conn(&mut conn, &[wf], "too late")
+            .await
+            .expect("an outcome");
+        assert_eq!(out[0].outcome, "refused_readers_losing", "{out:?}");
+        sqlx::query("UPDATE share_settings SET undo_window = interval '48 hours'")
+            .execute(&pool)
+            .await
+            .expect("the window again");
+    }
+    assert_eq!(image(&pool).await, before);
+
+    add_step(&pool, &c.s, c.bob, "wfb-built-on", "bob's own step")
+        .await
+        .expect("a teammate with write access adds a step");
+    let plan = plan_claims(&pool, &[wf], false).await;
+    assert_eq!(
+        pairs(&pool, &[wf], &plan).await,
+        only(c.team),
+        "still one group"
+    );
+
+    let before = image(&pool).await;
+    take_back(
+        &pool,
+        &c.s,
+        c.alice,
+        strings(&done["undo"]["claim_ids"]),
+        strings(&done["undo"]["workflow_ids"]),
+    )
+    .await
+    .expect_err("built on");
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+}
+
+/// A link a teammate drew to the row itself, with no new step.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_teammates_generation_or_link_keeps_the_row_with_the_team(pool: PgPool) {
+    let c = cast(&pool, "wfg").await;
+    let undo = |done: &Value| {
+        (
+            strings(&done["undo"]["claim_ids"]),
+            strings(&done["undo"]["workflow_ids"]),
+        )
+    };
+    let grown = ingest(&pool, &c.s, c.alice, c.home, "wfg-generation", 0).await;
+    let done = share_workflow(&pool, &c.s, c.alice, grown, c.team, false)
+        .await
+        .expect("share");
+    // The steps' operation atoms stayed with alice, so a teammate's generation
+    // that repeats one is refused until she shares them too.
+    let atoms = plan_claims(&pool, &[grown], true).await;
+    let refused = try_ingest(&pool, &c.s, c.bob, c.team, "wfg-generation", 1)
+        .await
+        .expect_err("an atom the team cannot read");
+    assert!(
+        atoms
+            .iter()
+            .any(|a| refused.message.contains(&a.to_string())),
+        "{refused:?}"
+    );
+    let left = Share {
+        claims: &atoms,
+        workflow: None,
+        group: c.team,
+        dry_run: false,
+    };
+    share(&pool, &c.s, c.alice, left).await.expect("the atoms");
+    ingest(&pool, &c.s, c.bob, c.team, "wfg-generation", 1).await;
+    let before = image(&pool).await;
+    let (claims, rows) = undo(&done);
+    let err = take_back(&pool, &c.s, c.alice, claims, rows)
+        .await
+        .expect_err("a generation was added");
+    assert!(err.message.contains("built on"), "{err:?}");
+    // Bob's generation is itself answered as built on, not as somebody else's.
+    {
+        let v = viewer(&pool, c.alice).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let out = WorkflowRepository::return_rows_conn(&mut conn, &[grown], "back")
+            .await
+            .expect("an outcome");
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(
+            out.iter().all(|r| r.outcome == "refused_built_on"),
+            "{out:?}"
+        );
+    }
+    assert_eq!(image(&pool).await, before);
+
+    let linked = ingest(&pool, &c.s, c.alice, c.home, "wfg-link", 0).await;
+    let done = share_workflow(&pool, &c.s, c.alice, linked, c.team, false)
+        .await
+        .expect("share");
+    let note = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, visibility, \
+                             owner_group_id) \
+         VALUES ($1, 'a note on the plan', sha256($1::text::bytea), 0.7, $2, 'group', $3)",
+    )
+    .bind(note)
+    .bind(c.bob)
+    .bind(c.team)
+    .execute(&pool)
+    .await
+    .expect("note");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            signer_id, signature) \
+         VALUES ($1, 'claim', $2, 'workflow', 'relates_to', $3, decode(repeat('ab', 64), 'hex'))",
+    )
+    .bind(note)
+    .bind(linked)
+    .bind(c.bob)
+    .execute(&pool)
+    .await
+    .expect("link");
+    let before = image(&pool).await;
+    let (claims, rows) = undo(&done);
+    let err = take_back(&pool, &c.s, c.alice, claims, rows)
+        .await
+        .expect_err("a teammate linked to it");
+    assert!(err.message.contains("built on"), "{err:?}");
+    assert_eq!(image(&pool).await, before);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_application_session_cannot_write_the_share_events(pool: PgPool) {
+    let c = cast(&pool, "wfa").await;
+    let wf = Uuid::new_v4();
+    let v = viewer(&pool, c.alice).await;
+    let insert = "INSERT INTO security_events (event_type, agent_id, success, details) \
+                  VALUES ($1, $2, true, jsonb_build_object('workflow_ids', jsonb_build_array($3::text)))";
+    for event in [
+        "workflow.shared_with_team",
+        "workflow.returned_from_team",
+        " Workflow.Shared_With_Team",
+    ] {
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let err = sqlx::query(insert)
+            .bind(event)
+            .bind(c.alice)
+            .bind(wf)
+            .execute(&mut *conn)
+            .await
+            .expect_err(event);
+        assert!(err.to_string().contains("row-level security"), "{err}");
+    }
+    // CONTROL: the same session writes another event.
+    let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+    sqlx::query(insert)
+        .bind("workflow.looked_at")
+        .bind(c.alice)
+        .bind(wf)
+        .execute(&mut *conn)
+        .await
+        .expect("control");
+}
+
+/// `add_step` against the same plan while the share holds it: the step waits
+/// for the rows, then joins the plan where the plan is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_added_during_the_share_lands_with_the_plan(pool: PgPool) {
+    let c = cast(&pool, "wfc").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfc-meanwhile", 0).await;
+    let v = viewer(&pool, c.alice).await;
+    let mut tx = c.s.scoped.begin_as(&v).await.expect("tx");
+    let done = epigraph_engine::visibility_act::act(
+        &mut tx,
+        &v,
+        epigraph_engine::visibility_act::WideningAct::ShareWithTeam {
+            group_id: c.team,
+            hull: true,
+        },
+        &epigraph_engine::visibility_act::ActTarget::Workflow(wf),
+        "the team runs this plan",
+        false,
+    )
+    .await
+    .expect("share");
+    assert!(done.changed(), "PRECONDITION");
+    let step = add_step(&pool, &c.s, c.alice, "wfc-meanwhile", "a late step");
+    tokio::pin!(step);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut step).await;
+    assert!(early.is_err(), "the step waits for the share: {early:?}");
+    tx.commit().await.expect("commit");
+    step.await.expect("add_step after the share");
+    let plan = plan_claims(&pool, &[wf], false).await;
+    assert_eq!(
+        pairs(&pool, &[wf], &plan).await,
+        only(c.team),
+        "no step is left behind"
+    );
+}
+
+/// A plan edit holds the row, then takes the claims. A share that starts
+/// meanwhile waits for the row before it holds any claim, so the edit goes on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_waits_for_the_row_before_it_holds_a_claim(pool: PgPool) {
+    let c = cast(&pool, "wfo").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfo-order", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+    for by_id in [false, true] {
+        let mut edit = pool.begin().await.expect("edit");
+        sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+            .bind(wf)
+            .execute(&mut *edit)
+            .await
+            .expect("the row");
+        let p = Share {
+            claims: if by_id { &plan } else { &[] },
+            workflow: (!by_id).then_some(wf),
+            group: c.team,
+            dry_run: true,
+        };
+        let sharing = share(&pool, &c.s, c.alice, p);
+        tokio::pin!(sharing);
+        let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut sharing).await;
+        assert!(early.is_err(), "the share waits for the row: {early:?}");
+        sqlx::query("SELECT id FROM claims WHERE id = ANY($1) FOR UPDATE NOWAIT")
+            .bind(&plan)
+            .execute(&mut *edit)
+            .await
+            .expect("no claim is held by the waiting share");
+        edit.rollback().await.expect("rollback");
+        let done = sharing.await.expect("then it goes on");
+        assert_eq!(outcome_of(&done["plan"]["effects"], wf), "shared", "{done}");
+    }
+}
+
+/// `ingest_workflow` of [`extraction`] that declares no tenancy.
+async fn extend(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    canonical: &str,
+    generation: u32,
+) -> Result<Uuid, McpError> {
+    tools::workflow_ingest::ingest_workflow(
+        &s.server,
+        &viewer(pool, agent).await,
+        IngestWorkflowParams {
+            extraction: extraction(canonical, generation),
+            tenancy: None,
+            embed: Some(false),
+            force_new: None,
+        },
+        Some(&token(agent)),
+    )
+    .await
+    .map(|out| parse_uuid_field(&first_text(&out), "workflow_id"))
+}
+
+/// The group of every generation of `canonical`, in order.
+async fn generation_owners(pool: &PgPool, canonical: &str) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT owner_group_id FROM workflows WHERE canonical_name = $1 ORDER BY generation",
+    )
+    .bind(canonical)
+    .fetch_all(pool)
+    .await
+    .expect("generations")
+}
+
+/// A generation ingested while the share runs waits for it, then joins the
+/// lineage in the team, plan claims included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_generation_ingested_during_the_share_lands_with_the_team(pool: PgPool) {
+    let c = cast(&pool, "wfn").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfn-share-first", 0).await;
+    let v = viewer(&pool, c.alice).await;
+    let mut tx = c.s.scoped.begin_as(&v).await.expect("tx");
+    let done = epigraph_engine::visibility_act::act(
+        &mut tx,
+        &v,
+        epigraph_engine::visibility_act::WideningAct::ShareWithTeam {
+            group_id: c.team,
+            hull: true,
+        },
+        &epigraph_engine::visibility_act::ActTarget::Workflow(gen0),
+        "the team runs this plan",
+        false,
+    )
+    .await
+    .expect("share");
+    assert!(done.changed(), "PRECONDITION");
+    let next = extend(&pool, &c.s, c.alice, "wfn-share-first", 1);
+    tokio::pin!(next);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut next).await;
+    assert!(early.is_err(), "the ingest waits for the share: {early:?}");
+    tx.commit().await.expect("commit");
+    let gen1 = next.await.expect("the ingest after the share");
+    assert_eq!(
+        generation_owners(&pool, "wfn-share-first").await,
+        vec![c.team; 2]
+    );
+    let rows = [gen0, gen1];
+    let plan = plan_claims(&pool, &rows, false).await;
+    assert_eq!(pairs(&pool, &rows, &plan).await, only(c.team));
+}
+
+/// The other order: a share that starts while a generation is being ingested
+/// waits for it, then takes it along.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_started_during_an_ingest_takes_the_new_generation_along(pool: PgPool) {
+    let c = cast(&pool, "wfm").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfm-ingest-first", 0).await;
+    let v = viewer(&pool, c.alice).await;
+    let next = extraction("wfm-ingest-first", 1);
+    let mut tx = c.s.scoped.begin_as(&v).await.expect("tx");
+    let gen1 = epigraph_ingest_executor::execute_workflow_ingest_plan_in_group(
+        &mut tx,
+        None,
+        &epigraph_ingest::workflow::builder::build_ingest_plan(&next),
+        &next,
+        &v,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the walk")
+    .workflow_id;
+    let sharing = share_workflow(&pool, &c.s, c.alice, gen0, c.team, false);
+    tokio::pin!(sharing);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut sharing).await;
+    assert!(early.is_err(), "the share waits for the ingest: {early:?}");
+    tx.commit().await.expect("commit");
+    let done = sharing.await.expect("share");
+    let rows = [gen0, gen1];
+    for row in rows {
+        assert_eq!(outcome_of(&done, row), "shared", "{done}");
+    }
+    let plan = plan_claims(&pool, &rows, false).await;
+    assert_eq!(pairs(&pool, &rows, &plan).await, only(c.team));
+}
+
+/// A teammate's generation ingested while the workflow is taken back waits,
+/// then is refused in words: the lineage is no longer one they read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_teammates_generation_during_the_take_back_is_refused_in_words(pool: PgPool) {
+    let c = cast(&pool, "wfk").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfk-take-back", 0).await;
+    let done = share_workflow(&pool, &c.s, c.alice, gen0, c.team, false)
+        .await
+        .expect("share");
+    let v = viewer(&pool, c.alice).await;
+    let mut tx = c.s.scoped.begin_as(&v).await.expect("tx");
+    epigraph_engine::visibility_act::narrow_claims(
+        &mut tx,
+        &v,
+        &uuids(&done["undo"]["claim_ids"])
+            .into_iter()
+            .collect::<Vec<_>>(),
+        epigraph_db::NarrowTo::Private,
+        "shared by mistake",
+        true,
+        &[gen0],
+    )
+    .await
+    .expect("take back");
+    let next = extend(&pool, &c.s, c.bob, "wfk-take-back", 1);
+    tokio::pin!(next);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut next).await;
+    assert!(early.is_err(), "the ingest waits: {early:?}");
+    tx.commit().await.expect("commit");
+    let err = next.await.expect_err("bob no longer reads the lineage");
+    assert!(err.message.contains("cannot read"), "{err:?}");
+    assert_eq!(
+        generation_owners(&pool, "wfk-take-back").await,
+        vec![c.home],
+        "nothing was written"
+    );
+}
+
+/// A run record of `workflow`, written on `conn`; `owned`: one its reporter
+/// owns, in the session's own group. Its id.
+async fn run_record(conn: &mut sqlx::PgConnection, workflow: Uuid, owned: bool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO behavioral_executions \
+             (id, workflow_id, goal_text, success, step_beliefs, tool_pattern, deviation_count, \
+              total_steps, reporter_owned, counts_for_promotion) \
+         VALUES (gen_random_uuid(), $1, 'a run', true, '{}'::jsonb, '{}', 0, 1, $2, false) \
+         RETURNING id",
+    )
+    .bind(workflow)
+    .bind(owned)
+    .fetch_one(conn)
+    .await
+    .expect("run record")
+}
+
+/// An outcome report of `workflow`, as [`run_record`].
+async fn outcome_report(
+    conn: &mut sqlx::PgConnection,
+    workflow: Uuid,
+    reporter: Option<Uuid>,
+    owned: bool,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO workflow_outcome_reports \
+             (workflow_id, reporter_id, success, result, reporter_owned, counts_for_promotion) \
+         VALUES ($1, $2, true, '{}'::jsonb, $3, false) \
+         RETURNING id",
+    )
+    .bind(workflow)
+    .bind(reporter)
+    .bind(owned)
+    .fetch_one(conn)
+    .await
+    .expect("outcome report")
+}
+
+async fn delete_records(pool: &PgPool, ids: &[Uuid]) {
+    for table in ["behavioral_executions", "workflow_outcome_reports"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE id = ANY($1)"))
+            .bind(ids)
+            .execute(pool)
+            .await
+            .expect("delete records");
+    }
+}
+
+/// The group of each of `ids`, run records and outcome reports alike.
+async fn record_owners(pool: &PgPool, ids: &[Uuid]) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT owner_group_id FROM behavioral_executions WHERE id = ANY($1) \
+         UNION ALL SELECT owner_group_id FROM workflow_outcome_reports WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .expect("records")
+}
+
+/// `sql` with the triggers off, as the superuser, with `$1` and `$2` bound.
+async fn past_the_triggers(pool: &PgPool, sql: &str, a: Uuid, b: Uuid) {
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica");
+    let done = sqlx::query(sql)
+        .bind(a)
+        .bind(b)
+        .execute(&mut *tx)
+        .await
+        .expect(sql);
+    assert!(done.rows_affected() > 0, "PRECONDITION: {sql}");
+    tx.commit().await.expect("commit");
+}
+
+/// The share lists the workflow's records, and the undo goes ahead only while
+/// it has no other: a count, and the ids the caller reads.
+#[sqlx::test(migrations = "../../migrations")]
+async fn records_the_share_did_not_list_refuse_the_undo(pool: PgPool) {
+    let c = cast(&pool, "wfd").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfd-records", 0).await;
+    let earlier = {
+        let mut conn = pool.acquire().await.expect("conn");
+        vec![
+            run_record(&mut conn, wf, false).await,
+            outcome_report(&mut conn, wf, Some(c.alice), false).await,
+        ]
+    };
+    assert_eq!(
+        record_owners(&pool, &earlier).await,
+        vec![c.home; 2],
+        "PRECONDITION"
+    );
+
+    // A teammate's transaction that is older than the share, and ends after it.
+    let bob = viewer(&pool, c.bob).await;
+    let mut late = c.s.scoped.begin_as(&bob).await.expect("tx");
+    sqlx::query("SELECT now()")
+        .execute(&mut *late)
+        .await
+        .expect("begun");
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("share");
+    assert_eq!(record_owners(&pool, &earlier).await, vec![c.team; 2]);
+    let logged = audits(&pool, "workflow.shared_with_team").await;
+    assert_eq!(
+        (
+            uuids(&logged[0].1["run_record_ids"]),
+            uuids(&logged[0].1["outcome_report_ids"])
+        ),
+        (BTreeSet::from([earlier[0]]), BTreeSet::from([earlier[1]]))
+    );
+    assert_eq!(logged[0].1["records_moved"], 2);
+    let from_before = outcome_report(&mut late, wf, Some(c.bob), false).await;
+    late.commit().await.expect("commit");
+    let claims = strings(&done["undo"]["claim_ids"]);
+    let before = image(&pool).await;
+    let undo = || take_back(&pool, &c.s, c.alice, claims.clone(), vec![wf.to_string()]);
+
+    // Each on its own is enough: the late one, a teammate's run record, a
+    // report that names no reporter, and one of alice's own.
+    let mut one = from_before;
+    for next in 0..4 {
+        let out = return_outcomes(&pool, &c.s, c.alice, wf).await;
+        assert_eq!(
+            (out[0].outcome.as_str(), out[0].records_since),
+            ("refused_records_since", 1),
+            "record {next}: {out:?}"
+        );
+        assert_eq!(out[0].records_since_ids, vec![one], "record {next}");
+        delete_records(&pool, &[one]).await;
+        let mut conn = c.s.scoped.acquire_as(&bob).await.expect("conn");
+        one = match next {
+            0 => run_record(&mut conn, wf, false).await,
+            1 => outcome_report(&mut conn, wf, None, false).await,
+            _ => outcome_report(&mut conn, wf, Some(c.alice), false).await,
+        };
+    }
+    let mut since = vec![one];
+    {
+        let mut conn = c.s.scoped.acquire_as(&bob).await.expect("conn");
+        since.push(run_record(&mut conn, wf, false).await);
+        since.push(outcome_report(&mut conn, wf, Some(c.bob), false).await);
+        since.push(outcome_report(&mut conn, wf, None, false).await);
+    }
+    let unread = since[3];
+
+    // All four, one of them in a group alice does not read: counted, not named.
+    let (_, elsewhere) = fixture::seed_agent_with_group(&pool, "wfd-elsewhere").await;
+    let hide = "UPDATE workflow_outcome_reports SET owner_group_id = $1 WHERE id = $2";
+    past_the_triggers(&pool, hide, elsewhere, unread).await;
+    let err = undo().await.expect_err("records were filed since");
+    assert!(err.message.contains("records_since: 4"), "{err:?}");
+    for named in &since[..3] {
+        assert!(err.message.contains(&named.to_string()), "{err:?}");
+    }
+    assert!(!err.message.contains(&unread.to_string()), "{err:?}");
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+    past_the_triggers(&pool, hide, c.team, unread).await;
+    delete_records(&pool, &since).await;
+
+    // A share that lists no records says nothing about what came after it.
+    let share_event: Uuid =
+        sqlx::query_scalar("SELECT id FROM security_events WHERE event_type = $1")
+            .bind("workflow.shared_with_team")
+            .fetch_one(&pool)
+            .await
+            .expect("event");
+    for (without, with) in [
+        (
+            "details - 'run_record_ids'",
+            "details || jsonb_build_object('run_record_ids', jsonb_build_array($2))",
+        ),
+        (
+            "details || '{\"outcome_report_ids\": 1}'::jsonb",
+            "details || jsonb_build_object('outcome_report_ids', jsonb_build_array($2))",
+        ),
+    ] {
+        let set = |to: &str| {
+            format!("UPDATE security_events SET details = {to} WHERE id = $1 AND $2 IS NOT NULL")
+        };
+        past_the_triggers(&pool, &set(without), share_event, earlier[0]).await;
+        let err = undo().await.expect_err("an unlisted share");
+        assert!(err.message.contains("did not list"), "{err:?}");
+        assert_eq!(image(&pool).await, before, "nothing was changed");
+        let was = if without.contains("run_record") {
+            earlier[0]
+        } else {
+            earlier[1]
+        };
+        past_the_triggers(&pool, &set(with), share_event, was).await;
+    }
+
+    // CONTROL: with the listed ones alone, rows and records go home.
+    let back = undo().await.expect("undo");
+    assert_eq!(outcome_of(&back, wf), "returned", "{back}");
+    assert_eq!(record_owners(&pool, &earlier).await, vec![c.home; 2]);
+}
+
+/// Claims narrowed without the person's own sign-in leave their workflow's row
+/// behind, and the answer lists the row with the reason.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrowing_without_a_sign_in_lists_the_rows_that_stay(pool: PgPool) {
+    let c = cast(&pool, "wfs1").await;
+    // Nobody but alice reads the team, so her claims may leave it.
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(c.team)
+    .bind(c.bob)
+    .execute(&pool)
+    .await
+    .expect("bob leaves");
+    let agents = AuthContext {
+        client_type: ClientType::Agent,
+        ..token(c.alice)
+    };
+    for (auth, name, want) in [
+        (&agents, "wfs1-agent", "refused_needs_own_sign_in"),
+        (&token(c.alice), "wfs1-person", "refused_not_own"),
+    ] {
+        let wf = ingest(&pool, &c.s, c.alice, c.team, name, 0).await;
+        let plan = plan_claims(&pool, &[wf], false).await;
+        let narrow = |ids: &[Uuid]| {
+            let claim_ids = ids.iter().map(Uuid::to_string).collect();
+            let pool = &pool;
+            let c = &c;
+            async move {
+                narrow_claims(
+                    &c.s.server,
+                    &viewer(pool, c.alice).await,
+                    NarrowClaimsParams {
+                        claim_ids,
+                        workflow_ids: vec![],
+                        to: "private".to_string(),
+                        reason: "mine alone".to_string(),
+                    },
+                    Some(auth),
+                )
+                .await
+                .map(|r| first_text(&r))
+                .expect("the claims go home")
+            }
+        };
+        for ids in [&plan[..1], &plan[1..]] {
+            let out = narrow(ids).await;
+            assert_eq!(outcome_of(&out, wf), want, "{out}");
+            let row = &out["workflows"][0];
+            assert_eq!(row["canonical_name"], name, "{out}");
+            assert!(!row["detail"].as_str().unwrap_or_default().is_empty());
+            assert_eq!(out.get("unreadable_parts_left_out"), None, "{out}");
+        }
+        assert_eq!(row_owner(&pool, wf).await, c.team);
+        assert_eq!(pairs(&pool, &[], &plan).await, only(c.home));
+        // A row where its claims are is not listed.
+        let mine = ingest(&pool, &c.s, c.alice, c.home, &format!("{name}-home"), 0).await;
+        let both = [wf, mine];
+        let v = viewer(&pool, c.alice).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let claims = plan_claims(&pool, &both, false).await;
+        let apart = WorkflowRepository::rows_apart_from_claims(&mut conn, &v, &both, &claims)
+            .await
+            .expect("apart");
+        assert_eq!(
+            apart.iter().map(|r| r.workflow_id).collect::<Vec<_>>(),
+            vec![wf],
+            "{apart:?}"
+        );
+    }
+}
+
+/// The share's rows, by their own definer, without the claims.
+async fn share_row_outcomes(
+    pool: &PgPool,
+    c: &Cast,
+    agent: Uuid,
+    wf: Uuid,
+) -> Vec<epigraph_db::WorkflowRowOutcome> {
+    let v = viewer(pool, agent).await;
+    let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+    WorkflowRepository::share_rows_conn(&mut conn, &[wf], c.team, "rows only")
+        .await
+        .expect("an outcome")
+}
+
+/// A generation, or a plan claim, that alice cannot read stays where it is and
+/// is named nowhere: the answers say only that something was left out.
+#[sqlx::test(migrations = "../../migrations")]
+async fn parts_the_caller_cannot_read_stay_and_are_not_named(pool: PgPool) {
+    let c = cast(&pool, "wfu").await;
+    for hide_generation in [true, false] {
+        let name = format!("wfu-hidden-{hide_generation}");
+        let wf = ingest(&pool, &c.s, c.alice, c.home, &name, 0).await;
+        let hidden = if hide_generation {
+            ingest(&pool, &c.s, c.alice, c.home, &name, 1).await
+        } else {
+            plan_claims(&pool, &[wf], false).await[0]
+        };
+        let (_, other) = fixture::seed_agent_with_group(&pool, &format!("{name}-other")).await;
+        let table = if hide_generation {
+            "workflows"
+        } else {
+            "claims"
+        };
+        for hide in [
+            format!("UPDATE {table} SET owner_group_id = $1 WHERE id = $2"),
+            "UPDATE edges SET owner_group_id = $1 WHERE $2 IN (source_id, target_id)".to_string(),
+        ] {
+            past_the_triggers(&pool, &hide, other, hidden).await;
+        }
+        let silent = |said: &str| {
+            for id in [hidden, other] {
+                assert!(!said.contains(&id.to_string()), "{id} is named: {said}");
+            }
+        };
+        let left_out = |body: &Value| {
+            assert_eq!(body["unreadable_parts_left_out"], true, "{body}");
+            assert_eq!(body["workflows"].as_array().map(Vec::len), Some(1));
+            silent(&body.to_string());
+        };
+
+        // A refusal lists the readable claims behind, and only them.
+        let behind = share_row_outcomes(&pool, &c, c.alice, wf).await;
+        assert_eq!(behind.len(), 1, "{behind:?}");
+        assert_eq!(behind[0].outcome, "refused_plan_behind", "{behind:?}");
+        assert!(!behind[0].claims_behind.is_empty(), "{behind:?}");
+        silent(&format!("{behind:?}"));
+
+        let dry = share_workflow(&pool, &c.s, c.alice, wf, c.team, true)
+            .await
+            .expect("dry run");
+        left_out(&dry["plan"]["effects"]);
+        silent(&dry.to_string());
+        let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+            .await
+            .expect("share");
+        left_out(&done);
+        assert_eq!(outcome_of(&done, wf), "shared", "{done}");
+        // While its claims are the team's, the row's return lists those behind.
+        let behind = return_outcomes(&pool, &c.s, c.alice, wf).await;
+        assert_eq!(behind.len(), 1, "{behind:?}");
+        assert_eq!(behind[0].outcome, "refused_plan_behind", "{behind:?}");
+        silent(&format!("{behind:?}"));
+        let back = take_back(
+            &pool,
+            &c.s,
+            c.alice,
+            strings(&done["undo"]["claim_ids"]),
+            strings(&done["undo"]["workflow_ids"]),
+        )
+        .await
+        .expect("undo");
+        left_out(&back);
+        assert_eq!(outcome_of(&back, wf), "returned", "{back}");
+        let stayed: Uuid =
+            sqlx::query_scalar(&format!("SELECT owner_group_id FROM {table} WHERE id = $1"))
+                .bind(hidden)
+                .fetch_one(&pool)
+                .await
+                .expect("hidden");
+        assert_eq!(stayed, other, "it stays where it was");
+    }
+}
+
+/// The share: the home group must be one the caller still writes, and every
+/// version of a step must be with the team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_needs_a_writer_of_home_and_every_step_version(pool: PgPool) {
+    let c = cast(&pool, "wfw").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfw-versions", 0).await;
+    let evolved = evolve_the_gather_step(&pool, &c, "wfw-versions", wf, 0).await;
+    let role = "UPDATE group_memberships SET role = $3 WHERE group_id = $1 AND agent_id = $2";
+    for (as_role, want) in [
+        ("reader", "refused_not_writer"),
+        ("admin", "refused_plan_behind"),
+    ] {
+        sqlx::query(role)
+            .bind(c.home)
+            .bind(c.alice)
+            .bind(as_role)
+            .execute(&pool)
+            .await
+            .expect("role");
+        let out = share_row_outcomes(&pool, &c, c.alice, wf).await;
+        assert_eq!(out[0].outcome, want, "{as_role}: {out:?}");
+    }
+
+    let rest: Vec<Uuid> = plan_claims(&pool, &[wf], false)
+        .await
+        .into_iter()
+        .filter(|id| *id != evolved)
+        .collect();
+    let v = viewer(&pool, c.alice).await;
+    let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+    sqlx::query("SELECT * FROM epigraph_share_claims_with_team($1, $2, 'one version less', false)")
+        .bind(&rest)
+        .bind(c.team)
+        .execute(&mut *conn)
+        .await
+        .expect("all but the evolved version");
+    assert_eq!(pairs(&pool, &[], &rest).await, only(c.team), "PRECONDITION");
+    drop(conn);
+    let out = share_row_outcomes(&pool, &c, c.alice, wf).await;
+    assert_eq!(out[0].outcome, "refused_plan_behind", "{out:?}");
+    assert_eq!(out[0].claims_behind, vec![evolved], "{out:?}");
+}
+
+/// Each refusal of the return, one condition at a time, and nothing changed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_goes_home_only_as_the_persons_own_undo(pool: PgPool) {
+    let c = cast(&pool, "wfh").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfh-return", 0).await;
+    share_workflow(&pool, &c.s, c.alice, gen0, c.team, false)
+        .await
+        .expect("share");
+    let says = |agent: Uuid, want: &'static str| {
+        let (pool, c) = (&pool, &c);
+        async move {
+            assert_eq!(
+                return_rows(pool, &c.s, agent, gen0).await,
+                vec![(gen0, want.to_string())]
+            );
+        }
+    };
+    // CONTROL: nothing but its claims keeps it.
+    says(c.alice, "refused_plan_behind").await;
+
+    // An agent of alice's, and another person who acts from her home group.
+    for (label, person, want) in [
+        ("wfh-crew", false, "refused_undo_not_human"),
+        ("wfh-carol", true, "refused_not_own"),
+    ] {
+        let (other, _) = fixture::seed_agent_with_group(&pool, label).await;
+        {
+            let mut conn = pool.acquire().await.expect("conn");
+            epigraph_db::AgentRepository::link_operator(&mut conn, other, c.alice)
+                .await
+                .expect("link");
+        }
+        if person {
+            fixture::make_human_operator(&pool, other).await;
+        }
+        add_member(&pool, c.team, other, "writer").await;
+        let before = image(&pool).await;
+        says(other, want).await;
+        assert_eq!(image(&pool).await, before, "nothing was changed");
+    }
+    let before = image(&pool).await;
+
+    // A record its reporter owns stays the reporter's, so it is not one the
+    // row would take home: it says somebody works with the plan.
+    let bob = viewer(&pool, c.bob).await;
+    for report in [false, true] {
+        let id = {
+            let mut conn = c.s.scoped.acquire_as(&bob).await.expect("conn");
+            if report {
+                outcome_report(&mut conn, gen0, Some(c.bob), true).await
+            } else {
+                run_record(&mut conn, gen0, true).await
+            }
+        };
+        says(c.alice, "refused_built_on").await;
+        delete_records(&pool, &[id]).await;
+    }
+
+    // An edge sealed for the team.
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(c.team)
+    .execute(&pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO edge_encryption (edge_id, group_id, epoch, privacy_tier, encrypted_labels) \
+         SELECT id, $2, 0, 'fully_private', ''::bytea FROM edges \
+          WHERE source_id = $1 AND relationship = 'executes' LIMIT 1",
+    )
+    .bind(gen0)
+    .bind(c.team)
+    .execute(&pool)
+    .await
+    .expect("seal");
+    says(c.alice, "refused_sealed_edge").await;
+    sqlx::query("DELETE FROM edge_encryption")
+        .execute(&pool)
+        .await
+        .expect("unseal");
+
+    // Alice has no home group.
+    let key: String = sqlx::query_scalar("SELECT did_key FROM groups WHERE id = $1")
+        .bind(c.home)
+        .fetch_one(&pool)
+        .await
+        .expect("home");
+    past_the_triggers(
+        &pool,
+        "UPDATE groups SET did_key = 'did:epigraph:test:' || $2::text WHERE id = $1",
+        c.home,
+        Uuid::new_v4(),
+    )
+    .await;
+    says(c.alice, "refused_no_home").await;
+    let err = take_back(&pool, &c.s, c.alice, vec![], vec![gen0.to_string()])
+        .await
+        .expect_err("nowhere to take it");
+    assert!(err.message.contains("no home group"), "{err:?}");
+    sqlx::query("UPDATE groups SET did_key = $1 WHERE id = $2")
+        .bind(key)
+        .bind(c.home)
+        .execute(&pool)
+        .await
+        .expect("home again");
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+}
+
+/// A generation whose claims are home waits for the one whose claims are not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lineage_comes_back_whole_or_not_at_all(pool: PgPool) {
+    let c = cast(&pool, "wfz").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfz-return", 0).await;
+    let gen1 = ingest(&pool, &c.s, c.alice, c.home, "wfz-return", 1).await;
+    share_workflow(&pool, &c.s, c.alice, gen0, c.team, false)
+        .await
+        .expect("share");
+    let first = plan_claims(&pool, &[gen0], false).await;
+    let v = viewer(&pool, c.alice).await;
+    {
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        epigraph_db::ClaimRepository::narrow_conn(
+            &mut conn,
+            &first,
+            epigraph_db::NarrowTo::Private,
+            "one generation",
+        )
+        .await
+        .expect("claims home");
+    }
+    let mut want = vec![
+        (gen0, "refused_generation_behind".to_string()),
+        (gen1, "refused_plan_behind".to_string()),
+    ];
+    want.sort();
+    let mut said = return_rows(&pool, &c.s, c.alice, gen0).await;
+    said.sort();
+    assert_eq!(said, want);
+    assert_eq!(
+        generation_owners(&pool, "wfz-return").await,
+        vec![c.team; 2]
+    );
+}

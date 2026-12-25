@@ -445,6 +445,9 @@ async fn the_unbound_twin_is_maintenance_only_and_every_caller_is_listed(pool: P
             // read for epigraph_principal_id().
             "epigraph_retire_plan_members(uuid,uuid[])".to_string(),
             "epigraph_share_claims_with_team(uuid[],uuid,text,boolean)".to_string(),
+            // 487: the workflow rows' half of that share, the same own-group
+            // check, read for epigraph_principal_id().
+            "epigraph_share_workflow_rows(uuid[],uuid,text)".to_string(),
         ],
         "the bound read's definer callers ask about the session principal only"
     );
