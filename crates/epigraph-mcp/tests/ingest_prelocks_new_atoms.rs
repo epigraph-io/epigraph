@@ -295,9 +295,10 @@ async fn locks_held_by(pool: &PgPool, title: &str) -> (i64, i64, i64, i64) {
 
 /// A document with more new claims than the limit ends its walk holding a
 /// handful of advisory locks, not one (or two, with its evidence) per claim. A
-/// small one holds one per new claim and one on its agent. Four ingests of the
-/// largest size that takes pair locks fit a server's default lock table (64
-/// entries x 100 connections), their relation locks included.
+/// small one holds one per new claim and one on its agent; one between the two
+/// also holds a bulk slot. Four ingests of the largest size that takes pair
+/// locks fit a server's default lock table (64 entries x 100 connections),
+/// their relation locks included; the bulk slots admit fewer.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -362,7 +363,7 @@ async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
     }
     assert_eq!(pair_locks[1], limit, "the full number of pairs");
     assert!(
-        others.iter().all(|other| *other == others[0]),
+        others.iter().all(|other| *other <= others[0] + 1),
         "the walk's other advisory locks do not grow with the document: {others:?}"
     );
 }

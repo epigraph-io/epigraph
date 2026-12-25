@@ -2234,6 +2234,27 @@ pub(super) fn attested_claim_signature(
 /// "Two levels"). It decides only which locks are taken again.
 const CLAIM_DEDUP_AGENTS_HELD: &str = "epigraph.claim_dedup_agents_held";
 
+/// The agents whose own lock stands in for their pairs so that the pairs of the
+/// others are at most `limit`: those with the most pairs first, then by id. The
+/// second value is how many pairs are left.
+fn agents_to_lock_whole(
+    per_agent: &std::collections::BTreeMap<Uuid, usize>,
+    limit: usize,
+) -> (Vec<Uuid>, usize) {
+    let mut most_first: Vec<(Uuid, usize)> = per_agent.iter().map(|(a, n)| (*a, *n)).collect();
+    most_first.sort_by_key(|(agent, n)| (std::cmp::Reverse(*n), *agent));
+    let mut left: usize = per_agent.values().sum();
+    let mut whole = Vec::new();
+    for (agent, pairs) in most_first {
+        if left <= limit {
+            break;
+        }
+        left -= pairs;
+        whole.push(agent);
+    }
+    (whole, left)
+}
+
 /// How a writer waits for an agent's dedup lock while a large ingest holds it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AgentWait {
@@ -7447,15 +7468,27 @@ impl ClaimRepository {
     /// `max_prepared_transactions`)), which all sessions use. One entry per new
     /// claim would let a single large ingest fill it ("out of shared memory",
     /// for every session). So a transaction holds at most
-    /// [`Self::MAX_PAIR_LOCKS_PER_AGENT`] pairs of one agent:
+    /// [`Self::MAX_PAIR_LOCKS_PER_AGENT`] pairs, whatever number of agents they
+    /// name:
     ///
     /// - Every writer first takes the AGENT's lock in SHARE mode
     ///   (`'epigraph.claim_dedup_agent'`), then its pairs. Writers of different
     ///   pairs do not wait for each other.
-    /// - A bulk writer with more new pairs of one agent than the limit takes
-    ///   that agent's lock EXCLUSIVELY instead, and none of its pairs. It waits
-    ///   for the agent's open writers, and later ones wait for it, whatever
+    /// - A bulk writer with more new pairs than the limit takes the lock of the
+    ///   agent with the most of them EXCLUSIVELY instead, and none of that
+    ///   agent's pairs, then the next agent's, until the rest fits. It waits
+    ///   for such an agent's open writers, and later ones wait for it, whatever
     ///   their content. Other agents' writers are not affected.
+    ///
+    /// All bulk writers together stay within half of the lock table. One left
+    /// with more pairs than a small writer's share (a quarter of
+    /// `max_locks_per_transaction`) needs a bulk slot
+    /// (`'epigraph.claim_dedup_bulk'`), and there are as many as full-size
+    /// writers fit that half. The slot is an advisory lock, so the API and the
+    /// MCP servers draw on one supply. A writer that finds none free is not
+    /// refused: the share is its limit then, and the agent's lock covers what
+    /// does not fit. A slot is only ever tried, never waited for, so it closes
+    /// no cycle. Slots are per database, the lock table is per server.
     ///
     /// The wait for an agent's lock is short for every writer but an ingest:
     /// after [`Self::AGENT_LOCK_WAIT`] it is refused with
@@ -7465,7 +7498,7 @@ impl ClaimRepository {
     /// wait for a pair has no limit of its own.
     ///
     /// Two writers of one pair therefore always meet: on the pair, or on the
-    /// agent. The order is the agents' locks in key order, then the pairs in
+    /// agent, whatever limit each of them had. The order is the agents' locks in key order, then the pairs in
     /// key order; both come where "the pairs" are named above.
     ///
     /// The creates that follow an exclusive lock must not take their pairs
@@ -7583,23 +7616,24 @@ impl ClaimRepository {
         Ok(())
     }
 
-    /// The most pair locks one bulk writer takes for one agent; past it, the
-    /// agent's own lock stands in for them all ("Two levels" on
-    /// [`Self::lock_content_hash_agent`]).
+    /// The most pair locks one bulk writer takes, over all the agents it names;
+    /// past it, the lock of the agent with the most stands in for that agent's
+    /// ("Two levels" on [`Self::lock_content_hash_agent`]). One agent can
+    /// therefore have as many as the whole transaction.
     ///
     /// The value is a trade. Up to it, an ingest leaves the agent's other
     /// writes alone, so it is above the size of an ordinary large document.
     /// Each pair is one entry of the shared lock table, and an ingest holds a
-    /// few hundred more for the relations it touches: four ingests with the
-    /// full number fit a server's default table (64 x 100 entries), a fifth
-    /// does not. `ingest_prelocks_new_atoms.rs` measures it.
+    /// few hundred more for the relations it touches
+    /// (`ingest_prelocks_new_atoms.rs` measures it). How many writers may hold
+    /// the full number at once follows from the server's own settings.
     pub const MAX_PAIR_LOCKS_PER_AGENT: usize = 1_024;
 
     /// Take [`Self::lock_content_hash_agent`] for every `(content_hash,
     /// agent_id)` in `pairs`, in lock-key order, for the rest of the caller's
-    /// transaction; for an agent with more than
-    /// [`Self::MAX_PAIR_LOCKS_PER_AGENT`] of them, the agent's exclusive lock
-    /// instead. Returns how many distinct pairs this call locked, either way.
+    /// transaction; past [`Self::MAX_PAIR_LOCKS_PER_AGENT`] of them, or past a
+    /// small share when no bulk slot is free, the exclusive lock of the agents
+    /// with the most of them instead. Returns how many distinct pairs this call locked, either way.
     ///
     /// A writer that will take more than one pair in a transaction calls this
     /// first, before its first create and before any row lock, so that every
@@ -7634,6 +7668,57 @@ impl ClaimRepository {
         claims: &[(Option<Uuid>, Vec<u8>, Uuid)],
     ) -> Result<usize, DbError> {
         Self::lock_pairs_in_key_order(conn, claims, true, AgentWait::Wait).await
+    }
+
+    /// The agents of `per_agent` (new pairs by agent) whose own lock stands in
+    /// for their pairs, so that this transaction and all bulk writers together
+    /// stay within their limits ("Two levels" on
+    /// [`Self::lock_content_hash_agent`]). Takes a bulk slot when the pairs that
+    /// are left are more than a small writer's share.
+    async fn agents_past_the_pair_limit(
+        conn: &mut sqlx::PgConnection,
+        per_agent: &std::collections::BTreeMap<Uuid, usize>,
+    ) -> Result<Vec<Uuid>, DbError> {
+        // The least share on any server, so a writer of one or two pairs asks
+        // nothing.
+        const LEAST_SHARE: usize = 2;
+        if per_agent.values().sum::<usize>() <= LEAST_SHARE {
+            return Ok(Vec::new());
+        }
+        let (per_transaction, sessions, held): (i64, i64, i64) = sqlx::query_as(
+            "SELECT current_setting('max_locks_per_transaction')::int8, \
+                    current_setting('max_connections')::int8 \
+                    + current_setting('max_prepared_transactions')::int8, \
+                    (SELECT count(*) FROM pg_catalog.pg_locks \
+                      WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 2 \
+                        AND classid::int8 \
+                            = (hashtext('epigraph.claim_dedup')::int8 & 4294967295))",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        let held = usize::try_from(held).unwrap_or(usize::MAX);
+        let share = usize::try_from(per_transaction / 4)
+            .unwrap_or(LEAST_SHARE)
+            .max(LEAST_SHARE);
+        let full = Self::MAX_PAIR_LOCKS_PER_AGENT;
+        let (whole, pairs) = agents_to_lock_whole(per_agent, full.saturating_sub(held));
+        if held.saturating_add(pairs) <= share {
+            return Ok(whole);
+        }
+        let slots = per_transaction * sessions / 2 / i64::try_from(full).unwrap_or(i64::MAX);
+        // `LIMIT 1` stops at the first free one, so one slot is taken.
+        let slot: Option<i32> = sqlx::query_scalar(
+            "SELECT i FROM generate_series(1, $1) AS i \
+              WHERE pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup_bulk'), i) \
+              LIMIT 1",
+        )
+        .bind(i32::try_from(slots).unwrap_or(i32::MAX))
+        .fetch_optional(&mut *conn)
+        .await?;
+        if slot.is_some() {
+            return Ok(whole);
+        }
+        Ok(agents_to_lock_whole(per_agent, share.saturating_sub(held)).0)
     }
 
     async fn lock_pairs_in_key_order(
@@ -7676,10 +7761,12 @@ impl ClaimRepository {
         for (agent, _) in &wanted {
             *per_agent.entry(*agent).or_default() += 1;
         }
-        let (whole, by_pair): (Vec<Uuid>, Vec<Uuid>) = per_agent
+        let whole = Self::agents_past_the_pair_limit(&mut *conn, &per_agent).await?;
+        let by_pair: Vec<Uuid> = per_agent
             .keys()
             .copied()
-            .partition(|agent| per_agent[agent] > Self::MAX_PAIR_LOCKS_PER_AGENT);
+            .filter(|agent| !whole.contains(agent))
+            .collect();
 
         // `ORDER BY` sorts the keys before the lock calls run: a volatile
         // target-list function is evaluated after the sort below it
