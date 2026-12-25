@@ -4009,7 +4009,9 @@ one, and a re-ingest of a document adds those an older ingest missed. This verb
 does the same for documents nobody will ingest again: it selects each belief
 edge between two claims that one paper asserts and that has no factor, and
 stores the factors in the ingest's own order, each signed by the agent that
-ingested the document and owned by the target claim's group.
+ingested the document and owned by the target claim's group. It stores no other
+rows: an atom that has no row of its own is left to a re-ingest (see
+`atom_without_own_row`).
 
 Install it with (or after) the `epigraph-api` and `epigraph-mcp` whose ingest
 wires every edge, so that no new document arrives with the gap.
@@ -4022,14 +4024,28 @@ of `epigraph_maintenance`; no superuser, no `BYPASSRLS`) in
 PGOPTIONS='-c default_transaction_read_only=on' epigraph-operator wire-document-factors --out <new file>
 ```
 
-Set `EPIGRAPH_API` and the server's belief settings as for the applied run. The
-summary's `belief modes:` line says whether they are the server's; do not
-approve a plan where they are not, because its beliefs would differ.
+It refuses a session that is not read-only by default. Do not run it, or the
+applied run, while a migration runs.
+
+The plan's beliefs are the server's only under the server's settings:
+
+- Set `EPIGRAPH_API` and the server's belief mode variables. The summary's
+  `belief modes:` line says whether they are the same; do not approve a plan
+  where they are not.
+- Use the server's calibration: its `CALIBRATION_PATH` file if it sets one,
+  otherwise a binary whose built-in `calibration.toml` is that of the server's
+  build. The server does not report its calibration, so the `calibration:` line
+  names the source and SHA-256 and says NOT CHECKED. Compare the digest by hand
+  with `sha256sum <the server's file>`, or with
+  `git show <the server's commit>:calibration.toml | sha256sum`.
 
 It prints the counts and writes the whole plan as JSON to `--out` (mode 0600):
 every factor with its signer and the target's belief after it, every claim
 whose belief moves (before and after, largest change first), and every edge it
-leaves, with the reason. The last line says whether the session was read-only.
+leaves, with the reason. It covers the claims of every group, so keep the file
+private. The `plan digest:` line is what an approval refers to: a SHA-256 over
+the factors in order, their signers and beliefs, the belief modes and the
+calibration.
 The beliefs are computed by the wire's and the refold's own functions, not
 estimated; an edge whose effect cannot be computed without writing is left as
 `not_predicted`.
@@ -4040,28 +4056,32 @@ estimated; an edge whose effect cannot be computed without writing is left as
 | `ingest_agent_unproven` | no single ingesting agent is proven for the edge from the paper's `asserts`, `processed_by` and ingest records, so nobody can sign; an edge added by a second ingest at the same pipeline version is one |
 | `ingest_writer_differs` | the edge was written while one agent's ingest was open, or at its exact time, but its recorded writer is someone else |
 | `ingest_writer_unrecorded` | the edge was written while one agent's ingest was open, and it records no writer or is older than the last `epigraph_reown_legacy_edges_to_signer` run, which rewrites that record |
+| `ingest_writer_shared` | the edge was written while one agent's ingest was open, by that agent or by another that writes under the same group (all agents of one operator do), and no trace has the edge's exact time |
 | `ingest_unmarked` | the paper's `asserts` rows do not name the ingest, and no trace has the edge's exact time |
 | `source_not_readable`, `target_not_writable` | the ingesting agent (with its operator's teams) lacks that right today; this decides every edge across two groups |
+| `atom_without_own_row` | an atom at one of its ends has no row of its own yet. The document does not hold what that row needs, only the extraction does; ingesting the document again as the atom's author stores the row and then its factors |
 | `not_predicted` | the target's evidence is filed on another frame, or it is assigned another hypothesis |
-| `behind_held` | its source waits for an edge held for one of the reasons in the previous six rows |
+| `behind_held` | its source waits for an edge held for one of the reasons in the previous eight rows |
 | `source_without_belief`, `vacuous` | there is nothing to pass on |
 
-For the four `ingest_` reasons the JSON also gives `likely_agent` when every
+For the five `ingest_` reasons the JSON also gives `likely_agent` when every
 trace of the paper names one agent. That is a hint for a decision by hand, not
 a proof, and the verb never signs by it.
 
 **2. Stop.** Have the plan reviewed and approved: beliefs move. A backup taken
 now is the only complete undo (see step 4).
 
-**3. Apply**, on the same login without `PGOPTIONS`, repeating the two counts:
+**3. Apply**, on the same login and settings without `PGOPTIONS`, repeating the
+approved plan's digest and the digest of the server's calibration:
 
 ```bash
-epigraph-operator wire-document-factors --apply --confirm-edges <factors to store> --confirm-claims <claims whose belief moves> --manifest-out <new file> --reason "<why>"
+epigraph-operator wire-document-factors --apply --confirm-plan <plan digest> --confirm-calibration <the server's calibration SHA-256> --manifest-out <new file> --reason "<why>"
 ```
 
-It plans again and refuses, writing nothing, unless both counts are the same.
-Before each factor it checks the edge, and the agent's rights on both claims,
-once more; an edge that no longer passes is listed and left.
+It plans again and refuses, writing nothing, unless the plan has the approved
+digest. Before each factor it checks the edge, and the agent's rights on both
+claims, once more, and it takes a factor back that gives its claim another
+belief than the plan's; such an edge is listed and left.
 Run it under the API server's belief modes; it refuses when it cannot read
 them or they differ (`--allow-mode-skew` overrides). Each batch of at most ten
 factors is one transaction that locks its target claims in id order, as an
@@ -4078,11 +4098,27 @@ moves.
 
 **4. Undo.** `epigraph-operator reverse-document-factors --manifest <file>`
 (dry run; `--apply --reason "<why>"` to do it) retracts the run's rows, newest
-first, each as its signer, and refolds each claim. The rows stay, retracted, so
-a later run does not store them again. A refold gives the belief the remaining
-rows support: a claim whose belief was out of date before the run does not
-return to that value. Such claims are counted, and the manifest holds their
-earlier values.
+first, each as its signer, and refolds each claim. With `--apply` it needs
+`--confirm-calibration` and the server's settings as the run did.
+
+It is not a complete undo:
+
+- A refold gives the belief the remaining rows support. A claim whose belief
+  was out of date before the run does not return to that value, and one that had
+  none stays filled: a refold never empties a belief. Such claims are counted,
+  and the manifest holds their earlier values.
+- A claim that the run assigned to a frame stays assigned.
+- A factor that something else stored since then, from a belief the run moved,
+  keeps that belief.
+- The rows stay, retracted, and count as present: neither a later run nor a
+  re-ingest fills those edges again.
+- A signer that has since lost its right to write the claim cannot retract its
+  row. The row is listed and left (exit 3).
+
+If the run died while it wrote the manifest, the last line is incomplete. The
+reversal names it, goes on without it, and lists live factors on the run's
+edges that no line records (exit 3). Look at those by hand; it does not retract
+them. A line that is broken anywhere else is refused.
 
 ### The operator CLI at a glance
 
