@@ -30,6 +30,9 @@
 //! pair onto the other. The report counts these pairs in `skipped_unmarked`,
 //! in a dry run too.
 //!
+//! An exact-restatement cluster that spans owner groups or visibilities is
+//! held: listed in `held_cross_group`, in a dry run too, and never collapsed.
+//!
 //! DRY RUN BY DEFAULT: without `--apply` it lists the clusters and writes
 //! nothing.
 //!

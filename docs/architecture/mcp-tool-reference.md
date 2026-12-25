@@ -1805,6 +1805,12 @@ independent source, so many submissions from ONE writer weigh as many sources;
 the cache is attributed per write and recomputable, and truth_value is never
 moved by a non-owner.
 
+**Repeated evidence.** An `evidence_data` the claim already holds is refused
+with INVALID_PARAMS, `data.error = "duplicate_evidence"`,
+`data.rule = "evidence_data_already_on_claim"`, `data.claim_id` and
+`retryable = false`; nothing is written. `report_workflow_outcome` answers the
+same for a flat workflow claim whose identical outcome is already recorded.
+
 ## consolidate_claims
 
 **Before the 2026-12-05 trim.** The served description now carries the

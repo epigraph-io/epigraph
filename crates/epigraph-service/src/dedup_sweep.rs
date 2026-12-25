@@ -95,6 +95,19 @@
 //! Closing these means refusing a whole cluster rather than one pair, which
 //! would also leave real restatements uncollapsed; that is left to an operator
 //! decision.
+//!
+//! # Held: a cluster across owner groups or visibilities
+//!
+//! A collapse moves the duplicate's derived rows into the survivor's tenancy,
+//! and which copy's readers keep it is not the sweep's decision. So an exact
+//! cluster is held whole, as `epigraph-operator reconcile-hash-agent-duplicates`
+//! holds its groups, unless every duplicate has the survivor's owner group and
+//! visibility. It is listed in [`SweepResponse::held_cross_group`], in a dry
+//! run too, and never written.
+//!
+//! The act's transaction checks the pair again ([`PairGuard`], with both
+//! claims locked), so a claim shared, narrowed or re-owned after the page was
+//! read is not carried across either.
 
 use std::collections::{HashMap, HashSet};
 
@@ -189,6 +202,14 @@ pub struct PairGuard {
     pub same_agent: bool,
 }
 
+/// Whether a duplicate may be collapsed onto a survivor by the sweep, from
+/// each one's `(visibility, owner group)`: the same owner group and the same
+/// visibility (module doc, "Held"). The act's [`PairGuard`] asks the same in
+/// SQL.
+fn collapses_within_tenancy(dup: &(String, Uuid), survivor: &(String, Uuid)) -> bool {
+    dup == survivor
+}
+
 /// The act half of one collapse, in ONE transaction on `conn`: retire `dup` and
 /// forward it at `survivor` (`ClaimRepository::mark_duplicate_act_conn`), and
 /// record the pair's pending administrative cascade (`cascade.deferred`, cause
@@ -239,8 +260,7 @@ pub enum ActOutcome {
 
 /// [`collapse_pair_act`] with the caller's [`CollapseSpec`] and, for a pair
 /// chosen from an earlier read, a [`PairGuard`] checked inside the act's
-/// transaction (`None`: no re-check, the sweep's case, whose pairs come from
-/// the same page).
+/// transaction (`None`: no re-check).
 ///
 /// # Errors
 /// As [`collapse_pair_act`]; a guard's read failing is an error too.
@@ -543,6 +563,10 @@ pub struct SweepResponse {
     pub scanned: usize,
     /// Exact-restatement clusters — acted on when `dry_run=false`.
     pub clusters: Vec<ClusterOut>,
+    /// Exact-restatement clusters across owner groups or visibilities: held,
+    /// never written (module doc, "Held"). An operator decides which copy
+    /// stays.
+    pub held_cross_group: Vec<ClusterOut>,
     /// Near-but-not-identical clusters. Never auto-collapsed: an agent should
     /// synthesize these through `consolidate_claims` so no wording is lost.
     pub merge_candidates: Vec<ClusterOut>,
@@ -562,8 +586,9 @@ pub struct SweepResponse {
     /// Per-pair problems, in three classes that are **not** complementary with
     /// `pairs_marked`:
     ///
-    /// * `"<dup> -> <survivor>: <err>"` — the act itself failed (and wrote
-    ///   nothing, its deferral row included). The pair is not counted in
+    /// * `"<dup> -> <survivor>: <err>"` — the act itself failed, or found the
+    ///   pair changed since the page was read (and wrote nothing, its deferral
+    ///   row included). The pair is not counted in
     ///   `pairs_marked`.
     /// * `"<dup> -> <survivor> (cascade): <reason>"` — the act committed and
     ///   **is** counted, but the administrative repair failed and rolled back
@@ -591,8 +616,8 @@ pub struct SweepResponse {
 /// `acting_agent` with cause `dedup`.
 ///
 /// Every statement, reads and the collapse alike, runs on `session`'s
-/// connection, which must bypass RLS: the sweep's value is the pair that spans
-/// two tenants, and only a connection that sees every tenant can find it. No
+/// connection, which must bypass RLS: only a connection that sees every tenant
+/// finds every pair, the ones it holds included. No
 /// server pool is named here (the MCP crate's
 /// `tests/maintenance_tools_spend_only_the_session.rs` holds that).
 ///
@@ -685,8 +710,15 @@ pub async fn sweep(
     }
 
     let hashes = ClaimRepository::content_hashes_for(&mut *conn, viewer, &all_ids).await?;
+    let tenancies: HashMap<Uuid, (String, Uuid)> =
+        ClaimRepository::tenancy_of_conn(&mut *conn, viewer, &all_ids)
+            .await?
+            .into_iter()
+            .map(|(id, visibility, owner)| (id, (visibility, owner)))
+            .collect();
 
     let mut exact_clusters: Vec<(Uuid, Vec<Uuid>, f64)> = Vec::new();
+    let mut held_clusters: Vec<(Uuid, Vec<Uuid>, f64)> = Vec::new();
     let mut near_clusters: Vec<(Uuid, Vec<Uuid>, f64)> = Vec::new();
 
     for (_root, mut group) in clusters {
@@ -731,14 +763,26 @@ pub async fn sweep(
             .iter()
             .all(|d| hashes.contains_key(d) && hashes.get(d) == survivor_hash);
 
-        if all_exact {
+        if !all_exact {
+            near_clusters.push((survivor, duplicates, max_distance));
+            continue;
+        }
+        let one_tenancy = tenancies.get(&survivor).is_some_and(|s| {
+            duplicates.iter().all(|d| {
+                tenancies
+                    .get(d)
+                    .is_some_and(|d| collapses_within_tenancy(d, s))
+            })
+        });
+        if one_tenancy {
             exact_clusters.push((survivor, duplicates, max_distance));
         } else {
-            near_clusters.push((survivor, duplicates, max_distance));
+            held_clusters.push((survivor, duplicates, max_distance));
         }
     }
 
-    // Execute: only exact-restatement clusters are collapsed automatically.
+    // Execute: only exact-restatement clusters within one tenancy are
+    // collapsed automatically.
     // Each pair is its own act and its own administrative transaction, so one
     // edge collision cannot roll back the whole sweep; failures are collected
     // and returned, never fatal.
@@ -759,9 +803,10 @@ pub async fn sweep(
                     *dup,
                     *survivor,
                     &CollapseSpec::SWEEP,
-                    None,
+                    Some(PairGuard { same_agent: false }),
                 )
                 .await;
+                failures.extend(r.skipped);
                 if r.acted {
                     pairs_marked += 1;
                     retired.push(*dup);
@@ -817,6 +862,7 @@ pub async fn sweep(
         dry_run,
         scanned: candidates.len(),
         clusters: to_out(exact_clusters, true),
+        held_cross_group: to_out(held_clusters, true),
         merge_candidates: to_out(near_clusters, false),
         pairs_marked,
         skipped_unmarked: skipped.len() as u64,

@@ -7202,6 +7202,14 @@ impl ClaimRepository {
     /// the noun-claim invariant that `(content_hash, agent_id)` is the
     /// canonical key.
     ///
+    /// Several rows can share the pair. The answer is then fixed: a current
+    /// claim before a retired one, the oldest (`created_at`, then id) first. A
+    /// retired claim is returned only when the pair has no readable current
+    /// one, and the caller tells it by `is_current`: `submit/packet` and the
+    /// docket refuse to adopt it. The other callers of `create_or_get` (the
+    /// submit path in `epigraph-service`'s `claims.rs`, the API's
+    /// `if_not_exists`) hand that retired claim back as the existing one.
+    ///
     /// Takes `&mut PgConnection` so the caller can compose the lookup with
     /// edge creation in the same transaction.
     ///
@@ -7221,6 +7229,7 @@ impl ClaimRepository {
                FROM claims
                WHERE content_hash = $1 AND agent_id = $2
                  /* {VISIBILITY:claims} */
+               ORDER BY COALESCE(is_current, true) DESC, created_at, id
                LIMIT 1"#
             ),
             3,

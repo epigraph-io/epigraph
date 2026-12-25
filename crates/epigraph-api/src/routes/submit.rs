@@ -1704,9 +1704,9 @@ async fn persist_packet(
 
     // On a duplicate, resolve the canonical ids the caller will echo and reject
     // tombstones (B3). `find_by_content_hash_and_agent` (used by
-    // `create_or_get`) has no `is_current` predicate, so a superseded /
-    // marked-duplicate row collides on `(content_hash, agent_id)` just like a
-    // live one. `get_by_id` returns the *real* `is_current`; attaching new
+    // `create_or_get`) returns a current row first, but has no `is_current`
+    // predicate: with no current row left, a superseded / marked-duplicate one
+    // collides on `(content_hash, agent_id)`. `get_by_id` returns the *real* `is_current`; attaching new
     // ingestion data to a tombstone (or returning it as if live) is forbidden.
     //
     // Invariant: structural ingestion nodes (repo/PR/commit) are never

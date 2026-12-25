@@ -934,6 +934,7 @@ pub async fn mark_duplicate(
         Some(req.canonical_id),
     );
     let (mut session, deferred) = admin_session_or_deferral(&state, &mut tx, &trigger).await?;
+    record_mark_duplicate(&mut tx, &auth, principal, dup_id, &req).await;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the dedup: {e}"),
     })?;
@@ -959,33 +960,6 @@ pub async fn mark_duplicate(
         (None, status) => (status, Default::default()),
     };
 
-    // Provenance: best-effort (.ok() swallow). content_hash is zero-bytes for mark_duplicate.
-    // On the caller's stamped transaction: since migration 421 the row takes
-    // the claim's pair, and an unstamped session may record only a public one.
-    if let Ok(mut tx) = state.write_as(&viewer, "mark_duplicate_provenance").await {
-        let _ = epigraph_db::ProvenanceRepository::append_conn(
-            &mut tx,
-            "claim",
-            dup_id,
-            "mark_duplicate",
-            auth.client_id,
-            principal,
-            &[epigraph_db::repos::provenance::AUTO_POLICY_AUTHORIZER_ID],
-            "auto_policy",
-            &[0u8; 32],
-            &[],
-            auth.jti,
-            &auth.scopes,
-            Some(&serde_json::json!({
-                "canonical_id": req.canonical_id,
-                "mode": "mark_duplicate",
-                "reason": req.reason.clone().unwrap_or_default(),
-            })),
-        )
-        .await;
-        let _ = tx.commit().await;
-    }
-
     Ok(Json(DedupResponse {
         duplicate_id: dup_id,
         canonical_id: req.canonical_id,
@@ -993,6 +967,61 @@ pub async fn mark_duplicate(
         cascade,
         belief_cascade,
     }))
+}
+
+/// The `provenance_log` row of a dedup, on the act's own transaction: the two
+/// commit together, so the row takes the tenancy the claim has when it is
+/// marked. `content_hash` is 32 zero bytes, as this action always records.
+///
+/// Best-effort under a SAVEPOINT, as `WriteRecord` writes an edge's row: a
+/// refused INSERT is logged and leaves the act to commit.
+#[cfg(feature = "db")]
+async fn record_mark_duplicate(
+    conn: &mut sqlx::PgConnection,
+    auth: &crate::middleware::bearer::AuthContext,
+    principal: Uuid,
+    dup_id: Uuid,
+    req: &DedupRequest,
+) {
+    use sqlx::Acquire as _;
+
+    let mut sp = match conn.begin().await {
+        Ok(sp) => sp,
+        Err(e) => {
+            tracing::warn!(claim = %dup_id, error = %e, "dedup provenance: no savepoint");
+            return;
+        }
+    };
+    let appended = epigraph_db::ProvenanceRepository::append_conn(
+        &mut sp,
+        "claim",
+        dup_id,
+        "mark_duplicate",
+        auth.client_id,
+        principal,
+        &[epigraph_db::repos::provenance::AUTO_POLICY_AUTHORIZER_ID],
+        "auto_policy",
+        &[0u8; 32],
+        &[],
+        auth.jti,
+        &auth.scopes,
+        Some(&serde_json::json!({
+            "canonical_id": req.canonical_id,
+            "mode": "mark_duplicate",
+            "reason": req.reason.clone().unwrap_or_default(),
+        })),
+    )
+    .await;
+    let closed = match &appended {
+        Ok(_) => sp.commit().await,
+        Err(_) => sp.rollback().await,
+    };
+    if let Err(e) = appended {
+        tracing::warn!(claim = %dup_id, error = %e, "Failed to record dedup provenance");
+    }
+    if let Err(e) = closed {
+        tracing::warn!(claim = %dup_id, error = %e, "dedup provenance: savepoint not closed");
+    }
 }
 
 /// Retire a claim as RETRACTED by a named current claim, without new content
