@@ -102,8 +102,8 @@
 //! and which copy's readers keep it is not the sweep's decision. So an exact
 //! cluster is held whole, as `epigraph-operator reconcile-hash-agent-duplicates`
 //! holds its groups, unless every duplicate has the survivor's owner group and
-//! a visibility `collapses_within_tenancy` accepts. It is listed in
-//! [`SweepResponse::held_cross_group`], in a dry run too, and never written.
+//! visibility. It is listed in [`SweepResponse::held_cross_group`], in a dry
+//! run too, and never written.
 //!
 //! The act's transaction checks the pair again ([`PairGuard`], with both
 //! claims locked), so a claim shared, narrowed or re-owned after the page was
@@ -200,17 +200,14 @@ impl CollapseSpec<'static> {
 pub struct PairGuard {
     /// Also require the two claims to have the same `agent_id`.
     pub same_agent: bool,
-    /// Accept a public duplicate of a non-public survivor of the same owner
-    /// group, which the visibility check would otherwise skip.
-    pub public_onto_non_public: bool,
 }
 
 /// Whether a duplicate may be collapsed onto a survivor by the sweep, from
-/// each one's `(visibility, owner group)`: the same owner group, and the same
-/// visibility or a public duplicate (module doc, "Held"). The act's
-/// [`PairGuard`] asks the same in SQL.
+/// each one's `(visibility, owner group)`: the same owner group and the same
+/// visibility (module doc, "Held"). The act's [`PairGuard`] asks the same in
+/// SQL.
 fn collapses_within_tenancy(dup: &(String, Uuid), survivor: &(String, Uuid)) -> bool {
-    dup.1 == survivor.1 && (dup.0 == survivor.0 || dup.0 == "public")
+    dup == survivor
 }
 
 /// The act half of one collapse, in ONE transaction on `conn`: retire `dup` and
@@ -354,8 +351,7 @@ async fn check_pair_guard(
                 d.supersedes IS NULL, \
                 d.content_hash IS NOT DISTINCT FROM s.content_hash, \
                 d.owner_group_id IS NOT DISTINCT FROM s.owner_group_id \
-                  AND (d.visibility::text IS NOT DISTINCT FROM s.visibility::text \
-                       OR ($5 AND d.visibility::text = 'public')), \
+                  AND d.visibility::text IS NOT DISTINCT FROM s.visibility::text, \
                 d.agent_id IS NOT DISTINCT FROM s.agent_id, \
                 EXISTS (SELECT 1 FROM edges e \
                          WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
@@ -369,7 +365,6 @@ async fn check_pair_guard(
     .bind(survivor)
     .bind(epigraph_db::DUPLICATE_IDENTITY_RELATIONSHIP)
     .bind(epigraph_db::DUPLICATE_IDENTITY_PROPERTY)
-    .bind(guard.public_onto_non_public)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((current, unsuperseded, same_hash, same_tenancy, same_agent, unmarked)) = row else {
@@ -803,10 +798,7 @@ pub async fn sweep(
                     *dup,
                     *survivor,
                     &CollapseSpec::SWEEP,
-                    Some(PairGuard {
-                        same_agent: false,
-                        public_onto_non_public: true,
-                    }),
+                    Some(PairGuard { same_agent: false }),
                 )
                 .await;
                 failures.extend(r.skipped);

@@ -456,10 +456,7 @@ async fn apply(
                 *dup,
                 *survivor,
                 &SPEC,
-                Some(PairGuard {
-                    same_agent: true,
-                    ..PairGuard::default()
-                }),
+                Some(PairGuard { same_agent: true }),
             )
             .await;
             let outcome = if r.skipped.is_some() {

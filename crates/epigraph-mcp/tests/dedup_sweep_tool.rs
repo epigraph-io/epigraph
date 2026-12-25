@@ -1476,10 +1476,10 @@ fn sorted_pairs(pairs: &[(Uuid, Uuid)]) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// Pairs across owner groups, or with a non-public duplicate of a public
-/// survivor, are listed in `held_cross_group` and left as they are, in a dry
-/// run and in an executing one. Pairs within one owner group, seeded beside
-/// them, collapse in the same run.
+/// Pairs across owner groups or visibilities are listed in `held_cross_group`
+/// and left as they are, in a dry run and in an executing one. Pairs with one
+/// owner group and one visibility, seeded beside them, collapse in the same
+/// run.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_cluster_across_owner_groups_or_visibilities_is_held(pool: PgPool) {
     let operator = acting_agent(&pool).await;
@@ -1490,11 +1490,11 @@ async fn a_cluster_across_owner_groups_or_visibilities_is_held(pool: PgPool) {
         seed_pair(&pool, 10, ("group", g1), ("group", g2)).await,
         seed_pair(&pool, 20, ("group", g1), ("public", g2)).await,
         seed_pair(&pool, 30, ("public", g1), ("group", g1)).await,
+        seed_pair(&pool, 60, ("group", g1), ("public", g1)).await,
     ];
     let collapsed = [
         seed_pair(&pool, 40, ("public", g1), ("public", g1)).await,
         seed_pair(&pool, 50, ("group", g1), ("group", g1)).await,
-        seed_pair(&pool, 60, ("group", g1), ("public", g1)).await,
     ];
 
     let dry = sweep_page(&pool, params(true)).await;

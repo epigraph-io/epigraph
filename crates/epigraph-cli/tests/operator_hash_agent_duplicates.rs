@@ -296,10 +296,7 @@ async fn the_pair_guard_skips_a_changed_pair_and_writes_nothing(pool: PgPool) {
         .await
         .expect("move one to the other group");
     let mut conn = pool.acquire().await.expect("conn");
-    let guard = Some(PairGuard {
-        same_agent: true,
-        ..PairGuard::default()
-    });
+    let guard = Some(PairGuard { same_agent: true });
     let cases = [
         (fx.cross[0], fx.cross[1], "different owner groups"),
         (owner_only[1], owner_only[0], "different owner groups"),
@@ -356,10 +353,7 @@ async fn the_pair_guard_skips_a_changed_pair_and_writes_nothing(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_pair_guard_holds_a_changed_hash_and_an_unmarked_pair(pool: PgPool) {
     let fx = seed(&pool).await;
-    let guard = Some(PairGuard {
-        same_agent: true,
-        ..PairGuard::default()
-    });
+    let guard = Some(PairGuard { same_agent: true });
     let [a, b, _] = fx.plain;
     let mut conn = pool.acquire().await.expect("conn");
 

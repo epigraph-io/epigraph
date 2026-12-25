@@ -849,10 +849,7 @@ async fn convert_batches(
                 *dup,
                 *survivor,
                 &CONVERT_SPEC,
-                Some(PairGuard {
-                    same_agent: false,
-                    ..PairGuard::default()
-                }),
+                Some(PairGuard { same_agent: false }),
             )
             .await;
             let outcome = if r.skipped.is_some() {
