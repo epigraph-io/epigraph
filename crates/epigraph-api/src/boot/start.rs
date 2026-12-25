@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use super::BootRefusal;
 use crate::metrics::Metrics;
 use crate::routes::create_router_with_extensions;
-use crate::routes::extensions::RouterExtension;
+use crate::routes::extensions::{duplicate_name, RouterExtension};
 use crate::routes::webhooks::{
     start_webhook_dispatcher, WebhookDeliveryConfig, WebhookSecretKey, WEBHOOK_SECRET_KEY_ENV,
     WEBHOOK_SECRET_KEY_ID_ENV,
@@ -92,11 +92,13 @@ pub struct BootHandles {
 /// refused, in an embedding program as in the server.
 ///
 /// # Errors
-/// The first [`BootRefusal`] met. Nothing it spawns is running then.
-///
-/// # Panics
-/// When two extensions share a name.
+/// The first [`BootRefusal`] met. Nothing it spawns is running then. Two
+/// extensions that share a name are refused before anything else.
 pub async fn boot(extensions: Vec<RouterExtension>) -> Result<(Router, BootHandles), BootRefusal> {
+    // Mounting them panics on this, after the watches below have started.
+    if let Some(name) = duplicate_name(&extensions) {
+        return Err(BootRefusal::DuplicateExtension(name.to_owned()));
+    }
     journal_belief_modes_and_calibration();
 
     // The environment gates (`check_env_gates`, whose doc gives the order),

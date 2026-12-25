@@ -6,6 +6,9 @@
 //! One database test on purpose: `boot` reads the process environment, and a
 //! second test in this binary that booted would race it.
 
+use std::ffi::OsStr;
+use std::time::Duration;
+
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
@@ -36,19 +39,50 @@ fn extensions() -> Vec<RouterExtension> {
     .expect("a valid extension name")]
 }
 
-/// Boot with `var` set for this call only, and return the refusal.
-async fn refused_with(var: &str, value: &str) -> BootRefusal {
+fn live_tasks() -> usize {
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
+}
+
+/// The number of live tasks once it has held still for half a second.
+async fn settled_tasks() -> usize {
+    let (mut last, mut still) = (live_tasks(), 0);
+    while still < 10 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = live_tasks();
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+    }
+    last
+}
+
+/// Boot with `var` set for this call only, and return the refusal. Whatever
+/// the reason, a refused boot leaves no task running.
+async fn refused_with(var: &str, value: impl AsRef<OsStr>) -> BootRefusal {
+    refused(extensions(), var, value.as_ref()).await
+}
+
+async fn refused(extensions: Vec<RouterExtension>, var: &str, value: &OsStr) -> BootRefusal {
+    let tasks_before = settled_tasks().await;
     let before = std::env::var(var).ok();
     std::env::set_var(var, value);
-    let outcome = boot(extensions()).await;
+    let outcome = boot(extensions).await;
     match before {
         Some(v) => std::env::set_var(var, v),
         None => std::env::remove_var(var),
     }
-    match outcome {
+    let refusal = match outcome {
         Ok(_) => panic!("{var}={value:?} must refuse the boot"),
         Err(refusal) => refusal,
-    }
+    };
+    // The refused boot's own pool winds down; a watch would never end.
+    let tasks_after = settled_tasks().await;
+    assert!(
+        tasks_after <= tasks_before,
+        "{var}={value:?}: {tasks_before} tasks before the refused boot, {tasks_after} after"
+    );
+    refusal
 }
 
 async fn get_ping(router: &Router, bearer: Option<&str>) -> (StatusCode, String) {
@@ -89,6 +123,19 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
     std::env::set_var("EPIGRAPH_ALLOW_INSECURE_SECRET", "1");
     std::env::set_var("EPIGRAPH_METRICS_ADDR", "127.0.0.1:0");
     std::env::set_var("EPIGRAPH_PROVIDERS_CONFIG", &providers);
+
+    // Two extensions of one name: refused before the first environment gate.
+    let twice = extensions().into_iter().chain(extensions()).collect();
+    let r = refused(
+        twice,
+        "MAINTENANCE_DATABASE_URL",
+        OsStr::new("postgres://m@db/x"),
+    )
+    .await;
+    assert!(
+        matches!(&r, BootRefusal::DuplicateExtension(name) if name == "embedder"),
+        "{r:?}"
+    );
 
     // The environment gates, before any connection.
     let r = refused_with("MAINTENANCE_DATABASE_URL", "postgres://m@db/x").await;
@@ -135,11 +182,16 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
         "{r}"
     );
 
-    // And a boot that passes them all.
+    // And a boot that passes them all, whose tasks the count above does see.
+    let tasks_before = settled_tasks().await;
     let (router, handles): (Router, BootHandles) = match boot(extensions()).await {
         Ok(booted) => booted,
         Err(refusal) => panic!("the boot must succeed: {refusal}"),
     };
+    assert!(
+        settled_tasks().await >= tasks_before + 3,
+        "the posture watch, the sampler and the metrics listener"
+    );
     assert_eq!(handles.serve.bind_ip.to_string(), "0.0.0.0");
     assert!(handles.metrics_listener.is_some(), "metrics are served");
     assert!(!handles.tenancy_sampler.is_finished());
