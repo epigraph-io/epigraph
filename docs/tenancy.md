@@ -1034,6 +1034,12 @@ token, and name the team: `group_id = <team>`.
   never a team.
 * `GET /api/v1/claims/:id` shows the filer's agent as `authored_by.agent` and
   the operator as `authored_by.human`.
+* Report a workflow run with `POST /api/v1/workflows/hierarchical/:id/outcome`
+  (`claims:write`). For a workflow the team owns, the report is recorded with
+  the filer's agent as its reporter and counts toward promotion, as any writer
+  of the owning team's does. Send an `idempotency_key` so that a retried
+  report is recorded once. After the allowance is revoked the workflow reads
+  as missing (404) and nothing is recorded.
 
 **What the one membership does and does not confine.** The `OPL01` and
 `OPL02` refusals here hold only once the binding is ARMED ("Arming, and the
