@@ -63,10 +63,11 @@ pub const VALID_RELATIONSHIPS: &[&str] = &[
 /// the emitted string has to be true for the pair it is counted against:
 ///
 /// - **Pair-scoped** ([`Self::EntrySchemaMismatch`],
-///   [`Self::RelationshipOutOfVocabulary`], [`Self::StrengthOutOfRange`]) — the
-///   discarded entry named an in-range `pair_index`, so we know whose entry it
-///   was.
-/// - **Batch-scoped** ([`Self::BatchCallFailed`], [`Self::ResponseNotArray`],
+///   [`Self::RelationshipOutOfVocabulary`], [`Self::StrengthOutOfRange`],
+///   [`Self::ContradictoryEntries`]) — the discarded entry named an in-range
+///   `pair_index`, so we know whose entry it was.
+/// - **Batch-scoped** ([`Self::BatchCallFailed`], [`Self::AnswerRefused`],
+///   [`Self::AnswerUnreadable`], [`Self::ResponseNotArray`],
 ///   [`Self::UnattributableEntry`], [`Self::PairIndexOutOfBounds`],
 ///   [`Self::ScopeCheckFailed`]) — we know
 ///   the batch was damaged but not which pair paid for it. Their [`Self::as_str`]
@@ -81,6 +82,11 @@ pub enum DiscardReason {
     /// The batch's claims could not be read again just before its model call,
     /// so the call was not made. Batch-scoped.
     ScopeCheckFailed,
+    /// The model declined to answer this batch. Batch-scoped.
+    AnswerRefused,
+    /// The model's answer to this batch could not be read as JSON.
+    /// Batch-scoped.
+    AnswerUnreadable,
     /// The whole response was not a JSON array. Batch-scoped.
     ResponseNotArray,
     /// An entry failed to deserialize and carried a usable `pair_index`.
@@ -99,6 +105,9 @@ pub enum DiscardReason {
     /// An accepted entry named a strength outside the prompt's `[0.3, 1.0]`.
     /// Pair-scoped.
     StrengthOutOfRange,
+    /// The answer held several entries for the pair, and they disagree on
+    /// whether it is valid or on its relationship. Pair-scoped.
+    ContradictoryEntries,
 }
 
 impl DiscardReason {
@@ -127,6 +136,8 @@ impl DiscardReason {
             Self::ScopeCheckFailed => {
                 "the claims of this batch could not be checked before its call"
             }
+            Self::AnswerRefused => "the model declined to answer this batch",
+            Self::AnswerUnreadable => "the answer to this batch could not be read as JSON",
             Self::ResponseNotArray => "the batch response was not a JSON array",
             Self::EntrySchemaMismatch => "this pair's entry did not match the verdict schema",
             Self::UnattributableEntry => {
@@ -139,16 +150,14 @@ impl DiscardReason {
                 "this pair's relationship was outside the accepted vocabulary"
             }
             Self::StrengthOutOfRange => "this pair's strength was outside [0.3, 1.0]",
+            Self::ContradictoryEntries => "this pair's entries contradict each other",
         }
     }
 
-    /// Whether the reason means the whole batch went without an answer that
-    /// could be read, as opposed to a bad entry in one that could.
-    pub fn is_batch_lost(self) -> bool {
-        matches!(
-            self,
-            Self::BatchCallFailed | Self::ScopeCheckFailed | Self::ResponseNotArray
-        )
+    /// Whether no answer arrived for the batch, as opposed to one that could
+    /// not be used.
+    pub fn is_call_missing(self) -> bool {
+        matches!(self, Self::BatchCallFailed | Self::ScopeCheckFailed)
     }
 
     /// Whether the reason is a statement about one identified pair (`true`) or
@@ -163,6 +172,7 @@ impl DiscardReason {
             Self::EntrySchemaMismatch
                 | Self::RelationshipOutOfVocabulary
                 | Self::StrengthOutOfRange
+                | Self::ContradictoryEntries
         )
     }
 }

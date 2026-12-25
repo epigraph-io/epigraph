@@ -32,7 +32,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `assign_unthemed_themes` | standing | Nightly: assigns every unthemed, embedded claim to its nearest theme. |
 | `recompute_theme_centroids` | standing | Nightly, after `scripts/maintain_themes.py` whatever that returned: recomputes each theme's centroid and count over every member claim. |
 | `atlas_nightly` | standing | The nightly Atlas refresh (`deploy/systemd/epigraph-atlas-nightly.timer`). |
-| `cross_source_sweep` | standing | Batch driver for the cross-source matcher over recently touched, unscanned claims; `--recent [--window 1d]` drains only never-scanned, embedded, non-status claims written within the window that pass the matcher's eligibility gate. |
+| `cross_source_sweep` | standing | Batch driver for the cross-source matcher over recently touched, unscanned claims; `--recent [--window 1d]` drains only never-scanned, embedded, non-status claims written within the window that pass the matcher's eligibility gate. `--max-model-calls` (default 100) bounds one run; the seeds it does not finish stay due. |
 | `sweep_semantic_duplicates` | standing | Sweeps one page of the corpus for semantic near-duplicates; collapses exact restatements with `--apply`. |
 | `atomicity_sweep` | standing | Labels current atoms that still assert several things `compound-atom`, and unlabels claims that no longer qualify. |
 | `atom_faithfulness_audit` | standing | Samples atoms whose paragraph edge was written within the window (default one day), checks each against its paragraph with the NLI service, reports the failure rate, and labels the ones no visible paragraph entails `atom-unfaithful` with `--apply`. |

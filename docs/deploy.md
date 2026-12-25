@@ -520,7 +520,7 @@ neither.
 | Belief recompute queue drain | `recompute_claim_belief --from-queue --limit 20000 --disk-path <db data volume> --disk-check-cmd <backup check> --snapshot-dir <wave dir>` (`epigraph-cli`) | every 5 min | Recomputes the cached belief of every claim migration 386's triggers queued (a BBA of the claim, or a belief-moving edge into it, was written) before the run started, oldest first, each in one transaction that deletes exactly the queue rows it took (a write committed meanwhile stays queued for the next run); stdout reports `dequeued:` (claims), `rows:` (queue rows deleted), `busy:` (another transaction held the claim; left queued, not a failure) and `gone:` (the claim was deleted), and `vacated:` (claims whose last cache-owning BBA was retracted, which take the explicit vacuous cache; see the `recompute_claim_belief` bullets below). Exit 2 a claim's recompute failed (it stays queued, so every later run fails on it too until it is fixed: read the claim id from the run's stderr, repair its input or recompute it by list, or drop it from the queue on the maintenance login with `DELETE FROM belief_recompute_queue WHERE claim_id = '<id>'`), 3 the belief-mode check refused (the environment file needs `EPIGRAPH_API_URL`) or a wave record could not be written, 4 the disk gate stopped it. `--snapshot-dir` writes one wave file per run with work (`restore_belief_cache --from <file>` undoes it); nothing prunes them. The queue starts empty at migrate: queue known-stale caches by hand (`INSERT INTO belief_recompute_queue (claim_id, reason) SELECT id, 'operator' FROM claims WHERE ...`, maintenance login). A bulk re-tenant or backfill of BBAs or edges queues every claim it touches (one row per claim per statement), and the following runs refold them all. `--dry-run` prints how many claims are queued. The template's backup check is `epigraph-backup-check`, which reads the file the next row keeps. |
 | Backup status file | `epigraph-backup-status` (a script in `deploy/systemd/`) | every 15 min, as root | Runs `EPIGRAPH_BACKUP_HEALTH_CMD`, your own command that exits 0 only when the last backup succeeded, the newest backup is younger than a limit you set and WAL archiving works, and writes the verdict and the time (nothing else) to `/var/lib/epigraph-backup-status/status`. Exit 1 when unhealthy, when the command takes longer than `EPIGRAPH_BACKUP_HEALTH_TIMEOUT` seconds (default 300) and when none is set. `epigraph-backup-check` then lets a job whose user cannot run that command refuse to write: it exits 1 when the file is missing, malformed, not root's, unhealthy, or older than `--max-age` (default 2700 seconds; keep it above the timer's interval plus the command's time). A backup that turns bad is therefore seen at the next status run, not at once. |
 | Confirmation check | `epigraph-operator verify-confirmations` (`epigraph-cli`) | hourly | Re-verifies every stored passkey confirmation ("The offline confirmation verifier", section 10). Exit 2 on a finding, on every run until it is dealt with, and 1 when it could not check: treat both as failures. Its environment file holds `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` (the maintenance login), `EPIGRAPH_WEBAUTHN_RP_ID` and `EPIGRAPH_WEBAUTHN_ORIGIN`. Compare those two values with the API's before the first run: a wrong one records a lasting security event for every genuine confirmation. |
-| Cross-source matching of recent claims | `epigraph-sweep-lock cross_source_sweep --recent --window 1d --limit 25 --calibration <file> --apply` (a script in `deploy/systemd/`; `epigraph-cli`, built with `--features genai`) | 5 min after the last run ended | Matches each claim written in the last day once it is embedded, and writes `CORROBORATES` and `contradicts` edges for the pairs the LLM verifier approves, without review. Needs an LLM credential (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) and, for the probes that look for contradicting claims, `OPENAI_API_KEY`; both providers are paid and are sent claim text. `--calibration` names the file whose `[matcher]` table sets the thresholds; the template takes it from `CALIBRATION_PATH` in the environment file, and a file that is missing or does not parse, or none named, fails the run. The script runs the sweep under one shared lock, `/var/lib/epigraph-sweep/lock`: a run that finds it held prints that it was skipped and exits 0. Any other scheduled `cross_source_sweep` must run through the same script and name the same calibration file. A failed run leaves its claims due. Do not schedule it with `--dry-run`: a dry run marks the claims scanned, and an applying sweep then passes over them for seven days (`--count-only` marks nothing). |
+| Cross-source matching of recent claims | `epigraph-sweep-lock cross_source_sweep --recent --window 1d --limit 25 --max-model-calls 50 --calibration <file> --apply` (a script in `deploy/systemd/`; `epigraph-cli`, built with `--features genai`) | 5 min after the last run ended | Matches each claim written in the last day once it is embedded, and writes `CORROBORATES` and `contradicts` edges for the pairs the LLM verifier approves, without review. Needs an LLM credential (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) and, for the probes that look for contradicting claims, `OPENAI_API_KEY`; both providers are paid and are sent claim text. `--calibration` names the file whose `[matcher]` table sets the thresholds; the template takes it from `CALIBRATION_PATH` in the environment file, and a file that is missing or does not parse, or none named, fails the run. The script runs the sweep under one shared lock, `/var/lib/epigraph-sweep/lock`: a run that finds it held prints that it was skipped and exits 0. Any other scheduled `cross_source_sweep` must run through the same script and name the same calibration file. A failed run leaves its claims due. Do not schedule it with `--dry-run`: a dry run marks the claims scanned, and an applying sweep then passes over them for seven days (`--count-only` marks nothing). |
 | Corroboration-orphan screen | `epigraph-hallucination-orphans` (a script in `deploy/systemd/`), which runs `epigraph-operator hallucination-screen orphans` | weekly | Writes `orphans-<date>.json`, the confident claims nothing corroborates, to `EPIGRAPH_SCREEN_OUTPUT_DIR` (the template: `/var/lib/epigraph-hallucination-screen`), which must exist and be closed to group and others. `EPIGRAPH_SCREEN_VIEWER` is the agent whose read scope applies: the report quotes the private claims that agent may read. Reads only. Its environment file holds `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` and `EPIGRAPH_SCREEN_VIEWER`. Two runs on an unchanged corpus write identical bytes, so the date is in the file name and the report's own `run_date` is always `1970-01-01`; an edge whose validity window closes between two runs still changes the report. Nothing prunes the reports. |
 | Scheduled job enqueue | `enqueue_job --job '{"ClusterGraph":{"resolution":1.0,"retain_runs":3}}' --unique` (`epigraph-cli`) | your choice (e.g. nightly, before a drain) | Validates the job as an `EpiGraphJob` (an unknown or removed kind, a retired kind with no handler (`TruthPropagation`, `ReputationUpdate`, `WebhookNotification`, `DataCleanup`), a stray field and the privatization kinds are refused, nothing written) and enqueues it through `PostgresJobQueue`, the queue `drain_jobs` runs; never `INSERT INTO jobs` by hand. `MAINTENANCE_DATABASE_URL` is required (no fallback). `--unique` writes nothing when a job of the same type is already pending (report `outcome: already_pending`, exit 0); `--dry-run` validates and connects to nothing; the job may come on stdin. Enqueue only a type `drain_jobs` has a handler for (`cluster_graph`), or every drain exits 4. After the drain has run a `ClusterGraph`, name its neighbourhoods with `scripts/label_themes_llm.py --neighborhoods`. |
 | Embedding backfill | `embed_backfill` | as needed | Fills `NULL` claim embeddings and `workflows.goal_embedding`. Needs `OPENAI_API_KEY`. `--space <name>` instead fills a registered local embedding space from a model served on this host's loopback address: claims only, `OPENAI_API_KEY` unused, and exit 1 with nothing written if the local model does not match the space (`docs/architecture/embedding-spaces.md`, "Running a local space"). `--allow-mock` (deterministic mock vectors, for a smoke run) is refused, exit 1 with nothing read or written, unless the database's name ends in `_test` or `EPIGRAPH_ENV=test` is set: a mock vector in a real database is served by recall as a real one and never refilled. |
@@ -644,6 +644,53 @@ claim's queue rows are taken `FOR UPDATE SKIP LOCKED`). `embed_backfill`,
 do not schedule overlapping runs of them. `cross_source_sweep` takes none
 itself: run it through `epigraph-sweep-lock`, a run by hand included. Do not let
 theme maintenance and a theme rebuild overlap each other (both write `claim_themes`).
+
+A scheduled `cross_source_sweep` run (`epigraph-cli`) should name
+`--max-model-calls` itself, in its `ExecStart=` or crontab line, rather than
+rely on the binary's default, so that the schedule states how much one run may
+do. A run that reaches the cap exits 0, reports `model_call_cap_reached` and
+`unasked`, and leaves the seeds it did not finish due for the next run.
+
+What a sweep does when the model gives no usable verdict on a pair:
+
+- **On no pair of the run** (one pair or many): the run exits 1, reports
+  `no_usable_verdict: true`, and leaves every seed due. The run also asks the
+  model a control question about two fixed pairs (`control_answered`).
+  - Answered: the model works, so the declined pairs are noted on their
+    `match_candidates` rows. The next run does not ask about them again and
+    finishes their seeds. A claim the model always declines therefore fails one
+    run, or under a cap of a few calls up to one run per pair, and not every run.
+  - Not answered: nothing is noted, no further pair is asked about, and every run
+    exits 1 until the model or the prompt works again.
+- **On some pairs:** the run exits 0 and notes them (`given_up`). A seed is
+  finished when another of its pairs has a verdict; otherwise the next run
+  finishes it.
+- **A run with stored verdicts to use and nothing usable for the rest** exits 0
+  if the control question was answered.
+
+A call that fails (an HTTP error, or a rate limit on both tries) says nothing
+about its pairs. If the control question is answered, the batch is asked
+about again in parts, after the other batches, until the failing pair stands
+alone. The others get their verdicts; that pair is listed in `failed_pairs`,
+nothing is recorded about it, and its seed stays due and is asked about by the
+next run. Three failed calls in a row lead to the control question again, and a
+run on a model that no longer answers it stops there. A claim whose calls all
+fail is found by the same question as a declined one (below), and its other
+pairs then wait for the next run. Such a pair or claim takes about 10 to 15 calls
+of each run that takes its seed, so keep the cap well above that; under a cap of a
+few calls it can use up the whole run.
+
+A noted pair is `pending`, never rejected. It shows in the review queue with
+`verifier_declined: true`, and cannot be promoted until it has a new verdict (422,
+`VERIFIER_DECLINED`): one from before the note does not count. It can be rejected.
+It is asked about again when either claim's text, the model or the prompt changes.
+
+After three declined pairs of a claim that has no verdict in the run, the model is
+asked about that claim beside a fixed text, a second time if the reply cannot be
+used and is not a refusal. If it declines that too, the claim's
+other pairs are noted without asking, so such a claim costs about 10 calls however
+many candidates it has. Otherwise its other pairs are asked about as usual: what
+the model does with one claim settles nothing for its matches.
 
 ### Step 11 — Bind writers and arm, when you are ready
 

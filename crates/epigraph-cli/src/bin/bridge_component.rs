@@ -43,9 +43,10 @@ OPTIONS:
   -h, --help                 Show this message
 
 EXIT STATUS:
-  1 when the pipeline failed, a model call failed or gave no readable answer,
-  or an accepted edge could not be written. In the last two cases the report is
-  written first (rerank.complete is false).
+  1 when the pipeline failed, a batch was lost, or an accepted edge could not be
+  written. In the last two cases the report is written first (rerank.complete is
+  false). A batch is lost when its model call failed, its answer held no usable
+  verdict, or an entry in it names no pair of the batch.
 "#;
 
 #[derive(Debug)]
