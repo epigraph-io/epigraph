@@ -924,6 +924,27 @@ impl EvidenceRepository {
         }
     }
 
+    /// The subset of `ids` that are evidence `viewer` can read. A row it cannot
+    /// read and an id that names nothing are absent alike.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    pub async fn visible_ids<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT ev.id FROM evidence ev WHERE ev.id = ANY($1) /* {VISIBILITY:ev} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?.into_iter().collect())
+    }
+
     /// Get all evidence for a claim
     ///
     /// # Errors

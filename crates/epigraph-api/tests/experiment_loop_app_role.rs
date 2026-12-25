@@ -868,12 +868,19 @@ async fn an_analysis_answers_with_the_inputs_it_is_linked_to(pool: PgPool) {
         assert_eq!(status, 201, "{answer}");
         assert_eq!(answer["input_evidence_count"], json!(want), "{answer}");
     }
-    // Evidence the caller cannot read is refused exactly as an id that names
-    // nothing, and leaves no analysis behind.
-    let hidden = file(vec![one, unseen]).await;
-    let missing = file(vec![one, Uuid::new_v4()]).await;
-    assert_ne!(hidden.0, 201, "{hidden:?}");
-    assert_eq!(hidden, missing, "the two refusals are the same");
+    // Evidence the caller cannot read is a 404 that names the id asked for,
+    // exactly as an id that names nothing, and leaves no analysis behind.
+    let nowhere = Uuid::new_v4();
+    let mut answers = Vec::new();
+    for id in [unseen, nowhere] {
+        let (status, answer) = file(vec![one, id]).await;
+        assert_eq!(status, 404, "{answer}");
+        let text = answer.to_string();
+        assert!(text.contains(&id.to_string()), "{text}");
+        assert!(!text.contains(&one.to_string()), "{text}");
+        answers.push(text.replace(&id.to_string(), "<id>"));
+    }
+    assert_eq!(answers[0], answers[1], "the two refusals are the same");
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM analyses")
         .fetch_one(&pool)
         .await
