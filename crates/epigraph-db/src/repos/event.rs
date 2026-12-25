@@ -144,8 +144,7 @@ impl EventRepository {
     /// claim, frame and owner, with `actor_id` equal to `assessed_by`, and
     /// refuses every other spelling, read as this function reads it
     /// (`epigraph_event_type_norm`: Unicode whitespace trimmed, lower-cased).
-    /// This list creates no database guard: the other types are reserved at
-    /// the publish surfaces.
+    /// Every type here is reserved at the publish surfaces.
     #[rustfmt::skip]
     pub const RESERVED_EVENT_TYPES: &'static [&'static str] = &[
         Self::ASSESSMENT_EVENT_TYPE,

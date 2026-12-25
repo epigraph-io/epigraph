@@ -268,7 +268,8 @@ impl EventListCursor {
 /// Request body for `POST /api/v1/events`.
 #[derive(Debug, Deserialize)]
 pub struct CreateEventRequest {
-    /// The kind of mutation (e.g. "claim.created")
+    /// The event type, one of the caller's own (e.g. "analysis.completed").
+    /// A type the server records itself is refused (`EVT01`).
     pub event_type: String,
     /// The agent that triggered the event, if attributable
     pub actor_id: Option<Uuid>,

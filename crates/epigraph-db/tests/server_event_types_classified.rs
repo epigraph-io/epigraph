@@ -20,9 +20,8 @@
 //! # Limits
 //!
 //! It reads text. A writer reached through a function pointer, or a table name
-//! assembled at run time, is not seen. `#[cfg(test)]` items are left out. The
-//! products that write their own event types into this database from their own
-//! repositories are out of its reach.
+//! assembled at run time, is not seen. `#[cfg(test)]` items are left out. It
+//! covers this workspace's own source and migrations.
 
 mod lint_text;
 
@@ -245,26 +244,51 @@ struct Site {
     type_arg: String,
 }
 
+/// The offset of the `(` that calls the name ending at `end`, past any
+/// turbofish; `None` when it is not called there.
+fn call_open(src: &str, end: usize) -> Option<usize> {
+    let rest = &src[end..];
+    let Some(generics) = rest.strip_prefix("::<") else {
+        return rest.starts_with('(').then_some(end);
+    };
+    let (mut depth, mut before) = (1i32, ' ');
+    for (i, c) in generics.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if before != '-' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            let open = end + "::<".len() + i + 1;
+            return src[open..].starts_with('(').then_some(open);
+        }
+        before = c;
+    }
+    None
+}
+
 fn sites(file: &str, src: &str) -> Vec<Site> {
     let mut opens = BTreeSet::new();
-    let mut calls = |needle: &str, whole_word: bool| {
-        for (at, _) in src.match_indices(needle) {
+    let mut calls = |name: &str| {
+        for (at, _) in src.match_indices(name) {
             let before = src[..at].bytes().next_back();
-            let declared = src[..at].ends_with("fn ");
-            if !declared && !(whole_word && before.is_some_and(is_ident)) {
-                opens.insert((at, at + needle.len() - 1));
+            if src[..at].ends_with("fn ") || before.is_some_and(is_ident) {
+                continue;
+            }
+            if let Some(open) = call_open(src, at + name.len()) {
+                opens.insert((at, open));
             }
         }
     };
     for w in WRITERS {
         // `SecurityEventRepository::insert(` is another table's.
-        calls(&format!("EventRepository::{w}("), true);
+        calls(&format!("EventRepository::{w}"));
         if file == EVENT_REPO {
-            calls(&format!("Self::{w}("), true);
+            calls(&format!("Self::{w}"));
         }
     }
     for (_, name) in WRAPPERS.iter().filter(|(f, _)| *f == file) {
-        calls(&format!("{name}("), true);
+        calls(name);
     }
     opens
         .into_iter()
@@ -296,13 +320,39 @@ fn named_type(type_arg: &str) -> Option<String> {
         .map(|(_, value)| (*value).to_string())
 }
 
-/// Whether `text` inserts into the `events` table, in any case and spacing.
+/// Whether `src` gives `EventRepository` a name [`sites`] does not look for:
+/// `EventRepository as E`, `type E = EventRepository;` or a call through
+/// `<EventRepository>::`.
+fn renames_the_repository(src: &str) -> bool {
+    const NAME: &str = "EventRepository";
+    src.match_indices(NAME).any(|(at, _)| {
+        if src[..at].bytes().next_back().is_some_and(is_ident) {
+            return false;
+        }
+        let after = &src[at + NAME.len()..];
+        let statement = src[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+        after.starts_with(" as ")
+            || after.starts_with(">::")
+            || (after.starts_with(';')
+                && src[statement..at].split_whitespace().any(|w| w == "type"))
+    })
+}
+
+/// How often `text` inserts into the `events` table, in any case, spacing and
+/// quoting.
 fn event_inserts(text: &str) -> usize {
-    let flat = text
+    let spaced = text
         .replace("\\\n", " ")
+        .replace("\\\"", " ")
         .replace('"', " ")
         .to_ascii_lowercase()
         .replace('(', " ( ");
+    let flat = spaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" .", ".")
+        .replace(". ", ".");
     let words: Vec<&str> = flat.split_whitespace().collect();
     words
         .windows(3)
@@ -411,11 +461,8 @@ fn only_the_event_repository_inserts_into_events() {
             want,
             "{file}: write events through EventRepository, so their type is classified"
         );
-        let renamed = src
-            .match_indices("EventRepository as ")
-            .any(|(at, _)| !src[..at].bytes().next_back().is_some_and(is_ident));
         assert!(
-            !renamed,
+            !renames_the_repository(&src),
             "{file} renames EventRepository, which this scan cannot follow"
         );
     }
@@ -454,6 +501,7 @@ async fn writes(tx: &mut T) {
     .await;
     EventRepository::insert(&pool, kind(a, b), None, &p).await;
     epigraph_db::EventRepository::insert_on(tx, x::ASSESSMENT_EVENT_TYPE, None, &p).await;
+    EventRepository::insert_on::<&mut Conn<'_, fn() -> T>>(tx, "zz.turbofish", None, &p).await;
     SecurityEventRepository::insert(&pool, "zz.other_table").await;
     tracing::info!("call EventRepository::insert_on later");
 }
@@ -475,6 +523,7 @@ async fn after() {
         ("writes", "\"zz.first\""),
         ("writes", "kind(a, b)"),
         ("writes", "x::ASSESSMENT_EVENT_TYPE"),
+        ("writes", "\"zz.turbofish\""),
         ("after", "\"zz.after\""),
     ]
     .map(|(f, a)| (f.to_string(), a.to_string()));
@@ -488,5 +537,30 @@ async fn after() {
 
     assert_eq!(event_inserts("INSERT INTO events (id) VALUES ($1)"), 1);
     assert_eq!(event_inserts("insert  into\n public.events(id)"), 1);
+    for quoted in [
+        r#"INSERT INTO "public"."events" (id)"#,
+        r#"INSERT INTO public . "events"(id)"#,
+        r#"INSERT INTO "events" (id)"#,
+        r#"query("INSERT INTO \"public\".\"events\" (id)")"#,
+    ] {
+        assert_eq!(event_inserts(quoted), 1, "{quoted}");
+    }
     assert_eq!(event_inserts("INSERT INTO security_events (id)"), 0);
+    assert_eq!(event_inserts(r#"INSERT INTO "other"."events" (id)"#), 0);
+
+    for renamed in [
+        "use epigraph_db::EventRepository as E;",
+        "type E = EventRepository;",
+        "pub type E =\n    epigraph_db::EventRepository;",
+        "<EventRepository>::insert(&pool, t, None, &p)",
+    ] {
+        assert!(renames_the_repository(renamed), "{renamed}");
+    }
+    for plain in [
+        "use epigraph_db::EventRepository;",
+        "type E = SecurityEventRepository;",
+        "type T = u8;\nuse epigraph_db::EventRepository;",
+    ] {
+        assert!(!renames_the_repository(plain), "{plain}");
+    }
 }
