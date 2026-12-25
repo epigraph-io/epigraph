@@ -672,7 +672,8 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
     let app = operator(&verb(REASON, false), &login_in(&pool, "epigraph_app").await);
     assert_eq!(app.code, 1, "{}", app.show());
     assert!(
-        app.show().contains("does not pass row security"),
+        app.show()
+            .contains("is not a member of epigraph_maintenance"),
         "{}",
         app.show()
     );

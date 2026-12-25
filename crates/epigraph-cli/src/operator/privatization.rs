@@ -457,9 +457,9 @@ pub const MAP_ROWS_EVENT: &str = "operator.sealed_map_rows_cleared";
 /// also one written since the last.
 ///
 /// # Errors
-/// A blank `reason` (before any statement), a login that does not pass row
-/// security (it would find only part of the rows), or a statement failed;
-/// nothing is written.
+/// A blank `reason` (before any statement), or a statement failed; nothing is
+/// written. The binary has refused any login but a maintenance one before
+/// (`refuse_non_maintenance`), so row security hides no row here.
 pub async fn clear_sealed_map_rows(
     conn: &mut PgConnection,
     apply: bool,
@@ -467,15 +467,6 @@ pub async fn clear_sealed_map_rows(
 ) -> anyhow::Result<SealedMapRows> {
     if reason.trim().is_empty() {
         anyhow::bail!("--reason must say why (it is recorded in the audit row); nothing was done");
-    }
-    let sees_all: bool = sqlx::query_scalar("SELECT public.epigraph_bypass()")
-        .fetch_one(&mut *conn)
-        .await?;
-    if !sees_all {
-        anyhow::bail!(
-            "this login does not pass row security, so it would find only part of the rows; \
-             use the maintenance login (or the table owner, for --apply); nothing was done"
-        );
     }
     if !apply {
         return Ok(SealMapRowsRepository::find_sealed_conn(conn).await?);
