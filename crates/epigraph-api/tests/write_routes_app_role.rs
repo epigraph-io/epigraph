@@ -27,8 +27,8 @@ use axum::extract::{Extension, Path, State};
 use axum::Json;
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::{
-    AuthContext, RequireScopeGroupsAdmin, RequireScopeGroupsWrite, RequireScopeWrite,
-    ViewerExtractor,
+    AuthContext, RequireScopeAdmin, RequireScopeGroupsAdmin, RequireScopeGroupsWrite,
+    RequireScopeWrite, ViewerExtractor,
 };
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::agents::{create_agent, update_agent};
@@ -630,8 +630,10 @@ async fn frames_and_contexts_are_created_on_the_callers_stamp(pool: PgPool) {
     )
     .await
     .unwrap_or_else(|e| panic!("refine a frame: {e:?}"));
+    // Creating a context is a `claims:admin` act (`routes/context.rs`); it is
+    // still written on the caller's own stamp.
     let (_, Json(context)) = create_context(
-        scope(),
+        RequireScopeAdmin(auth(caller, &["claims:admin"])),
         State(state),
         viewer(&pool, caller).await,
         body(serde_json::json!({
