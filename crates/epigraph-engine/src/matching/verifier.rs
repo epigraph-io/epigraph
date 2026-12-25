@@ -247,6 +247,9 @@ pub struct VerifyReport {
     /// The pairs among those that the model's reply says nothing about. A
     /// refusal, and an answer that could not be used, do say something.
     pub silent: Vec<(Uuid, Uuid)>,
+    /// Whether the reply could not be read at all. It may then not be the
+    /// model's, so on its own it settles nothing about the pairs.
+    pub unreadable: bool,
     /// Model calls made, a repeated one included.
     pub model_calls: usize,
     /// Whether pairs went unanswered because no answer arrived at all, rather
@@ -311,11 +314,15 @@ pub trait VerifierClient: Send + Sync {
     /// did not answer. The pipeline calls this one, and the sweep leaves the
     /// seeds of those pairs due. The default is for an implementation that
     /// cannot tell a pair it asked about from one it did not: it reports none.
+    ///
+    /// The pipeline passes a pair that a reply left without a verdict a second
+    /// time, alone.
     async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
         Ok(VerifyReport {
             slots: self.verify(pairs).await?,
             unanswered: Vec::new(),
             silent: Vec::new(),
+            unreadable: false,
             model_calls: 0,
             call_failed: false,
         })

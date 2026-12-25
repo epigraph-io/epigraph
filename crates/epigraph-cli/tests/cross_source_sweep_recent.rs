@@ -582,8 +582,9 @@ impl VerifierClient for PartlyFailingVerifier {
             slots: self.verify(pairs).await?,
             unanswered,
             silent: vec![],
+            unreadable: false,
             model_calls: 1,
-            call_failed: false,
+            call_failed: true,
         })
     }
 }
@@ -619,6 +620,90 @@ async fn two_matched_seeds(pool: &PgPool) -> [Uuid; 2] {
         }
     }
     [seeds[0], seeds[1]]
+}
+
+/// Answers about a pair unless it holds `refused`, and about nothing in a batch
+/// that holds one. All pairs in one batch, one model call per batch.
+struct Refuses {
+    refused: Uuid,
+    asked: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+#[async_trait]
+impl VerifierClient for Refuses {
+    async fn verify(&self, _: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Option<Verdict>>> {
+        unreachable!("the pipeline calls verify_reporting")
+    }
+
+    async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
+        self.asked.lock().unwrap().push(pairs.len());
+        if !pairs.iter().any(|&(a, b)| [a, b].contains(&self.refused)) {
+            return OnePairPerCall.verify_reporting(pairs).await;
+        }
+        Ok(VerifyReport {
+            slots: vec![None; pairs.len()],
+            unanswered: pairs.to_vec(),
+            model_calls: 1,
+            ..VerifyReport::default()
+        })
+    }
+}
+
+/// A batch the model declines is asked about pair by pair, so its other pair
+/// gets a verdict. The declined pair is reported, and its seed is finished for
+/// this round like the other one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declined_pair_does_not_hold_up_the_others(pool: PgPool) {
+    let [refused, _] = two_matched_seeds(&pool).await;
+    let eligibility = served_config().eligibility;
+    let due = || select_recent_seeds(&pool, DAY, 200, &eligibility);
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    // The first run ends before either pair was asked about alone.
+    for (cap, finished) in [(1, false), (3, true)] {
+        let seeds = due().await.expect("select");
+        assert_eq!(
+            seeds.len(),
+            2,
+            "both are due before the run capped at {cap}"
+        );
+        let mut session = scoped
+            .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+            .await
+            .expect("maintenance session");
+        let asked = Arc::default();
+        let report = sweep_seeds(
+            &pool,
+            &mut session,
+            &seeds,
+            SweepInputs {
+                cfg: mid_band_config(),
+                verifier: Box::new(Refuses {
+                    refused,
+                    asked: Arc::clone(&asked),
+                }),
+                auto_promote: true,
+                probe_embedder: None,
+                stamp: true,
+                max_model_calls: cap,
+            },
+        )
+        .await
+        .expect("a refusal is not an outage");
+        let shape = (
+            report.promoted,
+            report.unanswered_pairs.len(),
+            report.given_up_pairs.len(),
+            report.unasked_pairs.len(),
+        );
+        if finished {
+            assert_eq!(*asked.lock().unwrap(), vec![2, 1, 1]);
+            assert_eq!(shape, (1, 1, 1, 0), "{report:?}");
+        } else {
+            assert_eq!(*asked.lock().unwrap(), vec![2]);
+            assert_eq!(shape, (0, 0, 0, 2), "{report:?}");
+        }
+        assert_eq!(due().await.expect("select").is_empty(), finished);
+    }
 }
 
 /// A partial verifier failure leaves the seed of the unanswered pair due, so

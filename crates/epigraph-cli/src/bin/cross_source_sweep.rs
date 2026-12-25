@@ -297,10 +297,12 @@ async fn main() -> anyhow::Result<()> {
             // run exits nonzero and never reaches the `last_match_scan_at`
             // stamp above.
             "skipped_no_verdict": report.skipped_no_verdict,
-            // Of those, the pairs the model was asked about and did not
-            // answer. Their seeds are left unstamped, so the next sweep asks
-            // again.
+            // Of those, the pairs the model was asked about and gave no
+            // verdict on, and how many of them it did reply about when asked
+            // about that pair alone. The seeds of the others are left
+            // unstamped, so the next sweep asks again.
             "unanswered": report.unanswered_pairs.len(),
+            "given_up":   report.given_up_pairs.len(),
             // Verifier model calls, the cap on them, whether the run stopped
             // there, and the pairs it did not get to. Those are in no counter
             // above, and their seeds are left unstamped.

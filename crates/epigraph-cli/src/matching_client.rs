@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::enrichment::llm_client::create_llm_client;
 use crate::rerank::{
     candidates::CandidatePair, find_candidates_from_table, prompt::build_validation_prompt,
-    rerank_candidates, ClaimScope, PerPairVerdict, RerankConfig,
+    rerank_candidates, ClaimScope, DiscardReason, PerPairVerdict, RerankConfig,
 };
 
 /// Wraps the Phase 7 reranker as a [`VerifierClient`].
@@ -267,6 +267,10 @@ impl VerifierClient for RerankBridgesClient {
                 .filter(|&(a, b)| !explained.contains(&ordered(a, b)))
                 .collect(),
             unanswered,
+            unreadable: summary
+                .per_pair_discards
+                .iter()
+                .any(|d| d.reason == DiscardReason::AnswerUnreadable),
             model_calls: summary.model_calls,
             call_failed: summary
                 .per_pair_discards

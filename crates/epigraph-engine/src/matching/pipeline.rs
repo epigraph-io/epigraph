@@ -24,7 +24,7 @@ use epigraph_db::repos::match_features::MatchFeatureRepository;
 use epigraph_db::MaintenanceSession;
 use epigraph_embeddings::EmbeddingService;
 use sqlx::PgPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -94,9 +94,13 @@ pub struct RunReport {
     /// [`is_verifier_outage`].
     pub skipped_no_verdict: usize,
     /// The pairs among those that WERE sent to the model and got no usable
-    /// answer ([`VerifyReport::unanswered`]). The sweep does not stamp their
-    /// seeds, so the next one asks again.
+    /// answer ([`VerifyReport::unanswered`]), alone or in a call that failed.
     pub unanswered_pairs: Vec<(Uuid, Uuid)>,
+    /// The pairs among those that the model replied about, alone, without a
+    /// verdict. They do not keep their seeds due: they are asked about again
+    /// when the seeds are next swept. The seeds of the other unanswered pairs
+    /// stay due.
+    pub given_up_pairs: Vec<(Uuid, Uuid)>,
     /// Pairs left when the run reached [`RunInputs::max_model_calls`]; empty
     /// when it did not. They are in none of the other outcome counters, and
     /// their seeds stay due.
@@ -235,7 +239,13 @@ pub async fn run_pipeline(
         let of = |id| position.get(&id).copied().unwrap_or(usize::MAX);
         of(a).min(of(b))
     };
-    undecided.sort_by_key(|(pair, _)| first_seed(*pair));
+    // Within a seed the order changes from run to run, so that no pair always
+    // stands in the way of the ones behind it.
+    undecided.sort_by_cached_key(|(pair, _)| {
+        let (a, b) = ordered(*pair);
+        let draw = [run_id, a, b].map(Uuid::into_bytes).concat();
+        (first_seed(*pair), ContentHasher::hash(&draw))
+    });
     let (mid_pairs, mid_features): (Vec<_>, Vec<_>) = undecided.into_iter().unzip();
 
     // What a verdict on each pair depends on. The texts are read here, before
@@ -313,7 +323,10 @@ pub async fn run_pipeline(
     // A pair in no batch is one the verifier would not ask about.
     let in_a_batch: usize = batches.iter().map(Vec::len).sum();
     skipped_no_verdict += mid_pairs.len() - verdicts_reused - in_a_batch;
-    for batch in batches {
+    let mut queue: VecDeque<Vec<usize>> = batches.into();
+    let mut sent: HashSet<(Uuid, Uuid)> = HashSet::new();
+    let mut no_verdict_alone: Vec<((Uuid, Uuid), bool)> = Vec::new();
+    while let Some(batch) = queue.pop_front() {
         let batch_pairs: Vec<(Uuid, Uuid)> = batch.iter().map(|&i| mid_pairs[i]).collect();
         if model_calls >= inputs.max_model_calls {
             unasked_pairs.extend(batch_pairs);
@@ -323,13 +336,13 @@ pub async fn run_pipeline(
             slots: verdicts,
             unanswered,
             silent: passed_over,
+            unreadable,
             model_calls: calls,
             call_failed: failed,
         } = inputs.verifier.verify_reporting(&batch_pairs).await?;
         model_calls += calls;
         call_failed |= failed;
-        silent.extend(passed_over.into_iter().map(ordered));
-        unanswered_pairs.extend(unanswered);
+        sent.extend(batch_pairs.iter().copied().map(ordered));
         if verdicts.len() != batch_pairs.len() {
             anyhow::bail!(
                 "verifier returned {} verdict slots for {} pairs — alignment violated",
@@ -337,6 +350,21 @@ pub async fn run_pipeline(
                 batch_pairs.len()
             );
         }
+        // The last reply about a pair is the one that counts.
+        let left_out: HashSet<(Uuid, Uuid)> = unanswered.iter().copied().map(ordered).collect();
+        silent.retain(|pair| !left_out.contains(pair));
+        silent.extend(passed_over.into_iter().map(ordered));
+        // A pair that the reply to a batch leaves without a verdict is asked
+        // about once more, alone: what kept it from having one may be another
+        // pair of the batch. A failed call is not repeated.
+        let ask_again = batch.len() > 1 && !failed;
+        if !ask_again {
+            if !failed {
+                no_verdict_alone.extend(unanswered.iter().map(|&pair| (pair, unreadable)));
+            }
+            unanswered_pairs.extend(unanswered);
+        }
+        let mut again = Vec::new();
         for (i, slot) in batch.into_iter().zip(verdicts) {
             // No answer is not a verdict. Skip the pair completely: no upsert,
             // no `patch_verdict`, no edge. Whatever a previous run stored stays
@@ -344,12 +372,19 @@ pub async fn run_pipeline(
             // that used to arrive in this slot mapped to `Distinct` and
             // overwrote real verdicts with `distinct`, which #382 then makes
             // permanently un-promotable.
-            let Some(verdict) = slot else {
-                skipped_no_verdict += 1;
-                continue;
-            };
-            answered += 1;
-            dispatch.act(i, verdict, &mut tally).await?;
+            match slot {
+                Some(verdict) => {
+                    answered += 1;
+                    dispatch.act(i, verdict, &mut tally).await?;
+                }
+                None if ask_again && left_out.contains(&ordered(mid_pairs[i])) => again.push(i),
+                None => skipped_no_verdict += 1,
+            }
+        }
+        // Next in line, so that a run that stops at its cap has finished its
+        // first seeds.
+        for i in again.into_iter().rev() {
+            queue.push_front(vec![i]);
         }
     }
     if is_verifier_outage(answered, silent.len(), call_failed) {
@@ -357,9 +392,17 @@ pub async fn run_pipeline(
             "verifier outage: the reranker sent {} candidate pair(s) to the model and got \
              a usable answer for none of them. Refusing to report this as \"no matches\": \
              the seeds stay due.",
-            unanswered_pairs.len()
+            sent.len()
         );
     }
+    // A pair without a verdict even when asked about alone is given up for this
+    // round. A reply that could not be read counts only in a run in which the
+    // model was heard at least once.
+    let given_up_pairs: Vec<(Uuid, Uuid)> = no_verdict_alone
+        .into_iter()
+        .filter(|&(_, unreadable)| answered > 0 || !unreadable)
+        .map(|(pair, _)| pair)
+        .collect();
 
     let promoted = tally.promoted;
     rejected += tally.rejected;
@@ -390,6 +433,7 @@ pub async fn run_pipeline(
         verdict_writes_suppressed: policy.verdict_writes_suppressed(),
         skipped_no_verdict,
         unanswered_pairs,
+        given_up_pairs,
         unasked_pairs,
         model_calls,
         stance_probe_enabled,

@@ -969,6 +969,8 @@ enum Answer {
     Silent,
     /// Asked, and the model declined.
     Refused,
+    /// Asked, and the reply could not be read.
+    Unreadable,
     /// Asked, and no answer came back at all.
     CallFailed,
     /// The verifier itself fails.
@@ -999,7 +1001,9 @@ impl VerifierClient for Scripted {
         let answer = self.script.get(call).unwrap_or(&Answer::Same);
         let (slots, unanswered) = match answer {
             Answer::Same => (AlwaysSameVerifier.verify(pairs).await?, vec![]),
-            Answer::Silent | Answer::Refused | Answer::CallFailed => (vec![None], pairs.to_vec()),
+            Answer::Silent | Answer::Refused | Answer::Unreadable | Answer::CallFailed => {
+                (vec![None], pairs.to_vec())
+            }
             Answer::Error => anyhow::bail!("scripted error"),
         };
         Ok(VerifyReport {
@@ -1009,6 +1013,7 @@ impl VerifierClient for Scripted {
                 _ => vec![],
             },
             unanswered,
+            unreadable: matches!(answer, Answer::Unreadable),
             model_calls: 1,
             call_failed: matches!(answer, Answer::CallFailed),
         })
@@ -1161,8 +1166,8 @@ async fn silent_batches_are_an_outage_only_when_the_whole_run_is_silent(pool: Pg
 }
 
 /// The model answered about the only pair of a run without a usable verdict:
-/// the run succeeds and reports the pair, whose seed then stays due. When the
-/// call itself failed, the run does too.
+/// the run succeeds and reports the pair. When the call itself failed, the run
+/// does too.
 #[sqlx::test(migrations = "../../migrations")]
 async fn one_unanswered_pair_does_not_fail_the_run_unless_its_call_failed(pool: PgPool) {
     let pairs = seeds_with_a_peer_each(&pool, 1).await;
@@ -1186,8 +1191,29 @@ async fn a_run_of_refusals_is_not_an_outage(pool: PgPool) {
     let report = outcome.expect("the model was reached");
     assert_eq!(asked.len(), 3);
     assert_eq!(report.unanswered_pairs.len(), 3, "{report:?}");
+    assert_eq!(report.given_up_pairs.len(), 3, "{report:?}");
     assert_eq!(report.skipped_no_verdict, 3, "{report:?}");
     assert!(stored(&pool, &pairs).await.is_empty());
+}
+
+/// A reply that cannot be read settles its pair only in a run in which another
+/// answer could be. A failed call settles nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unreadable_reply_settles_a_pair_only_beside_a_readable_one(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 3).await;
+    let nothing_else = [Answer::Unreadable; 3];
+    let beside = [Answer::Unreadable, Answer::Same, Answer::CallFailed];
+    for (script, unanswered, given_up) in [(nothing_else, 3, vec![]), (beside, 2, vec![0])] {
+        let (outcome, _) = run_scripted(&pool, &pairs, &script, usize::MAX).await;
+        let report = outcome.expect("not an outage");
+        assert_eq!(report.unanswered_pairs.len(), unanswered, "{report:?}");
+        let settled: Vec<usize> = report
+            .given_up_pairs
+            .iter()
+            .map(|p| index_of(&pairs, p))
+            .collect();
+        assert_eq!(settled, given_up, "{report:?}");
+    }
 }
 
 /// A pair is asked about once per verifier and text: a run goes on where the
@@ -1266,4 +1292,26 @@ async fn a_stored_verdict_is_used_again_until_the_text_or_the_verifier_changes(p
             .await
             .expect("count");
     assert_eq!(edges, 3);
+}
+
+/// The pairs of one seed do not always come in the same order, so a run that
+/// stops early does not always stop at the same one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_order_within_a_seed_changes_from_run_to_run(pool: PgPool) {
+    let mut v = vec![0.0_f32; 1536];
+    v[0] = 1.0;
+    let mut ends = Vec::new();
+    for n in 0..4 {
+        let agent = insert_agent(&pool).await;
+        let doi = serde_json::json!({ "paper_doi": format!("10.1/{n}") });
+        ends.push(insert_claim(&pool, agent, doi, &v).await);
+    }
+    let pairs: Vec<(Uuid, Uuid)> = ends[1..].iter().map(|&peer| (ends[0], peer)).collect();
+    let mut first = std::collections::HashSet::new();
+    for _ in 0..40 {
+        let (outcome, asked) = run_scripted(&pool, &pairs, &[Answer::Refused], 1).await;
+        outcome.expect("pipeline");
+        first.extend(asked);
+    }
+    assert_eq!(first.len(), 3, "each pair came first at least once");
 }

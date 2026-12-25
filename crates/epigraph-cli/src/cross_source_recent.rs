@@ -192,7 +192,7 @@ pub struct SweepInputs {
     pub auto_promote: bool,
     pub probe_embedder: Option<Arc<dyn EmbeddingService>>,
     /// Stamp `last_match_scan_at` on the seeds after a successful run, except
-    /// the seeds of a pair the verifier left unanswered or did not reach. False
+    /// the seeds of a pair whose call failed or that was not reached. False
     /// only for `--count-only`, an analysis run that must not hide the seeds
     /// from the next real sweep.
     pub stamp: bool,
@@ -202,13 +202,16 @@ pub struct SweepInputs {
 
 /// Run the matcher over `seeds`, then (when `inputs.stamp`) stamp them so the
 /// next sweep moves forward. A pipeline error returns before the stamp, so a
-/// failed run leaves its seeds due. So is a seed of a pair the verifier was
-/// asked about and did not answer (`RunReport::unanswered_pairs`): stamping it
-/// would drop that pair from `--recent` for good and from the default sweep
-/// for 7 days. The same holds for a pair the run did not reach before its cap
-/// on model calls (`RunReport::unasked_pairs`). The blockers and the pair scorer both read
-/// on `scorer`, the sweep's maintenance session (its connection and bypass
-/// viewer together).
+/// failed run leaves its seeds due. So is a seed of a pair whose model call failed
+/// (`RunReport::unanswered_pairs`), or that the run did not reach before its cap
+/// on model calls (`RunReport::unasked_pairs`): stamping it would drop that pair
+/// from `--recent` for good and from the default sweep for 7 days. A pair the
+/// model replied about without a verdict, even alone
+/// (`RunReport::given_up_pairs`), does not keep its seeds due: the default sweep
+/// asks about it again after those 7 days.
+///
+/// The blockers and the pair scorer both read on `scorer`, the sweep's
+/// maintenance session (its connection and bypass viewer together).
 ///
 /// # Errors
 /// `run_pipeline` failing, or the stamp update failing.
@@ -231,9 +234,11 @@ pub async fn sweep_seeds(
         },
     )
     .await?;
+    let given_up: HashSet<(Uuid, Uuid)> = report.given_up_pairs.iter().copied().collect();
     let unfinished: HashSet<Uuid> = report
         .unanswered_pairs
         .iter()
+        .filter(|pair| !given_up.contains(pair))
         .chain(&report.unasked_pairs)
         .flat_map(|&(a, b)| [a, b])
         .collect();
