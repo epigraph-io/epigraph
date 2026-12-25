@@ -54,11 +54,12 @@ PR #784, decisions D-V1..D-V5), [papers-tenancy-followup.md](papers-tenancy-foll
 * **Phases:** seven implementable PRs (section 7.1). **Open
   questions:** numbered in section 8. Each one still open is ruled with the phase that needs it.
 
-### 0.1 Operator rulings (2026-11-12, 2026-11-30 and 2026-12-22)
+### 0.1 Operator rulings (2026-11-12, 2026-11-30, 2026-12-09 and 2026-12-22)
 
 R1–R8 were ruled on 2026-11-12; the operator's words are quoted. R9 and R10 were ruled on
 2026-11-30 (backlog d622d4af), which adopted this spec's recommended answer for each. R11 and R12
-were ruled on 2026-12-22. Each ruling is followed by how this spec applies it, and the sections that implement it.
+were ruled on 2026-12-22. The ruling of 2026-12-09, on sharing a live view, amends R1 and R2 and
+says how R8 is honoured there; it stands after R12. Each ruling is followed by how this spec applies it, and the sections that implement it.
 
 * **R1 (question 1): "Yes, requires me."**
   * Every share, move and publicize needs the **human**. The session principal must satisfy
@@ -165,6 +166,23 @@ were ruled on 2026-12-22. Each ruling is followed by how this spec applies it, a
   * For claims the person who acted holds the undo, not the authority that could have acted: R3
     and R7's "who may run it" describe the plan acts of 4.8.
   * Section 4.5.
+* **2026-12-09: sharing a live view. Decided, not built.** A *share* here is a view that another
+  group reads through and that keeps following its source. It is not the act of sections 3 to 5,
+  which changes who owns a row. Nothing in this repository implements it yet, and R1, R2 and R8
+  stand unchanged for the acts that exist.
+  * **Amends R1, for requests.** When a team engages to do requested work, the scope of what the
+    requester may read is created as the engagement is committed, by a **human** live admin of the
+    engaging team. That one act is standing authority: rows later written under the engagement
+    join the scope as a live stream, with no human act for each. It covers engagements taken up
+    from an open request as well as from an addressed one.
+  * **Extends the delivery of request results in the same way.** The standing delivery that a
+    human of the addressed team approves may be a live stream, and covers engagements from open
+    requests.
+  * **Amends R2, for the live view.** An admin of the owning group may always freeze, shrink or
+    revoke it, although that removes a reader. A narrowing of the rows themselves is still R2's.
+  * **How R8 is honoured.** What a reader has built on stays readable to them as a **copy**, which
+    only the owner issues and which the reader keeps after the live view ends.
+  * Which principals read a share, and how, belongs in `AUTHORITY.md` when the share is built.
 
 ## 1. Where we are
 
