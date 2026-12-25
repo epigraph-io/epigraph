@@ -147,6 +147,21 @@ fn sheaf_interval(
     )
 }
 
+/// The alternative sets of `ids`, for the sheaf scans.
+#[cfg(feature = "db")]
+async fn sheaf_alternative_sets(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    ids: &[Uuid],
+) -> Result<epigraph_engine::cdst_bp::AltSetMembership, ApiError> {
+    epigraph_db::repos::factor::FactorRepository::in_force_alternative_sets(conn, viewer, ids)
+        .await
+        .map(|sets| sets.into_iter().collect())
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to load alternative sets: {e}"),
+        })
+}
+
 /// GET /api/v1/sheaf/consistency - Check sheaf consistency across claims.
 ///
 /// Reads every visible claim's whole in-force neighbourhood (relationships
@@ -154,7 +169,9 @@ fn sheaf_interval(
 /// `epigraph_engine::build_cdst_sections`, as the MCP `check_sheaf_consistency`
 /// does: a directional positive edge constrains only its target, and
 /// `profile` picks the restriction factors. `limit` truncates the OUTPUT
-/// (worst first), never the scan.
+/// (worst first), never the scan. A shortfall that competition inside the
+/// claim's alternative set explains is listed apart
+/// (`epigraph_engine::alternative_competition`).
 #[cfg(feature = "db")]
 pub async fn sheaf_consistency(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -189,6 +206,11 @@ pub async fn sheaf_consistency(
     .map_err(|e| ApiError::InternalError {
         message: format!("Failed to fetch sheaf data: {e}"),
     })?;
+    let contradicted = epigraph_engine::contradicted_claims(
+        rows.iter()
+            .map(|r| (r.claim_id, r.neighbor_id, r.relationship.as_str())),
+    );
+    let alternative_sets = sheaf_alternative_sets(&mut read, &viewer, &contradicted).await?;
 
     crate::routes::finish_scoped_read(read, "sheaf_consistency").await?;
 
@@ -203,6 +225,7 @@ pub async fn sheaf_consistency(
                     row.claim_plausibility,
                     row.claim_open_world,
                 ),
+                neighbor_id: row.neighbor_id,
                 neighbor: sheaf_interval(
                     row.neighbor_betp?,
                     row.neighbor_belief,
@@ -215,30 +238,40 @@ pub async fn sheaf_consistency(
         })
         .collect();
 
-    let mut sections: Vec<serde_json::Value> =
-        epigraph_engine::build_cdst_sections(&neighbor_rows, &profile)
-            .into_iter()
-            .map(|section| {
-                serde_json::json!({
-                    "node_id": section.node_id,
-                    "local_betp": section.local_betp,
-                    "expected_betp": section.expected_betp,
-                    "consistency_radius": section.consistency_radius,
-                    "neighbor_count": section.neighbor_count,
-                    "local_belief": section.local_interval.bel,
-                    "local_plausibility": section.local_interval.pl,
-                    "open_world_local": section.open_world_local,
-                    "open_world_expected": section.open_world_expected,
-                    "interval_inconsistency": section.interval_inconsistency,
-                    "ignorance_inconsistency": section.ignorance_inconsistency,
-                })
+    let (sections, mut alternative_competition) =
+        epigraph_engine::build_cdst_sections_with_alternatives(
+            &neighbor_rows,
+            &profile,
+            &alternative_sets,
+        );
+    // As for the sections: the same cut-off, and a list the limit truncates.
+    alternative_competition.retain(|c| c.shortfall >= min_radius);
+    let alternative_competition_count = alternative_competition.len();
+    alternative_competition.truncate(limit as usize);
+
+    let mut sections: Vec<serde_json::Value> = sections
+        .into_iter()
+        .map(|section| {
+            serde_json::json!({
+                "node_id": section.node_id,
+                "local_betp": section.local_betp,
+                "expected_betp": section.expected_betp,
+                "consistency_radius": section.consistency_radius,
+                "neighbor_count": section.neighbor_count,
+                "local_belief": section.local_interval.bel,
+                "local_plausibility": section.local_interval.pl,
+                "open_world_local": section.open_world_local,
+                "open_world_expected": section.open_world_expected,
+                "interval_inconsistency": section.interval_inconsistency,
+                "ignorance_inconsistency": section.ignorance_inconsistency,
             })
-            .filter(|s| {
-                s["consistency_radius"]
-                    .as_f64()
-                    .is_some_and(|r| r >= min_radius)
-            })
-            .collect();
+        })
+        .filter(|s| {
+            s["consistency_radius"]
+                .as_f64()
+                .is_some_and(|r| r >= min_radius)
+        })
+        .collect();
 
     // Sort by consistency_radius descending (worst first).
     sections.sort_by(|a, b| {
@@ -258,6 +291,8 @@ pub async fn sheaf_consistency(
         "count": sections.len(),
         "min_radius_threshold": min_radius,
         "max_radius": max_radius,
+        "alternative_competition": alternative_competition,
+        "alternative_competition_count": alternative_competition_count,
     })))
 }
 
@@ -291,6 +326,12 @@ pub async fn sheaf_cohomology(
     .map_err(|e| ApiError::InternalError {
         message: format!("Failed to fetch edge pairs: {e}"),
     })?;
+    let contradicted = epigraph_engine::contradicted_claims(
+        edge_pairs
+            .iter()
+            .map(|e| (e.source_id, e.target_id, e.relationship.as_str())),
+    );
+    let alternative_sets = sheaf_alternative_sets(&mut read, &viewer, &contradicted).await?;
 
     crate::routes::finish_scoped_read(read, "sheaf_cohomology").await?;
 
@@ -336,7 +377,15 @@ pub async fn sheaf_cohomology(
         })
         .collect();
 
-    let cohomology = epigraph_engine::compute_cdst_cohomology(cdst_obstructions, threshold);
+    let (cohomology, mut alternative_competition) =
+        epigraph_engine::compute_cdst_cohomology_with_alternatives(
+            cdst_obstructions,
+            threshold,
+            &profile,
+            &alternative_sets,
+        );
+    let alternative_competition_count = alternative_competition.len();
+    alternative_competition.truncate(50);
 
     // Serialize top obstructions (limit to 50).
     let top_obstructions: Vec<serde_json::Value> = cohomology
@@ -375,6 +424,8 @@ pub async fn sheaf_cohomology(
         "ignorance_drift_count": cohomology.ignorance_drift_count,
         "obstructions": top_obstructions,
         "obstruction_count": cohomology.obstructions.len(),
+        "alternative_competition": alternative_competition,
+        "alternative_competition_count": alternative_competition_count,
     })))
 }
 
