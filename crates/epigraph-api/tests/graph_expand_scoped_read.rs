@@ -1166,6 +1166,54 @@ async fn neighborhoods_expand_serves_a_member_whose_children_are_outside(pool: P
     );
 }
 
+/// A member whose only `decomposes_to` edge is retired is served: as itself when
+/// the edge is to a child, as itself or through the parent when it is to one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neighborhoods_expand_serves_a_member_whose_only_decomposition_is_retired(pool: PgPool) {
+    let (viewer_agent, _) = seed_agent_with_group(&pool, "gx-ret-mine").await;
+    let world = world_group(&pool).await;
+    for member_is_parent in [true, false] {
+        let member = seed_public_claim(
+            &pool,
+            viewer_agent,
+            &format!("gx ret: member {member_is_parent}"),
+        )
+        .await;
+        let other = seed_public_claim(
+            &pool,
+            viewer_agent,
+            &format!("gx ret: other {member_is_parent}"),
+        )
+        .await;
+        let (source, target) = if member_is_parent {
+            (member, other)
+        } else {
+            (other, member)
+        };
+        edge_owned(&pool, source, target, "decomposes_to", "public", world).await;
+        let retired = sqlx::query(
+            "UPDATE edges SET valid_to = now() - interval '1 day' \
+             WHERE source_id = $1 AND target_id = $2",
+        )
+        .bind(source)
+        .bind(target)
+        .execute(&pool)
+        .await
+        .expect("retire edge");
+        assert_eq!(retired.rows_affected(), 1);
+
+        let run = seed_run(&pool, 1).await;
+        join_neighborhood(&pool, &run, member).await;
+        let out = compound_expand(&pool, viewer_agent, run.neighborhood_id).await;
+        assert!(
+            out.nodes
+                .iter()
+                .any(|n| n.id == member || (!member_is_parent && n.id == other)),
+            "member_is_parent: {member_is_parent}"
+        );
+    }
+}
+
 /// `induced_edges` and `structural_edges` aggregate only edges the viewer can
 /// read.
 ///
