@@ -7900,7 +7900,8 @@ the commit that closes it. No block is open.
   become enforced with the types 416 gave them. No `edges` row is changed. It refuses (55000, nothing
   changed) while an edge of one of the four, retired or not, has other ends, naming the relation, the
   types and the count (its header has the query that lists them), and refuses (42501) a role that
-  does not read every row of `edges`. Pinned by `epigraph-db/tests/relation_registry_500.rs`,
+  does not read every row of `edges`; the role must also own `relation_registry`, or be a superuser.
+  Pinned by `epigraph-db/tests/relation_registry_500.rs`,
   `relation_registry_416.rs` and `relation_types_on_write.rs`. **Deploy order:** none against the
   binaries, which read the Rust registry. Undo: `docs/runbooks/500-undo.sql`, in any order.
   **Validated on a throwaway database when written.**

@@ -29,6 +29,11 @@
 --           AND (source_type <> 'experiment' OR target_type <> 'claim'));
 -- `edges` is under FORCE ROW LEVEL SECURITY, so a role that sees only part of
 -- it cannot give that answer: such a role is refused (42501).
+--
+-- ROLE: a superuser, or a role that reads every row of `edges` and owns
+-- `relation_registry`. 416 grants no role the right to write that table, so the
+-- maintenance login, or a BYPASSRLS role that is not the owner, passes the check
+-- above and is then refused by the UPDATE (42501, nothing changed).
 -- Only the exact spelling is the registered relation, as in the Rust `lookup`.
 --
 -- LOCKS
@@ -42,7 +47,7 @@
 
 SET LOCAL lock_timeout = '3s';
 -- 001's dump header leaves `row_security = off` on a runner session, under
--- which the maintenance login's read of `edges` would raise.
+-- which a read of `edges` by a role row security applies to would raise.
 SELECT pg_catalog.set_config('row_security', 'on', true);
 
 DO $$
@@ -54,7 +59,8 @@ BEGIN
         RAISE EXCEPTION '500: role % does not read every row of edges, so it cannot say that '
                         'none has other ends; nothing was changed', current_user
             USING ERRCODE = '42501',
-                  HINT = 'Run as a superuser, a BYPASSRLS role or the maintenance login.';
+                  HINT = 'Run as a superuser, or as a role that reads every row of edges '
+                         'and owns relation_registry.';
     END IF;
 
     SELECT string_agg(format('%s -%s-> %s: %s', w.source_type, w.relationship,

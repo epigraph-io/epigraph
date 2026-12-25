@@ -515,9 +515,9 @@ impl EpiGraphMcpFull {
     ///
     /// `OPERATED_BY` is an agent→agent relationship in the edge vocabulary
     /// (`epigraph_core::edge::relationships::OPERATED_BY`, also in the HTTP
-    /// `VALID_RELATIONSHIPS` allow-list); `create_if_not_exists` does no
-    /// relationship-vocab validation, so the write is accepted whenever both
-    /// agent rows exist.
+    /// `VALID_RELATIONSHIPS` allow-list); `create_if_not_exists` asks
+    /// the relation registry, which admits it between two agents and nothing
+    /// else, so the write is accepted whenever both agent rows exist.
     pub async fn record_auth_lineage(&self, principal: Option<uuid::Uuid>) {
         let Some(principal) = principal else {
             return;

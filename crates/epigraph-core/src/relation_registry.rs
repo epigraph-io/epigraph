@@ -26,7 +26,8 @@
 //! * `CORROBORATED`, the act-only record of an agent re-asserting a claim
 //!   (migration 438). Registration describes it; it admits no writer;
 //! * `OPERATED_BY` and `MANUFACTURED_BY`, between two agents (migration 500).
-//!   Only recording an operator link writes `OPERATED_BY`.
+//!   Two acts write `OPERATED_BY`: recording an operator link, and the MCP
+//!   server's auth-lineage edge from its own agent to an authenticated caller.
 //!
 //! `refines` and `derived_from` are not registered.
 //!
@@ -156,8 +157,9 @@ pub const REGISTRY: &[RelationSpec] = &[
         name: crate::edge::relationships::MANUFACTURED_BY,
         ..BETWEEN_AGENTS
     },
-    // Software agent or instrument -> the person who operates it. Written only
-    // when an operator link is recorded; the edge routes refuse the name.
+    // Software agent or instrument -> the person who operates it. Written
+    // when an operator link is recorded and as the MCP server's auth-lineage
+    // edge (`record_auth_lineage`); the edge routes refuse the name.
     RelationSpec {
         name: crate::edge::relationships::OPERATED_BY,
         ..BETWEEN_AGENTS
