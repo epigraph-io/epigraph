@@ -4703,8 +4703,8 @@ impl PrivatizationRepository {
     ///    [`SEAL_KEEPS_WRITER_OWNED`] (an outsider's challenge, ruling R-5).
     ///
     /// Statement 1b clears the claim's stored cluster labels, 7b its graph
-    /// neighbourhoods' labels and its graph-map membership rows, 7c its text in
-    /// the group's stored Atlas maps
+    /// neighbourhoods' labels and its graph-map membership rows, 7c its text
+    /// and the names in the stored Atlas maps that drew it
     /// ([`crate::repos::seal_map_rows`]).
     ///
     /// # Signatures: stashed, then re-signed (backlog aa366aa6)
@@ -5275,8 +5275,9 @@ impl PrivatizationRepository {
         )
         .await?;
 
-        // 7c. Their text, and their evidence's, in the group's stored Atlas
-        //     maps (after statement 5, which says which evidence is sealed).
+        // 7c. Their text, their evidence's and the names in the stored Atlas
+        //     maps that drew them (after statement 5, which says which evidence
+        //     is sealed). Last: it takes the maps' publish locks.
         crate::repos::seal_map_rows::SealMapRowsRepository::clear_atlas_text_conn(
             conn,
             Some((&sealed, group_id)),
@@ -5500,7 +5501,7 @@ impl PrivatizationRepository {
     ///
     /// The deleted extractions. They are stated in the seal preview, and
     /// re-extraction is a separate, explicit operation. Nor the cluster labels,
-    /// neighbourhood names and Atlas node labels the seal replaced: the
+    /// neighbourhood names, Atlas node labels and Atlas names the seal replaced: the
     /// labelling scripts and the nightly map builds write those again.
     ///
     /// # The ciphertext DELETEs are keyed on what was RESTORED, not on the claim

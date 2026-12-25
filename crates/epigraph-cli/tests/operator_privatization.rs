@@ -585,6 +585,15 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
     .await
     .expect("seed the labels");
     fx::encrypt_claim(&pool, sealed, world.target_group).await;
+    // Another team's map, which drew the claim while it was public.
+    let team: Uuid = sqlx::query_scalar(
+        "INSERT INTO groups (display_name, did_key, public_key, kind) \
+         VALUES ('map team', 'did:epigraph:team:map', $1, 'team') RETURNING id",
+    )
+    .bind(vec![0x37u8; 32])
+    .fetch_one(&pool)
+    .await
+    .expect("seed the map's team");
     sqlx::query(
         "WITH r AS (INSERT INTO atlas_map_runs (owner_group_id, visibility, finished_at, algo, \
                         map_epoch, public_epoch, map_left_epoch, public_left_epoch, level_count) \
@@ -594,18 +603,21 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
                                        theme_id, level, schema_version, payload) \
          SELECT r.id, $1, 'group', 'meaning', gen_random_uuid(), t.id, 0, 1, $2 FROM r, t",
     )
-    .bind(world.target_group)
-    .bind(serde_json::json!({"kind": "leaf", "nodes": [
-        {"kind": "claim", "id": sealed, "label": "sealed"},
-        {"kind": "claim", "id": other, "label": "other"},
-    ]}))
+    .bind(team)
+    .bind(
+        serde_json::json!({"kind": "leaf", "name": "Drawn", "needs_naming": false, "nodes": [
+            {"kind": "claim", "id": sealed, "label": "sealed"},
+            {"kind": "claim", "id": other, "label": "other"},
+        ]}),
+    )
     .execute(&pool)
     .await
     .expect("seed the Atlas run");
-    // (the leaf's labels, the map's departure counter)
+    // (the leaf's labels and its name, the map's departure counter)
     let atlas = || async {
         sqlx::query_as::<_, (serde_json::Value, i64)>(
-            "SELECT jsonb_path_query_array(l.payload, '$.nodes[*].label'), \
+            "SELECT jsonb_path_query_array(l.payload, '$.nodes[*].label') \
+                      || jsonb_build_array(l.payload->'name'), \
                     COALESCE((SELECT e.left_n FROM readable_set_epochs e \
                                WHERE e.owner_group_id = l.owner_group_id), 0) \
                FROM atlas_map_levels l",
@@ -707,7 +719,7 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
     assert_eq!(
         atlas().await,
         (
-            serde_json::json!(["(no text)", "other"]),
+            serde_json::json!(["(no text)", "other", null]),
             atlas_before.1 + 1
         )
     );

@@ -448,7 +448,7 @@ pub const MAP_ROWS_EVENT: &str = "operator.sealed_map_rows_cleared";
 /// claim, the stored labels of its clustering run and of its graph
 /// neighbourhoods become placeholders and its graph membership rows go; so do
 /// the cluster labels whose source members cannot be told, and the text of
-/// sealed nodes in stored Atlas maps
+/// sealed nodes and the names in stored Atlas runs that drew them
 /// ([`epigraph_db::repos::seal_map_rows`]). A dry run only READS; `apply`
 /// clears them and writes one [`MAP_ROWS_EVENT`] `security_events` row with the
 /// counts, the operator's origin and `reason`, in one transaction. Either way

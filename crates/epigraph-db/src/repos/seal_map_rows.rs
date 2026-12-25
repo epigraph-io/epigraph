@@ -26,10 +26,14 @@
 //!   before the row is deleted. `GraphViewRepository::theme_neighborhoods`
 //!   returns it numbered by position, as it does every unnamed neighbourhood.
 //! * `atlas_map_levels.payload` (210) labels each claim and evidence node with
-//!   its text. The seal gives the group's stored maps [`ATLAS_NO_TEXT`] there,
-//!   and moves the group's `left_n` counter (452), so every run built before it
-//!   (one still building included) is refused until the next nightly run. The
-//!   runs stay: the nightly builds on the previous one.
+//!   its text, and repeats names a model wrote from claims' text. In every
+//!   stored run that drew a sealed claim, of any map, the seal gives the nodes
+//!   [`ATLAS_NO_TEXT`] and clears every name with its record
+//!   (`params.naming`), and moves the map's `left_n` counter (452), so a run
+//!   built before it is refused until the next nightly run, which names the map
+//!   again. The runs stay: the nightly builds on the previous one. A publish
+//!   takes the same lock, and clears its own run when a claim left the map
+//!   since it read it ([`SealMapRowsRepository::clear_atlas_run_since_conn`]).
 //!
 //! `claim_clusters` (the k-means membership) is READ here, to find the labels,
 //! as `PrivatizationRepository::sealed_only_cluster_centroids_conn` reads it to
@@ -37,13 +41,15 @@
 //!
 //! The seal and the operator's one-off pass
 //! (`epigraph-operator privatization clear-sealed-map-rows`) run on the
-//! maintenance connection as the table owner; nothing here takes a `Viewer`,
-//! because which rows go depends on what is sealed and not on who asks.
+//! maintenance connection as the table owner; which rows go depends on what is
+//! sealed and not on who asks, so a `Viewer` is taken only to read counters.
 
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::atlas_map::{AtlasMap, AtlasMapRepository, MapEpochs};
+use crate::visibility::Viewer;
 
 /// The graph map's membership tables, whose rows for a sealed claim are
 /// deleted. Named in the seal preview (`routes::privatization::SEAL_DESTROYS`).
@@ -122,27 +128,64 @@ const QUOTES_CLAIM: &str = "\
 /// the whole split, so a sealed member of any sibling cluster counts.
 const REFINED: &str = "l.label LIKE 'Refined: %'";
 
-/// Over the element `n` of a leaf document's `nodes`: it is a claim of `$1`
-/// (NULL for all) that is sealed, or a sealed evidence row of one, and its
-/// label is not `$3` yet.
-const SEALED_NODE: &str = "\
-    (n->>'label' IS DISTINCT FROM $3 \
-     AND n->>'id' IN ( \
-         SELECT ce.claim_id::text FROM public.claim_encryption ce \
-          WHERE $1::uuid[] IS NULL OR ce.claim_id = ANY($1::uuid[]) \
-         UNION ALL \
-         SELECT ee.evidence_id::text FROM public.evidence_encryption ee \
-           JOIN public.evidence ev ON ev.id = ee.evidence_id \
-          WHERE $1::uuid[] IS NULL OR ev.claim_id = ANY($1::uuid[])))";
+/// The ids, as text, of the nodes to clear: the sealed claims of `$1` (NULL
+/// for all) and their sealed evidence.
+const SEALED_IDS: &str = "\
+    (SELECT ce.claim_id::text FROM public.claim_encryption ce \
+      WHERE $1::uuid[] IS NULL OR ce.claim_id = ANY($1::uuid[]) \
+     UNION ALL \
+     SELECT ee.evidence_id::text FROM public.evidence_encryption ee \
+       JOIN public.evidence ev ON ev.id = ee.evidence_id \
+      WHERE $1::uuid[] IS NULL OR ev.claim_id = ANY($1::uuid[]))";
 
-/// Over `atlas_map_levels l`: a leaf of a map of group `$2` (NULL for every
-/// map) with a [`SEALED_NODE`].
-const LEAF_WITH_SEALED_NODE: &str = "\
-    ($2::uuid IS NULL OR l.owner_group_id = $2) \
-    AND EXISTS (SELECT 1 FROM jsonb_array_elements( \
-                    CASE WHEN jsonb_typeof(l.payload->'nodes') = 'array' \
-                         THEN l.payload->'nodes' ELSE '[]'::jsonb END) n \
-                 WHERE {SEALED_NODE})";
+/// Over `atlas_map_levels l`: one member of the cleared document, the array
+/// `key` with every element `x` mapped by `element`, or nothing when the
+/// document has no such array.
+fn mapped_array(key: &str, element: &str) -> String {
+    format!(
+        "CASE WHEN jsonb_typeof(l.payload->'{key}') = 'array' \
+              THEN jsonb_build_object('{key}', ( \
+                   SELECT COALESCE(jsonb_agg({element} ORDER BY ord), '[]'::jsonb) \
+                     FROM jsonb_array_elements(l.payload->'{key}') WITH ORDINALITY t(x, ord))) \
+              ELSE '{{}}'::jsonb END"
+    )
+}
+
+/// Over `atlas_map_levels l`: the document with [`ATLAS_NO_TEXT`] (`$2`) on
+/// the [`SEALED_IDS`] nodes and without any name: its own and its children's
+/// (flagged for naming, as the contract asks), its breadcrumbs' and its link
+/// targets'.
+fn cleared_payload() -> String {
+    const UNNAMED: &str = "'{\"name\": null, \"needs_naming\": true}'::jsonb";
+    const NO_NAME: &str = "x || '{\"name\": null}'::jsonb";
+    format!(
+        "(l.payload || CASE WHEN l.payload ? 'name' THEN {UNNAMED} ELSE '{{}}'::jsonb END \
+          || {} || {} || {} || {} || {})",
+        mapped_array("children", &format!("x || {UNNAMED}")),
+        mapped_array("breadcrumbs", NO_NAME),
+        mapped_array("targets", NO_NAME),
+        mapped_array("outgoing", "jsonb_set(x, '{target,name}', 'null'::jsonb)"),
+        mapped_array(
+            "nodes",
+            &format!(
+                "CASE WHEN x->>'id' IN {SEALED_IDS} \
+                      THEN jsonb_set(x, '{{label}}', to_jsonb($2::text)) ELSE x END"
+            )
+        ),
+    )
+}
+
+/// The Atlas runs, of any map and finished or not, with a leaf that draws one
+/// of the [`SEALED_IDS`].
+fn runs_that_drew_sealed() -> String {
+    format!(
+        "(SELECT d.run_id FROM public.atlas_map_levels d \
+           WHERE EXISTS (SELECT 1 FROM jsonb_array_elements( \
+                             CASE WHEN jsonb_typeof(d.payload->'nodes') = 'array' \
+                                  THEN d.payload->'nodes' ELSE '[]'::jsonb END) n \
+                          WHERE n->>'id' IN {SEALED_IDS}))"
+    )
+}
 
 /// The map rows sealed claims have, or had until a call here cleared them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -156,7 +199,8 @@ pub struct SealedMapRows {
     pub neighborhoods: Vec<Uuid>,
     /// `(table, rows)`, one entry per [`SEAL_DELETE_MAP_TABLES`], in its order.
     pub memberships: Vec<(&'static str, u64)>,
-    /// Stored Atlas leaf documents that label a sealed node with text.
+    /// Stored Atlas documents that hold text of a sealed node, or a name, in a
+    /// run that drew one.
     pub atlas_levels: u64,
 }
 
@@ -243,14 +287,25 @@ impl SealMapRowsRepository {
         Ok((neighborhoods, memberships))
     }
 
-    /// Take the text of sealed claims and of their sealed evidence out of the
-    /// stored Atlas maps: `claims` sealed just now by `group`, in its maps, or
-    /// with `None` every sealed claim, in every map. The maps concerned
-    /// (`group`'s in any case, as one may be building) then count as having
-    /// lost a row, so no run built before this commits is served. Returns the
-    /// number of documents changed.
+    /// Take the text of sealed claims and of their sealed evidence, and every
+    /// name, out of the stored Atlas runs that drew them, of any map (a claim
+    /// that was public is on every team's): `sealed` are the claims a seal of
+    /// a group just sealed, `None` is every sealed claim. The maps changed
+    /// (and the group's own in any case) then count as having lost a row, so no
+    /// run of theirs built before this commits is served. Returns the number of
+    /// documents changed.
     ///
-    /// The seal calls it after it wrote the evidence ciphertext rows.
+    /// The seal calls it last, after it wrote the evidence ciphertext rows.
+    ///
+    /// # Locks
+    ///
+    /// It takes the publish lock of every map, in group id order, before it
+    /// reads a run, so a run being published is either read here or published
+    /// after this commits. Order: the privatization lock, the seal's row locks,
+    /// the map locks, the Atlas rows, the counters. A publisher holds one map
+    /// lock and waits for none of the others. An operator build holds its
+    /// map's lock throughout: the seal's `lock_timeout` then ends the seal with
+    /// `55P03`, nothing written, and a retry seals.
     ///
     /// # Errors
     ///
@@ -259,22 +314,8 @@ impl SealMapRowsRepository {
         conn: &mut PgConnection,
         sealed: Option<(&[Uuid], Uuid)>,
     ) -> Result<u64, DbError> {
-        let leaf = LEAF_WITH_SEALED_NODE.replace("{SEALED_NODE}", SEALED_NODE);
-        let owners: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "UPDATE public.atlas_map_levels l \
-                SET payload = jsonb_set(l.payload, ARRAY['nodes'], ( \
-                    SELECT jsonb_agg(CASE WHEN {SEALED_NODE} \
-                                          THEN jsonb_set(n, ARRAY['label'], to_jsonb($3::text)) \
-                                          ELSE n END ORDER BY ord) \
-                      FROM jsonb_array_elements(l.payload->'nodes') WITH ORDINALITY t(n, ord))) \
-              WHERE {leaf} RETURNING l.owner_group_id"
-        ))
-        .bind(sealed.map(|s| s.0))
-        .bind(sealed.map(|s| s.1))
-        .bind(ATLAS_NO_TEXT)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|source| DbError::QueryFailed { source })?;
+        AtlasMapRepository::lock_all_maps_for_publish(conn).await?;
+        let owners = Self::clear_atlas_runs(conn, sealed.map(|s| s.0), None).await?;
         let mut maps = owners.clone();
         maps.extend(sealed.map(|s| s.1));
         // Migration 452's `epigraph_readable_set_bump`, for a departure, as
@@ -297,6 +338,71 @@ impl SealMapRowsRepository {
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
         Ok(owners.len() as u64)
+    }
+
+    /// For a publisher of `map`, holding its publish lock, before it finishes
+    /// `run_id`: when a row left the map (or the public map) since the
+    /// publisher read `read`, clear the run as a seal clears a stored one. A
+    /// seal always moves a counter of every map that may draw the claim, so an
+    /// unmoved pair means that no text of the run was sealed meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn clear_atlas_run_since_conn(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        map: AtlasMap,
+        run_id: Uuid,
+        read: MapEpochs,
+    ) -> Result<(), DbError> {
+        let now = AtlasMapRepository::map_epochs(conn, viewer, map).await?;
+        if (now.map_left, now.public_left) != (read.map_left, read.public_left) {
+            Self::clear_atlas_runs(conn, None, Some(run_id)).await?;
+        }
+        Ok(())
+    }
+
+    /// The writes of the two functions above, in every run or in `only`: the
+    /// owning group of each document changed.
+    async fn clear_atlas_runs(
+        conn: &mut PgConnection,
+        claims: Option<&[Uuid]>,
+        only: Option<Uuid>,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let runs: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT DISTINCT r.run_id FROM {} r WHERE $2::uuid IS NULL OR r.run_id = $2",
+            runs_that_drew_sealed()
+        ))
+        .bind(claims)
+        .bind(only)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        if runs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cleared = cleared_payload();
+        let owners = sqlx::query_scalar(&format!(
+            "UPDATE public.atlas_map_levels l SET payload = {cleared} \
+              WHERE l.run_id = ANY($3::uuid[]) AND l.payload IS DISTINCT FROM {cleared} \
+             RETURNING l.owner_group_id"
+        ))
+        .bind(claims)
+        .bind(ATLAS_NO_TEXT)
+        .bind(&runs)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        sqlx::query(
+            "UPDATE public.atlas_map_runs SET params = params - 'naming' \
+              WHERE id = ANY($1::uuid[]) AND params ? 'naming'",
+        )
+        .bind(&runs)
+        .execute(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        Ok(owners)
     }
 
     /// The map rows [`Self::clear_sealed_conn`] would clear. Reads only.
@@ -332,12 +438,13 @@ impl SealMapRowsRepository {
             .map_err(|source| DbError::QueryFailed { source })?;
             found.memberships.push((table, rows.unsigned_abs()));
         }
-        let leaf = LEAF_WITH_SEALED_NODE.replace("{SEALED_NODE}", SEALED_NODE);
         let levels: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM public.atlas_map_levels l WHERE {leaf}"
+            "SELECT count(*) FROM public.atlas_map_levels l \
+              WHERE l.run_id IN {} AND l.payload IS DISTINCT FROM {}",
+            runs_that_drew_sealed(),
+            cleared_payload()
         ))
         .bind(None::<&[Uuid]>)
-        .bind(None::<Uuid>)
         .bind(ATLAS_NO_TEXT)
         .fetch_one(&mut *conn)
         .await
