@@ -2381,6 +2381,99 @@ async fn an_analysis_follows_its_conclusion_with_its_edges(pool: PgPool) {
     assert_eq!(row(&pool, "analyses", a).await, grp(fx.src));
 }
 
+/// The recorded revision of a run (migration 494) FOLLOWS the run, which
+/// follows its hypothesis; the reversal puts both back. A batch over a database
+/// whose ledger no longer follows is refused and names the row it would leave.
+///
+/// Mutation: `RunsFollow` without `PROVENANCE_OF_RUNS_SQL` applies the second
+/// batch.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_recorded_revision_of_a_run_follows_its_hypothesis(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let c = fixture::seed_group_claim(&pool, fx.operator, fx.src, "C: SRC, a hypothesis").await;
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, created_at, updated_at) \
+         VALUES ($1, $1::text, 'regroup-run-client', 'human', ARRAY['claims:write'], \
+                 ARRAY['claims:write'], 'active', now(), now())",
+    )
+    .bind(client)
+    .execute(&pool)
+    .await
+    .expect("an oauth client");
+    let mut tx = pool.begin().await.expect("begin");
+    let created = epigraph_db::RunRepository::create_conn(
+        &mut tx,
+        &epigraph_db::NewRun {
+            hypothesis_id: Some(c),
+            kind: "experiment",
+            parent_run_id: None,
+            idempotency_key: None,
+            tenancy: None,
+        },
+        &epigraph_db::RunFields {
+            outcome: Some("completed".into()),
+            ..Default::default()
+        },
+        &epigraph_db::RunRecording {
+            author: fx.operator,
+            reason: None,
+            key: None,
+            credential: epigraph_db::WriteCredential {
+                client_id: client,
+                principal_id: client,
+                token_jti: Uuid::new_v4(),
+                scopes: &[],
+            },
+        },
+    )
+    .await
+    .expect("record a run");
+    tx.commit().await.expect("commit");
+    let epigraph_db::CreatedRun::Created(run) = created else {
+        panic!("{created:?}");
+    };
+    let revision: Uuid = sqlx::query_scalar("SELECT id FROM provenance_log WHERE record_id = $1")
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .expect("its ledger row");
+    assert_eq!(row(&pool, "provenance_log", revision).await, grp(fx.src));
+
+    let dir = scratch_dir();
+    let ids = ids_file(&dir, "ids.txt", &[c]);
+    let batch = |manifest| Regroup {
+        ids: &ids,
+        src: fx.src,
+        dst: fx.dst,
+        operator: fx.operator,
+        manifest,
+        apply_count: Some(1),
+        extra: &[],
+    };
+    let mf = dir.join("m.jsonl");
+    let r = regroup(&pool, batch(&mf)).await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    for (table, id) in [("experiments", run), ("provenance_log", revision)] {
+        assert_eq!(row(&pool, table, id).await, grp(fx.dst), "{table}");
+    }
+    let rv = reverse(&pool, &[&mf], &[], true).await;
+    assert_eq!(rv.code, 0, "{}", rv.show());
+    for (table, id) in [("experiments", run), ("provenance_log", revision)] {
+        assert_eq!(row(&pool, table, id).await, grp(fx.src), "{table} reversed");
+    }
+
+    sqlx::query("DROP TRIGGER experiments_provenance_log_inherit_tenancy ON public.experiments")
+        .execute(&pool)
+        .await
+        .expect("drop the follow");
+    let r = regroup(&pool, batch(&dir.join("m2.jsonl"))).await;
+    assert_ne!(r.code, 0, "{}", r.show());
+    assert!(r.show().contains(&revision.to_string()), "{}", r.show());
+    assert_eq!(row(&pool, "claims", c).await, grp(fx.src), "nothing moved");
+}
+
 /// The node types the tool meets by their own row are exactly the entity
 /// types (other than claim and evidence) whose table has tenancy columns at
 /// head, and every one of them has a test above. A type that gains tenancy
