@@ -20,6 +20,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::claim::KeysetPosition;
 use crate::visibility::Viewer;
 
 /// A reviewer's decision on a candidate.
@@ -58,6 +59,32 @@ pub struct DecidedEdge {
     pub source_agent_id: Option<Uuid>,
 }
 
+/// Which kind of row a queue page lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateKind {
+    Claim,
+    Edge,
+}
+
+impl CandidateKind {
+    /// The [`CandidateQueueRow::kind`] spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Edge => "edge",
+        }
+    }
+
+    /// The kind `raw` spells, exactly.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        [Self::Claim, Self::Edge]
+            .into_iter()
+            .find(|k| k.as_str() == raw)
+    }
+}
+
 /// One row of the review queue.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct CandidateQueueRow {
@@ -70,8 +97,29 @@ pub struct CandidateQueueRow {
     pub relationship: Option<String>,
     pub source_id: Option<Uuid>,
     pub target_id: Option<Uuid>,
+    /// The claim's author (claims only).
+    pub agent_id: Option<Uuid>,
     pub owner_group_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
+}
+
+impl CandidateQueueRow {
+    /// Whether `viewer` may commit or reject this row: it writes for the
+    /// group that owns it, the rule the decisions spend in SQL.
+    #[must_use]
+    pub fn decidable_by(&self, viewer: &Viewer) -> bool {
+        self.owner_group_id
+            .is_some_and(|g| viewer.writable_groups().contains(&g))
+    }
+
+    /// The position after this row.
+    #[must_use]
+    pub const fn cursor(&self) -> KeysetPosition {
+        KeysetPosition {
+            created_at: self.created_at,
+            id: self.id,
+        }
+    }
 }
 
 /// Reads and decisions on candidate rows.
@@ -88,6 +136,20 @@ impl CandidateStateRepository {
     /// `DbError::QueryFailed` if the statement fails.
     pub async fn arm_candidate_writes(conn: &mut PgConnection) -> Result<(), DbError> {
         sqlx::query("SELECT set_config('epigraph.candidate_writes', 'on', true)")
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// End what [`Self::arm_candidate_writes`] began: the claims and edges
+    /// this transaction inserts from now on are committed again. A route that
+    /// stages one row arms only around that row's INSERT, so the record's own
+    /// links (its authorship, its evidence) are not queued for review.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the statement fails.
+    pub async fn disarm_candidate_writes(conn: &mut PgConnection) -> Result<(), DbError> {
+        sqlx::query("SELECT set_config('epigraph.candidate_writes', 'off', true)")
             .execute(&mut *conn)
             .await?;
         Ok(())
@@ -220,34 +282,58 @@ impl CandidateStateRepository {
         Ok(q.fetch_all(&mut *conn).await?)
     }
 
-    /// The review queue: candidate claims and edges the viewer can read,
-    /// oldest first, at most `limit`.
+    /// One page of the review queue: candidate claims and edges the viewer
+    /// can read, oldest first, at most `limit`, after `after`; one kind only
+    /// when `kind` names it.
+    ///
+    /// Each arm carries the keyset, the order and the limit itself, and names
+    /// the state as a literal, so a partial index `(created_at, id) WHERE
+    /// candidate_state = 'candidate'` serves it (migration 492, on `edges`).
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the query fails.
     pub async fn list_queue(
         conn: &mut PgConnection,
         viewer: &Viewer,
+        kind: Option<CandidateKind>,
+        after: Option<KeysetPosition>,
         limit: i64,
     ) -> Result<Vec<CandidateQueueRow>, DbError> {
         let sql = viewer.splice(
             "SELECT q.kind, q.id, q.content, q.relationship, q.source_id, q.target_id, \
-                    q.owner_group_id, q.created_at \
-               FROM (SELECT 'claim'::text AS kind, c.id, c.content, NULL::text AS relationship, \
-                            NULL::uuid AS source_id, NULL::uuid AS target_id, c.owner_group_id, \
-                            c.created_at \
-                       FROM claims c \
-                      WHERE c.candidate_state = 'candidate' /* {VISIBILITY:c} */ \
+                    q.agent_id, q.owner_group_id, q.created_at \
+               FROM ((SELECT 'claim'::text AS kind, c.id, c.content, \
+                             NULL::text AS relationship, NULL::uuid AS source_id, \
+                             NULL::uuid AS target_id, c.agent_id, c.owner_group_id, \
+                             c.created_at \
+                        FROM claims c \
+                       WHERE c.candidate_state = 'candidate' \
+                         AND ($4::text IS NULL OR $4 = 'claim') \
+                         AND (c.created_at, c.id) > \
+                             (COALESCE($2::timestamptz, '-infinity'::timestamptz), \
+                              COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000'::uuid)) \
+                             /* {VISIBILITY:c} */ \
+                       ORDER BY c.created_at, c.id LIMIT $1) \
                      UNION ALL \
-                     SELECT 'edge', e.id, NULL, e.relationship, e.source_id, e.target_id, \
-                            e.owner_group_id, e.created_at \
-                       FROM edges e \
-                      WHERE e.candidate_state = 'candidate' /* {EDGE_VISIBILITY:e} */) q \
+                     (SELECT 'edge', e.id, NULL, e.relationship, e.source_id, e.target_id, \
+                             NULL::uuid, e.owner_group_id, e.created_at \
+                        FROM edges e \
+                       WHERE e.candidate_state = 'candidate' \
+                         AND ($4::text IS NULL OR $4 = 'edge') \
+                         AND (e.created_at, e.id) > \
+                             (COALESCE($2::timestamptz, '-infinity'::timestamptz), \
+                              COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000'::uuid)) \
+                             /* {EDGE_VISIBILITY:e} */ \
+                       ORDER BY e.created_at, e.id LIMIT $1)) q \
               ORDER BY q.created_at, q.id \
               LIMIT $1",
-            2,
+            5,
         );
-        let mut q = sqlx::query_as::<_, CandidateQueueRow>(&sql).bind(limit);
+        let mut q = sqlx::query_as::<_, CandidateQueueRow>(&sql)
+            .bind(limit)
+            .bind(after.map(|a| a.created_at))
+            .bind(after.map(|a| a.id))
+            .bind(kind.map(CandidateKind::as_str));
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

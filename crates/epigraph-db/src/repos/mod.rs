@@ -192,7 +192,7 @@ pub use authored_by::{
     PromptSnapshotAudience, PROMPT_SNAPSHOT_AUDIENCE,
 };
 pub use candidate_state::{
-    CandidateDecision, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
+    CandidateDecision, CandidateKind, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
 };
 pub use challenge::{ChallengeRepository, ChallengeRow, GapChallengeRow};
 pub use claim::{

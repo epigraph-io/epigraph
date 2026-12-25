@@ -859,6 +859,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          audience for a viewer to bound.",
     ),
     (
+        "candidate_state.rs",
+        "disarm_candidate_writes",
+        "No table read or write: one `set_config` putting `arm_candidate_writes`' \
+         transaction-local setting back to its default, so the transaction's later INSERTs \
+         are ordinary writes, each bounded by its own writer's viewer. It returns no row.",
+    ),
+    (
         "edge.rs",
         "lock_in_force",
         "`is_in_force` on the row held FOR SHARE: READ of one `edges` row by primary key, \
