@@ -1,4 +1,4 @@
-//! A request body carrying a NUL character answers `400`.
+//! A request body or query string carrying a NUL character answers `400`.
 //!
 //! PostgreSQL stores U+0000 in neither `text` nor `jsonb`, while JSON
 //! (`"\u0000"`) and form encoding (`%00`) can both spell it, so without this
@@ -18,6 +18,11 @@
 //!
 //! A raw `0x00` byte is looked for in a form only: JSON does not allow one, and
 //! the parser already answers it `400`.
+//!
+//! The refusal of a body keeps the headers the route put on the answer it
+//! replaces. A query string is refused before the handler runs, so there are
+//! none to keep: that answer carries `Cache-Control: private, no-store` and
+//! `Vary: Authorization` on every route.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -27,7 +32,12 @@ use std::sync::{
 use axum::{
     body::{Body, Bytes},
     extract::Request,
-    http::{header::CONTENT_TYPE, HeaderMap},
+    http::{
+        header::{
+            CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING, VARY,
+        },
+        HeaderMap, HeaderValue,
+    },
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -98,35 +108,56 @@ impl Scanner {
     }
 }
 
-const REFUSAL: &str = "the request body contains a NUL character (U+0000), which cannot be stored";
+/// The refusal's text for the part of the request the NUL is in.
+fn refusal_text(part: &str) -> String {
+    format!("the {part} contains a NUL character (U+0000), which cannot be stored")
+}
+
+fn bad_request(part: &str) -> ApiError {
+    ApiError::BadRequest {
+        message: refusal_text(part),
+    }
+}
+
+fn oauth_invalid_request(part: &str) -> ApiError {
+    ApiError::OAuthGrantError {
+        error: "invalid_request",
+        description: refusal_text(part),
+    }
+}
 
 /// See the module text.
 pub async fn refuse_nul_body(request: Request, next: Next) -> Response {
-    let Some(encoding) = Encoding::of(request.headers()) else {
-        return next.run(request).await;
-    };
-    scan(encoding, request, next, || ApiError::BadRequest {
-        message: REFUSAL.to_string(),
-    })
-    .await
+    let encoding = Encoding::of(request.headers());
+    scan(encoding, request, next, bad_request).await
 }
 
 /// [`refuse_nul_body`] for the OAuth router; see the module text.
 pub async fn refuse_nul_oauth_body(request: Request, next: Next) -> Response {
     let encoding = Encoding::of(request.headers()).unwrap_or(Encoding::Form);
-    scan(encoding, request, next, || ApiError::OAuthGrantError {
-        error: "invalid_request",
-        description: REFUSAL.to_string(),
-    })
-    .await
+    scan(Some(encoding), request, next, oauth_invalid_request).await
 }
 
 async fn scan(
-    encoding: Encoding,
+    encoding: Option<Encoding>,
     request: Request,
     next: Next,
-    refusal: impl FnOnce() -> ApiError,
+    refusal: fn(&str) -> ApiError,
 ) -> Response {
+    let mut query = Scanner {
+        encoding: Encoding::Form,
+        matched: 0,
+    };
+    if query.finds_nul(request.uri().query().unwrap_or_default().as_bytes()) {
+        let mut response = refusal("query string").into_response();
+        let headers = response.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        headers.insert(VARY, HeaderValue::from_static("Authorization"));
+        return response;
+    }
+    let Some(encoding) = encoding else {
+        return next.run(request).await;
+    };
     let found = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&found);
     let mut scanner = Scanner {
@@ -147,9 +178,28 @@ async fn scan(
     });
     let response = next.run(request).await;
     if found.load(Ordering::Relaxed) && !response.status().is_success() {
-        return refusal().into_response();
+        return replace(response, refusal("request body").into_response());
     }
     response
+}
+
+/// `refusal` with the headers of the answer it replaces, except those that
+/// describe that answer's body and those the refusal sets itself.
+fn replace(replaced: Response, mut refusal: Response) -> Response {
+    let mut kept = replaced.headers().clone();
+    for name in [
+        CONTENT_TYPE,
+        CONTENT_LENGTH,
+        CONTENT_ENCODING,
+        TRANSFER_ENCODING,
+    ] {
+        kept.remove(name);
+    }
+    for name in refusal.headers().keys() {
+        kept.remove(name);
+    }
+    refusal.headers_mut().extend(kept);
+    refusal
 }
 
 #[cfg(test)]

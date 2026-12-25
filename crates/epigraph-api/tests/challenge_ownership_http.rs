@@ -576,6 +576,91 @@ async fn a_nul_in_a_request_body_is_400(pool_opts: PgPoolOptions, conn_opts: PgC
     }
 }
 
+/// A NUL character in a query string is the caller's error too: a 400 before
+/// the handler runs, never stored by a cache, in the OAuth shape on that
+/// router. Authentication still answers first, and an escaped percent sign is
+/// ordinary text.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_nul_in_a_query_string_is_400(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) {
+    let w = world(pool_opts, conn_opts).await;
+    let token = common::mint_token_with_agent(&["claims:read"], w.stranger);
+    let client = reqwest::Client::new();
+    let get = |path: &str, token: Option<&str>| {
+        let mut request = client.get(format!("http://{}{path}", w.addr));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        async move {
+            let response = request.send().await.expect("request");
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            (status, headers, response.text().await.expect("body"))
+        }
+    };
+
+    for path in [
+        "/api/v1/events?event_type=a%00b",
+        "/api/v1/claims?search=a%00b",
+        "/api/v1/claims?search=%%00",
+    ] {
+        let (status, headers, text) = get(path, Some(&token)).await;
+        assert_eq!(status, 400, "{path}: {text}");
+        assert!(text.contains("query string contains a NUL"), "{text}");
+        assert_eq!(headers["cache-control"], "private, no-store", "{path}");
+        assert_eq!(headers["vary"], "Authorization", "{path}");
+
+        let (status, _, text) = get(path, None).await;
+        assert_eq!(status, 401, "{path}: {text}");
+    }
+    let (status, _, text) = get("/api/v1/claims?search=a%2500b", Some(&token)).await;
+    assert_eq!(status, 200, "{text}");
+
+    let (status, headers, text) = get("/oauth/authorize?client_id=a%00b", None).await;
+    assert_eq!(status, 400, "{text}");
+    let answer: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(answer["error"], "invalid_request", "{text}");
+    assert!(text.contains("query string contains a NUL"), "{text}");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["x-frame-options"], "DENY");
+}
+
+/// The 400 for a NUL in a body keeps the headers the route gives its every
+/// answer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_nul_refusal_keeps_the_routes_own_headers(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], w.stranger);
+    let post = |path: &str, body: Value| {
+        let request = reqwest::Client::new()
+            .post(format!("http://{}{path}", w.addr))
+            .bearer_auth(&token)
+            .json(&body);
+        async move {
+            let response = request.send().await.expect("request");
+            let headers = response.headers().clone();
+            let status = response.status().as_u16();
+            (status, headers, response.text().await.expect("body"))
+        }
+    };
+
+    let (status, headers, text) =
+        post("/api/v1/search/semantic", json!({"query": "a\u{0}b"})).await;
+    assert_eq!(status, 400, "{text}");
+    let answer: Value = serde_json::from_str(&text).expect("the refusal's own body");
+    assert!(answer.to_string().contains("NUL character"), "{text}");
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["cache-control"], "private, no-store");
+    assert_eq!(headers["vary"], "Authorization");
+
+    let (status, headers, text) = post("/claims", json!({"content": "a\u{0}b"})).await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("NUL character"), "{text}");
+    assert_eq!(headers["deprecation"], "true");
+}
+
 /// `/oauth/token` and `/oauth/revoke` read a JSON body by its media type
 /// whatever its case, and by the same rule the NUL check uses.
 #[sqlx::test(migrations = "../../migrations")]
