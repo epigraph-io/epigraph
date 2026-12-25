@@ -875,6 +875,8 @@ workflow has a run record or an outcome report the share did not list
 one, `returned` or left and why.
 `unreadable_parts_left_out`, in this answer and in the share's, says whether a
 generation or a plan claim stayed because the caller may not read it.
+Without the person's own sign-in no row moves; `workflows` then lists the rows
+whose plan claims went to another group (`refused_needs_own_sign_in`).
 
 **Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |

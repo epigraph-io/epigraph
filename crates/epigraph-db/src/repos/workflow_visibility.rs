@@ -186,6 +186,12 @@ fn workflow_refusal_text(outcome: &str) -> &'static str {
              outcome reports the workflow had, so the ones filed since cannot be told apart; an \
              operator moves it"
         }
+        "refused_needs_own_sign_in" => {
+            "the row stays with its group, while plan claims of it went to another: a workflow \
+             goes home only as the undo of a share, on the person's own sign-in, and this request \
+             was not one. If your own share moved it, name it in workflow_ids on your own \
+             sign-in; otherwise an operator moves it"
+        }
         "refused_no_home" => "you have no home group to take the workflow back into",
         _ => refusal_text(outcome),
     }
@@ -361,6 +367,44 @@ impl WorkflowRepository {
             }
         }
         Ok(Some(plan))
+    }
+
+    /// The rows among `workflow_ids` whose group is not the one that now owns a
+    /// plan claim of theirs among `claim_ids`, as outcomes that say the rows
+    /// stayed (`refused_needs_own_sign_in`). Only rows and claims the caller
+    /// reads; a public row, or one already where the claims are, is not listed.
+    /// It moves nothing: it is the answer of a narrowing that may not ask
+    /// [`Self::return_rows_conn`].
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn rows_apart_from_claims(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        workflow_ids: &[Uuid],
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
+        let sql = viewer.splice(
+            "SELECT w.id, w.canonical_name::text, w.generation::integer, \
+                    'refused_needs_own_sign_in'::text, ARRAY[]::uuid[], 0::bigint, 0::bigint, \
+                    ARRAY[]::uuid[], false \
+               FROM workflows w \
+              WHERE w.id = ANY($1) AND w.visibility = 'group' /* {VISIBILITY:w} */ \
+                AND EXISTS (SELECT 1 FROM public.epigraph_workflow_plan_claims($1) p \
+                              JOIN claims c ON c.id = p.claim_id /* {VISIBILITY:c} */ \
+                             WHERE p.workflow_id = w.id AND NOT p.is_operation \
+                               AND c.id = ANY($2) AND c.visibility = 'group' \
+                               AND c.owner_group_id IS DISTINCT FROM w.owner_group_id) \
+              ORDER BY 2, 3, 1",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, Row>(&sql)
+            .bind(workflow_ids)
+            .bind(claim_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(outcomes(q.fetch_all(&mut *conn).await?))
     }
 
     /// Move the rows of the lineages of `workflow_ids` from the caller's home

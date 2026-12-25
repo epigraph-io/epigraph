@@ -24,6 +24,7 @@
 //!   teammate has built on the workflow, or it has a run record or outcome
 //!   report the share did not list;
 //! * an application session cannot write either audit event itself;
+//! * a narrowing without the person's own sign-in lists the rows that stay;
 //! * operation atoms stay, and a teammate's generation that repeats one needs it
 //!   shared too;
 //! * the share locks the row before any claim, as a plan edit does;
@@ -1518,4 +1519,76 @@ async fn records_the_share_did_not_list_refuse_the_undo(pool: PgPool) {
     let back = undo().await.expect("undo");
     assert_eq!(outcome_of(&back, wf), "returned", "{back}");
     assert_eq!(record_owners(&pool, &earlier).await, vec![c.home; 2]);
+}
+
+/// Claims narrowed without the person's own sign-in leave their workflow's row
+/// behind, and the answer lists the row with the reason.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrowing_without_a_sign_in_lists_the_rows_that_stay(pool: PgPool) {
+    let c = cast(&pool, "wfs1").await;
+    // Nobody but alice reads the team, so her claims may leave it.
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(c.team)
+    .bind(c.bob)
+    .execute(&pool)
+    .await
+    .expect("bob leaves");
+    let agents = AuthContext {
+        client_type: ClientType::Agent,
+        ..token(c.alice)
+    };
+    for (auth, name, want) in [
+        (&agents, "wfs1-agent", "refused_needs_own_sign_in"),
+        (&token(c.alice), "wfs1-person", "refused_not_own"),
+    ] {
+        let wf = ingest(&pool, &c.s, c.alice, c.team, name, 0).await;
+        let plan = plan_claims(&pool, &[wf], false).await;
+        let narrow = |ids: &[Uuid]| {
+            let claim_ids = ids.iter().map(Uuid::to_string).collect();
+            let pool = &pool;
+            let c = &c;
+            async move {
+                narrow_claims(
+                    &c.s.server,
+                    &viewer(pool, c.alice).await,
+                    NarrowClaimsParams {
+                        claim_ids,
+                        workflow_ids: vec![],
+                        to: "private".to_string(),
+                        reason: "mine alone".to_string(),
+                    },
+                    Some(auth),
+                )
+                .await
+                .map(|r| first_text(&r))
+                .expect("the claims go home")
+            }
+        };
+        for ids in [&plan[..1], &plan[1..]] {
+            let out = narrow(ids).await;
+            assert_eq!(outcome_of(&out, wf), want, "{out}");
+            let row = &out["workflows"][0];
+            assert_eq!(row["canonical_name"], name, "{out}");
+            assert!(!row["detail"].as_str().unwrap_or_default().is_empty());
+            assert_eq!(out.get("unreadable_parts_left_out"), None, "{out}");
+        }
+        assert_eq!(row_owner(&pool, wf).await, c.team);
+        assert_eq!(pairs(&pool, &[], &plan).await, only(c.home));
+        // A row where its claims are is not listed.
+        let mine = ingest(&pool, &c.s, c.alice, c.home, &format!("{name}-home"), 0).await;
+        let both = [wf, mine];
+        let v = viewer(&pool, c.alice).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        let claims = plan_claims(&pool, &both, false).await;
+        let apart = WorkflowRepository::rows_apart_from_claims(&mut conn, &v, &both, &claims)
+            .await
+            .expect("apart");
+        assert_eq!(
+            apart.iter().map(|r| r.workflow_id).collect::<Vec<_>>(),
+            vec![wf],
+            "{apart:?}"
+        );
+    }
 }

@@ -564,14 +564,17 @@ pub async fn narrow_claims(
         }
     }
     // A workflow goes home only as the undo of a share, which asks for the
-    // person's own sign-in; without it the claims move and the rows stay.
-    let workflows = if plans.is_empty() || !own_sign_in {
+    // person's own sign-in; without it the claims move, the rows stay, and
+    // the answer lists them.
+    let narrowed: Vec<Uuid> = results.iter().map(|o| o.claim_id).collect();
+    let workflows = if plans.is_empty() {
         Vec::new()
+    } else if !own_sign_in {
+        WorkflowRepository::rows_apart_from_claims(&mut *conn, viewer, &plans, &narrowed).await?
     } else {
         let rows = WorkflowRepository::return_rows_conn(&mut *conn, &plans, reason).await?;
         reported_rows("narrow_claims", rows, workflow_ids)?
     };
-    let narrowed: Vec<Uuid> = results.iter().map(|o| o.claim_id).collect();
     let revisions_left_behind =
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &narrowed, false).await?;
     Ok(NarrowReport {

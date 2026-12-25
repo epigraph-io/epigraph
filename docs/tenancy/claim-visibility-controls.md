@@ -654,6 +654,9 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
   an outcome report that the share's audit row does not list, whoever filed it, the sharer
   included: `records_since` counts them and `records_since_ids` names the ones the caller reads. A
   share whose audit row has no such list is refused as `refused_records_unknown`.
+* **Without the person's own sign-in** (a stdio session, an agent client's token) `narrow_claims`
+  moves no row. The rows whose plan claims it took to another group are listed in `workflows` as
+  `refused_needs_own_sign_in`.
 * `publicize_claims` moves no row.
 
 The rows are locked before the claims, as `add_step`, `evolve_step` and `delete_step` lock them, so
