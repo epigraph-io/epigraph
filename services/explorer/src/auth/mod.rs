@@ -23,7 +23,8 @@
 //!   session the iframe presented, if that was another one. The popup's
 //!   callback ends none: the cookie it sees may be in use in another tab.
 //! - `POST /auth/logout` (Origin-checked) ends the session, revokes its tokens
-//!   upstream (`end.rs`) and clears both cookies.
+//!   upstream (`end.rs`) and clears both cookies. It waits at most
+//!   [`SIGN_OUT_WAIT`] for the revocation, which goes on without it.
 //! - `GET /auth/step-up?return_to=` (the ruling form, operator ruling
 //!   2026-12-07, and the claim actions, operator answer 2026-12-22) runs the
 //!   same code flow for an EXISTING session, asking for `claims:write` alone ([`oauth::STEP_UP_SCOPE`]). Its callback
@@ -33,6 +34,8 @@
 //!   session's; revokes the new refresh token at once; and attaches the
 //!   access token beside the read pair as a [`WriteGrant`] with a fresh CSRF
 //!   token. Browsing keeps using the read pair.
+
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -64,6 +67,10 @@ pub use session::{
 };
 
 use flow::{Handoff, PendingLogin, HANDOFF_TTL, MAX_PENDING_LOGINS, PENDING_LOGIN_TTL};
+
+/// The longest a sign-out waits for its tokens to be revoked before it answers
+/// the browser. The session has ended by then, and the revocation continues.
+const SIGN_OUT_WAIT: Duration = Duration::from_secs(2);
 
 /// `/auth/*`. Merged into the app router by `app::build_app`.
 pub fn routes() -> Router<AppState> {
@@ -642,10 +649,13 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
 
     if let Some(id) = read_session_cookie(&state.config, &headers) {
         if let Some(revoked) = end_session(&state, &id) {
-            // Best effort: the browser is signed out either way, and
-            // housekeeping repeats a revocation upstream did not answer.
-            if let Err(e) = revoked.await {
-                tracing::warn!(error = %e, "token revocation failed at logout");
+            // Best effort: the browser is signed out either way. Dropping the
+            // handle does not stop the revocation, and housekeeping repeats
+            // one upstream did not answer.
+            match tokio::time::timeout(SIGN_OUT_WAIT, revoked).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e, "token revocation failed at logout"),
+                Err(_) => tracing::warn!("token revocation goes on after the logout answered"),
             }
         }
     }

@@ -1466,6 +1466,31 @@ async fn logout_survives_a_failed_revocation() {
     assert_eq!(res.header_all("set-cookie").len(), 2);
 }
 
+/// Upstream takes far longer over each revocation than a sign-out waits: the
+/// browser is signed out all the same, and every token is still revoked.
+#[tokio::test]
+async fn logout_does_not_wait_for_a_slow_revocation() {
+    let app = spawn_with(&[(ENV_UPSTREAM_TIMEOUT_MS, "30000")], Router::new()).await;
+    let slow = ResponseTemplate::new(200).set_delay(StdDuration::from_millis(3000));
+    mount_revoke(&app, slow).await;
+    let hour = Utc::now() + Duration::hours(1);
+    let sid = app.state.sessions.create("a1".into(), "r1".into(), hour);
+
+    let started = std::time::Instant::now();
+    let res = post_logout(&app, Some(&sid), Some(ORIGIN)).await;
+    let took = started.elapsed();
+    assert!(took < StdDuration::from_millis(4500), "took {took:?}");
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert!(app.state.sessions.get(&sid).is_none(), "signed out");
+    assert_eq!(res.header_all("set-cookie").len(), 2, "cookies cleared");
+
+    assert_eq!(
+        revoked_until(&app, 2).await,
+        pairs(&[("r1", "refresh_token"), ("a1", "access_token")]),
+        "the revocation goes on"
+    );
+}
+
 /// The bodies `/oauth/revoke` received, as `(token, hint)`, in order.
 async fn revoked(app: &TestApp) -> Vec<(String, String)> {
     let requests = app.upstream.received_requests().await.unwrap();

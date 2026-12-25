@@ -400,7 +400,8 @@ Fixed limits, which are not configurable:
   is never replayed to another host);
 - `max_degree` is at most 80 (default 40), provenance depth 1–8, and a search
   page at most 50 results;
-- a session lasts at most 30 days, the lifetime of an upstream refresh token.
+- a session lasts at most 30 days, the lifetime of an upstream refresh token;
+- a sign-out waits at most 2 s for the API to revoke the session's tokens.
 
 Here is an example environment file for production (`/etc/epigraph/explorer.env`):
 
@@ -816,9 +817,10 @@ Then sign in through the browser and open a claim.
 - **Logout** is a `POST /auth/logout`, checked against Origin. The session
   stops working at once, its refresh token, read access token and write grant
   are revoked upstream, and only then is it forgotten; a revocation the API did
-  not answer is repeated once a minute for up to 24 hours. Every other way a
-  session ends (a refused refresh, a second 401, the 30-day limit, a sign-in
-  that replaces it) does the same. A restart forgets the tokens still waiting.
+  not answer is repeated once a minute for up to 24 hours. The browser is
+  answered after at most 2 s, and the revocation goes on without it. Every
+  other way a session ends (a refused refresh, a second 401, the 30-day limit,
+  a sign-in that replaces it) revokes the same tokens. A restart forgets the tokens still waiting.
 - **Headers.** Every response carries:
 
   ```
