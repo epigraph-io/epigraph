@@ -6850,6 +6850,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "Self::snapshot_at",
         ],
     ),
+    // write: the advisory lock on (claim, challenger), which reads no row; the open-challenge
+    // probe after it takes the viewer.
+    (
+        "challenge.rs",
+        "open_duplicate_of",
+        &["sqlx::query(SELECT).execute"],
+    ),
     // write: the lock a withdrawal takes before the row it updates (migration 471). The
     // definer locks, and says, nothing for a challenge the stamped session cannot read.
     (

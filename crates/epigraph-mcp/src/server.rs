@@ -2687,7 +2687,7 @@ impl EpiGraphMcpFull {
     // ── Challenges (4 tools) ──
 
     #[tool(
-        description = "Submit a typed challenge against a claim. Types: insufficient_evidence, outdated_evidence, flawed_methodology, contradicting_evidence, factual_error. Returns {challenge_id, claim_id, challenge_type, state: 'pending'}. An open challenge changes no belief: get_claim and recall show it only as open_challenge_count, to callers who may read it, and list_challenges returns it. The challenge is filed as the calling principal (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's agent on stdio). Refused with an error, writing nothing, when the claim is owned by a group the caller cannot write."
+        description = "Submit a typed challenge against a claim. Types: insufficient_evidence, outdated_evidence, flawed_methodology, contradicting_evidence, factual_error. Returns {challenge_id, claim_id, challenge_type, state: 'pending'}. An open challenge changes no belief: get_claim and recall show it only as open_challenge_count, to callers who may read it, and list_challenges returns it. The challenge is filed as the calling principal (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's agent on stdio). Refused with an error, writing nothing, when the claim is owned by a group the caller cannot write. Also refused, as duplicate_challenge, when you already have an open challenge on the claim with the same type and explanation; the error names that challenge."
     )]
     async fn challenge_claim(
         &self,
