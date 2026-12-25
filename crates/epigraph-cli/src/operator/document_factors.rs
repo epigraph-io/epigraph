@@ -36,17 +36,24 @@
 //! that ran the ingest.) The agent is PROVEN per edge, from what the ingest
 //! writes in the edge's own transaction ([`Traces::ingester`]):
 //!
-//! * edges are written in the order `paper -asserts-> claim`, the document's
-//!   relationships, `paper -processed_by-> agent`. An edge written after both
-//!   its ends were asserted, and no later than the first stamp after that,
-//!   belongs to the stamp's agent, whose transaction was still open. An
-//!   `asserts` row that names its ingester (the ingest marker's `by`) is
-//!   matched with that agent's stamps only;
 //! * an ingest from before edges were attested gave all its rows one
 //!   `created_at`, so a marker, a `paper_ingest_records` row or a stamp of
-//!   exactly the edge's instant names the agent too.
+//!   exactly the edge's instant names the agent;
+//! * a later ingest writes its edges in the order `paper -asserts-> claim`, the
+//!   document's relationships, `paper -processed_by-> agent`. An edge written
+//!   after both its ends were asserted by an agent's ingest (the ingest
+//!   marker's `by`), and no later than that agent's first stamp after that,
+//!   was written while the ingest was open. That alone does not say who wrote
+//!   it, so the edge's recorded writer (`edges.writer_group_id`, which the
+//!   database sets from the writing session) must also be a home group of the
+//!   agent: its own personal group, or its operator's.
 //!
-//! An edge neither rule gives an agent, or that two agents fit, is held.
+//! An edge whose recorded writer is not the agent's is never the agent's,
+//! whatever its time. An edge neither rule gives an agent, or that two agents
+//! fit, is held. So is one of a second ingest at a pipeline version already
+//! stamped: it writes no new stamp, and nothing tells its edges from ones
+//! linked by hand. The report names the one agent every trace of the paper
+//! names (`likely_agent`), if there is one, for a decision by hand.
 //!
 //! # What is held
 //!
@@ -123,13 +130,21 @@ pub enum Hold {
     /// No single ingesting agent is proven for the edge, so nobody can sign
     /// its factor.
     IngestAgentUnproven,
+    /// Written while one agent's ingest was open, by a writer that is recorded
+    /// as another.
+    IngestWriterDiffers,
+    /// Written while one agent's ingest was open; the edge records no writer.
+    IngestWriterUnrecorded,
+    /// Written before one agent's stamp, after `asserts` rows that name no
+    /// ingest.
+    IngestUnmarked,
     /// The ingesting agent may not read the source claim today.
     SourceNotReadable,
     /// The ingesting agent may not write in the target claim's group today.
     TargetNotWritable,
     /// Its exact effect cannot be computed without writing it (module doc).
     NotPredicted,
-    /// Its source waits for an edge held for one of the four reasons above.
+    /// Its source waits for an edge held for one of the seven reasons above.
     BehindHeld,
     /// The source holds no belief, and nothing in this run gives it one.
     SourceWithoutBelief,
@@ -144,6 +159,9 @@ impl Hold {
         matches!(
             self,
             Self::IngestAgentUnproven
+                | Self::IngestWriterDiffers
+                | Self::IngestWriterUnrecorded
+                | Self::IngestUnmarked
                 | Self::SourceNotReadable
                 | Self::TargetNotWritable
                 | Self::NotPredicted
@@ -160,6 +178,9 @@ impl Hold {
             Self::BeliefNeutral => "belief_neutral",
             Self::RetiredEnd => "retired_end",
             Self::IngestAgentUnproven => "ingest_agent_unproven",
+            Self::IngestWriterDiffers => "ingest_writer_differs",
+            Self::IngestWriterUnrecorded => "ingest_writer_unrecorded",
+            Self::IngestUnmarked => "ingest_unmarked",
             Self::SourceNotReadable => "source_not_readable",
             Self::TargetNotWritable => "target_not_writable",
             Self::NotPredicted => "not_predicted",
@@ -174,12 +195,12 @@ impl Hold {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Proof {
-    /// The ingest-written marker's `by` (with that agent's stamp, or at the
-    /// edge's own instant).
+    /// The ingest-written marker's `by` (with that agent's stamp and the
+    /// edge's recorded writer, or at the edge's own instant).
     Marker,
     /// The `paper_ingest_records` row.
     IngestRecord,
-    /// The pipeline's `processed_by` stamp alone.
+    /// The pipeline's `processed_by` stamp, at the edge's own instant.
     ProcessedBy,
 }
 
@@ -237,6 +258,8 @@ pub struct DocEdge {
     pub target_id: Uuid,
     pub relationship: String,
     pub created_at: DateTime<Utc>,
+    /// The group of the session that wrote it, where recorded.
+    writer_group_id: Option<Uuid>,
     ended: bool,
     committed: bool,
     neutral: bool,
@@ -323,11 +346,22 @@ pub struct Reach {
     pub atoms_with_unweighted_mass: i64,
 }
 
+/// An edge the run leaves without a factor.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub edge: DocEdge,
+    pub paper: Uuid,
+    pub why: Hold,
+    /// Where the ingesting agent is not proven: the one agent every trace of
+    /// its papers names.
+    pub likely_agent: Option<Uuid>,
+}
+
 /// The plan.
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub wires: Vec<PlannedWire>,
-    pub held: Vec<(DocEdge, Uuid, Hold)>,
+    pub held: Vec<Held>,
     pub moved: Vec<MovedClaim>,
     pub reach: Reach,
     /// Factors that are stored but may not enter the target's cache (the
@@ -349,7 +383,7 @@ impl Plan {
     }
 
     fn held_by_reason(&self) -> BTreeMap<&'static str, u64> {
-        count_by(self.held.iter().map(|(_, _, why)| why.label()))
+        count_by(self.held.iter().map(|h| h.why.label()))
     }
 }
 
@@ -475,7 +509,7 @@ async fn document_edges(
 ) -> anyhow::Result<Vec<DocEdge>> {
     Ok(sqlx::query_as(
         "SELECT e.id, e.source_id, e.target_id, e.relationship::text AS relationship, \
-                e.created_at, \
+                e.created_at, e.writer_group_id, \
                 COALESCE(e.valid_to <= now(), false) AS ended, \
                 e.candidate_state = 'committed' AS committed, \
                 COALESCE(e.properties->>'moves_belief' = 'false', false) AS neutral, \
@@ -509,6 +543,10 @@ struct Traces {
     asserted: HashMap<(Uuid, Uuid), Vec<(DateTime<Utc>, Option<Uuid>)>>,
     /// The paper's `processed_by` stamps, oldest first.
     stamps: HashMap<Uuid, Vec<(DateTime<Utc>, Uuid)>>,
+    /// Every agent a trace of the paper names, at any time.
+    named: HashMap<Uuid, BTreeSet<Uuid>>,
+    /// The groups a named agent's own writes are recorded under.
+    homes: HashMap<Uuid, HashSet<Uuid>>,
 }
 
 impl Traces {
@@ -531,41 +569,61 @@ impl Traces {
         Some(asserted(edge.source_id)?.max(asserted(edge.target_id)?))
     }
 
-    /// The agents whose ingest of `paper` may have written `edge` (module doc,
-    /// "Whose factor it is").
-    fn ingester(&self, paper: Uuid, edge: &DocEdge) -> BTreeMap<Uuid, Proof> {
-        let mut found = self
-            .instants
-            .get(&(paper, edge.created_at))
-            .cloned()
-            .unwrap_or_default();
-        let mut add = |agent: Uuid, proof: Proof| {
-            found
-                .entry(agent)
-                .and_modify(|p| *p = (*p).min(proof))
-                .or_insert(proof);
-        };
+    /// The agents whose ingest of `paper` may have written `edge`, each with
+    /// the proof that it did or what is missing for one (module doc, "Whose
+    /// factor it is").
+    fn ingester(&self, paper: Uuid, edge: &DocEdge) -> BTreeMap<Uuid, Result<Proof, Hold>> {
+        let instant = self.instants.get(&(paper, edge.created_at));
         let stamps = self.stamps.get(&paper).map_or(&[][..], Vec::as_slice);
-        for agent in stamps.iter().map(|(_, a)| *a).collect::<BTreeSet<_>>() {
+        let mut found = BTreeMap::new();
+        for &agent in self.named.get(&paper).into_iter().flatten() {
             let open_at_the_edge = |stamp: Option<&(DateTime<Utc>, Uuid)>| {
                 stamp.is_some_and(|(at, by)| *by == agent && *at >= edge.created_at)
             };
-            let own = self
-                .ends_asserted(paper, edge, |by| by == Some(agent))
-                .and_then(|from| stamps.iter().find(|(at, by)| *by == agent && *at >= from));
-            if open_at_the_edge(own) {
-                add(agent, Proof::Marker);
-            }
+            let marked = || {
+                self.ends_asserted(paper, edge, |by| by == Some(agent))
+                    .and_then(|from| stamps.iter().find(|(at, by)| *by == agent && *at >= from))
+            };
             // A row that names nobody: the first stamp after it, whoever's,
             // closes the ingest that wrote it.
-            let any = self
-                .ends_asserted(paper, edge, |by| by.is_none() || by == Some(agent))
-                .and_then(|from| stamps.iter().find(|(at, _)| *at >= from));
-            if open_at_the_edge(any) {
-                add(agent, Proof::ProcessedBy);
-            }
+            let unmarked = || {
+                self.ends_asserted(paper, edge, |by| by.is_none() || by == Some(agent))
+                    .and_then(|from| stamps.iter().find(|(at, _)| *at >= from))
+            };
+            let fit = if let Some(&proof) = instant.and_then(|agents| agents.get(&agent)) {
+                Ok(proof)
+            } else if open_at_the_edge(marked()) {
+                if edge.writer_group_id.is_some() {
+                    Ok(Proof::Marker)
+                } else {
+                    Err(Hold::IngestWriterUnrecorded)
+                }
+            } else if open_at_the_edge(unmarked()) {
+                Err(Hold::IngestUnmarked)
+            } else {
+                continue;
+            };
+            let another_wrote_it = edge
+                .writer_group_id
+                .is_some_and(|w| !self.homes.get(&agent).is_some_and(|h| h.contains(&w)));
+            found.insert(
+                agent,
+                if another_wrote_it {
+                    Err(Hold::IngestWriterDiffers)
+                } else {
+                    fit
+                },
+            );
         }
         found
+    }
+
+    /// The one agent the traces of the edge's papers name.
+    fn only_agent(&self, edge: &DocEdge) -> Option<Uuid> {
+        let mut named = edge.papers.iter().filter_map(|p| self.named.get(p));
+        let first = *named.next()?.first()?;
+        let all = edge.papers.iter().filter_map(|p| self.named.get(p));
+        all.flatten().all(|&a| a == first).then_some(first)
     }
 }
 
@@ -601,6 +659,7 @@ async fn ingest_traces(
             .or_default()
             .push((at, by));
         if let Some(by) = by {
+            traces.named.entry(paper).or_default().insert(by);
             traces
                 .instants
                 .entry((paper, at))
@@ -630,6 +689,7 @@ async fn ingest_traces(
     // Weakest last: a stronger trace of the same instant stands.
     for (rows, proof) in [(records, Proof::IngestRecord), (stamps, Proof::ProcessedBy)] {
         for (paper, at, by) in rows {
+            traces.named.entry(paper).or_default().insert(by);
             traces
                 .instants
                 .entry((paper, at))
@@ -638,21 +698,62 @@ async fn ingest_traces(
                 .or_insert(proof);
         }
     }
+    traces.homes = home_groups(&mut *conn, &traces.named).await?;
     Ok(traces)
 }
 
+/// The groups the database records as the writer of an agent's edges
+/// (`epigraph_writer_group()`): its personal group, or its operator's, of an
+/// ended operator link too, since the edge may date from then. The operator's
+/// group is shared by all of that operator's agents.
+async fn home_groups(
+    conn: &mut PgConnection,
+    named: &HashMap<Uuid, BTreeSet<Uuid>>,
+) -> anyhow::Result<HashMap<Uuid, HashSet<Uuid>>> {
+    let agents: Vec<Uuid> = named
+        .values()
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT a.id, g.id FROM unnest($1::uuid[]) AS a(id) \
+           JOIN public.groups g ON g.did_key = 'did:epigraph:personal:' || a.id::text \
+            AND g.kind = 'personal' AND g.created_by_agent_id = a.id \
+          UNION \
+         SELECT a.id, o.operator_group_id FROM unnest($1::uuid[]) AS a(id) \
+          CROSS JOIN LATERAL public.epigraph_operator_of_author(a.id) o \
+          WHERE o.operator_group_id IS NOT NULL",
+    )
+    .bind(&agents)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut homes: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    for (agent, group) in rows {
+        homes.entry(agent).or_default().insert(group);
+    }
+    Ok(homes)
+}
+
 /// The paper an edge is counted under, and the agent whose ingest wrote it
-/// when exactly one is proven.
-fn attribute(edge: &DocEdge, traces: &Traces) -> (Uuid, Option<(Uuid, Proof)>) {
-    let mut agents: BTreeMap<Uuid, Proof> = BTreeMap::new();
+/// when exactly one is proven, or why none is.
+fn attribute(edge: &DocEdge, traces: &Traces) -> (Uuid, Result<(Uuid, Proof), Hold>) {
+    let mut agents: BTreeMap<Uuid, Result<Proof, Hold>> = BTreeMap::new();
     let mut traced = None;
     for &paper in &edge.papers {
-        for (agent, proof) in traces.ingester(paper, edge) {
+        for (agent, fit) in traces.ingester(paper, edge) {
             traced = traced.or(Some(paper));
             agents
                 .entry(agent)
-                .and_modify(|p| *p = (*p).min(proof))
-                .or_insert(proof);
+                .and_modify(|f| {
+                    *f = match (*f, fit) {
+                        (Ok(a), Ok(b)) => Ok(a.min(b)),
+                        (Ok(a), Err(_)) | (Err(_), Ok(a)) => Ok(a),
+                        (Err(a), Err(b)) => Err(a.min(b)),
+                    }
+                })
+                .or_insert(fit);
         }
     }
     let paper = traced
@@ -660,8 +761,8 @@ fn attribute(edge: &DocEdge, traces: &Traces) -> (Uuid, Option<(Uuid, Proof)>) {
         .unwrap_or_default();
     let mut agents = agents.into_iter();
     match (agents.next(), agents.next()) {
-        (Some(only), None) => (paper, Some(only)),
-        _ => (paper, None),
+        (Some((agent, fit)), None) => (paper, fit.map(|proof| (agent, proof))),
+        _ => (paper, Err(Hold::IngestAgentUnproven)),
     }
 }
 
@@ -686,12 +787,34 @@ async fn claim_rows(
 
 /// The groups an ingesting agent reads and writes today, as its own ingest
 /// would resolve them: its memberships, and the teams its operator writes.
-struct AgentGroups {
+pub(super) struct AgentGroups {
     reads: HashSet<Uuid>,
     writes: HashSet<Uuid>,
 }
 
-async fn agent_groups(conn: &mut PgConnection, agent: Uuid) -> anyhow::Result<AgentGroups> {
+impl AgentGroups {
+    /// Why the agent may not take a factor from a source with this tenancy
+    /// onto a target of this group.
+    pub(super) fn refuse(
+        &self,
+        source_public: bool,
+        source_group: Uuid,
+        target_group: Uuid,
+    ) -> Option<Hold> {
+        if !source_public && !self.reads.contains(&source_group) {
+            Some(Hold::SourceNotReadable)
+        } else if !self.writes.contains(&target_group) {
+            Some(Hold::TargetNotWritable)
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) async fn agent_groups(
+    conn: &mut PgConnection,
+    agent: Uuid,
+) -> anyhow::Result<AgentGroups> {
     // The reads stamp the agent as principal: in a savepoint always rolled back.
     let mut sp = conn.begin().await?;
     let read = async {
@@ -786,7 +909,7 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
         .into_iter()
         .collect();
     let traces = ingest_traces(&mut *conn, &selected, &ends).await?;
-    let attributed: Vec<(Uuid, Option<(Uuid, Proof)>)> =
+    let attributed: Vec<(Uuid, Result<(Uuid, Proof), Hold>)> =
         edges.iter().map(|e| attribute(e, &traces)).collect();
     let claims = claim_rows(&mut *conn, &ends).await?;
     let claim = |id: Uuid| {
@@ -799,7 +922,7 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
         .map_err(|e| anyhow!(e))?;
     let mut groups: HashMap<Uuid, AgentGroups> = HashMap::new();
     for (_, signer) in &attributed {
-        if let Some((agent, _)) = signer {
+        if let Ok((agent, _)) = signer {
             if !groups.contains_key(agent) {
                 let found = agent_groups(&mut *conn, *agent).await?;
                 groups.insert(*agent, found);
@@ -816,7 +939,6 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
     let mut holds: Vec<Option<Hold>> = Vec::with_capacity(edges.len());
     for (e, (_, signer)) in edges.iter().zip(&attributed) {
         let (source, target) = (claim(e.source_id)?, claim(e.target_id)?);
-        let reach = signer.and_then(|(agent, _)| groups.get(&agent));
         holds.push(if e.has_factor {
             None
         } else if e.ended {
@@ -827,18 +949,17 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
             Some(Hold::BeliefNeutral)
         } else if !source.current || !target.current {
             Some(Hold::RetiredEnd)
-        } else if let Some(reach) = reach {
-            if !source.public && !reach.reads.contains(&source.owner_group_id) {
-                Some(Hold::SourceNotReadable)
-            } else if !reach.writes.contains(&target.owner_group_id) {
-                Some(Hold::TargetNotWritable)
-            } else if unpredictable.contains(&e.target_id) {
-                Some(Hold::NotPredicted)
-            } else {
-                None
-            }
         } else {
-            Some(Hold::IngestAgentUnproven)
+            match signer {
+                Err(why) => Some(*why),
+                Ok((agent, _)) => groups[agent]
+                    .refuse(source.public, source.owner_group_id, target.owner_group_id)
+                    .or_else(|| {
+                        unpredictable
+                            .contains(&e.target_id)
+                            .then_some(Hold::NotPredicted)
+                    }),
+            }
         });
     }
     hold_downstream(&edges, &mut holds);
@@ -876,7 +997,7 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
             let mut unfed = Vec::new();
             for i in open {
                 let (paper, signer) = attributed[i];
-                let Some((signer, proof)) = signer else {
+                let Ok((signer, proof)) = signer else {
                     bail!("edge {} is planned without a signer", edges[i].id);
                 };
                 let (source, target) = (claim(edges[i].source_id)?, claim(edges[i].target_id)?);
@@ -918,9 +1039,16 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
             break;
         }
     }
-    for ((edge, (paper, _)), hold) in edges.iter().zip(&attributed).zip(&holds) {
-        if let Some(hold) = hold {
-            plan.held.push((edge.clone(), *paper, *hold));
+    for ((edge, (paper, signer)), hold) in edges.iter().zip(&attributed).zip(&holds) {
+        if let Some(why) = *hold {
+            plan.held.push(Held {
+                edge: edge.clone(),
+                paper: *paper,
+                why,
+                likely_agent: (*signer == Err(why))
+                    .then(|| traces.only_agent(edge))
+                    .flatten(),
+            });
         }
     }
     let wired: BTreeSet<Uuid> = plan.wires.iter().map(|w| w.edge.target_id).collect();
@@ -1202,6 +1330,7 @@ pub fn counts(p: &Plan) -> Value {
         "stored_outside_the_targets_cache": p.outside_cache,
         "stored_on_a_compound": p.on_compounds,
         "left_without_a_factor": p.held_by_reason(),
+        "left_with_one_likely_agent": p.held.iter().filter(|h| h.likely_agent.is_some()).count(),
         "reach": p.reach,
     })
 }
@@ -1231,13 +1360,14 @@ pub fn report(p: &Plan, session_user: &str, read_only: bool) -> Value {
             "target_cache_after": w.cache_after,
         })).collect::<Vec<_>>(),
         "claims": p.moved,
-        "left": p.held.iter().map(|(e, paper, why)| json!({
-            "edge": e.id,
-            "paper": paper,
-            "source": e.source_id,
-            "target": e.target_id,
-            "relationship": e.relationship,
-            "reason": why,
+        "left": p.held.iter().map(|h| json!({
+            "edge": h.edge.id,
+            "paper": h.paper,
+            "source": h.edge.source_id,
+            "target": h.edge.target_id,
+            "relationship": h.edge.relationship,
+            "reason": h.why,
+            "likely_agent": h.likely_agent,
         })).collect::<Vec<_>>(),
     })
 }
@@ -1269,6 +1399,11 @@ pub fn describe(p: &Plan) -> Vec<String> {
     );
     table("left without a factor", "left_without_a_factor");
     for (title, key) in [
+        (
+            "edges left whose ingesting agent is not proven, though every trace of the paper \
+             names one",
+            "left_with_one_likely_agent",
+        ),
         (
             "claims whose cached belief moves to the binary frame from another",
             "claims_whose_belief_changes_frame",
@@ -1390,6 +1525,7 @@ mod tests {
             target_id: Uuid::from_u128(target),
             relationship: "supports".to_string(),
             created_at: DateTime::UNIX_EPOCH,
+            writer_group_id: None,
             ended: false,
             committed: true,
             neutral: false,
@@ -1428,100 +1564,139 @@ mod tests {
     }
 
     /// Traces of one paper (100): `asserts` rows as (minute, claim, marker)
-    /// and stamps as (minute, agent).
+    /// and stamps as (minute, agent). The home group of agent n is n + 1000.
     fn traces(asserted: &[(i64, u128, Option<u128>)], stamps: &[(i64, u128)]) -> Traces {
         let mut out = Traces::default();
         let paper = Uuid::from_u128(100);
+        let mut named = BTreeSet::new();
         for &(at, claim, by) in asserted {
+            named.extend(by);
             out.asserted
                 .entry((paper, Uuid::from_u128(claim)))
                 .or_default()
                 .push((minute(at), by.map(Uuid::from_u128)));
         }
         for &(at, by) in stamps {
+            named.insert(by);
             out.stamps
                 .entry(paper)
                 .or_default()
                 .push((minute(at), Uuid::from_u128(by)));
         }
+        for agent in named {
+            out.name(paper, Uuid::from_u128(agent));
+            out.homes.insert(
+                Uuid::from_u128(agent),
+                HashSet::from([Uuid::from_u128(agent + 1000)]),
+            );
+        }
         out
+    }
+
+    impl Traces {
+        fn name(&mut self, paper: Uuid, agent: Uuid) {
+            self.named.entry(paper).or_default().insert(agent);
+        }
+
+        fn at(&mut self, paper: Uuid, at: i64, agent: Uuid, proof: Proof) {
+            self.name(paper, agent);
+            self.instants
+                .insert((paper, minute(at)), BTreeMap::from([(agent, proof)]));
+        }
     }
 
     fn minute(n: i64) -> DateTime<Utc> {
         DateTime::UNIX_EPOCH + chrono::Duration::minutes(n)
     }
 
-    /// The agent proven for an edge 1 -> 2 written at minute 10.
-    fn proven(traces: &Traces) -> Option<(u128, Proof)> {
+    /// The agent proven for an edge 1 -> 2 written at minute 10 by a session
+    /// of `writer`'s home group.
+    fn proven(traces: &Traces, writer: Option<u128>) -> Result<(u128, Proof), Hold> {
         let mut e = edge(1, 2, false);
         e.created_at = minute(10);
+        e.writer_group_id = writer.map(|w| Uuid::from_u128(w + 1000));
         let (paper, agent) = attribute(&e, traces);
         assert_eq!(paper, Uuid::from_u128(100));
         agent.map(|(a, proof)| (a.as_u128(), proof))
     }
 
+    const UNPROVEN: Result<(u128, Proof), Hold> = Err(Hold::IngestAgentUnproven);
+
     #[test]
-    fn an_edge_belongs_to_the_ingest_that_was_still_open_when_it_was_written() {
+    fn an_edge_belongs_to_the_ingest_that_was_open_when_its_agent_wrote_it() {
         let (x, y) = (7, 8);
         let by_x = [(5, 1, Some(x)), (6, 2, Some(x))];
+        let by = |stamps: &[(i64, u128)]| proven(&traces(&by_x, stamps), Some(x));
+        assert_eq!(by(&[(12, x)]), Ok((x, Proof::Marker)), "all three");
         assert_eq!(
-            proven(&traces(&by_x, &[(12, x)])),
-            Some((x, Proof::Marker)),
-            "asserted, written, stamped"
-        );
-        assert_eq!(
-            proven(&traces(&by_x, &[(8, x), (12, x)])),
-            None,
+            by(&[(8, x), (12, x)]),
+            UNPROVEN,
             "written after that ingest had ended, whatever a later one stamps"
         );
-        assert_eq!(proven(&traces(&by_x, &[(8, x)])), None, "no later stamp");
+        assert_eq!(by(&[(8, x)]), UNPROVEN, "no later stamp");
+        assert_eq!(by(&[(12, y)]), UNPROVEN, "another agent's stamp");
         assert_eq!(
-            proven(&traces(&by_x, &[(12, y)])),
-            None,
-            "another agent's stamp"
-        );
-        assert_eq!(
-            proven(&traces(&by_x[..1], &[(12, x)])),
-            None,
+            proven(&traces(&by_x[..1], &[(12, x)]), Some(x)),
+            UNPROVEN,
             "only one end asserted"
         );
         assert_eq!(
-            proven(&traces(&[(5, 1, Some(x)), (11, 2, Some(x))], &[(12, x)])),
-            None,
+            proven(
+                &traces(&[(5, 1, Some(x)), (11, 2, Some(x))], &[(12, x)]),
+                Some(x)
+            ),
+            UNPROVEN,
             "an end asserted after the edge"
         );
         let both = [by_x, [(5, 1, Some(y)), (6, 2, Some(y))]].concat();
         assert_eq!(
-            proven(&traces(&both, &[(8, x), (12, y)])),
-            Some((y, Proof::Marker)),
+            proven(&traces(&both, &[(8, x), (12, y)]), Some(y)),
+            Ok((y, Proof::Marker)),
             "the second agent's ingest wrote it"
         );
         assert_eq!(
-            proven(&traces(&both, &[(12, x), (13, y)])),
-            None,
+            proven(&traces(&both, &[(12, x), (13, y)]), Some(y)),
+            UNPROVEN,
             "two ingests were open"
         );
     }
 
     #[test]
-    fn an_unmarked_row_is_closed_by_the_first_stamp_of_anyone() {
+    fn a_time_window_without_the_agents_own_write_proves_nothing() {
+        let (x, y) = (7, 8);
+        let open = traces(&[(5, 1, Some(x)), (6, 2, Some(x))], &[(12, x)]);
+        assert_eq!(proven(&open, Some(y)), Err(Hold::IngestWriterDiffers));
+        assert_eq!(proven(&open, None), Err(Hold::IngestWriterUnrecorded));
+        let mut unknown = traces(&[(5, 1, Some(x)), (6, 2, Some(x))], &[(12, x)]);
+        unknown.homes.clear();
+        assert_eq!(
+            proven(&unknown, Some(x)),
+            Err(Hold::IngestWriterDiffers),
+            "an agent without a home group wrote no recorded edge"
+        );
+    }
+
+    #[test]
+    fn rows_that_name_no_ingest_prove_nothing_but_at_the_edges_own_instant() {
         let (x, y) = (7, 8);
         let unmarked = [(5, 1, None), (6, 2, None)];
+        for writer in [None, Some(x)] {
+            assert_eq!(
+                proven(&traces(&unmarked, &[(12, x)]), writer),
+                Err(Hold::IngestUnmarked)
+            );
+        }
         assert_eq!(
-            proven(&traces(&unmarked, &[(12, x)])),
-            Some((x, Proof::ProcessedBy))
-        );
-        assert_eq!(
-            proven(&traces(&unmarked, &[(8, x), (12, y)])),
-            None,
+            proven(&traces(&unmarked, &[(8, x), (12, y)]), Some(y)),
+            UNPROVEN,
             "written between two ingests"
         );
         assert_eq!(
-            proven(&traces(
-                &[(2, 1, None), (6, 2, Some(y))],
-                &[(3, x), (12, y)]
-            )),
-            Some((y, Proof::ProcessedBy)),
+            proven(
+                &traces(&[(2, 1, None), (6, 2, Some(y))], &[(3, x), (12, y)]),
+                Some(y)
+            ),
+            Err(Hold::IngestUnmarked),
             "a later ingest's own claim, joined to an earlier unmarked one"
         );
     }
@@ -1530,27 +1705,42 @@ mod tests {
     fn a_trace_of_the_edges_own_instant_names_the_agent() {
         let (x, y) = (Uuid::from_u128(7), Uuid::from_u128(8));
         let (first, second) = (Uuid::from_u128(100), Uuid::from_u128(200));
+        let unproven = (first, Err(Hold::IngestAgentUnproven));
         let mut e = edge(1, 2, false);
         e.created_at = minute(10);
         let mut traces = Traces::default();
-        assert_eq!(attribute(&e, &traces), (first, None), "no trace");
-        traces
-            .instants
-            .insert((first, minute(11)), BTreeMap::from([(y, Proof::Marker)]));
-        assert_eq!(attribute(&e, &traces), (first, None), "another instant");
-        traces.instants.insert(
-            (second, minute(10)),
-            BTreeMap::from([(x, Proof::IngestRecord)]),
-        );
+        assert_eq!(attribute(&e, &traces), unproven, "no trace");
+        traces.at(first, 11, y, Proof::Marker);
+        assert_eq!(attribute(&e, &traces), unproven, "another instant");
+        traces.at(second, 10, x, Proof::IngestRecord);
         assert_eq!(
             attribute(&e, &traces),
-            (second, Some((x, Proof::IngestRecord))),
-            "the paper that holds the trace, not the lowest"
+            (second, Ok((x, Proof::IngestRecord))),
+            "the paper that holds the trace, not the lowest; no writer recorded then"
         );
-        traces
-            .instants
-            .insert((first, minute(10)), BTreeMap::from([(y, Proof::Marker)]));
-        assert_eq!(attribute(&e, &traces), (first, None), "two agents");
+        e.writer_group_id = Some(Uuid::from_u128(1008));
+        assert_eq!(
+            attribute(&e, &traces),
+            (second, Err(Hold::IngestWriterDiffers)),
+            "a recorded writer that is not the agent's"
+        );
+        e.writer_group_id = None;
+        traces.at(first, 10, y, Proof::Marker);
+        assert_eq!(attribute(&e, &traces), unproven, "two agents");
+    }
+
+    #[test]
+    fn an_agent_is_likely_only_when_no_other_left_a_trace() {
+        let (x, y) = (Uuid::from_u128(7), Uuid::from_u128(8));
+        let e = edge(1, 2, false);
+        let mut traces = Traces::default();
+        assert_eq!(traces.only_agent(&e), None);
+        traces.name(Uuid::from_u128(200), x);
+        assert_eq!(traces.only_agent(&e), Some(x));
+        traces.name(Uuid::from_u128(100), x);
+        assert_eq!(traces.only_agent(&e), Some(x));
+        traces.name(Uuid::from_u128(200), y);
+        assert_eq!(traces.only_agent(&e), None);
     }
 
     #[test]

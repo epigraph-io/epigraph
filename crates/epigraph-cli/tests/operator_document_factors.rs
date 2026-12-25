@@ -580,6 +580,8 @@ async fn counts_that_differ_from_the_plan_are_refused(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_run_stopped_half_way_is_finished_by_the_next(pool: PgPool) {
     let (one, two) = (author(&pool).await, author(&pool).await);
+    // The second agent acts for a human, whose group its edges record.
+    operated(&pool, two.agent).await;
     let chain = [('C', '+', 'D'), ('B', '+', 'C'), ('A', '+', 'B')];
     ingest(&one, "first", &chain).await;
     ingest(&two, "second", &chain).await;
@@ -770,6 +772,46 @@ async fn team(pool: &PgPool) -> Uuid {
     id
 }
 
+/// Link `agent` to a new human operator.
+async fn operated(pool: &PgPool, agent: Uuid) -> Uuid {
+    let (human, _) = fixture::seed_human_operator(pool, "document-factors-human").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    epigraph_db::AgentRepository::link_operator(&mut conn, agent, human)
+        .await
+        .expect("operator link");
+    human
+}
+
+async fn joins(pool: &PgPool, agent: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(group)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
+/// Run `sql` with `$1` = `id`; it must change something.
+async fn change(pool: &PgPool, sql: &str, id: Uuid) {
+    let done = sqlx::query(sql).bind(id).execute(pool).await.expect(sql);
+    assert!(done.rows_affected() > 0, "PREMISE: {sql}");
+}
+
+fn edges_of(plan: &Value) -> std::collections::BTreeSet<Uuid> {
+    let factors = plan["factors"].as_array().expect("factors");
+    factors.iter().map(|f| id(&f["edge"])).collect()
+}
+
+/// The entry of an edge the plan leaves.
+fn entry(plan: &Value, edge: Uuid) -> Value {
+    let left = plan["left"].as_array().expect("left");
+    let found = left.iter().find(|l| id(&l["edge"]) == edge);
+    found.unwrap_or_else(|| panic!("{edge} in {plan}")).clone()
+}
+
 async fn own(pool: &PgPool, claim: Uuid, group: Uuid) {
     sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
         .bind(claim)
@@ -838,17 +880,14 @@ async fn an_edge_the_job_leaves_is_counted_under_its_reason(pool: PgPool) {
         }),
         "{plan}"
     );
-    let planned: std::collections::BTreeSet<Uuid> = plan["factors"]
-        .as_array()
-        .expect("factors")
-        .iter()
-        .map(|f| id(&f["edge"]))
-        .collect();
+    let untraced = entry(&plan, edge(&pool, "untraced", 'A', 'B').await);
+    assert_eq!(id(&untraced["likely_agent"]), unknown.agent, "{untraced}");
+    assert_eq!(count(&plan, "left_with_one_likely_agent"), 1, "{plan}");
     let expected = std::collections::BTreeSet::from([
         edge(&pool, "held", 'A', 'F').await,
         edge(&pool, "empty", 'B', 'C').await,
     ]);
-    assert_eq!(planned, expected);
+    assert_eq!(edges_of(&plan), expected);
     let (run, _) = login.apply(&plan, &[]);
     assert_eq!(run.code, 0, "{}", run.show());
     let stored: std::collections::BTreeSet<Uuid> =
@@ -873,21 +912,8 @@ async fn a_cross_group_factor_belongs_to_the_target_and_a_run_is_reversed(pool: 
     let chain = [('A', '+', 'B'), ('B', '+', 'C'), ('C', '+', 'D')];
     ingest(&author, "groups", &chain).await;
     let team = team(&pool).await;
-    let (human, _) = fixture::seed_human_operator(&pool, "document-factors-human").await;
-    let mut conn = pool.acquire().await.expect("acquire");
-    epigraph_db::AgentRepository::link_operator(&mut conn, author.agent, human)
-        .await
-        .expect("operator link");
-    drop(conn);
-    sqlx::query(
-        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
-         VALUES ($1, $2, ''::bytea, 0, 'writer')",
-    )
-    .bind(team)
-    .bind(human)
-    .execute(&pool)
-    .await
-    .expect("seed membership");
+    let human = operated(&pool, author.agent).await;
+    joins(&pool, human, team).await;
     let c = claim(&pool, "groups", 'C').await;
     own(&pool, c, team).await;
     sqlx::query("UPDATE mass_functions SET owner_group_id = $2 WHERE claim_id = $1")
@@ -963,6 +989,211 @@ async fn a_cross_group_factor_belongs_to_the_target_and_a_run_is_reversed(pool: 
         twice.stdout.contains("retracted: 0; already retracted: 3;"),
         "{}",
         twice.show()
+    );
+    login.drop(&pool).await;
+}
+
+/// An agent signs only an edge that its own session is recorded to have
+/// written while its ingest was open, or that shares an exact instant with a
+/// trace of it. Any other edge of the same moments is left, under what is
+/// missing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_another_session_may_have_written_is_not_signed(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(
+        &author,
+        "writers",
+        &[('A', '+', 'B'), ('C', '+', 'D'), ('E', '+', 'F')],
+    )
+    .await;
+    let unmarked = crate::author(&pool).await;
+    ingest(&unmarked, "unmarked", &[('A', '+', 'B')]).await;
+    strip_factors(&pool).await;
+
+    let foreign = edge(&pool, "writers", 'A', 'B').await;
+    let stranger = crate::author(&pool).await.agent;
+    sqlx::query(
+        "UPDATE edges SET writer_group_id = \
+            (SELECT id FROM groups WHERE did_key = 'did:epigraph:personal:' || $2::text) \
+          WHERE id = $1",
+    )
+    .bind(foreign)
+    .bind(stranger)
+    .execute(&pool)
+    .await
+    .expect("another writer");
+    let recorded: Option<Uuid> =
+        sqlx::query_scalar("SELECT writer_group_id FROM edges WHERE id = $1")
+            .bind(foreign)
+            .fetch_one(&pool)
+            .await
+            .expect("the writer");
+    assert!(recorded.is_some(), "PREMISE: the stranger has a home group");
+    let nobody = edge(&pool, "writers", 'C', 'D').await;
+    change(
+        &pool,
+        "UPDATE edges SET writer_group_id = NULL WHERE id = $1",
+        nobody,
+    )
+    .await;
+    let unnamed = edge(&pool, "unmarked", 'A', 'B').await;
+    change(
+        &pool,
+        "UPDATE edges SET properties = properties - 'ingest_written' \
+          WHERE relationship = 'asserts' AND target_id = $1",
+        claim(&pool, "unmarked", 'A').await,
+    )
+    .await;
+
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(
+        left(&plan),
+        &json!({
+            "ingest_writer_differs": 1,
+            "ingest_writer_unrecorded": 1,
+            "ingest_unmarked": 1,
+        }),
+        "{plan}"
+    );
+    for (edge, why, likely) in [
+        (foreign, "ingest_writer_differs", author.agent),
+        (nobody, "ingest_writer_unrecorded", author.agent),
+        (unnamed, "ingest_unmarked", unmarked.agent),
+    ] {
+        let entry = entry(&plan, edge);
+        assert_eq!(entry["reason"], why, "{entry}");
+        assert_eq!(id(&entry["likely_agent"]), likely, "{entry}");
+    }
+    let intact = edge(&pool, "writers", 'E', 'F').await;
+    assert_eq!(edges_of(&plan), std::collections::BTreeSet::from([intact]));
+    login.drop(&pool).await;
+}
+
+/// The oldest documents: every row of the ingest at one instant, no marker, no
+/// recorded writer, no ingest record. The stamp of that instant names the
+/// agent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_document_whose_rows_share_one_unmarked_instant_is_wired(pool: PgPool) {
+    let author = author(&pool).await;
+    let chain = [('C', '+', 'D'), ('B', '+', 'C'), ('A', '+', 'B')];
+    ingest(&author, "instant", &chain).await;
+    let fresh = beliefs(&pool).await;
+    strip_factors(&pool).await;
+    for sql in [
+        "UPDATE edges SET created_at = (SELECT min(created_at) FROM edges), signature = NULL, \
+                signer_id = NULL, content_hash = NULL, writer_group_id = NULL, \
+                properties = properties - 'ingest_written'",
+        "DELETE FROM paper_ingest_records",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect(sql);
+    }
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(count(&plan, "factors_to_store"), 3, "{plan}");
+    assert_eq!(
+        plan["counts"]["by_signer_proof"],
+        json!({"processed_by": 3}),
+        "{plan}"
+    );
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert_same_beliefs(&beliefs(&pool).await, &fresh, "after the applied run");
+    login.drop(&pool).await;
+}
+
+/// A second ingest at a pipeline version already stamped leaves no stamp of
+/// its own, so its edges are left for a decision, with the agent it was likely.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_of_an_unstamped_second_ingest_is_left_with_its_likely_agent(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "twice", &[('A', '+', 'B')]).await;
+    ingest(&author, "twice", &[('A', '+', 'B'), ('B', '+', 'C')]).await;
+    strip_factors(&pool).await;
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(left(&plan), &json!({"ingest_agent_unproven": 1}), "{plan}");
+    let second = entry(&plan, edge(&pool, "twice", 'B', 'C').await);
+    assert_eq!(id(&second["likely_agent"]), author.agent, "{second}");
+    let first = edge(&pool, "twice", 'A', 'B').await;
+    assert_eq!(edges_of(&plan), std::collections::BTreeSet::from([first]));
+    login.drop(&pool).await;
+}
+
+/// What the run reaches beyond the targets it stores onto is counted: other
+/// papers, factors already taken from a claim it moves, compounds above, and
+/// atoms an older repair stored without their methodology weight.
+#[sqlx::test(migrations = "../../migrations")]
+async fn what_a_run_reaches_beyond_its_targets_is_counted(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "reach", &[('A', '+', 'B'), ('B', '+', 'C')]).await;
+    let kept: Value = sqlx::query_scalar(
+        "SELECT to_jsonb(m) FROM mass_functions m WHERE slot_kind = 'edge' AND slot_id = $1",
+    )
+    .bind(edge(&pool, "reach", 'B', 'C').await)
+    .fetch_one(&pool)
+    .await
+    .expect("the factor of B -> C");
+    strip_factors(&pool).await;
+    let login = login(&pool).await;
+    assert_eq!(
+        login.plan()["counts"]["reach"],
+        json!({
+            "moved_claims_in_other_papers": 0,
+            "existing_factors_from_moved_claims": 0,
+            "claims_holding_them": 0,
+            "compounds_above_moved_claims": 1,
+            "atoms_with_unweighted_mass": 0,
+        })
+    );
+
+    // B -> C has its factor already.
+    sqlx::query(
+        "INSERT INTO mass_functions SELECT * FROM jsonb_populate_record(NULL::mass_functions, $1)",
+    )
+    .bind(&kept)
+    .execute(&pool)
+    .await
+    .expect("put the factor back");
+    // Another paper asserts B.
+    let paper: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, title) VALUES ('10.9999/document-factors-other', 'Other') \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("another paper");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'paper', $2, 'claim', 'asserts')",
+    )
+    .bind(paper)
+    .bind(claim(&pool, "reach", 'B').await)
+    .execute(&pool)
+    .await
+    .expect("its asserts edge");
+    // A's mass is its confidence, with the weight beside it.
+    change(
+        &pool,
+        "UPDATE mass_functions m SET source_strength = 0.75, \
+                masses = jsonb_build_object('0', c.truth_value / 0.75, \
+                                            '0,1', 1 - c.truth_value / 0.75) \
+           FROM claims c WHERE c.id = m.claim_id AND m.claim_id = $1 AND m.slot_kind IS NULL",
+        claim(&pool, "reach", 'A').await,
+    )
+    .await;
+    let plan = login.plan();
+    assert_eq!(count(&plan, "factors_to_store"), 1, "{plan}");
+    assert_eq!(
+        plan["counts"]["reach"],
+        json!({
+            "moved_claims_in_other_papers": 1,
+            "existing_factors_from_moved_claims": 1,
+            "claims_holding_them": 1,
+            "compounds_above_moved_claims": 1,
+            "atoms_with_unweighted_mass": 1,
+        }),
+        "{plan}"
     );
     login.drop(&pool).await;
 }

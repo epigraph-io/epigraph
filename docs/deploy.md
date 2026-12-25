@@ -4033,11 +4033,18 @@ estimated; an edge whose effect cannot be computed without writing is left as
 | Left as | Meaning |
 |---|---|
 | `ended_edge`, `candidate`, `belief_neutral`, `retired_end` | the edge or one of its claims no longer takes part |
-| `ingest_agent_unproven` | no single ingesting agent is proven for the edge from the paper's `asserts`, `processed_by` and ingest records, so nobody can sign |
+| `ingest_agent_unproven` | no single ingesting agent is proven for the edge from the paper's `asserts`, `processed_by` and ingest records, so nobody can sign; an edge added by a second ingest at the same pipeline version is one |
+| `ingest_writer_differs` | the edge was written while one agent's ingest was open, but its recorded writer is someone else |
+| `ingest_writer_unrecorded` | the same, and the edge records no writer |
+| `ingest_unmarked` | the paper's `asserts` rows do not name the ingest, and no trace has the edge's exact time |
 | `source_not_readable`, `target_not_writable` | the ingesting agent (with its operator's teams) lacks that right today; this decides every edge across two groups |
 | `not_predicted` | the target's evidence is filed on another frame, or it is assigned another hypothesis |
-| `behind_held` | its source waits for an edge held for one of the previous three rows' reasons |
+| `behind_held` | its source waits for an edge held for one of the reasons in the previous six rows |
 | `source_without_belief`, `vacuous` | there is nothing to pass on |
+
+For the four `ingest_` reasons the JSON also gives `likely_agent` when every
+trace of the paper names one agent. That is a hint for a decision by hand, not
+a proof, and the verb never signs by it.
 
 **2. Stop.** Have the plan reviewed and approved: beliefs move. A backup taken
 now is the only complete undo (see step 4).
