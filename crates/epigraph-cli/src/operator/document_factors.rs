@@ -353,8 +353,49 @@ pub struct PlannedWire {
     pub on_cycle: bool,
     /// The source had no belief before the run.
     pub source_gains_belief: bool,
-    /// The target's cache once this factor is stored.
+    /// The row it stores.
+    pub row: PlannedRow,
+    /// The target's cache once this factor is stored. A factor that does not
+    /// enter the cached belief leaves it as it was, whatever its row says.
     pub cache_after: Cache,
+}
+
+/// What a factor's `mass_functions` row says.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct PlannedRow {
+    pub masses: Value,
+    pub source_strength: Option<f64>,
+    pub evidence_type: Option<String>,
+    pub locality_tag: String,
+}
+
+impl PlannedRow {
+    /// The masses by focal element, in order.
+    fn by_element(&self) -> BTreeMap<&str, Option<f64>> {
+        self.masses
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(element, mass)| (element.as_str(), mass.as_f64()))
+            .collect()
+    }
+
+    /// The same evidence, to [`TOLERANCE`].
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        let close = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(a), Some(b)) => (a - b).abs() <= TOLERANCE,
+            _ => false,
+        };
+        let (mine, others) = (self.by_element(), other.by_element());
+        mine.len() == others.len()
+            && mine
+                .iter()
+                .all(|(element, &mass)| others.get(element).is_some_and(|&m| close(mass, m)))
+            && close(self.source_strength, other.source_strength)
+            && self.evidence_type == other.evidence_type
+            && self.locality_tag == other.locality_tag
+    }
 }
 
 /// A claim whose cached belief the run changes.
@@ -1238,7 +1279,7 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
                 {
                     Wire::SourceWithoutBelief => unfed.push(i),
                     Wire::Vacuous => holds[i] = Some(Hold::Vacuous),
-                    Wire::Stored(place) => {
+                    Wire::Stored(place, row) => {
                         wired_any = true;
                         match place {
                             Place::InCache => {}
@@ -1258,6 +1299,7 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
                             on_cycle: step.cyclic,
                             source_gains_belief: source.belief.is_none()
                                 || source.plausibility.is_none(),
+                            row,
                             cache_after: predicted.caches[&edges[i].target_id],
                         });
                     }
@@ -1348,7 +1390,7 @@ enum Place {
 enum Wire {
     SourceWithoutBelief,
     Vacuous,
-    Stored(Place),
+    Stored(Place, PlannedRow),
 }
 
 /// The state the run would have reached so far: the cache of every claim, and
@@ -1394,6 +1436,12 @@ impl Predicted {
             EdgeBbaBuild::Vacuous => return Ok(Wire::Vacuous),
             EdgeBbaBuild::NonEpistemic => bail!("edge {} carries no belief", edge.id),
         };
+        let row = PlannedRow {
+            masses: bba.masses_json.clone(),
+            source_strength: Some(bba.source_strength),
+            evidence_type: Some(bba.evidence_type.clone()),
+            locality_tag: bba.locality_tag.to_string(),
+        };
         if !DerivationScopeRepository::edge_factor_would_be_admissible(
             &mut *conn,
             edge.id,
@@ -1401,10 +1449,10 @@ impl Predicted {
         )
         .await?
         {
-            return Ok(Wire::Stored(Place::OutsideCache));
+            return Ok(Wire::Stored(Place::OutsideCache, row));
         }
         if compound {
-            return Ok(Wire::Stored(Place::OnCompound));
+            return Ok(Wire::Stored(Place::OnCompound, row));
         }
         let rows = self.rows.entry(edge.target_id).or_default();
         rows.push(MassFunctionRow {
@@ -1453,7 +1501,7 @@ impl Predicted {
                 belief_frame_id: Some(frame),
             },
         );
-        Ok(Wire::Stored(Place::InCache))
+        Ok(Wire::Stored(Place::InCache, row))
     }
 }
 
@@ -1547,10 +1595,12 @@ fn bucket(change: Option<f64>) -> String {
 }
 
 /// What an approval of the plan is an approval of: SHA-256 over every factor in
-/// order (its edge, its claim, that claim's group, who signs, and the belief it
-/// gives) and over the belief modes and the calibration they were computed
-/// with. The beliefs enter in millionths, since two folds of the same rows may
-/// differ in the last bits ([`TOLERANCE`]).
+/// order (its edge with both claims and the relationship, the target's group,
+/// who signs, the row it stores, and the belief it gives) and over the belief
+/// modes and the calibration they were computed with. The row is there for
+/// itself: a factor that does not enter its target's cached belief leaves that
+/// belief as it was. The numbers enter in millionths, since two folds of the
+/// same rows may differ in the last bits ([`TOLERANCE`]).
 #[must_use]
 pub fn digest(p: &Plan, o: &Options) -> String {
     // `+ 0.0` turns a negative zero into zero.
@@ -1569,11 +1619,25 @@ pub fn digest(p: &Plan, o: &Options) -> String {
     for w in &p.wires {
         let c = &w.cache_after;
         hash.update(format!(
-            "{} {} {} {} {} {} {} {} {}\n",
+            "{} {} {:?} {} {} {}\n",
             w.edge.id,
+            w.edge.source_id,
+            w.edge.relationship,
             w.edge.target_id,
             w.owner_group,
             w.signer,
+        ));
+        for (element, mass) in w.row.by_element() {
+            hash.update(format!("{element:?} {} ", millionths(mass)));
+        }
+        hash.update(format!(
+            "{} {:?} {:?}\n",
+            millionths(w.row.source_strength),
+            w.row.evidence_type,
+            w.row.locality_tag,
+        ));
+        hash.update(format!(
+            "{} {} {} {} {}\n",
             millionths(c.belief),
             millionths(c.plausibility),
             millionths(c.pignistic_prob),
@@ -1640,6 +1704,7 @@ pub fn report(p: &Plan, o: &Options, session_user: &str, read_only: bool) -> Val
             "owner_group": w.owner_group,
             "across_groups": w.cross_group,
             "on_cycle": w.on_cycle,
+            "row": w.row,
             "target_cache_after": w.cache_after,
         })).collect::<Vec<_>>(),
         "claims": p.moved,

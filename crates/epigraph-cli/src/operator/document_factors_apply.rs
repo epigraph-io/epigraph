@@ -12,10 +12,10 @@
 //! privileged ingest is ([`stamp_privileged_ingest`]), locks its targets in id
 //! order, checks each edge and the agent's rights on its two claims again on
 //! current rows, and stores it with
-//! [`auto_wire_ds_for_edge`]. There is no second mass formula. A factor that
-//! gives its claim another belief than the plan's (something it rests on has
-//! changed since) is taken back within the transaction and the edge is left, so
-//! what stands is what was approved.
+//! [`auto_wire_ds_for_edge`]. There is no second mass formula. A factor whose
+//! row is not the planned one, or that gives its claim another belief than the
+//! plan's (something it rests on has changed since), is taken back within the
+//! transaction and the edge is left, so what stands is what was approved.
 //!
 //! # A batch that fails
 //!
@@ -74,7 +74,7 @@ use uuid::Uuid;
 
 use super::document_factors::{
     agent_groups, counts, digest, dry_run, files_elsewhere, AgentGroups, Cache, Options, Plan,
-    PlannedWire, OPERATION, VERSION,
+    PlannedRow, PlannedWire, OPERATION, VERSION,
 };
 use crate::belief_cache::{read_cache_columns, CacheColumns};
 
@@ -610,6 +610,23 @@ async fn store_one(
             "it would not give claim {} the planned belief now",
             e.target_id
         )));
+    }
+    // The belief says nothing about a row that does not enter it.
+    let row: PlannedRow = sqlx::query_as(
+        "SELECT mf.masses, mf.source_strength, mf.evidence_type, mf.locality_tag \
+           FROM public.mass_functions mf \
+          WHERE mf.slot_kind = 'edge' AND mf.slot_id = $1 AND mf.claim_id = $2 \
+            AND mf.retracted_at IS NULL",
+    )
+    .bind(e.id)
+    .bind(e.target_id)
+    .fetch_one(&mut *sp)
+    .await?;
+    if !row.same(&wire.row) {
+        sp.rollback().await?;
+        return Ok(Outcome::Changed(
+            "it would not store the planned factor now".to_string(),
+        ));
     }
     sp.commit().await?;
     let (mass_function, frame, owner_group): (Uuid, Uuid, Uuid) = sqlx::query_as(

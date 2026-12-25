@@ -611,6 +611,117 @@ async fn a_plan_that_is_not_the_approved_one_is_refused(pool: PgPool) {
     login.drop(&pool).await;
 }
 
+/// The approval covers the row of each factor, also where the target's cached
+/// belief says nothing about it: a factor of a private claim on a public one,
+/// and one on a compound. A source whose belief changed and an edge that states
+/// another relationship are other plans, although every count and every cached
+/// belief is the same.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_approval_covers_the_row_of_a_factor_outside_the_cached_belief(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "rows", &[('A', '+', 'B'), ('C', '+', 'D')]).await;
+    strip_factors(&pool).await;
+    outside_the_cache(&pool, "rows").await;
+    let login = login(&pool).await;
+    let approved = login.plan();
+    assert_eq!(count(&approved, "factors_to_store"), 2, "{approved}");
+    assert_eq!(count(&approved, "stored_outside_the_targets_cache"), 1);
+    assert_eq!(count(&approved, "stored_on_a_compound"), 1);
+    assert_eq!(count(&approved, "claims_whose_belief_moves"), 0);
+    for (source, target) in [('A', 'B'), ('C', 'D')] {
+        let (from, edge) = (
+            claim(&pool, "rows", source).await,
+            edge(&pool, "rows", source, target).await,
+        );
+        for (what, id, now, then) in [
+            (
+                "belief",
+                from,
+                "UPDATE claims SET belief = belief - 0.0001 WHERE id = $1",
+                "UPDATE claims SET belief = belief + 0.0001 WHERE id = $1",
+            ),
+            (
+                "relationship",
+                edge,
+                "UPDATE edges SET relationship = 'contradicts' WHERE id = $1",
+                "UPDATE edges SET relationship = 'supports' WHERE id = $1",
+            ),
+        ] {
+            change(&pool, now, id).await;
+            let other = login.plan();
+            for key in [
+                "factors_to_store",
+                "stored_outside_the_targets_cache",
+                "stored_on_a_compound",
+                "claims_whose_belief_moves",
+            ] {
+                assert_eq!(count(&approved, key), count(&other, key), "{source} {what}");
+            }
+            let (run, _) = login.apply(&approved, &[]);
+            assert_eq!(run.code, 1, "{source} {what}: {}", run.show());
+            assert!(
+                run.stderr.contains("the plan is not the approved one"),
+                "{}",
+                run.show()
+            );
+            change(&pool, then, id).await;
+        }
+    }
+
+    let (run, _) = login.apply(&approved, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    for factor in approved["factors"].as_array().expect("factors") {
+        let (masses, strength): (Value, f64) = sqlx::query_as(
+            "SELECT masses, source_strength FROM mass_functions \
+              WHERE slot_kind = 'edge' AND slot_id = $1",
+        )
+        .bind(id(&factor["edge"]))
+        .fetch_one(&pool)
+        .await
+        .expect("the row");
+        assert!(
+            close(&factor["row"]["masses"], &masses)
+                && close(&factor["row"]["source_strength"], &json!(strength)),
+            "{factor} {masses} {strength}"
+        );
+    }
+    login.drop(&pool).await;
+}
+
+/// The same between the applied run's own plan and the write: a factor whose
+/// row would not be the planned one is taken back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_factor_whose_row_would_not_be_the_planned_one_is_not_stored(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "rows", &[('A', '+', 'B'), ('C', '+', 'D')]).await;
+    strip_factors(&pool).await;
+    outside_the_cache(&pool, "rows").await;
+    let a = claim(&pool, "rows", 'A').await;
+    after_the_plan(
+        &pool,
+        &format!("UPDATE claims SET belief = belief - 0.0001 WHERE id = '{a}';"),
+    )
+    .await;
+    let login = login(&pool).await;
+    let (run, _) = login.apply(&login.plan(), &[]);
+    assert_eq!(run.code, 3, "{}", run.show());
+    let left = edge(&pool, "rows", 'A', 'B').await;
+    assert!(
+        run.stdout.contains(&format!(
+            "  {left}: it would not store the planned factor now"
+        )),
+        "{}",
+        run.show()
+    );
+    let stored: Vec<Uuid> =
+        sqlx::query_scalar("SELECT slot_id FROM mass_functions WHERE slot_kind = 'edge'")
+            .fetch_all(&pool)
+            .await
+            .expect("factors");
+    assert_eq!(stored, [edge(&pool, "rows", 'C', 'D').await]);
+    login.drop(&pool).await;
+}
+
 /// A dry run in a session that may write is refused, before it creates a file.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_dry_run_needs_a_read_only_session(pool: PgPool) {
@@ -1324,6 +1435,26 @@ async fn an_edge_another_session_may_have_written_is_not_signed(pool: PgPool) {
         "{plan}"
     );
     login.drop(&pool).await;
+}
+
+/// Make A private, so that its factor does not enter the public B's cached
+/// belief, and D a compound, whose cached belief no factor moves.
+async fn outside_the_cache(pool: &PgPool, tag: &str) {
+    change(
+        pool,
+        "UPDATE claims SET visibility = 'group' WHERE id = $1",
+        claim(pool, tag, 'A').await,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
+    )
+    .bind(claim(pool, tag, 'D').await)
+    .bind(claim(pool, tag, '2').await)
+    .execute(pool)
+    .await
+    .expect("a part of D");
 }
 
 /// Take a claim's belief rows and belief away, as an ingest left it whose

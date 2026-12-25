@@ -4040,12 +4040,13 @@ The plan's beliefs are the server's only under the server's settings:
   `git show <the server's commit>:calibration.toml | sha256sum`.
 
 It prints the counts and writes the whole plan as JSON to `--out` (mode 0600):
-every factor with its signer and the target's belief after it, every claim
+every factor with its signer, the row it stores (masses and strength) and the
+target's belief after it, every claim
 whose belief moves (before and after, largest change first), and every edge it
 leaves, with the reason. It covers the claims of every group, so keep the file
 private. The `plan digest:` line is what an approval refers to: a SHA-256 over
-the factors in order, their signers and beliefs, the belief modes and the
-calibration.
+the factors in order (each with its two claims, relationship, signer, the row it
+stores and the belief it gives), the belief modes and the calibration.
 The beliefs are computed by the wire's and the refold's own functions, not
 estimated; an edge whose effect cannot be computed without writing is left as
 `not_predicted`.
@@ -4080,8 +4081,9 @@ epigraph-operator wire-document-factors --apply --confirm-plan <plan digest> --c
 
 It plans again and refuses, writing nothing, unless the plan has the approved
 digest. Before each factor it checks the edge, and the agent's rights on both
-claims, once more, and it takes a factor back that gives its claim another
-belief than the plan's; such an edge is listed and left.
+claims, once more, and it takes a factor back whose row is not the plan's or
+that gives its claim another belief than the plan's; such an edge is listed and
+left.
 Run it under the API server's belief modes; it refuses when it cannot read
 them or they differ (`--allow-mode-skew` overrides). Each batch of at most ten
 factors is one transaction that locks its target claims in id order, as an
@@ -4118,7 +4120,10 @@ It is not a complete undo:
 If the run died while it wrote the manifest, the last line is incomplete. The
 reversal names it, goes on without it, and lists live factors on the run's
 edges that no line records (exit 3). Look at those by hand; it does not retract
-them. A line that is broken anywhere else is refused.
+them. A line that is broken anywhere else is refused. A manifest that lost whole
+lines at its end (by damage or editing; a run syncs each line before it commits)
+shows no incomplete line, so the reversal gives no such list and exits 0:
+compare its counts with the run's `APPLIED:` line.
 
 ### The operator CLI at a glance
 
