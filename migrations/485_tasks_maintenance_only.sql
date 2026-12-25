@@ -46,7 +46,8 @@
 -- WHAT FOLLOWS FOR EDGES: an application session can no longer insert, or
 -- update, an edge with a `task` end. The endpoint check answers as it does for
 -- any endpoint the session cannot read, 23503, and it runs on every UPDATE of
--- an edge, whichever column changes. The maintenance role still can.
+-- an edge, whichever column changes: the owner of an existing edge with a `task`
+-- end can no longer retract or patch it. The maintenance role still can.
 -- Existing edges, and who reads them, do not change: `epigraph_node_tenancy`
 -- still meets a task end as public.
 --
