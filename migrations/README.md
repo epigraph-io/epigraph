@@ -7904,7 +7904,8 @@ the commit that closes it. No block is open.
   INSERT policy, but only a writer of the team patches or retires the link. NEW SECURITY DEFINER
   `epigraph_add_plan_claim_link`: a workflow edit's link out of a plan claim its caller does not write
   for. It re-checks 435's edit authority (`WFO07`), takes only two public claims in force in that plan
-  (`WFO08`) whose source is the plan's own (else `LNK01`) and a relationship from its list, stamps the
+  (`WFO08`) whose source is the plan's own (else `LNK01`) and a relationship from its list (a public link already stored is
+  answered first, in any relationship; `WFO08` reaches the caller as an input error), stamps the
   source claim's group and writes one `workflows.plan_claim_link_write` audit row. NEW SECURITY DEFINER
   `epigraph_remove_plan_step_link`: its twin for the `step_follows` link a mid-chain insert replaces,
   under the same authority and source rule. It deletes only links the source claim's group owns, never

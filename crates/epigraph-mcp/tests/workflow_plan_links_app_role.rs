@@ -609,3 +609,79 @@ async fn the_link_tools_keep_the_rule_between_a_plans_claims(pool: PgPool) {
     }
     assert_eq!(c.rows().await, before, "nothing written");
 }
+
+/// A cross-reference of an extraction, from step `source` to step `target`.
+fn cross_reference(
+    mut e: epigraph_ingest::workflow::WorkflowExtraction,
+    source: usize,
+    target: usize,
+    relationship: &str,
+) -> epigraph_ingest::workflow::WorkflowExtraction {
+    e.relationships = vec![serde_json::from_value(json!({
+        "source_path": format!("phases/0/steps/{source}"),
+        "target_path": format!("phases/0/steps/{target}"),
+        "relationship": relationship,
+        "rationale": "stated",
+    }))
+    .expect("relationship")];
+    e
+}
+
+/// A new generation repeats the links its reused steps already have, in
+/// whatever relationship the team wrote them. A NEW link in a relationship the
+/// definer does not write is the caller's payload error: `INVALID_PARAMS`
+/// naming the relationship and the accepted ones, nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_generation_repeats_a_stored_cross_reference(pool: PgPool) {
+    let c = cast(pool).await;
+    let improve =
+        |parent: &str, steps: &[&str], link: (usize, usize, &str)| ImproveWorkflowHierarchyParams {
+            parent_canonical_name: parent.to_string(),
+            extraction: cross_reference(extraction(steps, 0), link.0, link.1, link.2),
+        };
+    let steps = ["The first step", "The second step", "A third step"];
+    let viewer = Viewer::resolve(&c.pool, c.writer).await.expect("viewer");
+    tools::workflow_ingest::improve_workflow_hierarchy(
+        &c.server,
+        &viewer,
+        improve(NAME, &steps, (0, 1, "enables")),
+        Some(&token(c.writer)),
+    )
+    .await
+    .expect("the team's own generation");
+    let stored = |links: Vec<Link>| -> Vec<Uuid> {
+        links
+            .into_iter()
+            .filter(|l| l.1 == "enables")
+            .map(|l| l.0)
+            .collect()
+    };
+    let before = stored(c.links().await);
+    assert_eq!(before.len(), 1, "PREMISE: the team wrote the link");
+
+    let steps = [steps[0], steps[1], steps[2], "The admin's step"];
+    tools::workflow_ingest::improve_workflow_hierarchy(
+        &c.server,
+        &c.admin_viewer,
+        improve(NAME, &steps, (0, 1, "enables")),
+        Some(&c.admin),
+    )
+    .await
+    .expect("the admin's generation repeats it");
+    assert_eq!(stored(c.links().await), before, "one link, the team's");
+
+    let rows = c.rows().await;
+    let refused = tools::workflow_ingest::improve_workflow_hierarchy(
+        &c.server,
+        &c.admin_viewer,
+        improve(NAME, &steps, (1, 0, "enables")),
+        Some(&c.admin),
+    )
+    .await
+    .expect_err("a new link in that relationship");
+    assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    for text in ["WFO08", "\"enables\"", "supports", "relates_to"] {
+        assert!(refused.message.contains(text), "{text}: {refused:?}");
+    }
+    assert_eq!(c.rows().await, rows, "nothing written");
+}

@@ -52,7 +52,8 @@
 --      must be in the plan, and the source must be the plan's own: owned by
 --      the plan's group, or a workflow claim that only this workflow's
 --      generations execute. The relationships are a closed list. Anything else
---      is refused, nothing written; one `workflows.plan_claim_link_write`
+--      is refused, nothing written, except that a public link already stored is
+--      answered as it is; one `workflows.plan_claim_link_write`
 --      audit row per edge. The generic link tools never call it.
 --   6. `epigraph_remove_plan_step_link`, its twin for the one link a workflow
 --      edit takes out: a step inserted between two others first removes the
@@ -570,6 +571,10 @@ RETURNS TABLE (
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
+    c_relationships CONSTANT text[] := ARRAY[
+        'decomposes_to', 'step_follows', 'phase_follows',
+        'supports', 'contradicts', 'refutes', 'corroborates', 'elaborates',
+        'generalizes', 'specializes', 'refines', 'qualifies', 'cites', 'relates_to'];
     v_principal  uuid := public.epigraph_principal_id();
     v_owner      uuid;
     v_name       text;
@@ -610,27 +615,45 @@ BEGIN
     END IF;
     PERFORM public.epigraph_require_agent_scope(v_principal, v_owner, 'edge_write');
 
+    -- THE LINK ALREADY THERE is the answer, whatever a new one would be refused
+    -- for: a plan written again repeats its links and never fails on one. Asked
+    -- over the public rows only (in force, or in any state for the ingest's
+    -- re-run), and nothing is written.
+    SELECT e.id, e.properties, e.valid_from, e.valid_to, e.created_at, false
+      INTO out_id, out_properties, out_valid_from, out_valid_to, out_created_at, out_created
+      FROM public.edges e
+     WHERE e.source_id = p_source AND e.source_type = 'claim'
+       AND e.target_id = p_target AND e.target_type = 'claim'
+       AND e.relationship = p_relationship AND e.visibility::text = 'public'
+       AND (p_any_state OR e.valid_to IS NULL OR e.valid_to > pg_catalog.now())
+     LIMIT 1;
+    IF FOUND THEN
+        RETURN NEXT;
+        RETURN;
+    END IF;
+
     -- SHAPE: what the workflow tools write, a chain link (no properties) or an
     -- extraction's cross-reference (`rationale` / `strength`) in one of the
-    -- claim -> claim relationships below, in the spelling a writer stores.
+    -- claim -> claim relationships of `c_relationships`, in the spelling a
+    -- writer stores.
     IF p_source IS NULL OR p_target IS NULL OR p_source = p_target
        OR p_id IS NULL OR p_created_at IS NULL OR p_any_state IS NULL
        OR p_relationship IS NULL
-       OR p_relationship NOT IN (
-              'decomposes_to', 'step_follows', 'phase_follows',
-              'supports', 'contradicts', 'refutes', 'corroborates', 'elaborates',
-              'generalizes', 'specializes', 'refines', 'qualifies', 'cites', 'relates_to')
        OR p_properties IS NULL
        OR pg_catalog.jsonb_typeof(p_properties) <> 'object'
        OR EXISTS (SELECT 1 FROM pg_catalog.jsonb_object_keys(p_properties) k
                    WHERE k NOT IN ('rationale', 'strength'))
        OR pg_catalog.num_nulls(p_digest, p_signature, p_signer) NOT IN (0, 3) THEN
         RAISE EXCEPTION 'WFO08: a link between two claims of a plan takes two different claims, a '
-                        'chain or claim-to-claim relationship (decomposes_to, step_follows, '
-                        'phase_follows, supports, contradicts, refutes, corroborates, elaborates, '
-                        'generalizes, specializes, refines, qualifies, cites, relates_to), '
-                        'properties keyed only rationale and strength, an id, a creation time and the whole attestation or none; '
-                        'nothing was written'
+                        'relationship, properties keyed only rationale and strength, an id, a '
+                        'creation time and the whole attestation or none; nothing was written'
+            USING ERRCODE = '22023';
+    END IF;
+    IF p_relationship <> ALL (c_relationships) THEN
+        RAISE EXCEPTION 'WFO08: a workflow edit writes no new "%" link from a claim the caller does '
+                        'not write for; nothing was written. It writes these, in this spelling: %',
+                        pg_catalog.left(p_relationship, 64),
+                        pg_catalog.array_to_string(c_relationships, ', ')
             USING ERRCODE = '22023';
     END IF;
 
@@ -681,21 +704,6 @@ BEGIN
                         'that claim, and this session does not write for the source claim''s owner; '
                         'nothing was written. A link from a claim you own is open to you'
             USING ERRCODE = '42501';
-    END IF;
-
-    -- The dedup, asked here over the public rows: the link is not written
-    -- twice (in force, or in any state for the ingest's re-run).
-    SELECT e.id, e.properties, e.valid_from, e.valid_to, e.created_at, false
-      INTO out_id, out_properties, out_valid_from, out_valid_to, out_created_at, out_created
-      FROM public.edges e
-     WHERE e.source_id = p_source AND e.source_type = 'claim'
-       AND e.target_id = p_target AND e.target_type = 'claim'
-       AND e.relationship = p_relationship AND e.visibility::text = 'public'
-       AND (p_any_state OR e.valid_to IS NULL OR e.valid_to > pg_catalog.now())
-     LIMIT 1;
-    IF FOUND THEN
-        RETURN NEXT;
-        RETURN;
     END IF;
 
     INSERT INTO public.edges (id, source_id, source_type, target_id, target_type,

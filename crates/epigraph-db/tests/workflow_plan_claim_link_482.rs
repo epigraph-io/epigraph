@@ -206,11 +206,14 @@ async fn world(pool: PgPool) -> World {
     }
 }
 
-/// The leading code of a refusal and its SQLSTATE (`LNK01` reaches the
-/// repository's callers as a coded refusal).
+/// The leading code of a refusal and its SQLSTATE (`LNK01` and `WFO08` reach
+/// the repository's callers as coded refusals, each registered for one).
 fn code(e: DbError) -> (String, String) {
     if e.is_source_claim_link_refusal() {
         return ("LNK01".into(), "42501".into());
+    }
+    if e.is_plan_shape_refusal() {
+        return ("WFO08".into(), "22023".into());
     }
     match e {
         DbError::QueryFailed { source } => {
@@ -519,27 +522,31 @@ async fn a_pair_outside_the_plan_and_any_other_shape_is_refused(pool: PgPool) {
     assert_eq!(w.written().await, (1, 1));
 }
 
+/// What the definer writes: the plan's own chain and hierarchy, then the
+/// cross-references of an extraction.
+const ACCEPTED: [&str; 14] = [
+    "decomposes_to",
+    "step_follows",
+    "phase_follows",
+    "supports",
+    "contradicts",
+    "refutes",
+    "corroborates",
+    "elaborates",
+    "generalizes",
+    "specializes",
+    "refines",
+    "qualifies",
+    "cites",
+    "relates_to",
+];
+
 /// A cross-reference of an extraction is written in each relationship of the
 /// closed list.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_cross_reference_is_one_of_the_claim_to_claim_relationships(pool: PgPool) {
     let w = world(pool).await;
-    for (i, relationship) in [
-        "supports",
-        "contradicts",
-        "refutes",
-        "corroborates",
-        "elaborates",
-        "generalizes",
-        "specializes",
-        "refines",
-        "qualifies",
-        "cites",
-        "relates_to",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, relationship) in ACCEPTED[3..].iter().copied().enumerate() {
         w.raw(Raw {
             workflow: w.wf,
             source: w.one,
@@ -552,6 +559,75 @@ async fn a_cross_reference_is_one_of_the_claim_to_claim_relationships(pool: PgPo
         .unwrap_or_else(|e| panic!("{relationship}: {e:?}"));
         let n = i64::try_from(i + 1).expect("small");
         assert_eq!(w.written().await, (n, n), "{relationship}");
+    }
+}
+
+/// A public link already stored is the answer in any relationship, with nothing
+/// written; the same relationship as a NEW link is refused, and the text names
+/// it and every one the definer takes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stored_link_is_answered_before_its_relationship_is_judged(pool: PgPool) {
+    let w = world(pool).await;
+    let stored = w.seed_link(w.one, w.two, "enables", None).await;
+    let retired = w.seed_link(w.one, w.phase, "enables", None).await;
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 minute' WHERE id = $1")
+        .bind(retired)
+        .execute(&w.pool)
+        .await
+        .expect("retire it");
+    let z = act(w.z_client);
+    for any_state in [true, false] {
+        assert_eq!(
+            w.link(w.z, w.wf, (w.one, w.two, "enables"), z, any_state)
+                .await,
+            Ok((stored, false)),
+            "in force, any_state {any_state}"
+        );
+    }
+    assert_eq!(
+        w.link(w.z, w.wf, (w.one, w.phase, "enables"), z, true)
+            .await,
+        Ok((retired, false)),
+        "a retired link repeated by an ingest"
+    );
+    for (what, target, any_state) in [
+        ("the retired link again", w.phase, false),
+        ("a new link", w.added, true),
+    ] {
+        assert_eq!(
+            w.link(w.z, w.wf, (w.one, target, "enables"), z, any_state)
+                .await,
+            Err(("WFO08".into(), "22023".into())),
+            "{what}"
+        );
+    }
+    // The gate still comes first: a stored link is no answer to an outsider.
+    assert_eq!(
+        w.link(w.n, w.wf, (w.one, w.two, "enables"), None, true)
+            .await,
+        Err(("WFO07".into(), "42501".into()))
+    );
+    assert_eq!(w.written().await, (2, 0), "nothing written");
+
+    let viewer = Viewer::resolve(&w.pool, w.z).await.expect("resolve");
+    let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+    let refused = EdgeRepository::create_plan_claim_link_signed_conn(
+        &mut tx,
+        None,
+        w.wf,
+        w.one,
+        w.added,
+        "enables",
+        json!({}),
+        z,
+        true,
+    )
+    .await
+    .expect_err("not a relationship it writes");
+    assert!(refused.is_plan_shape_refusal(), "{refused:?}");
+    let text = refused.to_string();
+    for name in ["\"enables\""].into_iter().chain(ACCEPTED) {
+        assert!(text.contains(name), "{name}: {text}");
     }
 }
 
@@ -1255,8 +1331,10 @@ async fn a_step_only_the_caller_put_in_the_plan_is_no_link_source(pool: PgPool) 
     .await
     .expect("PREMISE: a plan's writer may name a public claim in it");
     tx.commit().await.expect("commit");
-    w.seed_link(theirs, my_step, "step_follows", None).await;
     for verb in VERBS {
+        if matches!(verb, Verb::Remove) {
+            w.seed_link(theirs, my_step, "step_follows", None).await;
+        }
         let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
         assert_eq!(
             verb_on(&mut tx, verb, mine, (theirs, my_step), None).await,

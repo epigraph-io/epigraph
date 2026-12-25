@@ -275,3 +275,46 @@ async fn a_link_the_rule_refuses_is_a_403_with_its_code(pool: PgPool) {
         assert_eq!(c.rows().await, before, "{what}: nothing written");
     }
 }
+
+/// The MCP twin's `a_new_generation_repeats_a_stored_cross_reference`: the
+/// repeat is a 200, a new link in that relationship a 400 whose text names it
+/// and the accepted ones, nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_generation_repeats_a_stored_cross_reference(pool: PgPool) {
+    let c = cast(pool).await;
+    let linked = |steps: &[&str], generation, source: usize, target: usize| {
+        let mut plan = extraction(steps, generation);
+        plan["relationships"] = json!([{
+            "source_path": format!("phases/0/steps/{source}"),
+            "target_path": format!("phases/0/steps/{target}"),
+            "relationship": "enables",
+        }]);
+        plan
+    };
+    let uri = "/api/v1/workflows/ingest";
+    let (status, body) = c
+        .post(uri, &c.writer, &linked(&["First", "Second"], 1, 0, 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "the team's generation: {body}");
+    let stored = "SELECT count(*) FROM edges WHERE relationship = 'enables'";
+    let count = || async {
+        sqlx::query_scalar::<_, i64>(stored)
+            .fetch_one(&c.pool)
+            .await
+            .expect("count")
+    };
+    assert_eq!(count().await, 1, "PREMISE: the team wrote the link");
+
+    let steps = ["First", "Second", "Third"];
+    let (status, body) = c.post(uri, &c.admin, &linked(&steps, 2, 0, 1)).await;
+    assert_eq!(status, StatusCode::OK, "the admin repeats it: {body}");
+    assert_eq!(count().await, 1, "one link");
+
+    let before = c.rows().await;
+    let (status, body) = c.post(uri, &c.admin, &linked(&steps, 3, 1, 0)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    for text in ["WFO08", "enables", "supports", "relates_to"] {
+        assert!(body.contains(text), "{text}: {body}");
+    }
+    assert_eq!(c.rows().await, before, "nothing written");
+}

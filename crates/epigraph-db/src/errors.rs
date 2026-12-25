@@ -631,6 +631,16 @@ impl DbError {
             if refusal_codes::message_code(message)
                 == Some(refusal_codes::SOURCE_CLAIM_LINK_REFUSED))
     }
+
+    /// `true` for a plan definer's refusal of what it was asked to write
+    /// (`WFO08`, migrations 414, 435 and 482): the caller's payload to fix
+    /// (HTTP 400, MCP `INVALID_PARAMS`).
+    #[must_use]
+    pub fn is_plan_shape_refusal(&self) -> bool {
+        // Not `lookup_message`, as above: registered for 22023 alone.
+        matches!(self, Self::Refused { message, .. }
+            if refusal_codes::message_code(message) == Some(refusal_codes::PLAN_SHAPE_REFUSED))
+    }
 }
 
 impl From<serde_json::Error> for DbError {

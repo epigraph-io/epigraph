@@ -565,6 +565,7 @@ async fn remove_follows_pair(
 /// keeps its own code.
 fn is_plan_link_refusal(e: &epigraph_db::DbError) -> bool {
     e.is_source_claim_link_refusal()
+        || e.is_plan_shape_refusal()
         || matches!(e, epigraph_db::DbError::QueryFailed { source }
             if source
                 .as_database_error()

@@ -2303,7 +2303,12 @@ plan whose source is the plan's own (owned by the plan's group, or a step, phase
 or thesis no other workflow executes and somebody besides the caller put in the
 plan), writes only a chain, hierarchy or claim-to-claim relationship from its
 list, stamps the source claim's group and records the act in `security_events`
-(`workflows.plan_claim_link_write`).
+(`workflows.plan_claim_link_write`). A public link already stored between the
+two claims is answered as it is, in any relationship and with nothing written,
+so a new generation may repeat every link its reused steps have. What the
+definers do not write is the caller's input error, `WFO08` (HTTP 400, MCP
+`INVALID_PARAMS`); for a relationship not on the list the message names it and
+the accepted ones.
 
 A step inserted between two others also takes out the `step_follows` link it
 replaces. Where the caller does not write for that link's group, 482's
