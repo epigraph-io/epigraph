@@ -4,6 +4,7 @@
 
 pub mod builder;
 pub mod frozen_plan;
+pub mod reconstructed_plan;
 pub mod schema;
 
 pub use builder::build_ingest_plan;

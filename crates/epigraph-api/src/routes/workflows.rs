@@ -1220,6 +1220,13 @@ pub async fn get_workflow(
 /// and never orders `items`; `FrozenPlan::chain_order` says where it differs
 /// from the items' step order and where there is no single chain.
 ///
+/// When no visible `executes` edge carries a `plan_index` (and at least one
+/// live target is readable), `items` is empty, there is no digest, and
+/// `reconstructed` carries the order read from the plan's structure edges, or
+/// the reasons there is none
+/// (`epigraph_ingest::workflow::reconstructed_plan`). It is never digested and
+/// can differ from `chain_order`.
+///
 /// 404 when the row does not exist and when the caller can see none of its
 /// `executes` edges (a non-member of a group-private plan); see
 /// `epigraph_ingest_executor::workflow_plan::frozen_plan` for why that is not a

@@ -246,6 +246,7 @@ fn input(edges: Vec<ExecutesEdge>) -> FrozenPlanInput {
         owner_group_id: Uuid::from_u128(0xc3),
         edges,
         chain_order: Vec::new(),
+        structure: Vec::new(),
     }
 }
 

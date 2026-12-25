@@ -3,7 +3,7 @@
 //! Workflows are claims labeled with 'workflow' that represent
 //! reusable research procedures with variant lineages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -4265,6 +4265,120 @@ impl WorkflowRepository {
         let follows = step_follows_among(&mut *conn, viewer, &steps).await?;
         Ok(Self::order_by_step_follows(&steps, &follows))
     }
+
+    /// The `step_follows` and `phase_follows` edges between two of `members`
+    /// and the `decomposes_to` edges between two of `members` and `retired`
+    /// that `viewer` can see. `members` are the live targets of the plan's
+    /// `executes` edges and `retired` those of its retracted ones (a claim in
+    /// both is live), all readable by the viewer, so no unreadable claim's id
+    /// goes in or comes out.
+    ///
+    /// This read ESTABLISHES an order for a plan with no stored one, so:
+    /// * only committed edges count, not a candidate or a rejected one;
+    /// * a `decomposes_to` edge counts only in force;
+    /// * a chain edge out of force is returned with `retracted` set. It is a
+    ///   withdrawn statement and must not order anything, but members are
+    ///   shared with other generations, so the caller compares it with the
+    ///   order it derives. The plan-order readers' walk differs: it follows
+    ///   retracted `step_follows` pairs.
+    ///
+    /// # An evolved step
+    ///
+    /// `evolve_step(supersedes)` leaves `executes` and the two chain
+    /// relationships on the frozen step but moves its `decomposes_to` edges
+    /// onto the new version (`STEP_LINEAGE_FROZEN_RELATIONSHIPS`). So a
+    /// `decomposes_to` end on a claim that superseded a member in its step
+    /// lineage is returned as that member; the viewer must be able to read
+    /// every version up to that claim. A `revises` variant is not followed,
+    /// since it took no edge over, and neither is a claim that follows two
+    /// members: which one the edge belonged to is not recorded. A claim that
+    /// follows a live and a retired member is the live one's. The chain
+    /// relationships are read on members only.
+    ///
+    /// # Errors
+    /// Returns `DbError` if a query fails.
+    pub async fn plan_structure_edges(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        members: &[Uuid],
+        retired: &[Uuid],
+    ) -> Result<Vec<PlanStructureEdgeRow>, DbError> {
+        let all = [members, retired].concat();
+        let sql = viewer.splice(
+            "WITH RECURSIVE later(id, member) AS ( \
+               SELECT c.id, c.id FROM claims c \
+                WHERE c.id = ANY($1) /* {VISIBILITY:c} */ \
+               UNION \
+               SELECT h.id, l.member FROM later l \
+                 JOIN claims p ON p.id = l.id \
+                 JOIN claims h ON h.supersedes = p.id \
+                              AND h.step_lineage_id = p.step_lineage_id \
+                WHERE true /* {VISIBILITY:p} */ /* {VISIBILITY:h} */) \
+             SELECT id, member FROM later WHERE id <> member",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql).bind(&all);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let versions: Vec<(Uuid, Uuid)> = q.fetch_all(&mut *conn).await?;
+
+        // The retired members and their versions, then the live members'
+        // versions over them, then the live members, each always itself.
+        let live: HashSet<Uuid> = members.iter().copied().collect();
+        let mut member_of: HashMap<Uuid, Option<Uuid>> =
+            retired.iter().map(|m| (*m, Some(*m))).collect();
+        for of_live in [false, true] {
+            let mut found: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+            for (version, member) in &versions {
+                if live.contains(member) == of_live {
+                    found
+                        .entry(*version)
+                        .and_modify(|m| *m = None)
+                        .or_insert(Some(*member));
+                }
+            }
+            member_of.extend(found);
+        }
+        member_of.extend(members.iter().map(|m| (*m, Some(*m))));
+        let ends: Vec<Uuid> = member_of
+            .iter()
+            .filter_map(|(id, member)| member.map(|_| *id))
+            .collect();
+
+        let sql = viewer.splice(
+            "SELECT e.source_id, e.target_id, e.relationship, \
+                    COALESCE(e.valid_to <= now(), false) AS retracted \
+             FROM edges e \
+             WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
+               AND e.candidate_state = 'committed' \
+               AND ((e.relationship = 'decomposes_to' \
+                     AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                     AND e.source_id = ANY($1) AND e.target_id = ANY($1)) \
+                 OR (e.relationship IN ('step_follows', 'phase_follows') \
+                     AND e.source_id = ANY($2) AND e.target_id = ANY($2))) \
+               /* {EDGE_VISIBILITY:e} */",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, PlanStructureEdgeRow>(&sql)
+            .bind(&ends)
+            .bind(members);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let member = |id: &Uuid| member_of.get(id).copied().flatten();
+        Ok(q.fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .filter_map(|e| {
+                Some(PlanStructureEdgeRow {
+                    source_id: member(&e.source_id)?,
+                    target_id: member(&e.target_id)?,
+                    ..e
+                })
+            })
+            .collect())
+    }
 }
 
 /// The lineage head of each `canonical_name` in `rows`: its highest
@@ -4288,6 +4402,18 @@ pub fn lineage_heads_in(rows: &[HierarchicalWorkflowRow]) -> HashMap<String, (Uu
         }
     }
     heads
+}
+
+/// One edge of [`WorkflowRepository::plan_structure_edges`], between members
+/// of the plan.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PlanStructureEdgeRow {
+    pub source_id: Uuid,
+    pub target_id: Uuid,
+    /// `decomposes_to`, `step_follows` or `phase_follows`.
+    pub relationship: String,
+    /// Out of force. Never true of a `decomposes_to` edge.
+    pub retracted: bool,
 }
 
 /// The `workflows` row of [`WorkflowRepository::frozen_plan`].
