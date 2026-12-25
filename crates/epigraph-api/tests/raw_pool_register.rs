@@ -99,6 +99,10 @@ const POSTURE: &str = "a boot or gauge probe of the application pool ITSELF (its
 /// class its handler may hold and a reason that is true of what it writes.
 #[rustfmt::skip]
 const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
+    ("boot/start.rs", "boot", 7, Wiring,
+        "boot: the server's start-up (#1575 moved it out of bin/server.rs): builds the state, runs the posture gates and starts the background watches; it serves no request on the pool itself"),
+    ("boot/start.rs", "spawn_tenancy_sampler", 3, ReadOnly,
+        "the undeclared-write gauge and its canary, sampled on a timer: an operational counter with no content and no tenancy columns, read by no request"),
     ("jobs_drain.rs", "build_job_runner", 2, Wiring,
         "hands the job runner its handler pool; job handlers act as system agents and take their own stamps"),
     ("lib.rs", "build_app_for_tests_with_admin_cascade", 2, Wiring,
@@ -142,7 +146,7 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
         "`entity_types` is an instance-wide registry with no tenancy columns, and the route needs an instance-admin scope"),
     ("routes/agent_keys.rs", "list_agent_keys", 1, ReadOnly,
         "GET: `agent_keys` holds public keys and has no row security"),
-    ("routes/belief.rs", "submit_evidence", 19, NoRowSecurity,
+    ("routes/belief.rs", "submit_evidence", 17, NoRowSecurity,
         "the alias serves reads and the best-effort `events` inserts after the commit; `events` has no row security, and every other write is on a stamped transaction"),
     ("routes/claims.rs", "create_claim_core", 4, ReadsBeforeTheStamp,
         "reads the author's row, resolves the write's visibility through SECURITY DEFINER functions for the author, and re-resolves the viewer when that minted its home group; the claim and its edges are written on `begin_claim_write`"),
@@ -168,8 +172,6 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
         "resolves the registered system agent and its home group, whose viewer then stamps the write: the challenge is the system agent's, not the caller's"),
     ("routes/policies.rs", "get_challenge", 1, ReadOnly,
         "GET: reads one policy challenge, a public claim, by id"),
-    ("routes/revoke_signature.rs", "revoke_claim_signature", 8, ToConvert,
-        "writes on an unstamped transaction; its conversion is backlog 02962931, which deletes this entry"),
     ("routes/submit.rs", "persist_packet", 8, ReadsBeforeTheStamp,
         "reads the author's row, checks that the caller may name it, and resolves the write's visibility for it; the packet is written on `begin_claim_write`"),
     ("routes/submit.rs", "validate_packet", 2, ReadsBeforeTheStamp,

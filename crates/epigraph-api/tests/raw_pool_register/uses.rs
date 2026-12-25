@@ -47,6 +47,10 @@ type Uses = BTreeMap<(String, String), String>;
 /// `(file under src/, function, uses)`: one row per row of the register.
 #[rustfmt::skip]
 const SPENT: &[(&str, &str, &str)] = &[
+    ("boot/start.rs", "boot",
+        "crate::edge_signer::boot; crate::edge_signer::spawn_admission_watch; crate::state::hydrate_webhook_store; epigraph_db::operator_binding::spawn_posture_watch; let; start_webhook_dispatcher; super::check_db_posture"),
+    ("boot/start.rs", "spawn_tenancy_sampler",
+        ".sample; .sample_reseal_required; let"),
     ("jobs_drain.rs", "build_job_runner",
         "Arc::clone; let"),
     ("lib.rs", "build_app_for_tests_with_admin_cascade",
@@ -112,7 +116,7 @@ const SPENT: &[(&str, &str, &str)] = &[
     ("routes/agent_keys.rs", "list_agent_keys",
         "AgentKeyRepository::list_by_agent"),
     ("routes/belief.rs", "submit_evidence",
-        ".fetch_all(SELECT claims); .fetch_all(SELECT mass_functions); .fetch_optional(SELECT agents); epigraph_db::CommunityRepository::communities_for_perspective; epigraph_db::CommunityRepository::member_perspective_ids; epigraph_db::ConflictDensityRepository::for_frames; epigraph_db::ContextRepository::list_for_frame; epigraph_db::EdgeRepository::get_by_source; epigraph_db::EdgeRepository::get_by_target; epigraph_db::FrameRepository::get_by_id; let; record_event x8"),
+        ".fetch_all(SELECT claims); .fetch_all(SELECT mass_functions); .fetch_optional(SELECT agents); epigraph_db::ConflictDensityRepository::for_frames; epigraph_db::ContextRepository::list_for_frame; epigraph_db::EdgeRepository::get_by_source; epigraph_db::EdgeRepository::get_by_target; epigraph_db::FrameRepository::get_by_id; let; record_event x8"),
     ("routes/claims.rs", "create_claim_core",
         ".acquire; ClaimRepository::resolve_write_decl; epigraph_db::AgentRepository::get_by_id; epigraph_db::visibility::Viewer::resolve"),
     ("routes/elevate.rs", "anchored",
@@ -145,8 +149,6 @@ const SPENT: &[(&str, &str, &str)] = &[
         "crate::routes::workflows::get_or_create_system_agent; epigraph_db::ClaimRepository::default_decl_for_author_pool"),
     ("routes/policies.rs", "get_challenge",
         "epigraph_db::PolicyRepository::get_challenge"),
-    ("routes/revoke_signature.rs", "revoke_claim_signature",
-        ".begin; .commit; .execute(UPDATE claims); .fetch_one(INSERT INTO claim_signature_revocations); .fetch_one(SELECT claim_signature_revocations); .fetch_optional(SELECT claim_signature_revocations); .fetch_optional(SELECT claims) x2"),
     ("routes/submit.rs", "persist_packet",
         ".acquire x2; AgentRepository::author_naming; AgentRepository::get_by_id; epigraph_db::ClaimRepository::resolve_write_decl; epigraph_db::visibility::Viewer::resolve; expr; let"),
     ("routes/submit.rs", "validate_packet",
@@ -196,12 +198,12 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
     ("bin/epigraph-migrate.rs", "main", 5,
         ".acquire; .unwrap_or_else; epigraph_api::migrate::check_pgvector_version; epigraph_api::run_migrations; expr",
         Wiring, "the migration command: applies the migrations on the migration login, checks the pgvector version and, for a test harness that asks, grants it the seed role"),
-    ("bin/server.rs", "main", 12,
-        ".close; .sample; .sample_reseal_required; epigraph_api::boot::check_db_posture; epigraph_api::edge_signer::boot; epigraph_api::edge_signer::spawn_admission_watch; epigraph_api::run_migrations; epigraph_api::state::hydrate_webhook_store; epigraph_db::operator_binding::spawn_posture_watch; let x2; start_webhook_dispatcher",
-        Wiring, "boot: migrates when asked, runs the posture gates and starts the background watches; it serves no request on the pool itself"),
     ("boot.rs", "check_db_posture", 6,
         "AppState::assert_rls_posture_on; AppState::assert_tenancy_triggers_armed_on; AppState::warn_on_privileged_connection_on; crate::migrate::check_pgvector_version; crate::passkey_boot::check_software_attestation_boot; epigraph_db::operator_binding::check_request_unit_boot",
         Wiring, POSTURE),
+    ("boot/start.rs", "migrate_if_asked", 3,
+        ".close; crate::run_migrations; let",
+        Wiring, "boot: migrates on the migration login when EPIGRAPH_MIGRATE_ON_BOOT asks, then closes that pool; it serves no request (#1575 moved it out of bin/server.rs)"),
     ("edge_signer.rs", "boot", 1,
         "decide",
         Wiring, SIGNER),
@@ -322,7 +324,7 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
 ];
 
 /// The sum of [`OTHER_POOLS`]. It only falls.
-const OTHER_POOLS_HIGH_WATER: usize = 96;
+const OTHER_POOLS_HIGH_WATER: usize = 87;
 
 /// The workspace's functions outside this crate that return a pool, beside
 /// `ScopedPool::inner`, which the register's own scan knows.
