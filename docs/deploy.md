@@ -2548,7 +2548,9 @@ row written before they did, `retype-agents` stores it:
    audit row. Keep the manifest: it is the undo.
 
 To undo it: `retype-agents --reverse --manifest <file> --reason <text> [--apply]`.
-An agent retyped again since is `HELD` (exit 3), and the others are restored.
+An agent whose row changed since, by a newer run or any other write, or that is
+attached to a role is `HELD` with the reason and left alone (exit 3); the others
+are restored. A manifest whose run is not on record is refused.
 
 `epigraph-operator list-dcr-clients [--older-than-hours 24]` lists every
 dynamically registered (RFC 7591) client with its authorization-code count.

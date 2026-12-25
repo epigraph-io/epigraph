@@ -2144,7 +2144,7 @@ enum Command {
     /// refused id stops the whole run (exit 3). Dry run (default) rolls back.
     /// LEGACY-PARENT marks an agent no legacy succession can be recorded from
     /// once it is retyped. `--reverse --manifest F` restores `human` (exit 3:
-    /// an agent was retyped again since and was held).
+    /// an agent changed or was attached to a role since, and was held).
     RetypeAgents {
         /// Agent ids, one per line (`#` comments allowed).
         #[arg(long, required_unless_present = "reverse", conflicts_with = "reverse")]

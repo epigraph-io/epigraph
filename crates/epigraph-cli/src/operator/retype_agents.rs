@@ -26,8 +26,11 @@
 //!   the dry run's count and its digest of the ids and the type.
 //! * **Audited.** One `agent.types_changed` row per run, listing every agent.
 //! * **Reversible.** `--apply` needs `--manifest-out`, written and fsynced
-//!   BEFORE the commit. `--reverse --manifest F` restores `'human'`,
-//!   compare-and-swap: an agent retyped again since is HELD (exit 3).
+//!   BEFORE the commit. `--reverse --manifest F` restores `'human'` on each
+//!   agent the run left as it is now. One whose row has changed since (by a
+//!   newer run or any other write), or that is attached to a role, is HELD
+//!   with the reason and left alone (exit 3). A manifest whose run is not on
+//!   record is refused.
 //!
 //! # What the type decides
 //!
@@ -124,6 +127,9 @@ pub struct Agent {
     pub agent_type: String,
     pub key_kind: String,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// The roles it is attached to and not detached from.
+    pub roles: Option<String>,
     /// Migration 180's rule: a legacy succession may be recorded from it.
     pub legacy_parent: bool,
     /// `properties` names the model: what a registration asks of a parent that
@@ -141,6 +147,9 @@ impl Agent {
 
 const COLUMNS: &str = "a.id, a.display_name::text AS display_name, \
      a.agent_type::text AS agent_type, a.key_kind::text AS key_kind, a.created_at, \
+     a.updated_at, \
+     (SELECT string_agg(r.role, ', ' ORDER BY r.role) FROM public.role_agents r \
+       WHERE r.agent_id = a.id AND r.detached_at IS NULL) AS roles, \
      public.epigraph_is_legacy_fleet_parent(a.id) AS legacy_parent, \
      COALESCE(a.properties ? 'llm_model', false) AS has_llm_model, \
      CASE \
@@ -201,28 +210,25 @@ async fn lock_agents(
     Ok(rows.into_iter().map(|a| (a.id, a)).collect())
 }
 
-/// Set one agent's type, only while it is still `from`.
+/// Set one agent's type, only while it is still `from`. Returns the row's new
+/// `updated_at`, which any later change to the row moves (its trigger).
 async fn swap_type(
     conn: &mut PgConnection,
     agent: Uuid,
     from: &str,
     to: &str,
-) -> anyhow::Result<()> {
-    let n = sqlx::query(
+) -> anyhow::Result<DateTime<Utc>> {
+    let at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "UPDATE public.agents SET agent_type = $3, updated_at = now() \
-          WHERE id = $1 AND agent_type = $2",
+          WHERE id = $1 AND agent_type = $2 RETURNING updated_at",
     )
     .bind(agent)
     .bind(from)
     .bind(to)
-    .execute(conn)
+    .fetch_optional(conn)
     .await
-    .with_context(|| format!("setting the type of agent {agent}"))?
-    .rows_affected();
-    if n != 1 {
-        bail!("agent {agent} changed under its row lock (updated {n} rows); nothing was written");
-    }
-    Ok(())
+    .with_context(|| format!("setting the type of agent {agent}"))?;
+    at.with_context(|| format!("agent {agent} changed under its row lock; nothing was written"))
 }
 
 /// The run's one audit row.
@@ -390,8 +396,10 @@ pub async fn run(
 
     let mut lines = Vec::with_capacity(out.changed.len());
     for a in &out.changed {
-        swap_type(&mut tx, a.id, HUMAN, to).await?;
-        lines.push(json!({"agent": a.id, "type_before": HUMAN, "type_after": to}));
+        let at = swap_type(&mut tx, a.id, HUMAN, to).await?;
+        lines.push(json!({
+            "agent": a.id, "type_before": HUMAN, "type_after": to, "updated_at": at,
+        }));
     }
     out.audit_event_id = Some(audit(&mut tx, EVENT_APPLY, operator, reason, &lines, None).await?);
 
@@ -495,7 +503,8 @@ pub fn describe(o: &Outcome) -> Vec<String> {
 pub struct Manifest {
     pub audit_event_id: Uuid,
     pub type_after: SignerAgentType,
-    pub agents: Vec<Uuid>,
+    /// Each agent, and its row's `updated_at` as the run left it.
+    pub agents: Vec<(Uuid, DateTime<Utc>)>,
 }
 
 /// Read a forward manifest.
@@ -531,12 +540,16 @@ pub fn read_manifest(path: &Path) -> anyhow::Result<Manifest> {
         if v["type_before"] != HUMAN || v["type_after"] != type_after.as_str() {
             bail!("manifest line {}: not a change this verb makes", n + 2);
         }
-        agents.push(
+        agents.push((
             v["agent"]
                 .as_str()
                 .and_then(|s| s.parse().ok())
                 .with_context(|| format!("manifest line {}: agent is not a uuid", n + 2))?,
-        );
+            v["updated_at"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .with_context(|| format!("manifest line {}: updated_at is not a time", n + 2))?,
+        ));
     }
     if header["agents"].as_u64() != u64::try_from(agents.len()).ok() {
         bail!(
@@ -590,11 +603,12 @@ impl ReverseOutcome {
     }
 }
 
-/// Restore `'human'` on each agent a manifest recorded, in one transaction
-/// committed only under `apply`.
+/// Restore `'human'` on each agent a manifest recorded and nothing has changed
+/// since, in one transaction committed only under `apply`.
 ///
 /// # Errors
-/// A bad reason; the manifest cannot be read; a statement fails.
+/// A bad reason; the manifest cannot be read, or its run is not on record; a
+/// statement fails.
 pub async fn reverse(
     conn: &mut PgConnection,
     manifest: &Path,
@@ -607,19 +621,55 @@ pub async fn reverse(
     let after = m.type_after.as_str();
     let mut tx = conn.begin().await.context("beginning the transaction")?;
     set_lock_timeout(&mut tx).await?;
-    let now = lock_agents(&mut tx, &m.agents).await?;
+    // The run is on record: a manifest is written before the commit, so one can
+    // outlive a run that never happened.
+    let on_record: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.security_events WHERE id = $1 AND event_type = $2)",
+    )
+    .bind(m.audit_event_id)
+    .bind(EVENT_APPLY)
+    .fetch_one(&mut *tx)
+    .await
+    .context("looking up the run's audit row")?;
+    if !on_record {
+        bail!(
+            "no run is on record with audit row {}: the manifest's run was not committed; \
+             nothing was changed",
+            m.audit_event_id
+        );
+    }
+    // An attachment takes these two locks before it reads the agent's type
+    // (migration 166), so none is made between the read below and the commit.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('epigraph.operator_links')), \
+                pg_advisory_xact_lock(hashtext('epigraph.role_agents'))",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("waiting for role attachments in progress")?;
+    let ids: Vec<Uuid> = m.agents.iter().map(|(id, _)| *id).collect();
+    let now = lock_agents(&mut tx, &ids).await?;
     let mut agents = Vec::with_capacity(m.agents.len());
     let mut lines = Vec::new();
-    for id in m.agents {
-        let state = match now.get(&id).map(|a| a.agent_type.as_str()) {
+    for (id, left_at) in m.agents {
+        let state = match now.get(&id) {
             None => Reversed::Held("the agent no longer exists".to_string()),
-            Some(HUMAN) => Reversed::Already,
-            Some(t) if t == after => {
+            Some(a) if a.agent_type == HUMAN => Reversed::Already,
+            Some(a) if a.agent_type != after => {
+                Reversed::Held(format!("retyped to {:?} since the run", a.agent_type))
+            }
+            Some(Agent {
+                roles: Some(roles), ..
+            }) => Reversed::Held(format!("attached to a role since the run ({roles})")),
+            Some(a) if a.updated_at != left_at => Reversed::Held(format!(
+                "changed since the run (at {})",
+                a.updated_at.to_rfc3339()
+            )),
+            Some(_) => {
                 swap_type(&mut tx, id, after, HUMAN).await?;
                 lines.push(json!({"agent": id, "type_before": after, "type_after": HUMAN}));
                 Reversed::Restored
             }
-            Some(t) => Reversed::Held(format!("retyped to {t:?} since the run")),
         };
         agents.push((id, state));
     }

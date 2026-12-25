@@ -288,6 +288,74 @@ async fn a_dry_run_writes_nothing_and_an_apply_changes_the_list_and_can_be_undon
     b.done(&pool).await;
 }
 
+/// The reversal leaves alone an agent that anything changed after the run: a
+/// role attachment, another write, or a newer run of the verb. A manifest whose
+/// run is not on record is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_leaves_alone_what_changed_after_the_run(pool: PgPool) {
+    let b = Bench::new(&pool, "epigraph_maintenance").await;
+    let attached = agent(&pool, "attached", None).await;
+    let renamed = agent(&pool, "renamed", None).await;
+    let again = agent(&pool, "again", None).await;
+    let still = agent(&pool, "still", None).await;
+    let all = [attached, renamed, again, still];
+    let plan = b.plan(&all, "software_agent");
+    let (r, first) = b.apply(&all, "software_agent", "4", &plan);
+    r.expect(0, &["APPLIED"]);
+
+    let undo = |manifest: &str| b.verb(&["--reverse", "--manifest", manifest, "--apply"]);
+    // A manifest naming a run that is not on record.
+    let text = std::fs::read_to_string(&first).expect("manifest");
+    let header: serde_json::Value =
+        serde_json::from_str(text.lines().next().expect("header")).expect("json");
+    let audit = header["audit_event_id"].as_str().expect("audit id");
+    let other = b.path("jsonl");
+    std::fs::write(&other, text.replace(audit, &Uuid::new_v4().to_string())).expect("write");
+    undo(&other).expect(1, &["no run is on record"]);
+    assert_eq!(types(&pool, &all).await, ["software_agent"; 4]);
+
+    sqlx::query(
+        "INSERT INTO role_agents (role, agent_id, reason) \
+         SELECT key, $1, 'test' FROM platform_roles ORDER BY key LIMIT 1",
+    )
+    .bind(attached)
+    .execute(&pool)
+    .await
+    .expect("attach");
+    sqlx::query("UPDATE agents SET display_name = 'new name' WHERE id = $1")
+        .bind(renamed)
+        .execute(&pool)
+        .await
+        .expect("rename");
+    // `again` is put back and retyped by a newer run.
+    set_type(&pool, again, "human").await;
+    let plan = b.plan(&[again], "software_agent");
+    let (r, second) = b.apply(&[again], "software_agent", "1", &plan);
+    r.expect(0, &["APPLIED"]);
+
+    undo(&first).expect(
+        3,
+        &[
+            "1 of 4 agent(s) restored",
+            &format!("HELD\t{attached}\tattached to a role since the run"),
+            &format!("HELD\t{renamed}\tchanged since the run"),
+            &format!("HELD\t{again}\tchanged since the run"),
+            &format!("RESTORED\t{still}"),
+        ],
+    );
+    assert_eq!(
+        types(&pool, &all).await,
+        [
+            "software_agent",
+            "software_agent",
+            "software_agent",
+            "human"
+        ]
+    );
+    undo(&second).expect(0, &[&format!("RESTORED\t{again}")]);
+    b.done(&pool).await;
+}
+
 /// Each record of a person refuses the agent, and one refusal stops the run.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_person_or_a_typed_agent_stops_the_whole_run(pool: PgPool) {
