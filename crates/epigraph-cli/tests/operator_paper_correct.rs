@@ -1,4 +1,4 @@
-//! `epigraph-operator paper-correct` (backlog 75b37199), driven through the
+//! `epigraph-operator paper-correct` (backlog 75b37199, 0827d7c5), driven through the
 //! real binary against a `#[sqlx::test]` database migrated 001 -> head, on a
 //! REAL `NOSUPERUSER` maintenance login: migration 376 grants EXECUTE on
 //! `epigraph_correct_paper_metadata` to `epigraph_maintenance` only, so a
@@ -9,6 +9,10 @@
 //! untouched) and writes exactly one `metadata.correct` audit row with both
 //! values before and after; a definer refusal (a call that changes nothing)
 //! exits 1 with nothing written; `--help` says the verb is maintenance-only.
+//! `--doi` goes through `epigraph_correct_paper_doi` the same way: a dry run
+//! writes nothing, `--apply` writes one `doi.correct` row, a key another paper
+//! holds or a resolver-prefixed one is refused, and `--doi` with `--title` is
+//! one transaction that a refusal of either half undoes.
 
 mod viewer_fixture;
 
@@ -213,6 +217,142 @@ async fn an_unknown_paper_is_refused_with_nothing_written(pool: PgPool) {
     drop_login(&pool, &login).await;
 }
 
+async fn key(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT doi FROM papers WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("key")
+}
+
+/// Every audit row of `id`: act, old and new key, new title, reason.
+async fn acts(
+    pool: &PgPool,
+    id: Uuid,
+) -> Vec<(
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+)> {
+    sqlx::query_as(
+        "SELECT act, old_doi, new_doi, new_title, reason \
+           FROM paper_correction_audit WHERE paper_id = $1 ORDER BY act",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .expect("acts")
+}
+
+fn correct(dsn: &str, id: Uuid, extra: &[&str]) -> Run {
+    let id = id.to_string();
+    let mut args = vec!["paper-correct", "--paper", &id, "--reason", "as printed"];
+    args.extend(extra);
+    run_with(&args, Some(dsn))
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn doi_dry_run_writes_nothing_and_apply_writes_one_doi_row(pool: PgPool) {
+    let (login, dsn) = maintenance_login(&pool).await;
+    let id = paper(&pool).await;
+    let old = key(&pool, id).await;
+    let new = "10.5555/the-right-key";
+
+    let dry = correct(&dsn, id, &["--doi", new]);
+    assert_eq!(dry.code, 0, "{}", dry.show());
+    assert!(
+        dry.stdout.contains(&format!("doi: {old:?} -> {new:?}")),
+        "{}",
+        dry.show()
+    );
+    assert!(dry.stdout.contains("DRY RUN"), "{}", dry.show());
+    assert_eq!(key(&pool, id).await, old, "a dry run keeps the key");
+    assert!(acts(&pool, id).await.is_empty(), "and writes no audit row");
+
+    let run = correct(&dsn, id, &["--doi", new, "--apply"]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert!(run.stdout.contains("act doi.correct"), "{}", run.show());
+    assert_eq!(key(&pool, id).await, new);
+    assert_eq!(
+        state(&pool, id).await,
+        (
+            Some("A Wrong Title".to_string()),
+            Some("Journal of Fixtures".to_string())
+        ),
+        "--doi alone leaves the title and journal"
+    );
+    assert_eq!(
+        acts(&pool, id).await,
+        vec![(
+            "doi.correct".to_string(),
+            Some(old),
+            Some(new.to_string()),
+            None,
+            "as printed".to_string()
+        )],
+    );
+    drop_login(&pool, &login).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_doi_and_a_title_are_corrected_together_or_not_at_all(pool: PgPool) {
+    let (login, dsn) = maintenance_login(&pool).await;
+    let id = paper(&pool).await;
+    let old = key(&pool, id).await;
+    let untouched = (
+        Some("A Wrong Title".to_string()),
+        Some("Journal of Fixtures".to_string()),
+    );
+
+    // The title half changes nothing (PMC05) after the key half succeeded.
+    let r = correct(
+        &dsn,
+        id,
+        &[
+            "--doi",
+            "10.5555/right",
+            "--title",
+            "A Wrong Title",
+            "--apply",
+        ],
+    );
+    assert_eq!(r.code, 1, "{}", r.show());
+    assert!(r.stderr.contains("PMC05"), "{}", r.show());
+    assert!(!r.stdout.contains("APPLIED"), "{}", r.show());
+    assert_eq!(key(&pool, id).await, old, "the key half is undone");
+
+    // The key half is refused: another paper holds it, or it is not bare.
+    let held = key(&pool, paper(&pool).await).await;
+    for (doi, code) in [
+        (held.as_str(), "PKC07"),
+        ("https://doi.org/10.5555/right", "PKC03"),
+    ] {
+        let r = correct(&dsn, id, &["--doi", doi, "--title", "Right", "--apply"]);
+        assert_eq!(r.code, 1, "{}", r.show());
+        assert!(r.stderr.contains(code), "{}", r.show());
+    }
+    assert_eq!(key(&pool, id).await, old);
+    assert_eq!(state(&pool, id).await, untouched);
+    assert!(acts(&pool, id).await.is_empty(), "no audit row survives");
+
+    let r = correct(
+        &dsn,
+        id,
+        &["--doi", "10.5555/right", "--title", "Right", "--apply"],
+    );
+    assert_eq!(r.code, 0, "{}", r.show());
+    let got = acts(&pool, id).await;
+    assert_eq!(
+        got.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(),
+        ["doi.correct", "metadata.correct"]
+    );
+    assert_eq!(key(&pool, id).await, "10.5555/right");
+    assert_eq!(state(&pool, id).await.0.as_deref(), Some("Right"));
+    drop_login(&pool, &login).await;
+}
+
 #[test]
 fn help_says_paper_correct_is_maintenance_only() {
     let out = Command::new(BIN)
@@ -225,7 +365,7 @@ fn help_says_paper_correct_is_maintenance_only() {
     assert!(out.status.success(), "{help}");
     assert!(
         help.trim_start()
-            .starts_with("Correct a paper's title or journal"),
+            .starts_with("Correct a paper's DOI, title or journal"),
         "{help}"
     );
     assert!(help.contains("MAINTENANCE-ONLY"), "{help}");
@@ -233,7 +373,7 @@ fn help_says_paper_correct_is_maintenance_only() {
 }
 
 #[test]
-fn neither_field_is_refused_before_any_connection() {
+fn no_field_is_refused_before_any_connection() {
     let id = Uuid::new_v4().to_string();
     let run = run_with(
         &["paper-correct", "--paper", &id, "--reason", "probe"],
@@ -241,7 +381,7 @@ fn neither_field_is_refused_before_any_connection() {
     );
     assert_eq!(run.code, 1, "{}", run.show());
     assert!(
-        run.stderr.contains("--title and/or --journal"),
+        run.stderr.contains("--doi, --title and/or --journal"),
         "{}",
         run.show()
     );

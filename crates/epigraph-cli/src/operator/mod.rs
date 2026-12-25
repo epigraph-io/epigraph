@@ -277,11 +277,12 @@
 //!   only its own rows name, keyed as its next ingest looks them up, and list
 //!   the ones left public with the reason; `reverse-scope-authors` undoes it.
 //!
-//! And a paper's title and journal (backlog 75b37199; see [`paper_correct`]):
+//! And a paper's DOI, title and journal (backlog 75b37199, 0827d7c5; see
+//! [`paper_correct`]):
 //!
-//! * `paper-correct --paper <id> [--title T] [--journal J] --reason R` — call
-//!   migration 376's audited definer `epigraph_correct_paper_metadata`; the
-//!   dry run calls it and rolls back.
+//! * `paper-correct --paper <id> [--doi D] [--title T] [--journal J] --reason R`
+//!   — call migration 376's audited definers `epigraph_correct_paper_doi` and
+//!   `epigraph_correct_paper_metadata`; the dry run calls them and rolls back.
 //!
 //! And the declared per-agent write scopes (migration 356, backlog 4331effc;
 //! see [`agent_scopes`]):

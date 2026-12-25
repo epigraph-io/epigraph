@@ -307,7 +307,7 @@
 //!         [--apply --confirm-count N --confirm-digest HEX --manifest-out authors-1.jsonl \
 //!          --reason TEXT]
 //!     epigraph-operator reverse-scope-authors --manifest authors-1.jsonl [--apply]
-//!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
+//!     epigraph-operator paper-correct --paper <uuid> [--doi DOI] [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator clear-belief-cache --claims claims.txt [--expect-vacuous] \
 //!         [--allow-open-world-loss] \
@@ -2569,20 +2569,27 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
-    /// Correct a paper's title or journal through migration 376's audited
-    /// definer `epigraph_correct_paper_metadata` (backlog 75b37199).
+    /// Correct a paper's DOI, title or journal through migration 376's audited
+    /// definers `epigraph_correct_paper_doi` and
+    /// `epigraph_correct_paper_metadata` (backlog 75b37199, 0827d7c5).
     /// MAINTENANCE-ONLY: it connects on EPIGRAPH_OPERATOR_MAINTENANCE_DSN
     /// alone (never DATABASE_URL or MAINTENANCE_DATABASE_URL), refuses a
     /// session user that is not a member of `epigraph_maintenance`, and the
-    /// definer is EXECUTE-able by that role only. The dry run (default)
-    /// prints each field's old -> new value and calls the definer, then
-    /// rolls back: it meets every refusal (PMC01..PMC06) and writes nothing.
-    /// `--apply` commits the change and its one `metadata.correct` row in
+    /// definers are EXECUTE-able by that role only. The dry run (default)
+    /// prints each field's old -> new value and calls the definers, then
+    /// rolls back: it meets every refusal (PKC01..PKC08, PMC01..PMC06) and
+    /// writes nothing. `--apply` commits the change, all or nothing, with a
+    /// `doi.correct` and/or a `metadata.correct` row in
     /// `paper_correction_audit`.
     PaperCorrect {
         /// The paper's id.
         #[arg(long)]
         paper: Uuid,
+        /// The corrected bare DOI, `10.xxxx/...` with no resolver prefix (omit
+        /// to leave it). Refused when another paper of the same scope holds
+        /// it, or while this paper carries a licence set for its current key.
+        #[arg(long)]
+        doi: Option<String>,
         /// The corrected title (omit to leave it).
         #[arg(long)]
         title: Option<String>,
@@ -4164,6 +4171,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     // paper-correct's options, likewise refused before any connection.
     let paper_correct_opts = if let Command::PaperCorrect {
         paper,
+        doi,
         title,
         journal,
         reason,
@@ -4172,6 +4180,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     {
         let o = paper_correct::Options {
             paper: *paper,
+            doi: doi.clone(),
             title: title.clone(),
             journal: journal.clone(),
             reason: reason.clone(),
