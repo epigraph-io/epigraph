@@ -48,6 +48,13 @@
 //! that pair an ordinary retired claim with a replacement some workflow
 //! executes fail when `retired_steps` asks the replacement too, and the replay
 //! halves of the step tests fail without the record.
+//!
+//! The last tests are about later versions of a step, whose own row carries no
+//! mark. They fail when `retired_steps` reads only the retired claim; the
+//! replay one also when it ignores an earlier version's `record_moved_steps`
+//! row; the ordinary one when every retired claim with an earlier version is
+//! classed as a step; the canonical one when the walk follows every
+//! `retired_kind`; the cycle one when the walk uses `UNION ALL`.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -900,4 +907,222 @@ async fn records_stay_on_the_executed_step_while_the_plan_reports_heads_diverged
         })
         .await;
     }
+}
+
+/// Supersede `old` plainly, run the cascade and its replay, and return the new
+/// version.
+async fn restate(pool: &PgPool, author: Uuid, group: Uuid, old: Uuid) -> Uuid {
+    let new = supersede_act(pool, author, group, old).await;
+    cascade(pool, old, new).await;
+    cascade(pool, old, new).await;
+    new
+}
+
+/// Whether `claim` says of itself that it is a step.
+async fn marked_a_step(pool: &PgPool, claim: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT step_lineage_id IS NOT NULL \
+             OR EXISTS (SELECT 1 FROM edges \
+                         WHERE target_id = claims.id AND relationship = 'executes') \
+           FROM claims WHERE id = $1",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("read the step marks")
+}
+
+/// Records attached to `version`, an unmarked later version of a step, stay on
+/// it when it is superseded. Returns the next version.
+async fn assert_an_unmarked_version_keeps_its_records(
+    pool: &PgPool,
+    author: Uuid,
+    group: Uuid,
+    version: Uuid,
+) -> Uuid {
+    assert!(
+        !marked_a_step(pool, version).await,
+        "fixture: {version} carries no step mark of its own"
+    );
+    let s = seed_step_records(pool, author, group, version).await;
+    let before = ends(pool, &s.records).await;
+    let next = restate(pool, author, group, version).await;
+    assert_eq!(
+        ends(pool, &[s.control]).await,
+        vec![(s.supporter, next)],
+        "the control supports followed the replacement: the cascade ran"
+    );
+    assert_records_stay(&before, &ends(pool, &s.records).await, version);
+    next
+}
+
+/// `evolve_step(supersedes)`, with its cascade.
+async fn evolve(pool: &PgPool, author: Uuid, step: Uuid) -> Uuid {
+    let head = ClaimRepository::evolve_step(
+        pool,
+        ClaimId::from_uuid(step),
+        "S1: measure the yield, in triplicate",
+        "supersedes",
+        Some("tighter protocol"),
+        2,
+        author,
+    )
+    .await
+    .expect("evolve_step(supersedes)")
+    .new_claim_id;
+    cascade(pool, step, head).await;
+    head
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn versions_after_an_evolved_public_step_keep_their_records(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "ver-evolved").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    executed_by_a_workflow(&pool, step).await;
+    let evolved = evolve(&pool, author, step).await;
+
+    let second = restate(&pool, author, group, evolved).await;
+    let third = assert_an_unmarked_version_keeps_its_records(&pool, author, group, second).await;
+    assert_an_unmarked_version_keeps_its_records(&pool, author, group, third).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn versions_after_a_step_known_by_its_lineage_keep_their_records(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "ver-lineage").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    sqlx::query("UPDATE claims SET step_lineage_id = gen_random_uuid() WHERE id = $1")
+        .bind(step)
+        .execute(&pool)
+        .await
+        .expect("give the step a lineage");
+
+    let second = restate(&pool, author, group, step).await;
+    assert_an_unmarked_version_keeps_its_records(&pool, author, group, second).await;
+}
+
+/// The second supersede of a non-public step, whose `executes` edge stays on
+/// the first version.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_second_version_of_a_non_public_step_keeps_its_records(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "ver-group-2").await;
+    let step = fixture::seed_group_claim(&pool, author, group, "S1: measure the yield").await;
+    executed_by_a_workflow(&pool, step).await;
+
+    let second = restate(&pool, author, group, step).await;
+    assert_an_unmarked_version_keeps_its_records(&pool, author, group, second).await;
+}
+
+/// The third supersede, with no earlier replacement of a version that held
+/// records: the walk reaches the first version over two retirements.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_third_version_of_a_non_public_step_keeps_its_records(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "ver-group-3").await;
+    let step = fixture::seed_group_claim(&pool, author, group, "S1: measure the yield").await;
+    executed_by_a_workflow(&pool, step).await;
+
+    let second = supersede_act(&pool, author, group, step).await;
+    let third = supersede_act(&pool, author, group, second).await;
+    assert_an_unmarked_version_keeps_its_records(&pool, author, group, third).await;
+}
+
+/// Two deferred cascades of one public step, replayed oldest first: the first
+/// takes the `executes` edge to the head before the second classifies the
+/// version between them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_version_replayed_after_the_first_one_keeps_its_records(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "ver-replay").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    let workflow = executed_by_a_workflow(&pool, step).await;
+    let second = supersede_act(&pool, author, group, step).await;
+    let s = seed_step_records(&pool, author, group, second).await;
+    let before = ends(&pool, &s.records).await;
+    let head = supersede_act(&pool, author, group, second).await;
+
+    let (_scoped, bv) = fixture::bypass(&pool).await;
+    let v = &bv;
+    for (old, new) in [(step, second), (second, head), (second, head)] {
+        fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+            ClaimRepository::migrate_superseded_edges_to_head_conn(&mut conn, v, old, new)
+                .await
+                .expect("the replay's edge migration onto the head");
+            (conn, ())
+        })
+        .await;
+    }
+    let executes: Uuid = sqlx::query_scalar("SELECT target_id FROM edges WHERE source_id = $1")
+        .bind(workflow)
+        .fetch_one(&pool)
+        .await
+        .expect("the executes edge");
+    assert_eq!(executes, head, "fixture: the first replay moved it");
+    assert_eq!(
+        ends(&pool, &[s.control]).await,
+        vec![(s.supporter, head)],
+        "the control supports followed the head: the replay ran"
+    );
+    assert_records_stay(&before, &ends(&pool, &s.records).await, second);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ordinary_claim_restated_twice_hands_its_records_on(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "ver-ordinary").await;
+    let first = claim_of(&pool, author, group, "the yield rises with heat").await;
+    let second = restate(&pool, author, group, first).await;
+    let s = seed_step_records(&pool, author, group, second).await;
+    let third = restate(&pool, author, group, second).await;
+    assert_records_moved(&pool, &s, second, third, "the second restatement").await;
+}
+
+/// Only an earlier VERSION makes a claim a step's: a step marked a duplicate of
+/// an ordinary claim is another claim, and its canonical stays an ordinary one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ordinary_canonical_of_a_step_hands_its_records_on(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "ver-canonical").await;
+    let step = claim_of(&pool, author, group, "S1: measure the yield").await;
+    sqlx::query("UPDATE claims SET step_lineage_id = $1 WHERE id = $1")
+        .bind(step)
+        .execute(&pool)
+        .await
+        .expect("mark the step by its lineage");
+    let canonical = claim_of(&pool, author, group, "the yield rises with heat").await;
+    ClaimRepository::mark_duplicate_with_repair(
+        &pool,
+        ClaimId::from_uuid(step),
+        ClaimId::from_uuid(canonical),
+    )
+    .await
+    .expect("mark_duplicate");
+    assert!(
+        marked_a_step(&pool, step).await && !marked_a_step(&pool, canonical).await,
+        "fixture: the duplicate is a step and its canonical is not"
+    );
+
+    let s = seed_step_records(&pool, author, group, canonical).await;
+    let next = restate(&pool, author, group, canonical).await;
+    assert_records_moved(&pool, &s, canonical, next, "the restatement").await;
+}
+
+/// Retirement records that form a cycle end the walk; they do not hang the
+/// cascade. No act writes one, so the test does by hand.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_cycle_of_retirement_records_ends_the_walk(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "ver-cycle").await;
+    let first = claim_of(&pool, author, group, "the yield rises with heat").await;
+    let second = restate(&pool, author, group, first).await;
+    let s = seed_step_records(&pool, author, group, second).await;
+    let third = supersede_act(&pool, author, group, second).await;
+    sqlx::query("UPDATE claims SET retired_into = $2 WHERE id = $1")
+        .bind(second)
+        .bind(first)
+        .execute(&pool)
+        .await
+        .expect("close the cycle first -> second -> first");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        cascade(&pool, second, third),
+    )
+    .await
+    .expect("the cascade ends on a cycle");
+    assert_records_moved(&pool, &s, second, third, "the cascade").await;
 }
