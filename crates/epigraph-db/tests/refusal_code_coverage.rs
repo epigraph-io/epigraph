@@ -246,6 +246,15 @@ const REDACTED: &[(&[&str], &str)] = &[
          blocks, not functions)",
     ),
     (
+        &[
+            "RUN01", "RUN02", "RUN03", "RUN04", "RUN05", "RUN06", "RUN07", "RUN08",
+        ],
+        "494's experiments stamp and the guards of a run and its recorded revisions. \
+         `routes/runs.rs` reads the parent and the group through the viewer first, and \
+         `repos/run.rs` writes a revision and its ledger row together, so only another writer \
+         reaches them",
+    ),
+    (
         &["FA01", "FA02", "FA03", "FA04", "FA05", "FA06", "FA07", "FA08", "FA09"],
         "the foreign aggregate, belief cache, claim frame and dedup BBA-move guards \
          (FA06 is a DETAIL), and the belief cache's open-world mass range check (FA09, \

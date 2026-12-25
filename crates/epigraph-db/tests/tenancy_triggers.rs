@@ -1060,17 +1060,21 @@ async fn every_tenancy_trigger_is_enabled(pool: PgPool) {
     // (`analyses_inherit_tenancy`), its follow
     // (`claims_analyses_inherit_tenancy`) and its ledger arm
     // (`analyses_provenance_log_inherit_tenancy`).
+    //
+    // 43 SINCE MIGRATION 494 (backlog 4e639884): the run's ledger arm
+    // (`experiments_provenance_log_inherit_tenancy`).
     assert_eq!(
-        armed, 42,
-        "expected 42 tenancy triggers (3 named + 17 claim-derived inheritors + \
+        armed, 43,
+        "expected 43 tenancy triggers (3 named + 17 claim-derived inheritors + \
          migration 240's three workflow→run inheritors + migration 363's two \
          workflow→report inheritors + migration 368's workflow→edge re-meet + \
          migration 421's ledger stamp and its six record→ledger arms + \
          migration 426's two experiment stamps and two parent→row follows + \
          migration 449's evidence-vector stamp and follow + \
-         migration 472's analysis stamp, follow and ledger arm); \
+         migration 472's analysis stamp, follow and ledger arm + \
+         migration 494's run ledger arm); \
          found {armed}. A changed count means arm (c)'s table set moved, or a \
-         240, 363, 368, 421, 426, 449 or 472 trigger is gone."
+         240, 363, 368, 421, 426, 449, 472 or 494 trigger is gone."
     );
 }
 

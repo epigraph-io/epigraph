@@ -943,6 +943,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 430 undo applies next");
+    // 494 re-states 426's stamp, 472's record oracle and 475's principal rule,
+    // so its undo runs before theirs.
+    let undo_494 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/494-undo.sql"),
+    )
+    .expect("494-undo.sql");
+    sqlx::raw_sql(&undo_494)
+        .execute(&pool)
+        .await
+        .expect("the 494 undo applies at head");
     // 475 re-states 406's and 368's edge followers, and its triggers name columns
     // that 405's undo drops, so its undo runs before theirs and 470's.
     let undo_475 = std::fs::read_to_string(

@@ -7894,6 +7894,29 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **494**: `run_columns` (backlog 4e639884, the columns that need no plan pin). An `experiments` row
+  can describe a run: `kind`, `parent_run_id`, `conditions`, `operator_agent_ids`,
+  `controller_agent_id`, `outcome`, `outcome_details`, an `idempotency_key` unique per owner group,
+  and the current `revision` with its hash and signature. `hypothesis_id` may be NULL: such a run is
+  gated on its OWN `owner_group_id` / `visibility`, which its writer must state (RUN01, 23502); one
+  with a hypothesis carries its claim's pair as before. NEW `epigraph_run_guard()` (BEFORE INSERT OR
+  UPDATE): a parent the session does not read is a missing one (RUN02, 23503), one it may not write
+  is RUN03 (42501), kind, parent and key never change (RUN04, 42501), and the recorded columns change
+  only with the next revision (RUN05 and RUN06, 55000); a run that moves to a group already using its
+  key loses the key. Each revision is one `provenance_log` row (record type `experiment`, action
+  `revise`) holding the whole record: NEW `epigraph_run_revision_guard()` admits only the record of
+  the current revision (RUN07, 55000), and NEW `epigraph_run_revision_recorded()`, at COMMIT, refuses
+  a revision without one (RUN08, 55000). `epigraph_experiment_inherit_tenancy` (426's body),
+  `epigraph_provenance_record_tenancy` (472's) and `epigraph_agent_principal_reason` (475's), all
+  md5-guarded, gain the run arms; `experiments_provenance_log_inherit_tenancy` has the ledger rows
+  follow the run (457's function). No row is changed: existing rows read `experiment` at revision 0.
+  Registered in `state.rs` (the marker-gated `TENANCY_TRIGGERS_494` boot check) and the operator
+  CLI's `tables::RunsFollow` census. Pinned by `epigraph-db/tests/run_columns_494.rs` and
+  `epigraph-api/tests/runs_app_role.rs`. **Deploy order:** before the binary that reads the columns.
+  Undo: `docs/runbooks/494-undo.sql` (roll the binary back FIRST), before 475's, 472's, 457's, 426's
+  and 421's; it refuses (55000) while a run without a hypothesis exists. **Validated on throwaway
+  databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

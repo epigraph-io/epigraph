@@ -232,6 +232,10 @@ pub use repos::{ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WI
 pub use repos::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use repos::{CountersignDecision, CountersignRepository, CountersignedRow};
 pub use repos::{
+    CreatedRun, NewRun, RevisedRun, RunFields, RunRecording, RunRepository, RunRevision, RunRow,
+    RUN_KINDS,
+};
+pub use repos::{
     DelegationLive, RunTokens, SignerAgentType, KEY_KIND_SEED_DERIVED, RUN_TOKENS_ENV,
 };
 pub use repos::{

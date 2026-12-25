@@ -9,7 +9,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, FromRow)]
 pub struct ExperimentRow {
     pub id: Uuid,
-    pub hypothesis_id: Uuid,
+    /// `None` for a run without a hypothesis (migration 494).
+    pub hypothesis_id: Option<Uuid>,
     pub created_by: Uuid,
     pub method_ids: Option<Vec<Uuid>>,
     pub protocol: Option<String>,
@@ -106,7 +107,9 @@ impl ExperimentRepository {
 
     /// The hypothesis an experiment tests, read through `viewer`: its id and
     /// the group that owns it (`claims.owner_group_id`), the two facts the
-    /// experiment routes' hypothesis gate decides on.
+    /// experiment routes' hypothesis gate decides on. A run without a
+    /// hypothesis (migration 494) answers no id and its OWN owner group, and
+    /// its own pair is what the predicate filters.
     ///
     /// What an experiment belongs to is its hypothesis claim, so the claim is
     /// the row the viewer's predicate filters. (Since migration 426 the
@@ -130,21 +133,23 @@ impl ExperimentRepository {
         viewer: &crate::visibility::Viewer,
         experiment_id: Uuid,
         result_id: Option<Uuid>,
-    ) -> Result<Option<(Uuid, Uuid)>, DbError> {
+    ) -> Result<Option<(Option<Uuid>, Uuid)>, DbError> {
         let sql = viewer.splice(
             r#"
-            SELECT e.hypothesis_id, c.owner_group_id
+            SELECT e.hypothesis_id, COALESCE(c.owner_group_id, e.owner_group_id)
             FROM experiments e
-            JOIN claims c ON c.id = e.hypothesis_id
+            LEFT JOIN claims c ON c.id = e.hypothesis_id
+                               /* {VISIBILITY:c} */
             WHERE e.id = $1
               AND ($2::uuid IS NULL OR EXISTS (
                     SELECT 1 FROM experiment_results r
                      WHERE r.id = $2 AND r.experiment_id = e.id))
-              /* {VISIBILITY:c} */
+              AND (e.hypothesis_id IS NULL OR c.id IS NOT NULL)
+              /* {VISIBILITY:e} */
             "#,
             3,
         );
-        let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql)
+        let mut q = sqlx::query_as::<_, (Option<Uuid>, Uuid)>(&sql)
             .bind(experiment_id)
             .bind(result_id);
         if let Some(g) = viewer.group_bind() {
