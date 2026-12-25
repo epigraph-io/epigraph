@@ -843,9 +843,11 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // transaction (`WriteRecord`, backlogs 8fcc36a0, 49efaec1).
     (
         "edges.rs",
-        "create_edge",
+        "create_edge_core",
         &[
             "AgentRepository::speaks_for",
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
             "EdgeRepository::create_if_not_exists_signed_conn",
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_symmetric_if_absent_row_signed_conn",
@@ -1729,6 +1731,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "create_claim_core",
         &[
             "AgentRepository::get_by_id",
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
             "ClaimRepository::create_strict_signed",
             "ClaimRepository::lock_content_hash_agent",
             "ClaimRepository::resolve_write_decl",

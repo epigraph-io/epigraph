@@ -750,9 +750,90 @@ pub async fn create_claim(
         &viewer,
         auth_ctx.as_ref().map(|axum::Extension(a)| a),
         request,
+        false,
     )
     .await
     .map(Json)
+}
+
+/// `POST /api/v1/candidates/claims`: a claim stored for review.
+#[cfg(feature = "db")]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StageCandidateClaimRequest {
+    pub content: String,
+    /// The author; the caller when omitted.
+    #[serde(default)]
+    pub agent_id: Option<Uuid>,
+    #[serde(default)]
+    pub initial_truth: Option<f64>,
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub properties: Option<serde_json::Value>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// `team` (the default), `private` or `public`, as for a live claim.
+    #[serde(default)]
+    pub visibility: Option<String>,
+    /// The team, when `visibility` is `team`.
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
+}
+
+/// A staged claim.
+#[cfg(feature = "db")]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct StageCandidateClaimResponse {
+    #[serde(flatten)]
+    pub claim: ClaimResponse,
+    /// `candidate`.
+    pub candidate_state: &'static str,
+}
+
+/// Store a claim for review (migration 417, backlog d24e7189):
+/// [`create_claim`]'s write, except that the claim is a candidate. The edges
+/// out of it move no belief until a writer of its owning group commits it
+/// (`POST /api/v1/candidates/claims/decide`). Its authorship edge is not a
+/// candidate.
+///
+/// # Errors
+/// As [`create_claim`]; 409 when the author already has a claim with this
+/// text, in any candidate state, with nothing written.
+#[cfg(feature = "db")]
+pub async fn stage_candidate_claim(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    Json(body): Json<StageCandidateClaimRequest>,
+) -> Result<Json<StageCandidateClaimResponse>, ApiError> {
+    let auth = auth_ctx.as_ref().map(|axum::Extension(a)| a);
+    let Some(agent_id) = body.agent_id.or(auth.and_then(|a| a.agent_id)) else {
+        return Err(ApiError::Unauthorized {
+            reason: "authentication required to stage a claim".to_string(),
+        });
+    };
+    let request = CreateClaimRequest {
+        content: body.content,
+        agent_id,
+        trace_id: None,
+        initial_truth: body.initial_truth,
+        content_hash: None,
+        properties: body.properties,
+        evidence_id: None,
+        privacy_tier: None,
+        group_id: body.group_id,
+        encrypted_content: None,
+        encryption_epoch: None,
+        labels: body.labels,
+        if_not_exists: false,
+        derived_from: None,
+        visibility: body.visibility,
+    };
+    let claim = create_claim_core(&state, &viewer, auth, request, true).await?;
+    Ok(Json(StageCandidateClaimResponse {
+        claim,
+        candidate_state: "candidate",
+    }))
 }
 
 /// The body of `POST /api/v1/claims`. Opens and commits its own transaction.
@@ -760,12 +841,17 @@ pub async fn create_claim(
 /// It runs no novelty gate and no calibrated truth seeding; see
 /// [`create_claim`]'s "Transport contract" (backlog 9cd904df). Do not add
 /// either one here without changing that documented contract.
+///
+/// `staged` stores the claim as a candidate ([`stage_candidate_claim`], which
+/// never asks for `if_not_exists`): only the claim row, not the edges this
+/// writes beside it.
 #[cfg(feature = "db")]
 pub(crate) async fn create_claim_core(
     state: &AppState,
     viewer: &epigraph_db::visibility::Viewer,
     auth_ctx: Option<&crate::middleware::bearer::AuthContext>,
     request: CreateClaimRequest,
+    staged: bool,
 ) -> Result<ClaimResponse, ApiError> {
     // Bind the caller FIRST, then check its scope unconditionally.
     //
@@ -1106,8 +1192,16 @@ pub(crate) async fn create_claim_core(
         {
             return Err(dup_conflict());
         }
+        if staged {
+            epigraph_db::CandidateStateRepository::arm_candidate_writes(&mut tx).await?;
+        }
         match ClaimRepository::create_strict_signed(&mut tx, &claim, decl, attest_signer_id).await {
-            Ok(c) => (c, true),
+            Ok(c) => {
+                if staged {
+                    epigraph_db::CandidateStateRepository::disarm_candidate_writes(&mut tx).await?;
+                }
+                (c, true)
+            }
             // Belt-and-suspenders: if a unique constraint on the pair is ever
             // restored and a writer that bypassed the lock wins between the
             // check above and this INSERT, still surface 409 rather than a

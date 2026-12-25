@@ -45,6 +45,8 @@ pub mod audit;
 #[cfg(feature = "db")]
 pub mod bba_retract;
 pub mod belief;
+#[cfg(feature = "db")]
+pub mod candidates;
 pub mod challenge;
 #[cfg(feature = "db")]
 pub mod claim_context;
@@ -1004,6 +1006,25 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/match_candidates/:id/decide",
             post(cross_source::decide_candidate),
+        )
+        // The review queue of candidate claims and edges (migration 417,
+        // backlog d24e7189): list, decide in bulk, and stage one.
+        .route("/api/v1/candidates", get(candidates::list_queue))
+        .route(
+            "/api/v1/candidates/claims/decide",
+            post(candidates::decide_claims),
+        )
+        .route(
+            "/api/v1/candidates/edges/decide",
+            post(candidates::decide_edges),
+        )
+        .route(
+            "/api/v1/candidates/claims",
+            post(claims::stage_candidate_claim),
+        )
+        .route(
+            "/api/v1/candidates/edges",
+            post(edges::stage_candidate_edge),
         );
 
     // ------------------------------------------------------------------

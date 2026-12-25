@@ -1,0 +1,488 @@
+//! The review queue over HTTP (migration 417, backlog d24e7189), through the
+//! real router with every pool on the application role: a member of a team
+//! stages a claim and a link, another writer of the team commits them, and
+//! only then does a belief move.
+#![cfg(feature = "db")]
+
+#[allow(dead_code)]
+mod common;
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_db::{ScopedPool, SessionGucMode};
+use reqwest::Method;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::net::SocketAddr;
+use uuid::Uuid;
+
+const ALL: &[&str] = &["claims:read", "claims:write", "edges:write"];
+
+/// (belief, plausibility, betp).
+type Cache = (Option<f64>, Option<f64>, Option<f64>);
+
+struct World {
+    addr: SocketAddr,
+    team: Uuid,
+    /// Writes for the team; stages.
+    author: Uuid,
+    /// Writes for the team; reviews.
+    colleague: Uuid,
+    /// Reads the team's rows only.
+    reader: Uuid,
+    outsider: Uuid,
+}
+
+async fn team(pool: &PgPool) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO groups (id, display_name, did_key, public_key, kind) \
+         VALUES ($1, 'review-team', 'did:epigraph:test-team:' || $1::text, $2, 'team')",
+    )
+    .bind(id)
+    .bind(id.as_bytes().repeat(2))
+    .execute(pool)
+    .await
+    .expect("seed team");
+    id
+}
+
+async fn world(pool: &PgPool) -> World {
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+    let app = epigraph_api::routes::create_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service()).await });
+
+    let (author, _) = fixture::seed_agent_with_group(pool, "review-author").await;
+    let (colleague, _) = fixture::seed_agent_with_group(pool, "review-colleague").await;
+    let (reader, _) = fixture::seed_agent_with_group(pool, "review-reader").await;
+    let (outsider, _) = fixture::seed_agent_with_group(pool, "review-outsider").await;
+    let team = team(pool).await;
+    for (agent, role) in [
+        (author, "writer"),
+        (colleague, "writer"),
+        (reader, "reader"),
+    ] {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, $3)",
+        )
+        .bind(team)
+        .bind(agent)
+        .bind(role)
+        .execute(pool)
+        .await
+        .expect("seed membership");
+    }
+    World {
+        addr,
+        team,
+        author,
+        colleague,
+        reader,
+        outsider,
+    }
+}
+
+impl World {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        agent: Uuid,
+        scopes: &[&str],
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut request = reqwest::Client::new()
+            .request(method, format!("http://{}{path}", self.addr))
+            .bearer_auth(common::mint_token_with_agent(scopes, agent));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("request");
+        let status = response.status().as_u16();
+        let text = response.text().await.expect("body");
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+
+    async fn post(&self, path: &str, agent: Uuid, body: Value) -> (u16, Value) {
+        self.call(Method::POST, path, agent, ALL, Some(body)).await
+    }
+
+    /// A team claim: live, or staged for review.
+    async fn claim(&self, text: &str, staged: bool) -> Uuid {
+        let path = if staged {
+            "/api/v1/candidates/claims"
+        } else {
+            "/api/v1/claims"
+        };
+        let body = json!({
+            "content": text, "agent_id": self.author, "visibility": "team", "group_id": self.team,
+        });
+        let (status, out) = self.post(path, self.author, body).await;
+        assert_eq!(status, 200, "{path}: {out}");
+        assert_eq!(out["owner_group_id"], json!(self.team), "{out}");
+        assert_eq!(
+            out["candidate_state"],
+            if staged {
+                json!("candidate")
+            } else {
+                Value::Null
+            }
+        );
+        id(&out)
+    }
+
+    /// `source` supports `target`: live, or staged for review.
+    async fn link(&self, source: Uuid, target: Uuid, staged: bool) -> Uuid {
+        let (path, body) = if staged {
+            (
+                "/api/v1/candidates/edges",
+                json!({"source_id": source, "target_id": target, "relationship": "supports"}),
+            )
+        } else {
+            (
+                "/api/v1/edges",
+                json!({
+                    "source_id": source, "source_type": "claim",
+                    "target_id": target, "target_type": "claim", "relationship": "supports",
+                }),
+            )
+        };
+        let (status, out) = self.post(path, self.author, body).await;
+        assert_eq!(status, 201, "{path}: {out}");
+        id(&out)
+    }
+
+    /// `(id, can_decide)` of every candidate `agent` lists, read in pages of
+    /// `limit`.
+    async fn queue(&self, agent: Uuid, limit: usize) -> Vec<(Uuid, bool)> {
+        let mut seen = Vec::new();
+        let mut after = String::new();
+        loop {
+            let path = format!("/api/v1/candidates?limit={limit}{after}");
+            let (status, out) = self
+                .call(Method::GET, &path, agent, &["claims:read"], None)
+                .await;
+            assert_eq!(status, 200, "{out}");
+            let page = out["items"].as_array().expect("items");
+            assert!(page.len() <= limit);
+            seen.extend(
+                page.iter()
+                    .map(|r| (id(r), r["can_decide"].as_bool().expect("can_decide"))),
+            );
+            match out["next_cursor"].as_str() {
+                Some(next) => after = format!("&after={next}"),
+                None => return seen,
+            }
+        }
+    }
+
+    async fn decide(&self, kind: &str, agent: Uuid, decision: &str, ids: &[Uuid]) -> Value {
+        let (status, out) = self
+            .post(
+                &format!("/api/v1/candidates/{kind}/decide"),
+                agent,
+                json!({"ids": ids, "decision": decision, "reason": "reviewed"}),
+            )
+            .await;
+        assert_eq!(status, 200, "{out}");
+        out
+    }
+}
+
+fn id(row: &Value) -> Uuid {
+    row["id"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("no id in {row}"))
+}
+
+/// Give a claim the interval a source needs to move its targets.
+async fn believe(pool: &PgPool, claim: Uuid) {
+    sqlx::query("UPDATE claims SET belief = 0.7, plausibility = 0.9 WHERE id = $1")
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("plant the interval");
+}
+
+async fn cache(pool: &PgPool, claim: Uuid) -> Cache {
+    sqlx::query_as("SELECT belief, plausibility, pignistic_prob FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("read the cache")
+}
+
+/// `(state, reason, decided_by)` of a claim or edge.
+async fn state(pool: &PgPool, table: &str, id: Uuid) -> (String, Option<String>, Option<Uuid>) {
+    sqlx::query_as(&format!(
+        "SELECT candidate_state::text, candidate_reason, candidate_decided_by \
+           FROM {table} WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("read the state")
+}
+
+async fn count(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_staged_claim_and_link_move_belief_only_once_another_writer_commits_both(pool: PgPool) {
+    let w = world(&pool).await;
+    let target = w.claim("the pump failed at noon", false).await;
+    let source = w.claim("the pressure log drops at noon", true).await;
+    believe(&pool, source).await;
+    let edge = w.link(source, target, true).await;
+
+    // The queue holds the two rows and not the claim's authorship edge.
+    let (authored,): (String,) = sqlx::query_as(
+        "SELECT candidate_state::text FROM edges \
+          WHERE target_id = $1 AND source_type = 'agent' AND relationship = 'AUTHORED'",
+    )
+    .bind(source)
+    .fetch_one(&pool)
+    .await
+    .expect("the staged claim's authorship edge");
+    assert_eq!(authored, "committed");
+    assert_eq!(
+        w.queue(w.colleague, 1).await,
+        vec![(source, true), (edge, true)]
+    );
+    assert_eq!(
+        w.queue(w.reader, 50).await,
+        vec![(source, false), (edge, false)],
+        "a reader sees the queue and decides none of it"
+    );
+    assert!(w.queue(w.outsider, 50).await.is_empty());
+
+    // Neither a reader nor an outsider decides, and neither is told why.
+    for agent in [w.reader, w.outsider] {
+        for (kind, id) in [("claims", source), ("edges", edge)] {
+            let out = w.decide(kind, agent, "commit", &[id]).await;
+            assert_eq!(out["decided"], json!([]), "{out}");
+            assert_eq!(out["not_decided"], json!([id]), "{out}");
+        }
+    }
+    assert_eq!(state(&pool, "claims", source).await.0, "candidate");
+    assert_eq!(state(&pool, "edges", edge).await.0, "candidate");
+
+    // The edge first: its source still waits, so nothing moves.
+    let absent = Uuid::new_v4();
+    let out = w
+        .decide("edges", w.colleague, "commit", &[edge, absent, edge])
+        .await;
+    assert_eq!(out["decided"], json!([edge]));
+    assert_eq!(out["not_decided"], json!([absent]));
+    assert_eq!(out["wired_edges"], json!([]));
+    assert_eq!(cache(&pool, target).await, (None, None, None));
+
+    // The claim: now its edge has its evidence.
+    let out = w.decide("claims", w.colleague, "commit", &[source]).await;
+    assert_eq!(out["decided"], json!([source]));
+    assert_eq!(out["wired_edges"], json!([edge]));
+    assert_eq!(out["refolded_targets"], json!([target]));
+    assert_eq!(
+        state(&pool, "claims", source).await,
+        (
+            "committed".into(),
+            Some("reviewed".into()),
+            Some(w.colleague)
+        )
+    );
+
+    // The same pair written live ends at the same belief.
+    let live_target = w.claim("the pump failed at noon, twin", false).await;
+    let live_source = w.claim("the pressure log drops at noon, twin", false).await;
+    believe(&pool, live_source).await;
+    w.link(live_source, live_target, false).await;
+    let live = cache(&pool, live_target).await;
+    assert!(live.0.is_some(), "PREMISE: the live link moves its target");
+    assert_eq!(cache(&pool, target).await, live);
+    assert!(w.queue(w.author, 50).await.is_empty());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rejected_link_keeps_its_reason_and_stays_out_of_belief(pool: PgPool) {
+    let w = world(&pool).await;
+    let target = w.claim("the valve was open", false).await;
+    let source = w.claim("the valve sensor read open", false).await;
+    believe(&pool, source).await;
+    let edge = w.link(source, target, true).await;
+
+    let out = w.decide("edges", w.colleague, "reject", &[edge]).await;
+    assert_eq!(out["decided"], json!([edge]));
+    assert_eq!(
+        state(&pool, "edges", edge).await,
+        (
+            "rejected".into(),
+            Some("reviewed".into()),
+            Some(w.colleague)
+        )
+    );
+    // Final: a later commit does not take it.
+    let out = w.decide("edges", w.colleague, "commit", &[edge]).await;
+    assert_eq!(out["not_decided"], json!([edge]));
+    assert_eq!(cache(&pool, target).await, (None, None, None));
+}
+
+/// One target's refold fails, so the whole batch is undone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_that_fails_midway_decides_nothing(pool: PgPool) {
+    let w = world(&pool).await;
+    let source = w.claim("the boiler tripped", false).await;
+    believe(&pool, source).await;
+    let mut edges = Vec::new();
+    for text in ["the hall went cold", "the alarm rang"] {
+        let target = w.claim(text, false).await;
+        edges.push((w.link(source, target, true).await, target));
+    }
+    // The refold that writes this claim's belief is refused.
+    let poisoned = edges[0].1;
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION refuse_belief() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \
+         CREATE TRIGGER refuse_belief BEFORE UPDATE OF belief ON claims FOR EACH ROW \
+           WHEN (NEW.id = '{poisoned}') EXECUTE FUNCTION refuse_belief();"
+    ))
+    .execute(&pool)
+    .await
+    .expect("install the refusal");
+
+    let ids: Vec<Uuid> = edges.iter().map(|(e, _)| *e).collect();
+    let (status, out) = w
+        .post(
+            "/api/v1/candidates/edges/decide",
+            w.colleague,
+            json!({"ids": ids, "decision": "commit"}),
+        )
+        .await;
+    assert_eq!(status, 500, "{out}");
+    for (edge, target) in &edges {
+        assert_eq!(state(&pool, "edges", *edge).await.0, "candidate");
+        assert_eq!(cache(&pool, *target).await, (None, None, None));
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_malformed_review_request_is_refused_and_writes_nothing(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = w.claim("the door was shut", false).await;
+    let b = w.claim("the door was locked", false).await;
+    let live = w.link(a, b, false).await;
+    let before = (count(&pool, "claims").await, count(&pool, "edges").await);
+
+    let too_many: Vec<Uuid> = (0..501).map(|_| Uuid::new_v4()).collect();
+    for (body, field) in [
+        (json!({"ids": [], "decision": "commit"}), "ids"),
+        (json!({"ids": too_many, "decision": "commit"}), "ids"),
+        (json!({"ids": [a], "decision": "approve"}), "decision"),
+        (json!({"ids": [a], "decision": "reject"}), "reason"),
+        (
+            json!({"ids": [a], "decision": "commit", "reason": "  "}),
+            "reason",
+        ),
+        (
+            json!({"ids": [a], "decision": "commit", "reason": "x".repeat(2001)}),
+            "reason",
+        ),
+    ] {
+        for kind in ["claims", "edges"] {
+            let path = format!("/api/v1/candidates/{kind}/decide");
+            let (status, out) = w.post(&path, w.author, body.clone()).await;
+            assert_eq!(status, 400, "{out}");
+            assert!(out.to_string().contains(field), "{field}: {out}");
+        }
+    }
+    for query in ["kind=paper", "after=yesterday"] {
+        let path = format!("/api/v1/candidates?{query}");
+        let (status, out) = w.call(Method::GET, &path, w.author, ALL, None).await;
+        assert_eq!(status, 400, "{query}: {out}");
+    }
+
+    // A structural link acts as soon as it exists, so it cannot wait.
+    let (status, out) = w
+        .post(
+            "/api/v1/candidates/edges",
+            w.author,
+            json!({"source_id": b, "target_id": a, "relationship": "decomposes_to"}),
+        )
+        .await;
+    assert_eq!(status, 400, "{out}");
+    // Staging never touches a claim or a link that is already there.
+    let (status, out) = w
+        .post(
+            "/api/v1/candidates/edges",
+            w.author,
+            json!({"source_id": a, "target_id": b, "relationship": "supports"}),
+        )
+        .await;
+    assert_eq!(status, 409, "{out}");
+    let (status, out) = w
+        .post(
+            "/api/v1/candidates/claims",
+            w.author,
+            json!({"content": "the door was shut", "visibility": "team", "group_id": w.team}),
+        )
+        .await;
+    assert_eq!(status, 409, "{out}");
+
+    assert_eq!(state(&pool, "edges", live).await.0, "committed");
+    assert_eq!(state(&pool, "claims", a).await.0, "committed");
+    assert_eq!(
+        before,
+        (count(&pool, "claims").await, count(&pool, "edges").await)
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_route_asks_for_its_own_scope(pool: PgPool) {
+    let w = world(&pool).await;
+    let id = Uuid::new_v4();
+    let decide = json!({"ids": [id], "decision": "commit"});
+    let link = json!({"source_id": id, "target_id": w.team, "relationship": "supports"});
+    let without_edges = &["claims:read", "claims:write"][..];
+    let without_claims = &["claims:read", "edges:write"][..];
+    for (method, path, scopes, body) in [
+        (Method::GET, "", &["claims:write", "edges:write"][..], None),
+        (
+            Method::POST,
+            "/claims/decide",
+            without_claims,
+            Some(decide.clone()),
+        ),
+        (Method::POST, "/edges/decide", without_edges, Some(decide)),
+        (
+            Method::POST,
+            "/claims",
+            without_claims,
+            Some(json!({"content": "x"})),
+        ),
+        (Method::POST, "/edges", without_edges, Some(link)),
+    ] {
+        let path = format!("/api/v1/candidates{path}");
+        let (status, out) = w.call(method, &path, w.author, scopes, body).await;
+        assert_eq!(status, 403, "{path}: {out}");
+    }
+}
