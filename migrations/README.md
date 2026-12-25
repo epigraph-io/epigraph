@@ -7893,6 +7893,19 @@ the commit that closes it. No block is open.
   (section 0 has the definitions; it then takes no lock on those tables), or run it at a quiet moment.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
+- **478**: `objects_an_older_table_can_lack`. A ledger row says that a version was recorded, not that each
+  of its objects exists: a database whose tables are older than 001 can lack some that current code
+  reads. The file guarantees three. `edges.prov_type` (varchar(100), nullable), which a supersession and
+  `epigraph-operator retire-repeated-edges` compare. `epigraph_agent_principal_reason` (475) answers
+  whatever columns `source_artifacts` has: one without `agent_id` names no agent, and every other error
+  is still raised. 475's body is edited in place, that one arm only; a body without the arm is refused
+  (55000, nothing changed). `evidence_signature_requires_signer`, added NOT VALID where it is missing:
+  new and changed rows are checked, old rows are not read. On a database built from 001 only the
+  function changes. No row is changed. A later migration that re-states the function starts from the
+  body this one leaves (`md5(prosrc)` `f71658877ca57507c79c9f4e53cb898a`). Pinned by
+  `epigraph-db/tests/older_tables_478.rs` and `epigraph-cli/tests/older_tables_verbs.rs`.
+  **Deploy order:** BEFORE a binary that compares `edges.prov_type`. Undo: `docs/runbooks/478-undo.sql`
+  (leaves the column). **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 
