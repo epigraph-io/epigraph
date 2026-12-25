@@ -868,6 +868,7 @@ not to the API.
 | `EPIGRAPH_LOCAL_EMBEDDING_WEIGHTS` | `embed_backfill --space` (`--local-embedding-weights`) | The path of the weights file that server loaded. Its SHA-256 must be the space's `weights_hash`, or the run stops. |
 | `EPIGRAPH_GROUP_BASE_KEY` | `epigraph-privatize`: `seal` and `unseal` (the `--base-key-hex` flag's variable; for `seal` it conflicts with `--base-key-file`), `reseal` (`--new-base-key-hex`; conflicts with `--new-base-key-file`) | A group base key with the epoch it belongs to, `EPOCH=HEX` (64 hex characters): the key the content is sealed under, and for `reseal` the key to re-seal under. `unseal` takes several, separated by commas. The server never holds it, so every one of them stops without it or the file. A value without its epoch is refused. The `-hex` flags are deprecated on the command line, where they print a warning; the variable is not. |
 | `EPIGRAPH_GROUP_OLD_BASE_KEY` | `epigraph-privatize reseal` (`--old-base-key-hex`) | The base keys the content is sealed under now, before the rotations `reseal` moves it off: `EPOCH=HEX`, several separated by commas. Added to those `--old-base-key-file` names. |
+| `SCHEMA_DIFF_TARGET_DSN`, `SCHEMA_DIFF_REFERENCE_DSN` | `scripts/schema_diff.py` | The database to check and the one the release's migrations built from empty ([Check the schema, not only the ledger](#check-the-schema-not-only-the-ledger)). Both are required; there is no flag for either. |
 | `DECOMPOSE_FIXTURE_PATH` | `decompose_claims --provider fixture` | A JSON file of canned decompositions keyed by claim text, for a deterministic run of the write path without LLM credentials. `--provider fixture` without it is refused; every other provider ignores it. |
 | `CALIBRATION_PATH` | `scripts/run_assessment_worker.py` and `scripts/lib/tiered_enrichment.py::auto_tier` | The file whose `[conformal.quantiles]` Tier-1 routing reads; unset, the repository's `calibration.toml`. Unlike the Rust binaries, the scripts have no compiled-in copy to fall back to: a missing file or one without `[conformal.quantiles]` is an error, and the worker exits at startup (also under `--dry-run`). |
 
@@ -1000,6 +1001,35 @@ requires". A head-59 build on an empty database exits 0. The marker shows
 `binary_head`, so compare it with the newest file in `migrations/` for the
 revision you meant to deploy. Making that comparison automatic needs the
 expected head supplied from outside the binary.
+
+### Check the schema, not only the ledger
+
+`_sqlx_migrations` records that a version ran. It does not show that every
+object of that version exists as its file states it: a table that was there
+before migration 001, or a change made by hand, passes every ledger check, and
+the first statement that names a missing column then fails in production.
+`scripts/schema_diff.py` compares the catalogs themselves:
+
+1. Create an empty throwaway database and run the release's `epigraph-migrate`
+   on it. This is the reference.
+2. Set `SCHEMA_DIFF_REFERENCE_DSN` to it and `SCHEMA_DIFF_TARGET_DSN` to the
+   database to check, in the environment. Any login that can connect will do:
+   the script reads catalogs only, in a read-only transaction, and prints
+   neither DSN.
+3. Run `scripts/schema_diff.py --accepted <file>`. It prints each difference
+   that is not in the file and exits 1 if there is one, 0 if there is none, and
+   2 if nothing was compared. Treat 1 and 2 as a stop.
+
+Run it before the binaries are replaced, against a restored copy of the target
+that has the release's migrations applied, so that a missing object stops the
+deploy; and once more on the target itself after its migrations. On a target
+that still lacks migrations of the release, their objects are listed too.
+
+The accepted file holds the lines as the script prints them. The digest that
+ends a line covers both definitions, so an accepted object that changes again is
+reported again. Keep the file outside this repository, since it names the tables
+of one deployment. The script does not compare grants, owners or sequences (its
+header has the list).
 
 ### Stale binaries from a shared target directory
 
