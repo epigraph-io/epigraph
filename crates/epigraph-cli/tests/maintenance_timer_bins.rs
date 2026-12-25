@@ -189,6 +189,8 @@ async fn the_replay_refuses_the_fallback_reports_read_only_and_yields_to_its_loc
     );
     assert_eq!(summary["unwalked"], 0, "{summary}");
     assert!(summary["oldest_unwalked_age_s"].is_null(), "{summary}");
+    assert_eq!(summary["waiting"], 0, "{summary}");
+    assert!(summary["oldest_waiting_age_s"].is_null(), "{summary}");
     assert_eq!(
         count(&pool, events).await,
         before,

@@ -2487,9 +2487,11 @@ async fn judge_widened_cache(
 
 /// Whether `cache` is what folding `claim_id`'s cache-admissible BBAs on
 /// `frame_id` gives ([`preview_claim_belief_on_frame_vacating`]), in every
-/// column a fold writes (a cache may lack the two later columns,
-/// `open_world_mass` and `classification`: NULL says nothing). `false` when
-/// `viewer` cannot read the frame, or nothing admissible folds there.
+/// column a fold writes. A cache may lack the two later columns,
+/// `open_world_mass` and `classification`: NULL says nothing. Nor does the
+/// label of a vacated cache ([`VACATED_CLASSIFICATION`]): a writer that sets
+/// the numbers alone leaves it there. `false` when `viewer` cannot read the
+/// frame, or nothing admissible folds there.
 async fn is_admissible_fold(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -2517,7 +2519,9 @@ async fn is_admissible_fold(
         && same(cache.mass_on_empty, fold.conflict_k)
         && same(cache.mass_on_missing, fold.missing_mass)
         && (cache.open_world_mass.is_none() || same(cache.open_world_mass, fold.open_world_mass))
-        && (cache.classification.is_none() || cache.classification == fold.classification))
+        && (cache.classification.is_none()
+            || cache.classification.as_deref() == Some(VACATED_CLASSIFICATION)
+            || cache.classification == fold.classification))
 }
 
 /// Why the single atom-cache writer is called (SPEC §4.2, "Empty fold").

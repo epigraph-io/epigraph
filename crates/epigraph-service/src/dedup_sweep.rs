@@ -485,12 +485,13 @@ pub async fn collapse_pair(
     }
     match status.status {
         CascadeState::Applied => out.applied_event = status.audit_event_id,
-        CascadeState::Failed | CascadeState::Deferred | CascadeState::Obsolete => {
-            out.failures.push(format!(
-                "{dup} -> {survivor} (cascade): {}",
-                status.reason.unwrap_or_default()
-            ))
-        }
+        CascadeState::Failed
+        | CascadeState::Deferred
+        | CascadeState::Obsolete
+        | CascadeState::Continued => out.failures.push(format!(
+            "{dup} -> {survivor} (cascade): {}",
+            status.reason.unwrap_or_default()
+        )),
     }
     for err in report.errors {
         out.failures
