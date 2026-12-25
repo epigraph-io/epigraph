@@ -152,7 +152,6 @@ pub async fn create_challenge(
         )
         .await
         .map_err(|e| {
-            let e = epigraph_db::DbError::from(e);
             if e.is_write_authority_refusal() {
                 ApiError::from(e)
             } else {

@@ -868,3 +868,63 @@ async fn an_executes_edge_in_flight_is_gated_by_a_concurrent_evolve(pool: PgPool
     .await
     .expect("authority over both workflows");
 }
+
+/// The evolve takes the new step's `(content_hash, agent)` dedup lock before
+/// the plan and the parent, as `add_step` does (backlog 5ff7a0c9): held up on
+/// it, it holds neither row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_takes_the_dedup_lock_before_the_plan_and_the_step(pool: PgPool) {
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let (a, a_token, a_viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let (wf, step) = ingest_as(
+        &server,
+        &pool,
+        "acme-mcp-evolve-dedup-lock",
+        &a_viewer,
+        &a_token,
+    )
+    .await;
+    let content = "a revision under a held pair";
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    epigraph_db::ClaimRepository::lock_content_hash_agent(
+        &mut hold,
+        &epigraph_crypto::ContentHasher::hash(content.as_bytes()),
+        a,
+    )
+    .await
+    .expect("hold the pair");
+    let evolver = server.clone();
+    let task = tokio::spawn(async move {
+        tools::evolve_step::evolve_step(
+            &evolver,
+            &a_viewer,
+            by_id(step, content, "supersedes"),
+            Some(&a_token),
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+    });
+    let waited = evolve_waits_on_the_lineage_lock(&pool, &task).await;
+    let free: Vec<bool> = {
+        let mut free = Vec::new();
+        for (table, id) in [("workflows", wf), ("claims", step)] {
+            let row: Option<i32> = sqlx::query_scalar(&format!(
+                "SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE SKIP LOCKED"
+            ))
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .expect("probe the row's lock");
+            free.push(row.is_some());
+        }
+        free
+    };
+    hold.commit().await.expect("release the pair");
+    task.await.expect("the evolve task").expect("the evolve");
+    assert!(waited, "the evolve did not wait on the pair");
+    assert_eq!(
+        free,
+        [true, true],
+        "the evolve held the plan or the step while it waited on the pair"
+    );
+}

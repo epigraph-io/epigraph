@@ -2330,6 +2330,14 @@ pub async fn evolve_step(
     // the set re-read under the lock, admit the act and drive its records.
     let first = require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
     let plans: Vec<Uuid> = first.iter().map(|(w, _)| *w).collect();
+    // The new step's dedup lock comes before the plan locks, as in `add_step`.
+    epigraph_db::ClaimRepository::lock_content_hash_agent(
+        &mut tx,
+        &epigraph_crypto::ContentHasher::hash(req.content.as_bytes()),
+        agent,
+    )
+    .await
+    .map_err(|e| step_write_err("evolve_step: could not lock the new step's content", e))?;
     epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &plans)
         .await
         .map_err(|e| step_write_err("evolve_step: could not lock the step's plans", e))?;

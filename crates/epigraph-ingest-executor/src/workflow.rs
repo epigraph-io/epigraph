@@ -1164,6 +1164,16 @@ async fn execute_plan(
         }
     };
 
+    // ── 2b. The new claims' dedup locks ─────────────────────────────────
+    // All at once, in key order, before the workflow row and every claim row
+    // (`ClaimRepository::lock_content_hash_agent`, "Deadlocks").
+    let new_claims: Vec<(Option<Uuid>, Vec<u8>, Uuid)> = plan
+        .claims
+        .iter()
+        .map(|planned| (Some(planned.id), planned.content_hash.to_vec(), author_id))
+        .collect();
+    ClaimRepository::lock_new_claims(&mut *conn, &new_claims).await?;
+
     // ── 3. Insert workflow row (idempotent) ──────────────────────────────
     // The parent is resolved in ONE place, shared with the authority check
     // (`WorkflowRepository::ingest_anchors`): the named parent at

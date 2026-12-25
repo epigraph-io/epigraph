@@ -104,7 +104,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // The ingest walk on the author-stamped transaction:
     // * write: `create_seed_derived_conn`, `create_with_id_if_absent_conn`,
-    //   the three edge inserts, `insert_root`, `revive_deprecation_retired`,
+    //   `lock_new_claims` (their dedup locks), the three edge inserts, `insert_root`, `revive_deprecation_retired`,
     //   the `UPDATE claims` of the step properties;
     // * authority: `name_has_hidden_rows_conn`, `caller_writes_group_now`
     //   (twice), `resolve_caller_owner`, `default_decl_for_author`,
@@ -129,6 +129,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AgentRepository::get_by_public_key",
             "ClaimRepository::create_with_id_if_absent_conn",
             "ClaimRepository::default_decl_for_author",
+            "ClaimRepository::lock_new_claims",
             "ClaimRepository::tenancy_of_conn",
             "ClaimRepository::tenancy_on_session_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",

@@ -1419,11 +1419,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // row and takes its lineage's advisory lock on the evolve's own write transaction, between
     // two viewer-threaded `require_lineage_authority` passes (backlog bf2e9aa6); it returns
     // nothing. Nor does `lock_plans`, which takes the plan lock `add_step` and `delete_step`
-    // take for the plans each of those passes admitted, on the same transaction.
+    // take for the plans each of those passes admitted, on the same transaction, nor
+    // `ClaimRepository::lock_content_hash_agent`, the dedup lock of the step about to be
+    // written (backlog 5ff7a0c9), which reads no table.
     (
         "evolve_step.rs",
         "require_lineage_authority_locked",
         &[
+            "ClaimRepository::lock_content_hash_agent",
             "WorkflowRepository::lock_step_lineage_for_evolve",
             "lock_plans",
             "lock_plans",
@@ -1486,7 +1489,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "public_name_nodes",
         &["IngestAuthorRepository::key_holder_conn", "holds_name"],
     ),
-    // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
+    // write (locks): `ClaimRepository::lock_new_claims` takes, in key order, the
     // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk
     // takes any claim row lock (backlog 5b587ae8, #1029); advisory locks only, it reads nothing.
     // write: `ClaimIngestRepository::record_signed_conn`,
@@ -1546,7 +1549,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AuthoredByRepository::record_paper_ingest",
             "ClaimIngestRepository::record_signed_conn",
             "ClaimIngestRepository::record_signed_conn",
-            "ClaimRepository::lock_new_content_hash_agents",
+            "ClaimRepository::lock_new_claims",
             "ClaimRepository::set_properties_conn",
             "ClaimRepository::update_labels_conn",
             "ClaimRepository::update_trace_id_conn",

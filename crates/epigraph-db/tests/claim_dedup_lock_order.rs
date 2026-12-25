@@ -6,7 +6,7 @@
 //! ingest's atom walk), could deadlock (40P01) against another multi-pair
 //! writer meeting the same new pairs in the opposite order. Every multi-pair
 //! writer now takes all its pairs first, in lock-key order
-//! (`lock_content_hash_agents` / `lock_new_content_hash_agents`).
+//! (`lock_content_hash_agents` / `lock_new_claims`).
 //!
 //! * the order is the KEY order, whatever the input order (measured on
 //!   `pg_locks` while the call waits, not inferred from a lucky schedule);
@@ -52,6 +52,11 @@ fn make_claim(content: &str, agent_id: Uuid) -> Claim {
 
 fn pair(content: &str, agent: Uuid) -> (Vec<u8>, Uuid) {
     (ContentHasher::hash(content.as_bytes()).to_vec(), agent)
+}
+
+/// The pairs as the entries of claims a legacy content-hash create will write.
+fn new_claims(pairs: &[(Vec<u8>, Uuid)]) -> Vec<(Option<Uuid>, Vec<u8>, Uuid)> {
+    pairs.iter().map(|(h, a)| (None, h.clone(), *a)).collect()
 }
 
 /// The second key of the pair's advisory lock, as `lock_content_hash_agent`
@@ -190,9 +195,9 @@ async fn an_ingest_and_a_multi_pair_create_or_get_do_not_deadlock(pool: PgPool) 
     let mut ingest_tx = sqlx::Connection::begin(&mut *ingest)
         .await
         .expect("ingest begin");
-    ClaimRepository::lock_new_content_hash_agents(
+    ClaimRepository::lock_new_claims(
         &mut ingest_tx,
-        &[pair(&low_content, agent), pair(&high_content, agent)],
+        &new_claims(&[pair(&low_content, agent), pair(&high_content, agent)]),
     )
     .await
     .expect("the ingest's pre-lock");
@@ -280,9 +285,9 @@ async fn two_ingests_sharing_new_atoms_in_opposite_orders_do_not_deadlock(pool: 
     let mut b = pool.acquire().await.expect("ingest B conn");
     let b_pid = backend_pid(&mut b).await;
     let mut a_tx = sqlx::Connection::begin(&mut *a).await.expect("A begin");
-    ClaimRepository::lock_new_content_hash_agents(
+    ClaimRepository::lock_new_claims(
         &mut a_tx,
-        &[pair(&low_content, agent), pair(&high_content, agent)],
+        &new_claims(&[pair(&low_content, agent), pair(&high_content, agent)]),
     )
     .await
     .expect("A's pre-lock");
@@ -299,7 +304,7 @@ async fn two_ingests_sharing_new_atoms_in_opposite_orders_do_not_deadlock(pool: 
     let (bh, bl) = (pair(&high_content, agent), pair(&low_content, agent));
     let b_task = tokio::spawn(async move {
         let mut tx = sqlx::Connection::begin(&mut *b).await.expect("B begin");
-        ClaimRepository::lock_new_content_hash_agents(&mut tx, &[bh, bl]).await?;
+        ClaimRepository::lock_new_claims(&mut tx, &new_claims(&[bh, bl])).await?;
         let h = ClaimRepository::create_conn(
             &mut tx,
             &b_high_claim,
@@ -348,7 +353,7 @@ async fn two_ingests_sharing_new_atoms_in_opposite_orders_do_not_deadlock(pool: 
 
 /// Lock-table use, measured: a pre-lock of N new pairs holds one advisory
 /// lock (one shared lock-table entry) per distinct pair until commit, and
-/// `lock_new_content_hash_agents` skips a pair whose content already has a
+/// `lock_new_claims` skips a pair whose content already has a
 /// row, as `create_conn`'s unlocked find does. The figure is recorded on
 /// `ClaimRepository::lock_content_hash_agent` ("Deadlocks and lock-table
 /// use").
@@ -376,7 +381,7 @@ async fn a_large_prelock_holds_one_lock_table_entry_per_new_pair(pool: PgPool) {
     let mut conn = pool.acquire().await.expect("conn");
     let pid = backend_pid(&mut conn).await;
     let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-    let locked = ClaimRepository::lock_new_content_hash_agents(&mut tx, &pairs)
+    let locked = ClaimRepository::lock_new_claims(&mut tx, &new_claims(&pairs))
         .await
         .expect("pre-lock");
     let held = dedup_locks_of(&pool, pid).await;

@@ -185,9 +185,16 @@ pub async fn evolve_step(
     let (result, cascade, belief_cascade, embed_opt_out) = {
         let mut tx =
             crate::claim_helper::begin_author_stamped_tx(server, identity, "evolve_step").await?;
-        let grants =
-            require_lineage_authority_locked(server, &mut tx, auth, identity, viewer, parent_uuid)
-                .await?;
+        let grants = require_lineage_authority_locked(
+            server,
+            &mut tx,
+            auth,
+            identity,
+            viewer,
+            parent_uuid,
+            &params.content,
+        )
+        .await?;
         // The embed opt-out (migration 382) of every workflow executing the
         // lineage, the set the second (locked) authority pass decided on:
         // any one of them opted out, or one this stamp cannot read, and the
@@ -294,7 +301,9 @@ pub async fn evolve_step(
 /// `routes/workflows.rs::evolve_step`).
 ///
 /// 1. The unlocked pass refuses a caller with no authority before it takes,
-///    or queues for, any lock.
+///    or queues for, any lock. The dedup lock of the new step
+///    (`ClaimRepository::lock_content_hash_agent`) is then the first one
+///    taken, as `add_step` takes it before its plan.
 /// 2. `WorkflowRepository::lock_plans_for_evolve` takes the plan lock that
 ///    `add_step` and `delete_step` take, for every plan the first pass
 ///    admitted, so an evolve and an edit of one plan run one after the other.
@@ -314,8 +323,16 @@ async fn require_lineage_authority_locked(
     caller: WriteIdentity,
     viewer: &epigraph_db::visibility::Viewer,
     parent: Uuid,
+    new_content: &str,
 ) -> Result<Vec<(Uuid, WorkflowGrant)>, McpError> {
     let first = require_lineage_authority(server, &mut *conn, auth, caller, viewer, parent).await?;
+    epigraph_db::ClaimRepository::lock_content_hash_agent(
+        &mut *conn,
+        &epigraph_crypto::ContentHasher::hash(new_content.as_bytes()),
+        caller.agent_id(),
+    )
+    .await
+    .map_err(|e| lock_error("evolve_step: could not lock the new step's content", e))?;
     lock_plans(&mut *conn, &first).await?;
     epigraph_db::WorkflowRepository::lock_step_lineage_for_evolve(&mut *conn, parent)
         .await

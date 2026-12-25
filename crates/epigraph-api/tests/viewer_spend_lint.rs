@@ -1588,6 +1588,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "evolve_step",
         &[
             "ClaimRepository::evolve_step_conn",
+            "ClaimRepository::lock_content_hash_agent",
             "WorkflowRepository::embed_opt_out_any",
             "WorkflowRepository::lock_plans_for_evolve",
             "WorkflowRepository::lock_plans_for_evolve",

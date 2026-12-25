@@ -1,5 +1,7 @@
-//! `ingest_document` takes every new atom's `(content_hash, agent)` dedup lock
-//! FIRST, in lock-key order, before it writes any claim (backlog 5b587ae8).
+//! `ingest_document` takes the `(content_hash, agent)` dedup lock of every
+//! claim it will create, atoms and document nodes (thesis, sections,
+//! paragraphs), FIRST, in lock-key order, before it writes any claim (backlogs
+//! 5b587ae8, 5ff7a0c9).
 //!
 //! It used to take them one atom at a time, in document order, inside the
 //! walk: an ingest then waited on a pair while holding the locks (and rows) of
@@ -8,10 +10,11 @@
 //! tests are `epigraph-db/tests/claim_dedup_lock_order.rs`; this one proves
 //! the ingest walk is wired to the pre-lock.
 //!
-//! Another connection holds the dedup lock of the document's atom with the
-//! LOWEST key, placed LAST in the document. Pre-locking in key order, the
-//! ingest waits on that lock holding no other dedup lock; locking per atom in
-//! document order, it would wait there holding the two earlier atoms' locks.
+//! Another connection holds the dedup lock of the document's claim with the
+//! LOWEST key, once an atom and once a document node. Pre-locking in key order,
+//! the ingest waits on that lock holding no other dedup lock; locking per claim
+//! in document order, or pre-locking the atoms only, it would wait there
+//! holding other claims' locks.
 //!
 //! Both server pools are `epigraph_app` (row security enforced).
 
@@ -21,7 +24,9 @@ mod fixture;
 mod common;
 
 use epigraph_crypto::ContentHasher;
+use epigraph_db::repos::paper::{canonical_document_key, document_identity_key};
 use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode};
+use epigraph_ingest::document::builder::build_ingest_plan_keyed;
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools::ingestion::do_ingest_document;
@@ -62,13 +67,58 @@ fn extraction(doi: &str, atoms: &[String]) -> DocumentExtraction {
     .expect("extraction")
 }
 
-async fn key_of(pool: &PgPool, content: &str, agent: Uuid) -> i32 {
+/// The `(content hash, is an atom)` of every claim an ingest of `doc` creates:
+/// an atom is stored under the hash of its text, a document node (thesis,
+/// section, paragraph) under the digest its plan gives it, which folds in the
+/// document's key.
+fn new_claims(doc: &DocumentExtraction, doi: &str) -> Vec<([u8; 32], bool)> {
+    let canonical = canonical_document_key(doi);
+    let key = document_identity_key(&canonical).unwrap_or(canonical);
+    build_ingest_plan_keyed(doc, &key, None)
+        .claims
+        .iter()
+        .map(|c| match c.level {
+            3 => (ContentHasher::hash(c.content.as_bytes()), true),
+            _ => (c.content_hash, false),
+        })
+        .collect()
+}
+
+async fn key_of(pool: &PgPool, hash: &[u8; 32], agent: Uuid) -> i32 {
     sqlx::query_scalar("SELECT hashtext(encode($1, 'hex') || $2::text)")
-        .bind(ContentHasher::hash(content.as_bytes()).to_vec())
+        .bind(hash.as_slice())
         .bind(agent)
         .fetch_one(pool)
         .await
         .expect("key")
+}
+
+/// A document whose lowest-keyed new claim is an atom (`atom`) or a document
+/// node, with every new claim's hash, and the lowest one's hash and key. Which one is lowest is chance, so
+/// documents are drawn until one fits.
+async fn doc_with_lowest(
+    pool: &PgPool,
+    agent: Uuid,
+    atom: bool,
+) -> (DocumentExtraction, Vec<Vec<u8>>, [u8; 32], i32) {
+    for i in 0..200 {
+        let atoms: Vec<String> = (0..3)
+            .map(|n| format!("Prelock atom {n} {}", Uuid::new_v4()))
+            .collect();
+        let doi = format!("10.9999/prelock-{atom}-{i}");
+        let doc = extraction(&doi, &atoms);
+        let mut keys = Vec::new();
+        for (hash, is_atom) in new_claims(&doc, &doi) {
+            keys.push((key_of(pool, &hash, agent).await, hash, is_atom));
+        }
+        assert!(keys.len() > 3, "atoms and document nodes: {keys:?}");
+        let hashes = keys.iter().map(|(_, hash, _)| hash.to_vec()).collect();
+        let (key, hash, is_atom) = keys.into_iter().min().expect("claims");
+        if is_atom == atom {
+            return (doc, hashes, hash, key);
+        }
+    }
+    panic!("no document whose lowest key is an atom's: {atom}");
 }
 
 /// `(pid, key as objid, granted)` of every dedup-lock row in `pg_locks` for
@@ -88,12 +138,22 @@ async fn dedup_locks(pool: &PgPool) -> Vec<(i32, i64, bool)> {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn ingest_waits_on_its_lowest_new_atom_holding_no_other_dedup_lock(pool: PgPool) {
+    waits_on_its_lowest_new_claim(pool, true).await;
+}
+
+/// The same for a claim written by its deterministic id (backlog 5ff7a0c9).
+#[sqlx::test(migrations = "../../migrations")]
+async fn ingest_waits_on_its_lowest_document_node_holding_no_other_dedup_lock(pool: PgPool) {
+    waits_on_its_lowest_new_claim(pool, false).await;
+}
+
+async fn waits_on_its_lowest_new_claim(pool: PgPool, atom: bool) {
     let server = app_role_server(&pool).await;
     let viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
         .await
         .expect("stdio viewer");
 
-    // Calibration: which agent this server's ingest writes atoms as.
+    // Calibration: which agent this server's ingest writes claims as.
     let probe = format!("Prelock calibration atom {}", Uuid::new_v4());
     do_ingest_document(
         &server,
@@ -111,30 +171,17 @@ async fn ingest_waits_on_its_lowest_new_atom_holding_no_other_dedup_lock(pool: P
         .await
         .expect("the calibration atom and its author");
 
-    // Three new atoms, the lowest-keyed one LAST in the document.
-    let mut atoms: Vec<(i32, String)> = Vec::new();
-    for i in 0..3 {
-        let text = format!("Prelock atom {i} {}", Uuid::new_v4());
-        atoms.push((key_of(&pool, &text, agent).await, text));
-    }
-    atoms.sort();
-    let lowest = atoms[0].clone();
-    let in_doc_order: Vec<String> = vec![atoms[1].1.clone(), atoms[2].1.clone(), lowest.1.clone()];
+    let (doc, hashes, lowest, lowest_key) = doc_with_lowest(&pool, agent, atom).await;
 
     let mut blocker = pool.begin().await.expect("blocker");
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await
         .expect("pid");
-    ClaimRepository::lock_content_hash_agent(
-        &mut blocker,
-        &ContentHasher::hash(lowest.1.as_bytes()),
-        agent,
-    )
-    .await
-    .expect("hold the lowest atom's pair");
+    ClaimRepository::lock_content_hash_agent(&mut blocker, &lowest, agent)
+        .await
+        .expect("hold the lowest claim's pair");
 
-    let doc = extraction("10.9999/prelock-ordered", &in_doc_order);
     let task = tokio::spawn(async move {
         do_ingest_document(
             &server,
@@ -163,8 +210,8 @@ async fn ingest_waits_on_its_lowest_new_atom_holding_no_other_dedup_lock(pool: P
     let (ingest_pid, waited_on, _) = waiting.expect("the ingest waits on a dedup lock");
     assert_eq!(
         waited_on,
-        i64::from(lowest.0) & 0xffff_ffff,
-        "the ingest waits on the blocked (lowest) atom's pair"
+        i64::from(lowest_key) & 0xffff_ffff,
+        "the ingest waits on the blocked (lowest) claim's pair"
     );
     let held: Vec<i64> = dedup_locks(&pool)
         .await
@@ -175,7 +222,7 @@ async fn ingest_waits_on_its_lowest_new_atom_holding_no_other_dedup_lock(pool: P
     assert!(
         held.is_empty(),
         "pre-locking in key order, the ingest holds no other dedup lock while it waits on the \
-         lowest one; it holds {held:?} (the earlier atoms' locks, taken in document order)"
+         lowest one; it holds {held:?} (earlier claims' locks, taken in document order)"
     );
 
     blocker.commit().await.expect("release");
@@ -184,12 +231,17 @@ async fn ingest_waits_on_its_lowest_new_atom_holding_no_other_dedup_lock(pool: P
         .expect("the ingest finishes once released")
         .expect("join")
         .expect("the ingest succeeds");
-    let written: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM claims WHERE content = ANY($1) AND agent_id = $2")
-            .bind(&in_doc_order)
-            .bind(agent)
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-    assert_eq!(written, 3, "every atom was written once");
+    let written: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM claims WHERE content_hash = ANY($1) AND agent_id = $2",
+    )
+    .bind(&hashes)
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(
+        written,
+        i64::try_from(hashes.len()).expect("count"),
+        "every claim was written once"
+    );
 }

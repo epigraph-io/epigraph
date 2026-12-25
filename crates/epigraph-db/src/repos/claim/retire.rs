@@ -301,6 +301,9 @@ impl ClaimRepository {
     /// ([`Self::migrate_superseded_edges_conn`], migration 117). The caller
     /// must run this in a transaction.
     ///
+    /// It takes [`Self::lock_content_hash_agent`] for the replacement first,
+    /// before the old claim's row lock.
+    ///
     /// The act's two edges (`supersedes` and the actor's `AUTHORED`) are
     /// attested at INSERT by `key` (backlog `dae795f8`): the request
     /// transport's own key (the MCP server's, the API's), never the
@@ -324,6 +327,7 @@ impl ClaimRepository {
         let content_hash = ContentHasher::hash(new_content.as_bytes());
         let new_truth_val = new_truth.value();
 
+        Self::lock_content_hash_agent(&mut *conn, content_hash.as_slice(), actor.agent).await?;
         sqlx::query(LOCK_CLAIM_TO_RETIRE)
             .bind(old_uuid)
             .execute(&mut *conn)

@@ -7106,6 +7106,14 @@ impl ClaimRepository {
             .map(|c| ContentHasher::hash(c.content.as_bytes()).to_vec())
             .collect();
 
+        // Every row's dedup lock, before the INSERT and in key order.
+        let pairs: Vec<(Vec<u8>, Uuid)> = claims
+            .iter()
+            .zip(&content_hashes)
+            .map(|(c, hash)| (hash.clone(), c.agent_id.into()))
+            .collect();
+        Self::lock_content_hash_agents(&mut tx, &pairs).await?;
+
         // Build the query with all parameters
         let mut query = sqlx::query_as::<_, ClaimRow>(&query_builder);
 
@@ -7320,13 +7328,16 @@ impl ClaimRepository {
     /// A caller that creates many claims in one transaction holds one lock per
     /// distinct pair until it commits. It takes them all FIRST, in key order,
     /// with [`Self::lock_content_hash_agents`] (or, for the legacy creates,
-    /// [`Self::lock_new_content_hash_agents`]), before its first create and
+    /// [`Self::lock_new_claims`]), before its first create and
     /// before any row lock: see "Deadlocks and lock-table use".
     ///
     /// # Who takes it
     ///
-    /// Every writer that looks for an existing row of the pair (or of its
-    /// content hash) and inserts on a miss: [`Self::create_or_get`] /
+    /// Every Rust writer that INSERTs a claim, so a find made under the lock
+    /// also sees the row of a writer that has no find of its own.
+    ///
+    /// Writers that look for an existing row of the pair (or of its
+    /// content hash) and insert on a miss: [`Self::create_or_get`] /
     /// [`Self::create_or_get_signed`], POST /claims' duplicate check
     /// (`if_not_exists=false`), the legacy content-hash creates
     /// ([`Self::create_conn`], and [`Self::create`] / [`Self::create_with_tx`],
@@ -7338,29 +7349,26 @@ impl ClaimRepository {
     /// lock of its own. `create_conn` first runs an unlocked find that answers
     /// only a hit.
     ///
-    /// Writers that do not take it:
+    /// Writers that take it and INSERT without a find of the pair:
     ///
-    /// - [`Self::create_strict`] and the other unconditional INSERTs
-    ///   (supersede, `evolve_step`, `batch_create`, hypothesis creation) have
-    ///   no find, so there is no check-then-act to race.
-    /// - [`Self::create_with_id_if_absent`] and the ingest-executor's
-    ///   workflow `add_step` dedup on a caller-derived deterministic id
-    ///   (`ON CONFLICT (id)`), which the primary key already serializes among
-    ///   their own callers; one id means one pair. They have NO pair dedup at
-    ///   all, so they do not dedup against a random-id row of the same pair:
-    ///   a [`Self::create_or_get`] of exact atom text by the same agent,
-    ///   committed earlier or running concurrently, followed by a
-    ///   deterministic-id create of that atom, leaves two rows of the pair.
-    ///   Taking this lock without adding a pair find would close neither
-    ///   case, so the gap stays open here and is tracked separately.
-    /// - `policies.rs::create_challenge` finds on the pair PLUS the
-    ///   `policy:challenge` label and serializes its own callers under
-    ///   `'epigraph.policy_challenge'`. A non-challenge row of the same pair
-    ///   does not satisfy its find, so the shared key would not change its
-    ///   outcome.
+    /// - [`Self::create_strict`] / [`Self::create_strict_signed`],
+    ///   [`Self::batch_create`], [`Self::supersede_act_conn`] and
+    ///   [`Self::evolve_step_conn`] always write a new row.
+    /// - [`Self::create_with_id_if_absent`] and its siblings (the document and
+    ///   workflow walks' nodes, hypothesis creation) and the ingest-executor's
+    ///   workflow `add_step` dedup on the row's id (`ON CONFLICT (id)`). The
+    ///   former lock only when the id is not stored yet.
+    /// - `PolicyRepository::insert_challenge`, whose route finds on the pair
+    ///   PLUS the `policy:challenge` label, under
+    ///   `'epigraph.policy_challenge'`.
     ///
-    /// A concurrent writer of the same pair that does not take this lock can
-    /// still add a row that a lock holder's find did not see.
+    /// The lock makes a [`Self::create_or_get`] that runs at the same time
+    /// wait for these writers and return their row. It does not make THEM
+    /// look: a pair that already has a committed row gets a second one from
+    /// any of them.
+    ///
+    /// Database functions that insert a claim (the bug-report intake) and
+    /// raw-SQL fixtures do not take it.
     ///
     /// # Deadlocks and lock-table use
     ///
@@ -7380,20 +7388,30 @@ impl ClaimRepository {
     /// more than one pair in a transaction takes ALL of them first, in one
     /// statement and in key order, before any row lock of its own:
     /// `ingest_document`'s atom walk through
-    /// [`Self::lock_new_content_hash_agents`] (the misses `create_conn` would
-    /// lock, by the same unlocked rule), and any multi-pair
-    /// [`Self::create_or_get`] caller through [`Self::lock_content_hash_agents`].
+    /// [`Self::lock_new_claims`] (the misses `create_conn` and
+    /// `create_with_id_if_absent` would lock, by the same unlocked rules), the
+    /// workflow plan walk through the same function, and [`Self::batch_create`]
+    /// and any multi-pair [`Self::create_or_get`] caller through
+    /// [`Self::lock_content_hash_agents`].
     /// Two such writers then wait in one order, and neither waits on a pair
     /// while holding a row lock. The per-create lock that follows re-takes a
     /// lock the transaction already holds, which never waits. No shipped
     /// transaction runs more than one `create_or_get`. A single-pair writer
-    /// (POST /claims, `create_or_get`, a consolidation) takes its one pair before
-    /// its row locks, so it closes no cycle either.
+    /// (POST /claims, `create_or_get`, a consolidation, a supersession,
+    /// `add_step`, `evolve_step`) takes its one pair before
+    /// its row locks, so it closes no cycle either. The whole order is: the
+    /// pairs, then a workflow's plan lock, then claim rows in id order. The
+    /// step writers therefore lock the pair before
+    /// `WorkflowRepository::lock_for_plan_edit`. Two writers take their pair
+    /// after another lock: the outcome report's companion claim (after the
+    /// reported workflow's rows) and an external import (after its identity's
+    /// advisory lock).
     ///
     /// Every lock held until commit takes an entry in the shared lock table
     /// (`max_locks_per_transaction` x (`max_connections` +
     /// `max_prepared_transactions`)), which the primary-key waits did not:
-    /// one entry per distinct pair, so an ingest holds one per new atom. The
+    /// one entry per distinct pair, so an ingest holds one per new claim (its
+    /// atoms and its document nodes). The
     /// pre-lock does not change that count. Measured on a fresh test database
     /// (`claim_dedup_lock_order.rs::a_large_prelock_holds_one_lock_table_entry_per_new_pair`):
     /// pre-locking 2,000 new pairs adds exactly 2,000 advisory rows to
@@ -7438,52 +7456,61 @@ impl ClaimRepository {
         conn: &mut sqlx::PgConnection,
         pairs: &[(Vec<u8>, Uuid)],
     ) -> Result<usize, DbError> {
-        Self::lock_pairs_in_key_order(conn, pairs, false).await
+        let claims: Vec<_> = pairs.iter().map(|(h, a)| (None, h.clone(), *a)).collect();
+        Self::lock_pairs_in_key_order(conn, &claims, false).await
     }
 
-    /// [`Self::lock_content_hash_agents`] for the pairs a run of legacy
-    /// creates ([`Self::create_conn`] and its siblings) would lock: only those
-    /// whose `content_hash` has no row this session can see, which is the
-    /// unlocked hit `create_conn` answers without a lock. An ingest therefore
-    /// pre-locks exactly its new atoms, as many as it held before.
+    /// [`Self::lock_content_hash_agents`] for the claims a run of creates is
+    /// about to write: each entry is `(id, content_hash, agent_id)`, with an id
+    /// for a claim [`Self::create_with_id_if_absent`] will write and `None` for
+    /// one a legacy create ([`Self::create_conn`] and its siblings) will.
+    ///
+    /// Skips what those creates answer without a lock: an entry with an id
+    /// when that id is stored, one without when its `content_hash` has a row
+    /// this session can see. An ingest therefore pre-locks exactly its new
+    /// claims.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the lock statement fails.
-    pub async fn lock_new_content_hash_agents(
+    pub async fn lock_new_claims(
         conn: &mut sqlx::PgConnection,
-        pairs: &[(Vec<u8>, Uuid)],
+        claims: &[(Option<Uuid>, Vec<u8>, Uuid)],
     ) -> Result<usize, DbError> {
-        Self::lock_pairs_in_key_order(conn, pairs, true).await
+        Self::lock_pairs_in_key_order(conn, claims, true).await
     }
 
     async fn lock_pairs_in_key_order(
         conn: &mut sqlx::PgConnection,
-        pairs: &[(Vec<u8>, Uuid)],
-        skip_existing_content: bool,
+        claims: &[(Option<Uuid>, Vec<u8>, Uuid)],
+        skip_existing: bool,
     ) -> Result<usize, DbError> {
-        if pairs.is_empty() {
+        if claims.is_empty() {
             return Ok(0);
         }
-        let hashes: Vec<Vec<u8>> = pairs.iter().map(|(h, _)| h.clone()).collect();
-        let agents: Vec<Uuid> = pairs.iter().map(|(_, a)| *a).collect();
+        let ids: Vec<Option<Uuid>> = claims.iter().map(|(id, _, _)| *id).collect();
+        let hashes: Vec<Vec<u8>> = claims.iter().map(|(_, h, _)| h.clone()).collect();
+        let agents: Vec<Uuid> = claims.iter().map(|(_, _, a)| *a).collect();
         // The key is `lock_content_hash_agent`'s, so a later single-pair lock
         // of the same pair re-takes the same lock. `ORDER BY` sorts the keys
         // before the lock calls run: a volatile target-list function is
         // evaluated after the sort below it (PostgreSQL postpones it past the
         // Sort node), which `claim_dedup_lock_order.rs` measures.
         let locked: Vec<(i32,)> = sqlx::query_as(
-            r#"-- VISIBILITY-EXEMPT: WRITE path. The probe is create_conn's unlocked dedup find (a hit takes no lock); it decides only which locks to take and discloses nothing to a caller.
+            r#"-- VISIBILITY-EXEMPT: WRITE path. The probe is the unlocked hit of create_conn (by content) or create_with_id_if_absent (by id), which takes no lock; it decides only which locks to take and discloses nothing to a caller.
             SELECT k.key,
                    pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), k.key)::text
               FROM (SELECT DISTINCT hashtext(encode(p.h, 'hex') || p.a::text) AS key
-                      FROM unnest($1::bytea[], $2::uuid[]) AS p(h, a)
-                     WHERE NOT ($3 AND EXISTS (SELECT 1 FROM claims c
-                                                WHERE c.content_hash = p.h))) k
+                      FROM unnest($1::bytea[], $2::uuid[], $4::uuid[]) AS p(h, a, id)
+                     WHERE NOT ($3 AND CASE WHEN p.id IS NULL
+                                 THEN EXISTS (SELECT 1 FROM claims c WHERE c.content_hash = p.h)
+                                 ELSE EXISTS (SELECT 1 FROM claims c WHERE c.id = p.id)
+                                 END)) k
              ORDER BY k.key"#,
         )
         .bind(&hashes)
         .bind(&agents)
-        .bind(skip_existing_content)
+        .bind(skip_existing)
+        .bind(&ids)
         .fetch_all(&mut *conn)
         .await?;
         Ok(locked.len())
@@ -7504,7 +7531,9 @@ impl ClaimRepository {
     /// **With it** (a database that re-adds it, or a future partial unique
     /// index): duplicate insertions surface as `DbError::DuplicateKey`.
     ///
-    /// Takes `&mut PgConnection` for transactional composition.
+    /// Takes `&mut PgConnection` for transactional composition. It takes
+    /// [`Self::lock_content_hash_agent`] first, which lasts only inside a
+    /// transaction.
     ///
     /// # Errors
     /// Returns `DbError::DuplicateKey` on a `(content_hash, agent_id)`
@@ -7562,6 +7591,7 @@ impl ClaimRepository {
         let created_at = claim.created_at;
         let updated_at = claim.updated_at;
         let content_hash = ContentHasher::hash(claim.content.as_bytes());
+        Self::lock_content_hash_agent(&mut *conn, content_hash.as_slice(), agent_id).await?;
 
         let (signature, signer_id) = v1_claim_signature_to_store(
             &claim.public_key,
@@ -7637,8 +7667,9 @@ impl ClaimRepository {
     /// lock is held until THAT transaction ends, which is what keeps the
     /// caller's still-uncommitted row from being missed.
     ///
-    /// **Belt-and-braces catch:** a writer that inserts the pair WITHOUT the
-    /// lock (see [`Self::lock_content_hash_agent`], "Who takes it") can still
+    /// **Belt-and-braces catch:** an INSERT of the pair made WITHOUT the
+    /// lock (a database function's; see [`Self::lock_content_hash_agent`], "Who
+    /// takes it") can still
     /// win between the find and the insert. Where a unique
     /// constraint on the pair exists, the INSERT then fails; this helper
     /// catches that error, re-runs the find, and returns the resulting row with
@@ -7854,9 +7885,10 @@ impl ClaimRepository {
         labels: &[String],
         decl: TenancyDecl,
     ) -> Result<bool, DbError> {
-        let mut conn = pool.acquire().await?;
-        Self::create_with_id_if_absent_conn(
-            &mut conn,
+        // A transaction, so the dedup lock is held until the row commits.
+        let mut tx = pool.begin().await?;
+        let was_new = Self::create_with_id_if_absent_conn(
+            &mut tx,
             id,
             content,
             content_hash,
@@ -7865,7 +7897,9 @@ impl ClaimRepository {
             labels,
             decl,
         )
-        .await
+        .await?;
+        tx.commit().await?;
+        Ok(was_new)
     }
 
     /// [`Self::create_with_id_if_absent`] on a connection the caller owns — the
@@ -7946,6 +7980,10 @@ impl ClaimRepository {
         // ingest paths); same predicate, refused before the INSERT so a bad
         // label never reaches a row.
         crate::label_validation::reject_unexpanded_labels(labels)?;
+
+        // The pair's dedup lock, unless the id is stored already: that create
+        // writes nothing, and a re-ingest would hold one lock per old claim.
+        Self::lock_new_claims(&mut *conn, &[(Some(id), content_hash.to_vec(), agent_id)]).await?;
 
         let row: Option<(bool,)> = sqlx::query_as(
             "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, labels, \
@@ -9365,6 +9403,10 @@ impl ClaimRepository {
     /// The step edge (`supersedes` / `revises`, new step -> parent) is attested
     /// at INSERT by `key` (backlog `dae795f8`): the request transport's own
     /// key, never the author's; unsigned with `key = None`.
+    ///
+    /// Takes [`Self::lock_content_hash_agent`] for the new step before the
+    /// parent's row lock. A caller that locks the step's plans or lineage first
+    /// takes the pair before those.
     #[allow(clippy::too_many_arguments)]
     #[instrument(skip(conn, key))]
     pub async fn evolve_step_conn(
@@ -9391,6 +9433,8 @@ impl ClaimRepository {
         }
         let parent_uuid: Uuid = parent.into();
         let tx = conn;
+        let hash = ContentHasher::hash(new_content.as_bytes());
+        Self::lock_content_hash_agent(&mut *tx, hash.as_slice(), agent_id).await?;
 
         // The parent's tenancy is read HERE, under the same FOR UPDATE that
         // guards the lineage id, and bound explicitly on the INSERT below.
@@ -9513,7 +9557,6 @@ impl ClaimRepository {
         };
 
         let new_uuid = Uuid::new_v4();
-        let hash = ContentHasher::hash(new_content.as_bytes());
         let properties = serde_json::json!({
             "level": level,
             "step_lineage_id": lineage_id.to_string(),

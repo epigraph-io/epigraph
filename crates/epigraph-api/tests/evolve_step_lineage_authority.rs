@@ -1271,6 +1271,44 @@ async fn is_free(pool: &PgPool, table: &str, id: Uuid) -> bool {
     row.is_some()
 }
 
+/// The REST evolve takes the new step's `(content_hash, agent)` dedup lock
+/// before the plan and the parent, as `add_step` does (backlog 5ff7a0c9): held
+/// up on it, it holds neither row. The MCP twin is
+/// `epigraph-mcp/tests/evolve_step_lineage_authority.rs`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_takes_the_dedup_lock_before_the_plan_and_the_step(pool: PgPool) {
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-dedup-lock").await;
+    let api = Api::prod_shaped(&pool).await;
+    let wf = api
+        .ingest(
+            &token(curator),
+            &public_in(extraction("acme-evolve-dedup-lock", 2), g),
+        )
+        .await;
+    let (step, _) = first_step(&pool, wf).await;
+    let content = "the first step, revised under a held pair";
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    epigraph_db::ClaimRepository::lock_content_hash_agent(
+        &mut hold,
+        &epigraph_crypto::ContentHasher::hash(content.as_bytes()),
+        curator,
+    )
+    .await
+    .expect("hold the pair");
+    let (evolver, bearer) = (api.clone(), token(curator));
+    let task =
+        tokio::spawn(async move { evolver.evolve(&bearer, step, content, "supersedes").await });
+    let waited = waits_in(&pool, "epigraph.claim_dedup", &task).await;
+    let plan_free = is_free(&pool, "workflows", wf).await;
+    let step_free = is_free(&pool, "claims", step).await;
+    hold.commit().await.expect("release the pair");
+    let (status, body) = task.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(waited, "the evolve did not wait on the pair");
+    assert!(plan_free, "the evolve locked the plan before the pair");
+    assert!(step_free, "the evolve locked the step before the pair");
+}
+
 /// The REST evolve takes the plan lock `delete_step` takes, in both orders
 /// against a delete of ANOTHER step of the plan on a second connection. The
 /// MCP twin is `step_rewire_app_role.rs`.
