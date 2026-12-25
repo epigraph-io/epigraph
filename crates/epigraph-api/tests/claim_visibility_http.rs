@@ -1014,7 +1014,9 @@ async fn a_share_that_met_a_busy_late_claim_answers_409_retry(pool: PgPool) {
     let t = team(&pool, "http-late").await;
     let (alice, home) = fixture::seed_human_operator(&pool, "http-late-alice").await;
     add_member(&pool, t, alice, "admin").await;
-    for dry_run in [true, false] {
+    // A share with its saved revisions previews itself first, and is refused
+    // there; one without them (`hull` false) is refused by its own lock step.
+    for (dry_run, hull) in [(true, true), (false, true), (false, false)] {
         let pair = late_claim::draft(&pool, alice, home).await;
         let late = fixture::seed_group_claim(&pool, alice, home, "late").await;
         let share = || {
@@ -1023,20 +1025,21 @@ async fn a_share_that_met_a_busy_late_claim_answers_409_retry(pool: PgPool) {
                 reqwest::Method::POST,
                 "/api/v1/claims/share-with-team",
                 alice,
-                json!({"claim_ids": [pair.1], "group_id": t, "dry_run": dry_run, "reason": "r"}),
+                json!({"claim_ids": [pair.1], "group_id": t, "hull": hull, "dry_run": dry_run,
+                       "reason": "r"}),
             )
         };
         let (status, body) = late_claim::joined_meanwhile(&pool, pair, late, share()).await;
-        assert_eq!(status, 409, "dry_run {dry_run}: {body}");
+        assert_eq!(status, 409, "dry_run {dry_run}, hull {hull}: {body}");
         let reason = epigraph_core::lock_conflict::SHARE_LATE_CLAIM_RETRY;
         assert_eq!(
             body["details"],
             json!({"reason": reason, "code": "lock_conflict", "retryable": true}),
-            "dry_run {dry_run}"
+            "dry_run {dry_run}, hull {hull}"
         );
         assert_eq!(tenancy(&pool, pair.1).await, ("group".to_string(), home));
         let (status, body) = share().await;
-        assert_eq!(status, 200, "dry_run {dry_run}: {body}");
+        assert_eq!(status, 200, "dry_run {dry_run}, hull {hull}: {body}");
         assert_eq!(body["changed"], !dry_run, "{body}");
     }
 }

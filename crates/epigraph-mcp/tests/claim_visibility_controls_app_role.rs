@@ -2043,7 +2043,9 @@ async fn a_share_that_met_a_busy_late_claim_asks_for_a_retry(pool: PgPool) {
     add_member(&pool, t, alice, "admin").await;
     let v = viewer(&pool, alice).await;
     let own = token(alice);
-    for dry_run in [true, false] {
+    // A share with its saved revisions previews itself first, and is refused
+    // there; one without them (`hull` false) is refused by its own lock step.
+    for (dry_run, hull) in [(true, true), (false, true), (false, false)] {
         let pair = late_claim::draft(&pool, alice, home).await;
         let late = fixture::seed_group_claim(&pool, alice, home, "late").await;
         let share = || {
@@ -2053,6 +2055,7 @@ async fn a_share_that_met_a_busy_late_claim_asks_for_a_retry(pool: PgPool) {
                 ShareClaimsWithTeamParams {
                     claim_ids: vec![pair.1.to_string()],
                     dry_run: Some(dry_run),
+                    hull: Some(hull),
                     group_id: t.to_string(),
                     reason: "test".to_string(),
                     ..Default::default()
@@ -2073,7 +2076,7 @@ async fn a_share_that_met_a_busy_late_claim_asks_for_a_retry(pool: PgPool) {
             Some(serde_json::json!({
                 "kind": "conflict", "code": "lock_conflict", "retryable": true
             })),
-            "dry_run {dry_run}"
+            "dry_run {dry_run}, hull {hull}"
         );
         assert_eq!(
             tenancy(&pool, "claims", pair.1).await,
