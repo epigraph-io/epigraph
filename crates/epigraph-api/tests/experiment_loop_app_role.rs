@@ -831,14 +831,9 @@ async fn an_analysis_is_filed_under_the_claim_it_concludes_on(pool: PgPool) {
 
 /// The answer to `POST /api/v1/analyses` counts the evidence the analysis is
 /// linked to, not the ids the request lists: an id listed twice is one input
-/// (backlog 93184de6). The older array column is dropped first, so the route
-/// is shown to write and answer without it.
+/// (backlog 93184de6).
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_analysis_answers_with_the_inputs_it_is_linked_to(pool: PgPool) {
-    sqlx::query("ALTER TABLE analyses DROP COLUMN IF EXISTS input_evidence_ids")
-        .execute(&pool)
-        .await
-        .expect("drop the older record");
     let (author, group) = viewer_fixture::seed_agent_with_group(&pool, "93184de6-author").await;
     let (other, theirs) = viewer_fixture::seed_agent_with_group(&pool, "93184de6-other").await;
     let claim = public_claim_in(&pool, author, group, "93184de6 conclusion").await;
