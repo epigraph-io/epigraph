@@ -209,6 +209,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::claim::KeysetPosition;
 use crate::visibility::Viewer;
 
 /// Edge relationships that point at CONTAINERS rather than at restated content.
@@ -579,8 +580,29 @@ pub struct PlanItemRow {
     pub depth: i32,
     /// Provenance, as [`SelectedClaim::via`] spells it.
     pub via: Option<String>,
-    /// `pending`|`applied`|`skipped`|`failed`|`reverted`.
+    /// One of [`PLAN_ITEM_STATES`].
     pub state: String,
+    /// Where the item stands in the plan's WHOLE frozen order, from 1. The
+    /// page cursor; the same whatever filter the page was cut with.
+    pub position: i64,
+}
+
+/// The kinds a plan item can have.
+pub const PLAN_ITEM_KINDS: &[&str] = &["claim", "evidence"];
+
+/// The states a plan item can be in (080's column comment; the column has no
+/// CHECK).
+pub const PLAN_ITEM_STATES: &[&str] = &["pending", "applied", "skipped", "failed", "reverted"];
+
+/// Which of a plan's items a page serves. An absent field does not narrow.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlanItemFilter<'a> {
+    /// Only items in this state, one of [`PLAN_ITEM_STATES`].
+    pub state: Option<&'a str>,
+    /// Only items of this kind, one of [`PLAN_ITEM_KINDS`].
+    pub kind: Option<&'a str>,
+    /// Only items exactly this many hops from their nearest seed.
+    pub depth: Option<i32>,
 }
 
 /// One locked row of a plan's remaining work, as the apply/revert batch sees it.
@@ -2511,6 +2533,15 @@ impl PrivatizationRepository {
     /// there is deliberately no `epigraph_bypass()` arm, because no maintenance
     /// caller lists plans and adding one would re-open exactly what this closes.
     ///
+    /// # The page
+    ///
+    /// Up to `limit` plans strictly after `after` in `(created_at DESC,
+    /// id DESC)` order, the order a [`KeysetPosition`] is defined in. A position
+    /// only moves where the read starts: the predicate below still decides every
+    /// row, so a position naming a plan the caller may not read serves nothing
+    /// more. `created_at` is never updated, so a plan that changes state between
+    /// two pages neither moves nor repeats.
+    ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault.
@@ -2518,6 +2549,7 @@ impl PrivatizationRepository {
         conn: &mut PgConnection,
         state: Option<&str>,
         target_group_id: Option<Uuid>,
+        after: Option<KeysetPosition>,
         limit: i64,
     ) -> Result<Vec<PlanRow>, DbError> {
         sqlx::query_as::<_, PlanRow>(&format!(
@@ -2529,19 +2561,24 @@ impl PrivatizationRepository {
                AND (SELECT public.epigraph_is_instance_admin(
                              (SELECT public.epigraph_principal_id())))
                AND public.epigraph_is_group_admin(p.target_group_id)
-             ORDER BY p.created_at DESC, p.id
-             LIMIT $3
+               AND ($3::timestamptz IS NULL
+                    OR (p.created_at, p.id) < ($3::timestamptz, $4::uuid))
+             ORDER BY p.created_at DESC, p.id DESC
+             LIMIT $5
             "#
         ))
         .bind(state)
         .bind(target_group_id)
+        .bind(after.map(|a| a.created_at))
+        .bind(after.map(|a| a.id))
         .bind(limit)
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })
     }
 
-    /// One page of a plan's frozen item set, positionally.
+    /// One page of a plan's frozen item set, positionally: up to `limit` items
+    /// matching `filter`, after position `after` (0 for the first page).
     ///
     /// The rows carry entity ids, so a caller MUST re-render them under the
     /// actor's own viewer before serialising — 087's policy establishes that the
@@ -2551,7 +2588,7 @@ impl PrivatizationRepository {
     /// migration 082's header names; [`Self::visible_previews`] is what decides
     /// which of them may be spoken aloud.
     ///
-    /// # WHY THE PAGE IS AN OFFSET AND NOT A KEYSET
+    /// # WHY THE PAGE IS A POSITION AND NOT A KEYSET
     ///
     /// The first revision paged with a keyset — `(kind, entity_id) > ($2, $3)`
     /// over the same `ORDER BY`. That made an ENTITY ID the ordering key of a
@@ -2562,13 +2599,13 @@ impl PrivatizationRepository {
     /// `not_visible_to_actor`, which exists precisely because some rows on this
     /// page must never be named.
     ///
-    /// An offset is safe here for a reason specific to this table rather than as
+    /// A position is safe here for a reason specific to this table rather than as
     /// a general preference: the item set is FROZEN at plan creation, this table
     /// has no DELETE policy under `FORCE` and its only INSERT is the freeze, and
     /// the cardinality is already disclosed to this same caller as
     /// `privatization_plans.item_count`. So the set cannot shift under a reader,
-    /// there is no skipped-row hazard, and the offset discloses nothing the plan
-    /// row did not.
+    /// there is no skipped-row hazard, and the position discloses nothing the
+    /// plan row did not.
     ///
     /// **Migration 088 adds an UPDATE policy and the argument survives it,
     /// deliberately checked rather than assumed.** What 088 lets the apply
@@ -2578,8 +2615,14 @@ impl PrivatizationRepository {
     /// A keyset over `state` would not have that property, which is a second
     /// reason not to reintroduce one.
     ///
-    /// A negative `offset` is a Postgres error, so the CALLER must reject one
-    /// before it reaches here; `routes/privatization.rs::parse_cursor` does.
+    /// # WHY THE POSITION IS COUNTED BEFORE THE FILTER
+    ///
+    /// A position among the MATCHING rows would lose that: under
+    /// `state = 'pending'`, an apply that moves the first page's items out of
+    /// the filter shifts every later match forward, and the next page skips as
+    /// many. [`PlanItemRow::position`] is numbered over the whole frozen set and
+    /// the filter is applied after, so it is fixed at the freeze and one cursor
+    /// means the same place under every filter.
     ///
     /// # Errors
     ///
@@ -2587,21 +2630,30 @@ impl PrivatizationRepository {
     pub async fn load_plan_items_conn(
         conn: &mut PgConnection,
         plan_id: Uuid,
-        offset: i64,
+        filter: PlanItemFilter<'_>,
+        after: i64,
         limit: i64,
     ) -> Result<Vec<PlanItemRow>, DbError> {
         sqlx::query_as::<_, PlanItemRow>(
             r#"
-            SELECT i.kind, i.entity_id, i.depth, i.via, i.state
-              FROM public.privatization_plan_items i
-             WHERE i.plan_id = $1
-             ORDER BY i.kind, i.entity_id
-             OFFSET $2
-             LIMIT $3
+            SELECT f.kind, f.entity_id, f.depth, f.via, f.state, f.position
+              FROM (SELECT i.kind, i.entity_id, i.depth, i.via, i.state,
+                           row_number() OVER (ORDER BY i.kind, i.entity_id) AS position
+                      FROM public.privatization_plan_items i
+                     WHERE i.plan_id = $1) f
+             WHERE f.position > $2
+               AND ($3::text IS NULL OR f.state = $3)
+               AND ($4::text IS NULL OR f.kind = $4)
+               AND ($5::int IS NULL OR f.depth = $5)
+             ORDER BY f.position
+             LIMIT $6
             "#,
         )
         .bind(plan_id)
-        .bind(offset)
+        .bind(after)
+        .bind(filter.state)
+        .bind(filter.kind)
+        .bind(filter.depth)
         .bind(limit)
         .fetch_all(&mut *conn)
         .await

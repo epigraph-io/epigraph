@@ -101,8 +101,9 @@ Following the convention (`after`, `next_cursor`):
 Different by design (see [The cursor](#the-cursor)):
 
 - `routes/search.rs::semantic_search`: `cursor`, signed.
-- `routes/privatization.rs::get_plan_items`: `cursor`, a position.
-  `seal_manifest` and `unseal_manifest` use `cursor`, a claim-id keyset.
+- `routes/privatization.rs`: every list here takes `cursor`, not `after`.
+  `list_plans` pages by the default keyset position. `get_plan_items` pages by
+  a position. `seal_manifest` and `unseal_manifest` use a claim-id keyset.
 
 ## Legacy
 
