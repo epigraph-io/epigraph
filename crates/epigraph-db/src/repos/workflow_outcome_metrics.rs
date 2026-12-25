@@ -181,7 +181,7 @@ impl WorkflowRepository {
             // A label outside the most-run 50 is not reported.
             if let Some(label) = out.iter_mut().find(|l| l.run_label == m.run_label) {
                 let per_successful_run =
-                    (label.successes > 0).then(|| m.total / label.successes as f64);
+                    (label.successes > 0).then_some(m.total / label.successes as f64);
                 label.metrics.insert(
                     m.key,
                     MetricDistribution {
