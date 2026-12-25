@@ -120,7 +120,7 @@ const SENTINEL: (Option<f64>, Option<f64>, Option<f64>) = (Some(0.613), Some(0.8
 /// the compound keeps its sentinel cache. CALIBRATION in the same transaction:
 /// a standalone twin holding the same BBA, with the same sentinel, IS refolded,
 /// so the session can read the BBA rows and write the cache. An outsider's
-/// decomposition would NOT count (migration 446); that is pinned at the db
+/// decomposition would NOT count (migration 497); that is pinned at the db
 /// layer (`claim_is_compound_definer`) and the HTTP route (`assess_app_role`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_refresh_leaves_a_compound_whose_decomposition_the_caller_cannot_see(pool: PgPool) {

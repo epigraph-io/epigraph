@@ -987,7 +987,7 @@ async fn atom_fold_never_reads_compound_rows(pool: PgPool) {
     let (member, group) = fixture::seed_agent_with_group(&pool, "aef-d1").await;
     // `author` is a writer of `group`, so the private decomposition of its
     // PUBLIC claim below (the edge is owned by `group`) is its own side's and
-    // counts toward the compound role: migration 446's author-membership arm,
+    // counts toward the compound role: migration 497's author-membership arm,
     // the case a public claim's owner is world/seed but the decomposition is
     // the author's group's. An outsider's private decomposition would not
     // count (pinned at the db layer and the HTTP route).
