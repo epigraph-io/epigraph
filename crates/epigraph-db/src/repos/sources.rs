@@ -599,38 +599,38 @@ impl SourceOverviewRepository {
         }
         let sql = viewer.splice(
             &format!(
-                "SELECT s.agent_id, s.human, \
+                // MATERIALIZED: merged into the outer query, the call would run
+                // once per use of `human`, not once per claim.
+                "WITH b AS MATERIALIZED ( \
+                     SELECT f.agent_id, \
+                            public.epigraph_operator_bound_at(f.agent_id, f.created_at) AS human \
+                       FROM (SELECT c.agent_id, c.created_at, \
+                                    row_number() OVER ( \
+                                        PARTITION BY c.agent_id \
+                                        ORDER BY c.created_at DESC, c.id DESC) AS nth \
+                               FROM claims c \
+                              WHERE c.agent_id = ANY($1) \
+                                AND COALESCE(c.is_current, true) \
+                                AND ($2::uuid IS NULL OR c.theme_id = $2::uuid) \
+                                AND ($3::uuid[] IS NULL OR c.id = ANY($3::uuid[])) \
+                                /* {{VISIBILITY:c}} */ \
+                                AND NOT EXISTS ( \
+                                    SELECT 1 FROM edges ae \
+                                     WHERE ae.target_id = c.id \
+                                       AND ae.target_type = 'claim' \
+                                       AND ae.source_type = 'paper' \
+                                       AND lower(ae.relationship) = 'asserts' \
+                                       AND (ae.valid_to IS NULL OR ae.valid_to > now()) \
+                                       AND {marked} \
+                                       /* {{EDGE_VISIBILITY:ae}} */)) f \
+                      WHERE f.nth <= $4) \
+                 SELECT s.agent_id, s.human, \
                         left(CASE WHEN public.epigraph_human_named_to_viewer(s.human) \
                                   THEN a.display_name \
                                   ELSE public.epigraph_unnamed_agent_name(s.human) END, \
                              {SOURCE_TEXT_MAX}) AS display_name \
                    FROM (SELECT b.agent_id, b.human, COUNT(*) AS n \
-                           FROM (SELECT f.agent_id, \
-                                        public.epigraph_operator_bound_at(f.agent_id, f.created_at) \
-                                            AS human \
-                                   FROM (SELECT c.agent_id, c.created_at, \
-                                                row_number() OVER ( \
-                                                    PARTITION BY c.agent_id \
-                                                    ORDER BY c.created_at DESC, c.id DESC) AS nth \
-                                           FROM claims c \
-                                          WHERE c.agent_id = ANY($1) \
-                                            AND COALESCE(c.is_current, true) \
-                                            AND ($2::uuid IS NULL OR c.theme_id = $2::uuid) \
-                                            AND ($3::uuid[] IS NULL OR c.id = ANY($3::uuid[])) \
-                                            /* {{VISIBILITY:c}} */ \
-                                            AND NOT EXISTS ( \
-                                                SELECT 1 FROM edges ae \
-                                                 WHERE ae.target_id = c.id \
-                                                   AND ae.target_type = 'claim' \
-                                                   AND ae.source_type = 'paper' \
-                                                   AND lower(ae.relationship) = 'asserts' \
-                                                   AND (ae.valid_to IS NULL OR ae.valid_to > now()) \
-                                                   AND {marked} \
-                                                   /* {{EDGE_VISIBILITY:ae}} */)) f \
-                                  WHERE f.nth <= $4 \
-                                  /* a fence: merged into the outer query, the \
-                                     call would run once per use of b.human */ \
-                                 OFFSET 0) b \
+                           FROM b \
                           WHERE b.human IS NOT NULL \
                           GROUP BY b.agent_id, b.human) s \
                    JOIN agents a ON a.id = s.human \

@@ -1106,3 +1106,60 @@ async fn the_people_with_more_claims_come_first(pool: PgPool) {
         assert_eq!(people_of(&page, a), people);
     }
 }
+
+/// The binding is looked up once per claim looked at. Counted, not timed, and
+/// both before and after the planner has statistics.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_binding_is_looked_up_once_per_claim(pool: PgPool) {
+    const CALLS: &str = "SELECT COALESCE(sum(calls), 0)::bigint \
+                           FROM pg_stat_xact_user_functions \
+                          WHERE funcname = 'epigraph_operator_bound_at'";
+    let operator = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator.0).await;
+    let t = theme(&pool, "calls-theme").await;
+    for k in 0..3 {
+        let (bot, _) = agent(&pool, &format!("bot-{k}")).await;
+        retired_link(&pool, bot, operator, 10).await;
+        for i in 0..20 {
+            filed(&pool, bot, t, &format!("claim {k} {i}"), 30).await;
+        }
+    }
+    let viewer = viewer_fixture::public_viewer(&pool).await;
+    for analyzed in [false, true] {
+        if analyzed {
+            sqlx::query("ANALYZE")
+                .execute(&pool)
+                .await
+                .expect("ANALYZE");
+        }
+        // The superuser pool: `track_functions` is not the application's to set.
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL track_functions = 'all'")
+            .execute(&mut *tx)
+            .await
+            .expect("count function calls");
+        let before: i64 = sqlx::query_scalar(CALLS)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("calls before");
+        let page = epigraph_db::SourceOverviewRepository::page(
+            &mut tx,
+            &viewer,
+            &epigraph_db::SourceQuery {
+                scope: epigraph_db::SourceScope::Theme(t),
+                kind: None,
+                after: None,
+                limit: 50,
+                people: true,
+            },
+        )
+        .await
+        .expect("the page");
+        assert_eq!(page.sources.len(), 3);
+        let after: i64 = sqlx::query_scalar(CALLS)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("calls after");
+        assert_eq!(after - before, 60, "analyzed: {analyzed}");
+    }
+}
