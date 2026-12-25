@@ -1256,13 +1256,16 @@ pub async fn upsert_cluster(
 #[derive(Deserialize)]
 pub struct AssignClaimToFrameRequest {
     pub claim_id: Uuid,
-    /// Which hypothesis index this claim maps to (optional)
+    /// Which hypothesis index this claim maps to. Omitted (or `null`), an
+    /// existing assignment keeps the index it has.
     pub hypothesis_index: Option<i32>,
 }
 
 /// Assign a claim to a frame
 ///
 /// POST /api/v1/frames/:id/assign-claim
+///
+/// Answers with the `hypothesis_index` the assignment holds after the call.
 ///
 /// # Errors
 /// 404 for a frame or claim the caller cannot read; 403, with nothing written,
@@ -1294,7 +1297,7 @@ pub async fn assign_claim_to_frame(
         })?;
     require_readable_claim(&mut tx, &viewer, request.claim_id).await?;
 
-    FrameRepository::assign_claim(
+    let hypothesis_index = FrameRepository::assign_claim(
         &mut *tx,
         request.claim_id,
         frame_id,
@@ -1331,7 +1334,7 @@ pub async fn assign_claim_to_frame(
         Json(serde_json::json!({
             "claim_id": request.claim_id,
             "frame_id": frame_id,
-            "hypothesis_index": request.hypothesis_index,
+            "hypothesis_index": hypothesis_index,
             "assigned": true,
         })),
     ))

@@ -477,6 +477,15 @@ used to be clamped. Re-ingesting the same
 `canonical_name` + `generation` is a no-op: it writes nothing at all, not
 even the goal embedding.
 
+**Step claim ids.** The answer carries `step_claim_ids`, the stored plan's step
+claims in plan order: entry `i` is the claim the outcome tools attach
+`step_index` `i` to. After a re-ingest they are the existing workflow's steps,
+even if the submitted text differs. The list ends before the first step you
+cannot read, as step resolution in the outcome tools does. Two steps with the
+same text are one claim. The field is absent when `matched_existing` is true:
+nothing was stored, and the matched workflow's plan is read with
+`get_workflow_plan`.
+
 **Metadata.** `source.metadata` is stored on the workflow row, except the keys
 the server owns, which are dropped without an error: the submitter, and
 `portability` / `portability_wfd1`, which only `set_workflow_portability`

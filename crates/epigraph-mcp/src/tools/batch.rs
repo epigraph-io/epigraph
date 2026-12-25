@@ -255,6 +255,14 @@ pub async fn system_stats(
         // the edge one: readable claims with and without a signature.
         stats["claims_signed"] = serde_json::json!(counts.signed_claims.unwrap_or(0));
         stats["claims_unsigned"] = serde_json::json!(counts.unsigned_claims.unwrap_or(0));
+
+        // Whether the cross-source sweep is keeping up with the readable claims.
+        let sweep =
+            epigraph_db::CorpusStatsRepository::cross_source_sweep_status_conn(&mut read, viewer)
+                .await
+                .map_err(internal_error)?;
+        stats["cross_source_last_scan_at"] = serde_json::json!(sweep.last_scan_at);
+        stats["cross_source_never_scanned"] = serde_json::json!(sweep.never_scanned);
     }
     read.commit().await.map_err(internal_error)?;
 

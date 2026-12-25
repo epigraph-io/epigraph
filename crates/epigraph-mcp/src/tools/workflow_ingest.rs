@@ -35,6 +35,14 @@ pub struct IngestWorkflowResponse {
     pub workflow_id: String,
     pub canonical_name: String,
     pub generation: i32,
+    /// The stored plan's step claims in plan order: entry `i` is the claim the
+    /// outcome tools resolve `step_index` `i` to, because both read
+    /// `WorkflowRepository::plan_step_claim_ids`. On a re-ingest these are the
+    /// EXISTING workflow's steps, not the submitted text's. The list ends
+    /// before the first step the caller cannot resolve. Absent with
+    /// `matched_existing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_claim_ids: Option<Vec<uuid::Uuid>>,
     pub claims_ingested: usize,
     pub claims_skipped_dedup: usize,
     pub executes_edges: usize,
@@ -99,6 +107,7 @@ impl IngestWorkflowResponse {
             hint: Some(hit.hint("ingest_workflow")),
             canonical_name: hit.canonical_name,
             generation: hit.generation,
+            step_claim_ids: None,
             claims_ingested: 0,
             claims_skipped_dedup: 0,
             executes_edges: 0,
@@ -504,6 +513,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
         ));
     }
     let embed_opt_out = record_ingest_embed_opt_out(&mut tx, &result, opt_out).await?;
+    let step_claim_ids = plan_step_claim_ids(&mut tx, viewer, result.workflow_id).await?;
     tx.commit().await.map_err(|e| {
         crate::errors::internal_error_logged("workflow ingest: could not commit", e)
     })?;
@@ -555,6 +565,7 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
         workflow_id: result.workflow_id.to_string(),
         canonical_name: result.canonical_name,
         generation: result.generation,
+        step_claim_ids: Some(step_claim_ids),
         claims_ingested: result.claims_ingested,
         claims_skipped_dedup: result.claims_skipped_dedup,
         executes_edges: result.executes_edges_created,
@@ -578,6 +589,20 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
         hint: None,
     };
     Ok((response, inserted))
+}
+
+/// [`IngestWorkflowResponse::step_claim_ids`], read on the ingest's own
+/// transaction so that a new plan's uncommitted rows are in it.
+async fn plan_step_claim_ids(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    workflow_id: uuid::Uuid,
+) -> Result<Vec<uuid::Uuid>, McpError> {
+    epigraph_db::WorkflowRepository::plan_step_claim_ids(conn, viewer, workflow_id)
+        .await
+        .map_err(|e| {
+            crate::errors::internal_error_logged("workflow ingest: could not read the steps", e)
+        })
 }
 
 /// Record a workflow ingest's embed opt-out (migration 382, backlog 58b5433e)
@@ -746,7 +771,7 @@ pub async fn do_ingest_workflow_via_pool(
     extraction: &WorkflowExtraction,
 ) -> Result<IngestWorkflowResponse, McpError> {
     let plan = epigraph_ingest::workflow::builder::build_ingest_plan(extraction);
-    let result = {
+    let (result, step_claim_ids) = {
         // Named `unstamped_tx`, not `tx`: `residual_unstamped_writes.rs`'s
         // executor-call register counts calls spelled `&mut tx` as STAMPED, and
         // this one is not.
@@ -762,10 +787,12 @@ pub async fn do_ingest_workflow_via_pool(
         )
         .await
         .map_err(|e| crate::errors::executor_caller_error("workflow ingest", e))?;
+        let step_claim_ids =
+            plan_step_claim_ids(&mut unstamped_tx, viewer, result.workflow_id).await?;
         unstamped_tx.commit().await.map_err(|e| {
             crate::errors::internal_error_logged("workflow ingest: could not commit", e)
         })?;
-        result
+        (result, step_claim_ids)
     };
     {
         let mut ds_conn = pool.acquire().await.map_err(|e| {
@@ -777,6 +804,7 @@ pub async fn do_ingest_workflow_via_pool(
         workflow_id: result.workflow_id.to_string(),
         canonical_name: result.canonical_name.clone(),
         generation: result.generation,
+        step_claim_ids: Some(step_claim_ids),
         claims_ingested: result.claims_ingested,
         claims_skipped_dedup: result.claims_skipped_dedup,
         executes_edges: result.executes_edges_created,
