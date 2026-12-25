@@ -15,8 +15,10 @@
 //!
 //! This drives the sampler's exact composition — repo read → `Family`
 //! `get_or_create` → `.set()` → registry encode — against real rows. What it
-//! does NOT cover is the `tokio::spawn` + `interval` wrapper in
-//! `bin/server.rs`, which has no logic beyond the loop.
+//! does NOT run is the `tokio::spawn` + `interval` wrapper in
+//! `bin/server.rs`, which has no logic beyond the loop; that the loop calls
+//! each sampler is read from its source, in
+//! [`the_server_loop_calls_every_sampler`].
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -416,9 +418,11 @@ async fn a_failed_reseal_read_exports_unknown_and_recovers(pool: PgPool) {
     assert_eq!(reseal_gauge(&metrics), 1, "the next good sample is shown");
 }
 
-/// A definer that cannot read every group says so, and the gauge shows `-1`.
+/// A definer whose owner is not a member of the maintenance role returns no
+/// count: the gauge shows `-1` and the log says why.
+#[tracing_test::traced_test]
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_partial_reseal_count_is_exported_as_unknown(pool: PgPool) {
+async fn a_reseal_count_not_taken_is_exported_as_unknown_and_logged(pool: PgPool) {
     let app = application_pool(&pool).await;
     let metrics = Metrics::new();
     let mut sampler = TenancyGaugeSampler::new();
@@ -429,6 +433,11 @@ async fn a_partial_reseal_count_is_exported_as_unknown(pool: PgPool) {
         .await
         .expect("sample");
     assert_eq!(reseal_gauge(&metrics), 1, "CALIBRATION: a good sample");
+    let warning = "epigraph_groups_reseal_overdue() returned no count";
+    assert!(
+        !logs_contain(warning),
+        "CALIBRATION: a good sample logs none"
+    );
 
     // An owner that is not a member of `epigraph_maintenance`.
     sqlx::query("ALTER FUNCTION public.epigraph_groups_reseal_overdue() OWNER TO epigraph_app")
@@ -442,6 +451,32 @@ async fn a_partial_reseal_count_is_exported_as_unknown(pool: PgPool) {
     assert_eq!(
         reseal_gauge(&metrics),
         -1,
-        "a count that is not of the whole instance is not shown as one"
+        "a count that was not taken is unknown"
     );
+    assert!(
+        logs_contain(warning),
+        "the sampler returns Ok here, so this warning is the only explanation of the -1"
+    );
+}
+
+/// The server's sampling loop calls all three samplers. A sampler nobody
+/// calls leaves its gauge at the start value, and no test above would notice.
+#[test]
+fn the_server_loop_calls_every_sampler() {
+    let code: String = include_str!("../src/bin/server.rs")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let (_, sampling) = code
+        .split_once("TenancyGaugeSampler::new();loop{ticker.tick().await;")
+        .expect("the sampling loop of bin/server.rs");
+    for call in [
+        "sampler.sample(&sampler_pool,&sampler_metrics).await",
+        "sampler.sample_reseal_required(&sampler_pool,&sampler_metrics).await",
+        "sampler.sample_canary(&canary_state,&sampler_metrics).await",
+    ] {
+        assert!(sampling.contains(call), "the loop no longer calls `{call}`");
+    }
 }

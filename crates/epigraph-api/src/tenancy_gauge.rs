@@ -124,9 +124,10 @@ impl TenancyGaugeSampler {
     ///
     /// Never zero and never the previous value: zero is the healthy value, so
     /// either would report an instance nobody measured. That covers a failed
-    /// read, a database below migration 498, and a definer that says it could
-    /// not count every group (`None`). An alert on `> 0` ignores `-1`; alert
-    /// on `< 0` to learn that the count is missing.
+    /// read, a database below migration 498, and a definer whose owner is not a
+    /// member of the maintenance role (`None`). An alert on `> 0` ignores `-1`;
+    /// alert on `< 0` held for several sample intervals to learn that the count
+    /// is missing: one failed read shows `-1` until the next good sample.
     ///
     /// # Errors
     ///
@@ -143,8 +144,8 @@ impl TenancyGaugeSampler {
         metrics.groups_reseal_required.set(counted.unwrap_or(-1));
         if read?.is_none() {
             tracing::warn!(
-                "public.epigraph_groups_reseal_overdue() could not count every group (it is not \
-                 owned by epigraph_maintenance); exporting -1 (unmeasured). See \
+                "public.epigraph_groups_reseal_overdue() returned no count (its owner is not a \
+                 member of epigraph_maintenance); exporting -1 (unmeasured). See \
                  `epigraph-tenancy-backfill verify`"
             );
         }

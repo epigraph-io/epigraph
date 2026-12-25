@@ -113,24 +113,23 @@ pub struct Metrics {
     /// process failure, and a gauge without the age clause alerts on the first
     /// and so gets muted before it can report the second.
     ///
-    /// **In this release the series is monotone non-decreasing, and a reader
-    /// deciding whether the alert is actionable needs to know that.** Nothing
-    /// clears `groups.reseal_required_at`: rotation deliberately does not
-    /// (§6.7 point 3 gives the clearing to the re-seal handler, when the last
-    /// `claim_encryption` row has actually moved) and that handler is not
-    /// built. So read this as "groups that have EVER incurred an unrotated
-    /// removal older than 7 days", not "groups currently owing one" — a group
-    /// stays counted after its admin has done everything the system asks. The
-    /// gauge is still worth having in that form, but an alert wired to it will
-    /// not clear on remediation, which is a property of the deferred design and
-    /// not of the sampler.
+    /// **An alert on this series does not clear when an admin rotates.**
+    /// Rotation does not clear `groups.reseal_required_at` (§6.7 point 3).
+    /// `epigraph_jobs::privatization::PrivatizationResealHandler` does, in the
+    /// `drain_jobs` run after a seal or unseal commit, once no
+    /// `claim_encryption` row of the group is bound to an older epoch. The
+    /// routes that enqueue that check answer 501 on a server without a
+    /// maintenance surface, which is every `bin/server.rs`, so there the mark
+    /// stays set and the count falls only when a mark is cleared by hand. Read
+    /// it as "groups with an unrotated removal older than seven days that no
+    /// re-seal check has cleared".
     ///
     /// A `Gauge`, and sampled rather than incremented: the value is a `count(*)`
     /// the database owns, and it falls whenever the underlying count does.
     /// Fed by `tenancy_gauge::TenancyGaugeSampler::sample_reseal_required` for
     /// the same reason as its neighbours — `Collector::encode` is synchronous
     /// and cannot await sqlx. Seeded to -1, and set back to -1 by a sample that
-    /// could not count every group, because 0 is the healthy value and
+    /// took no count, because 0 is the healthy value and
     /// publishing it unmeasured would report a clean instance nobody has
     /// looked at.
     ///
