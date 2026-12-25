@@ -1,7 +1,9 @@
 # SHACL shapes for the EpiGraph research-record vocabulary, v0.
-# The fields and bounds are those of schema.json; on top of them these shapes
-# check the ends of the relations. Shapes are open: an undescribed property is
-# not an error.
+# The fields and bounds are those of schema.json. On top of them these shapes
+# check what a record points at, the ends of the relations and that belief does
+# not exceed plausibility. Shapes are open: an undescribed property is not an
+# error. They see only triples, so a record needs both checks: ns/README.md
+# lists what each one misses.
 @prefix rr: <https://w3id.org/epigraph/ns/rr#> .
 @prefix shape: <https://w3id.org/epigraph/ns/rr/v0/shapes.ttl#> .
 @prefix sh: <http://www.w3.org/ns/shacl#> .
@@ -91,7 +93,7 @@ shape:Source a sh:NodeShape ;
         [ sh:path rr:doi ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ,
         [ sh:path rr:title ; sh:datatype xsd:string ; sh:maxCount 1 ] ,
         [ sh:path rr:journal ; sh:datatype xsd:string ; sh:maxCount 1 ] ,
-        [ sh:path rr:licence ; sh:datatype xsd:string ; sh:maxCount 1 ] ,
+        [ sh:path rr:licence ; sh:datatype xsd:string ; sh:pattern "^[^ ]([\\s\\S]*[^ ])?$" ; sh:maxCount 1 ] ,
         [ sh:path rr:created_at ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] .
 
 shape:Instrument a sh:NodeShape ;

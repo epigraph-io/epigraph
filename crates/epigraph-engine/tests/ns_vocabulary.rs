@@ -1,31 +1,22 @@
 //! The record vocabulary under `ns/` describes what the kernel stores: its
 //! namespaces are the ones the PROV-O export uses, its relations are
 //! registered edges between the registered types, and its fields are real
-//! columns, required exactly when the column is `NOT NULL`.
+//! columns, required exactly when the column is `NOT NULL` and bounded as the
+//! column's CHECKs bound it.
 //!
-//! That the three files agree with each other and accept and refuse the right
-//! records is checked by `tests/ci/test_ns_vocabulary.py`.
+//! This file holds `schema.json` to the registry and the tables.
+//! `tests/ci/test_ns_vocabulary.py` holds the context and `shapes.ttl` to
+//! `schema.json`, so all three rest on the same source.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use epigraph_core::relation_registry::{lookup, Endpoint};
+use epigraph_core::relation_registry::lookup;
 use epigraph_engine::export::prov::{EPIGRAPH_RR_VOCAB, PROV_NAMESPACE};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::PgPool;
 
 const CONTEXT: &str = include_str!("../../../ns/rr/v0/context.jsonld");
 const SCHEMA: &str = include_str!("../../../ns/rr/v0/schema.json");
-
-/// Each kind's `entity_types.type_name`.
-const ENTITY_TYPES: [(&str, &str); 7] = [
-    ("Artifact", "source_artifact"),
-    ("Claim", "claim"),
-    ("Instrument", "agent"),
-    ("Protocol", "workflow"),
-    ("Request", "claim"),
-    ("Run", "experiment"),
-    ("Source", "paper"),
-];
 
 fn json(text: &str) -> Value {
     serde_json::from_str(text).expect("ns/ holds valid JSON")
@@ -74,6 +65,11 @@ fn relations(def: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The `entity_types.type_name` a kind's records have as edge ends.
+fn entity_type(def: &Value) -> &str {
+    def["x-epigraph-entity-type"].as_str().expect("entity type")
+}
+
 /// The `udt_name`s a property's values can be stored in.
 fn stored_as(name: &str, property: &Value) -> &'static [&'static str] {
     if let Some(def) = reference(property) {
@@ -111,7 +107,6 @@ fn the_context_uses_the_exports_namespaces() {
 /// vocabulary describes it.
 #[test]
 fn every_relation_is_registered_for_its_kind() {
-    let entity: BTreeMap<_, _> = ENTITY_TYPES.into_iter().collect();
     let mut seen = BTreeSet::new();
     for (kind, (_, def)) in kinds(&json(SCHEMA)) {
         if kind == "Request" {
@@ -121,7 +116,7 @@ fn every_relation_is_registered_for_its_kind() {
             let spec = lookup(&relation).unwrap_or_else(|| panic!("{relation} is not registered"));
             assert_eq!(spec.name, relation, "not the canonical spelling");
             assert!(
-                spec.domain.admits(entity[kind.as_str()]),
+                spec.domain.admits(entity_type(&def)),
                 "{relation} does not start at a {kind}"
             );
             seen.insert(relation);
@@ -133,62 +128,36 @@ fn every_relation_is_registered_for_its_kind() {
     );
 }
 
-/// The relation ends `shapes.ttl` constrains are the registry's. The shapes
-/// are written against these sets, so a change to one must reach the other.
+/// `x-epigraph-relations` names every relation the kinds have, with the ends
+/// the registry gives it. The Python test holds the shapes to that table.
 #[test]
-fn the_relation_ends_the_shapes_assume_are_the_registrys() {
-    let any = Endpoint::Any;
-    for (relation, domain, range) in [
-        (
-            "associated_with",
-            Endpoint::OneOf(&["activity", "experiment"]),
-            Endpoint::OneOf(&["agent"]),
-        ),
-        (
-            "based_on",
-            Endpoint::OneOf(&["source_artifact"]),
-            Endpoint::OneOf(&["source_artifact"]),
-        ),
-        (
-            "generated",
-            Endpoint::OneOf(&["activity", "agent", "claim", "experiment", "span"]),
-            any,
-        ),
-        (
-            "tests_hypothesis",
-            Endpoint::OneOf(&["experiment"]),
-            Endpoint::OneOf(&["claim"]),
-        ),
-        (
-            "used",
-            Endpoint::OneOf(&["activity", "experiment"]),
-            Endpoint::OneOf(&["agent", "source_artifact"]),
-        ),
-        ("contradicts", any, any),
-        ("corroborates", any, any),
-        ("elaborates", any, any),
-        ("generalizes", any, any),
-        ("refutes", any, any),
-        ("specializes", any, any),
-        ("supports", any, any),
-    ] {
+fn the_relation_ends_are_the_registrys() {
+    let schema = json(SCHEMA);
+    let mut table = schema["x-epigraph-relations"]
+        .as_object()
+        .expect("x-epigraph-relations")
+        .clone();
+    table.remove("$comment");
+    let described: BTreeSet<String> = kinds(&schema)
+        .values()
+        .flat_map(|(_, def)| relations(def))
+        .collect();
+    assert_eq!(table.keys().cloned().collect::<BTreeSet<_>>(), described);
+    for (relation, ends) in &table {
         let spec = lookup(relation).expect("registered");
-        assert_eq!((spec.domain, spec.range), (domain, range), "{relation}");
+        let registered = json!({ "from": spec.domain.types(), "to": spec.range.types() });
+        assert_eq!(ends, &registered, "{relation}");
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn every_kind_is_stored_in_its_entity_types_table(pool: PgPool) {
     let kinds = kinds(&json(SCHEMA));
-    let entity: BTreeMap<_, _> = ENTITY_TYPES.into_iter().collect();
-    assert_eq!(
-        kinds.keys().map(String::as_str).collect::<Vec<_>>(),
-        entity.keys().copied().collect::<Vec<_>>()
-    );
-    for (kind, (table, _)) in &kinds {
+    assert_eq!(kinds.len(), 7, "{:?}", kinds.keys());
+    for (kind, (table, def)) in &kinds {
         let registered: Option<String> =
             sqlx::query_scalar("SELECT table_name FROM public.entity_types WHERE type_name = $1")
-                .bind(entity[kind.as_str()])
+                .bind(entity_type(def))
                 .fetch_one(&pool)
                 .await
                 .expect("the entity type exists");
@@ -238,31 +207,132 @@ async fn every_field_is_a_column_and_is_required_when_not_null(pool: PgPool) {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A field is bounded to 0..1 exactly when its column's CHECK bounds it.
+/// The keywords that limit a property's values, beyond its type. References,
+/// timestamps and lists are limited by their form, not by a CHECK, and the run
+/// states have their own test.
+fn bounds(schema: &Value, property: &Value) -> Value {
+    let property = match reference(property) {
+        Some("reference" | "timestamp" | "labels") => return json!({}),
+        Some(def) => &schema["$defs"][def],
+        None => property,
+    };
+    let mut keywords = property.as_object().expect("a schema").clone();
+    for other in ["$comment", "type", "enum"] {
+        keywords.remove(other);
+    }
+    Value::Object(keywords)
+}
+
+/// Every single-column CHECK on a described column, beside the bounds that say
+/// the same in the schema. A field has bounds only if it is listed here.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_bounded_fields_are_the_checked_columns(pool: PgPool) {
+async fn the_bounds_are_the_columns_checks(pool: PgPool) {
+    let unit = || json!({ "minimum": 0, "maximum": 1 });
+    // (field, its column's CHECK, the schema's bounds)
+    let expected: [(&str, Option<&str>, Value); 8] = [
+        // No CHECK: the pattern is how the column's bytes are written.
+        (
+            "Artifact.content_hash",
+            None,
+            json!({ "pattern": "^([0-9a-f]{2})*$" }),
+        ),
+        (
+            "Claim.belief",
+            Some(
+                "CHECK (((belief IS NULL) OR ((belief >= (0.0)::double \
+                 precision) AND (belief <= (1.0)::double precision))))",
+            ),
+            unit(),
+        ),
+        (
+            "Claim.content",
+            Some("CHECK ((length(TRIM(BOTH FROM content)) > 0))"),
+            json!({ "pattern": "[^ ]" }),
+        ),
+        (
+            "Claim.content_hash",
+            Some("CHECK ((octet_length(content_hash) = 32))"),
+            json!({ "pattern": "^[0-9a-f]{64}$" }),
+        ),
+        (
+            "Claim.plausibility",
+            Some(
+                "CHECK (((plausibility IS NULL) OR ((plausibility >= \
+                 (0.0)::double precision) AND (plausibility <= (1.0)::double \
+                 precision))))",
+            ),
+            unit(),
+        ),
+        (
+            "Claim.truth_value",
+            Some(
+                "CHECK (((truth_value >= (0.0)::double precision) AND \
+                 (truth_value <= (1.0)::double precision)))",
+            ),
+            unit(),
+        ),
+        (
+            "Instrument.display_name",
+            Some(
+                "CHECK (((display_name IS NULL) OR (length(TRIM(BOTH FROM \
+                 display_name)) > 0)))",
+            ),
+            json!({ "pattern": "[^ ]" }),
+        ),
+        (
+            "Source.licence",
+            Some(
+                "CHECK (((licence IS NULL) OR ((licence <> ''::text) AND \
+                 (licence = btrim(licence)))))",
+            ),
+            json!({ "pattern": r"^[^ ]([\s\S]*[^ ])?$" }),
+        ),
+    ];
+
     let schema = json(SCHEMA);
-    let bounded: Vec<String> = columns(&schema["$defs"]["Claim"])
-        .into_iter()
-        .filter(|(_, p)| reference(p) == Some("probability"))
-        .map(|(name, _)| name)
+    let mut bounded = BTreeMap::new();
+    let mut checked: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (kind, (table, def)) in kinds(&schema) {
+        if kind == "Request" {
+            continue; // `allOf` Claim
+        }
+        let described = columns(&def);
+        for (name, property) in &described {
+            let bounds = bounds(&schema, property);
+            if bounds != json!({}) {
+                bounded.insert(format!("{kind}.{name}"), bounds);
+            }
+        }
+        let checks: Vec<(String, String)> = sqlx::query_as(
+            "SELECT a.attname::text, pg_get_constraintdef(c.oid) \
+               FROM pg_constraint c \
+               JOIN pg_attribute a ON a.attrelid = c.conrelid AND c.conkey = ARRAY[a.attnum] \
+              WHERE c.conrelid = ('public.' || $1)::regclass AND c.contype = 'c' \
+                AND a.attname = ANY ($2) AND (a.attname, $1) <> ('status', 'experiments') \
+              ORDER BY 1, 2",
+        )
+        .bind(&table)
+        .bind(described.into_keys().collect::<Vec<_>>())
+        .fetch_all(&pool)
+        .await
+        .expect("read the CHECKs");
+        for (name, check) in checks {
+            checked
+                .entry(format!("{kind}.{name}"))
+                .or_default()
+                .push(check);
+        }
+    }
+    let expected_checks: BTreeMap<String, Vec<String>> = expected
+        .iter()
+        .filter_map(|(field, check, _)| Some(((*field).to_string(), vec![(*check)?.to_string()])))
         .collect();
-    let described: Vec<String> = columns(&schema["$defs"]["Claim"]).into_keys().collect();
-    let checked: Vec<String> = sqlx::query_scalar(
-        "SELECT a.attname::text FROM pg_constraint c \
-           JOIN pg_attribute a ON a.attrelid = c.conrelid AND c.conkey = ARRAY[a.attnum] \
-          WHERE c.conrelid = 'public.claims'::regclass AND c.contype = 'c' \
-            AND a.atttypid = 'float8'::regtype \
-            AND pg_get_constraintdef(c.oid) LIKE '%>= (0%' \
-            AND pg_get_constraintdef(c.oid) LIKE '%<= (1%' \
-            AND a.attname = ANY ($1) \
-          ORDER BY a.attname COLLATE \"C\"",
-    )
-    .bind(&described)
-    .fetch_all(&pool)
-    .await
-    .expect("read the CHECKs");
-    assert_eq!(bounded, checked);
+    assert_eq!(checked, expected_checks);
+    let expected_bounds: BTreeMap<String, Value> = expected
+        .into_iter()
+        .map(|(field, _, bounds)| (field.to_string(), bounds))
+        .collect();
+    assert_eq!(bounded, expected_bounds);
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -2,9 +2,11 @@
 shapes agree with each other and accept and refuse the records they should.
 
 Every sample goes through real processors: rdflib expands it with the context,
-pyshacl validates the graph, jsonschema validates the document. That the fields
-are real columns and the relations registered edges is checked by
-crates/epigraph-engine/tests/ns_vocabulary.rs.
+pyshacl validates the graph, jsonschema validates the document.
+
+crates/epigraph-engine/tests/ns_vocabulary.rs holds schema.json (its fields,
+bounds and `x-epigraph-relations` table) to the columns and the relation
+registry. This file holds the shapes and the context to schema.json.
 """
 
 import copy
@@ -28,6 +30,7 @@ SHACL_OF_SHACL = Graph().parse(files("pyshacl") / "assets" / "shacl-shacl.ttl", 
 SHAPES = Graph().parse(V0 / "shapes.ttl", format="turtle")
 
 BELIEF = {"truth_value", "belief", "plausibility", "pignistic_prob"}
+RELATIONS = {n: e for n, e in SCHEMA["x-epigraph-relations"].items() if n != "$comment"}
 KINDS = {name for name, d in DEFS.items() if "x-epigraph-table" in d}
 NON_CLAIMS = sorted(KINDS - {"Claim", "Request"})
 T = "2026-01-02T03:04:05Z"
@@ -109,6 +112,36 @@ def shape_properties(kind):
     }
 
 
+def limits(schema):
+    """The JSON Schema keywords that limit a property, `$ref`s followed."""
+    merged = {k: v for k, v in schema.items() if k not in {"$ref", "allOf", "$comment"}}
+    for part in [schema] * ("$ref" in schema) + schema.get("allOf", []):
+        merged |= limits(DEFS[part["$ref"].removeprefix("#/$defs/")])
+    return merged
+
+
+def shape_limits(schema):
+    """The SHACL constraints that say what a property's JSON Schema says."""
+    refs, keywords = json.dumps(schema), limits(schema)
+    expected = {}
+    if "#/$defs/reference" in refs:
+        return expected  # IRIs: the tests of the ends below
+    if "#/$defs/timestamp" in refs:
+        return {SH.datatype: XSD.dateTime}  # the datatype has the form
+    if "enum" in keywords:
+        return {SH["in"]: keywords["enum"]}
+    kind = keywords.pop("type")
+    if kind == "array":
+        kind = keywords.pop("items")["type"]
+        if "contains" in keywords:
+            expected[SH.hasValue] = keywords.pop("contains")["const"]
+    types = {"string": XSD.string, "number": XSD.double, "integer": XSD.integer, "boolean": XSD.boolean}
+    expected[SH.datatype] = types[kind]
+    names = {"pattern": SH.pattern, "minimum": SH.minInclusive, "maximum": SH.maxInclusive}
+    # A keyword with no SHACL counterpart here is a KeyError: add it to both.
+    return expected | {names[k]: v for k, v in keywords.items()}
+
+
 def is_list(schema):
     refs = json.dumps(schema)
     return "#/$defs/labels" in refs or "#/$defs/references" in refs
@@ -171,6 +204,23 @@ def test_schema_shapes_and_context_describe_the_same_fields(kind):
             assert term["@type"] == "@id", name
 
 
+@pytest.mark.parametrize("kind", sorted(KINDS - {"Request"}))
+def test_the_shapes_have_the_schemas_bounds_and_no_others(kind):
+    # Compared elsewhere: the cardinality above, the ends of references below,
+    # belief <= plausibility (which JSON Schema cannot say) in its own test.
+    elsewhere = {SH.path, SH.minCount, SH.maxCount, SH.node, SH.nodeKind, SH.lessThanOrEquals}
+    for name, prop in shape_properties(kind).items():
+        found = {}
+        for constraint, value in SHAPES.predicate_objects(prop):
+            if constraint in elsewhere:
+                continue
+            assert constraint not in found, (name, constraint)
+            if constraint == SH["in"]:
+                value = [v.toPython() for v in Collection(SHAPES, value)]
+            found[constraint] = value.toPython() if isinstance(value, Literal) else value
+        assert found == shape_limits(fields(kind)[name]), name
+
+
 def test_the_context_declares_nothing_else():
     described = {f for k in KINDS for f in fields(k)}
     prefixes = {"rr", "prov", "xsd"}
@@ -211,6 +261,9 @@ def test_only_claims_carry_belief(kind, field):
         edited("Protocol", generation=1.5),
         edited("Artifact", content_hash="xyz"),
         edited("Source", title=["a", "b"]),
+        edited("Source", licence=""),
+        edited("Source", licence=" CC-BY "),
+        edited("Source", licence="CC-BY "),
         edited("Instrument", labels=["person"]),
         edited("Instrument", display_name=" "),
     ],
@@ -218,6 +271,59 @@ def test_only_claims_carry_belief(kind, field):
 )
 def test_a_bad_value_is_refused_by_both(record):
     assert not schema_ok(record)
+    assert not shacl(record)[0]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        edited("Claim", pignistic_prob=1.5),
+        edited("Claim", pignistic_prob=-0.5),
+        edited("Claim", truth_value=0, belief=0, plausibility=1),
+        edited("Artifact", content_hash=""),
+        edited("Source", licence="X"),
+        edited("Source", licence="All rights reserved"),
+        edited("Source", title=""),
+    ],
+    ids=lambda r: f"{r['@type']}",
+)
+def test_a_value_the_column_can_hold_is_accepted_by_both(record):
+    assert schema_ok(record)
+    conforms, text = shacl(record)
+    assert conforms, text
+
+
+# What ns/README.md says each file misses on its own.
+@pytest.mark.parametrize(
+    "record",
+    [
+        edited("Claim", drop=["@type"]),
+        edited("Claim", **{"@type": "claim"}),
+        edited("Claim", supersedes=None),
+        edited("Claim", drop=["labels"]),
+        edited("Claim", agent_id="not-an-iri"),
+        edited("Claim", truth_value="0.5"),
+    ],
+    ids=["untyped", "misspelt-type", "null", "no-labels", "relative-iri", "number-as-text"],
+)
+def test_only_the_schema_refuses(record):
+    assert not schema_ok(record)
+    assert shacl(record)[0]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        edited("Claim", tests_hypothesis=[rec("claim", 2)]),
+        edited("Claim", belief=0.95, plausibility=0.9),
+        edited("Run", **{"rr:truth_value": 0.5}),
+        edited("Run", **{str(RR.truth_value): 0.5}),
+        edited("Claim", created_at="2026-13-45T03:04:05Z"),
+    ],
+    ids=["wrong-subject", "belief-above-plausibility", "prefixed-belief", "full-iri-belief", "impossible-date"],
+)
+def test_only_the_shapes_refuse(record):
+    assert schema_ok(record)
     assert not shacl(record)[0]
 
 
@@ -249,44 +355,59 @@ def test_an_integer_belief_is_a_double():
     assert value.datatype == XSD.double and float(value) == 1.0
 
 
-# (record, field, the kinds its value may be described as). `generated` and the
-# claim relations take any target, so they have no row.
+# (record, field, the kinds its value may be described as) of the columns that
+# name a record.
 RANGES = [
     ("Claim", "supersedes", {"Claim"}),
     ("Claim", "agent_id", {"Instrument"}),
     ("Run", "hypothesis_id", {"Claim"}),
     ("Run", "created_by", {"Instrument"}),
-    ("Run", "tests_hypothesis", {"Claim"}),
-    ("Run", "associated_with", {"Instrument"}),
-    ("Run", "used", {"Artifact", "Instrument"}),
     ("Protocol", "parent_id", {"Protocol"}),
     ("Artifact", "agent_id", {"Instrument"}),
-    ("Artifact", "based_on", {"Artifact"}),
 ]
 
 
 @pytest.mark.parametrize("kind,field,allowed", RANGES, ids=lambda v: v if isinstance(v, str) else "")
-def test_a_reference_to_a_described_record_has_the_right_kind(kind, field, allowed):
+def test_a_column_names_a_record_of_the_right_kind(kind, field, allowed):
     for other in sorted(KINDS - {"Request"}):
         target = edited(other, **{"@id": rec("other", 9)})
-        value = [target["@id"]] if is_list(fields(kind)[field]) else target["@id"]
-        source = edited(kind, **{"@id": rec("source-record", 9), field: value})
+        source = edited(kind, **{"@id": rec("source-record", 9), field: target["@id"]})
         conforms, text = shacl(source, target)
         assert conforms == (other in allowed), (other, text)
 
 
-# relation -> the kinds a described source may have.
-DOMAINS = {
-    "used": {"Run"},
-    "associated_with": {"Run"},
-    "tests_hypothesis": {"Run"},
-    "generated": {"Run", "Claim", "Instrument"},
-    "based_on": {"Artifact"},
-}
+def test_every_column_that_names_a_record_has_a_row():
+    named = {(k, f) for k in KINDS for f, s in fields(k).items() if s == {"$ref": "#/$defs/reference"}}
+    assert named == {(kind, field) for kind, field, _ in RANGES}
 
 
-@pytest.mark.parametrize("relation", sorted(DOMAINS))
-def test_a_relation_starts_at_the_right_kind(relation):
-    for kind in sorted(KINDS - {"Request"}):
-        conforms, text = shacl(edited(kind, **{relation: [rec("untyped", 9)]}))
-        assert conforms == (kind in DOMAINS[relation]), (kind, text)
+def admits(types, kind):
+    """Whether an end of a relation may be `kind`; null is any type."""
+    return types is None or DEFS[kind]["x-epigraph-entity-type"] in types
+
+
+@pytest.mark.parametrize("relation", sorted(RELATIONS))
+def test_a_relation_joins_the_kinds_the_registry_lets_it(relation):
+    ends = RELATIONS[relation]
+    kinds = sorted(KINDS - {"Request"})
+    for kind in kinds:
+        source = edited(kind, **{"@id": rec("source-record", 9), relation: [rec("untyped", 9)]})
+        conforms, text = shacl(source)
+        assert conforms == admits(ends["from"], kind), (kind, text)
+        if not conforms:
+            continue
+        for other in kinds:
+            target = edited(other, **{"@id": rec("untyped", 9)})
+            conforms, text = shacl(source, target)
+            assert conforms == admits(ends["to"], other), (kind, other, text)
+
+
+@pytest.mark.parametrize("kind", sorted(KINDS))
+def test_a_record_and_what_it_names_have_iris(kind):
+    assert not shacl(edited(kind, **{"@id": "_:b"}))[0]
+    if kind == "Request":
+        return
+    for field, schema in fields(kind).items():
+        if "#/$defs/reference" in json.dumps(schema):
+            value = ["_:b"] if is_list(schema) else "_:b"
+            assert not shacl(edited(kind, **{field: value}))[0], field

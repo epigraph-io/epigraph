@@ -41,9 +41,86 @@
       "$ref": "#/$defs/Instrument"
     }
   ],
+  "x-epigraph-relations": {
+    "$comment": "The entity types each relation may start and end at, from the relation registry; null is any type. JSON Schema cannot check them, shapes.ttl does.",
+    "associated_with": {
+      "from": [
+        "activity",
+        "experiment"
+      ],
+      "to": [
+        "agent"
+      ]
+    },
+    "based_on": {
+      "from": [
+        "source_artifact"
+      ],
+      "to": [
+        "source_artifact"
+      ]
+    },
+    "contradicts": {
+      "from": null,
+      "to": null
+    },
+    "corroborates": {
+      "from": null,
+      "to": null
+    },
+    "elaborates": {
+      "from": null,
+      "to": null
+    },
+    "generalizes": {
+      "from": null,
+      "to": null
+    },
+    "generated": {
+      "from": [
+        "activity",
+        "agent",
+        "claim",
+        "experiment",
+        "span"
+      ],
+      "to": null
+    },
+    "refutes": {
+      "from": null,
+      "to": null
+    },
+    "specializes": {
+      "from": null,
+      "to": null
+    },
+    "supports": {
+      "from": null,
+      "to": null
+    },
+    "tests_hypothesis": {
+      "from": [
+        "experiment"
+      ],
+      "to": [
+        "claim"
+      ]
+    },
+    "used": {
+      "from": [
+        "activity",
+        "experiment"
+      ],
+      "to": [
+        "agent",
+        "source_artifact"
+      ]
+    }
+  },
   "$defs": {
     "Claim": {
       "$comment": "A noun claim, the only kind that carries belief.",
+      "x-epigraph-entity-type": "claim",
       "x-epigraph-table": "claims",
       "type": "object",
       "required": [
@@ -137,6 +214,7 @@
     },
     "Request": {
       "$comment": "A research request: a claim labelled `request`, typed as both. It has no fields of its own in v0.",
+      "x-epigraph-entity-type": "claim",
       "x-epigraph-table": "claims",
       "allOf": [
         {
@@ -156,6 +234,7 @@
     },
     "Run": {
       "$comment": "An executed activity.",
+      "x-epigraph-entity-type": "experiment",
       "x-epigraph-table": "experiments",
       "allOf": [
         {
@@ -222,6 +301,7 @@
     },
     "Protocol": {
       "$comment": "One generation of a workflow.",
+      "x-epigraph-entity-type": "workflow",
       "x-epigraph-table": "workflows",
       "allOf": [
         {
@@ -269,6 +349,7 @@
     },
     "Artifact": {
       "$comment": "The identity of a data artifact, never its bytes.",
+      "x-epigraph-entity-type": "source_artifact",
       "x-epigraph-table": "source_artifacts",
       "allOf": [
         {
@@ -320,6 +401,7 @@
     },
     "Source": {
       "$comment": "A published or ingested source document. `doi` holds the document key, which is not always a DOI.",
+      "x-epigraph-entity-type": "paper",
       "x-epigraph-table": "papers",
       "allOf": [
         {
@@ -352,7 +434,8 @@
           "type": "string"
         },
         "licence": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[^ ]([\\s\\S]*[^ ])?$"
         },
         "created_at": {
           "$ref": "#/$defs/timestamp"
@@ -361,6 +444,7 @@
     },
     "Instrument": {
       "$comment": "An agent labelled `instrument`.",
+      "x-epigraph-entity-type": "agent",
       "x-epigraph-table": "agents",
       "allOf": [
         {
