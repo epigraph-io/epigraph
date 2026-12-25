@@ -134,6 +134,53 @@ pub fn public_paper_id(doi: &str) -> Uuid {
     Uuid::new_v5(&PAPER_NAMESPACE, canonical_document_key(doi).as_bytes())
 }
 
+/// Every spelling a DOI key `raw` can be stored under, ASCII-lower-cased:
+/// [`document_key_spellings`], and the bare DOI behind each resolver prefix.
+/// Empty when `raw` names no DOI. The registrant is any run of digits and dots
+/// (`10.6/x`, `10.1000.10/x`), wider than [`is_bare_doi`]: this decides only
+/// whether letter case matters, not what a key is stored as.
+#[must_use]
+pub fn folded_doi_spellings(raw: &str) -> Vec<String> {
+    let t = canonical_document_key(raw);
+    let bare = strip_document_key_prefix(&t).map_or(t.as_str(), str::trim_start);
+    let is_doi = bare
+        .strip_prefix("10.")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(registrant, suffix)| {
+            registrant.bytes().any(|b| b.is_ascii_digit())
+                && registrant.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && !suffix.trim().is_empty()
+        });
+    if !is_doi {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = document_key_spellings(raw)
+        .into_iter()
+        .chain(std::iter::once(bare.to_string()))
+        .chain(DOI_KEY_PREFIXES.iter().map(|p| format!("{p}{bare}")))
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The lookup of [`PaperRepository::find_in_scope_ignoring_case`]: the
+/// [`folded_doi_spellings`] are bound at `$bind`, and `scope` is a trusted
+/// literal as in [`document_key_rows_in_sql`]. The first comparison is the
+/// index condition; its fold follows the database's locale, so the second
+/// narrows it to ASCII. Public so a plan test can EXPLAIN it.
+#[must_use]
+pub fn doi_ignoring_case_sql(bind: usize, scope: &str) -> String {
+    format!(
+        "SELECT id FROM papers \
+          WHERE {DOCUMENT_KEY_FOLD}(doi) = ANY(SELECT {DOCUMENT_KEY_FOLD}(s) \
+                                                FROM unnest(${bind}::text[]) AS s) \
+            AND lower(doi COLLATE \"C\") = ANY(${bind}::text[]) AND ({scope}) \
+          ORDER BY doi COLLATE \"C\" LIMIT 1"
+    )
+}
+
 /// The scope predicate every in-scope `papers` lookup splices into
 /// [`document_key_first_in_sql`]: the declared scope's row, never another's.
 /// `vis` and `owner` are the bind numbers of the declaration's visibility and
@@ -424,6 +471,40 @@ impl PaperRepository {
         .bind(owner)
         .fetch_optional(executor)
         .await?)
+    }
+
+    /// [`Self::find_in_scope`] for a DOI with the whole key compared without
+    /// regard to letter case (ASCII, as DOI names are): the row a source's
+    /// other spelling of the DOI names. `None` for a key that is no DOI.
+    ///
+    /// For a caller that would otherwise insert a second row. The ingest's own
+    /// lookup keeps the suffix case-exact ([`canonical_document_key`]). Run it
+    /// after a miss of [`Self::find_in_scope`], which ranks exact spellings
+    /// first; of several rows that differ only in case this returns the first
+    /// by key. An index probe of `papers_doi_fold_idx` (migration 351), under
+    /// row security too.
+    ///
+    /// # Errors
+    /// `DbError::InvalidData` for an undeclared `decl`; `DbError::QueryFailed`
+    /// if the query fails.
+    pub async fn find_in_scope_ignoring_case<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        doi: &str,
+        decl: epigraph_core::TenancyDecl,
+    ) -> Result<Option<Uuid>, DbError> {
+        let (visibility, owner) = declared(decl)?;
+        let keys = folded_doi_spellings(doi);
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        Ok(
+            sqlx::query_scalar(&doi_ignoring_case_sql(1, &in_scope_predicate(2, 3)))
+                .bind(keys)
+                .bind(visibility)
+                .bind(owner)
+                .fetch_optional(executor)
+                .await?,
+        )
     }
 
     /// Every `papers` row of the document `raw` names that `viewer` may read,
@@ -2909,6 +2990,27 @@ mod document_key_tests {
     use super::*;
 
     const BARE: &str = "10.1021/acsnano.9b05650";
+
+    #[test]
+    fn a_doi_in_any_letter_case_has_one_set_of_folded_spellings() {
+        for (a, b) in [
+            (BARE, "HTTPS://DOI.ORG/10.1021/ACSNANO.9B05650"),
+            ("10.6/AbC", "doi:10.6/aBc"),
+            ("10.1000.10/X", "10.1000.10/x"),
+            ("arXiv:2401.00001v2", "10.48550/ARXIV.2401.00001"),
+        ] {
+            let of = |raw: &str| {
+                folded_doi_spellings(raw)
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            assert!(!of(a).is_disjoint(&of(b)), "{a:?} and {b:?}");
+            assert!(of(a).iter().all(|s| *s == s.to_ascii_lowercase()));
+        }
+        for raw in ["urn:doc:AbC", "10.x/AbC", "10./a", "10.6/", "10.6", ""] {
+            assert!(folded_doi_spellings(raw).is_empty(), "{raw:?}");
+        }
+    }
 
     /// `document_key_rows_sql` skips its case-variant scan when the
     /// spellings array has one element, on the strength of this: a key that

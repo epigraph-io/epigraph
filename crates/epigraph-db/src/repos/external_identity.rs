@@ -282,6 +282,9 @@ pub enum ExternalPaperImport {
     Unchanged { paper_id: Uuid },
     /// A title or journal the paper lacked was filled in.
     Filled { paper_id: Uuid },
+    /// The paper lacks a title or journal the source states, and its owner
+    /// group is not one the caller writes. Nothing written.
+    NotFilled { paper_id: Uuid },
     /// The source states another title, journal or document key than the
     /// paper holds. Nothing written: a paper has no successor, and a stored
     /// value is corrected by the maintenance path only.
@@ -464,6 +467,10 @@ impl ExternalIdentityRepository {
                 )
                 .await?;
                 let id: Uuid = row.id.into();
+                // The content dedup can answer a claim that another import is
+                // retiring; the lock waits for it, and the read below then
+                // sees how it ended.
+                lock_claims(&mut *conn, [id, id]).await?;
                 let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
                     r#"-- VISIBILITY-EXEMPT: WRITE path. Reads back the row this import just created or deduplicated onto, on the caller's stamped transaction.
                      SELECT owner_group_id, is_current FROM claims WHERE id = $1"#,
@@ -481,10 +488,6 @@ impl ExternalIdentityRepository {
                         reason: format!(
                             "this content exists only as a retired claim, so importing it \
                              under {}:{} would give the identity no current holder; import \
-                // The content dedup can answer a claim that another import is
-                // retiring; the lock waits for it, and the read below then
-                // sees how it ended.
-                lock_claims(&mut *conn, [id, id]).await?;
                              it with the source's current content",
                             ext.scheme, ext.id
                         ),
@@ -511,6 +514,11 @@ impl ExternalIdentityRepository {
     /// result in the same statement. The `UPDATE` touches `target` only when
     /// `viewer` may write it (`{WRITABLE:t}`), so a target outside the
     /// viewer's writable set is `NotFound`, as a missing one is.
+    ///
+    /// Both rows are locked first, by a statement of their own. Two imports
+    /// that declare different identities on one claim hold different identity
+    /// locks, and an `UPDATE` that waited for the row would re-read `t` but
+    /// keep its first snapshot of `s`, dropping what the other one declared.
     async fn declare_conn(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
@@ -519,6 +527,7 @@ impl ExternalIdentityRepository {
         ext: &ExternalRef,
         entry: &serde_json::Value,
     ) -> Result<(), DbError> {
+        lock_claims(&mut *conn, [target, source]).await?;
         let sql = viewer.splice_write(
             r#"-- VISIBILITY-EXEMPT: WRITE path. Both rows are the import's own (the claim it wrote, or the record it retired into it), on the caller's stamped transaction.
              UPDATE claims t
@@ -528,11 +537,6 @@ impl ExternalIdentityRepository {
                                     FROM jsonb_array_elements(
                                              CASE WHEN jsonb_typeof(s.properties -> 'external') = 'array'
                                                   THEN s.properties -> 'external'
-    ///
-    /// Both rows are locked first, by a statement of their own. Two imports
-    /// that declare different identities on one claim hold different identity
-    /// locks, and an `UPDATE` that waited for the row would re-read `t` but
-    /// keep its first snapshot of `s`, dropping what the other one declared.
                                                   ELSE '[]'::jsonb END) el
                                    WHERE NOT (lower(btrim(el ->> 'scheme')) = $3
                                               AND CASE WHEN $3 = 'doi'
@@ -541,7 +545,6 @@ impl ExternalIdentityRepository {
                                  '[]'::jsonb) || $5::jsonb),
                     updated_at = NOW()
                FROM claims s
-        lock_claims(&mut *conn, [target, source]).await?;
               WHERE t.id = $1 AND s.id = $2 /* {WRITABLE:t} */"#,
             6,
         );
@@ -672,9 +675,6 @@ impl ExternalIdentityRepository {
         }
         let old = holder.map(|r| r.1);
 
-        let in_force: Option<Uuid> = sqlx::query_scalar(&format!(
-            "-- VISIBILITY-EXEMPT: WRITE path, the dedup probe of the edge writers.\n\
-             SELECT e.id FROM edges e \
         // Before the probe below can answer: whatever else is in force between
         // these claims, the source no longer states this edge.
         if let Some(old) = old {
@@ -694,6 +694,9 @@ impl ExternalIdentityRepository {
             .await?;
         }
 
+        let in_force: Option<Uuid> = sqlx::query_scalar(&format!(
+            "-- VISIBILITY-EXEMPT: WRITE path, the dedup probe of the edge writers.\n\
+             SELECT e.id FROM edges e \
               WHERE ((e.source_id = $1 AND e.target_id = $2) \
                      OR ($3 AND e.source_id = $2 AND e.target_id = $1)) \
                 AND e.source_type = 'claim' AND e.target_type = 'claim' \
@@ -776,7 +779,13 @@ impl ExternalIdentityRepository {
     /// caller's stamped transaction. The identity's paper there, else the
     /// scope's paper of `document_key`, is compared field by field with what
     /// the source states (a field the source leaves out is not compared); see
-    /// [`ExternalPaperImport`] for each outcome. No stored value is replaced.
+    /// [`ExternalPaperImport`] for each outcome. No stored value is replaced,
+    /// and a missing one is filled only on a paper whose owner group `viewer`
+    /// writes.
+    ///
+    /// A document key that is a DOI finds the scope's paper whatever letter
+    /// case either is written in
+    /// ([`PaperRepository::find_in_scope_ignoring_case`]).
     ///
     /// # Errors
     /// * [`DbError::InvalidData`] when `decl` is not declared, when the
@@ -785,6 +794,7 @@ impl ExternalIdentityRepository {
     /// * whatever [`PaperRepository::get_or_create_stored`] returns.
     pub async fn import_paper_conn(
         conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         import: PaperImport<'_>,
     ) -> Result<ExternalPaperImport, DbError> {
         let TenancyDecl::Declared { owner_group_id, .. } = import.decl else {
@@ -816,7 +826,20 @@ impl ExternalIdentityRepository {
             }
             Some((_, id)) => Some(id),
             None => {
-                PaperRepository::find_in_scope(&mut *conn, import.document_key, import.decl).await?
+                let exact =
+                    PaperRepository::find_in_scope(&mut *conn, import.document_key, import.decl)
+                        .await?;
+                match exact {
+                    Some(id) => Some(id),
+                    None => {
+                        PaperRepository::find_in_scope_ignoring_case(
+                            &mut *conn,
+                            import.document_key,
+                            import.decl,
+                        )
+                        .await?
+                    }
+                }
             }
         };
 
@@ -867,6 +890,17 @@ impl ExternalIdentityRepository {
         {
             return Ok(ExternalPaperImport::Unchanged { paper_id });
         }
+        let sql = viewer.splice_write(
+            "SELECT EXISTS (SELECT 1 FROM papers p WHERE p.id = $1 /* {WRITABLE:p} */)",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(paper_id);
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        if !q.fetch_one(&mut *conn).await? {
+            return Ok(ExternalPaperImport::NotFilled { paper_id });
+        }
         // The stored key, not the source's spelling of it: the lookup is
         // case-exact, and another spelling would insert a second paper.
         let filled = PaperRepository::get_or_create_stored(
@@ -903,6 +937,20 @@ async fn lock_identity(
     .bind(owner_group_id)
     .bind(&ext.scheme)
     .bind(&ext.id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Lock the claim rows `ids` until the caller's transaction ends, in id order
+/// so that two callers naming the same pair cannot deadlock on it. A row the
+/// session may not update is not locked, and the writes that follow refuse it.
+async fn lock_claims(conn: &mut sqlx::PgConnection, ids: [Uuid; 2]) -> Result<(), DbError> {
+    sqlx::query(
+        "-- VISIBILITY-EXEMPT: WRITE path. Locks the import's own claims on the caller's stamped transaction; returns no value of theirs.\n\
+         SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    )
+    .bind(ids.to_vec())
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -963,20 +1011,6 @@ fn edge_import_refusal(
     if import.source_claim == import.target_claim {
         return Some("an edge links two different claims".to_string());
     }
-/// Lock the claim rows `ids` until the caller's transaction ends, in id order
-/// so that two callers naming the same pair cannot deadlock on it. A row the
-/// session may not update is not locked, and the writes that follow refuse it.
-async fn lock_claims(conn: &mut sqlx::PgConnection, ids: [Uuid; 2]) -> Result<(), DbError> {
-    sqlx::query(
-        "-- VISIBILITY-EXEMPT: WRITE path. Locks the import's own claims on the caller's stamped transaction; returns no value of theirs.\n\
-         SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-    )
-    .bind(ids.to_vec())
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
-}
-
     if !properties.is_object() {
         return Some("an edge's properties are a JSON object".to_string());
     }

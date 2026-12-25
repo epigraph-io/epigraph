@@ -146,9 +146,12 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // read of both ends; its exempt reads are the identity's records in the
     // declared owner group, the dedup probe of the edge writers between two
     // ends the viewer reads, and the written edge read back.
+    // `import_paper_conn`'s is the identity's current holder in the declared
+    // owner group.
     ("external_identity.rs", "declare_conn"),
     ("external_identity.rs", "import_claim_conn"),
     ("external_identity.rs", "import_edge_conn"),
+    ("external_identity.rs", "import_paper_conn"),
     ("mass_function.rs", "list_claim_ids"),
     ("semantic_link.rs", "retract"),
     ("triple.rs", "index_counts"),
@@ -1037,15 +1040,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          author from the stamped session and the owner group from the instance's settings row, \
          never from an argument, and answers only the new row's id and timestamp. Nothing is \
          read back to the caller; the viewer is spent on the stamp.",
-    ),
-    (
-        "external_identity.rs",
-        "import_paper_conn",
-        "WRITE (get-or-create) of one `papers` row in the scope its declared `TenancyDecl` \
-         names, on the importer's stamped connection (backlog 16f30831). Its one read of its \
-         own is the identity's current holder in that owner group, which 423's row policy \
-         filters; the paper goes through `find_in_scope` and `get_or_create_declaring`. It \
-         returns the id of the scope's own row and whether that row differs.",
     ),
     (
         "external_identity.rs",
@@ -5964,6 +5958,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "paper.rs",
+        "find_in_scope_ignoring_case",
+        "READ of one `papers` id, as `find_in_scope`: the same declared-scope predicate on the \
+         same stamped transaction, the DOI compared without regard to letter case.",
+    ),
+    (
+        "paper.rs",
         "registered_row",
         "READ-BACK of the one `papers` row `get_or_create` just returned, on the same \
          stamped transaction, for `POST /api/v1/papers`'s response; the row security of \
@@ -7249,6 +7249,25 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_as(dynamic).fetch_all",
             "sqlx::query_scalar(dynamic).fetch_optional",
             "sqlx::query_scalar(dynamic).fetch_optional",
+        ],
+    ),
+    // write (backlog 16f30831, K9 import), as above: the lock, the identity's
+    // current holder in the declared owner group, the paper of the declared
+    // scope and its compared fields, and the get-or-create, whose row security
+    // judges the stamp. The check before a fill is spliced on the viewer's
+    // writable set.
+    (
+        "external_identity.rs",
+        "import_paper_conn",
+        &[
+            "PaperRepository::find_in_scope",
+            "PaperRepository::find_in_scope_ignoring_case",
+            "PaperRepository::get_or_create_declaring",
+            "PaperRepository::get_or_create_stored",
+            "lock_identity",
+            "paper_fields",
+            "paper_fields",
+            "sqlx::query_as(dynamic).fetch_optional",
         ],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.

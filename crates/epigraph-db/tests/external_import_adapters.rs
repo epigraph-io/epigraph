@@ -16,10 +16,11 @@
 //!   the source went back to;
 //! * an end the importer cannot read answers like one that does not exist;
 //! * a link or document already stored without the identity is reported, never
-//!   doubled;
+//!   doubled, whatever letter case a DOI is written in;
 //! * a changed link never leaves its old edge in force;
 //! * imports of one identity wait for each other, and two sources declaring
-//!   their identities on one claim at once both keep them.
+//!   their identities on one claim at once both keep them;
+//! * a paper is filled only by a caller who writes its owner group.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -240,6 +241,7 @@ impl Importer {
         let mut tx = self.scoped.begin_as(&viewer).await.expect("begin");
         let out = ExternalIdentityRepository::import_paper_conn(
             &mut tx,
+            &viewer,
             PaperImport {
                 external: id,
                 document_key: key,
@@ -1173,4 +1175,123 @@ async fn a_changed_link_never_leaves_its_old_edge_in_force(pool: PgPool) {
         }
     );
     assert_eq!(to.footprint().await, before, "a re-import writes nothing");
+}
+
+async fn plain_paper(pool: &PgPool, key: &str, visibility: &str, group: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO papers (doi, visibility, owner_group_id) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(key)
+    .bind(visibility)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("plain paper")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_paper_is_found_whatever_letter_case_its_doi_is_stored_in(pool: PgPool) {
+    let to = Importer::new(&pool, "k9case").await;
+    let other = Importer::new(&pool, "k9case-other").await;
+    for (stored, imported) in [
+        ("10.5555/AbC", "10.5555/abc"),
+        ("https://doi.org/10.5555/DeF", "10.5555/dEf"),
+        ("10.5555/ghi", "HTTPS://DOI.ORG/10.5555/GHI"),
+        ("10.6/AbC", "10.6/abc"),
+        ("10.6/dEf", "https://doi.org/10.6/def"),
+    ] {
+        let paper_id = plain_paper(&pool, stored, "group", to.group).await;
+        let before = to.footprint().await;
+        let id = ext("accession", stored, None);
+        assert_eq!(
+            to.paper(&id, imported, Some("T"), None)
+                .await
+                .expect("report"),
+            ExternalPaperImport::Undeclared { paper_id },
+            "{stored} imported as {imported}"
+        );
+        assert_eq!(to.footprint().await, before, "{stored}: nothing written");
+        // Another owner group has no such paper, and learns of none.
+        assert!(matches!(
+            other
+                .paper(&id, imported, Some("T"), None)
+                .await
+                .expect("insert"),
+            ExternalPaperImport::Inserted { .. }
+        ));
+    }
+    // Letter case matters in a key that is no DOI, and outside ASCII.
+    for (stored, imported) in [
+        ("urn:doc:AbC", "urn:doc:abc"),
+        ("10.5555/\u{c9}", "10.5555/\u{e9}"),
+    ] {
+        plain_paper(&pool, stored, "group", to.group).await;
+        let r = to
+            .paper(&ext("accession", stored, None), imported, None, None)
+            .await;
+        assert!(
+            matches!(r, Ok(ExternalPaperImport::Inserted { .. })),
+            "{stored}: {r:?}"
+        );
+    }
+}
+
+/// A missing title or journal is filled by a writer of the paper's owner group
+/// only; anyone else who reads the paper is told, and nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_paper_is_filled_only_by_a_writer_of_its_group(pool: PgPool) {
+    let owner = Importer::new(&pool, "k9fill").await;
+    let mut reader = Importer::new(&pool, "k9fill-reader").await;
+    let stranger = Importer::new(&pool, "k9fill-stranger").await;
+    fixture::make_human_operator(&pool, owner.agent).await;
+    fixture::make_human_operator(&pool, reader.agent).await;
+    let team = fixture::verb_team_group(&pool, "k9fill-team", owner.agent).await;
+    fixture::verb_team_group_add(&pool, team, reader.agent, "reader").await;
+    reader.group = team;
+    let owner = Importer {
+        group: team,
+        ..owner
+    };
+
+    for (who, visibility, doi) in [
+        (&reader, "group", "10.5555/fill-group"),
+        (&reader, "public", "10.5555/fill-public"),
+        (&stranger, "public", "10.5555/fill-stranger"),
+    ] {
+        let decl = |group| match visibility {
+            "public" => TenancyDecl::public(group),
+            _ => TenancyDecl::group(group),
+        };
+        let id = ext("doi", doi, None);
+        let (tx, first) = owner
+            .paper_open(decl(team), &id, doi, Some("T"), None)
+            .await
+            .expect("insert");
+        tx.commit().await.expect("commit");
+        let ExternalPaperImport::Inserted { paper_id } = first else {
+            panic!("a new document inserts: {first:?}");
+        };
+        let before = owner.footprint().await;
+        let (tx, r) = who
+            .paper_open(decl(who.group), &id, doi, Some("T"), Some("J. Ex."))
+            .await
+            .expect("report");
+        tx.commit().await.expect("commit");
+        assert_eq!(r, ExternalPaperImport::NotFilled { paper_id }, "{doi}");
+        assert_eq!(owner.footprint().await, before, "{doi}: nothing written");
+        // With nothing to fill there is nothing to refuse.
+        let (tx, r) = who
+            .paper_open(decl(who.group), &id, doi, Some("T"), None)
+            .await
+            .expect("no-op");
+        tx.commit().await.expect("commit");
+        assert_eq!(r, ExternalPaperImport::Unchanged { paper_id }, "{doi}");
+
+        let (tx, r) = owner
+            .paper_open(decl(team), &id, doi, Some("T"), Some("J. Ex."))
+            .await
+            .expect("fill");
+        tx.commit().await.expect("commit");
+        assert_eq!(r, ExternalPaperImport::Filled { paper_id }, "{doi}");
+    }
 }
