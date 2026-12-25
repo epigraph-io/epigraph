@@ -133,7 +133,7 @@ pub struct WebhookRegistration {
 impl std::fmt::Debug for WebhookRegistration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebhookRegistration")
-            .field("url", &self.url)
+            .field("url", &epigraph_jobs::egress::url_for_log(&self.url))
             .field("event_types", &self.event_types)
             .field("secret", &"<redacted>")
             .finish_non_exhaustive()
@@ -1937,16 +1937,19 @@ where
                     // re-asks the same attacker-controlled endpoint, and naming
                     // it is what makes the attempt visible in the logs at all.
                     if response.status().is_redirection() {
-                        let location = response
+                        // The host only: the rest is the receiver's text and
+                        // can repeat what the registered URL carries.
+                        let location_host = response
                             .headers()
                             .get(reqwest::header::LOCATION)
                             .and_then(|v| v.to_str().ok())
-                            .unwrap_or("<none>")
-                            .to_string();
+                            .and_then(|l| target.url().join(l).ok())
+                            .and_then(|u| u.host_str().map(str::to_string))
+                            .unwrap_or_else(|| "<none>".to_string());
                         tracing::warn!(
                             subscription_id = %subscription.id,
                             status,
-                            location = %location,
+                            location_host = %location_host,
                             "Refusing to follow webhook redirect; target was never validated"
                         );
                         return Some(WebhookDeliveryResult {
@@ -1955,7 +1958,7 @@ where
                             status_code: Some(status),
                             attempts: dialled,
                             error: Some(format!(
-                                "refused to follow redirect (HTTP {status}) to `{location}`: \
+                                "refused to follow redirect (HTTP {status}) to host `{location_host}`: \
                                  only the registered URL is SSRF-validated"
                             )),
                         });
@@ -1964,7 +1967,9 @@ where
                     last_error = Some(format!("HTTP {status}"));
                 }
                 Err(e) => {
-                    last_error = Some(e.to_string());
+                    // Without the URL: its path and query are the receiver's
+                    // own and may carry a credential.
+                    last_error = Some(e.without_url().to_string());
                 }
             }
         }
@@ -2101,18 +2106,22 @@ pub fn start_webhook_dispatcher_with_egress(
             drop(preparing);
             let Some(owed) = owed else { return };
             let results = send_owed(&limits, &egress, &pool, &store, &owed, &cfg).await;
-            for result in &results {
-                if !result.success {
-                    tracing::warn!(
-                        subscription_id = %result.subscription_id,
-                        attempts = result.attempts,
-                        error = result.error.as_deref().unwrap_or("unknown"),
-                        "Webhook delivery failed"
-                    );
-                }
-            }
+            log_failed_deliveries(&results);
         });
     })
+}
+
+/// One WARN per delivery that failed.
+#[cfg(feature = "db")]
+fn log_failed_deliveries(results: &[WebhookDeliveryResult]) {
+    for result in results.iter().filter(|r| !r.success) {
+        tracing::warn!(
+            subscription_id = %result.subscription_id,
+            attempts = result.attempts,
+            error = result.error.as_deref().unwrap_or("unknown"),
+            "Webhook delivery failed"
+        );
+    }
 }
 
 /// The `not(feature = "db")` dispatcher. See the `db` variant for the contract.
@@ -2339,16 +2348,26 @@ mod tests {
     }
 
     #[test]
-    fn debug_leaves_out_the_secret_of_a_registration() {
+    fn debug_leaves_out_the_secret_and_url_path_of_a_registration() {
         let shown = format!(
             "{:?}",
             WebhookRegistration {
-                url: "https://hook.example/in".into(),
+                url: "https://hook.example/marker-value?t=marker-value".into(),
                 event_types: vec![],
                 secret: "marker-value".into()
             }
         );
-        assert!(shown.contains("https://hook.example/in"), "{shown}");
+        assert!(shown.contains("https://hook.example/"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_url_path_of_a_subscription() {
+        let shown = format!(
+            "{:?}",
+            ssrf_sub("https://hook.example/marker-value?t=marker-value".into())
+        );
+        assert!(shown.contains("https://hook.example/"), "{shown}");
         assert!(!shown.contains("marker-value"), "{shown}");
     }
 
@@ -2939,6 +2958,72 @@ mod tests {
             "failure must be attributed to the refused redirect: {:?}",
             results[0].error
         );
+    }
+
+    /// A delivery to `/marker-value?t=marker-value` at `addr`, once.
+    #[cfg(feature = "db")]
+    async fn deliver_marker_url(addr: std::net::SocketAddr) -> WebhookDeliveryResult {
+        let host = "webhook-entry.example.com";
+        let egress =
+            stub_egress(StubResolver::new().with(host, [addr.ip()])).exempt_socket_for_tests(addr);
+        let subscription = ssrf_sub(format!(
+            "http://{host}:{}/marker-value?t=marker-value",
+            addr.port()
+        ));
+        let config = WebhookDeliveryConfig {
+            timeout: std::time::Duration::from_millis(1000),
+            max_retries: 0,
+            secret_key: None,
+        };
+        deliver_to_subscription(&egress, &subscription, b"{}", "deadbeef", &config).await
+    }
+
+    /// The error of a delivery that fails in transport names no path or query,
+    /// in the result and in the log line made from it.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_transport_failure_is_reported_without_the_webhook_url() {
+        // A port nothing listens on any more.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let result = deliver_marker_url(addr).await;
+        assert_eq!(result.attempts, 1, "the request was sent: {result:?}");
+        let error = result.error.clone().expect("a failure names its error");
+        assert!(
+            !error.is_empty() && !error.contains("marker-value"),
+            "{error}"
+        );
+
+        log_failed_deliveries(&[result]);
+        assert!(logs_contain("Webhook delivery failed"));
+        assert!(!logs_contain("marker-value"));
+    }
+
+    /// A refused redirect is reported by the host it named.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_refused_redirect_is_reported_by_its_host_only() {
+        let (addr, _, task) = counting_listener(
+            "127.0.0.1:0",
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://hop.example/marker-value?t=marker-value\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let result = deliver_marker_url(addr).await;
+        task.abort();
+
+        assert_eq!(result.status_code, Some(307));
+        let error = result.error.clone().expect("a failure names its error");
+        assert!(error.contains("hop.example"), "{error}");
+        assert!(!error.contains("marker-value"), "{error}");
+
+        log_failed_deliveries(&[result]);
+        assert!(logs_contain("Refusing to follow webhook redirect"));
+        assert!(logs_contain("hop.example"));
+        assert!(!logs_contain("marker-value"));
     }
 
     /// Backlog c89b65b0 at delivery: a NAME whose record points at loopback
