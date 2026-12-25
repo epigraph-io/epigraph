@@ -31,7 +31,7 @@ DECLARE
 BEGIN
     FOR r IN SELECT * FROM (VALUES
         ('public.epigraph_author_move_edges(uuid, uuid, text, jsonb)',
-         'ec9e35f7584f835a514f06c5eedfacbd', '8440655405276d5b31703cb28fd764c0'),
+         '9208107154042a5a71cb9e8ae8de386b', '8440655405276d5b31703cb28fd764c0'),
         ('public.epigraph_merge_author_node(uuid, uuid, text, text, text, uuid, text, jsonb)',
          '86e233412c8b93b482580dfec81421ad', 'db659e3678f563c3bf82e1daa7d22a87'),
         ('public.epigraph_merge_authors(uuid, uuid, text)',

@@ -11,8 +11,10 @@
 --     publicize or a share makes is recorded as `same_orcid`, the one ground it
 --     has; the act's own reason stays where it is, in the act's events.
 --   * RELATIONS. A moved edge that states what the survivor already held is
---     closed only when it is an authorship (`epigraph_author_credit_names`) of
---     a claim or a document. Two affiliations, or any other two relations with
+--     closed only when it is an authorship of a claim or a document: a name of
+--     `epigraph_author_credit_names` but `amplified_by` and `interpreted_by`,
+--     which say that the agent repeated or interpreted the work and not that it
+--     made it. Two affiliations, or any other two relations with
 --     the same ends, are both kept: they may differ in their dates or in
 --     anything else they carry. An edge between the two merged nodes is retired
 --     as before, since it would join the survivor to itself.
@@ -228,11 +230,14 @@ BEGIN
     -- replaced an author, or that the author has confirmed what the survivor's
     -- edge still awaits. Any other relation is kept beside the one it
     -- resembles: the two may differ in what they carry, such as their dates.
+    -- Two names of the credit list say that the agent repeated or interpreted
+    -- the work, not that it made it, so they are such other relations.
     WITH par AS (
         SELECT m.id, m.valid_to AS prior
           FROM public.edges m
          WHERE m.id = ANY (v_ids) AND (m.valid_to IS NULL OR m.valid_to > now())
            AND lower(m.relationship) = ANY (public.epigraph_author_credit_names())
+           AND lower(m.relationship) NOT IN ('amplified_by', 'interpreted_by')
            AND (m.source_type IN ('claim', 'paper') OR m.target_type IN ('claim', 'paper'))
            AND NOT COALESCE(m.properties ? 'replaces_author', false)
            AND EXISTS (

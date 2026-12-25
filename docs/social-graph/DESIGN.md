@@ -612,7 +612,8 @@ role's. What holds there, and what a later merge of person nodes keeps to:
   undoing that merge sets it again.
 - **A merge closes a repeated authorship and no other relation.** Where both nodes are credited on
   one claim or document in the same way, one row is closed. Two rows of any other relation, such as
-  two affiliations with different dates, are both kept. The undo restores exactly what its merge
+  two affiliations with different dates, or a claim the author repeated or interpreted, are both
+  kept. The undo restores exactly what its merge
   closed, from the merge's record.
 - **The reason is a code** from a fixed list, for a merge and for an undo
   (`epigraph_author_merge_reasons`): no free text about a person enters the merge's record or the

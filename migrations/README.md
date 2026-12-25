@@ -7931,8 +7931,9 @@ the commit that closes it. No block is open.
   and refuse anything else with `AGM02` (22023), which lists the codes and does not repeat what
   was given. The merge of a publicize or a share is recorded as `same_orcid`; the act's own reason
   is not touched. RELATIONS: `epigraph_author_move_edges` closes a moved edge the survivor already
-  held only when it is an authorship (`epigraph_author_credit_names`) of a claim or a document;
-  any other relation is kept beside the one it resembles. Re-states those three and
+  held only when it is an authorship of a claim or a document (a name of
+  `epigraph_author_credit_names` but `amplified_by` and `interpreted_by`, which say that the agent
+  repeated or interpreted the work); any other relation is kept beside the one it resembles. Re-states those three and
   `epigraph_merge_author_node`, md5-guarded (55000 over any body but 476's); signatures, owners
   and grants are unchanged. No row is changed: a merge recorded before it keeps its text and can
   be undone, which restores what it closed. The codes are no CHECK on the tables, since a CHECK

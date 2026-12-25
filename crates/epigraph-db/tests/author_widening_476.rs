@@ -3897,7 +3897,7 @@ async fn a_publicize_records_its_merge_by_code(pool: PgPool) {
 
 /// The relations of `n` that `s` holds as well, with the dates of each:
 /// (affiliation, a relation to a private claim, an authorship said of an
-/// organization).
+/// organization, and the claim repeated and interpreted by the author).
 async fn dated_relations(
     pool: &PgPool,
     who: Uuid,
@@ -3914,6 +3914,10 @@ async fn dated_relations(
         let dates = json!({"prov": "affiliation", "from": from});
         ids.push(edge(pool, (who, "agent"), (to, kind), rel, dates).await);
     }
+    for rel in ["AMPLIFIED_BY", "interpreted_by"] {
+        let dates = json!({ "from": from });
+        ids.push(edge(pool, (claim, "claim"), (who, "agent"), rel, dates).await);
+    }
     ids
 }
 
@@ -3928,8 +3932,8 @@ async fn in_force(pool: &PgPool, ids: &[Uuid]) -> i64 {
 /// Two records of one author each name the same organization and the same
 /// claim, for different years. A person's merge keeps both of each in force on
 /// the survivor and closes the one repeated authorship; the undo puts every
-/// edge back as it was. Mutation: 476's `par` (any relation), or either half
-/// of 503's authorship test removed.
+/// edge back as it was. Mutation: 476's `par` (any relation), or any part of
+/// 503's authorship test removed.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_named_merge_closes_repeated_authorships_only(pool: PgPool) {
     let (a, ga) = fixture::seed_human_operator(&pool, "aw-only").await;
@@ -3943,15 +3947,20 @@ async fn a_named_merge_closes_repeated_authorships_only(pool: PgPool) {
 
     merge_named(&pool, s.node, d.node).await.expect("merge");
     let merge = live_merge(&pool, d.node).await;
-    assert_eq!(in_force(&pool, &kept).await, 6, "both of each are in force");
-    let on_survivor: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = ANY($1) AND source_id = $2")
-            .bind(&kept)
-            .bind(s.node)
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-    assert_eq!(on_survivor, 6);
+    assert_eq!(
+        in_force(&pool, &kept).await,
+        10,
+        "both of each are in force"
+    );
+    let on_survivor: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE id = ANY($1) AND $2 IN (source_id, target_id)",
+    )
+    .bind(&kept)
+    .bind(s.node)
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(on_survivor, 10);
     let closed: Vec<String> = sqlx::query_scalar(
         "SELECT e.relationship || ' ' || e.target_type FROM agent_merges m, \
                 jsonb_object_keys(m.closed_edges) k JOIN edges e ON e.id = k::uuid \
@@ -4007,7 +4016,7 @@ async fn a_merge_from_before_503_keeps_its_text_and_reverts(pool: PgPool) {
         .expect("476 takes a text");
     assert_eq!(
         in_force(&pool, &both).await,
-        3,
+        5,
         "CALIBRATION: 476 closes one of each"
     );
     let rows = merge_rows(&pool).await;
