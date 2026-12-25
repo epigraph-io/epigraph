@@ -1579,7 +1579,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // write on a transaction stamped with the caller's viewer, after the
     // database's lineage-authority check for the caller. The lineage lock
     // (backlog bf2e9aa6) locks the parent's row and takes an advisory lock on
-    // the same stamped transaction; it returns nothing to the caller.
+    // the same stamped transaction; it returns nothing to the caller. Nor do
+    // the plan locks of the workflows the authority passes returned.
     // stamped: `WorkflowRepository::embed_opt_out_any`, one boolean about the
     // workflows the locked authority pass returned (migration 382), under the
     // `workflows` table's row security on that transaction; a row it cannot
@@ -1590,6 +1591,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::evolve_step_conn",
             "WorkflowRepository::embed_opt_out_any",
+            "WorkflowRepository::lock_plans_for_evolve",
+            "WorkflowRepository::lock_plans_for_evolve",
             "WorkflowRepository::lock_step_lineage_for_evolve",
             "record_api_lineage_writes",
             "versioning::admin_session_or_deferral",

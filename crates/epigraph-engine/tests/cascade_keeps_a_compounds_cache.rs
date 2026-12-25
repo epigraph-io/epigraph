@@ -108,7 +108,7 @@ async fn retire(pool: &PgPool, id: Uuid) {
 struct World {
     /// Held: dropping it closes the pool the bypass viewer was minted from.
     _scoped: epigraph_db::ScopedPool,
-    viewer: Viewer,
+    viewer: fixture::BypassViewer,
     agent: Uuid,
     /// A source of both, and the edges it holds onto each.
     source: Uuid,

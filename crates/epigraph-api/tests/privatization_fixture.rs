@@ -223,8 +223,7 @@ pub async fn create_plan_with_mode(
         .unscoped_for_maintenance(SystemReason::PrivatizationSelection)
         .await
         .expect("maintenance connection");
-    let bypass =
-        epigraph_db::visibility::Viewer::system(&lease, SystemReason::PrivatizationSelection);
+    let bypass = epigraph_db::visibility::Viewer::system(&lease);
 
     let edge_types: Vec<String> = RESTATEMENT_EDGE_TYPES
         .iter()
@@ -232,7 +231,7 @@ pub async fn create_plan_with_mode(
         .collect();
     let selection = PrivatizationRepository::select(
         &mut conn,
-        &bypass,
+        bypass,
         ClosureRequest {
             seeds,
             edge_types: &edge_types,

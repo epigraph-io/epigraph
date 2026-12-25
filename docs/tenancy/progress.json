@@ -2573,17 +2573,6 @@
       "raised_by": "tenancy/record-decisions-and-reclassify"
     },
     {
-      "id": "F-SBC-A1",
-      "where": "crates/epigraph-api/src/embedding_restore.rs; crates/epigraph-jobs/src/db_reputation_service.rs; crates/epigraph-db/src/visibility.rs",
-      "what": "Question raised while making the bypass/maintenance coupling structural; analysis held outside this repository.",
-      "detail": "Registered as an id, a set of locations and an owner only. Raised and filed by tenancy/structural-bypass-coupling, which did not change any of the MINTING sites named in `where` -- crates/epigraph-api/src/embedding_restore.rs and crates/epigraph-jobs/src/db_reputation_service.rs are pre-existing and unchanged by that batch. crates/epigraph-db/src/visibility.rs is in `where` because it is the type's home; that file WAS changed by this batch, for the separate reason recorded in D-PR17-maintenance-lease-coupling-is-a-convention, and the first revision of this sentence said 'any of the named sites' and so mis-stated its own scope. It is the reason D-PR17-maintenance-lease-coupling-is-a-convention stays ACCEPTED rather than moving to CLOSED, and the reason ScopedPool::maintenance_session's corrected doc paragraph stops at a count. The private record is ~/ops-private/2026-09-18-tenancy-structural-bypass-coupling-residual.md.",
-      "status": "open, not described in this repository",
-      "assigned": "unassigned; a follow-on batch",
-      "disposition": "OPERATOR-DECISION",
-      "disposition_note": "Not the conversion tail: it touches no .db_pool site and no conversion register. Bounded and costed in the private record named in `detail` -- BOTH candidate shapes and their blast radii are sized there, and the sizing is deliberately not restated here. A REDACTION MADE IN THE LAND PHASE, recorded so it is not re-added by a later reader who finds this note thin: the first revision of this field costed the cheaper shape in the open, naming the change class and its exact repair count. That is a fix shape, a fix shape is the tightest available pointer at an undescribed defect, and it sat beside a `where` list -- so the ledger alone would have reconstructed what the rest of the entry is redacted to withhold. That is the PR-26 failure mode (technically compliant elsewhere, full analysis in the ledger) and it was removed before this branch was pushed. Whether to schedule the work is an operator call, not a batch's. The label records the absence of a current owner, NOT a decision to leave it undone. DELIBERATELY NOT ADDED to findings_disposition_2026_09_12.operator_decisions_outstanding, which stays at 28, on the F-ROLE-MERGE-A1 precedent (which was itself filed on F-SHARD4-A3): the vocabulary defines OPERATOR-DECISION as 'Recorded in the operator's pending-decisions record' and could be read as requiring a 29th entry. THAT CHOICE IS STATED RATHER THAN MADE SILENTLY. It is not added because the recon brief scoped this batch to a type change and entering an item into the operator's own queue is the operator's act, not a batch's; a reader who wants the live set of OPERATOR-DECISION findings should read open_findings, where this entry and both precedents carry the term. If the operator prefers it listed, that is a one-line addition and this note is where to find the reason it was not.",
-      "disposition_date": "2026-09-19"
-    },
-    {
       "id": "F-SBC-A2",
       "where": "crates/epigraph-api/src/routes/hypothesis.rs::promote_hypothesis",
       "what": "Question raised by review of this handler while the bypass/maintenance coupling was being made structural; analysis held outside this repository.",
@@ -3226,6 +3215,15 @@
       "disposition_date": "2026-12-19",
       "prior_disposition": "OPERATOR-DECISION",
       "closed_date": "2026-12-19"
+    },
+    {
+      "id": "F-SBC-A1",
+      "where": "crates/epigraph-api/src/embedding_restore.rs; crates/epigraph-db/src/visibility.rs; crates/epigraph-db/src/pool.rs",
+      "status": "CLOSED 2026-12-24 (backlog 3e1402ad). A MaintenanceLease owns its bypass viewer and Viewer::system lends it, so the viewer cannot outlive the lease; the embedding service takes its connection and viewer as one MaintenanceSession. The compile_fail,E0505 doctest on Viewer::system is the proof.",
+      "disposition": "CLOSED",
+      "disposition_date": "2026-12-24",
+      "prior_disposition": "OPERATOR-DECISION",
+      "closed_date": "2026-12-24"
     }
   ],
   "halted": null,

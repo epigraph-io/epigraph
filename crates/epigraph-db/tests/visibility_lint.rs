@@ -1748,6 +1748,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "lock_public_plans_of_claims_conn",
+        "LOCKING READ of `workflows` and `edges` (`SELECT 1 ... ORDER BY w.id FOR UPDATE OF w`), \
+         returning nothing: `restrict_plan_items_conn` takes the public plans that execute the \
+         batch's claims before the claims, the order every plan edit takes them in. No `Viewer`, \
+         for `lock_claims_in_id_order_conn`'s reason: it must reach every row \
+         `restrict_plan_workflows_conn` may move on the same maintenance connection.",
+    ),
+    (
+        "privatization.rs",
         "restrict_claims_conn",
         "WRITE of `claims.visibility` and `claims.owner_group_id` — the whole of `restrict` mode. \
          This is a tenanted table, and it takes no `Viewer` because a viewer predicate on a \
@@ -2787,6 +2796,25 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          on the cascade's own privileged transaction, so a re-pointed `executes` edge serializes \
          against an `evolve_step` of the destination's lineage. Reads nothing back and returns \
          nothing.",
+    ),
+    (
+        "workflow.rs",
+        "lock_for_plan_edit",
+        "WRITE-PATH LOCK, not a disclosure. Moved here from EXECUTOR_WITHOUT_VIEWER when it became \
+         two statements on one connection: 237's definer locks the one `workflows` row \
+         `add_step`, `delete_step` or `evolve_step` is about to edit (`FOR UPDATE`), then an \
+         advisory lock is taken on the id the caller passed. Row security on the act's stamped \
+         connection bounds the row it can lock; the boolean says whether it did and reaches no \
+         response; the caller's authority is the workflow gate over the same id.",
+    ),
+    (
+        "workflow.rs",
+        "lock_plans_for_evolve",
+        "WRITE-PATH LOCK, not a disclosure: `lock_for_plan_edit`, id by id, on the plans whose \
+         step an `evolve_step` is about to replace, on the caller-stamped write transaction. The \
+         ids come from the act's own authority passes, and it returns nothing. Row security on \
+         that connection bounds the rows it can lock; the advisory lock beside each row is keyed \
+         on the id alone and tells the caller nothing.",
     ),
     (
         "workflow.rs",
@@ -5735,16 +5763,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          that follows (carries a `VISIBILITY-EXEMPT: WRITE path` note), on the ingest system \
          agent's stamped transaction that owns these claims; the caller's authority is the \
          workflow authority rule, not read visibility, so no caller viewer is spliced.",
-    ),
-    (
-        "workflow.rs",
-        "lock_for_plan_edit",
-        "READ of `workflows` only, `FOR UPDATE`: locks the one row `add_step` is about to \
-         extend, so two concurrent calls cannot take the same next `plan_index`. Since \
-         migration 183 (ruling R-74) `workflows` carries its plan's tenancy and row security, \
-         so the stamp of the connection it runs on bounds what it sees: it runs on the \
-         system-agent-stamped transaction; the caller's authority is \
-         `require_workflow_authority` over the same row.",
     ),
     (
         "workflow.rs",

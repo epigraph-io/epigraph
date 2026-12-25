@@ -1617,7 +1617,8 @@ receives nothing.
   claim's `properties->>'voi_score'`. A hypothesis created over HTTP is public,
   so public neighbours count. The `hypothesis create` command follows the same
   rule: `--public` counts public neighbours, `--group <uuid>` also counts that
-  group's.
+  group's. `publicize_claims` and `share_claims_with_team` give the hypothesis
+  other readers, so they remove the stored score in the same transaction.
 - **A measurement's `source` is a claim the hypothesis's readers may read.**
   `POST /api/v1/experiments/:eid/results/:rid/analyze` stores the measurements
   in evidence on the hypothesis. A `source` that is a claim id (bare or as

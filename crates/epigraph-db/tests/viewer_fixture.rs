@@ -65,7 +65,7 @@
 
 #![allow(dead_code)]
 
-use epigraph_db::visibility::{SystemReason, Viewer};
+use epigraph_db::visibility::{MaintenanceLease, SystemReason, Viewer};
 use epigraph_db::{ScopedPool, ScopedPoolOptions, SessionGucMode};
 use sqlx::{PgConnection, PgPool};
 use std::future::Future;
@@ -309,6 +309,20 @@ pub async fn downgraded_pool(pool: &PgPool, role: &str) -> PgPool {
         .expect("downgraded pool")
 }
 
+/// A bypass viewer a test can hold: the [`MaintenanceLease`] that owns it.
+///
+/// [`Viewer::system`] only lends the viewer, so a helper that returns one has
+/// to return the lease. Derefs to [`Viewer`], so `&viewer` is what a repo
+/// function takes.
+pub struct BypassViewer(MaintenanceLease);
+
+impl std::ops::Deref for BypassViewer {
+    type Target = Viewer;
+    fn deref(&self) -> &Viewer {
+        Viewer::system(&self.0)
+    }
+}
+
 /// A bypass viewer under [`SystemReason::SchemaContractTest`].
 ///
 /// The `MaintenanceConn` is dropped immediately, which is sound while no RLS
@@ -316,19 +330,19 @@ pub async fn downgraded_pool(pool: &PgPool, role: &str) -> PgPool {
 /// non-maintenance connection reads **zero** rows, and this helper has to
 /// return the connection alongside the viewer. `visibility.rs`'s module doc
 /// records that coupling; this comment is the test-side reminder.
-pub async fn bypass_viewer(scoped: &ScopedPool) -> Viewer {
+pub async fn bypass_viewer(scoped: &ScopedPool) -> BypassViewer {
     let (_conn, lease) = scoped
         .unscoped_for_maintenance(SystemReason::SchemaContractTest)
         .await
         .expect("maintenance lease");
-    Viewer::system(&lease, SystemReason::SchemaContractTest)
+    BypassViewer(lease)
 }
 
 /// [`scoped_pool`] + [`bypass_viewer`] in one call.
 ///
 /// Hold the `ScopedPool`: dropping it closes the pool the viewer was minted
 /// from.
-pub async fn bypass(pool: &PgPool) -> (ScopedPool, Viewer) {
+pub async fn bypass(pool: &PgPool) -> (ScopedPool, BypassViewer) {
     let scoped = scoped_pool(pool).await;
     let viewer = bypass_viewer(&scoped).await;
     (scoped, viewer)

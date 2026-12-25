@@ -522,6 +522,11 @@ pub struct NewHierarchicalOutcomeReport<'a> {
 /// [`WorkflowRepository::lock_step_lineage_for_evolve`].
 pub const STEP_LINEAGE_LOCK: &str = "epigraph.step_lineage";
 
+/// The advisory-lock namespace of a plan being edited: the first key of
+/// `pg_advisory_xact_lock(hashtext(PLAN_EDIT_LOCK), hashtext(workflow::text))`.
+/// See [`WorkflowRepository::lock_for_plan_edit`].
+pub const PLAN_EDIT_LOCK: &str = "epigraph.workflow_plan_edit";
+
 pub struct WorkflowRepository;
 
 /// A legacy flat workflow: a `claims` row labelled `workflow`, as
@@ -836,14 +841,26 @@ impl WorkflowRepository {
         Ok(row.map(|(id,)| id))
     }
 
-    /// Lock one `workflows` row (`FOR UPDATE`) for the rest of the caller's
-    /// transaction. `Ok(false)` when no row has this id.
+    /// Lock one plan for the rest of the caller's transaction: its `workflows`
+    /// row (`FOR UPDATE`), then its advisory lock ([`PLAN_EDIT_LOCK`]).
+    /// `Ok(false)` when this session reads no row with this id; the advisory
+    /// lock is held either way.
     ///
     /// `add_step` takes it before it reads the plan it is about to extend, so
     /// two concurrent `add_step`s on one workflow cannot both compute the same
     /// next `plan_index`; `delete_step` takes it for the same reason, before it
-    /// reads the chain it bridges. It runs on `add_step`'s caller-stamped transaction
-    /// and locks a row that stamp READS (183's `workflows_read`).
+    /// reads the chain it bridges, and `evolve_step` takes it for every plan
+    /// that executes the lineage ([`Self::lock_plans_for_evolve`]). It runs on
+    /// the act's caller-stamped transaction, and the row lock reaches a row
+    /// that stamp READS (183's `workflows_read`).
+    ///
+    /// The advisory lock covers the plan whatever the stamp reads: an
+    /// `evolve_step` admitted by the audited admin arm may change a plan its
+    /// caller does not read, and still runs one after the other with that
+    /// plan's own edits. The row comes first, so every caller takes the two in
+    /// one order and a session that holds the row for another act is waited
+    /// for there. `false` goes to the server only; an entry point must not
+    /// tell its caller that such a plan exists.
     ///
     /// Through migration 237's `epigraph_workflow_lock_readable`, not a
     /// `SELECT ... FOR UPDATE` on the stamp: since 237 a row lock on the stamp
@@ -854,15 +871,51 @@ impl WorkflowRepository {
     ///
     /// # Errors
     /// Returns `DbError` if the query fails.
-    pub async fn lock_for_plan_edit<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn lock_for_plan_edit(
+        conn: &mut sqlx::PgConnection,
         workflow_id: Uuid,
     ) -> Result<bool, DbError> {
-        sqlx::query_scalar("SELECT public.epigraph_workflow_lock_readable($1)")
+        let row: bool = sqlx::query_scalar("SELECT public.epigraph_workflow_lock_readable($1)")
             .bind(workflow_id)
-            .fetch_one(executor)
-            .await
-            .map_err(DbError::from)
+            .fetch_one(&mut *conn)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))")
+            .bind(PLAN_EDIT_LOCK)
+            .bind(workflow_id)
+            .execute(&mut *conn)
+            .await?;
+        Ok(row)
+    }
+
+    /// [`Self::lock_for_plan_edit`] on every plan an `evolve_step` changes, in
+    /// id order, held to the end of the caller's transaction.
+    ///
+    /// # Order against the lineage lock
+    ///
+    /// `add_step` and `delete_step` lock their plan FIRST and touch the step
+    /// (its row, its lineage's advisory lock) after. An evolve therefore calls
+    /// this BEFORE [`Self::lock_step_lineage_for_evolve`]; the other order
+    /// would hold the step while waiting for the plan and deadlock with them.
+    /// Two evolves whose lineages share plans take them in the same order.
+    ///
+    /// A plan that attached to the lineage after the evolve first read the
+    /// set is only seen once the lineage is locked, so the evolve calls this a
+    /// second time then; the rows it already holds cost nothing. If that late
+    /// plan is being edited at that moment by a call that waits for the
+    /// lineage, PostgreSQL ends one of the two (`DbError::is_deadlock`): it
+    /// writes nothing, and its caller is told to send the call again.
+    ///
+    /// # Errors
+    /// Returns `DbError` if a query fails.
+    pub async fn lock_plans_for_evolve(
+        conn: &mut sqlx::PgConnection,
+        workflow_ids: &[Uuid],
+    ) -> Result<(), DbError> {
+        let ordered: std::collections::BTreeSet<Uuid> = workflow_ids.iter().copied().collect();
+        for id in ordered {
+            Self::lock_for_plan_edit(&mut *conn, id).await?;
+        }
+        Ok(())
     }
 
     /// Every LIVE (`valid_to IS NULL`) `executes` edge of `workflow_id` this
