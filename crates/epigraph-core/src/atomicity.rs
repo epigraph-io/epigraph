@@ -2159,7 +2159,8 @@ mod tests {
 
     #[test]
     fn the_abbreviation_check_keeps_its_results_at_the_edges() {
-        let gap = " ".repeat(40);
+        // The gap between `et` and `al.` has no limit.
+        let gap = " ".repeat(10_000);
         for (text, ends) in [
             ("approx.", true),
             ("1approx.", true),
