@@ -5111,3 +5111,114 @@ async fn a_fold_is_dated_by_its_write_and_not_by_its_transaction(pool: PgPool) {
     tx.commit().await.expect("commit");
     assert!(is_judged(&pool, &maintenance, compound, since).await);
 }
+
+/// A compound that was publicized long ago keeps its value, and so does the
+/// claim it supports, when a claim that bears on it is widened: the value is a
+/// fold of what the compound holds without the BBA the replay replaces. Act
+/// after act, with evidence taken between them, and whether the widened claim
+/// leaves an input behind or not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_keeps_a_moved_compounds_cache_that_folds_nothing_it_replaces(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "kept-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "kept-owner").await;
+    let maintenance = fixture::downgraded_pool(&pool, "epigraph_maintenance").await;
+    for hidden in [true, false] {
+        let name = |n: &str| format!("{n} hidden={hidden}");
+        let compound = write(&pool, &s, dora, &name("compound"), "private", None).await;
+        let part = write(&pool, &s, dora, &name("part"), "private", None).await;
+        decompose(&pool, compound, part).await;
+        support_through_mcp(&pool, &s, dora, compound).await;
+        publicize(&pool, &s, dora, &[compound, part])
+            .await
+            .expect("long ago");
+        replay(&pool).await;
+        assert_eq!(replay(&pool).await.pending, 0, "PREMISE: it is answered");
+        support_with(&pool, &s, dora, compound, "after its move").await;
+        let supported = write(&pool, &s, dora, &name("supported"), "public", None).await;
+        wire(&pool, compound, dora, supported, "supports").await;
+        for round in 1..=3 {
+            let shape = format!("hidden={hidden} round {round}");
+            let from = write(&pool, &s, eve, &format!("from {shape}"), "private", None).await;
+            if hidden {
+                hide_input(&pool, &s, eve, from, 0.9).await;
+            }
+            wire_refutation(&pool, from, dora, compound).await;
+            let before = [cache(&pool, compound).await, cache(&pool, supported).await];
+            assert!(!before.iter().any(vacuous), "PREMISE: {shape}: {before:?}");
+            publicize(&pool, &s, eve, &[from]).await.expect("the act");
+            let since = last_act(&pool).await;
+            assert!(
+                is_judged(&pool, &maintenance, compound, since).await,
+                "PREMISE: {shape}: the record shows its move"
+            );
+            let report = replay(&pool).await;
+            assert_eq!(tally(&report), (1, 1, 0, 0), "{shape}: {report:?}");
+            assert_eq!(
+                [cache(&pool, compound).await, cache(&pool, supported).await],
+                before,
+                "{shape}"
+            );
+            support_with(&pool, &s, dora, compound, &format!("round {round}")).await;
+        }
+    }
+}
+
+/// A moved compound whose value holds a BBA the replay replaces is judged, also
+/// when that BBA goes later in the walk than another one, and the value was a
+/// fold of what the compound held in between. Two worlds that differ in the
+/// input left behind read alike afterwards.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_judges_a_moved_compounds_cache_that_folds_what_it_replaces(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "held-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "held-reader").await;
+    // A claim between them changes as the old BBAs go; a compound between them
+    // only once the new ones are derived.
+    for (also_direct, by_compound) in [(false, false), (true, false), (true, true)] {
+        let shape = format!("also_direct={also_direct} by_compound={by_compound}");
+        let mut worlds = Vec::new();
+        for mass in [0.9, 0.1] {
+            let name = |n: &str| format!("{n} {mass} {shape}");
+            let from = write(&pool, &s, eve, &name("moved"), "private", None).await;
+            hide_input(&pool, &s, eve, from, mass).await;
+            let between = write(&pool, &s, eve, &name("between"), "private", None).await;
+            wire_refutation(&pool, from, eve, between).await;
+            if by_compound {
+                let part = write(&pool, &s, eve, &name("its part"), "private", None).await;
+                decompose(&pool, between, part).await;
+                support_with(&pool, &s, eve, between, &name("its evidence")).await;
+            }
+            let compound = write(&pool, &s, eve, &name("compound"), "private", None).await;
+            let part = write(&pool, &s, eve, &name("part"), "private", None).await;
+            decompose(&pool, compound, part).await;
+            wire(&pool, between, eve, compound, "supports").await;
+            support_through_mcp(&pool, &s, eve, compound).await;
+            if also_direct {
+                wire_refutation(&pool, from, eve, compound).await;
+            }
+            let folded = cache(&pool, compound).await;
+            widen_alone(&pool, &s, eve, from, None).await;
+            let home = tenancy(&pool, "claims", compound).await.1;
+            let mut tx = pool.begin().await.expect("begin");
+            for claim in [between, compound] {
+                revert_a_plan(&mut tx, eve, claim, home).await;
+            }
+            tx.commit().await.expect("commit");
+            assert_eq!(cache(&pool, compound).await, folded, "PREMISE: {shape}");
+            worlds.push(compound);
+        }
+        // A client's transaction lets the replay do its first walk only: the
+        // value is judged there, and not when a later one comes by again.
+        let other = write(&pool, &s, eve, &format!("other {shape}"), "private", None).await;
+        let mut client = pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR SHARE")
+            .bind(other)
+            .execute(&mut *client)
+            .await
+            .expect("hold another claim");
+        assert_replay_makes_alike(&pool, &s, dora, &worlds, &shape).await;
+        client.rollback().await.expect("end");
+        assert_eq!(replay(&pool).await.applied, 2, "{shape}: both acts end");
+    }
+}

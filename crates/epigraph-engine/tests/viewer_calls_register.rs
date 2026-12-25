@@ -507,6 +507,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "settle_target",
         &["is_compound_target"],
     ),
+    // keyed: the same check of a claim that lost a BBA; its cache is compared
+    // through the viewer.
+    (
+        "retraction_cascade.rs",
+        "note_caches_without",
+        &["is_compound_target"],
+    ),
     // keyed: the same check of a claim the replay settles.
     (
         "retraction_cascade.rs",

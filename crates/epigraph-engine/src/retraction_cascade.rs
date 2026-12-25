@@ -115,7 +115,9 @@
 //! The replay judges it once the compound's edges have their new BBAs
 //! ([`settle_rederived`]), where it may have been written since the act or for
 //! another audience than the compound has now: a cache that is no fold of the
-//! BBAs the compound holds is vacated, and the walk goes on from it.
+//! BBAs the compound holds is vacated, and the walk goes on from it. One that
+//! may only be for another audience, and is a fold of what the compound holds
+//! without the replaced BBAs, stays.
 //!
 //! **What the act's caller cannot repair.** A target it cannot write (or an
 //! edge it cannot re-derive) keeps its BBA and its cache together, and one it
@@ -1868,6 +1870,10 @@ pub(crate) struct Widened {
     emptied: BTreeMap<(Uuid, Uuid, Uuid), SourcedEdgeBba>,
     /// Edges this session cannot repair: left as they are.
     refused: HashSet<Uuid>,
+    /// A replay only: the compounds whose cache was a fold of what they held
+    /// when the last BBA to replace had gone and none was derived anew. It
+    /// holds none of those BBAs.
+    without: HashSet<Uuid>,
     /// The claims whose edges were emptied, to be derived anew.
     drained: BTreeSet<Uuid>,
     /// Sources of a BBA to replace that was left on a claim outside
@@ -1921,6 +1927,9 @@ pub(crate) async fn cascade_after_widening(
     while !frontier.is_empty() {
         let holders =
             empty_edges_of(&mut *conn, viewer, frame_id, &frontier, reach, &mut done).await?;
+        if matches!(walk, WideningWalk::Replay { .. }) {
+            note_caches_without(&mut *conn, viewer, &holders, &mut done).await?;
+        }
         frontier.clear();
         for holder in holders {
             // An act's moved claims are refolded in step 2, for the new
@@ -1955,9 +1964,12 @@ pub(crate) async fn cascade_after_widening(
         };
         if refold && changed(&mut *conn, viewer, claim_id, &done).await? {
             done.drained.insert(claim_id);
-            due.extend(
-                empty_edges_of(&mut *conn, viewer, frame_id, &[claim_id], reach, &mut done).await?,
-            );
+            let holders =
+                empty_edges_of(&mut *conn, viewer, frame_id, &[claim_id], reach, &mut done).await?;
+            if matches!(walk, WideningWalk::Replay { .. }) {
+                note_caches_without(&mut *conn, viewer, &holders, &mut done).await?;
+            }
+            due.extend(holders);
         }
         due.extend(rederive_edges_of(&mut *conn, viewer, frame_id, claim_id, &mut done).await?);
     }
@@ -2278,6 +2290,29 @@ async fn empty_edges_of(
     Ok(holders)
 }
 
+/// Note which compounds among `holders`, whose BBAs to replace have just been
+/// deleted, have a cache that is a fold of what is left ([`Widened::without`]).
+/// A compound that loses another one is asked again: the last answer counts.
+async fn note_caches_without(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    holders: &BTreeSet<Uuid>,
+    done: &mut Widened,
+) -> Result<(), String> {
+    for holder in holders {
+        if is_compound_target(&mut *conn, *holder).await?
+            && crate::edge_factor::cache_is_a_fold(&mut *conn, viewer, *holder)
+                .await
+                .map_err(|e| downstream_failed("compare a compound's cache", &e))?
+        {
+            done.without.insert(*holder);
+        } else {
+            done.without.remove(holder);
+        }
+    }
+    Ok(())
+}
+
 /// Derive the emptied edges of `source_id` from its value now. A retired
 /// source gives nothing, as in every cascade here. Returns the holders.
 async fn rederive_edges_of(
@@ -2373,6 +2408,14 @@ async fn settle(
 /// the compound has now, is judged
 /// (`DerivationScopeRepository::cache_may_be_written_since`): any other one
 /// holds nothing the act replaces, and stays, as it does in the other cascades.
+///
+/// Where a recorded move is the only reason to judge, a cache that was a fold
+/// of what the compound held without the BBAs replaced here
+/// ([`Widened::without`]) stays too: it is one its readers may be served, and it
+/// lacks only what an edge gives now, as every compound's cache does until
+/// evidence is added. One that may have been written since the act is judged
+/// all the same: evidence between two acts can have folded in the BBA of one,
+/// and equal the fold that still has the other's.
 async fn settle_rederived(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -2386,15 +2429,20 @@ async fn settle_rederived(
     let WideningWalk::Replay { acted_at } = walk else {
         return Ok(());
     };
-    if is_compound_target(&mut *conn, claim_id).await?
-        && DerivationScopeRepository::cache_may_be_written_since(
+    if !is_compound_target(&mut *conn, claim_id).await? {
+        return Ok(());
+    }
+    let judged = if done.without.contains(&claim_id) {
+        DerivationScopeRepository::cache_age_may_be_since(&mut *conn, viewer, claim_id, acted_at)
+            .await
+    } else {
+        DerivationScopeRepository::cache_may_be_written_since(
             &mut *conn, viewer, claim_id, acted_at,
         )
         .await
-        .map_err(|e| {
-            downstream_failed("read when a compound's cache was written", &e.to_string())
-        })?
-    {
+    }
+    .map_err(|e| downstream_failed("read when a compound's cache was written", &e.to_string()))?;
+    if judged {
         crate::edge_factor::settle_unrefolded_cache(&mut *conn, viewer, claim_id)
             .await
             .map_err(|e| downstream_failed("settle a compound's cache", &e))?;
