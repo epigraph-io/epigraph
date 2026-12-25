@@ -168,6 +168,10 @@ async fn supersede_on_a_privileged_session_records_the_named_actor(pool: PgPool)
     );
 }
 
+/// `is_current`, `truth_value`, `pignistic_prob`, `retired_kind`, and whether it
+/// names the predecessor in `supersedes`.
+type ClaimState = (bool, Option<f64>, Option<f64>, Option<String>, bool);
+
 /// A cause is recorded and changes nothing else (migration 489): whichever is
 /// given, or none, the act writes the same edges, the same successor and the
 /// same retired row.
@@ -222,7 +226,7 @@ async fn a_cause_is_recorded_and_changes_nothing_else(pool: PgPool) {
         .await
         .expect("edges");
         assert!(!edges.is_empty(), "CALIBRATION: {label}");
-        let claims: Vec<(bool, Option<f64>, Option<f64>, Option<String>, bool)> = sqlx::query_as(
+        let claims: Vec<ClaimState> = sqlx::query_as(
             "SELECT is_current, truth_value, pignistic_prob, retired_kind, \
                     COALESCE(supersedes = $2, false) \
                FROM claims WHERE id IN ($1, $2) ORDER BY is_current",
