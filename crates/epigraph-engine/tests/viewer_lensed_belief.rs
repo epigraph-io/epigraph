@@ -9,16 +9,26 @@
 //!
 //! One fixture, three readers of the same public claim:
 //! * a viewer inside BOTH of the edge's groups folds the edge (non-vacuous);
-//! * a viewer inside only the co-owner group folds nothing (the vacuous
-//!   value the shared cache serves);
+//! * a viewer inside only the co-owner group has no lens, as on a claim with
+//!   no input at all;
 //! * neither read changes a byte of the shared cache.
+//!
+//! The batch form (`viewer_lensed_belief_batch_conn`, a recall page) is held
+//! to the single form, claim by claim, on a page that mixes every shape the
+//! single form treats differently.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+#[path = "../../epigraph-db/tests/support/statement_log.rs"]
+mod statement_log;
+
 use epigraph_db::visibility::Viewer;
-use epigraph_db::PgPool;
-use epigraph_engine::belief_query::{viewer_lensed_belief_conn, BeliefInterval};
+use epigraph_db::{FrameRepository, MassFunctionRepository, PgPool};
+use epigraph_engine::belief_modes::BeliefModes;
+use epigraph_engine::belief_query::{
+    viewer_lensed_belief_batch_conn, viewer_lensed_belief_conn, BeliefInterval,
+};
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, ensure_binary_frame, recompute_atom_cache, CacheWriteCause,
     EdgeFactorOutcome, LegacyFold,
@@ -32,6 +42,8 @@ struct Fixture {
     /// Inside the co-owner group only.
     co_owner_only: Viewer,
     public: Viewer,
+    /// The edge's owner group: `both` is in it, the others are not.
+    owner_group: Uuid,
 }
 
 /// A public `target` whose only input is a `supports` edge from a public,
@@ -95,6 +107,7 @@ async fn co_owned_input(pool: &PgPool) -> Fixture {
             .await
             .expect("resolve co-owner only"),
         public,
+        owner_group,
     }
 }
 
@@ -160,19 +173,105 @@ async fn a_viewer_inside_both_groups_folds_the_co_owned_input(pool: PgPool) {
     );
 }
 
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_viewer_inside_one_group_gets_the_vacuous_shared_value(pool: PgPool) {
-    let f = co_owned_input(&pool).await;
-    for (who, viewer) in [("co-owner only", &f.co_owner_only), ("public", &f.public)] {
-        let (_, seen) = lens(&pool, viewer, f.target)
+/// Every answer the lens has for `claim`: the single form's and the batch's
+/// entry, under each atom-fold mode.
+async fn every_lens(pool: &PgPool, viewer: &Viewer, claim: Uuid) -> Vec<String> {
+    let mut out = Vec::new();
+    for fold in ["legacy", "aef", "aef_standalone"] {
+        let m = modes(fold);
+        let mut conn = pool.acquire().await.expect("acquire");
+        let single = viewer_lensed_belief_conn(&mut conn, viewer, claim, &m)
             .await
-            .unwrap_or_else(|| panic!("{who}: the claim has a visible cache-owner frame"));
-        assert_eq!(
-            seen,
-            BeliefInterval::empty_frame(2),
-            "{who}: a viewer outside the owner group folds nothing"
-        );
+            .map_err(|e| e.to_string());
+        let page = batch(pool, viewer, &[claim], &m).await;
+        out.push(format!("{fold}: {single:?} / {:?}", page.get(&claim)));
     }
+    out
+}
+
+/// A claim whose inputs the viewer may not read answers exactly as a claim
+/// with no input: no lens, and no frame. Two such claims: one holding a
+/// co-owned edge's input, one an input citing evidence narrowed to a group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_with_only_unreadable_inputs_answers_as_a_claim_with_none(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "none-author").await;
+    let binary = binary_truth(&pool).await;
+    let bare = fixture::seed_public_claim(&pool, author, "no input").await;
+    let cites = fixture::seed_public_claim(&pool, author, "cites narrowed evidence").await;
+    narrowed_input(&pool, cites, binary, f.owner_group).await;
+
+    for claim in [f.target, cites] {
+        assert!(
+            lens(&pool, &f.both, claim)
+                .await
+                .is_some_and(|(_, i)| i.belief > 0.0),
+            "PREMISE: {claim} holds an input its audience folds"
+        );
+        for (who, viewer) in [("co-owner only", &f.co_owner_only), ("public", &f.public)] {
+            assert_eq!(
+                every_lens(&pool, viewer, claim).await,
+                every_lens(&pool, viewer, bare).await,
+                "{who}: {claim}"
+            );
+            assert_eq!(lens(&pool, viewer, claim).await, None, "{who}: {claim}");
+        }
+    }
+}
+
+/// An input the viewer may not read changes nothing about the lens of the
+/// inputs it may, whether it sits on the same frame or on the recorded owner
+/// frame of the shared cache.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unreadable_input_does_not_move_the_lens_of_the_readable_ones(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "some-author").await;
+    let binary = binary_truth(&pool).await;
+    let other = FrameRepository::create(
+        &pool,
+        "lens_other",
+        None,
+        &["A".to_string(), "B".to_string()],
+    )
+    .await
+    .expect("frame")
+    .id;
+    let mut claims = Vec::new();
+    for what in ["alone", "same frame", "recorded frame"] {
+        let id = fixture::seed_public_claim(&pool, author, what).await;
+        let masses = serde_json::json!({"0": 0.3, "0,1": 0.7});
+        store(&pool, id, binary, None, None, masses).await;
+        claims.push(id);
+    }
+    let [alone, same_frame, recorded] = claims[..] else {
+        unreachable!()
+    };
+    narrowed_input(&pool, same_frame, binary, f.owner_group).await;
+    narrowed_input(&pool, recorded, other, f.owner_group).await;
+    sqlx::query("UPDATE claims SET belief_frame_id = $2 WHERE id = $1")
+        .bind(recorded)
+        .bind(other)
+        .execute(&pool)
+        .await
+        .expect("record the owner frame");
+
+    for (who, viewer) in [("co-owner only", &f.co_owner_only), ("public", &f.public)] {
+        let want = every_lens(&pool, viewer, alone).await;
+        let (frame, seen) = lens(&pool, viewer, alone).await.expect("a lens");
+        assert_eq!(frame, binary, "{who}");
+        assert!((seen.belief - 0.3).abs() < 1e-9, "{who}: {seen:?}");
+        for claim in [same_frame, recorded] {
+            assert_eq!(every_lens(&pool, viewer, claim).await, want, "{who}");
+        }
+    }
+    let (frame, seen) = lens(&pool, &f.both, same_frame).await.expect("a lens");
+    assert_eq!(frame, binary);
+    assert!(
+        seen.belief > 0.3 + 1e-9,
+        "its audience folds both: {seen:?}"
+    );
+    let (frame, _) = lens(&pool, &f.both, recorded).await.expect("a lens");
+    assert_eq!(frame, other, "its audience keeps the recorded owner frame");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -187,4 +286,287 @@ async fn the_lens_never_writes_the_shared_cache(pool: PgPool) {
         before,
         "claims and ds_combined_beliefs are byte-identical after the lens reads"
     );
+}
+
+// ── the batch form ──────────────────────────────────────────────────────────
+
+fn modes(fold: &str) -> BeliefModes {
+    let read = BeliefModes::from_lookup(|k| (k == "EPIGRAPH_ATOM_FOLD").then(|| fold.to_string()));
+    assert!(read.unrecognised.is_empty(), "{fold} is a fold mode");
+    read.modes
+}
+
+async fn binary_truth(pool: &PgPool) -> Uuid {
+    FrameRepository::get_by_name(pool, &fixture::public_viewer(pool).await, "binary_truth")
+        .await
+        .expect("frame lookup")
+        .expect("binary_truth")
+        .id
+}
+
+/// One BBA on `(claim, frame)` of reliability 1, from a fresh agent.
+async fn store(
+    pool: &PgPool,
+    claim: Uuid,
+    frame: Uuid,
+    method: Option<&str>,
+    evidence: Option<Uuid>,
+    masses: serde_json::Value,
+) {
+    let (agent, _) = fixture::seed_agent_with_group(pool, &format!("bba {}", Uuid::new_v4())).await;
+    MassFunctionRepository::store_with_perspective(
+        pool,
+        claim,
+        frame,
+        Some(agent),
+        // An attribution is keyed on its evidence's perspective.
+        method.and(evidence),
+        &masses,
+        None,
+        method,
+        Some(1.0),
+        None,
+        "unknown",
+        evidence,
+    )
+    .await
+    .expect("store a BBA");
+}
+
+/// An input on `(claim, frame)` citing evidence narrowed to `group`.
+async fn narrowed_input(pool: &PgPool, claim: Uuid, frame: Uuid, group: Uuid) {
+    let ev = fixture::seed_evidence(pool, claim, "document").await;
+    let masses = serde_json::json!({"0": 0.5, "0,1": 0.5});
+    store(pool, claim, frame, None, Some(ev), masses).await;
+    let n =
+        sqlx::query("UPDATE evidence SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+            .bind(ev)
+            .bind(group)
+            .execute(pool)
+            .await
+            .expect("narrow the evidence")
+            .rows_affected();
+    assert_eq!(n, 1, "PREMISE: the evidence is narrowed");
+}
+
+/// A page of every shape the single form treats differently, beside the
+/// co-owned `Fixture::target`.
+struct Page {
+    /// Three hypotheses, the claim at index 2: its own frame and hypothesis.
+    other_frame: Uuid,
+    /// A decomposed-from atom with a plain and an `attributed_v1` row: the
+    /// AEF folds both, the legacy fold only the plain one.
+    leaf: Uuid,
+    /// A decomposed claim: no cache-owner frame.
+    compound: Uuid,
+    /// No BBA at all: no cache-owner frame.
+    bare: Uuid,
+    /// Its stored BBA has a mass that is not a number: the legacy
+    /// fold refuses it.
+    malformed: Uuid,
+}
+
+async fn page(pool: &PgPool) -> Page {
+    let (author, _) = fixture::seed_agent_with_group(pool, "page-author").await;
+    let binary = binary_truth(pool).await;
+    let claim = |what: &'static str| fixture::seed_public_claim(pool, author, what);
+    let p = Page {
+        other_frame: claim("page: other frame").await,
+        leaf: claim("page: leaf").await,
+        compound: claim("page: compound").await,
+        bare: claim("page: bare").await,
+        malformed: claim("page: malformed").await,
+    };
+
+    let three = FrameRepository::create(
+        pool,
+        "lens_page_three",
+        None,
+        &["A".to_string(), "B".to_string(), "C".to_string()],
+    )
+    .await
+    .expect("frame")
+    .id;
+    FrameRepository::assign_claim(pool, p.other_frame, three, Some(2))
+        .await
+        .expect("assign");
+    let c = serde_json::json!({"2": 0.6, "0,1,2": 0.4});
+    store(pool, p.other_frame, three, None, None, c).await;
+
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
+    )
+    .bind(p.compound)
+    .bind(p.leaf)
+    .execute(pool)
+    .await
+    .expect("decompose");
+    let half = serde_json::json!({"0": 0.5, "0,1": 0.5});
+    store(pool, p.leaf, binary, None, None, half.clone()).await;
+    let ev = fixture::seed_evidence(pool, p.leaf, "document").await;
+    sqlx::query("INSERT INTO perspectives (id, name) VALUES ($1, 'attribution_source')")
+        .bind(ev)
+        .execute(pool)
+        .await
+        .expect("attribution perspective");
+    store(
+        pool,
+        p.leaf,
+        binary,
+        Some("attributed_v1"),
+        Some(ev),
+        half.clone(),
+    )
+    .await;
+    store(pool, p.compound, binary, None, None, half).await;
+
+    let bad = serde_json::json!({"0": "not a number", "0,1": 0.5});
+    store(pool, p.malformed, binary, None, None, bad).await;
+    p
+}
+
+/// The batch's entries by claim, a refused fold as its message. Panics on a
+/// claim listed twice.
+async fn batch(
+    pool: &PgPool,
+    viewer: &Viewer,
+    ids: &[Uuid],
+    m: &BeliefModes,
+) -> std::collections::HashMap<Uuid, Result<(Uuid, BeliefInterval), String>> {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let mut out = std::collections::HashMap::new();
+    for c in viewer_lensed_belief_batch_conn(&mut conn, viewer, ids, m)
+        .await
+        .expect("the batch reads")
+    {
+        let value = c
+            .interval
+            .map(|i| (c.frame_id, i))
+            .map_err(|e| e.to_string());
+        assert!(
+            out.insert(c.claim_id, value).is_none(),
+            "{} has one entry",
+            c.claim_id
+        );
+    }
+    out
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_batch_serves_each_claim_its_single_lens(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    let p = page(&pool).await;
+    // `target` twice: a page may name a claim more than once.
+    let ids = [
+        f.target,
+        p.other_frame,
+        p.leaf,
+        p.compound,
+        p.bare,
+        p.malformed,
+        f.target,
+    ];
+
+    let mut leaf_belief = std::collections::HashMap::new();
+    for fold in ["legacy", "aef", "aef_standalone"] {
+        let m = modes(fold);
+        for (who, viewer) in [
+            ("both", &f.both),
+            ("co-owner only", &f.co_owner_only),
+            ("public", &f.public),
+        ] {
+            let got = batch(&pool, viewer, &ids, &m).await;
+            for id in ids {
+                let mut conn = pool.acquire().await.expect("acquire");
+                let single = viewer_lensed_belief_conn(&mut conn, viewer, id, &m)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .transpose();
+                assert_eq!(got.get(&id), single.as_ref(), "{fold}, {who}, {id}");
+            }
+
+            // The page is not vacuously equal: each shape is what it says.
+            let belief = |id: &Uuid| got[id].as_ref().expect("folds").1.belief;
+            assert_eq!(
+                got.contains_key(&f.target),
+                who == "both",
+                "{fold}, {who}: the co-owned input is folded only inside both groups"
+            );
+            assert!(who != "both" || belief(&f.target) > 0.0, "{fold}, {who}");
+            assert!(
+                (belief(&p.other_frame) - 0.6).abs() < 1e-9,
+                "{fold}, {who}: the claim's own hypothesis on its own frame"
+            );
+            if fold == "legacy" {
+                // Its refusal is its own: every other claim above folded.
+                assert!(got[&p.malformed].is_err(), "{who}: malformed");
+            }
+            assert!(!got.contains_key(&p.compound), "{fold}, {who}: compound");
+            assert!(!got.contains_key(&p.bare), "{fold}, {who}: no input");
+            leaf_belief.insert(fold, belief(&p.leaf));
+        }
+    }
+    assert!(
+        leaf_belief["aef"] > leaf_belief["legacy"],
+        "PREMISE: the page reaches both folds, got {leaf_belief:?}"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_batch_never_writes_and_its_statements_do_not_grow_with_the_page(pool: PgPool) {
+    let f = co_owned_input(&pool).await;
+    let p = page(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "more-author").await;
+    let binary = binary_truth(&pool).await;
+    let mut long = vec![f.target, p.other_frame, p.leaf];
+    for _ in 0..5 {
+        let id = fixture::seed_public_claim(&pool, author, "page: more").await;
+        let masses = serde_json::json!({"0": 0.3, "0,1": 0.7});
+        store(&pool, id, binary, None, None, masses).await;
+        long.push(id);
+    }
+    let mut before = Vec::new();
+    for id in &long {
+        before.push(shared_cache(&pool, *id).await);
+    }
+
+    for fold in ["legacy", "aef_standalone"] {
+        let m = modes(fold);
+        let mut counts = Vec::new();
+        for ids in [&long[..3], &long[..]] {
+            let (got, log) = statement_log::capture(batch(&pool, &f.both, ids, &m)).await;
+            assert_eq!(got.len(), ids.len(), "{fold}: every claim is folded");
+            assert!(!log.is_empty(), "PREMISE: the capture sees the statements");
+            for s in &log {
+                // Past the `--` lines a statement may open with.
+                let verb = s
+                    .text()
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with("--"))
+                    .unwrap_or_default()
+                    .to_uppercase();
+                assert!(
+                    verb.starts_with("SELECT") || verb.starts_with("WITH"),
+                    "{fold}: a read issues only reads: {}",
+                    s.normalized()
+                );
+            }
+            counts.push((log.len(), statement_log::describe(&log)));
+        }
+        assert_eq!(
+            counts[0].0, counts[1].0,
+            "{fold}: 3 claims:\n{}\n8 claims on the same two frames:\n{}",
+            counts[0].1, counts[1].1
+        );
+    }
+
+    for (id, was) in long.iter().zip(before) {
+        assert_eq!(
+            shared_cache(&pool, *id).await,
+            was,
+            "claims and ds_combined_beliefs are byte-identical after the batch"
+        );
+    }
 }

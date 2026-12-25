@@ -341,9 +341,9 @@ pub async fn get_framed_belief_conn_under(
 
 /// The **viewer lens** of a claim (backlog c08ba5fa): its belief folded on
 /// read from the inputs `viewer` may read, on the frame the shared cache
-/// folds. Returns that frame and the interval; `None` when the claim has no
-/// cache-owner frame `viewer` can see (a compound, or no input but the
-/// ingest template), where the lens has nothing to fold.
+/// folds. Returns that frame and the interval; `None` when `viewer` may read
+/// no input of the claim, and on a compound. A claim whose inputs `viewer`
+/// may not read answers exactly as a claim with none.
 ///
 /// The shared cache (`claims.belief`, `ds_combined_beliefs`) holds the fold
 /// of the inputs EVERY reader of the claim may read, so an input narrower
@@ -352,15 +352,12 @@ pub async fn get_framed_belief_conn_under(
 /// audience is owed the fold that includes it; this is that fold, computed
 /// for `viewer` and never stored:
 ///
-/// * the frame is the cache's: [`MassFunctionRepository::cache_owner_frame_keeping_recorded`]
-///   resolved under `viewer`, so the recorded owner while it still holds an
-///   input, else the owner the next recompute would elect;
+/// * the frame is the cache's: [`MassFunctionRepository::viewer_lens_frame`],
+///   so the recorded owner while it holds an input `viewer` may read, else
+///   the one the owner rule elects among the inputs `viewer` may read;
 /// * the fold is the framed read of [`get_framed_belief_conn_under`] on that
 ///   frame with no perspective, which keeps exactly the rows whose
-///   derivation sources `viewer` can read. A viewer who reads only the
-///   inputs every reader reads folds the cache's input set (the empty frame
-///   when that set is empty), so the lens tells it nothing the shared value
-///   does not;
+///   derivation sources `viewer` can read;
 /// * nothing is written: every statement is a `SELECT` on `conn`, which the
 ///   caller stamps for `viewer`.
 ///
@@ -373,13 +370,137 @@ pub async fn viewer_lensed_belief_conn(
     modes: &BeliefModes,
 ) -> Result<Option<(Uuid, BeliefInterval)>, BeliefQueryError> {
     let Some(frame_id) =
-        MassFunctionRepository::cache_owner_frame_keeping_recorded(&mut *conn, viewer, claim_id)
-            .await?
+        MassFunctionRepository::viewer_lens_frame(&mut *conn, viewer, claim_id).await?
     else {
         return Ok(None);
     };
     let interval = framed_belief(conn, viewer, claim_id, frame_id, modes).await?;
     Ok(Some((frame_id, interval)))
+}
+
+/// One claim of a [`viewer_lensed_belief_batch_conn`] page that has an input
+/// the viewer may read.
+#[derive(Debug)]
+pub struct ViewerLensedClaim {
+    pub claim_id: Uuid,
+    /// The frame the fold ran on.
+    pub frame_id: Uuid,
+    /// The fold, or why this one claim could not be folded.
+    pub interval: Result<BeliefInterval, BeliefQueryError>,
+}
+
+/// [`viewer_lensed_belief_conn`] for a page of claims: each claim's entry is
+/// the value that function returns for it, and a claim it answers `None` for
+/// (no input `viewer` may read, or a compound) has no entry.
+///
+/// The number of statements does not grow with the page. The owner frames,
+/// the BBAs, the assignments, the derivation scope and the sources are each
+/// read once for the whole page; the frame row, its profile overrides and,
+/// under an AEF mode, the page's roles and AEF input are read once per
+/// DISTINCT owner frame.
+///
+/// A malformed stored BBA fails its own claim's entry only. A database error
+/// fails the call. Like the single form it issues only `SELECT`s on `conn`,
+/// which the caller stamps for `viewer`.
+///
+/// # Errors
+/// `Db` on a query failure; [`BeliefQueryError::AtomFold`] when the page's
+/// AEF input read fails.
+pub async fn viewer_lensed_belief_batch_conn(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+    modes: &BeliefModes,
+) -> Result<Vec<ViewerLensedClaim>, BeliefQueryError> {
+    let owners = MassFunctionRepository::viewer_lens_frames(&mut *conn, viewer, claim_ids).await?;
+    if owners.is_empty() {
+        return Ok(Vec::new());
+    }
+    // (claim, owner frame), in page order, each claim once.
+    let mut seen = HashSet::new();
+    let page: Vec<(Uuid, Uuid)> = claim_ids
+        .iter()
+        .filter(|id| seen.insert(**id))
+        .filter_map(|id| owners.get(id).map(|frame_id| (*id, *frame_id)))
+        .collect();
+    let ids: Vec<Uuid> = page.iter().map(|(claim, _)| *claim).collect();
+
+    let mut rows_of: HashMap<Uuid, Vec<MassFunctionRow>> = HashMap::new();
+    for row in MassFunctionRepository::get_for_claims(&mut *conn, viewer, &ids).await? {
+        if owners.get(&row.claim_id) == Some(&row.frame_id) {
+            rows_of.entry(row.claim_id).or_default().push(row);
+        }
+    }
+    let assigned: HashMap<Uuid, Option<i32>> =
+        FrameRepository::get_claim_assignments(&mut *conn, viewer, &page)
+            .await?
+            .into_iter()
+            .map(|a| (a.claim_id, a.hypothesis_index))
+            .collect();
+
+    // Per distinct frame: its row, its resolved lens, its claims' AEF rows.
+    let mut frames: HashMap<Uuid, (FrameOfDiscernment, FramedBeliefContext)> = HashMap::new();
+    let mut aef: HashMap<Uuid, Vec<AxiomRow>> = HashMap::new();
+    for frame_id in page.iter().map(|(_, f)| *f).collect::<BTreeSet<_>>() {
+        let frame_row = FrameRepository::get_by_id(&mut *conn, viewer, frame_id)
+            .await?
+            .ok_or(BeliefQueryError::FrameNotFound(frame_id))?;
+        let frame = FrameOfDiscernment::new(frame_row.name.clone(), frame_row.hypotheses.clone())?;
+        let ctx = FramedBeliefContext::resolve(&mut *conn, viewer, &frame_row, None).await?;
+        let on_frame: Vec<Uuid> = page
+            .iter()
+            .filter(|(_, f)| *f == frame_id)
+            .map(|(claim, _)| *claim)
+            .collect();
+        aef.extend(
+            aef_rows_for(&mut *conn, viewer, &on_frame, frame_id, &frame, &ctx, modes).await?,
+        );
+        frames.insert(frame_id, (frame, ctx));
+    }
+
+    // The legacy folds' rows and sources, the whole page at once.
+    let legacy: Vec<MassFunctionRow> = ids
+        .iter()
+        .filter(|id| !aef.contains_key(id))
+        .flat_map(|id| rows_of.get(id).cloned().unwrap_or_default())
+        .collect();
+    let legacy = crate::derivation_scope::retain_for_viewer(
+        &mut *conn,
+        viewer,
+        without_attributions(legacy),
+    )
+    .await?;
+    let sources =
+        crate::source_dependence::bba_sources_for_rows(&mut *conn, viewer, &legacy).await?;
+    let mut legacy_of: HashMap<Uuid, (Vec<MassFunctionRow>, Vec<_>)> = HashMap::new();
+    for (row, source) in legacy.into_iter().zip(sources) {
+        let entry = legacy_of.entry(row.claim_id).or_default();
+        entry.0.push(row);
+        entry.1.push(source);
+    }
+
+    Ok(page
+        .into_iter()
+        .map(|(claim_id, frame_id)| {
+            let (frame, ctx) = &frames[&frame_id];
+            let interval = if let Some(aef) = aef.get(&claim_id) {
+                let rows = rows_of.get(&claim_id).map_or(&[][..], Vec::as_slice);
+                aef_interval(frame, rows, ctx, aef, "recomputed")
+            } else {
+                let (rows, sources) = legacy_of.remove(&claim_id).unwrap_or_default();
+                let hypothesis_index = crate::edge_factor::resolve_hypothesis_index(
+                    assigned.get(&claim_id).copied().flatten(),
+                    frame.hypothesis_count(),
+                );
+                legacy_interval(frame, hypothesis_index, &rows, sources, ctx, "recomputed")
+            };
+            ViewerLensedClaim {
+                claim_id,
+                frame_id,
+                interval,
+            }
+        })
+        .collect())
 }
 
 /// The framed path of [`get_belief_conn`]: live recomputation from stored
@@ -976,45 +1097,68 @@ async fn framed_interval(
     source: &str,
 ) -> Result<BeliefInterval, BeliefQueryError> {
     if let Some(aef) = aef {
-        // The AEF rows are already this frame's, scoped to the viewer before
-        // the seed rule; keeping only those among the fetched rows is a guard
-        // that issues no statement. The AEF coarsens each to `binary_truth`
-        // with TRUE = the claim's own hypothesis on this frame, so its
-        // Bel/Pl/BetP of TRUE are this read's at `hypothesis_index`.
-        let fetched: HashSet<Uuid> = rows.iter().map(|r| r.id).collect();
-        let kept: Vec<AxiomRow> = aef
-            .iter()
-            .filter(|r| fetched.contains(&r.row_id()))
-            .cloned()
-            .collect();
-        if kept.is_empty() {
-            return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
-        }
-        let folded = crate::atom_items::atom_fold_under(&kept, ctx.profile())
-            .map_err(BeliefQueryError::AtomFold)?;
-        return Ok(BeliefInterval {
-            belief: folded.belief(),
-            plausibility: folded.plausibility(),
-            pignistic_prob: folded.pignistic_prob(),
-            mass_on_conflict: folded.mass_on_conflict(),
-            mass_on_missing: folded.mass_on_missing(),
-            framed: true,
-            source: source.to_string(),
-        });
+        return aef_interval(frame, &rows, ctx, aef, source);
     }
 
     let rows = without_attributions(rows);
-    if rows.is_empty() {
-        return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
-    }
     // Only the BBAs whose sources this viewer can read.
     let rows = crate::derivation_scope::retain_for_viewer(&mut *conn, viewer, rows).await?;
+    let sources = crate::source_dependence::bba_sources_for_rows(conn, viewer, &rows).await?;
+    legacy_interval(frame, hypothesis_index, &rows, sources, ctx, source)
+}
+
+/// The AEF arm of [`framed_interval`]: one claim's fold from its AEF display
+/// rows `aef`, already scoped to the viewer. `rows` are the claim's fetched
+/// rows on the frame. Issues no statement.
+fn aef_interval(
+    frame: &FrameOfDiscernment,
+    rows: &[MassFunctionRow],
+    ctx: &FramedBeliefContext,
+    aef: &[AxiomRow],
+    source: &str,
+) -> Result<BeliefInterval, BeliefQueryError> {
+    // The AEF rows are already this frame's, scoped to the viewer before
+    // the seed rule; keeping only those among the fetched rows is a guard
+    // that issues no statement. The AEF coarsens each to `binary_truth`
+    // with TRUE = the claim's own hypothesis on this frame, so its
+    // Bel/Pl/BetP of TRUE are this read's at `hypothesis_index`.
+    let fetched: HashSet<Uuid> = rows.iter().map(|r| r.id).collect();
+    let kept: Vec<AxiomRow> = aef
+        .iter()
+        .filter(|r| fetched.contains(&r.row_id()))
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
+    }
+    let folded = crate::atom_items::atom_fold_under(&kept, ctx.profile())
+        .map_err(BeliefQueryError::AtomFold)?;
+    Ok(BeliefInterval {
+        belief: folded.belief(),
+        plausibility: folded.plausibility(),
+        pignistic_prob: folded.pignistic_prob(),
+        mass_on_conflict: folded.mass_on_conflict(),
+        mass_on_missing: folded.mass_on_missing(),
+        framed: true,
+        source: source.to_string(),
+    })
+}
+
+/// The legacy arm of [`framed_interval`]: one claim's fold from the rows its
+/// viewer may fold ([`crate::derivation_scope::retain_for_viewer`], without
+/// attributions), each with its source. Issues no statement.
+fn legacy_interval(
+    frame: &FrameOfDiscernment,
+    hypothesis_index: usize,
+    rows: &[MassFunctionRow],
+    sources: Vec<crate::source_dependence::BbaSource>,
+    ctx: &FramedBeliefContext,
+    source: &str,
+) -> Result<BeliefInterval, BeliefQueryError> {
     if rows.is_empty() {
         return Ok(BeliefInterval::empty_frame(frame.hypothesis_count()));
     }
-
-    let sources = crate::source_dependence::bba_sources_for_rows(conn, viewer, &rows).await?;
-    let (combined, fold_conflict) = combine_framed_bbas(frame, &rows, sources, ctx)?
+    let (combined, fold_conflict) = combine_framed_bbas(frame, rows, sources, ctx)?
         .expect("rows is non-empty so combination yields Some");
     let target = FocalElement::positive(BTreeSet::from([hypothesis_index]));
     Ok(BeliefInterval {

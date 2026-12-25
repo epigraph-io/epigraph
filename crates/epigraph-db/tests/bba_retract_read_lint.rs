@@ -296,7 +296,7 @@ fn the_named_readers_are_scanned() {
         ),
         (
             "crates/epigraph-db/src/repos/mass_function.rs",
-            "resolve_cache_owner_frame",
+            "resolve_cache_owner_frames",
         ),
         (
             "crates/epigraph-db/src/repos/mass_function.rs",
