@@ -7908,6 +7908,19 @@ the commit that closes it. No block is open.
   `docs/runbooks/479-undo.sql` (md5-guarded, idempotent), BEFORE `469-undo.sql` and
   `456-undo.sql`. **Validated on throwaway databases only.**
 
+- **484**: `operator_team_attach_lock` (backlog burndown M1222-179). An attach by an operated agent
+  on a claim of a team its human operator writes (392) takes the claim row lock 479 has a direct
+  member's attach take, and is decided on the locked row: evidence, BBAs, reasoning traces,
+  challenges and frame assignments. `epigraph_attach_writer_owner()` and
+  `epigraph_claim_frame_attach_lock()` (479), both md5-guarded (55000), are re-stated; they call NEW
+  `epigraph_lock_operator_claim_for_attach(uuid)` (a public claim, or one of a group the session or
+  its operator writes) when 479's locks find no claim of theirs. A claim that is private once locked
+  never reaches the arms that stamp the writer's own group. Which rows are admitted, a direct
+  member's attach and a maintenance session are unchanged. No row is changed. Pinned by
+  `epigraph-db/tests/operated_attach_lock_484.rs`. **Deploy order:** after 479; none against the
+  binaries. Undo: `docs/runbooks/484-undo.sql` (md5-guarded, idempotent), BEFORE `479-undo.sql`.
+  **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

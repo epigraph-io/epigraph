@@ -59,7 +59,7 @@ function | epigraph_analysis_row_guard() | owner=<migrator> | security=invoker |
 function | epigraph_arm_operator_binding() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=2b8547274de32b618144eb5decb74f0d | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_atlas_map_visibility_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=3b23fe2ec864426de3da9fb6a4419a14 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_attach_agent_to_role(p_role text, p_agent uuid, p_valid_from timestamp with time zone, p_valid_to timestamp with time zone, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=bed63883c8e54225b990bd3e4e951a95 | config=search_path=public, pg_temp | public_execute=false
-function | epigraph_attach_writer_owner() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=18a52556785554d98d57116e3a726e1d | config=search_path=public, pg_temp | public_execute=false
+function | epigraph_attach_writer_owner() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=3a220e1e019cc18d4bdfff1202dd20e9 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_audit_immutable() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=1a4ca97b124023370731d34b2e8eb499 | config=search_path=pg_catalog, public, pg_temp | public_execute=false
 function | epigraph_author_binding(p_agent uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=33dbada25c3327a6a6b6077deaa8900a | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_author_binding_clients_audit() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=a1fd6e32a865856ed65d582e7bee58e1 | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -90,7 +90,7 @@ function | epigraph_claim_analyses_follow() | owner=epigraph_maintenance | secur
 function | epigraph_claim_behavioral_executions_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=81d32dc23c29bb2e600748484b492c47 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claim_embedding_guard() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=6e6b9bea219fe78ddd108b976dfd474b | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claim_experiments_follow() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=15981cc2a7a77888cfb645c2bd99e950 | config=search_path=pg_catalog, pg_temp | public_execute=false
-function | epigraph_claim_frame_attach_lock() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=defbd21ec1e8168273e06c4eb8448096 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_claim_frame_attach_lock() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=641606196e063760373229e975e806f4 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claim_is_compound(p_claim_id uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=ac006d1ad5eb2d1e8d9c504522914629 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claim_resolution_not_retired() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=ddb71a7e26a17bbb2be2e9ca7a177c32 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claim_resolution_width_guard() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=55d59e0f54d4d9899805aa56eb21619f | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -248,6 +248,7 @@ function | epigraph_live_elevating_assignment(p_person uuid, p_at timestamp with
 function | epigraph_live_memberships(p_agent uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=a9932a6c8842104e326b19154d2d5deb | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_live_memberships_unbound(p_agent uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=7648baee271b2163a52c28db1b4a74b6 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_live_role_assignment(p_holder uuid, p_role text, p_at timestamp with time zone) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=28e25eb5fa973d722e471a50fe35d1a0 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_lock_operator_claim_for_attach(p_claim uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=64a9f0b0f6e278af0977f482287a7b47 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_lock_public_claim_for_attach(p_claim uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=298549cc8dcc088973305e69b11d4dfc | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_lock_writable_claim_for_attach(p_claim uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=5e5120dad786572f9730d96d9f253aad | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_lockdown_privileged() | owner=<migrator> | security=invoker | lang=sql | leakproof=false | md5=755e598a600307553848af6ba5e9357c | config=search_path=pg_catalog, public, pg_temp | public_execute=false
@@ -1378,6 +1379,8 @@ grant | function | epigraph_live_memberships(p_agent uuid) | epigraph_app | EXEC
 grant | function | epigraph_live_memberships(p_agent uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_live_memberships_unbound(p_agent uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_live_role_assignment(p_holder uuid, p_role text, p_at timestamp with time zone) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_lock_operator_claim_for_attach(p_claim uuid) | epigraph_app | EXECUTE
+grant | function | epigraph_lock_operator_claim_for_attach(p_claim uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_lock_public_claim_for_attach(p_claim uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_lock_public_claim_for_attach(p_claim uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_lock_writable_claim_for_attach(p_claim uuid) | epigraph_app | EXECUTE

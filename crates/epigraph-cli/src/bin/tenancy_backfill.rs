@@ -3364,6 +3364,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // groups at the far end of an edge: fail OPEN (quiet).
     ("epigraph_lock_writable_claim_for_attach", 479),
     ("epigraph_share_lock_set", 479),
+    // 484, the same lock for an attach on a claim of a team the session's
+    // operator writes (392). Under a non-member owner it still finds and locks
+    // what the session may read and update.
+    ("epigraph_lock_operator_claim_for_attach", 484),
     // 449 (backlog 770e32e0), the per-space evidence vector store's row guard,
     // its commit-time seal check, its stamp and its follow. Each reads or
     // writes the FORCEd `evidence`, `evidence_encryption` and
@@ -4440,6 +4444,12 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_lock_writable_claim_for_attach",
         "public.epigraph_lock_writable_claim_for_attach(uuid)",
+        true,
+    ),
+    // 484: called by the same triggers, so the same grant.
+    (
+        "epigraph_lock_operator_claim_for_attach",
+        "public.epigraph_lock_operator_claim_for_attach(uuid)",
         true,
     ),
     (

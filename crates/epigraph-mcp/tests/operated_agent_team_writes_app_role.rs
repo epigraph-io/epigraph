@@ -1109,9 +1109,12 @@ async fn a_body_attached_before_469_is_not_counted_again_after_it(pool: PgPool) 
         ..evidence_params(claim, &[])
     };
 
+    pool.execute(repo_text("docs/runbooks/484-undo.sql").as_str())
+        .await
+        .expect("484 re-states 479's body, so its undo runs first");
     pool.execute(repo_text("docs/runbooks/479-undo.sql").as_str())
         .await
-        .expect("479 re-states 469's body, so its undo runs first");
+        .expect("479 re-states 469's body, so its undo runs next");
     pool.execute(repo_text("docs/runbooks/469-undo.sql").as_str())
         .await
         .expect("the database before 469");
