@@ -1748,6 +1748,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "lock_public_plans_of_claims_conn",
+        "LOCKING READ of `workflows` and `edges` (`SELECT 1 ... ORDER BY w.id FOR UPDATE OF w`), \
+         returning nothing: `restrict_plan_items_conn` takes the public plans that execute the \
+         batch's claims before the claims, the order every plan edit takes them in. No `Viewer`, \
+         for `lock_claims_in_id_order_conn`'s reason: it must reach every row \
+         `restrict_plan_workflows_conn` may move on the same maintenance connection.",
+    ),
+    (
+        "privatization.rs",
         "restrict_claims_conn",
         "WRITE of `claims.visibility` and `claims.owner_group_id` — the whole of `restrict` mode. \
          This is a tenanted table, and it takes no `Viewer` because a viewer predicate on a \
