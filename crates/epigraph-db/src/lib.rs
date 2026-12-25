@@ -316,7 +316,7 @@ pub use repos::mass_function::{
 // `ownership` table on this line. The export came in from main, which still
 // carries the module, and is dropped rather than resurrected.
 pub use repos::perspective::PerspectiveRow;
-pub use repos::scoped_belief::{CommunityFoldsCleared, ScopedBeliefRow};
+pub use repos::scoped_belief::ScopedBeliefRow;
 
 // Re-export the agent epistemic-profile reads
 pub use repos::agent_profile::{AgentClaimProfileRow, AgentProfileRepository, EvidenceTypeCount};

@@ -104,6 +104,7 @@ function | epigraph_claims_retirement_record_guard() | owner=<migrator> | securi
 function | epigraph_claims_retirement_record_integrity() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=6262188c53ea42eed520eed35b17b8f8 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_claims_supersedes_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=92424ddf5d3eb2465d0f64220d0f0aaf | config=search_path=pg_catalog, public, pg_temp | public_execute=true
 function | epigraph_community_add_member(p_community uuid, p_perspective uuid, p_actor uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=08d91422cf2269ad2039893f3bbd8b69 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_community_member_clear_folds() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=45d1de9bc2a9b33605e701c5fa448c48 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_community_remove_member(p_community uuid, p_perspective uuid, p_actor uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=da023a5ecb2b3c7efa6362a854484a61 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_complete_passkey_enrollment(p_enrollment uuid, p_credential_id bytea, p_passkey jsonb, p_aaguid uuid, p_attestation_format text, p_user_verified boolean, p_backup_eligible boolean) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=ac341ae5d6f2ac08f9d89d56c79fb765 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_confirm_admin_act(p_act uuid, p_credential_id bytea, p_new_counter bigint, p_backup_eligible boolean, p_evidence jsonb) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=1116a889d740689807275b3b8d7e753a | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -1207,6 +1208,7 @@ grant | function | epigraph_claims_require_operator_binding() | epigraph_mainten
 grant | function | epigraph_claims_require_tenancy() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_community_add_member(p_community uuid, p_perspective uuid, p_actor uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_community_add_member(p_community uuid, p_perspective uuid, p_actor uuid) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_community_member_clear_folds() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_community_remove_member(p_community uuid, p_perspective uuid, p_actor uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_community_remove_member(p_community uuid, p_perspective uuid, p_actor uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_complete_passkey_enrollment(p_enrollment uuid, p_credential_id bytea, p_passkey jsonb, p_aaguid uuid, p_attestation_format text, p_user_verified boolean, p_backup_eligible boolean) | epigraph_app | EXECUTE
