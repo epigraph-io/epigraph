@@ -39,12 +39,17 @@ onto the live hierarchical DocumentExtraction (crates/epigraph-ingest/src/docume
   * Student exercises (an <exercise> outside an <example> or a worked-example
     note) are left out in both modes: they are questions and answer choices,
     not statements of the book, and every paragraph here becomes a claim with
-    methodology textbook_assertion. So are the section classes in
-    SKIPPED_SECTION_CLASSES, the module abstract, and modules outside a chapter.
+    methodology textbook_assertion. So are the notes to the teacher (a <note>
+    whose class contains "teacher"), wherever they stand, the section classes in
+    SKIPPED_SECTION_CLASSES, titles, the module abstract, and modules outside a
+    chapter.
   * No equation is lost silently: metadata.equations (tex mode) counts every
     <math> of the book as rendered, as an '[equation]' marker, or as left out,
     by the container it was left out with. With --max-modules, chapter modules
     past the cap are not read and not counted.
+  * Re-ingest: a paragraph's claim id includes its position in the document, so
+    a paragraph added by a mode or a parser version gives every later one a new
+    id, even where its text is the same. The default mode is unaffected.
 
 Usage:
     git clone --depth 1 https://github.com/openstax/osbooks-college-physics.git /tmp/phys
@@ -89,6 +94,9 @@ NS = {
 
 
 SKIPPED_SECTION_CLASSES = ("knowledge-check", "references", "learning-objectives")
+# How many notes, examples, problems, ... may stand inside each other before the
+# tex walk leaves the rest out (and counts it). Real books nest a handful.
+MAX_BLOCK_DEPTH = 60
 
 
 @dataclass
@@ -278,45 +286,63 @@ def _is_worked_example(el) -> bool:
     return tag == "example" or (tag == "note" and "worked-example" in el.get("class", ""))
 
 
+def _is_teacher_note(el) -> bool:
+    """A note to the teacher (os-teacher, teacher-demonstration, ...): advice on
+    the lesson, not a statement of the book."""
+    return _local_tag(el) == "note" and "teacher" in el.get("class", "").lower()
+
+
 def _holds_math(el, worked: bool) -> bool:
-    """Whether el holds a <math> outside every student exercise."""
-    if _is_math(el):
-        return True
-    if _local_tag(el) == "exercise" and not worked:
-        return False
-    worked = worked or _is_worked_example(el)
-    return any(_holds_math(c, worked) for c in el)
+    """Whether el holds a <math> outside student exercises and teacher notes.
+    Iterative, like _dropped_notes: a file can nest notes without limit."""
+    stack = [(el, worked)]
+    while stack:
+        cur, worked = stack.pop()
+        if _is_math(cur):
+            return True
+        if _is_teacher_note(cur) or (_local_tag(cur) == "exercise" and not worked):
+            continue
+        worked = worked or _is_worked_example(cur)
+        stack.extend((c, worked) for c in cur)
+    return False
 
 
 def _dropped_notes(el) -> list:
     """The outermost <note>s inside el, which _extract_text leaves out."""
     out = []
-    for c in el:
-        if _local_tag(c) == "note":
-            out.append(c)
-        elif not _is_math(c):
-            out.extend(_dropped_notes(c))
+    stack = list(reversed(el))
+    while stack:
+        cur = stack.pop()
+        if _local_tag(cur) == "note":
+            out.append(cur)
+        elif not _is_math(cur):
+            stack.extend(reversed(cur))
     return out
 
 
 def _extract_tex_blocks(children: list, module: Module, section_title: str = "",
-                        worked: bool = False, gated: bool = True):
+                        worked: bool = False, gated: bool = True, depth: int = 0):
     """The equations="tex" walk: every block _extract_content_blocks keeps, plus
     the ones that hold an equation (the module docstring lists them). Each block
-    carries the <math> elements of its text in "math", in order. gated=False
-    (inside a worked exercise) also keeps the short and the math-free text."""
+    carries the (<math>, rendered text) pairs of its text in "math", in order.
+    gated=False (inside a worked exercise) also keeps the short and the
+    math-free text."""
+    if depth > MAX_BLOCK_DEPTH:
+        return
     i = 0
     while i < len(children):
         child = children[i]
         i += 1
         tag = _local_tag(child)
         math: list = []
+        if _is_teacher_note(child):
+            continue
         if tag == "section":
             if child.get("class", "") in SKIPPED_SECTION_CLASSES:
                 continue
             title_el = child.find("cnxml:title", NS)
             title = _extract_text(title_el, "tex") if title_el is not None else ""
-            _extract_tex_blocks(list(child), module, title or section_title, worked, gated)
+            _extract_tex_blocks(list(child), module, title or section_title, worked, gated, depth)
             continue
         if tag in ("para", "equation", "list"):
             parts = [_extract_text(child, "tex", math) if tag != "list" else _list_text(child, "tex", math)]
@@ -333,20 +359,22 @@ def _extract_tex_blocks(children: list, module: Module, section_title: str = "",
                 })
         elif tag == "figure":
             for el in child.iter():
-                if _local_tag(el) == "caption" and _holds_math(el, worked):
+                if _local_tag(el) == "caption" and (_holds_math(el, worked) or not gated):
                     math = []
                     text = _extract_text(el, "tex", math).strip()
+                    if not text:
+                        continue
                     module.content_blocks.append({
                         "type": "paragraph", "id": child.get("id", ""), "text": text,
                         "section": section_title, "math": math,
                     })
         elif tag == "table":
-            _append_tex_table(child, module, section_title)
+            _append_tex_table(child, module, section_title, gated)
         elif tag == "exercise" and not worked:
             continue
         elif tag == "exercise" and _holds_math(child, worked):
             parts_of = Module(module_id="", title="", uuid="")
-            _extract_tex_blocks(list(child), parts_of, section_title, worked, gated=False)
+            _extract_tex_blocks(list(child), parts_of, section_title, worked, gated=False, depth=depth + 1)
             module.content_blocks.append({
                 "type": "paragraph", "id": child.get("id", ""),
                 "text": " ".join(_block_text(b) for b in parts_of.content_blocks),
@@ -357,10 +385,10 @@ def _extract_tex_blocks(children: list, module: Module, section_title: str = "",
         elif _holds_math(child, worked) or not gated:
             # note, example, problem, solution, commentary, ...
             _extract_tex_blocks(list(child), module, section_title,
-                                worked or _is_worked_example(child), gated)
+                                worked or _is_worked_example(child), gated, depth + 1)
             continue
         for note in _dropped_notes(child):
-            _extract_tex_blocks([note], module, section_title, worked, gated)
+            _extract_tex_blocks([note], module, section_title, worked, gated, depth + 1)
 
 
 def _block_text(block: dict) -> str:
@@ -371,16 +399,17 @@ def _block_text(block: dict) -> str:
     return "Table: " + " — ".join(t for t in (block["caption"], block["text"]) if t)
 
 
-def _append_tex_table(table_el, module: Module, section_title: str):
+def _append_tex_table(table_el, module: Module, section_title: str, gated: bool):
     math: list = []
     caption_el = table_el.find("cnxml:caption", NS)
     caption = _extract_text(caption_el, "tex", math) if caption_el is not None else ""
     title_el = table_el.find("cnxml:title", NS)
     title = _extract_text(title_el, "tex", math).strip() if title_el is not None else ""
     rows = _parse_table_rows(table_el, "tex", math, parts=("thead", "tbody", "tfoot"))
-    if math:
+    if math or (not gated and (rows or caption or title)):
         # Every row, and no cut: a cut row loses its equations, and a cut
-        # inside $...$ leaves half of one.
+        # inside $...$ leaves half of one. The data of a worked exercise stays
+        # whole too.
         module.content_blocks.append({
             "type": "table", "caption": caption or title,
             "text": "; ".join(" | ".join(c) for c in rows),
@@ -406,12 +435,14 @@ def _math_by_container(root) -> list[tuple]:
         if tag == "math":
             out.append((container or "other", el))
             continue
-        fixed = container.startswith(("section:", "exercise", "metadata"))
+        fixed = container.startswith(("section:", "exercise", "metadata", "teacher note"))
         if not fixed:
             if tag == "section" and el.get("class", "") in SKIPPED_SECTION_CLASSES:
                 container = f"section:{el.get('class')}"
             elif tag == "exercise" and not worked:
                 container = "exercise"
+            elif _is_teacher_note(el):
+                container = "teacher note"
             elif tag in ("metadata", "glossary", "note", "example", "list", "table", "figure",
                          "equation", "para", "title"):
                 container = tag
@@ -428,7 +459,8 @@ def _list_text(list_el, equations: str = "off", math: list | None = None) -> str
 def _extract_text(el, equations: str = "off", math: list | None = None) -> str:
     """Recursively extract text. <math> becomes the literal token '[equation]'
     (equations="off", the default) or its render_math text (equations="tex").
-    Each <math> element met is appended to `math` when a list is given."""
+    Each <math> met is appended to `math`, when a list is given, as (element,
+    the text written for it)."""
     if el is None:
         return ""
     parts = []
@@ -443,9 +475,10 @@ def _extract_text(el, equations: str = "off", math: list | None = None) -> str:
         elif ct in ("cite", "note", "media", "iframe"):
             pass
         elif _is_math(child):
+            rendered = render_math(child) if equations == "tex" else EQUATION_PLACEHOLDER
             if math is not None:
-                math.append(child)
-            parts.append(render_math(child) if equations == "tex" else EQUATION_PLACEHOLDER)
+                math.append((child, rendered))
+            parts.append(rendered)
         else:
             parts.append(_extract_text(child, equations, math))
         if child.tail:
@@ -502,14 +535,16 @@ def _emitted_blocks(module: Module) -> list[dict]:
 
 def _count_equations(module: Module, counts: dict) -> None:
     """Add the module's <math> elements to counts: each one is in an emitted
-    block (rendered, or an '[equation]' marker) or left out with a container."""
-    emitted = {id(m) for block in _emitted_blocks(module) for m in block.get("math", ())}
+    block (rendered, or an '[equation]' marker) or left out with a container.
+    The rendering is the one in the text, not a second one: at the recursion
+    limit the two could differ."""
+    emitted = {id(m): text for block in _emitted_blocks(module) for m, text in block.get("math", ())}
     for container, math_el in module.equations:
         counts["total"] += 1
         if id(math_el) not in emitted:
             left_out = counts["left_out"]
             left_out[container] = left_out.get(container, 0) + 1
-        elif render_math(math_el) == EQUATION_PLACEHOLDER:
+        elif emitted[id(math_el)] == EQUATION_PLACEHOLDER:
             counts["marker"] += 1
         else:
             counts["tex"] += 1

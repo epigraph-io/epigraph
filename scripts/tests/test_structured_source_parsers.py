@@ -427,6 +427,24 @@ _CONTAINERS = [
      f"{_eq('a')}.</para></problem><solution><para>It is {_eq('b')}.</para></solution>"
      f"<commentary><para>So {_eq('c')}.</para></commentary></exercise></note>",
      ["Find $a$. It is $b$. So $c$."], {}),
+    ("math-free data and caption in a worked exercise", "<example><exercise><problem><para>Compare.</para>"
+     "<table><tgroup><tbody>" + "".join(f"<row><entry>day {i}</entry><entry>{'9' * 150}</entry></row>" for i in range(8))
+     + "</tbody></tgroup></table><table><title>Costs</title></table>"
+     "<figure><media/><caption>The plot.</caption></figure></problem>"
+     f"<solution><para>It is {_eq('a')}.</para></solution></exercise></example>",
+     ["Compare. Table: " + "; ".join(f"day {i} | {'9' * 150}" for i in range(8))
+      + " Table: Costs The plot. It is $a$."], {}),
+    ("teacher notes", f'<note class="os-teacher"><para>Ask for {_eq("a")}.</para><para>{_LONG}</para>'
+     f'<exercise><problem><para>{_eq("b")}</para></problem></exercise></note>'
+     f'<note class="Teacher-demonstration"><note><equation>{_eq("c")}</equation></note></note>', [],
+     {"teacher note": 3}),
+    ("teacher notes nested in kept blocks", f"<para>{_LONG}<note class=\"os\u2010teacher\"><para>Ask {_eq('a')}.</para>"
+     f"</note></para><note><para>Use {_eq('b')}.</para><note class=\"os-teacher\"><para>Tell {_eq('c')}.</para></note>"
+     f"</note><example><exercise><problem><para>Find it.</para><note class=\"os-teacher\"><para>Hint {_eq('d')}.</para>"
+     f"<para>Praise them.</para></note></problem><solution><para>{_eq('e')}</para></solution></exercise></example>",
+     [_LONG, "Use $b$.", "Find it. $e$"], {"teacher note": 3}),
+    ("a note with only a teacher's equation", f"<note><para>{_LONG}</para><note class=\"os-teacher\">"
+     f"<para>{_eq('a')}</para></note></note>", [], {"teacher note": 1}),
     ("student exercise", f"<exercise><problem><para>What is {_eq('a')}?</para>"
      f"<note><para>Use {_eq('b')}.</para></note></problem><solution><para>{_eq('c')}</para></solution></exercise>",
      [], {"exercise": 3}),
@@ -486,11 +504,40 @@ class TestEveryEquationIsKeptOrCounted(unittest.TestCase):
         self.assertEqual(counts["total"], content.count("<m:math") + 2)
         self.assertEqual(counts["marker"], 1)
         self.assertEqual(counts["left_out"], {
-            "exercise": 4, "section:references": 1, "para": 1, "module outside a chapter": 1})
+            "exercise": 4, "section:references": 1, "para": 1, "module outside a chapter": 1,
+            "teacher note": 7})
         self.assertEqual(counts["total"], counts["tex"] + counts["marker"] + sum(counts["left_out"].values()))
         body = " ".join(self._texts(doc))
         self.assertEqual(body.count("$"), 2 * counts["tex"], "each one once")
         self.assertEqual(body.count("[equation]"), counts["marker"])
+
+    def test_deeply_nested_notes_are_counted_not_fatal(self):
+        # The default never enters a note, so it reads such a file; tex mode must too.
+        depth = 3000
+        for opened, closed in (("<note>", "</note>"), ("<para><note>", "</note></para>")):
+            with self.subTest(nesting=opened):
+                xml = (f"<para>{_LONG}</para><note><para>Near {_eq('a')}.</para></note>" + opened * depth
+                       + f"<para>Deep {_eq('b')}.</para>" + closed * depth)
+                doc = self._doc(xml)
+                self.assertEqual(self._texts(doc), [_LONG, "Near $a$."])
+                (left_out,) = [doc["source"]["metadata"]["equations"]["left_out"]]
+                self.assertEqual(sum(left_out.values()), 1)
+                self.assertEqual(self._texts(self._doc(xml, equations="off")), [_LONG])
+
+    def test_the_count_is_of_the_text_not_of_a_second_rendering(self):
+        # At the recursion limit a second rendering can differ from the one in
+        # the text; here the second call always does.
+        calls = []
+
+        def once(math_el):
+            calls.append(math_el)
+            return "$a$" if calls.count(math_el) == 1 else "[equation]"
+
+        with mock.patch.object(extract_textbook, "render_math", once):
+            doc = self._doc(f"<para>{_LONG} {_eq('a')}</para>")
+        self.assertEqual(self._texts(doc), [f"{_LONG} $a$"])
+        self.assertEqual(doc["source"]["metadata"]["equations"],
+                         {"total": 1, "tex": 1, "marker": 0, "left_out": {}})
 
     def test_the_cli_reports_the_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
