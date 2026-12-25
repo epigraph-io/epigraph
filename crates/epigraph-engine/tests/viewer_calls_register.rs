@@ -555,6 +555,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "stored_and_roles",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
+    // session: clears, then reads, the transaction setting migration 476's act
+    // leaves its author report in. The names it adds are read on the caller's
+    // stamped session, under the row security of `agents`; the act in between
+    // is handed the viewer.
+    (
+        "visibility_act.rs",
+        "apply",
+        &[
+            "ClaimRepository::author_outcomes_conn",
+            "ClaimRepository::clear_author_outcomes_conn",
+        ],
+    ),
     // write: 396's definer decides which of the claims the stamped session may
     // take back; the revisions left behind are read through the viewer.
     (
