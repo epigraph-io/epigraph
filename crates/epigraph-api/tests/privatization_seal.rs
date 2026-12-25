@@ -3460,3 +3460,140 @@ async fn an_acknowledged_author_loss_is_recorded_and_the_apply_runs(pool: PgPool
     .expect("the job finds the acknowledgement on the row");
     assert_eq!(fx::plan_state(&pool, plan).await, "applied");
 }
+
+/// Run the nightly graph clustering over the whole database.
+async fn cluster_nightly(pool: &PgPool) -> Uuid {
+    use epigraph_jobs::cluster_graph::runner::{run_clustering, RunConfig};
+    let cfg = RunConfig {
+        resolution: 1.0,
+        retain_runs: 3,
+    };
+    run_clustering(pool, &cfg)
+        .await
+        .expect("run_clustering")
+        .run_id
+}
+
+/// `(member, label)` of every neighbourhood membership of `run`.
+async fn hoods(pool: &PgPool, run: Uuid) -> Vec<(Uuid, String)> {
+    sqlx::query_as(
+        "SELECT m.claim_id, h.label FROM claim_neighborhood_membership m \
+           JOIN graph_neighborhoods h ON h.id = m.neighborhood_id WHERE h.run_id = $1",
+    )
+    .bind(run)
+    .fetch_all(pool)
+    .await
+    .expect("read the neighbourhoods")
+}
+
+/// A theme holding `claims`.
+async fn theme_with(pool: &PgPool, claims: &[Uuid]) -> Uuid {
+    let theme: Uuid = sqlx::query_scalar(
+        "INSERT INTO claim_themes (label) VALUES ('seal map theme') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("seed the theme");
+    put_in_theme(pool, claims, theme).await;
+    theme
+}
+
+async fn put_in_theme(pool: &PgPool, claims: &[Uuid], theme: Uuid) {
+    sqlx::query("UPDATE claims SET theme_id = $2 WHERE id = ANY($1)")
+        .bind(claims)
+        .bind(theme)
+        .execute(pool)
+        .await
+        .expect("theme the claims");
+}
+
+/// The nightly pass gives a sealed claim no neighbourhood, also when something
+/// put it back in a theme, and does not count it in the stored size. The
+/// readable claim beside it keeps its place.
+///
+/// Verified to fail: without the `claim_encryption` filter in
+/// `cluster_graph::neighborhood::run_one_theme` the sealed claim is a member.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_nightly_gives_a_sealed_claim_no_neighbourhood(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let sealed = seed_subject(&pool, &world, "leaves the neighbourhood").await;
+    let kept = viewer_fixture::seed_public_claim(&pool, world.actor, "stays in it").await;
+    let theme = theme_with(&pool, &[sealed, kept]).await;
+    let before = hoods(&pool, cluster_nightly(&pool).await).await;
+    assert_eq!(before.len(), 2, "CALIBRATION: both are members: {before:?}");
+
+    let plan = applied_seal_plan(&pool, &world, &[sealed]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+    put_in_theme(&pool, &[sealed], theme).await;
+
+    let run = cluster_nightly(&pool).await;
+    let members: Vec<Uuid> = hoods(&pool, run).await.into_iter().map(|m| m.0).collect();
+    assert_eq!(members, [kept]);
+    let sizes: Vec<i32> =
+        sqlx::query_scalar("SELECT size FROM graph_neighborhoods WHERE run_id = $1")
+            .bind(run)
+            .fetch_all(&pool)
+            .await
+            .expect("sizes");
+    assert_eq!(sizes, [1]);
+}
+
+/// After a seal the graph route's read shows the sealed claim's neighbourhood
+/// exactly as it shows one that never had a name: by its position.
+///
+/// Verified to fail: with a placeholder outside the form the read renumbers
+/// (one made of the row's id), the first label differs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seals_neighbourhood_reads_like_one_never_named(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let sealed = seed_subject(&pool, &world, "was in the named one").await;
+    let mut kept = Vec::new();
+    for text in ["beside it", "beside it too", "in the unnamed one"] {
+        kept.push(viewer_fixture::seed_public_claim(&pool, world.actor, text).await);
+    }
+    let theme = theme_with(&pool, &[sealed, kept[0], kept[1], kept[2]]).await;
+    let run = Uuid::new_v4();
+    sqlx::query("INSERT INTO graph_cluster_runs (run_id, cluster_count) VALUES ($1, 0)")
+        .bind(run)
+        .execute(&pool)
+        .await
+        .expect("seed the run");
+    for (label, members) in [
+        ("A Name From Text", vec![sealed, kept[0], kept[1]]),
+        ("neighborhood-7", vec![kept[2]]),
+    ] {
+        sqlx::query(
+            "WITH h AS (INSERT INTO graph_neighborhoods (run_id, theme_id, label, size) \
+                        VALUES ($1, $2, $3, 1) RETURNING id) \
+             INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id) \
+             SELECT $1, c, h.id FROM h, unnest($4::uuid[]) c",
+        )
+        .bind(run)
+        .bind(theme)
+        .bind(label)
+        .bind(&members)
+        .execute(&pool)
+        .await
+        .expect("seed the neighbourhood");
+    }
+    let shown = || async {
+        let viewer = epigraph_db::visibility::Viewer::resolve(&pool, world.actor)
+            .await
+            .expect("viewer");
+        epigraph_db::repos::graph_view::GraphViewRepository::theme_neighborhoods(
+            &pool, &viewer, run, theme, 10,
+        )
+        .await
+        .expect("theme_neighborhoods")
+        .into_iter()
+        .map(|h| h.label)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(shown().await, ["A Name From Text", "neighborhood-2"]);
+
+    let plan = applied_seal_plan(&pool, &world, &[sealed]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+    assert_eq!(shown().await, ["neighborhood-1", "neighborhood-2"]);
+}

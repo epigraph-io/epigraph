@@ -8,6 +8,7 @@
 //!   - has `claims.theme_id = <theme>`, AND
 //!   - is current: a superseded or retired claim keeps its `theme_id`, but no
 //!     reader of a run shows it, AND
+//!   - is not sealed (no `claim_encryption` row), whatever its `theme_id`, AND
 //!   - is neither a compound nor procedural by the ONE role spelling
 //!     (`epigraph_db::repos::claim_role::{IS_COMPOUND_SQL, IS_PROCEDURAL_SQL}`;
 //!     backlog fe1cdcdf): an atom, a standalone claim, or a rule.
@@ -137,7 +138,7 @@ async fn run_one_theme(
     theme_id: Uuid,
     cfg: &Config,
 ) -> Result<(), sqlx::Error> {
-    // Fetch the theme's atoms: every current claim in this theme that is neither a
+    // Fetch the theme's atoms: every current, unsealed claim in this theme that is neither a
     // compound nor procedural by the ONE role spelling (`claim_role`; backlog
     // fe1cdcdf). A compound's cached BetP is a fold of its own BBAs, not a
     // belief, so it stays out of the neighbourhood and its `mean_betp`; a
@@ -150,6 +151,7 @@ async fn run_one_theme(
         LEFT JOIN claim_frames cf ON cf.claim_id = c.id
         WHERE c.theme_id = $1
           AND c.is_current
+          AND NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = c.id)
           AND NOT {compound}
           AND NOT {procedural}
         ORDER BY c.id, cf.frame_id
