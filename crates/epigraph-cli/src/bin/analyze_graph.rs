@@ -1,7 +1,7 @@
 //! Graph Reasoning Analysis CLI
 //!
 //! Connects to the EpiGraph development database, loads all claims and
-//! claim-to-claim edges, runs the Ascent Datalog reasoning engine, and
+//! the claim-to-claim edges in force, runs the Ascent Datalog reasoning engine, and
 //! prints a comprehensive analysis report.
 //!
 //! # Usage
