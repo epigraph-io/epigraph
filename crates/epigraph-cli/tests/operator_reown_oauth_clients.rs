@@ -752,9 +752,29 @@ async fn each_clients_origin_is_printed_and_the_documented_query_agrees(pool: Pg
         );
     }
 
-    bench.applied(&[minted], new);
-    let rows: Vec<(Uuid, String, bool)> =
-        fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+    // Named by an operator, and guessed again once that is reversed.
+    let m = bench.applied(&[minted], new);
+    for named in [true, false] {
+        let mut want = vec![
+            (unlinked, "self-registered".to_string(), false),
+            (minted, "self-registered".to_string(), named),
+            (made, "created with an owner".to_string(), false),
+        ];
+        want.sort();
+        assert_eq!(documented_rows(&pool).await, want);
+        if named {
+            bench
+                .verb(&["--reverse", "--manifest", &m, "--apply"])
+                .expect(0, &["1 of 1"]);
+        }
+    }
+    bench.done(&pool).await;
+}
+
+/// What the documented query says, as the maintenance role, by id.
+async fn documented_rows(pool: &PgPool) -> Vec<(Uuid, String, bool)> {
+    let mut rows: Vec<(Uuid, String, bool)> =
+        fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
             let sql = format!(
                 "SELECT id, origin, owner_named FROM ({}) q",
                 selection_query().trim().trim_end_matches(';')
@@ -764,16 +784,8 @@ async fn each_clients_origin_is_printed_and_the_documented_query_agrees(pool: Pg
         })
         .await
         .expect("the documented query runs");
-    let mut got = rows;
-    got.sort();
-    let mut want = vec![
-        (unlinked, "self-registered".to_string(), false),
-        (minted, "self-registered".to_string(), true),
-        (made, "created with an owner".to_string(), false),
-    ];
-    want.sort();
-    assert_eq!(got, want);
-    bench.done(&pool).await;
+    rows.sort();
+    rows
 }
 
 /// `/oauth/register` takes an agent's `client_id` from the caller.

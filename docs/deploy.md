@@ -2350,15 +2350,18 @@ owner of a pending agent. For an agent client that is already active:
 
    ```sql
    SELECT c.id, c.client_id, c.client_name, c.created_at,
+          a.created_at AS agent_created_at,
           CASE WHEN c.agent_id IS NULL OR a.key_kind = 'derived'
                THEN 'self-registered' ELSE 'created with an owner' END AS origin,
           EXISTS (SELECT 1 FROM security_events e
                    WHERE (e.event_type = 'oauth.client_approved'
                           AND e.details ->> 'migration' = '348'
-                          AND e.details ->> 'oauth_client_id' = c.id::text)
+                          AND e.details ->> 'oauth_client_id' = c.id::text
+                          AND e.details ->> 'owner_id' = c.owner_id::text)
                       OR (e.event_type = 'oauth.client_owners_changed'
                           AND e.details -> 'clients'
-                              @> jsonb_build_array(jsonb_build_object('client', c.id)))
+                              @> jsonb_build_array(jsonb_build_object(
+                                     'client', c.id, 'owner_after', c.owner_id)))
                  ) AS owner_named,
           c.owner_id, o.client_name AS owner_name, o.client_type AS owner_type
      FROM oauth_clients c
@@ -2369,11 +2372,13 @@ owner of a pending agent. For an agent client that is already active:
    ```
 
    `origin` is migration 348's test. Nobody chose the first owner of a
-   `self-registered` client; `owner_named` is true when an operator has named
-   one since. A client `created with an owner` was given its creator on
+   `self-registered` client; `owner_named` is true when an operator named the
+   owner it has now, so a reversal that puts the first owner back makes it
+   false again. A client `created with an owner` was given its creator on
    purpose, with one exception: a self-registered client whose key an agent
    row already held is linked to that row and reads the same. Check those one
-   by one.
+   by one: an `agent_created_at` well before the client's `created_at` is a
+   hint of the exception, not proof.
 2. `epigraph-operator reown-oauth-clients --clients-file <file> --owner <oauth_clients.id> --reason <text>`
    (dry run). The file holds `oauth_clients.id`s, one per line. The new owner
    follows approval's rule: another, existing, `active` client. Every changed
@@ -2388,9 +2393,11 @@ owner of a pending agent. For an agent client that is already active:
    an owner changed since the dry run stops the apply. It is one transaction
    with one `oauth.client_owners_changed` audit row. Keep the manifest: it is
    the undo.
-4. Wait out the agents' access-token lifetime (15 minutes). An access token
+4. Wait out the agents' access-token lifetime (15 minutes), counted from when
+   the apply returned: a token minted while it ran can still name the old
+   owner. An access token
    carries the owner it was minted with, and the verb revokes nothing, so a
-   token minted before the apply names the old owner until it expires. So does
+   token minted before the commit names the old owner until it expires. So does
    a token exchanged from it, which expires no later. Every other later mint
    or refresh names the new one. To end one token sooner, POST it to
    `/oauth/revoke`; `suspend-client` does not end an access token already
