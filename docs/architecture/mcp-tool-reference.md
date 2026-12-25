@@ -1759,6 +1759,13 @@ returned with already_existed=true and nothing changes.
 When one existing claim already says it all, use mode=identity
 (docs/conventions/duplicates-and-index-hygiene.md).
 
+**Refused sources.** For merge and abstract, a source that is not current
+answers `INVALID_REQUEST` with `data.kind="conflict"`, as does a merge of a
+source that already supersedes a claim. A merge of a sealed source answers the
+same with `data.code="SEAL01"`: a sealed claim is superseded only by an
+encrypted successor, and the merged claim is stored in plaintext. Nothing is
+written. `mode=abstract` retires no source and accepts a sealed one.
+
 ## recall
 
 The served description and each parameter's own schema text carry the
@@ -2404,7 +2411,7 @@ operator's audited `custodial-supersede` on the maintenance connection.
 successor, and this tool stores its replacement in plaintext, so it answers
 `INVALID_REQUEST` with `data.kind="conflict"` and `data.code="SEAL01"`, and
 nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
-answers a sealed step the same way.
+and `consolidate_claims` with `mode=merge` answer a sealed claim the same way.
 
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`

@@ -10562,8 +10562,10 @@ impl ClaimRepository {
     /// unsigned with `key = None`.
     ///
     /// # Errors
-    /// As [`Self::consolidate`], and `DbError::InvalidData` if a stored edge
-    /// cannot be attested.
+    /// As [`Self::consolidate`], `DbError::InvalidData` if a stored edge
+    /// cannot be attested, and `DbError::Refused` of kind `State` (`SEAL01`)
+    /// for a merge of a sealed source, as in [`Self::supersede_act_conn`]. An
+    /// abstraction retires no source and is not refused.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub async fn consolidate_act_conn(
         conn: &mut sqlx::PgConnection,
@@ -10670,6 +10672,14 @@ impl ClaimRepository {
                         r.id
                     ),
                 ));
+            }
+        }
+        // A merge retires its sources into `merged_content`, stored in
+        // plaintext. Asked under the sources' row locks, before the owner
+        // lookup and the "already exists" return below.
+        if mode.retires_sources() {
+            for source in source_ids {
+                retire::refuse_sealed_predecessor(&mut tx, *source).await?;
             }
         }
 

@@ -91,8 +91,7 @@ pub async fn consolidate_claims(
 
     // merge and abstract write a new claim, so they need its text. Refused
     // here as a parameter error: the field is optional on the wire (identity
-    // takes none), and the act's own empty-content refusal would surface as
-    // an internal error an agent retries.
+    // takes none), so this names the mode that needs it.
     if params.merged_content.trim().is_empty() {
         return Err(invalid_params(format!(
             "mode '{}' writes a new claim and needs merged_content",
@@ -207,6 +206,10 @@ pub async fn consolidate_claims(
         // (the acting agent's personal membership is revoked, or its did_key
         // squatted): a denial, INVALID_REQUEST, as on every other write tool.
         other if other.is_write_authority_refusal() => crate::errors::db_caller_error(other),
+        // The act's own refusal (a sealed source, SEAL01; a source that is not
+        // current or already superseded; the source count) is the caller's to
+        // act on, not a server fault to retry.
+        epigraph_db::DbError::Refused { kind, message } => crate::errors::refused(kind, message),
         other => internal_error(other),
     })?;
     // The cascade's trigger, and its administrative session acquired BEFORE

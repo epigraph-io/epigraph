@@ -3237,8 +3237,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "claim.rs",
         "refuse_sealed_predecessor",
         "WRITE path: one boolean, under the claim's row lock, on the transaction of the act that \
-         is about to supersede it (supersede_act_conn, evolve_step_conn): is the claim current \
-         and sealed. Read under the caller's row security, so it says nothing of a claim or a \
+         is about to supersede it (supersede_act_conn, evolve_step_conn, a merging \
+         consolidate_act_conn): is the claim current and sealed. Read under the caller's row security, so it says nothing of a claim or a \
          seal the caller cannot read.",
     ),
     (
