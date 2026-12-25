@@ -12,7 +12,7 @@ in `docs/tenancy.md`. Written against the snapshot at `4ea9de5ea`
 ## 1. Database roles (`role |`, `member |`)
 
 No role the migrations create is a superuser or has `BYPASSRLS`. Row security
-is ON and FORCED on 77 tables (`table |` rows, `force_rls=true`), so a
+is ON and FORCED on 78 tables (`table |` rows, `force_rls=true`), so a
 privileged role's reach comes from policy ARMS (section 3), not an attribute.
 
 | Role | What it is for |

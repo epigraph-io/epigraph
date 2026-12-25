@@ -105,7 +105,6 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("match_candidates", MATCH),
     ("method_capabilities", REGISTRY),
     ("methods", REGISTRY),
-    ("tasks", OPERATIONAL),
     ("webhook_subscriptions", OPERATIONAL),
     ("workflow_executions", OPERATIONAL),
 ];
@@ -206,6 +205,9 @@ const NO_WRITE: &[&str] = &[
     // only by migration; the application role holds SELECT only.
     "relation_registry",
     "source_artifacts",
+    // Migration 485: its routes are deleted and nothing else writes it; the
+    // application role holds SELECT only (and row security shows it nothing).
+    "tasks",
 ];
 
 /// A pool whose connections are `SET SESSION AUTHORIZATION <role>` (a

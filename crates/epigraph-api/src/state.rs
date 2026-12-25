@@ -981,6 +981,9 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // one bypass-only policy, FORCEd by that migration, on the same precedent.
     // Apply 442 before or with a binary carrying this name.
     "experiment_entities",
+    // Tasks (485, backlog f4d3d65f): maintenance-only, 442's posture. Apply 485
+    // before or with a binary carrying this name.
+    "tasks",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.

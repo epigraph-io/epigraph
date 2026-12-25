@@ -200,6 +200,9 @@ DECLARE t text;
           -- ---- the experiment entity registry (442) ----------------------
           -- FORCEd by 442, maintenance-only, same precedent and reason.
           'experiment_entities',
+          -- ---- tasks (485) ------------------------------------------------
+          -- FORCEd by 485, maintenance-only, same precedent and reason.
+          'tasks',
           -- ---- per-space evidence vectors (449) --------------------------
           -- FORCEd by 449 at creation, same precedent and reason.
           'evidence_embeddings',

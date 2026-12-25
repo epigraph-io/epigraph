@@ -288,6 +288,11 @@ const EXCLUDED: &[(&str, &str)] = &[
         "the experiment entity registry (442): bypass-only, no application reader or writer; \
          the application role holds SELECT and its one policy admits no application row",
     ),
+    (
+        "tasks",
+        "tasks (485): bypass-only, no application reader or writer; the application role holds \
+         SELECT and its one policy admits no application row",
+    ),
 ];
 
 /// THE READ-PATH WRITE CENSUS (plan §1.5), checked in. An elevated READ breaks
