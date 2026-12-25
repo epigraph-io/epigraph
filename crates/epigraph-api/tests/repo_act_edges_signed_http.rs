@@ -23,7 +23,7 @@ use axum::{Extension, Json};
 use epigraph_api::edge_signer::{self, ApiEdgeSigner};
 use epigraph_api::middleware::bearer::{AuthContext, RequireScopeWrite, ViewerExtractor};
 use epigraph_api::state::{ApiConfig, AppState};
-use epigraph_crypto::{AgentSigner, SignatureScheme};
+use epigraph_crypto::{AgentSigner, SignatureScheme, SignatureVerifier, SignedEntity};
 use epigraph_db::repos::EdgeSignatureRepository;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
@@ -135,6 +135,43 @@ async fn assert_new_edges_attested(
     rels
 }
 
+/// Every claim `author` has, except `seeded`, carries a v1 claim signature by
+/// `signer` (not the author) over the digest the row stores (backlog 953d5707).
+async fn assert_claims_attested(
+    pool: &PgPool,
+    author: Uuid,
+    seeded: &[Uuid],
+    signer: Uuid,
+    what: &str,
+) {
+    assert_ne!(author, signer, "{what}: the signer is no author");
+    let public_key: Vec<u8> = sqlx::query_scalar("SELECT public_key FROM agents WHERE id = $1")
+        .bind(signer)
+        .fetch_one(pool)
+        .await
+        .expect("the signer's key");
+    let public_key: [u8; 32] = public_key.try_into().expect("32 bytes");
+    let rows: Vec<(String, Vec<u8>, Option<Vec<u8>>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT content, content_hash, signature, signer_id FROM claims \
+          WHERE agent_id = $1 AND NOT (id = ANY($2))",
+    )
+    .bind(author)
+    .bind(seeded)
+    .fetch_all(pool)
+    .await
+    .expect("the author's claims");
+    assert!(!rows.is_empty(), "{what}: it wrote a claim");
+    for (content, digest, signature, by) in rows {
+        assert_eq!(by, Some(signer), "{what}: the signer of {content:?}");
+        let digest: [u8; 32] = digest.try_into().expect("32 bytes");
+        let signature: [u8; 64] = signature.expect("signed").try_into().expect("64 bytes");
+        let scheme =
+            SignatureVerifier::verify_entity(&public_key, SignedEntity::Claim, &digest, &signature)
+                .expect("a well-formed key and signature");
+        assert_eq!(scheme, Some(SignatureScheme::V1), "{what}: {content:?}");
+    }
+}
+
 fn require(rels: &BTreeSet<String>, must: &[&str], what: &str) {
     for rel in must {
         assert!(
@@ -207,6 +244,7 @@ async fn the_supersede_route_attests_its_edges_with_the_api_key(pool: PgPool) {
     .unwrap_or_else(|e| panic!("supersede: {e:?}"));
     let rels = assert_new_edges_attested(&pool, &before, signer, caller, "supersede").await;
     require(&rels, &["supersedes", "AUTHORED"], "supersede");
+    assert_claims_attested(&pool, caller, &[old], signer, "supersede").await;
 }
 
 /// The dedup mark's `same_as` identity edge.
@@ -259,6 +297,7 @@ async fn the_evolve_step_route_attests_its_step_edge_with_the_api_key(pool: PgPo
     .unwrap_or_else(|e| panic!("evolve_step: {e:?}"));
     let rels = assert_new_edges_attested(&pool, &before, signer, caller, "evolve_step").await;
     require(&rels, &["revises"], "evolve_step");
+    assert_claims_attested(&pool, caller, &[parent], signer, "evolve_step").await;
 }
 
 /// `POST /api/v1/analyses` writes its `concludes` and `interpreted_by` edges

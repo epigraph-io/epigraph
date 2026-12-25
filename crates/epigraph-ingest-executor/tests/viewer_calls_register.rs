@@ -103,7 +103,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["sqlx::query_scalar(SELECT).fetch_all"],
     ),
     // The ingest walk on the author-stamped transaction:
-    // * write: `create_seed_derived_conn`, `create_with_id_if_absent_conn`,
+    // * write: `create_seed_derived_conn`, `create_with_id_if_absent_signed_conn`,
     //   `lock_new_claims` (their dedup locks), the three edge inserts, `insert_root`, `revive_deprecation_retired`,
     //   the `UPDATE claims` of the step properties;
     // * authority: `name_has_hidden_rows_conn`, `caller_writes_group_now`
@@ -127,7 +127,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "AgentRepository::create_seed_derived_conn",
             "AgentRepository::get_by_public_key",
-            "ClaimRepository::create_with_id_if_absent_conn",
+            "ClaimRepository::create_with_id_if_absent_signed_conn",
             "ClaimRepository::default_decl_for_author",
             "ClaimRepository::lock_new_claims",
             "ClaimRepository::tenancy_of_conn",

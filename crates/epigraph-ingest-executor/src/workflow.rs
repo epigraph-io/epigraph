@@ -1382,7 +1382,7 @@ async fn execute_plan(
             .unwrap_or("workflow_claim");
         let labels = labels_for_planned_kind(kind);
 
-        let was_new = ClaimRepository::create_with_id_if_absent_conn(
+        let was_new = ClaimRepository::create_with_id_if_absent_signed_conn(
             &mut *conn,
             planned.id,
             &planned.content,
@@ -1391,6 +1391,7 @@ async fn execute_plan(
             truth,
             &labels,
             decl,
+            key.map(|k| k.attest_claim(&planned.content_hash)),
         )
         .await?;
 

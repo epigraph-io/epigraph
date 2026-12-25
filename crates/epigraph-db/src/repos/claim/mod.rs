@@ -2188,7 +2188,8 @@ pub struct PatchClaimDiff {
 /// The ONE gate every claim INSERT that stores a signature applies
 /// ([`ClaimRepository::create_strict_signed`],
 /// [`ClaimRepository::create_signed_conn`],
-/// [`ClaimRepository::create_with_id_if_absent_signed_conn`]). The caller
+/// [`ClaimRepository::create_with_id_if_absent_signed_conn`], and through
+/// [`attested_claim_signature`] the acts that insert a successor). The caller
 /// vouches that `signer_id` is the agent whose registered key is
 /// `public_key`; `verify_claim` re-checks that pairing on every read.
 pub(super) fn v1_claim_signature_to_store(
@@ -2213,6 +2214,19 @@ pub(super) fn v1_claim_signature_to_store(
         }
         _ => (None, None),
     }
+}
+
+/// The `(signature, signer_id)` an act that INSERTs a claim of its own (a
+/// supersession, `evolve_step`, a consolidation) stores on it: `key`'s
+/// attestation of `digest`, or neither without a key.
+pub(super) fn attested_claim_signature(
+    key: Option<EdgeSigningKey<'_>>,
+    digest: &[u8; 32],
+) -> (Option<Vec<u8>>, Option<Uuid>) {
+    let Some((public_key, signature, signer_id)) = key.map(|k| k.attest_claim(digest)) else {
+        return (None, None);
+    };
+    v1_claim_signature_to_store(&public_key, digest, Some(signature), Some(signer_id))
 }
 
 /// One `claims` row as every [`Claim`]-returning statement projects it:
@@ -9400,8 +9414,9 @@ impl ClaimRepository {
     ///   (`QueryFailed`, SQLSTATE 42501, the transaction aborted), not by
     ///   matching zero rows.
     ///
-    /// The step edge (`supersedes` / `revises`, new step -> parent) is attested
-    /// at INSERT by `key` (backlog `dae795f8`): the request transport's own
+    /// The new step claim and its edge (`supersedes` / `revises`, new step ->
+    /// parent) are attested at INSERT by `key` (backlog `dae795f8`,
+    /// `953d5707`): the request transport's own
     /// key, never the author's; unsigned with `key = None`.
     ///
     /// Takes [`Self::lock_content_hash_agent`] for the new step before the
@@ -9557,6 +9572,7 @@ impl ClaimRepository {
         };
 
         let new_uuid = Uuid::new_v4();
+        let (signature, signer_id) = attested_claim_signature(key, &hash);
         let properties = serde_json::json!({
             "level": level,
             "step_lineage_id": lineage_id.to_string(),
@@ -9570,8 +9586,8 @@ impl ClaimRepository {
         let supersedes: Option<Uuid> = (edge_type == "supersedes").then_some(parent_uuid);
         sqlx::query(
             "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, labels, properties, step_lineage_id, \
-                                 visibility, owner_group_id, supersedes) \
-             VALUES ($1, $2, $3, 0.5, $4, true, ARRAY[]::text[], $5, $6, $7, $8, $9)",
+                                 visibility, owner_group_id, supersedes, signature, signer_id) \
+             VALUES ($1, $2, $3, 0.5, $4, true, ARRAY[]::text[], $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(new_uuid)
         .bind(new_content)
@@ -9582,6 +9598,8 @@ impl ClaimRepository {
         .bind(decl.visibility_bind())
         .bind(decl.owner_group_bind())
         .bind(supersedes)
+        .bind(signature)
+        .bind(signer_id)
         .execute(&mut *tx)
         .await?;
         if supersedes.is_some() {
@@ -10681,7 +10699,7 @@ impl ClaimRepository {
 
         let mut tx = conn.begin().await?;
 
-        let content_hash = epigraph_crypto::ContentHasher::hash(merged_content.as_bytes()).to_vec();
+        let content_hash = epigraph_crypto::ContentHasher::hash(merged_content.as_bytes());
 
         // Serialize every find-then-insert of the merged claim's
         // `(content_hash, acting agent)` — another consolidation into the same
@@ -10929,22 +10947,27 @@ impl ClaimRepository {
             None => Self::default_decl_for_author(&mut tx, acting_agent_id).await?,
         };
 
-        let merged_id = sqlx::query_scalar!(
+        // Attested by the request transport's key, as the act's edges are.
+        let (signature, signer_id) = attested_claim_signature(key, &content_hash);
+        let merged_id: Uuid = sqlx::query_scalar(
             r#"
             INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current,
-                                labels, properties, visibility, owner_group_id)
-            VALUES ($1, $2, $3, $4, true, $5, $6, $7, $8)
+                                labels, properties, visibility, owner_group_id,
+                                signature, signer_id)
+            VALUES ($1, $2, $3, $4, true, $5, $6, $7, $8, $9, $10)
             RETURNING id
             "#,
-            merged_content,
-            content_hash.as_slice(),
-            merged_truth.clamp(0.0, 1.0),
-            acting_agent_id,
-            &labels[..],
-            merge_props,
-            decl.visibility_bind(),
-            decl.owner_group_bind(),
         )
+        .bind(merged_content)
+        .bind(content_hash.as_slice())
+        .bind(merged_truth.clamp(0.0, 1.0))
+        .bind(acting_agent_id)
+        .bind(&labels[..])
+        .bind(merge_props)
+        .bind(decl.visibility_bind())
+        .bind(decl.owner_group_bind())
+        .bind(signature)
+        .bind(signer_id)
         .fetch_one(&mut *tx)
         .await?;
 

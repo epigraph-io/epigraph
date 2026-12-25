@@ -304,8 +304,9 @@ impl ClaimRepository {
     /// It takes [`Self::lock_content_hash_agent`] for the replacement first,
     /// before the old claim's row lock.
     ///
-    /// The act's two edges (`supersedes` and the actor's `AUTHORED`) are
-    /// attested at INSERT by `key` (backlog `dae795f8`): the request
+    /// The replacement and the act's two edges (`supersedes` and the actor's
+    /// `AUTHORED`) are attested at INSERT by `key` (backlog `dae795f8`,
+    /// `953d5707`): the request
     /// transport's own key (the MCP server's, the API's), never the
     /// actor's. With `key = None` they are written unsigned (an operator CLI
     /// with no entity signer).
@@ -423,11 +424,12 @@ impl ClaimRepository {
         // claim's content differs and any stale vector would mislead semantic
         // search. Properties are NOT copied either (see above) — callers must
         // re-set them explicitly if needed.
+        let (signature, signer_id) = attested_claim_signature(key, &content_hash);
         sqlx::query(
             "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, \
-                                 supersedes, is_current, labels, \
+                                 supersedes, is_current, labels, signature, signer_id, \
                                  created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, true, $7, NOW(), NOW())",
+             VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $9, NOW(), NOW())",
         )
         .bind(new_uuid)
         .bind(new_content)
@@ -436,6 +438,8 @@ impl ClaimRepository {
         .bind(actor.agent)
         .bind(old_uuid)
         .bind(&old_labels)
+        .bind(signature)
+        .bind(signer_id)
         .execute(&mut *conn)
         .await?;
         let pointed = sqlx::query(

@@ -756,10 +756,14 @@ pub async fn add_step_as(
         }
     };
 
+    let (signature, signer_id) = key
+        .map(|k| k.attest_claim(&stored_hash))
+        .map(|(_, signature, signer_id)| (signature.to_vec(), signer_id))
+        .unzip();
     let claim_created = sqlx::query(
         "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, labels, properties, step_lineage_id, \
-                             visibility, owner_group_id) \
-         VALUES ($1, $2, $3, $4, 0.99, ARRAY['claim','workflow_step'], $5, $6, $7, $8) \
+                             visibility, owner_group_id, signature, signer_id) \
+         VALUES ($1, $2, $3, $4, 0.99, ARRAY['claim','workflow_step'], $5, $6, $7, $8, $9, $10) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(step_claim_id)
@@ -784,6 +788,8 @@ pub async fn add_step_as(
     .bind(step_lineage)
     .bind(decl.visibility_bind())
     .bind(decl.owner_group_bind())
+    .bind(signature)
+    .bind(signer_id)
     .execute(&mut *conn)
     .await?
     .rows_affected()
