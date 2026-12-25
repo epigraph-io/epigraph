@@ -4148,9 +4148,13 @@ covers every group-less snapshot of that agent in that folder.
 2. Two more lines are `REFUSED` unless a flag accepts them, and the audit row
    records the flag. A flag covers the whole list, so give such lines a list of
    their own.
-   - The group differs from one already recorded for that agent and folder
-     (`--allow-group-mismatch`). The recorded group is the best evidence of the
-     right one: correct the line unless you know the folder changed hands.
+   - The folder has another group (`--allow-group-mismatch`): one already
+     recorded for the same folder name, under this agent or any other, or one
+     that another line of the list gives it. An agent identity changes with the
+     model or the prompt, so one folder can have snapshots under several
+     agents, normally all in one group. Each other group is printed as
+     `OTHER-GROUP` with its agent, with the flag or without it. Correct the
+     list unless you know the folder changed hands.
    - The agent has no human operator, or that person does not write the group,
      so only admins would read the snapshot (`--allow-unreadable`).
 3. Read the `ADMIN-ONLY` lines: the snapshots the list does not cover. 388 has
@@ -4158,8 +4162,8 @@ covers every group-less snapshot of that agent in that folder.
    where the run is recorded.
 4. `umask 077`, then the same with
    `--apply --confirm-count <N> --confirm-plan <digest> --manifest-out <new file>`,
-   both values from the dry run. The digest covers every snapshot, its group
-   and its reader. One transaction, one `operator.snapshot_groups_recorded`
+   both values from the dry run. The digest covers every snapshot, its group,
+   its reader and the folder's other groups. One transaction, one `operator.snapshot_groups_recorded`
    audit row. The manifest is a record, not an undo.
 
 ## 10. Elevation (migrations 124–132)

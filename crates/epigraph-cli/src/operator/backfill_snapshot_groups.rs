@@ -23,10 +23,11 @@
 //! * **All or nothing.** A line that matches no snapshot, or names a group
 //!   that is unknown, not active, or the world or seed group, is `REFUSED` and
 //!   nothing is written, under `--apply` too (exit 3).
-//! * **A line may not contradict a recorded group.** A line whose group differs
-//!   from one already recorded for that agent and folder is `REFUSED` unless
-//!   `--allow-group-mismatch` is given: the recorded group is the best evidence
-//!   of the right one.
+//! * **One folder, one group.** A line whose group differs from one already
+//!   recorded for that folder, under any agent, or from one another line of the
+//!   list gives it, is `REFUSED` unless `--allow-group-mismatch` is given: an
+//!   agent identity changes with the model or the prompt, the folder's group
+//!   does not. Each other group is printed (`OTHER-GROUP`), refused or not.
 //! * **A line must give the snapshot a reader.** A line that would set a
 //!   snapshot whose agent has no human operator, or one who does not write the
 //!   group, is `REFUSED` unless `--allow-unreadable` is given. The group's kind
@@ -38,7 +39,7 @@
 //!   operator and whether that person writes the group, which is 388's test.
 //! * **Dry run by default**, the real statements rolled back; `--apply` needs
 //!   `--confirm-count N` (snapshots), `--confirm-plan D` (the dry run's digest
-//!   of every snapshot, group and reader) and `--manifest-out` (a record of
+//!   of every snapshot, group, reader and other group) and `--manifest-out` (a record of
 //!   what was set, fsynced before the commit).
 //! * **Audited.** One `operator.snapshot_groups_recorded` row per run, naming
 //!   the flags it ran with.
@@ -126,7 +127,7 @@ pub struct Options {
     pub confirm_count: Option<usize>,
     pub confirm_plan: Option<String>,
     pub manifest_out: Option<PathBuf>,
-    /// Accept a line that contradicts a recorded group.
+    /// Accept a line whose folder has another group, recorded or listed.
     pub allow_group_mismatch: bool,
     /// Accept a line whose snapshots no operator will read.
     pub allow_unreadable: bool,
@@ -184,6 +185,23 @@ pub struct Snapshot {
     pub last_seen: DateTime<Utc>,
 }
 
+/// Another group of a line's folder.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct OtherGroup {
+    pub folder: String,
+    pub group: Uuid,
+    pub agent: Uuid,
+    /// Recorded on a snapshot; else named by another line of the list.
+    pub recorded: bool,
+}
+
+impl OtherGroup {
+    fn describe(&self) -> String {
+        let how = if self.recorded { "recorded" } else { "listed" };
+        format!("{} {how} for agent {}", self.group, self.agent)
+    }
+}
+
 /// What the run found for one line.
 #[derive(Debug, Clone)]
 pub struct Line {
@@ -196,16 +214,8 @@ pub struct Line {
     pub operator_reads: bool,
     pub set: Vec<Snapshot>,
     pub already: Vec<Snapshot>,
-}
-
-impl Line {
-    /// Whether another group is recorded for this agent and folder.
-    #[must_use]
-    pub fn contradicts(&self) -> bool {
-        self.already
-            .iter()
-            .any(|s| s.group_id != Some(self.entry.group))
-    }
+    /// The folder's other groups, under any agent.
+    pub others: Vec<OtherGroup>,
 }
 
 /// What a run found and did.
@@ -214,6 +224,8 @@ pub struct Outcome {
     pub lines: Vec<Line>,
     /// Lines that cannot be applied. Non-empty: nothing was written.
     pub refused: Vec<(Entry, String)>,
+    /// The other groups of each refused line's folder.
+    pub refused_others: Vec<(Entry, OtherGroup)>,
     /// Group-less snapshots the list does not cover.
     pub admin_only: Vec<Snapshot>,
     pub audit_event_id: Option<Uuid>,
@@ -293,7 +305,27 @@ pub async fn run(
         )
     })?;
 
-    let (mut lines, mut refused) = (Vec::new(), Vec::new());
+    // Read after the locks. A recorded group never changes (388).
+    let folders: Vec<&str> = opts.entries.iter().map(|e| e.folder.as_str()).collect();
+    let mut folder_groups: Vec<OtherGroup> = sqlx::query_as(
+        "SELECT DISTINCT s.context_key AS folder, s.group_id AS \"group\", \
+                s.agent_id AS agent, true AS recorded \
+           FROM agent_prompt_snapshots s \
+          WHERE s.group_id IS NOT NULL AND s.context_key = ANY($1) \
+          ORDER BY 1, 2, 3",
+    )
+    .bind(&folders)
+    .fetch_all(&mut *tx)
+    .await
+    .context("reading the groups recorded for the listed folders")?;
+    folder_groups.extend(opts.entries.iter().map(|e| OtherGroup {
+        folder: e.folder.clone(),
+        group: e.group,
+        agent: e.agent,
+        recorded: false,
+    }));
+
+    let (mut lines, mut refused, mut refused_others) = (Vec::new(), Vec::new(), Vec::new());
     for e in &opts.entries {
         let (set, already): (Vec<Snapshot>, Vec<Snapshot>) = snapshots
             .iter()
@@ -312,7 +344,13 @@ pub async fn run(
                 Some(_) => None,
             }
         };
+        let others: Vec<OtherGroup> = folder_groups
+            .iter()
+            .filter(|o| o.folder == e.folder && o.group != e.group)
+            .cloned()
+            .collect();
         if let Some(why) = why {
+            refused_others.extend(others.into_iter().map(|o| (e.clone(), o)));
             refused.push((e.clone(), why));
             continue;
         }
@@ -335,22 +373,15 @@ pub async fn run(
             operator_reads: reads,
             set,
             already,
+            others,
         };
         let mut why = Vec::new();
-        if line.contradicts() && !opts.allow_group_mismatch {
-            let mut other: Vec<String> = line
-                .already
-                .iter()
-                .filter_map(|s| s.group_id)
-                .filter(|g| *g != e.group)
-                .map(|g| g.to_string())
-                .collect();
-            other.sort();
-            other.dedup();
+        if !line.others.is_empty() && !opts.allow_group_mismatch {
+            let others: Vec<String> = line.others.iter().map(OtherGroup::describe).collect();
             why.push(format!(
-                "this agent and folder already have a snapshot recorded in {} \
-                 (--allow-group-mismatch records the listed group all the same)",
-                other.join(", ")
+                "this folder has another group: {} (--allow-group-mismatch records the listed \
+                 group all the same)",
+                others.join(", ")
             ));
         }
         if !line.set.is_empty() && !line.operator_reads && !opts.allow_unreadable {
@@ -367,6 +398,7 @@ pub async fn run(
         if why.is_empty() {
             lines.push(line);
         } else {
+            refused_others.extend(line.others.into_iter().map(|o| (e.clone(), o)));
             refused.push((e.clone(), why.join("; ")));
         }
     }
@@ -387,13 +419,15 @@ pub async fn run(
     .context("listing the snapshots left with no group")?;
 
     let digest = plan_digest(lines.iter().flat_map(|l| {
-        l.set.iter().map(|s| {
+        let others: Vec<String> = l.others.iter().map(OtherGroup::describe).collect();
+        l.set.iter().map(move |s| {
             format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 s.id,
                 l.entry.group,
                 l.operator.map_or_else(String::new, |u| u.to_string()),
-                l.operator_reads
+                l.operator_reads,
+                others.join(",")
             )
         })
     }));
@@ -402,6 +436,7 @@ pub async fn run(
         apply: opts.apply,
         lines,
         refused,
+        refused_others,
         admin_only,
         audit_event_id: None,
         applied: false,
@@ -423,9 +458,10 @@ pub async fn run(
     if opts.apply && opts.confirm_plan.as_deref() != Some(out.digest.as_str()) {
         tx.rollback().await.context("rolling back")?;
         bail!(
-            "--confirm-plan is not the digest of this run's snapshots, groups and readers ({}): \
+            "--confirm-plan is not the digest of this run's snapshots, groups, readers and other \
+             groups ({}): \
              they changed since the dry run. Nothing was written. Re-run the dry run and read \
-             its LINE and SET lines.",
+             its LINE, SET and OTHER-GROUP lines.",
             out.digest
         );
     }
@@ -532,6 +568,9 @@ pub async fn run(
 #[must_use]
 pub fn describe(o: &Outcome) -> Vec<String> {
     let mode = mode(o.apply, o.applied);
+    let other = |e: &Entry, g: &OtherGroup| {
+        format!("  OTHER-GROUP\tfolder={:?}\t{}", e.folder, g.describe())
+    };
     let already: usize = o.lines.iter().map(|l| l.already.len()).sum();
     let mut out = vec![format!(
         "{mode}: backfill-snapshot-groups: {} snapshot(s) to set, {already} already set, {} \
@@ -573,12 +612,19 @@ pub fn describe(o: &Outcome) -> Vec<String> {
                 }
             ));
         }
+        out.extend(l.others.iter().map(|g| other(e, g)));
     }
     for (e, why) in &o.refused {
         out.push(format!(
             "REFUSED\tagent={}\tfolder={:?}\tgroup={}\t{why}",
             e.agent, e.folder, e.group
         ));
+        out.extend(
+            o.refused_others
+                .iter()
+                .filter(|(x, _)| x == e)
+                .map(|(_, g)| other(e, g)),
+        );
     }
     for s in &o.admin_only {
         out.push(format!(

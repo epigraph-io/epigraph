@@ -2131,11 +2131,11 @@ enum Command {
     /// snapshot from then on if that person writes the group. A snapshot that
     /// already has a group is reported and never changed; one the list does
     /// not cover stays readable by admins only and is listed. A line that
-    /// contradicts a group already recorded for the same agent and folder, or
-    /// whose snapshots the agent's operator could not read, is refused unless
-    /// the matching `--allow-` flag is given. One line that
-    /// cannot be applied stops the whole run (exit 3). Dry run (default) rolls
-    /// back.
+    /// differs from a group recorded for the same folder under any agent, or
+    /// from another line of the list for that folder, or whose snapshots the
+    /// agent's operator could not read, is refused unless the matching
+    /// `--allow-` flag is given. One line that cannot be applied stops the
+    /// whole run (exit 3). Dry run (default) rolls back.
     BackfillSnapshotGroups {
         /// Tab-separated lines `agent<TAB>folder<TAB>group` (two uuids and the
         /// snapshot's exact folder name; `#` comments allowed).
@@ -2150,16 +2150,16 @@ enum Command {
         /// Under `--apply`, the dry run's snapshot count, repeated back.
         #[arg(long)]
         confirm_count: Option<usize>,
-        /// Under `--apply`, the dry run's digest of the snapshots, their groups
-        /// and their readers, repeated back.
+        /// Under `--apply`, the dry run's digest of the snapshots, their
+        /// groups, their readers and the folders' other groups, repeated back.
         #[arg(long)]
         confirm_plan: Option<String>,
         /// Under `--apply`, where to write the record of what was set (must
         /// not exist).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
-        /// Accept a line whose group differs from one already recorded for the
-        /// same agent and folder. Recorded in the audit row.
+        /// Accept a line whose folder has another group, recorded under any
+        /// agent or given by another line. Recorded in the audit row.
         #[arg(long)]
         allow_group_mismatch: bool,
         /// Accept a line whose snapshots only admins would read: the agent has
