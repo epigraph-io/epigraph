@@ -51,6 +51,19 @@ name = "hypothesis_fold_census"
 path = "tests/hypothesis_fold_census.rs"
 required-features = ["db"]
 
+# Backlog c308b118: the read-only census of agent assessments by model, and
+# the dry-run refold under a model-family grouping. One READ ONLY transaction
+# on the maintenance connection; writes its findings to --out only.
+[[bin]]
+name = "model_dependence_census"
+path = "src/bin/model_dependence_census.rs"
+required-features = ["db"]
+
+[[test]]
+name = "model_dependence_census"
+path = "tests/model_dependence_census.rs"
+required-features = ["db"]
+
 # Backlog fe1cdcdf: `analyze_graph`'s role-aware claim load.
 [[test]]
 name = "analyze_graph_roles"
