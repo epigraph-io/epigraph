@@ -585,6 +585,36 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
     .await
     .expect("seed the labels");
     fx::encrypt_claim(&pool, sealed, world.target_group).await;
+    sqlx::query(
+        "WITH r AS (INSERT INTO atlas_map_runs (owner_group_id, visibility, finished_at, algo, \
+                        map_epoch, public_epoch, map_left_epoch, public_left_epoch, level_count) \
+                    VALUES ($1, 'group', now(), 'test', 0, 0, 0, 0, 1) RETURNING id), \
+              t AS (INSERT INTO claim_themes (label) VALUES ('atlas theme') RETURNING id) \
+         INSERT INTO atlas_map_levels (run_id, owner_group_id, visibility, hierarchy, group_id, \
+                                       theme_id, level, schema_version, payload) \
+         SELECT r.id, $1, 'group', 'meaning', gen_random_uuid(), t.id, 0, 1, $2 FROM r, t",
+    )
+    .bind(world.target_group)
+    .bind(serde_json::json!({"kind": "leaf", "nodes": [
+        {"kind": "claim", "id": sealed, "label": "sealed"},
+        {"kind": "claim", "id": other, "label": "other"},
+    ]}))
+    .execute(&pool)
+    .await
+    .expect("seed the Atlas run");
+    // (the leaf's labels, the map's departure counter)
+    let atlas = || async {
+        sqlx::query_as::<_, (serde_json::Value, i64)>(
+            "SELECT jsonb_path_query_array(l.payload, '$.nodes[*].label'), \
+                    COALESCE((SELECT e.left_n FROM readable_set_epochs e \
+                               WHERE e.owner_group_id = l.owner_group_id), 0) \
+               FROM atlas_map_levels l",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the Atlas leaf")
+    };
+    let atlas_before = atlas().await;
 
     // (labels by name, neighbourhood name last; sealed claim's graph rows;
     // everyone else's graph rows)
@@ -631,6 +661,7 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
         "DRY RUN: found 1 neighborhood label(s)",
         "DRY RUN: found 1 claim_cluster_membership row(s)",
         "DRY RUN: found 1 claim_neighborhood_membership row(s)",
+        "DRY RUN: found 1 Atlas document(s)",
     ] {
         assert!(listed.stdout.contains(line), "{line}: {}", listed.show());
     }
@@ -646,6 +677,7 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
         app.show()
     );
     assert_eq!(state().await, before, "nothing was written so far");
+    assert_eq!(atlas().await, atlas_before);
 
     let cleared = operator(&verb(REASON, true), &owner);
     assert_eq!(cleared.code, 0, "{}", cleared.show());
@@ -671,6 +703,13 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
         ),
         "the readable run's label and the other claims' graph rows stay"
     );
+    assert_eq!(
+        atlas().await,
+        (
+            serde_json::json!(["(no text)", "other"]),
+            atlas_before.1 + 1
+        )
+    );
     let events: Vec<serde_json::Value> =
         sqlx::query_scalar("SELECT details FROM security_events WHERE event_type = $1")
             .bind(epigraph_cli::operator::privatization::MAP_ROWS_EVENT)
@@ -682,6 +721,7 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
     assert_eq!(events[0]["labels_replaced"], 2);
     assert_eq!(events[0]["untraced_labels_replaced"], 1);
     assert_eq!(events[0]["neighborhood_labels_replaced"], 1);
+    assert_eq!(events[0]["atlas_levels_cleared"], 1);
     assert_eq!(
         events[0]["memberships_deleted"],
         serde_json::json!({"claim_cluster_membership": 1, "claim_neighborhood_membership": 1})
@@ -693,6 +733,7 @@ async fn the_map_row_pass_reports_by_default_and_clears_as_the_table_owner(pool:
             && again.stdout.contains("found 0 cluster label(s) whose")
             && again.stdout.contains("found 0 neighborhood label(s)")
             && again.stdout.contains("found 0 claim_cluster_membership")
+            && again.stdout.contains("found 0 Atlas document(s)")
             && again
                 .stdout
                 .contains("found 0 claim_neighborhood_membership"),

@@ -4369,6 +4369,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "seal_map_rows.rs",
+        "clear_atlas_text_conn",
+        "WRITE: replaces the labels of sealed claims' and evidence rows' nodes in stored \
+         `atlas_map_levels` documents and moves the maps' `readable_set_epochs` counters; it \
+         returns a count. Called by `seal_claims_conn`, bounded to the claims it sealed and their \
+         group's maps, and by `clear_sealed_conn`, both on the maintenance connection. Which nodes \
+         go depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
         "find_sealed_conn",
         "READ, corpus-wide maintenance enumerator behind the operator's dry run: `(run, cluster)` \
          pairs of `cluster_labels` rows, `graph_neighborhoods` ids and two row counts, no text, \

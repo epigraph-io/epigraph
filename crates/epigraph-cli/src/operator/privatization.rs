@@ -447,7 +447,8 @@ pub const MAP_ROWS_EVENT: &str = "operator.sealed_map_rows_cleared";
 /// The one-off pass of backlog 06cdffaa over the claim map: for every sealed
 /// claim, the stored labels of its clustering run and of its graph
 /// neighbourhoods become placeholders and its graph membership rows go; so do
-/// the cluster labels whose source members cannot be told
+/// the cluster labels whose source members cannot be told, and the text of
+/// sealed nodes in stored Atlas maps
 /// ([`epigraph_db::repos::seal_map_rows`]). A dry run only READS; `apply`
 /// clears them and writes one [`MAP_ROWS_EVENT`] `security_events` row with the
 /// counts, the operator's origin and `reason`, in one transaction. Either way
@@ -494,6 +495,7 @@ pub async fn clear_sealed_map_rows(
             .iter()
             .map(|(table, rows)| ((*table).to_string(), serde_json::json!(rows)))
             .collect::<serde_json::Map<_, _>>(),
+        "atlas_levels_cleared": cleared.atlas_levels,
         "reason": reason,
     });
     let (client_addr, _) = SecurityEventRepository::connection_origin_conn(&mut tx).await?;

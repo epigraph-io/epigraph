@@ -1,5 +1,6 @@
-//! What a seal clears from the claim MAP: stored cluster labels, and the rows
-//! that place a claim in a graph cluster or neighbourhood (backlog 06cdffaa).
+//! What a seal clears from the claim MAP: stored cluster labels, the rows that
+//! place a claim in a graph cluster or neighbourhood, and the text a stored
+//! Atlas map holds of it (backlog 06cdffaa).
 //!
 //! * `cluster_labels.label` (migration 051) is a stored label of a k-means
 //!   cluster: excerpts, or a summary, of members' text
@@ -24,6 +25,11 @@
 //!   back to a placeholder of the clustering job's form ([`NEIGHBORHOOD_PLACEHOLDER`])
 //!   before the row is deleted. `GraphViewRepository::theme_neighborhoods`
 //!   returns it numbered by position, as it does every unnamed neighbourhood.
+//! * `atlas_map_levels.payload` (210) labels each claim and evidence node with
+//!   its text. The seal gives the group's stored maps [`ATLAS_NO_TEXT`] there,
+//!   and moves the group's `left_n` counter (452), so every run built before it
+//!   (one still building included) is refused until the next nightly run. The
+//!   runs stay: the nightly builds on the previous one.
 //!
 //! `claim_clusters` (the k-means membership) is READ here, to find the labels,
 //! as `PrivatizationRepository::sealed_only_cluster_centroids_conn` reads it to
@@ -47,6 +53,10 @@ pub const SEAL_DELETE_MAP_TABLES: &[&str] =
 /// The label a neighbourhood gets when its name is cleared: one the graph
 /// route re-emits by position (`^neighborhood-[0-9]+$`), the same for all.
 pub const NEIGHBORHOOD_PLACEHOLDER: &str = "neighborhood-0";
+
+/// The label of an Atlas node with no text to show, as the map builders write
+/// it for a blank claim.
+pub const ATLAS_NO_TEXT: &str = "(no text)";
 
 /// The label a cluster gets when its stored one is cleared, over
 /// `cluster_labels l`.
@@ -112,6 +122,28 @@ const QUOTES_CLAIM: &str = "\
 /// the whole split, so a sealed member of any sibling cluster counts.
 const REFINED: &str = "l.label LIKE 'Refined: %'";
 
+/// Over the element `n` of a leaf document's `nodes`: it is a claim of `$1`
+/// (NULL for all) that is sealed, or a sealed evidence row of one, and its
+/// label is not `$3` yet.
+const SEALED_NODE: &str = "\
+    (n->>'label' IS DISTINCT FROM $3 \
+     AND n->>'id' IN ( \
+         SELECT ce.claim_id::text FROM public.claim_encryption ce \
+          WHERE $1::uuid[] IS NULL OR ce.claim_id = ANY($1::uuid[]) \
+         UNION ALL \
+         SELECT ee.evidence_id::text FROM public.evidence_encryption ee \
+           JOIN public.evidence ev ON ev.id = ee.evidence_id \
+          WHERE $1::uuid[] IS NULL OR ev.claim_id = ANY($1::uuid[])))";
+
+/// Over `atlas_map_levels l`: a leaf of a map of group `$2` (NULL for every
+/// map) with a [`SEALED_NODE`].
+const LEAF_WITH_SEALED_NODE: &str = "\
+    ($2::uuid IS NULL OR l.owner_group_id = $2) \
+    AND EXISTS (SELECT 1 FROM jsonb_array_elements( \
+                    CASE WHEN jsonb_typeof(l.payload->'nodes') = 'array' \
+                         THEN l.payload->'nodes' ELSE '[]'::jsonb END) n \
+                 WHERE {SEALED_NODE})";
+
 /// The map rows sealed claims have, or had until a call here cleared them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SealedMapRows {
@@ -124,6 +156,8 @@ pub struct SealedMapRows {
     pub neighborhoods: Vec<Uuid>,
     /// `(table, rows)`, one entry per [`SEAL_DELETE_MAP_TABLES`], in its order.
     pub memberships: Vec<(&'static str, u64)>,
+    /// Stored Atlas leaf documents that label a sealed node with text.
+    pub atlas_levels: u64,
 }
 
 impl SealedMapRows {
@@ -209,6 +243,62 @@ impl SealMapRowsRepository {
         Ok((neighborhoods, memberships))
     }
 
+    /// Take the text of sealed claims and of their sealed evidence out of the
+    /// stored Atlas maps: `claims` sealed just now by `group`, in its maps, or
+    /// with `None` every sealed claim, in every map. The maps concerned
+    /// (`group`'s in any case, as one may be building) then count as having
+    /// lost a row, so no run built before this commits is served. Returns the
+    /// number of documents changed.
+    ///
+    /// The seal calls it after it wrote the evidence ciphertext rows.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn clear_atlas_text_conn(
+        conn: &mut PgConnection,
+        sealed: Option<(&[Uuid], Uuid)>,
+    ) -> Result<u64, DbError> {
+        let leaf = LEAF_WITH_SEALED_NODE.replace("{SEALED_NODE}", SEALED_NODE);
+        let owners: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "UPDATE public.atlas_map_levels l \
+                SET payload = jsonb_set(l.payload, ARRAY['nodes'], ( \
+                    SELECT jsonb_agg(CASE WHEN {SEALED_NODE} \
+                                          THEN jsonb_set(n, ARRAY['label'], to_jsonb($3::text)) \
+                                          ELSE n END ORDER BY ord) \
+                      FROM jsonb_array_elements(l.payload->'nodes') WITH ORDINALITY t(n, ord))) \
+              WHERE {leaf} RETURNING l.owner_group_id"
+        ))
+        .bind(sealed.map(|s| s.0))
+        .bind(sealed.map(|s| s.1))
+        .bind(ATLAS_NO_TEXT)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        let mut maps = owners.clone();
+        maps.extend(sealed.map(|s| s.1));
+        // Migration 452's `epigraph_readable_set_bump`, for a departure, as
+        // table DML: only its owning role may call the function.
+        sqlx::query(
+            "INSERT INTO public.readable_set_epochs AS e \
+                    (owner_group_id, visibility, n, left_n, n_xact, left_xact) \
+             SELECT g.id, CASE WHEN g.kind = 'world' THEN 'public' ELSE 'group' END, \
+                    1, 1, pg_current_xact_id(), pg_current_xact_id() \
+               FROM public.groups g \
+              WHERE g.id = ANY($1::uuid[]) AND g.kind IN ('world', 'team', 'community') \
+              ORDER BY g.id \
+             ON CONFLICT (owner_group_id) DO UPDATE \
+                SET n = e.n + 1, left_n = e.left_n + 1, \
+                    n_xact = excluded.n_xact, left_xact = excluded.left_xact \
+              WHERE e.left_xact IS DISTINCT FROM excluded.left_xact",
+        )
+        .bind(&maps)
+        .execute(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        Ok(owners.len() as u64)
+    }
+
     /// The map rows [`Self::clear_sealed_conn`] would clear. Reads only.
     ///
     /// # Errors
@@ -242,6 +332,17 @@ impl SealMapRowsRepository {
             .map_err(|source| DbError::QueryFailed { source })?;
             found.memberships.push((table, rows.unsigned_abs()));
         }
+        let leaf = LEAF_WITH_SEALED_NODE.replace("{SEALED_NODE}", SEALED_NODE);
+        let levels: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM public.atlas_map_levels l WHERE {leaf}"
+        ))
+        .bind(None::<&[Uuid]>)
+        .bind(None::<Uuid>)
+        .bind(ATLAS_NO_TEXT)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        found.atlas_levels = levels.unsigned_abs();
         Ok(found)
     }
 
@@ -265,6 +366,7 @@ impl SealMapRowsRepository {
         let mut cleared = SealedMapRows::with_labels(labels);
         (cleared.neighborhoods, cleared.memberships) =
             Self::clear_graph_rows_conn(conn, None).await?;
+        cleared.atlas_levels = Self::clear_atlas_text_conn(conn, None).await?;
         Ok(cleared)
     }
 }
