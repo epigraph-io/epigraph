@@ -16,9 +16,9 @@
 //! every route handler that records an event writes it there (backlog
 //! 8fcc36a0). Each event receives a monotonically increasing `graph_version`,
 //! which orders [`graph_snapshot`]. Incremental synchronisation through
-//! `GET /api/v1/events` (and MCP `list_events`) is by the `(since, after_id)`
-//! cursor instead, and that cursor is NOT commit-ordered: see [`list_events`]
-//! for the contract.
+//! `GET /api/v1/events` (and MCP `list_events`) is by the opaque `after`
+//! cursor, which serves each event exactly once. The older `(since, after_id)`
+//! cursor is NOT commit-ordered: see [`list_events`] for both contracts.
 //!
 //! Without `db` there is no table, and the in-memory `EventStore` (a
 //! module-level `OnceLock`) is the log. It is compiled ONLY under `not(db)`:
@@ -181,6 +181,11 @@ impl Default for EventStore {
 /// Query parameters for `GET /api/v1/events`.
 #[derive(Debug, Deserialize)]
 pub struct EventFilter {
+    /// The exactly-once cursor (backlog 5dbfa597): `start`, `now`, or the
+    /// string `next_cursor` of an earlier `after` page. See [`list_events`],
+    /// "Following the log". A 400 with `since`, `after_id` or `offset`, and in
+    /// the no-db build, which has no transactions to order by.
+    pub after: Option<String>,
     /// Only return events created at or after this timestamp (INCLUSIVE, and
     /// NOT commit-ordered — see [`list_events`]).
     pub since: Option<DateTime<Utc>>,
@@ -229,13 +234,30 @@ pub struct EventListResponse {
     /// is capped by the route's overfetch, so it is NOT a count of every
     /// matching event (see [`list_events`], "Cursor contract").
     pub total: usize,
-    /// Under a cursor (`since` given): where the next page starts, the strict
-    /// cursor at the last event served, or the request's own cursor when the
-    /// page is empty. Pass it back as `since` and `after_id`. `None` without a
-    /// cursor (the newest-first view has no "next"). The same shape MCP
-    /// `list_events` returns (`epigraph_db::EventCursor`).
+    /// Where the next page starts, in the shape of the cursor the request
+    /// used; MCP `list_events` returns the same. `None` without a cursor (the
+    /// newest-first view has no "next").
     #[serde(default)]
-    pub next_cursor: Option<EventListCursor>,
+    pub next_cursor: Option<EventNextCursor>,
+    /// Under `after` only (absent otherwise): whether this page read to the
+    /// end of what the log had released. `false` means page again at once,
+    /// even if `events` is short or empty. See [`list_events`], "Following the
+    /// log".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caught_up: Option<bool>,
+}
+
+/// The `next_cursor` of an [`EventListResponse`], as the request paged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EventNextCursor {
+    /// Under `after`: an opaque string (`epigraph_db::EventLogCursor`) to pass
+    /// back as `after`.
+    Log(String),
+    /// Under `since`: the strict cursor at the last event served, or the
+    /// request's own cursor when the page is empty. Pass it back as `since`
+    /// and `after_id`.
+    Since(EventListCursor),
 }
 
 /// The cursor a [`EventListResponse`] hands back: `{since, after_id}`, the
@@ -312,7 +334,8 @@ const MAX_PAYLOAD_SIZE: usize = 65_536;
 /// (drain U045, operator question Q3): it covers normal MCP/REST write
 /// transactions but NOT a large whole-document ingest, whose transaction can
 /// run longer than any fixed window. That is why this is a stopgap and not a
-/// commit-ordered cursor; the trigger for replacing it is in [`list_events`].
+/// commit-ordered cursor; a consumer that must not miss events uses `after`
+/// instead (see [`list_events`], "Following the log").
 pub const EVENTS_SINCE_OVERLAP_SECS: u64 = 300;
 
 // MCP `list_events` names the same window (`epigraph_db::EventCursor`).
@@ -325,9 +348,39 @@ const _: () = assert!(EVENTS_SINCE_OVERLAP_SECS == epigraph_db::EventCursor::SIN
 ///
 /// Returns events ordered by `(created_at, id)` ascending — NOT by
 /// `graph_version`. Supports filtering by `event_type` and the
-/// `(since, after_id)` cursor, with `limit`/`offset` pagination.
+/// `(since, after_id)` cursor, with `limit`/`offset` pagination. Under `after`
+/// the order is the log's own (below).
 ///
-/// # Cursor contract
+/// # Following the log (`after`, backlog 5dbfa597)
+///
+/// A consumer that must process every event exactly once pages with `after`:
+/// first `start` (from the oldest event) or `now` (no events, only the cursor
+/// of the log's current end), then each response's `next_cursor`, an opaque
+/// string, unchanged. It may store that string and resume after a restart.
+///
+/// * Each event the caller may read is served once, whatever order concurrent
+///   writers commit in: `epigraph_db::EventRepository::list_after` says why.
+/// * An event waits until every older write transaction on the database
+///   cluster has ended, so one long write transaction delays the feed. It
+///   does not lose events.
+/// * `caught_up` says when to wait. `false`: page again at once from
+///   `next_cursor`, even if this page is short or EMPTY. A page examines at
+///   most `epigraph_db::EventRepository::LOG_SCAN_BUDGET` events, so a filter
+///   that matches little moves through the log over many such pages. `true`:
+///   everything released has been read; poll again later. Newer events may
+///   still be waiting behind an open write transaction (above).
+/// * An event passed over while hidden from the caller is not served later, even
+///   if the claim or edge it names becomes readable.
+/// * `next_cursor` is never `null` here. `total` is the page's size.
+/// * After a database restore that lost commits, start again from `start` and
+///   drop repeats by event id. A cursor from before the restore is refused
+///   only until the transaction counter catches up with it, and then silently
+///   skips events.
+/// * `limit` defaults to 100 and is clamped to `[1, 1000]`. `offset`, `since`
+///   and `after_id` are each a 400 beside `after`, as is a cursor this server
+///   did not issue.
+///
+/// # Cursor contract (`since`)
 ///
 /// * `since` alone is INCLUSIVE (`created_at >= since`): re-polling with the
 ///   last event's `created_at` re-serves it, and every event sharing that
@@ -355,24 +408,11 @@ const _: () = assert!(EVENTS_SINCE_OVERLAP_SECS == epigraph_db::EventCursor::SIN
 /// can appear after a poll carrying a timestamp behind a cursor that already
 /// moved past it (`epigraph_db::EventRepository::publish_or_log_conn`, "An
 /// event's `created_at` is NOT its visibility order"). A consumer that must
-/// not miss events re-reads an overlap window of
+/// not miss events uses `after`; one that stays on `since` re-reads an overlap
+/// window of
 /// [`EVENTS_SINCE_OVERLAP_SECS`] behind its cursor (`since = cursor - W`,
 /// paging with `after_id` until a page comes back short) and dedupes by `id`.
 /// That window is a stopgap: a transaction longer than it can still be missed.
-///
-/// **Trigger for a commit-ordered cursor** (drain U045 option (a): an `xid8`
-/// column set from `pg_current_xact_id()` and a `pg_snapshot_xmin` watermark
-/// behind an opaque `after` cursor): the first consumer of
-/// transactionally-published event types — a `claim.created` follower, a sync
-/// client, or a webhook relay reading `events`. Today's only `since` poller
-/// (epiclaw-host's synthesis watcher) reads `synthesis.*` events, which are
-/// written by autocommit `POST /api/v1/events`, so its race window is one
-/// statement. Backlog 5dbfa597 (an integration bridge paging every event
-/// exactly once under concurrent writes) is that consumer; the column is a
-/// schema change, so it is still open, and
-/// `epigraph-mcp/tests/list_events_cursor.rs` pins today's behaviour (a
-/// late commit is behind the strict cursor and the overlap re-read delivers
-/// it once).
 ///
 /// # Group filter (backlog 5dbfa597)
 ///
@@ -421,6 +461,29 @@ pub async fn list_events(
     // 401 branches — runs identically in both. Under `not(db)` the value is a
     // `NoDbViewer` unit and nothing reads it.
     let _ = &viewer;
+    let refuse_after = |reason: &str| ApiError::ValidationError {
+        field: "after".to_string(),
+        reason: reason.to_string(),
+    };
+    #[cfg(not(feature = "db"))]
+    if filter.after.is_some() {
+        return Err(refuse_after(
+            "after needs the database build; page this server's log with since and after_id",
+        ));
+    }
+    #[cfg(feature = "db")]
+    if let Some(after) = &filter.after {
+        if filter.since.is_some() || filter.after_id.is_some() {
+            return Err(refuse_after(epigraph_db::EventAfter::WITH_SINCE));
+        }
+        if filter.offset.is_some() {
+            return Err(refuse_after(
+                "after cannot be combined with offset: pass next_cursor back as after",
+            ));
+        }
+        let after: epigraph_db::EventAfter = after.parse().map_err(refuse_after)?;
+        return follow_log(&_state, &viewer, &filter, after).await;
+    }
     if filter.after_id.is_some() && filter.since.is_none() {
         return Err(ApiError::ValidationError {
             field: "after_id".to_string(),
@@ -460,25 +523,9 @@ pub async fn list_events(
             },
         )
         .await
-        .map_err(|e| match e {
-            // A group the caller is not in: 403 with the repo's words.
-            e @ epigraph_db::DbError::Refused { .. } => ApiError::from(e),
-            e => ApiError::InternalError {
-                message: format!("Failed to list persisted events: {e}"),
-            },
-        })?;
+        .map_err(list_error)?;
 
-        let mut events: Vec<GraphEvent> = rows
-            .into_iter()
-            .map(|r| GraphEvent {
-                id: r.id,
-                event_type: r.event_type,
-                actor_id: r.actor_id,
-                payload: r.payload,
-                graph_version: r.graph_version,
-                created_at: r.created_at,
-            })
-            .collect();
+        let mut events: Vec<GraphEvent> = rows.into_iter().map(GraphEvent::from).collect();
 
         // 2. Defensive cursor filter. The SQL already applied it; kept so the
         //    page cannot re-serve the cursor's own event if that ever drifts.
@@ -492,12 +539,13 @@ pub async fn list_events(
         // 4. Apply offset + limit to the sorted set.
         let total = events.len();
         let events: Vec<GraphEvent> = events.into_iter().skip(offset).take(limit).collect();
-        let next_cursor = EventListCursor::next(&filter, &events);
+        let next_cursor = EventListCursor::next(&filter, &events).map(EventNextCursor::Since);
 
         Ok(Json(EventListResponse {
             events,
             total,
             next_cursor,
+            caught_up: None,
         }))
     }
     #[cfg(not(feature = "db"))]
@@ -513,12 +561,73 @@ pub async fn list_events(
         }
         let store = global_event_store();
         let (events, total) = store.list(&filter).await;
-        let next_cursor = EventListCursor::next(&filter, &events);
+        let next_cursor = EventListCursor::next(&filter, &events).map(EventNextCursor::Since);
         Ok(Json(EventListResponse {
             events,
             total,
             next_cursor,
+            caught_up: None,
         }))
+    }
+}
+
+/// [`list_events`] under `after`: one page of the log in its own order.
+#[cfg(feature = "db")]
+async fn follow_log(
+    state: &AppState,
+    viewer: &epigraph_db::visibility::Viewer,
+    filter: &EventFilter,
+    after: epigraph_db::EventAfter,
+) -> Result<Json<EventListResponse>, ApiError> {
+    let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
+    let mut read = super::open_scoped_read(state, viewer, "list_events").await?;
+    let page = epigraph_db::EventRepository::list_after(
+        &mut read,
+        viewer,
+        &epigraph_db::EventQuery {
+            event_type: filter.event_type.as_deref(),
+            actor_id: None, // not part of the public filter
+            group_id: filter.group_id,
+            cursor: None,
+            limit: limit as i64,
+        },
+        after,
+    )
+    .await
+    .map_err(list_error)?;
+    super::finish_scoped_read(read, "list_events").await?;
+    let events: Vec<GraphEvent> = page.events.into_iter().map(GraphEvent::from).collect();
+    Ok(Json(EventListResponse {
+        total: events.len(),
+        events,
+        next_cursor: Some(EventNextCursor::Log(page.next_cursor.to_string())),
+        caught_up: Some(page.caught_up),
+    }))
+}
+
+/// A designed refusal (a group the caller is not in: 403; a cursor this log
+/// did not issue: 400) keeps the repo's words; anything else is a 500.
+#[cfg(feature = "db")]
+fn list_error(e: epigraph_db::DbError) -> ApiError {
+    match e {
+        e @ epigraph_db::DbError::Refused { .. } => ApiError::from(e),
+        e => ApiError::InternalError {
+            message: format!("Failed to list persisted events: {e}"),
+        },
+    }
+}
+
+#[cfg(feature = "db")]
+impl From<epigraph_db::EventRow> for GraphEvent {
+    fn from(r: epigraph_db::EventRow) -> Self {
+        Self {
+            id: r.id,
+            event_type: r.event_type,
+            actor_id: r.actor_id,
+            payload: r.payload,
+            graph_version: r.graph_version,
+            created_at: r.created_at,
+        }
     }
 }
 
@@ -1357,6 +1466,7 @@ mod cursor_tests {
 
     fn cursor(since: Option<DateTime<Utc>>, after_id: Option<Uuid>) -> EventFilter {
         EventFilter {
+            after: None,
             since,
             after_id,
             event_type: None,
