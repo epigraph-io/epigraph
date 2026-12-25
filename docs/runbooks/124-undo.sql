@@ -7,7 +7,9 @@
 -- runs (docs/deploy.md, "Passkeys (migration 124)"): epigraph-operator
 -- (passkey-enroll, list-passkeys, revoke-passkey), any epigraph-api that
 -- serves the enrollment ceremony, and epigraph-tenancy-backfill (its verify
--- lists the 124 definers; presence-gated, so an older verify is fine). A new
+-- lists the 124 definers and fails for each one that is absent while 124's
+-- `_sqlx_migrations` row stays, and a build older than 124 does not list them,
+-- so an older verify is fine). A new
 -- binary left serving after this script fails every such call with 42883 or
 -- 42P01.
 --

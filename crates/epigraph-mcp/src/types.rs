@@ -1940,7 +1940,9 @@ pub struct UpdateResponse {
     /// evidence and its BBA are the caller's own rows (owned by the caller's
     /// group, public), the claim's DS belief cache (`belief` / `plausibility`
     /// / `pignistic_prob` below) is recombined over every writer's mass
-    /// functions, and the claim ROW's `truth_value` stays the owner's.
+    /// functions, and the claim ROW's `truth_value` stays the owner's. `false`
+    /// also over HTTP with a token that lacks `claims:write`: the evidence, its
+    /// BBA and the cache are written, and a warning names the scope.
     pub truth_written: bool,
     /// `"claim_owner"` when the caller could write the claim (the evidence
     /// inherits the claim's owner, as before), `"writer"` when it attached to a
@@ -2533,7 +2535,7 @@ impl BatchLinkMode {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BatchLinkEpistemicParams {
     #[schemars(
-        description = "The edges, 1 to 1000, each {source_claim_id, target_claim_id, relationship, properties?} exactly as link_epistemic takes them, written in input order on one transaction. Before any write every row is checked; a row is rejected, with link_epistemic's text for the same request, for a missing or unreadable claim, an invalid relationship or spelling, a self-loop, a reserved property key, a refused compound contradiction target, a repeat of an earlier row (contradicts / corroborates in both directions is one edge) or a shifted_to pair in both directions. The response is {mode, dry_run, committed, totals {requested, created, existing, rejected, failed, belief_wired, refolds}, results (one per edge in input order: status created / existing / rejected / failed, and link_epistemic's edge_id, owned_by_caller, belief_wired, belief_wired_reason, belief_target_claim_id, partial_contradiction_risk, or error), targets (each recomputed claim's belief after the batch)}. Each touched target's belief is recomputed once, after its last edge (earlier only when a later edge reads it as its source), so the result equals the same link_epistemic calls made one by one."
+        description = "The edges, 1 to 1000, each {source_claim_id, target_claim_id, relationship, properties?} exactly as link_epistemic takes them, written on one transaction in target-id order (a row that reads another row's target keeps its input order with it). Before any write every row is checked; a row is rejected, with link_epistemic's text for the same request, for a missing or unreadable claim, an invalid relationship or spelling, a self-loop, a reserved property key, a refused compound contradiction target, a repeat of an earlier row (contradicts / corroborates in both directions is one edge) or a shifted_to pair in both directions. The response is {mode, dry_run, committed, totals {requested, created, existing, rejected, failed, belief_wired, refolds}, results (one per edge in input order: status created / existing / rejected / failed, and link_epistemic's edge_id, owned_by_caller, belief_wired, belief_wired_reason, belief_target_claim_id, partial_contradiction_risk, or error), targets (each recomputed claim's belief after the batch)}. Each touched target's belief is recomputed once, after its last edge (earlier only when a later edge reads it as its source), so the result equals the same link_epistemic calls made one by one."
     )]
     pub edges: Vec<BatchLinkEpistemicEdge>,
 
@@ -4149,156 +4151,6 @@ pub struct SearchTriplesParams {
     pub limit: Option<i64>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Backlog 86516894: defaults fill in, the range edges are accepted, and
-    /// everything outside them (NaN and infinities included) is refused.
-    #[test]
-    fn validate_recency_fills_defaults_and_refuses_out_of_range() {
-        assert_eq!(validate_recency(None, None), Ok((0.0, 365.0)));
-        assert_eq!(validate_recency(Some(1.0), Some(0.5)), Ok((1.0, 0.5)));
-        assert_eq!(validate_recency(Some(0.0), None), Ok((0.0, 365.0)));
-        for (w, h) in [
-            (Some(-0.01), None),
-            (Some(1.01), None),
-            (Some(f64::NAN), None),
-            (Some(f64::INFINITY), None),
-            (None, Some(0.0)),
-            (None, Some(-1.0)),
-            (None, Some(f64::NAN)),
-            (None, Some(f64::INFINITY)),
-        ] {
-            assert!(validate_recency(w, h).is_err(), "{w:?} {h:?}");
-        }
-    }
-
-    /// The decay: one at age zero, `1 - w/2` at one half-life, `1 - w` in the
-    /// limit, exactly one at every age when `w = 0`, and never above one.
-    #[test]
-    fn recency_factor_decays_by_half_life_and_is_flat_at_zero_weight() {
-        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
-        assert!(close(recency_factor(1.0, 365.0, 0.0), 1.0));
-        assert!(close(recency_factor(1.0, 365.0, 365.0), 0.5));
-        assert!(close(recency_factor(0.5, 365.0, 730.0), 0.625));
-        assert!(close(recency_factor(0.4, 10.0, 1e9), 0.6));
-        for age in [0.0, 1.0, 365.0, 1e6] {
-            assert_eq!(recency_factor(0.0, 365.0, age), 1.0);
-        }
-        assert!(
-            close(recency_factor(1.0, 365.0, -30.0), 1.0),
-            "a future row is not lifted"
-        );
-    }
-
-    #[test]
-    fn memorize_tags_accepts_array() {
-        let p: MemorizeParams =
-            serde_json::from_str(r#"{"content":"x","tags":["a","b"]}"#).unwrap();
-        assert_eq!(p.tags.as_deref(), Some(["a".into(), "b".into()].as_slice()));
-    }
-
-    #[test]
-    fn memorize_tags_accepts_double_encoded_string() {
-        // Some MCP clients double-encode array params alongside string params.
-        let p: MemorizeParams =
-            serde_json::from_str(r#"{"content":"x","tags":"[\"a\",\"b\"]"}"#).unwrap();
-        assert_eq!(p.tags.as_deref(), Some(["a".into(), "b".into()].as_slice()));
-    }
-
-    #[test]
-    fn memorize_tags_accepts_null() {
-        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x","tags":null}"#).unwrap();
-        assert!(p.tags.is_none());
-    }
-
-    #[test]
-    fn memorize_tags_accepts_missing() {
-        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x"}"#).unwrap();
-        assert!(p.tags.is_none());
-    }
-
-    #[test]
-    fn memorize_tags_empty_string_is_none() {
-        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x","tags":""}"#).unwrap();
-        assert!(p.tags.is_none());
-    }
-
-    #[test]
-    fn memorize_tags_invalid_string_errors() {
-        let r: Result<MemorizeParams, _> =
-            serde_json::from_str(r#"{"content":"x","tags":"not-json"}"#);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn structure_source_params_accepts_stringified_source() {
-        // Simulate a client that double-encodes the `source` object as a JSON string.
-        let raw = serde_json::json!({
-            "text": "hello world",
-            "format": "plaintext",
-            "source": "{\"title\":\"On the Stability of DNA Origami\",\"doi\":\"10.1002/anie.201802890\",\"source_type\":\"Paper\",\"authors\":[{\"name\":\"Kielar, C.\"}],\"journal\":\"Angew. Chem.\",\"year\":2018,\"metadata\":{\"pmid\":\"29799663\"}}"
-        });
-        let params: StructureSourceParams =
-            serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.source.title, "On the Stability of DNA Origami");
-        assert_eq!(params.source.doi.as_deref(), Some("10.1002/anie.201802890"));
-    }
-
-    #[test]
-    fn structure_source_params_accepts_object_source() {
-        // Normal path: `source` arrives as a proper JSON object.
-        let raw = serde_json::json!({
-            "text": "hello world",
-            "format": "plaintext",
-            "source": {
-                "title": "On the Stability of DNA Origami",
-                "doi": "10.1002/anie.201802890"
-            }
-        });
-        let params: StructureSourceParams =
-            serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.source.title, "On the Stability of DNA Origami");
-    }
-
-    #[test]
-    fn ingest_document_inline_accepts_stringified_extraction() {
-        let inner = serde_json::json!({
-            "source": {"title": "Kielar 2018", "doi": "10.1002/anie.201802890"},
-            "sections": []
-        });
-        let raw = serde_json::json!({ "extraction": inner.to_string() });
-        let params: IngestDocumentInlineParams =
-            serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.extraction.source.title, "Kielar 2018");
-    }
-
-    #[test]
-    fn ingest_document_inline_accepts_object_extraction() {
-        let raw = serde_json::json!({
-            "extraction": {
-                "source": {"title": "Kielar 2018", "doi": "10.1002/anie.201802890"},
-                "sections": []
-            }
-        });
-        let params: IngestDocumentInlineParams =
-            serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.extraction.source.title, "Kielar 2018");
-    }
-
-    #[test]
-    fn ingest_workflow_accepts_stringified_extraction() {
-        let inner = serde_json::json!({
-            "source": {"canonical_name": "test-workflow", "goal": "do stuff"},
-            "phases": []
-        });
-        let raw = serde_json::json!({ "extraction": inner.to_string() });
-        let params: IngestWorkflowParams = serde_json::from_value(raw).expect("should deserialize");
-        assert_eq!(params.extraction.source.canonical_name, "test-workflow");
-    }
-}
-
 // ── Cross-source matching (T19) ──
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -4630,4 +4482,154 @@ pub struct DocketRecordRulingParams {
     )]
     #[serde(default)]
     pub option_label: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Backlog 86516894: defaults fill in, the range edges are accepted, and
+    /// everything outside them (NaN and infinities included) is refused.
+    #[test]
+    fn validate_recency_fills_defaults_and_refuses_out_of_range() {
+        assert_eq!(validate_recency(None, None), Ok((0.0, 365.0)));
+        assert_eq!(validate_recency(Some(1.0), Some(0.5)), Ok((1.0, 0.5)));
+        assert_eq!(validate_recency(Some(0.0), None), Ok((0.0, 365.0)));
+        for (w, h) in [
+            (Some(-0.01), None),
+            (Some(1.01), None),
+            (Some(f64::NAN), None),
+            (Some(f64::INFINITY), None),
+            (None, Some(0.0)),
+            (None, Some(-1.0)),
+            (None, Some(f64::NAN)),
+            (None, Some(f64::INFINITY)),
+        ] {
+            assert!(validate_recency(w, h).is_err(), "{w:?} {h:?}");
+        }
+    }
+
+    /// The decay: one at age zero, `1 - w/2` at one half-life, `1 - w` in the
+    /// limit, exactly one at every age when `w = 0`, and never above one.
+    #[test]
+    fn recency_factor_decays_by_half_life_and_is_flat_at_zero_weight() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(close(recency_factor(1.0, 365.0, 0.0), 1.0));
+        assert!(close(recency_factor(1.0, 365.0, 365.0), 0.5));
+        assert!(close(recency_factor(0.5, 365.0, 730.0), 0.625));
+        assert!(close(recency_factor(0.4, 10.0, 1e9), 0.6));
+        for age in [0.0, 1.0, 365.0, 1e6] {
+            assert_eq!(recency_factor(0.0, 365.0, age), 1.0);
+        }
+        assert!(
+            close(recency_factor(1.0, 365.0, -30.0), 1.0),
+            "a future row is not lifted"
+        );
+    }
+
+    #[test]
+    fn memorize_tags_accepts_array() {
+        let p: MemorizeParams =
+            serde_json::from_str(r#"{"content":"x","tags":["a","b"]}"#).unwrap();
+        assert_eq!(p.tags.as_deref(), Some(["a".into(), "b".into()].as_slice()));
+    }
+
+    #[test]
+    fn memorize_tags_accepts_double_encoded_string() {
+        // Some MCP clients double-encode array params alongside string params.
+        let p: MemorizeParams =
+            serde_json::from_str(r#"{"content":"x","tags":"[\"a\",\"b\"]"}"#).unwrap();
+        assert_eq!(p.tags.as_deref(), Some(["a".into(), "b".into()].as_slice()));
+    }
+
+    #[test]
+    fn memorize_tags_accepts_null() {
+        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x","tags":null}"#).unwrap();
+        assert!(p.tags.is_none());
+    }
+
+    #[test]
+    fn memorize_tags_accepts_missing() {
+        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x"}"#).unwrap();
+        assert!(p.tags.is_none());
+    }
+
+    #[test]
+    fn memorize_tags_empty_string_is_none() {
+        let p: MemorizeParams = serde_json::from_str(r#"{"content":"x","tags":""}"#).unwrap();
+        assert!(p.tags.is_none());
+    }
+
+    #[test]
+    fn memorize_tags_invalid_string_errors() {
+        let r: Result<MemorizeParams, _> =
+            serde_json::from_str(r#"{"content":"x","tags":"not-json"}"#);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn structure_source_params_accepts_stringified_source() {
+        // Simulate a client that double-encodes the `source` object as a JSON string.
+        let raw = serde_json::json!({
+            "text": "hello world",
+            "format": "plaintext",
+            "source": "{\"title\":\"On the Stability of DNA Origami\",\"doi\":\"10.1002/anie.201802890\",\"source_type\":\"Paper\",\"authors\":[{\"name\":\"Kielar, C.\"}],\"journal\":\"Angew. Chem.\",\"year\":2018,\"metadata\":{\"pmid\":\"29799663\"}}"
+        });
+        let params: StructureSourceParams =
+            serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.source.title, "On the Stability of DNA Origami");
+        assert_eq!(params.source.doi.as_deref(), Some("10.1002/anie.201802890"));
+    }
+
+    #[test]
+    fn structure_source_params_accepts_object_source() {
+        // Normal path: `source` arrives as a proper JSON object.
+        let raw = serde_json::json!({
+            "text": "hello world",
+            "format": "plaintext",
+            "source": {
+                "title": "On the Stability of DNA Origami",
+                "doi": "10.1002/anie.201802890"
+            }
+        });
+        let params: StructureSourceParams =
+            serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.source.title, "On the Stability of DNA Origami");
+    }
+
+    #[test]
+    fn ingest_document_inline_accepts_stringified_extraction() {
+        let inner = serde_json::json!({
+            "source": {"title": "Kielar 2018", "doi": "10.1002/anie.201802890"},
+            "sections": []
+        });
+        let raw = serde_json::json!({ "extraction": inner.to_string() });
+        let params: IngestDocumentInlineParams =
+            serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.extraction.source.title, "Kielar 2018");
+    }
+
+    #[test]
+    fn ingest_document_inline_accepts_object_extraction() {
+        let raw = serde_json::json!({
+            "extraction": {
+                "source": {"title": "Kielar 2018", "doi": "10.1002/anie.201802890"},
+                "sections": []
+            }
+        });
+        let params: IngestDocumentInlineParams =
+            serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.extraction.source.title, "Kielar 2018");
+    }
+
+    #[test]
+    fn ingest_workflow_accepts_stringified_extraction() {
+        let inner = serde_json::json!({
+            "source": {"canonical_name": "test-workflow", "goal": "do stuff"},
+            "phases": []
+        });
+        let raw = serde_json::json!({ "extraction": inner.to_string() });
+        let params: IngestWorkflowParams = serde_json::from_value(raw).expect("should deserialize");
+        assert_eq!(params.extraction.source.canonical_name, "test-workflow");
+    }
 }

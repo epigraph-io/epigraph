@@ -2,18 +2,17 @@
 
 Backlog af23a73d: the Rust engine serves the calibration file `CALIBRATION_PATH`
 names (`CalibrationConfig::cached` in crates/epigraph-engine/src/calibration.rs),
-while backfill_source_strength.py and backfill_intra_source_evidence_discount.py
-read the repo-root calibration.toml and never looked at `CALIBRATION_PATH`. A
+while backfill_intra_source_evidence_discount.py read the repo-root calibration.toml and never looked at `CALIBRATION_PATH`. A
 deployment that overrides calibration would have been backfilled with weights
 the engine does not serve.
 
-These tests drive each script's `main()` up to the database connection (patched
+These tests drive the script's `main()` up to the database connection (patched
 to stop the run) and assert which file it loaded, from the values it printed.
 The fixture's values differ from the repo file's, so a script that ignores
 `CALIBRATION_PATH` prints the repo's numbers and fails.
 
-They also pin the "mirrors <Rust fn>" header each of the three Python belief
-backfills carries, and check that the named function exists in the named file.
+They also pin the "mirrors <Rust fn>" header the Python belief backfills carry,
+and check that the named function exists in the named file.
 
 Run: python3 -m pytest -q scripts/tests/test_calibration_path.py
 """
@@ -39,20 +38,10 @@ except ImportError:  # pragma: no cover - environment without psycopg2
     sys.modules["psycopg2.extras"] = extras
 
 import backfill_intra_source_evidence_discount as intra  # noqa: E402
-import backfill_source_strength as strength  # noqa: E402
 
 # Values the repo's calibration.toml does not hold, so they identify the fixture.
 FIXTURE_INTRA = 0.137
-FIXTURE_EMPIRICAL = 0.613
-FIXTURE_CONVERSATIONAL = 0.271
 FIXTURE_TOML = f"""
-[evidence_type_weights]
-empirical = {FIXTURE_EMPIRICAL}
-conversational = {FIXTURE_CONVERSATIONAL}
-
-[evidence_type_aliases]
-observation = "empirical"
-
 [evidence_locality]
 intra_evidence_locality_factor = {FIXTURE_INTRA}
 """
@@ -87,19 +76,6 @@ def test_repo_calibration_differs_from_the_fixture():
     # Non-vacuity: if the repo file held the fixture's values, the tests below
     # could not tell which file a script loaded.
     assert intra.load_intra_factor(intra.DEFAULT_CALIBRATION) != FIXTURE_INTRA
-    weights = strength.load_weight_map(strength.DEFAULT_CALIBRATION)
-    assert weights["empirical"] != FIXTURE_EMPIRICAL
-    assert weights["conversational"] != FIXTURE_CONVERSATIONAL
-
-
-def test_source_strength_loads_calibration_path(monkeypatch, fixture_calibration):
-    monkeypatch.setenv("CALIBRATION_PATH", str(fixture_calibration))
-    out = _run_main(strength, monkeypatch, [])
-    assert f"CALIBRATION_PATH={fixture_calibration}" in out
-    assert f"agent-only tier (conversational) = {FIXTURE_CONVERSATIONAL}" in out
-    # The fixture's two canonical keys, its alias, and the hard-coded DB-vocab
-    # aliases whose targets the fixture does not define resolve to nothing.
-    assert re.search(r"loaded 3 evidence-type weights", out), out
 
 
 def test_intra_source_loads_calibration_path(monkeypatch, fixture_calibration):
@@ -109,34 +85,44 @@ def test_intra_source_loads_calibration_path(monkeypatch, fixture_calibration):
     assert f"intra_evidence_locality_factor = {FIXTURE_INTRA}" in out
 
 
-@pytest.mark.parametrize("module", [strength, intra], ids=["source_strength", "intra_source"])
-def test_without_calibration_path_the_repo_file_is_used(module, monkeypatch):
+def test_without_calibration_path_the_repo_file_is_used(monkeypatch):
     monkeypatch.delenv("CALIBRATION_PATH", raising=False)
-    out = _run_main(module, monkeypatch, [])
-    assert str(module.DEFAULT_CALIBRATION) in out
+    out = _run_main(intra, monkeypatch, [])
+    assert str(intra.DEFAULT_CALIBRATION) in out
     assert "CALIBRATION_PATH unset" in out
 
 
-@pytest.mark.parametrize("module", [strength, intra], ids=["source_strength", "intra_source"])
-def test_an_explicit_flag_beats_calibration_path(module, monkeypatch, fixture_calibration):
+def test_an_explicit_flag_beats_calibration_path(monkeypatch, fixture_calibration):
     monkeypatch.setenv("CALIBRATION_PATH", str(fixture_calibration))
-    out = _run_main(module, monkeypatch, ["--calibration", str(module.DEFAULT_CALIBRATION)])
-    assert f"--calibration {module.DEFAULT_CALIBRATION}" in out
+    out = _run_main(intra, monkeypatch, ["--calibration", str(intra.DEFAULT_CALIBRATION)])
+    assert f"--calibration {intra.DEFAULT_CALIBRATION}" in out
     assert str(fixture_calibration) not in out
 
 
-@pytest.mark.parametrize("module", [strength, intra], ids=["source_strength", "intra_source"])
-def test_an_unreadable_calibration_path_is_refused_not_ignored(module, monkeypatch, tmp_path):
-    # These scripts write mass_functions: silently falling back to the repo file
+def test_a_global_factor_that_is_not_a_discount_is_refused(monkeypatch, tmp_path):
+    # Above 1 it would grow the strength again on every run.
+    bad = tmp_path / "bad.toml"
+    monkeypatch.setattr(
+        sys, "argv",
+        [intra.__file__, "--database-url", "postgres://unused/x", "--calibration", str(bad)])
+    for factor in (1.5, -0.1):
+        bad.write_text(f"[evidence_locality]\nintra_evidence_locality_factor = {factor}\n")
+        with pytest.raises(SystemExit) as exc:
+            intra.main()
+        assert "must be between 0 and 1" in str(exc.value.code)
+
+
+def test_an_unreadable_calibration_path_is_refused_not_ignored(monkeypatch, tmp_path):
+    # The script writes mass_functions: silently falling back to the repo file
     # would hide that the override the operator set was never read. (The engine
     # itself logs and serves its embedded copy here, so the message must not
     # send the operator looking for a different file; it says to fix or unset
     # the variable.)
     missing = tmp_path / "absent.toml"
     monkeypatch.setenv("CALIBRATION_PATH", str(missing))
-    monkeypatch.setattr(sys, "argv", [module.__file__, "--database-url", "postgres://unused/x"])
+    monkeypatch.setattr(sys, "argv", [intra.__file__, "--database-url", "postgres://unused/x"])
     with pytest.raises(SystemExit) as exc:
-        module.main()
+        intra.main()
     message = str(exc.value.code)
     assert str(missing) in message
     assert "fix or unset CALIBRATION_PATH" in message
@@ -145,11 +131,6 @@ def test_an_unreadable_calibration_path_is_refused_not_ignored(module, monkeypat
 
 # (script, Rust file, Rust function) each Python belief backfill mirrors.
 MIRRORS = [
-    (
-        "backfill_source_strength.py",
-        "crates/epigraph-engine/src/calibration.rs",
-        "get_evidence_type_weight",
-    ),
     (
         "backfill_intra_source_evidence_discount.py",
         "crates/epigraph-engine/src/edge_factor.rs",

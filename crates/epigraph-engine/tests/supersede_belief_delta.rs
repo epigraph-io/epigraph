@@ -55,7 +55,7 @@ const ALL: DeltaOptions = DeltaOptions {
 struct World {
     /// Held: dropping it closes the pool the bypass viewer was minted from.
     _scoped: epigraph_db::ScopedPool,
-    viewer: Viewer,
+    viewer: fixture::BypassViewer,
     retired: Uuid,
     successor: Uuid,
     refuted: Uuid,

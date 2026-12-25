@@ -21,16 +21,12 @@
 //! | `theme_scope_holds_when_the_embedder_is_down`   | `search_lexical_scoped_since_in_theme` (degrade path) |
 //! | `include_workflows_with_a_theme_is_rejected`    | `WorkflowRepository::search_by_goal_embedding_since` — the surface a theme filter CANNOT be pushed into |
 //!
-//! ## Shared-database discipline
+//! ## Database
 //!
-//! `test_pool_or_skip!` shares one DB across the whole crate's tests. Every
-//! fixture below uses a run-unique content token so the lexical leg can only
-//! match its own rows, asserts only on its own claim ids, and deletes its rows
-//! on the way out (leftover `claim_themes` rows would break
-//! `theme_cluster_test` and `recall_temporal::no_leak_s6_diverse_themes`,
-//! both of which depend on a near-empty theme table).
+//! Each test has a private `#[sqlx::test]` database. Every fixture below uses a
+//! run-unique content token so the lexical leg can only match its own rows, and
+//! asserts only on its own claim ids.
 
-#[macro_use]
 mod common;
 
 #[path = "viewer_fixture.rs"]
@@ -151,9 +147,8 @@ fn returned_ids(body: &Value) -> HashSet<String> {
 /// content token as the in-theme ones, so it is a top hit on both legs. Only a
 /// SQL theme predicate keeps it out; a filter applied after ranking, or not at
 /// all, returns it.
-#[tokio::test]
-async fn theme_scope_excludes_off_theme_hits_on_hybrid() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn theme_scope_excludes_off_theme_hits_on_hybrid(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let agent = seed_agent(&pool).await;
@@ -250,9 +245,8 @@ async fn theme_scope_excludes_off_theme_hits_on_hybrid() {
 /// S3: the embedder-down degrade path. `pgvec = None` sends `recall` through
 /// `search_lexical_scoped_since_in_theme`. A theme filter wired only into the
 /// hybrid query would silently widen to the whole corpus exactly here.
-#[tokio::test]
-async fn theme_scope_holds_when_the_embedder_is_down() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn theme_scope_holds_when_the_embedder_is_down(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let agent = seed_agent(&pool).await;
@@ -305,9 +299,8 @@ async fn theme_scope_holds_when_the_embedder_is_down() {
 /// The stated requirement: walk one theme to exhaustion via `offset`, seeing
 /// each member exactly once, with a termination signal that does not depend on
 /// getting an empty page.
-#[tokio::test]
-async fn offset_walks_a_theme_to_exhaustion_without_repeats() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn offset_walks_a_theme_to_exhaustion_without_repeats(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let agent = seed_agent(&pool).await;
@@ -400,9 +393,8 @@ async fn offset_walks_a_theme_to_exhaustion_without_repeats() {
 /// the same silent-filter-leak class `recall_temporal` enumerates. And an
 /// offset applied to the claims leg alone would re-serve the same workflows on
 /// every page. Both are rejected rather than silently degraded.
-#[tokio::test]
-async fn include_workflows_with_a_theme_or_an_offset_is_rejected() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn include_workflows_with_a_theme_or_an_offset_is_rejected(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let token = format!("thwf{}", Uuid::new_v4().simple());
@@ -451,9 +443,8 @@ async fn include_workflows_with_a_theme_or_an_offset_is_rejected() {
 /// corpus while the caller believes the result is scoped — strictly worse than
 /// a rejected call. Same rule `parse_agent_filter` already applies to
 /// `agent_id`.
-#[tokio::test]
-async fn unresolvable_theme_selectors_are_rejected_not_ignored() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn unresolvable_theme_selectors_are_rejected_not_ignored(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let token = format!("thbad{}", Uuid::new_v4().simple());

@@ -45,7 +45,8 @@ mod fixture;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    ClaimRepository, ClaimThemeRepository, EmbeddingSeedScope, NeighbourhoodThemeCoverage,
+    ClaimRepository, ClaimThemeRepository, EmbeddingPage, EmbeddingSeedScope,
+    NeighbourhoodThemeCoverage,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -883,6 +884,134 @@ async fn novelty_gate_neighbours_fill_past_max_scan_tuples(pool: PgPool) {
         });
     let own = before.iter().filter(|(id, _)| visible.contains(id)).count();
     assert_full_page_past_the_bound("nearest_by_embedding", &before, &after, own);
+}
+
+/// The pool depth `recall_with_context` counts its candidates at, whatever
+/// `limit` it was asked for.
+const COUNT_POOL: i64 = 50;
+/// Readable rows nearer the query than the scan bound, in
+/// `a_count_pool_page_past_its_first_ten_rows_is_still_retried`.
+const VISIBLE_NEAR: usize = 15;
+
+async fn count_page(conn: &mut sqlx::PgConnection, viewer: &Viewer) -> EmbeddingPage {
+    ClaimRepository::search_by_embedding_page_conn(
+        conn,
+        viewer,
+        None,
+        &vec_angle(0.0),
+        1536,
+        COUNT_POOL,
+        None,
+        None,
+        EmbeddingSeedScope::AllClaims,
+    )
+    .await
+    .expect("search_by_embedding_page_conn")
+}
+
+/// Backlog 8c511f13. The retry fires below the depth the page was READ at, not
+/// below a `limit` the caller will cut it to. Here the bounded first pass
+/// already holds more than `LIMIT` readable rows and still misses some: without
+/// the retry the count would be short and not marked as a lower bound.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_count_pool_page_past_its_first_ten_rows_is_still_retried(pool: PgPool) {
+    use sqlx::Connection;
+    let (w, far) = world(&pool).await;
+    let group: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+        .bind(far[0])
+        .fetch_one(&pool)
+        .await
+        .expect("the viewer's group");
+    for i in 1..=VISIBLE_NEAR {
+        let content = format!("side channel near claim {i}");
+        let id = fixture::seed_group_claim(&pool, w.agent, group, &content).await;
+        fixture::set_claim_embedding(&pool, id, &vec_angle(-0.1 * i as f64)).await;
+    }
+    seed_hidden_n(&pool, &w, HIDDEN_PAST_BOUND, None).await;
+    let readable = VISIBLE + VISIBLE_NEAR;
+
+    let mut conn = bounded_hnsw_conn(&pool, (readable + HIDDEN_PAST_BOUND) as i64).await;
+
+    // Calibration: the bounded first pass, at the depth and settings the read
+    // uses, stops between `LIMIT` and the readable total.
+    let mut tx = conn.begin().await.expect("BEGIN");
+    sqlx::query(
+        "SELECT set_config('hnsw.iterative_scan', 'strict_order', true), \
+                set_config('hnsw.ef_search', $1, true)",
+    )
+    .bind(COUNT_POOL.to_string())
+    .execute(&mut *tx)
+    .await
+    .expect("iterative scan settings");
+    let first_pass: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM (SELECT c.id FROM claims c \
+         WHERE c.embedding IS NOT NULL AND c.agent_id = $1 \
+         ORDER BY c.embedding <=> '{}'::vector LIMIT {COUNT_POOL}) s",
+        vec_angle(0.0)
+    ))
+    .bind(w.agent)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("bounded iterative probe");
+    tx.rollback().await.expect("ROLLBACK");
+    assert!(
+        (LIMIT..readable as i64).contains(&first_pass),
+        "calibration: the first pass reached {first_pass} of {readable} readable rows"
+    );
+
+    let page = count_page(&mut conn, &w.viewer).await;
+    assert!(!page.exact_retry_timed_out);
+    let counted = page.candidates(COUNT_POOL, 0.40);
+    assert_eq!(
+        (counted.matched, counted.pool_saturated),
+        (readable as i64, false),
+        "the first pass alone holds {first_pass}"
+    );
+}
+
+/// Backlog 8c511f13. An exact retry that really runs into its
+/// `statement_timeout` returns the first pass's rows AND says so, so the count
+/// taken from them reads as a lower bound.
+///
+/// A temporary view shadows `claims` on this connection. Its filter sleeps past
+/// the retry's ceiling, but only under `enable_indexscan = off`, which the
+/// retry sets and the first pass does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_timed_out_exact_retry_is_reported_on_the_page(pool: PgPool) {
+    let (w, visible) = world(&pool).await;
+
+    // Control: the same short page, its retry left to finish. On a connection
+    // of its own: a statement prepared before the view exists keeps reading
+    // the table.
+    let mut plain = pool.acquire().await.expect("acquire");
+    let page = count_page(&mut plain, &w.viewer).await;
+    assert_eq!(page.hits.len(), visible.len());
+    assert!(!page.exact_retry_timed_out);
+    assert!(!page.candidates(COUNT_POOL, 0.40).pool_saturated);
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    for s in [
+        "CREATE FUNCTION pg_temp.slow_when_exact() RETURNS boolean \
+         LANGUAGE plpgsql VOLATILE AS $$ BEGIN \
+           IF current_setting('enable_indexscan') = 'off' THEN PERFORM pg_sleep(30); END IF; \
+           RETURN true; END $$",
+        "CREATE TEMP VIEW claims AS \
+         SELECT * FROM public.claims WHERE pg_temp.slow_when_exact()",
+    ] {
+        sqlx::query(s).execute(&mut *conn).await.expect(s);
+    }
+    let page = count_page(&mut conn, &w.viewer).await;
+    assert_eq!(
+        page.hits.iter().map(|h| h.claim_id).collect::<Vec<_>>(),
+        visible,
+        "the first pass's rows come back"
+    );
+    assert!(page.exact_retry_timed_out);
+    let counted = page.candidates(COUNT_POOL, 0.40);
+    assert_eq!(
+        (counted.matched, counted.pool_saturated),
+        (visible.len() as i64, true)
+    );
 }
 
 // ---------------------------------------------------------------------------

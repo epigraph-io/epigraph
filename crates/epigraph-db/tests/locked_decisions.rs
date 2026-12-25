@@ -845,20 +845,19 @@ fn d3_the_only_unrestricted_shape_costs_a_lease() {
     let code = strip_line_comments(&read(VISIBILITY_RS));
 
     assert!(
-        code.contains("pub struct MaintenanceLease(pub(crate) ())"),
-        "MaintenanceLease's field must stay `pub(crate)`. If it becomes `pub`, \
-         any crate constructs one with `MaintenanceLease(())` and `Viewer::system` \
-         stops being a type-level guarantee."
+        code.contains("pub struct MaintenanceLease {\n    viewer: Viewer,\n}"),
+        "MaintenanceLease must own its viewer in a PRIVATE field. If the field \
+         becomes `pub`, any crate can build a lease or move the viewer out of \
+         one, and `Viewer::system` stops being a type-level guarantee."
     );
     assert!(
-        code.contains("pub const fn system(_lease: &MaintenanceLease, reason: SystemReason)")
-            || code.contains("pub fn system(_lease: &MaintenanceLease, reason: SystemReason)"),
-        "Viewer::system must take a `&MaintenanceLease`. Without the lease \
-         parameter, 'unrestricted viewer' and 'maintenance connection' come apart \
+        code.contains("pub const fn system(lease: &MaintenanceLease) -> &Self {"),
+        "Viewer::system must LEND the viewer a `&MaintenanceLease` owns. Without \
+         the borrow, 'unrestricted viewer' and 'maintenance connection' come apart \
          — and under FORCEd RLS that combination returns ZERO rows, not all rows."
     );
     assert!(
-        !code.contains("pub const fn new() -> Self") || code.contains("pub(crate) const fn new()"),
+        code.contains("pub(crate) const fn new(reason: SystemReason) -> Self {"),
         "MaintenanceLease::new must stay crate-private."
     );
 

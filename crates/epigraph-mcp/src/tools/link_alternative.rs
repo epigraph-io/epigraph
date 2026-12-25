@@ -12,6 +12,8 @@
 //! - both endpoints are of one type: two existing claims (the default), or,
 //!   with `source_type`/`target_type` both `"workflow"`, two rival workflows
 //!   (backlog 41d7b27a). Any other pair is refused,
+//! - a workflow pair asks for `claims:write` over HTTP beside the tool's
+//!   `edges:write` (`require_workflow_edge_scope`),
 //! - a workflow pair is held to `link_hierarchical`'s workflow-reference
 //!   rules: both workflows readable, each group-private one in a group the
 //!   write identity can write (the edge takes the meet of the two rows'
@@ -86,6 +88,11 @@ pub async fn do_link_alternative(
             )))
         }
     };
+    crate::tools::workflow_authority::require_workflow_edge_scope(
+        auth,
+        "link_alternative",
+        [source_type, target_type],
+    )?;
 
     // No self-loops — a claim cannot be its own alternative, and equal UUIDs
     // would also trip the symmetric index's LEAST==GREATEST degenerate key.

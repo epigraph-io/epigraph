@@ -165,6 +165,16 @@ pub async fn recompute_beliefs(
                 continue;
             }
         };
+        if let Err(e) =
+            MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, claim_id).await
+        {
+            errors.push(RecomputeError {
+                claim_id: claim_id.to_string(),
+                frame_id: None,
+                error: format!("could not lock the claim: {e}"),
+            });
+            continue;
+        }
         // Exactly ONE frame owns the shared claims.* cache (backlog 696d3a1c), so
         // `frame_writes` is at most 1 per claim. These are the two steps of
         // `edge_factor::recompute_claim_cached_belief`, taken here so the owner is

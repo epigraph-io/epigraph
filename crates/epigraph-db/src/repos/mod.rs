@@ -163,7 +163,7 @@ pub use agent_lookup::{
 };
 pub use agent_profile::{AgentClaimProfileRow, AgentProfileRepository, EvidenceTypeCount};
 pub use alternative_set::{AlternativePairRow, AlternativeSetRepository};
-pub use analysis::{AnalysisRecord, AnalysisRepository, ClaimSummary};
+pub use analysis::{AnalysisRecord, AnalysisRepository, ClaimSummary, NewAnalysis};
 pub use atlas_flow::{AtlasFlowRepository, EvidenceMassRow, FlowInputs};
 pub use atlas_layout::{
     AtlasLayoutRepository, DetailPart, LayoutBuild, LayoutLinkCursor, LayoutLinkOut, LayoutLinkRow,
@@ -202,16 +202,16 @@ pub use claim::{
     ClaimEmbeddingHit, ClaimListFilter, ClaimNeighbor, ClaimPairDistance, ClaimRepository,
     ClaimSortField, ClaimSortOrder, ConsolidateEdgeMigration, ConsolidateMode, ConsolidateResult,
     CreatedWindow, DedupRepair, DedupReversal, DedupRevert, DuplicateProvenance, EdgeTenancy,
-    EmbeddingSeedScope, EvolveStepResult, FlatPage, FlatRanking, FrameClaimBeliefHit,
-    GraphExpansionHit, GroundedNeighbor, HybridCandidates, HybridHit, HybridPage, LabelFamilyRow,
-    LabelQuery, LevelAndSourceType, LineageHead, MarkedDuplicateRow, MarkedDuplicates, MovedBba,
-    NearestClaimHit, PatchClaimDiff, PatchClaimInput, PromotionStanding, SemanticFlatPage,
-    SemanticSelectedClaim, SortDirection, SupersedeActor, SupersedeEdgeMigration, SupersedeTool,
-    SweepCandidate, UnmarkedDuplicate, CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES,
-    DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY,
-    DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM,
-    RESERVED_EDGE_PROPERTIES, SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY,
-    SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
+    EmbeddingPage, EmbeddingSeedScope, EvolveStepResult, FlatPage, FlatRanking,
+    FrameClaimBeliefHit, GraphExpansionHit, GroundedNeighbor, HybridCandidates, HybridHit,
+    HybridPage, LabelFamilyRow, LabelQuery, LevelAndSourceType, LineageHead, MarkedDuplicateRow,
+    MarkedDuplicates, MovedBba, NearestClaimHit, PatchClaimDiff, PatchClaimInput,
+    PromotionStanding, SemanticFlatPage, SemanticSelectedClaim, SortDirection, SupersedeActor,
+    SupersedeEdgeMigration, SupersedeTool, SweepCandidate, UnmarkedDuplicate,
+    CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES, DEDUP_IDENTITY_KEY_RESERVED,
+    DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
+    EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM, RESERVED_EDGE_PROPERTIES,
+    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
 };
 pub use claim_context::{
     ClaimContextRepository, ContextClaimRow, ContextEdgeRow, ContextEdgeTally, ContextPage,
@@ -350,9 +350,9 @@ pub use workflow::{
     hierarchical_outcome_variance, validate_outcome_idempotency_key, validate_outcome_metrics,
     ExecutedClaim, FlatWorkflowClaim, FrozenPlanEdgeRow, FrozenPlanRead, FrozenPlanRow,
     HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
-    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, ReporterStanding, ResolvedStep,
-    ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow, WorkflowRecallResult,
-    WorkflowReferenceRow, WorkflowRepository,
+    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, PlanStructureEdgeRow, ReporterStanding,
+    ResolvedStep, ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
+    WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository,
 };
 
 // Privacy / encryption repositories

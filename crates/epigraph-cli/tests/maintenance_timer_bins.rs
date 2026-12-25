@@ -188,6 +188,8 @@ async fn the_replay_refuses_the_fallback_reports_read_only_and_yields_to_its_loc
         summary["oldest_age_s"].as_i64().is_some_and(|s| s >= 0),
         "{summary}"
     );
+    assert_eq!(summary["unwalked"], 0, "{summary}");
+    assert!(summary["oldest_unwalked_age_s"].is_null(), "{summary}");
     assert_eq!(
         count(&pool, events).await,
         before,

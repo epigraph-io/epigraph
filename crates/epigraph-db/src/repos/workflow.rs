@@ -3,7 +3,7 @@
 //! Workflows are claims labeled with 'workflow' that represent
 //! reusable research procedures with variant lineages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -522,6 +522,11 @@ pub struct NewHierarchicalOutcomeReport<'a> {
 /// [`WorkflowRepository::lock_step_lineage_for_evolve`].
 pub const STEP_LINEAGE_LOCK: &str = "epigraph.step_lineage";
 
+/// The advisory-lock namespace of a plan being edited: the first key of
+/// `pg_advisory_xact_lock(hashtext(PLAN_EDIT_LOCK), hashtext(workflow::text))`.
+/// See [`WorkflowRepository::lock_for_plan_edit`].
+pub const PLAN_EDIT_LOCK: &str = "epigraph.workflow_plan_edit";
+
 pub struct WorkflowRepository;
 
 /// A legacy flat workflow: a `claims` row labelled `workflow`, as
@@ -836,14 +841,26 @@ impl WorkflowRepository {
         Ok(row.map(|(id,)| id))
     }
 
-    /// Lock one `workflows` row (`FOR UPDATE`) for the rest of the caller's
-    /// transaction. `Ok(false)` when no row has this id.
+    /// Lock one plan for the rest of the caller's transaction: its `workflows`
+    /// row (`FOR UPDATE`), then its advisory lock ([`PLAN_EDIT_LOCK`]).
+    /// `Ok(false)` when this session reads no row with this id; the advisory
+    /// lock is held either way.
     ///
     /// `add_step` takes it before it reads the plan it is about to extend, so
     /// two concurrent `add_step`s on one workflow cannot both compute the same
     /// next `plan_index`; `delete_step` takes it for the same reason, before it
-    /// reads the chain it bridges. It runs on `add_step`'s caller-stamped transaction
-    /// and locks a row that stamp READS (183's `workflows_read`).
+    /// reads the chain it bridges, and `evolve_step` takes it for every plan
+    /// that executes the lineage ([`Self::lock_plans_for_evolve`]). It runs on
+    /// the act's caller-stamped transaction, and the row lock reaches a row
+    /// that stamp READS (183's `workflows_read`).
+    ///
+    /// The advisory lock covers the plan whatever the stamp reads: an
+    /// `evolve_step` admitted by the audited admin arm may change a plan its
+    /// caller does not read, and still runs one after the other with that
+    /// plan's own edits. The row comes first, so every caller takes the two in
+    /// one order and a session that holds the row for another act is waited
+    /// for there. `false` goes to the server only; an entry point must not
+    /// tell its caller that such a plan exists.
     ///
     /// Through migration 237's `epigraph_workflow_lock_readable`, not a
     /// `SELECT ... FOR UPDATE` on the stamp: since 237 a row lock on the stamp
@@ -854,15 +871,51 @@ impl WorkflowRepository {
     ///
     /// # Errors
     /// Returns `DbError` if the query fails.
-    pub async fn lock_for_plan_edit<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    pub async fn lock_for_plan_edit(
+        conn: &mut sqlx::PgConnection,
         workflow_id: Uuid,
     ) -> Result<bool, DbError> {
-        sqlx::query_scalar("SELECT public.epigraph_workflow_lock_readable($1)")
+        let row: bool = sqlx::query_scalar("SELECT public.epigraph_workflow_lock_readable($1)")
             .bind(workflow_id)
-            .fetch_one(executor)
-            .await
-            .map_err(DbError::from)
+            .fetch_one(&mut *conn)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))")
+            .bind(PLAN_EDIT_LOCK)
+            .bind(workflow_id)
+            .execute(&mut *conn)
+            .await?;
+        Ok(row)
+    }
+
+    /// [`Self::lock_for_plan_edit`] on every plan an `evolve_step` changes, in
+    /// id order, held to the end of the caller's transaction.
+    ///
+    /// # Order against the lineage lock
+    ///
+    /// `add_step` and `delete_step` lock their plan FIRST and touch the step
+    /// (its row, its lineage's advisory lock) after. An evolve therefore calls
+    /// this BEFORE [`Self::lock_step_lineage_for_evolve`]; the other order
+    /// would hold the step while waiting for the plan and deadlock with them.
+    /// Two evolves whose lineages share plans take them in the same order.
+    ///
+    /// A plan that attached to the lineage after the evolve first read the
+    /// set is only seen once the lineage is locked, so the evolve calls this a
+    /// second time then; the rows it already holds cost nothing. If that late
+    /// plan is being edited at that moment by a call that waits for the
+    /// lineage, PostgreSQL ends one of the two (`DbError::is_deadlock`): it
+    /// writes nothing, and its caller is told to send the call again.
+    ///
+    /// # Errors
+    /// Returns `DbError` if a query fails.
+    pub async fn lock_plans_for_evolve(
+        conn: &mut sqlx::PgConnection,
+        workflow_ids: &[Uuid],
+    ) -> Result<(), DbError> {
+        let ordered: std::collections::BTreeSet<Uuid> = workflow_ids.iter().copied().collect();
+        for id in ordered {
+            Self::lock_for_plan_edit(&mut *conn, id).await?;
+        }
+        Ok(())
     }
 
     /// Every LIVE (`valid_to IS NULL`) `executes` edge of `workflow_id` this
@@ -3258,13 +3311,10 @@ impl WorkflowRepository {
         }
         // This projects `c.content` — claim TEXT, not a scalar — so it is a
         // first-class claim read and carries the viewer predicate on `c`.
-        // `$1` is the id array, so the viewer bind is `$2`.
-        //
-        // No `/* {EDGE_VISIBILITY:e} */`: the `edges` leg here has never
-        // carried a predicate, and PR-13 deliberately converted only the reads
-        // that already had one. Adding an edge filter needs its own
-        // JOIN-vs-WHERE reasoning and belongs to the tracked open finding
-        // `F-edges-unfiltered`, not to this merge.
+        // `$1` is the id array, so the viewer bind is `$2`. The `executes`
+        // edge carries the edge predicate, in the WHERE of an inner join: a
+        // step is in the answer only through an edge the viewer reads, as in
+        // `resolve_steps_to_heads`.
         let sql = viewer.splice(
             "SELECT e.source_id, c.id, c.content \
              FROM edges e \
@@ -3272,7 +3322,8 @@ impl WorkflowRepository {
              WHERE e.source_id = ANY($1) \
                AND e.relationship = 'executes' \
                AND (e.valid_to IS NULL OR e.valid_to > now()) \
-               AND (c.properties->>'level')::int = 2 /* {VISIBILITY:c} */ \
+               AND (c.properties->>'level')::int = 2 \
+               /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
                       CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                            THEN (e.properties->>'plan_index')::int \
@@ -3287,8 +3338,8 @@ impl WorkflowRepository {
         let rows: Vec<(Uuid, Uuid, String)> = q.fetch_all(&mut *conn).await?;
 
         // Then each workflow's `step_follows` chain (ruling R-38), as in
-        // `resolve_steps_to_heads`. The chain read DOES carry the edge
-        // predicate: it is new, and has no prior shape to preserve.
+        // `resolve_steps_to_heads`. The chain read carries the edge predicate
+        // too.
         let all_ids: Vec<Uuid> = rows.iter().map(|(_, id, _)| *id).collect();
         let follows = step_follows_among(&mut *conn, viewer, &all_ids).await?;
         let mut by_workflow: HashMap<Uuid, Vec<(Uuid, String)>> = HashMap::new();
@@ -4214,6 +4265,120 @@ impl WorkflowRepository {
         let follows = step_follows_among(&mut *conn, viewer, &steps).await?;
         Ok(Self::order_by_step_follows(&steps, &follows))
     }
+
+    /// The `step_follows` and `phase_follows` edges between two of `members`
+    /// and the `decomposes_to` edges between two of `members` and `retired`
+    /// that `viewer` can see. `members` are the live targets of the plan's
+    /// `executes` edges and `retired` those of its retracted ones (a claim in
+    /// both is live), all readable by the viewer, so no unreadable claim's id
+    /// goes in or comes out.
+    ///
+    /// This read ESTABLISHES an order for a plan with no stored one, so:
+    /// * only committed edges count, not a candidate or a rejected one;
+    /// * a `decomposes_to` edge counts only in force;
+    /// * a chain edge out of force is returned with `retracted` set. It is a
+    ///   withdrawn statement and must not order anything, but members are
+    ///   shared with other generations, so the caller compares it with the
+    ///   order it derives. The plan-order readers' walk differs: it follows
+    ///   retracted `step_follows` pairs.
+    ///
+    /// # An evolved step
+    ///
+    /// `evolve_step(supersedes)` leaves `executes` and the two chain
+    /// relationships on the frozen step but moves its `decomposes_to` edges
+    /// onto the new version (`STEP_LINEAGE_FROZEN_RELATIONSHIPS`). So a
+    /// `decomposes_to` end on a claim that superseded a member in its step
+    /// lineage is returned as that member; the viewer must be able to read
+    /// every version up to that claim. A `revises` variant is not followed,
+    /// since it took no edge over, and neither is a claim that follows two
+    /// members: which one the edge belonged to is not recorded. A claim that
+    /// follows a live and a retired member is the live one's. The chain
+    /// relationships are read on members only.
+    ///
+    /// # Errors
+    /// Returns `DbError` if a query fails.
+    pub async fn plan_structure_edges(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        members: &[Uuid],
+        retired: &[Uuid],
+    ) -> Result<Vec<PlanStructureEdgeRow>, DbError> {
+        let all = [members, retired].concat();
+        let sql = viewer.splice(
+            "WITH RECURSIVE later(id, member) AS ( \
+               SELECT c.id, c.id FROM claims c \
+                WHERE c.id = ANY($1) /* {VISIBILITY:c} */ \
+               UNION \
+               SELECT h.id, l.member FROM later l \
+                 JOIN claims p ON p.id = l.id \
+                 JOIN claims h ON h.supersedes = p.id \
+                              AND h.step_lineage_id = p.step_lineage_id \
+                WHERE true /* {VISIBILITY:p} */ /* {VISIBILITY:h} */) \
+             SELECT id, member FROM later WHERE id <> member",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql).bind(&all);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let versions: Vec<(Uuid, Uuid)> = q.fetch_all(&mut *conn).await?;
+
+        // The retired members and their versions, then the live members'
+        // versions over them, then the live members, each always itself.
+        let live: HashSet<Uuid> = members.iter().copied().collect();
+        let mut member_of: HashMap<Uuid, Option<Uuid>> =
+            retired.iter().map(|m| (*m, Some(*m))).collect();
+        for of_live in [false, true] {
+            let mut found: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+            for (version, member) in &versions {
+                if live.contains(member) == of_live {
+                    found
+                        .entry(*version)
+                        .and_modify(|m| *m = None)
+                        .or_insert(Some(*member));
+                }
+            }
+            member_of.extend(found);
+        }
+        member_of.extend(members.iter().map(|m| (*m, Some(*m))));
+        let ends: Vec<Uuid> = member_of
+            .iter()
+            .filter_map(|(id, member)| member.map(|_| *id))
+            .collect();
+
+        let sql = viewer.splice(
+            "SELECT e.source_id, e.target_id, e.relationship, \
+                    COALESCE(e.valid_to <= now(), false) AS retracted \
+             FROM edges e \
+             WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
+               AND e.candidate_state = 'committed' \
+               AND ((e.relationship = 'decomposes_to' \
+                     AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                     AND e.source_id = ANY($1) AND e.target_id = ANY($1)) \
+                 OR (e.relationship IN ('step_follows', 'phase_follows') \
+                     AND e.source_id = ANY($2) AND e.target_id = ANY($2))) \
+               /* {EDGE_VISIBILITY:e} */",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, PlanStructureEdgeRow>(&sql)
+            .bind(&ends)
+            .bind(members);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let member = |id: &Uuid| member_of.get(id).copied().flatten();
+        Ok(q.fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .filter_map(|e| {
+                Some(PlanStructureEdgeRow {
+                    source_id: member(&e.source_id)?,
+                    target_id: member(&e.target_id)?,
+                    ..e
+                })
+            })
+            .collect())
+    }
 }
 
 /// The lineage head of each `canonical_name` in `rows`: its highest
@@ -4237,6 +4402,18 @@ pub fn lineage_heads_in(rows: &[HierarchicalWorkflowRow]) -> HashMap<String, (Uu
         }
     }
     heads
+}
+
+/// One edge of [`WorkflowRepository::plan_structure_edges`], between members
+/// of the plan.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PlanStructureEdgeRow {
+    pub source_id: Uuid,
+    pub target_id: Uuid,
+    /// `decomposes_to`, `step_follows` or `phase_follows`.
+    pub relationship: String,
+    /// Out of force. Never true of a `decomposes_to` edge.
+    pub retracted: bool,
 }
 
 /// The `workflows` row of [`WorkflowRepository::frozen_plan`].

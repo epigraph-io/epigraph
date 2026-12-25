@@ -185,7 +185,6 @@ _WRITERS = [
     ("audit_claims_content_hash_agent.py", ["--apply-constraint", "partial"], []),
     ("backfill_intra_source_evidence_discount.py", ["--execute"], []),
     ("backfill_locality_tag.py", ["--execute"], []),
-    ("backfill_source_strength.py", ["--execute"], []),
     ("cluster_claims.py", [], ["--discover-only"]),
     ("evidential_clustering.py", [], None),
     ("label_themes_llm.py", [], ["--dry-run"]),

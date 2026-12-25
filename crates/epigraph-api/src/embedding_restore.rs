@@ -277,19 +277,16 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
         &self,
         claim_id: uuid::Uuid,
     ) -> Result<Option<String>, epigraph_jobs::EmbeddingJobError> {
-        let (mut conn, lease) = self
+        let mut session = self
             .scoped
-            .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+            .maintenance_session(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
             .await
             .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
                 message: format!("no maintenance connection: {e}"),
             })?;
-        let bypass = epigraph_db::visibility::Viewer::system(
-            &lease,
-            epigraph_db::visibility::SystemReason::EmbeddingBackfill,
-        );
+        let (conn, bypass) = session.split();
         // `Ok(None)`: the row is outside `EMBEDDABLE_POPULATION`, or gone.
-        epigraph_db::ClaimRepository::claim_text_for_embedding(&mut *conn, &bypass, claim_id)
+        epigraph_db::ClaimRepository::claim_text_for_embedding(&mut *conn, bypass, claim_id)
             .await
             .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
                 message: format!("text read failed: {e}"),
@@ -300,18 +297,15 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
         &self,
         claim_id: uuid::Uuid,
     ) -> Result<bool, epigraph_jobs::EmbeddingJobError> {
-        let (mut conn, lease) = self
+        let mut session = self
             .scoped
-            .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+            .maintenance_session(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
             .await
             .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
                 message: format!("no maintenance connection: {e}"),
             })?;
-        let bypass = epigraph_db::visibility::Viewer::system(
-            &lease,
-            epigraph_db::visibility::SystemReason::EmbeddingBackfill,
-        );
-        epigraph_db::ClaimRepository::claim_has_embedding(&mut *conn, &bypass, claim_id)
+        let (conn, bypass) = session.split();
+        epigraph_db::ClaimRepository::claim_has_embedding(&mut *conn, bypass, claim_id)
             .await
             .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
                 message: e.to_string(),
@@ -322,20 +316,17 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
         &self,
         claim_id: uuid::Uuid,
     ) -> Result<bool, epigraph_jobs::EmbeddingJobError> {
-        let (mut conn, lease) = self
+        let mut session = self
             .scoped
-            .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+            .maintenance_session(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
             .await
             .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
                 message: format!("no maintenance connection: {e}"),
             })?;
-        let bypass = epigraph_db::visibility::Viewer::system(
-            &lease,
-            epigraph_db::visibility::SystemReason::EmbeddingBackfill,
-        );
+        let (conn, bypass) = session.split();
         // The plan of an `embed: false` workflow (backlog ef753ae9): 375's
         // trigger enqueued its job without reading the opt-out.
-        epigraph_db::ClaimRepository::claim_in_embed_opted_out_plan(&mut *conn, &bypass, claim_id)
+        epigraph_db::ClaimRepository::claim_in_embed_opted_out_plan(&mut *conn, bypass, claim_id)
             .await
             .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
                 message: e.to_string(),
@@ -353,23 +344,20 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
             .await
             .map_err(provider_job_error)?;
 
-        let (mut conn, lease) = self
+        let mut session = self
             .scoped
-            .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+            .maintenance_session(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
             .await
             .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
                 message: format!("no maintenance connection: {e}"),
             })?;
-        let bypass = epigraph_db::visibility::Viewer::system(
-            &lease,
-            epigraph_db::visibility::SystemReason::EmbeddingBackfill,
-        );
+        let (conn, bypass) = session.split();
         // `_and_missing`: a vector written while the provider was being called
         // (the inline embed, a re-embed) is kept, never overwritten (backlog
         // 1b83b2a1). The sibling without that guard re-embeds on purpose.
         let stored = epigraph_db::ClaimRepository::store_embedding_if_unsealed_and_missing(
-            &mut conn,
-            &bypass,
+            conn,
+            bypass,
             claim_id,
             &epigraph_db::pgvector_literal(&vector),
         )
@@ -384,7 +372,7 @@ impl epigraph_jobs::EmbeddingJobService for ClaimEmbeddingJobService {
         // again to tell the others from a refusal nothing explains.
         if !stored {
             let embedded =
-                epigraph_db::ClaimRepository::claim_has_embedding(&mut *conn, &bypass, claim_id)
+                epigraph_db::ClaimRepository::claim_has_embedding(&mut *conn, bypass, claim_id)
                     .await
                     .map_err(|e| epigraph_jobs::EmbeddingJobError::ApiError {
                         message: e.to_string(),
