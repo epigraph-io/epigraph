@@ -1893,6 +1893,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "write_outcome_companion_in",
         &["AgentRepository::get_by_id"],
     ),
+    // no row: the advisory lock of the caller's own companion, whose author is
+    // the viewer's principal.
+    (
+        "workflows.rs",
+        "lock_outcome_companion_in",
+        &["workflow_outcome::lock_outcome_companion"],
+    ),
     // backlog c831df4a: the step routes and the lineage gate hand the caller's
     // viewer to `workflow_authority`, which reads the target row through it
     // (`WorkflowRepository::tenancy_as_viewer`, viewed) before any answer names

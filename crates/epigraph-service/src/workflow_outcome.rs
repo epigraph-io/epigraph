@@ -188,8 +188,31 @@ pub struct OutcomeCompanion {
     pub embedding: Option<String>,
 }
 
+/// Take the dedup lock of the companion a report by `author` will write with
+/// `content` (`ClaimRepository::lock_content_hash_agent`). A report calls it
+/// first in its transaction: a supersession or an ingest holds that lock when it
+/// updates a claim's row, and a report that updated the workflow's row first
+/// would wait for the one while it holds the other (40P01).
+///
+/// # Errors
+/// [`ServiceError::Repository`]: a refusal the caller can retry when a large
+/// ingest by the same author kept the lock.
+pub async fn lock_outcome_companion(
+    conn: &mut sqlx::PgConnection,
+    author: uuid::Uuid,
+    content: &str,
+) -> Result<(), ServiceError> {
+    epigraph_db::ClaimRepository::lock_content_hash_agent(
+        conn,
+        &epigraph_crypto::ContentHasher::hash(content.as_bytes()),
+        author,
+    )
+    .await
+    .map_err(ServiceError::Repository)
+}
+
 /// Write `companion` on `conn`, the report's own transaction (stamped for the
-/// reporter): first the reporter's default declaration, resolved with
+/// reporter, its lock taken by [`lock_outcome_companion`]): first the reporter's default declaration, resolved with
 /// `ClaimRepository::resolve_write_decl` as `submit_claim` resolves an omitted
 /// visibility, refused with [`OUTCOME_COMPANION_VIA_OPERATOR`] when it names
 /// a team the reporter writes only through its operator; then the claim (a plain

@@ -2299,7 +2299,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // caller's authority on the same stamped transaction with its own viewer:
     // `workflow_authority.rs::ReporterAuthority`) and
     // `require_outsider_write_group` (reads `epigraph_writer_group()`, the
-    // session's own write group, no tenant row).
+    // session's own write group, no tenant row). no row: `lock_outcome_companion`
+    // takes the advisory lock of the reporter's own companion.
     (
         "workflow_hierarchical.rs",
         "do_report_hierarchical_outcome_as",
@@ -2307,6 +2308,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "BehavioralExecutionRepository::create_reported",
             "require_outsider_write_group",
             "standing",
+            "workflow_outcome::lock_outcome_companion",
         ],
     ),
     // stamped: `WorkflowRunRepository::find_own` (migration 425's `workflow_runs`,
@@ -2523,7 +2525,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; authority:
     // `foreign_attach::is_foreign_public_claim`. The dispatch probe is
     // `WorkflowRepository::viewer_reads_row` on the caller's `read_as` (backlog 4cbd4192 removed
-    // the no-ScopedPool `WorkflowRepository::exists` fallback on `server.pool`).
+    // the no-ScopedPool `WorkflowRepository::exists` fallback on `server.pool`). no row:
+    // `workflow_outcome::lock_outcome_companion`, as in `do_report_hierarchical_outcome_as`.
     (
         "workflows.rs",
         "report_workflow_outcome",
@@ -2534,6 +2537,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
             "claim_helper::begin_author_stamped_tx",
             "foreign_attach::is_foreign_public_claim",
+            "workflow_outcome::lock_outcome_companion",
         ],
     ),
     // no SQL: `workflow_ingest::embed_created_workflow_claims`,
