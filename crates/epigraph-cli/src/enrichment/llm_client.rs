@@ -9,9 +9,31 @@
 
 pub use epigraph_service::llm::*;
 
+/// A model's `answer` as a `T`. The error gives the answer's size and not its
+/// text, which serde's own message quotes and which can repeat the prompt.
+///
+/// # Errors
+/// The answer does not have `T`'s fields.
+pub fn typed_answer<T: serde::de::DeserializeOwned>(
+    answer: serde_json::Value,
+) -> Result<T, String> {
+    let bytes = answer.to_string().len();
+    serde_json::from_value(answer).map_err(|_| {
+        format!("the answer does not have the expected fields ({bytes} bytes, not shown)")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_of_the_wrong_shape_is_sized_and_not_quoted() {
+        assert_eq!(typed_answer(serde_json::json!([1, 2])), Ok(vec![1, 2]));
+        let err = typed_answer::<Vec<u32>>(serde_json::json!(["quokka"])).unwrap_err();
+        assert!(err.contains("(10 bytes, not shown)"), "{err}");
+        assert!(!err.contains("quokka"), "{err}");
+    }
 
     // Stays here rather than moving with the other tests: it builds the prompt
     // with this crate's decompose prompt builder.

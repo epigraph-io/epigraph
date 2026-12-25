@@ -506,9 +506,9 @@ impl LlmProvider for AnthropicClient {
         }
 
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let said = epigraph_embeddings::refusal::describe(self.name(), response).await;
             return Err(LlmError::RequestFailed {
-                message: format!("API returned HTTP {status}: {body}"),
+                message: format!("HTTP {}: {said}", status.as_u16()),
             });
         }
 
@@ -533,6 +533,13 @@ impl LlmProvider for AnthropicClient {
             });
         }
 
+        // An answer that cannot be used is described, not quoted: a model can
+        // repeat the prompt.
+        let stop_reason = resp_json["stop_reason"]
+            .as_str()
+            .and_then(epigraph_embeddings::refusal::identifier)
+            .unwrap_or("unknown");
+
         // Extract the answer by block type, never by position: a model that
         // thinks without being asked (`DEFAULT_MODEL` always does) may put
         // `thinking` blocks before the `text` block.
@@ -542,8 +549,7 @@ impl LlmProvider for AnthropicClient {
             .and_then(|block| block["text"].as_str())
             .ok_or_else(|| LlmError::MalformedResponse {
                 message: format!(
-                    "No text content in Anthropic response (stop_reason {})",
-                    resp_json["stop_reason"]
+                    "No text content in Anthropic response (stop_reason {stop_reason})"
                 ),
             })?;
 
@@ -552,8 +558,9 @@ impl LlmProvider for AnthropicClient {
 
         serde_json::from_str(&json_str).map_err(|e| LlmError::MalformedResponse {
             message: format!(
-                "Failed to parse JSON from LLM response (stop_reason {}): {e}. Raw text: {json_str}",
-                resp_json["stop_reason"]
+                "Failed to parse JSON from LLM response (stop_reason {stop_reason}): {e}; answer of {} \
+                 bytes not shown",
+                text.len()
             ),
         })
     }
@@ -992,6 +999,53 @@ mod tests {
                 .unwrap()
                 .with_base_url(&server.uri());
             client.complete_json("prompt").await
+        }
+
+        /// The API answers with the prompt it was sent: as an error body, as
+        /// answer text that is not JSON, and as a stop reason. The error names
+        /// what an operator needs and holds none of the prompt.
+        #[tokio::test]
+        async fn an_echoed_prompt_is_in_no_error() {
+            const PROMPT: &str = "quokka prompt 5d1e";
+            let text = |s: &str| serde_json::json!([{"type": "text", "text": s}]);
+            let error = serde_json::json!({"error": {"message": PROMPT}});
+            let length = format!("body of {} bytes not shown", error.to_string().len());
+            for (status, body, wanted) in [
+                (
+                    400,
+                    error,
+                    vec!["HTTP 400", "anthropic", "Bad Request", "req_7f", &length],
+                ),
+                (
+                    200,
+                    messages_response("end_turn", text(PROMPT)),
+                    vec!["end_turn", "answer of 18 bytes not shown"],
+                ),
+                (
+                    200,
+                    messages_response(PROMPT, serde_json::json!([])),
+                    vec!["stop_reason unknown"],
+                ),
+            ] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .insert_header("request-id", "req_7f")
+                            .set_body_json(body),
+                    )
+                    .mount(&server)
+                    .await;
+                let client = AnthropicClient::new("test-key".to_string(), Some("m".to_string()))
+                    .unwrap()
+                    .with_base_url(&server.uri());
+                let err = client.complete_json(PROMPT).await.unwrap_err();
+                let said = format!("{err}\n{err:?}");
+                assert!(!said.contains("quokka"), "{said}");
+                for part in wanted {
+                    assert!(said.contains(part), "{part}: {said}");
+                }
+            }
         }
 
         fn messages_response(stop_reason: &str, content: serde_json::Value) -> serde_json::Value {

@@ -283,12 +283,7 @@ impl JinaProvider {
             }
 
             if !response.status().is_success() {
-                let status = response.status().as_u16();
-                let error_text = response.text().await.unwrap_or_default();
-                return Err(EmbeddingError::ApiError {
-                    message: error_text,
-                    status_code: Some(status),
-                });
+                return Err(crate::refusal::refused("jina", response).await);
             }
 
             let jina_response: JinaResponse = response.json().await?;
