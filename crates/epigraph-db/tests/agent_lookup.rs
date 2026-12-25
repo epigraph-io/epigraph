@@ -2753,7 +2753,10 @@ async fn seed_page(pool: &PgPool, reader: Uuid, quads: usize) -> Vec<Uuid> {
     page
 }
 
-/// Calls of each SQL function so far in the transaction open on `conn`.
+/// The session's calls of each SQL function that the server has not yet moved
+/// to its shared statistics. It moves them between transactions, at most about
+/// once a second, so a count can include earlier transactions: take
+/// [`calls_since`] a count from the same transaction.
 async fn function_calls(conn: &mut sqlx::PgConnection) -> std::collections::BTreeMap<String, i64> {
     sqlx::query_as::<_, (String, i64)>(
         "SELECT funcname::text, sum(calls)::bigint \
@@ -2764,6 +2767,18 @@ async fn function_calls(conn: &mut sqlx::PgConnection) -> std::collections::BTre
     .expect("function calls")
     .into_iter()
     .collect()
+}
+
+/// The calls made on `conn` since `before`, read in the same transaction.
+async fn calls_since(
+    conn: &mut sqlx::PgConnection,
+    before: &std::collections::BTreeMap<String, i64>,
+) -> std::collections::BTreeMap<String, i64> {
+    let mut calls = function_calls(conn).await;
+    for (name, n) in &mut calls {
+        *n -= before.get(name).copied().unwrap_or(0);
+    }
+    calls
 }
 
 /// What a function no budget names may be called in one page read. Below any
@@ -2822,14 +2837,14 @@ async fn a_full_page_of_cards_stays_within_its_call_budget(pool: PgPool) {
     ];
     /// The cards of the pool, and the disclosure of each name the search weighs.
     const FIND: &[(&str, i64)] = &[
-        ("epigraph_agent_disclosure", 800),
-        ("epigraph_agent_disclosure_for", 800),
-        ("epigraph_session_groups", 800),
-        ("epigraph_is_elevated", 800),
-        ("epigraph_is_human_principal", 800),
-        ("epigraph_operator_of_author", 1250),
-        ("epigraph_agents_linked_to_operator", 450),
-        ("epigraph_unnamed_agent_name", 450),
+        ("epigraph_agent_disclosure", 550),
+        ("epigraph_agent_disclosure_for", 550),
+        ("epigraph_session_groups", 550),
+        ("epigraph_is_elevated", 550),
+        ("epigraph_is_human_principal", 550),
+        ("epigraph_operator_of_author", 650),
+        ("epigraph_agents_linked_to_operator", 250),
+        ("epigraph_unnamed_agent_name", 400),
         ("epigraph_human_of", 100),
         ("epigraph_allowlisted_operator", 100),
         ("epigraph_is_human_operator", 100),
@@ -2862,15 +2877,15 @@ async fn a_full_page_of_cards_stays_within_its_call_budget(pool: PgPool) {
     let v = viewer(&pool, reader).await;
     let mut read = scoped.read_as(&v).await.expect("read_as");
 
-    // The counters are the open transaction's, so each read gets its own.
     sqlx::query("BEGIN")
         .execute(&mut *read)
         .await
         .expect("begin");
+    let before = function_calls(&mut read).await;
     let cards = AgentLookupRepository::cards(&mut read, &v, &page[..PAGE])
         .await
         .expect("cards");
-    let calls = function_calls(&mut read).await;
+    let calls = calls_since(&mut read, &before).await;
     sqlx::query("ROLLBACK")
         .execute(&mut *read)
         .await
@@ -2886,11 +2901,12 @@ async fn a_full_page_of_cards_stays_within_its_call_budget(pool: PgPool) {
         .execute(&mut *read)
         .await
         .expect("begin");
+    let before = function_calls(&mut read).await;
     let q = FindAgentQuery::new("page agent", None, None, Some(25)).expect("query");
     let found = AgentLookupRepository::find(&mut read, &v, &q)
         .await
         .expect("find");
-    let calls = function_calls(&mut read).await;
+    let calls = calls_since(&mut read, &before).await;
     sqlx::query("ROLLBACK")
         .execute(&mut *read)
         .await
