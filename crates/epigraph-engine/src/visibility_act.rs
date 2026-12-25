@@ -21,7 +21,7 @@
 //! why a definer takes cache values from its caller). These functions are the
 //! ONE entry point both transports call (MCP `tools::visibility`, REST
 //! `routes::claim_visibility`): the definer, then, for every moved claim,
-//! [`edge_factor::recompute_widened_claim_cached_belief`], whose fold of the
+//! [`crate::edge_factor::recompute_widened_claim_cached_belief`], whose fold of the
 //! cache-owner frame admits only what the moved claim's new audience may
 //! read. The owner is the frame the cache records, kept through the act and
 //! not re-elected. When the owner frame has inputs and none of them is
@@ -45,13 +45,27 @@
 //! (`ClaimRepository::mirror_refolded_cache_into_truth_conn`, which states
 //! the claims it leaves alone). A copy is not told apart from an authored
 //! value: an authored confidence (`memorize`) is replaced by the admissible
-//! fold, which still contains the author's own seed BBA. Workflow, step and
+//! fold, which still contains the author's own seed BBA. (The value a claim
+//! was created with stays in its `claim.created` event; the act does not read
+//! it.) Workflow, step and
 //! procedural claims are written too: `report_workflow_outcome` persists the
 //! same fold copy, and an outcome track kept without a BBA (the REST outcome
 //! route) is derived from reports the new audience may not read. Only a
 //! value at the deprecation marker (0.05) is kept, current or not: it is a
 //! retirement or a step's soft delete written before migration 364 (a 364
 //! `delete_step` writes no truth), not a fold, and carries no input.
+//!
+//! # The claims downstream
+//!
+//! A moved claim's outgoing edges hold BBAs on other claims, derived from the
+//! value its cache had before the act. The act derives them anew from the
+//! refolded value and refolds the claims that hold them, and follows each one
+//! whose cache changed the same way
+//! ([`crate::retraction_cascade::cascade_after_widening`], which says how the
+//! walk ends). A claim downstream that the caller cannot write or read is left
+//! as it was for the maintenance replay to finish, normally within two
+//! minutes; the act's answer does not mention it. All claims the walk may
+//! touch are locked in id order, then their edges, before the act updates any.
 //!
 //! # Scoped beliefs
 //!
@@ -118,32 +132,34 @@
 //!
 //! # What is not refolded here (residuals)
 //!
-//! * A claim with no cache-owner frame is left as `recompute_claim_cached_belief`
-//!   leaves it, unchanged, unless it is a non-procedural compound whose cache
-//!   could have folded an input the new audience may not read: that cache
-//!   (which `update_with_evidence` writes as a fold of the compound's own
-//!   BBAs) is vacated to the explicit vacuous value, and `truth_value`
-//!   follows it to 0.5 (backlog 0d9dfd24,
-//!   `edge_factor::recompute_widened_claim_cached_belief`). It is not refolded:
-//!   no fold writes a compound's cache (its belief is a query
-//!   over its leaves), and the vacate is the one write a compound's cache
-//!   already takes (the retraction cascade's unbacked arm). A template-only
-//!   claim has no combine input, so its cache is no fold of one.
+//! * A cache the act cannot refold (a claim with no cache-owner frame, or one
+//!   whose owner frame holds nothing the new audience may read) is judged
+//!   (`edge_factor::recompute_widened_claim_cached_belief`). It is kept only
+//!   when it equals a fold of what the new audience may read; any other is
+//!   vacated to the explicit vacuous value, and `truth_value` follows it to
+//!   0.5 (backlogs 0d9dfd24, 34ce3bac). That includes a value a propagation
+//!   wrote and one written before caches recorded their frame: nothing stored
+//!   says what fed them. It is not refolded: a compound's belief is a query
+//!   over its leaves.
 //! * A claim whose owner frame has only inadmissible rows while ANOTHER frame
 //!   still has an admissible one is vacated, not refolded from that other
 //!   frame: the act keeps the recorded owner
 //!   (`MassFunctionRepository::cache_owner_frame_keeping_recorded`). The
 //!   claim's next ordinary recompute hands the cache to that other frame
 //!   (the admissible-first owner rule, backlog 8d720490 (1)).
-//! * `claims.truth_value` follows the refold only where the cache was
-//!   written. A claim the refold leaves unchanged (the first item) keeps its
-//!   `truth_value`: a value no fold of a combine input wrote (authored, or a
-//!   template-only claim's), or a compound copy whose cache was written before
-//!   every inadmissible input was first stored, so it cannot carry one. A
-//!   value some other writer put there without writing the cache (a
-//!   propagation, `batch_update_truth_values`, which folds neighbours'
-//!   influence in whatever the cache holds) is not told apart and is kept. A
+//! * `claims.truth_value` follows the cache where the act wrote it, or found it
+//!   to be a fold of what the new audience may read, an ingest template's
+//!   included. An authored value is replaced there too: the claim's row does
+//!   not tell it from a copy of an input since deleted, or out of the caller's
+//!   sight. The value a claim was created with is in its `claim.created`
+//!   event, so one replaced here can be recovered where that event exists. A
+//!   claim with no cache keeps its `truth_value`: there is no value to take. A
 //!   claim at the deprecation marker keeps it (see "`truth_value`").
+//! * Downstream of a moved claim, until the maintenance replay has run: a claim
+//!   the caller could not repair serves its earlier value, and a claim's stored
+//!   scoped rows and divergence records are those of its earlier inputs. A
+//!   downstream claim's `truth_value` is left as it was, as every edge write
+//!   leaves it.
 //! * Claims moved by 206 before this ran keep the value folded then. Claims
 //!   moved before the Beta-track rebuild existed keep the track they carried
 //!   (see "The Beta track") until an operator runs the one-off
@@ -266,7 +282,7 @@ use epigraph_db::{
 pub use epigraph_db::{NarrowOutcome, NarrowTo};
 use uuid::Uuid;
 
-use crate::edge_factor;
+use crate::retraction_cascade::{self, Downstream, WideningWalk};
 use crate::scoped_belief::{self, ScopeKey};
 
 /// Why [`publicize_claims`] or [`share_claims_with_team`] did not complete.
@@ -315,6 +331,7 @@ pub async fn publicize_claims(
     reason: &str,
 ) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
     let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
+    let reach = reach_of(&mut *conn, viewer, claim_ids).await?;
     let outcomes = ClaimRepository::publicize_conn(&mut *conn, claim_ids, reason).await?;
     refold_moved(
         &mut *conn,
@@ -323,6 +340,7 @@ pub async fn publicize_claims(
         &outcomes,
         "publicized",
         &scoped,
+        &reach,
     )
     .await?;
     Ok(outcomes)
@@ -355,6 +373,7 @@ pub async fn share_claims_with_team(
         claim_ids.to_vec()
     };
     let scoped = scoped_keys(&mut *conn, viewer, &taken).await?;
+    let reach = reach_of(&mut *conn, viewer, &taken).await?;
     let outcomes =
         ClaimRepository::share_with_team_conn(&mut *conn, claim_ids, group_id, reason, hull)
             .await?;
@@ -365,6 +384,7 @@ pub async fn share_claims_with_team(
         &outcomes,
         "shared",
         &scoped,
+        &reach,
     )
     .await?;
     Ok(outcomes)
@@ -446,9 +466,27 @@ async fn scoped_keys(
     Ok(keys)
 }
 
+/// Lock the claims the act may write, and their edges, before its definer
+/// updates any ([`retraction_cascade::lock_downstream`]). An act over
+/// [`MAX_ACT_CLAIMS`] is refused by the definer, so nothing is locked for it.
+async fn reach_of(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+) -> Result<Downstream, VisibilityActError> {
+    if claim_ids.len() > MAX_ACT_CLAIMS {
+        return Ok(Downstream::default());
+    }
+    Ok(
+        retraction_cascade::lock_downstream(&mut *conn, viewer, claim_ids, WideningWalk::Act)
+            .await?,
+    )
+}
+
 /// Refold the cached belief of every claim the act reported `moved_outcome`
-/// for, refusing first if the session cannot write one of them, then write
-/// its scoped rows afresh at the keys it had before the act (`scoped`).
+/// for, refusing first if the session cannot write one of them, and the claims
+/// downstream of them (`reach`), then write each moved claim's scoped rows
+/// afresh at the keys it had before the act (`scoped`).
 async fn refold_moved(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -456,6 +494,7 @@ async fn refold_moved(
     outcomes: &[VisibilityActOutcome],
     moved_outcome: &str,
     scoped: &HashMap<Uuid, Vec<ScopeKey>>,
+    reach: &Downstream,
 ) -> Result<(), VisibilityActError> {
     let moved: Vec<Uuid> = outcomes
         .iter()
@@ -482,11 +521,22 @@ async fn refold_moved(
         }
         .into());
     }
+    let widened = retraction_cascade::cascade_after_widening(
+        &mut *conn,
+        viewer,
+        &moved,
+        reach,
+        WideningWalk::Act,
+    )
+    .await
+    .map_err(refold_error)?;
+    tracing::debug!(
+        refolded = widened.report.recomputed.len(),
+        left = widened.report.errors.len(),
+        "{act}: claims downstream refolded"
+    );
     for claim_id in moved {
-        let written =
-            edge_factor::recompute_widened_claim_cached_belief(&mut *conn, viewer, claim_id)
-                .await
-                .map_err(refold_error)?;
+        let admissible = widened.refolded.get(&claim_id).copied().unwrap_or(false);
         // The Beta track, rebuilt from the evidence the new audience may read
         // (see the module doc, "The Beta track"). For every moved claim, with
         // or without a cache-owner frame: the track is served either way.
@@ -496,8 +546,8 @@ async fn refold_moved(
         tracing::debug!(%claim_id, ?track, "{act}: Beta track rebuilt");
         // `truth_value` may be a copy of the cache as folded for the OLD
         // audience (see the module doc, "truth_value"): replace it with the
-        // refolded value, which is admissible by construction.
-        if written {
+        // cached value, which is a fold of what the new audience may read.
+        if admissible {
             ClaimRepository::mirror_refolded_cache_into_truth_conn(&mut *conn, viewer, claim_id)
                 .await?;
         }

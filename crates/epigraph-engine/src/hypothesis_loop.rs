@@ -828,6 +828,10 @@ pub async fn analyze(
         .await
         .map_err(reading("Failed to read the hypothesis's status"))?;
     let frame_id = frame_named(&mut *conn, viewer, frame_name).await?;
+    // Before the store, as every BBA writer that refolds takes it.
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, hypothesis_id)
+        .await
+        .map_err(writing("Failed to lock the hypothesis"))?;
     MassFunctionRepository::store_in_slot(
         &mut *conn,
         hypothesis_id,
