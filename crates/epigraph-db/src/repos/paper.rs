@@ -477,6 +477,31 @@ impl PaperRepository {
         Ok((rows, total))
     }
 
+    /// The registered paper `id` as `viewer` reads it, by the predicate of
+    /// [`Self::list_visible`]; `None` when no paper has this id and when the
+    /// viewer cannot read the one that does. A row merged into another copy of
+    /// its document is still returned ([`Self::resolve_merged_conn`] names the
+    /// survivor).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the query fails.
+    pub async fn get_visible(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<Option<RegisteredPaper>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT id, doi, title, journal, created_at FROM papers \
+             WHERE id = $1 \
+               AND ($2::bool OR visibility = 'public' OR owner_group_id = ANY($3::uuid[]))",
+        )
+        .bind(id)
+        .bind(viewer.bypass_bind())
+        .bind(viewer.group_bind().unwrap_or(&[]))
+        .fetch_optional(conn)
+        .await?)
+    }
+
     /// [`Self::list_visible`], only the rows of the document `raw` names under
     /// any spelling of its key ([`document_key_spellings`]): the canonical
     /// spelling first, and a case-variant legacy key only when no exact

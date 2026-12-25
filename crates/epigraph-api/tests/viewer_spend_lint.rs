@@ -259,6 +259,11 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     (
         "edges.rs",
+        "get_edge",
+        &["AgentDisclosureRepository::redact_authored_edges"],
+    ),
+    (
+        "edges.rs",
         "list_edges",
         &["AgentDisclosureRepository::redact_authored_edges"],
     ),
@@ -979,6 +984,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "create_experiment",
         &["hypothesis_loop::create_experiment"],
     ),
+    // gated: `hypothesis_target_of` reads the experiment's hypothesis through
+    // the viewer first, on the same stamped connection, whose row policy also
+    // filters the row (migration 426).
+    (
+        "experiment_loop.rs",
+        "get_experiment",
+        &["ExperimentRepository::get"],
+    ),
     // gated (`require_hypothesis`, read access), then read under the
     // row policy: since migration 426 experiments carry their hypothesis's
     // tenancy, and the hypothesis they list under was read through the viewer
@@ -1174,6 +1187,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PaperRepository::get_or_create",
             "PaperRepository::registered_row",
         ],
+    ),
+    // stamped: `epigraph_paper_merged_into` (migration 406) names a survivor
+    // only to a session that may read both rows, and the paper itself was read
+    // through the viewer first.
+    (
+        "papers.rs",
+        "get_paper",
+        &["PaperRepository::resolve_merged_conn"],
     ),
     // write, on a transaction stamped with the caller's viewer, who owns the
     // perspective.

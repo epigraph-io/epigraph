@@ -6,6 +6,7 @@
 //! - POST /api/v1/experiments/:eid/results/:rid/measurements — Add more measurements
 //! - POST /api/v1/experiments/:eid/results/:rid/analyze — Trigger analysis
 //! - GET  /api/v1/experiments?hypothesis_id= — List experiments for a hypothesis
+//! - GET  /api/v1/experiments/:id — One experiment
 //!
 //! Every route gates on the HYPOTHESIS claim through the caller's viewer
 //! (operator ruling R-51): reads need it readable, writes need it writable,
@@ -650,6 +651,48 @@ pub async fn list_experiments(
         .collect();
 
     Ok(Json(serde_json::json!({ "experiments": results })))
+}
+
+/// GET /api/v1/experiments/:id — One experiment, with its protocol.
+///
+/// # Errors
+/// 404 when no experiment has this id or the caller cannot read its
+/// hypothesis, the same answer for both.
+#[cfg(feature = "db")]
+pub async fn get_experiment(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    Path(experiment_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use epigraph_db::ExperimentRepository;
+    let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_experiment").await?;
+    // The hypothesis decides, read through the viewer; then the row itself.
+    let readable =
+        ExperimentRepository::hypothesis_target_of(&mut *read, &viewer, experiment_id, None)
+            .await?
+            .is_some();
+    let row = if readable {
+        ExperimentRepository::get(&mut *read, experiment_id).await?
+    } else {
+        None
+    };
+    crate::routes::finish_scoped_read(read, "get_experiment").await?;
+    let exp = row.ok_or_else(|| ApiError::NotFound {
+        entity: "experiment".to_string(),
+        id: experiment_id.to_string(),
+    })?;
+    Ok(Json(serde_json::json!({
+        "id": exp.id,
+        "hypothesis_id": exp.hypothesis_id,
+        "created_by": exp.created_by,
+        "status": exp.status,
+        "method_ids": exp.method_ids,
+        "protocol": exp.protocol,
+        "protocol_source": exp.protocol_source,
+        "started_at": exp.started_at,
+        "completed_at": exp.completed_at,
+        "created_at": exp.created_at,
+    })))
 }
 
 #[cfg(feature = "db")]

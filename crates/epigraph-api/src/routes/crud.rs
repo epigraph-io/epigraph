@@ -5,6 +5,7 @@
 //! - `PUT /api/v1/evidence/:id` — Update evidence (raw_content backfill)
 //! - `POST /api/v1/reasoning-traces` — Create reasoning trace
 //! - `POST /api/v1/analyses` — Create analysis record
+//! - `GET /api/v1/analyses/:id` — One analysis
 //! - `POST /api/v1/clusters` — Upsert cluster assignment
 //! - `POST /api/v1/frames/:id/assign-claim` — Assign claim to frame
 //!
@@ -1046,6 +1047,47 @@ pub async fn create_analysis(
     Err(ApiError::ServiceUnavailable {
         service: "Analysis creation requires database".to_string(),
     })
+}
+
+/// An analysis read by id.
+#[cfg(feature = "db")]
+#[derive(Debug, Serialize)]
+pub struct AnalysisDetailResponse {
+    /// The analysis, with the inputs the caller can see.
+    #[serde(flatten)]
+    pub analysis: epigraph_db::AnalysisRecord,
+    /// The claims it concludes on that the caller can see.
+    pub claim_ids: Vec<Uuid>,
+}
+
+/// One analysis by id.
+///
+/// GET /api/v1/analyses/:id
+///
+/// # Errors
+/// 404 when no analysis has this id or the caller cannot read it, the same
+/// answer for both.
+#[cfg(feature = "db")]
+pub async fn get_analysis(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    Path(analysis_id): Path<Uuid>,
+) -> Result<Json<AnalysisDetailResponse>, ApiError> {
+    use epigraph_db::AnalysisRepository;
+    let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_analysis").await?;
+    let analysis = AnalysisRepository::get_visible(&mut *read, &viewer, analysis_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound {
+            entity: "analysis".to_string(),
+            id: analysis_id.to_string(),
+        })?;
+    let claims =
+        AnalysisRepository::get_claims_for_analysis(&mut *read, &viewer, analysis_id).await?;
+    crate::routes::finish_scoped_read(read, "get_analysis").await?;
+    Ok(Json(AnalysisDetailResponse {
+        analysis,
+        claim_ids: claims.into_iter().map(|c| c.id).collect(),
+    }))
 }
 
 // =============================================================================

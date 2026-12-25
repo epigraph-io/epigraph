@@ -3093,6 +3093,53 @@ impl EdgeRepository {
         Ok(q.fetch_one(executor).await?)
     }
 
+    /// The edge `id` as `viewer` reads it, retired or in force; `None` when no
+    /// edge has this id and when the viewer cannot read the one that does. The
+    /// predicate is [`Self::visible_to`]'s.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn get_visible<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<Option<EdgeRow>, DbError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: Uuid,
+            source_id: Uuid,
+            source_type: String,
+            target_id: Uuid,
+            target_type: String,
+            relationship: String,
+            properties: serde_json::Value,
+            valid_from: Option<chrono::DateTime<chrono::Utc>>,
+            valid_to: Option<chrono::DateTime<chrono::Utc>>,
+        }
+        let sql = viewer.splice(
+            "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
+                    e.relationship, e.properties, e.valid_from, e.valid_to \
+             FROM edges e WHERE e.id = $1 /* {EDGE_VISIBILITY:e} */",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, Row>(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?.map(|row| EdgeRow {
+            id: row.id,
+            source_id: row.source_id,
+            source_type: row.source_type,
+            target_id: row.target_id,
+            target_type: row.target_type,
+            relationship: row.relationship,
+            properties: row.properties,
+            valid_from: row.valid_from,
+            valid_to: row.valid_to,
+        }))
+    }
+
     /// The claim-to-claim edges `viewer` can read, as
     /// `(source_id, target_id, relationship, properties)`: the edge set
     /// `POST /api/v1/reasoning/analyze` reasons over when its caller supplies
