@@ -1958,9 +1958,9 @@ const DEFINER_FUNCTIONS: &[&str] = &[
     "epigraph_node_tenancy",
     // Last redefined by migration 120 (writer-owned edges: CREATE OR REPLACE,
     // re-owned in its section 9). Kept HERE, unconditional, rather than moved
-    // to `DEFERRED_DEFINER_FUNCTIONS` at 120: both exist since 070, and the
-    // deferred register is presence-gated, so moving them would turn "a
-    // missing 070 body is a finding" into "skipped".
+    // to `DEFERRED_DEFINER_FUNCTIONS` at 120: both exist since 070, and an
+    // absent deferred entry is skipped where its migration is not recorded, so
+    // moving them would turn "a missing 070 body is a finding" into "skipped".
     "epigraph_edges_tenancy",
     "epigraph_inherit_tenancy_stmt",
     // Last redefined by migration 219 (168's body, itself 122's set-based

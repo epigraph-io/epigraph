@@ -2880,8 +2880,9 @@ MCP server:
 * `epigraph-mcp`: the HTTP listener reads its signer's binding through a 122
   function at startup and on every tool call, and fails closed without it: it
   refuses to start, and it refuses every call.
-* `epigraph-tenancy-backfill`: `verify` inventories 122's definers. Its
-  deferred list is presence-gated, so an older build is the safe one.
+* `epigraph-tenancy-backfill`: `verify` inventories 122's definers and
+  fails for each one that is absent while `_sqlx_migrations` still records 122.
+  A build older than 122 does not list them, so it is the safe one.
 * `epigraph-operator`: its binding verbs call 122's definers.
 
 Then drop the trigger and the functions. If migration 123 is applied, undo it
