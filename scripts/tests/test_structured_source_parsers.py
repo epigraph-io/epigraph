@@ -216,7 +216,7 @@ class TestEquationsTex(unittest.TestCase):
         intro, method = (s["paragraphs"][0]["text"] for s in doc["sections"])
         self.assertIn("given by $E=mc^2$ where", intro, "alttext wins over the presentation tree")
         self.assertIn("photon is $p=(E)/(c)$ in natural form", intro, "mfrac linearised")
-        self.assertIn("such as [equation] has no linear form", method, "unknown <mtable>")
+        self.assertIn("such as [equation] has no linear form", method, "unknown <menclose>")
         body = _paragraph_text(doc)
         self.assertNotIn("nav junk", body)
         self.assertNotIn("$x$", body, "<math> inside <footer> stays skipped")
@@ -236,7 +236,7 @@ class TestEquationsTex(unittest.TestCase):
         self.assertIn("charges is $F=(kq_{1}q_{2})/(r^{2})$, where", p1, "msub/msup/mfrac")
         self.assertIn("gives $r=sqrt(kq^{2}/F)$ in standard", p2, "msqrt")
         self.assertIn(r"as $k = \frac{1}{4\pi\varepsilon_0}$ in vacuum", p3, "TeX annotation")
-        self.assertIn("such as [equation] when", p4, "unknown <mtable> -> placeholder")
+        self.assertIn("such as [equation] when", p4, "unknown <menclose> -> placeholder")
         self.assertIn("the sum $F_{net}$ of all", p5, "list items get the mode")
         self.assertEqual(table, "Table: Charge of the electron $q_{e}$ — electron | $-1.6$")
         self.assertTrue(definition.endswith("with magnitude $(kqQ)/(r^{2})$"), "glossary")
@@ -405,10 +405,37 @@ class TestRenderMath(unittest.TestCase):
             "$a+b$",
         )
 
+    def test_the_shapes_textbook_mathml_uses(self):
+        x, y, two = "<mi>x</mi>", "<mi>y</mi>", "<mn>2</mn>"
+        for xml, tex in (
+            (f"<mover>{x}<mo>\u00af</mo></mover>", r"\bar{x}"),
+            (f"<mover><mrow>{x}{y}</mrow><mo>\u00af</mo></mover>", r"\overline{xy}"),
+            (f"<mover>{x}<mo>\u2192</mo></mover>", r"\vec{x}"),
+            (f"<mover>{x}<mo>^</mo></mover>", r"\hat{x}"),
+            (f"<mover>{x}{two}</mover>", r"\overset{2}{x}"),
+            (f"<munder><mo>\u2211</mo>{x}</munder>{y}", "\u2211_{x}y"),
+            (f"<munder>{x}{two}</munder>", r"\underset{2}{x}"),
+            (f"<munder>{x}<mo>_</mo></munder>", r"\underline{x}"),
+            (f"<munderover><mo>\u2211</mo>{x}{two}</munderover>", "\u2211_{x}^{2}"),
+            (f"<munderover>{y}{x}{two}</munderover>", r"\overset{2}{\underset{x}{y}}"),
+            (f"<mfenced>{x}{y}</mfenced>", "(x,y)"),
+            (f'<mfenced open="{{" close="}}" separators="|;">{x}{y}{two}{x}</mfenced>', "{x|y;2;x}"),
+            (f"<mmultiscripts>{x}{two}<none/><mprescripts/><none/>{y}</mmultiscripts>", "{}^{y}x_{2}"),
+            (f"<mroot>{x}{two}</mroot>", r"\sqrt[2]{x}"),
+            (f"<mtext>a</mtext><mspace/>{x}", "a x"),
+            (f"<mn>$5.00</mn><mo>+</mo>{x}", r"\$5.00+x"),
+            (f"<mtable><mtr><mtd>{x}</mtd><mtd>{y}</mtd></mtr><mtr><mtd>{two}</mtd></mtr></mtable>",
+             r"\begin{matrix} x & y \\ 2 \end{matrix}"),
+        ):
+            with self.subTest(xml=xml):
+                self.assertEqual(self._render(f"<math>{xml}</math>"), f"${tex}$")
+
     def test_unlinearisable_trees_fall_back_to_the_placeholder(self):
         for xml in (
             "<math><msup><mi>x</mi></msup></math>",  # wrong arity
-            "<math><mi>x</mi><mover><mi>x</mi><mo>^</mo></mover></math>",  # unknown element
+            "<math><mi>x</mi><menclose><mi>x</mi></menclose></math>",  # unknown element
+            "<math><mtable><mi>x</mi></mtable></math>",  # not rows
+            "<math><mtable><mtr><mtd/></mtr></mtable></math>",  # an empty table
             "<math></math>",  # nothing to render
         ):
             with self.subTest(xml=xml):
