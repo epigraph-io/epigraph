@@ -70,7 +70,7 @@ struct Cli {
     apply: bool,
 
     /// Cosine distance below which two claims pair (default 0.10).
-    #[arg(long)]
+    #[arg(long, value_parser = epigraph_cli::float_args::finite)]
     similarity_threshold: Option<f64>,
 
     /// Page size (default 500, at most 2000).

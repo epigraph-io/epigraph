@@ -169,8 +169,8 @@ fn parse_f64(argv: &[String], i: usize, name: &str) -> Result<f64, String> {
     let v = argv
         .get(i)
         .ok_or_else(|| format!("{name} requires a value"))?;
-    v.parse::<f64>()
-        .map_err(|_| format!("{name} expects a float, got: {v}"))
+    epigraph_cli::float_args::finite(v)
+        .map_err(|_| format!("{name} expects a finite number, got: {v}"))
 }
 fn parse_u32(argv: &[String], i: usize, name: &str) -> Result<u32, String> {
     let v = argv
