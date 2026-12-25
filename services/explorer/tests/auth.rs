@@ -1491,6 +1491,53 @@ async fn logout_does_not_wait_for_a_slow_revocation() {
     );
 }
 
+/// The process is told to stop while a sign-out's revocation is under way: it
+/// revokes both tokens before it is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_a_slow_revocation_still_revokes_both_tokens() {
+    let app = spawn_with(&[(ENV_UPSTREAM_TIMEOUT_MS, "30000")], Router::new()).await;
+    let slow = ResponseTemplate::new(200).set_delay(StdDuration::from_secs(3));
+    mount_revoke(&app, slow).await;
+    let hour = Utc::now() + Duration::hours(1);
+    let sid = app.state.sessions.create("a1".into(), "r1".into(), hour);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    // Its own runtime, dropped when `serve` returns, as the process's is.
+    let state = app.state.clone();
+    let server = std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serving = tokio::spawn(explorer_app::serve(listener, state, async move {
+                let _ = stopped.await;
+            }));
+            let logout = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap()
+                .post(format!("http://{addr}/explorer/auth/logout"))
+                .header("origin", ORIGIN)
+                .header("cookie", TestApp::cookie(&sid));
+            let res = logout.send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            serving.await.unwrap().unwrap();
+        });
+    });
+    assert_eq!(
+        revoked_until(&app, 1).await.len(),
+        1,
+        "the first is under way"
+    );
+    stop.send(()).unwrap();
+    tokio::task::spawn_blocking(move || server.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        revoked(&app).await,
+        pairs(&[("r1", "refresh_token"), ("a1", "access_token")])
+    );
+}
+
 /// The bodies `/oauth/revoke` received, as `(token, hint)`, in order.
 async fn revoked(app: &TestApp) -> Vec<(String, String)> {
     let requests = app.upstream.received_requests().await.unwrap();

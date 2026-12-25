@@ -58,7 +58,7 @@ pub mod oauth;
 pub mod refresh;
 pub mod session;
 
-pub use end::{end_session, settle_sessions};
+pub use end::{end_session, settle_revocations, settle_sessions};
 pub use extract::{resolve_auth, Caller, PageCtx, RequestAuth, SignedIn, PRODUCT_NAME};
 pub use refresh::{refresh_session, RefreshError};
 pub use session::{

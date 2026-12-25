@@ -822,7 +822,9 @@ Then sign in through the browser and open a claim.
   answered after at most 2 s, and the revocation goes on without it. Every
   other way a session ends (a refused refresh, a second 401, the 30-day limit,
   a sign-in that replaces it, an embed handoff code nobody redeemed) revokes
-  the same tokens. A restart forgets the tokens still waiting.
+  the same tokens. A stopping process tries those still waiting once more, for
+  up to 12 s after the signal (the unit's `TimeoutStopSec` is 15), and forgets
+  the rest.
 - **Headers.** Every response carries:
 
   ```

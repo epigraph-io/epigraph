@@ -1,5 +1,7 @@
 //! Router assembly, `/health`, and background housekeeping.
 
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Request};
@@ -7,6 +9,7 @@ use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
+use tokio::time::Instant;
 use tower::{service_fn, ServiceExt};
 use tower_http::trace::TraceLayer;
 
@@ -52,6 +55,9 @@ pub const SESSION_MAX_AGE: chrono::Duration = chrono::Duration::days(30);
 /// A popup session older than its handoff code can be is no longer redeemable.
 const UNREDEEMED_MAX_AGE: chrono::Duration =
     chrono::Duration::seconds(auth::flow::HANDOFF_TTL.as_secs() as i64);
+/// How long after the shutdown signal [`serve`] may still be revoking tokens.
+/// Below the service unit's `TimeoutStopSec`, after which the process is killed.
+const STOP_WITHIN: Duration = Duration::from_secs(12);
 /// Global bound on the per-viewer response cache, enforced by housekeeping.
 pub const RESPONSE_CACHE_MAX_ENTRIES: usize = 10_000;
 
@@ -210,6 +216,31 @@ fn top_level_segments() -> Vec<String> {
     segments
 }
 
+/// Serve the app until `shutdown` resolves and the requests in flight are
+/// answered, then revoke the tokens of the sessions that have ended, for up to
+/// [`STOP_WITHIN`] after the signal. A sign-out does not wait for its
+/// revocation, and nothing can repeat one after the process is gone.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let signalled = Arc::new(OnceLock::new());
+    let signal = Arc::clone(&signalled);
+    axum::serve(listener, build_app(state.clone()))
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            let _ = signal.set(Instant::now());
+        })
+        .await?;
+    let deadline = *signalled.get_or_init(Instant::now) + STOP_WITHIN;
+    let settled = tokio::time::timeout_at(deadline, auth::settle_revocations(&state)).await;
+    if settled.is_err() {
+        tracing::warn!("stopping before every ended session's tokens were revoked");
+    }
+    Ok(())
+}
+
 /// Once a minute: end sessions past [`SESSION_MAX_AGE`] and popup sessions
 /// whose handoff code expired unredeemed, purge expired pending logins, handoff codes and cache entries, and settle the sessions that need
 /// an answer from upstream (`auth::settle_sessions`). The last runs beside
@@ -257,6 +288,39 @@ async fn purge_every_minute(state: &AppState) {
 mod tests {
     use super::*;
     use crate::config::{Config, ENV_API_URL, ENV_PUBLIC_BASE_URL};
+
+    /// An API that never answers does not hold the stop past [`STOP_WITHIN`],
+    /// and the service unit allows that long.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_does_not_wait_for_an_api_that_never_answers() {
+        // Accepts connections and never reads them.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", silent.local_addr().unwrap());
+        let env = std::collections::HashMap::from([
+            (ENV_PUBLIC_BASE_URL, "https://explorer.example.com"),
+            (ENV_API_URL, api.as_str()),
+        ]);
+        let config = Config::from_lookup(|k| env.get(k).map(|v| (*v).to_string())).unwrap();
+        let state = AppState::new(config).unwrap();
+        let hour = chrono::Utc::now() + chrono::Duration::hours(1);
+        let id = state.sessions.create("a".into(), "r".into(), hour);
+        assert!(state.sessions.end(&id));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let started = Instant::now();
+        serve(listener, state, std::future::ready(()))
+            .await
+            .unwrap();
+        // The two revocations would take 16 s, at 8 s each.
+        let took = started.elapsed();
+        assert!(took >= STOP_WITHIN, "it does try: {took:?}");
+        assert!(took < STOP_WITHIN + Duration::from_secs(1), "{took:?}");
+
+        let unit = include_str!("../epigraph-explorer.service.example");
+        let stop = unit.lines().find_map(|l| l.strip_prefix("TimeoutStopSec="));
+        let stop = Duration::from_secs(stop.unwrap().parse().unwrap());
+        assert!(STOP_WITHIN + Duration::from_secs(2) <= stop, "{stop:?}");
+    }
 
     /// Housekeeping ends a popup session once its handoff code has expired
     /// unredeemed, and no other session of that age.

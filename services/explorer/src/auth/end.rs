@@ -97,6 +97,12 @@ pub async fn settle_sessions(state: &AppState) {
             settle_refresh(state, &id).await;
         })
         .await;
+    settle_revocations(state).await;
+}
+
+/// Revoke the tokens of every session that has ended, waiting for a
+/// revocation already under way (it holds the session's lock).
+pub async fn settle_revocations(state: &AppState) {
     futures::stream::iter(state.sessions.awaiting_revocation())
         .for_each_concurrent(HOUSEKEEPING_CONCURRENCY, |id| async move {
             revoke_ended(state, &id).await;
