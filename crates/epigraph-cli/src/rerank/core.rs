@@ -1002,10 +1002,7 @@ async fn ask_as_given(
     }
     let usable = match answer {
         Ok(json) => Ok(interpret_batch_response(pairs, &json).verdicts.len()),
-        Err(e) => {
-            eprintln!("  ERROR asking the control question: {e}");
-            Err(why_no_answer(&e))
-        }
+        Err(e) => Err(report_no_answer("a check question", pairs, &e)),
     };
     (usable, calls)
 }
@@ -1016,6 +1013,34 @@ fn why_no_answer(e: &LlmError) -> DiscardReason {
         LlmError::MalformedResponse { .. } => DiscardReason::AnswerUnreadable,
         _ => DiscardReason::BatchCallFailed,
     }
+}
+
+/// Log that a call about `pairs` got no answer, and return why.
+///
+/// The line gives the kind of failure, the length of its message and the claim
+/// ids. The message itself is left out: it may hold the model's reply, which may
+/// quote the claims.
+fn report_no_answer(asked: &str, pairs: &[CandidatePair], e: &LlmError) -> DiscardReason {
+    let kind = match e {
+        LlmError::NotAvailable(_) => "no provider",
+        LlmError::RequestFailed { .. } => "request failed",
+        LlmError::MalformedResponse { .. } => "malformed response",
+        LlmError::RateLimited { .. } => "rate limited",
+        LlmError::MissingApiKey { .. } => "no API key",
+        LlmError::Refusal { .. } => "refusal",
+    };
+    let reason = why_no_answer(e);
+    let ids: Vec<String> = pairs
+        .iter()
+        .map(|p| format!("{}/{}", p.source_id, p.target_id))
+        .collect();
+    eprintln!(
+        "  ERROR asking the model {asked}: {} ({kind}, message of {} bytes not shown); pairs: {}",
+        reason.as_str(),
+        e.to_string().len(),
+        ids.join(" ")
+    );
+    reason
 }
 
 /// Ask the model about [`control_pairs`]. Returns whether both got a usable
@@ -1095,8 +1120,8 @@ async fn ask(
                 may_wait = false;
             }
             Err(e) => {
-                eprintln!("  ERROR calling LLM: {e}");
-                return (pairs, Err(why_no_answer(&e)));
+                let reason = report_no_answer("a batch", &pairs, &e);
+                return (pairs, Err(reason));
             }
         }
     }

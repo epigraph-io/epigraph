@@ -30,6 +30,8 @@ use viewer_fixture as fixture;
 enum Fault {
     Refused,
     NotJson,
+    /// No reply: the request fails.
+    CallFails,
     /// An empty list.
     Nothing,
     /// The list inside an object.
@@ -46,12 +48,15 @@ enum Fault {
     ProseAboutOdd,
 }
 
+/// Stands for text of the model's reply in the message of a provider's error.
+const QUOTED: &str = "quoted-from-the-reply";
+
 impl Fault {
     /// The reply to `prompt`.
     fn reply(self, prompt: &str) -> Result<serde_json::Value, LlmError> {
         let prose = || {
             Err(LlmError::MalformedResponse {
-                message: "prose".into(),
+                message: format!("not JSON: {QUOTED}"),
             })
         };
         let entry = |index: usize| {
@@ -66,7 +71,12 @@ impl Fault {
         match self {
             Self::Refused => {
                 return Err(LlmError::Refusal {
-                    message: "declined".into(),
+                    message: format!("declined: {QUOTED}"),
+                })
+            }
+            Self::CallFails => {
+                return Err(LlmError::RequestFailed {
+                    message: format!("HTTP 500: {QUOTED}"),
                 })
             }
             Self::NotJson => return prose(),
@@ -634,6 +644,78 @@ async fn a_pair_answered_in_prose_is_settled(pool: PgPool) {
     let report = outcome.expect("nothing is left to ask");
     assert_eq!((report.verdicts_reused, report.declined_before), (2, 1));
     assert_eq!((model.prompts().len(), due), (calls, 0));
+}
+
+/// Runs against models that reply with an error, for their output. What they
+/// store does not hold the text of the error.
+async fn runs_with_model_errors(pool: &PgPool) {
+    let seeds = matched_claims(pool, &["first", "odd", "third"]).await;
+    println!("odd claim: {}", seeds[1]);
+    let c = corpus(pool).await;
+    table_of(pool, &[c.open]).await;
+    println!("open claim: {}", c.open.0);
+    for fault in [Fault::NotJson, Fault::Refused, Fault::CallFails] {
+        let model = answering(fault);
+        let summary = rerank_candidates_table(pool, "scope_pairs", &model.config()).await;
+        println!("{fault:?}: {summary:?}");
+        let (outcome, _) = sweep_with(pool, &model, &seeds).await;
+        println!("{fault:?}: {outcome:?}");
+    }
+    let (outcome, _) = sweep_with(pool, &answering(Fault::ProseAboutOdd), &seeds).await;
+    println!("{:?}", outcome.expect("the others have verdicts"));
+
+    let rows: Vec<String> = sqlx::query_scalar("SELECT m::text FROM match_candidates m")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3, "two verdicts and a note: {rows:?}");
+    assert!(!rows.concat().contains(QUOTED), "{rows:?}");
+}
+
+/// A provider's error may quote the model's reply. The output of a run names
+/// the kind of failure and the claims, and leaves the message out.
+///
+/// The test starts itself again to read the output. The second process makes and
+/// drops the test's database, so this one leaves it first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_text_of_a_model_error_is_not_printed(pool: PgPool) {
+    const INNER: &str = "RERANK_SCOPE_PRINTS_MODEL_ERRORS";
+    if std::env::var_os(INNER).is_some() {
+        return runs_with_model_errors(&pool).await;
+    }
+    pool.close().await;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "the_text_of_a_model_error_is_not_printed"])
+        .arg("--nocapture")
+        .env(INNER, "1")
+        .output()
+        .expect("run this test program");
+    let text = [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned());
+    let text = text.concat();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+    assert!(!text.contains(QUOTED), "{text}");
+
+    let claim = |label: &str| {
+        let (_, rest) = text.split_once(label).expect(label);
+        rest.lines().next().unwrap().to_string()
+    };
+    let logged = |asked: &str, reason: DiscardReason, claim: &str| {
+        text.lines().any(|line| {
+            line.contains(asked) && line.contains(reason.as_str()) && line.contains(claim)
+        })
+    };
+    let open = claim("open claim: ");
+    for reason in [
+        DiscardReason::AnswerUnreadable,
+        DiscardReason::AnswerRefused,
+        DiscardReason::BatchCallFailed,
+    ] {
+        assert!(logged("a batch", reason, &open), "{reason:?}\n{text}");
+    }
+    let odd = claim("odd claim: ");
+    assert!(logged("a batch", DiscardReason::AnswerUnreadable, &odd));
+    assert!(logged("a check question", DiscardReason::AnswerRefused, ""));
 }
 
 /// The claims are read again before the call: a pair whose end was retired
