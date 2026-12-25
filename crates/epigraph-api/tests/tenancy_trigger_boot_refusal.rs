@@ -111,6 +111,9 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 430 undo applies next");
+    // 494 re-states 426's stamp, 472's record oracle and 475's principal rule,
+    // so its undo runs before theirs.
+    undo(&pool, "../../docs/runbooks/494-undo.sql").await;
     // 475 re-states 406's and 368's edge followers, and its triggers name columns
     // that 405's undo drops, so its undo runs before theirs and 470's.
     undo(&pool, "../../docs/runbooks/475-undo.sql").await;
@@ -550,7 +553,8 @@ async fn a_dropped_421_follow_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_421_undone_still_boots(pool: PgPool) {
-    // 472's undo first: it re-states an oracle this one restores or drops.
+    // 494's undo, then 472's: each re-states an oracle this one restores or drops.
+    undo(&pool, "../../docs/runbooks/494-undo.sql").await;
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
     // 457's undo first: 421's refuses while 457's trigger is there.
     let undo_457 = std::fs::read_to_string(
@@ -604,7 +608,9 @@ async fn a_dropped_426_follow_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_426_undone_still_boots(pool: PgPool) {
-    // 472's undo first: it re-states an oracle this one restores or drops. Then
+    // 494's undo first: it re-states a body that 472's and this one restore.
+    undo(&pool, "../../docs/runbooks/494-undo.sql").await;
+    // Then 472's: it re-states an oracle this one restores or drops. Then
     // 470's, whose follow triggers name columns this one drops.
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
     // 470's refuses while 475 stands, and 475's while 476 does, whose functions 479 calls;
@@ -923,10 +929,50 @@ async fn a_dropped_472_follow_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_472_undone_still_boots(pool: PgPool) {
+    // 494 re-states 472's record oracle, so its undo runs first.
+    undo(&pool, "../../docs/runbooks/494-undo.sql").await;
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
     let state = AppState::with_db(pool, ApiConfig::default());
     state
         .assert_tenancy_triggers_armed()
         .await
         .expect("472's triggers must be required only where 472's functions say 472 ran");
+}
+
+// ── migration 494: a run's ledger rows follow its pair ────────────────────
+
+/// A dropped follow trigger is silent on every write: refused, and named.
+///
+/// Mutation: with `TENANCY_TRIGGERS_494` out of the required set the boot
+/// check passes and `expect_err` fails.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dropped_494_follow_trigger_is_refused(pool: PgPool) {
+    sqlx::query("DROP TRIGGER experiments_provenance_log_inherit_tenancy ON public.experiments")
+        .execute(&pool)
+        .await
+        .expect("drop the 494 follow trigger");
+    let state = AppState::with_db(pool, ApiConfig::default());
+    let msg = state
+        .assert_tenancy_triggers_armed()
+        .await
+        .expect_err("a database at 494 without its follow trigger must not serve")
+        .to_string();
+    assert!(
+        msg.contains("MISSING: experiments.experiments_provenance_log_inherit_tenancy"),
+        "the refusal must name the missing trigger; got: {msg}"
+    );
+}
+
+/// The discriminator: a database with 494 undone by its documented runbook is
+/// behind, not broken, and boots.
+///
+/// Mutation: with 494's trigger required unconditionally this refuses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_database_with_494_undone_still_boots(pool: PgPool) {
+    undo(&pool, "../../docs/runbooks/494-undo.sql").await;
+    let state = AppState::with_db(pool, ApiConfig::default());
+    state
+        .assert_tenancy_triggers_armed()
+        .await
+        .expect("494's trigger must be required only where 494's functions say 494 ran");
 }

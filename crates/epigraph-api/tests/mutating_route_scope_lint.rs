@@ -290,6 +290,8 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     // Rulings Docket write path (backlog f717ae8c): team-owned claims.
     ("rulings_record::put_dossier", Scope("claims:write")),
     ("rulings_record::record_ruling", Scope("claims:write")),
+    ("runs::create_run", Scope("claims:write")),
+    ("runs::revise_run", Scope("claims:write")),
     ("search::semantic_search", Exempt(READ_ONLY_POST)),
     ("sketch_search::sketch_search", Exempt(READ_ONLY_POST)),
     ("submit::submit_packet", Scope("claims:write")),

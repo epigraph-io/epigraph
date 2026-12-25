@@ -782,6 +782,39 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "run.rs",
+        "create_conn",
+        "WRITE: one `experiments` INSERT and its `provenance_log` row on the caller's stamped \
+         transaction, admitted by `experiments_tenancy`'s WITH CHECK (backlog 4e639884). When the \
+         owner group already uses the idempotency key it reads back that run's id and whether the \
+         request is the same one, under the same row policy.",
+    ),
+    (
+        "run.rs",
+        "revise_conn",
+        "WRITE: one run by primary key, read FOR UPDATE and updated on the caller's stamped \
+         transaction, with its `provenance_log` row (backlog 4e639884). `experiments_tenancy` \
+         decides both halves: a run the session does not read is `None`.",
+    ),
+    (
+        "run.rs",
+        "seal",
+        "No table read or written: `SELECT ($1::jsonb)::text` renders the caller's own record \
+         as the database will, for its digest.",
+    ),
+    (
+        "run.rs",
+        "append",
+        "WRITE: the `provenance_log` row of a revision this transaction just stored; it returns \
+         nothing.",
+    ),
+    (
+        "edge_signature.rs",
+        "signer_keys_conn",
+        "READ of one agent's `agent_keys` rows and `agents.public_key`: public verification \
+         material without tenancy columns, for an edge or a revision read through the viewer.",
+    ),
+    (
         "analysis.rs",
         "persist_bundle",
         "INSERTs one `analyses` row and its `concludes` and `interpreted_by` edges, and returns \
@@ -4702,6 +4735,13 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "run.rs",
+        "unknown_agents",
+        "READ of which of the caller's own ids name no `agents` row. `agents` carries its own \
+         row policy, so an agent the stamped session does not read is answered as unknown; no \
+         column of a found one is returned. Its caller is `routes/runs.rs` (backlog 4e639884).",
+    ),
+    (
         "hypothesis.rs",
         "has_explicit_scope",
         "READ of one boolean: whether an analysis of this hypothesis's own experiments states \
@@ -7319,14 +7359,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // untenanted: the signer's `agent_keys` and `agents.public_key`, for an edge read through
     // the viewer.
-    (
-        "edge_signature.rs",
-        "verify_conn",
-        &[
-            "sqlx::query_as(SELECT).fetch_all",
-            "sqlx::query_as(SELECT).fetch_optional",
-        ],
-    ),
+    ("edge_signature.rs", "verify_conn", &["signer_keys_conn"]),
+    // untenanted: the same read, for a revision read through the viewer (backlog 4e639884).
+    ("run.rs", "revisions_conn", &["signer_keys_conn"]),
     // untenanted: `untenanted_entity_types`, a catalog read of the entity-type registry.
     ("ego.rs", "edges", &["Self::untenanted_entity_types"]),
     // untenanted: `agents` display names; the claim, evidence, trace and (since migration 246

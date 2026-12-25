@@ -1556,6 +1556,27 @@ const MIGRATION_472_MARKERS: &[&str] = &[
     "epigraph_claim_analyses_follow",
 ];
 
+/// The tenancy trigger **migration 494** (backlog 4e639884) adds, as
+/// `(relation, trigger)`: the follow that carries a run's pair to the ledger
+/// rows of its revisions. Dropped, it errors nowhere: the revisions of a run
+/// that changes its pair keep the old one.
+///
+/// Required **only when one of [`MIGRATION_494_MARKERS`] exists**, for the
+/// reasons [`TENANCY_TRIGGERS_210`] gives.
+#[cfg(feature = "db")]
+const TENANCY_TRIGGERS_494: &[(&str, &str)] =
+    &[("experiments", "experiments_provenance_log_inherit_tenancy")];
+
+/// The markers that migration 494 has run: the three functions it creates for
+/// its guards (the follow trigger uses 421's function). Any one present means
+/// 494 ran; its documented undo (`docs/runbooks/494-undo.sql`) drops them all.
+#[cfg(feature = "db")]
+const MIGRATION_494_MARKERS: &[&str] = &[
+    "epigraph_run_guard",
+    "epigraph_run_revision_guard",
+    "epigraph_run_revision_recorded",
+];
+
 /// The tenancy triggers **migration 426** (backlog 75d6dd3c) adds, as
 /// `(relation, trigger)`: the stamps that give an `experiments` row its
 /// hypothesis claim's pair and an `experiment_results` row its experiment's
@@ -2580,6 +2601,8 @@ impl AppState {
     ///   * [`TENANCY_TRIGGERS_472`] is required only once any of
     ///     [`MIGRATION_472_MARKERS`] — 472's analysis stamp and follow
     ///     functions — is present.
+    ///   * [`TENANCY_TRIGGERS_494`] is required only once any of
+    ///     [`MIGRATION_494_MARKERS`] — 494's run guards — is present.
     ///
     /// A trigger whose *table* does not exist is not required — 070 and 074
     /// both guard their `CREATE TRIGGER` with `IF EXISTS (… relkind = 'r')`, so
@@ -2648,6 +2671,7 @@ impl AppState {
                 .chain(TENANCY_TRIGGERS_457.iter())
                 .chain(TENANCY_TRIGGERS_471.iter())
                 .chain(TENANCY_TRIGGERS_472.iter())
+                .chain(TENANCY_TRIGGERS_494.iter())
                 .map(|(rel, _)| (*rel).to_string())
                 .collect::<Vec<_>>(),
         )
@@ -2663,7 +2687,7 @@ impl AppState {
         // the trigger actually lives in, and a hand-edited migrations table
         // would otherwise decide a safety check.
         // One read for every marker-gated tier (210's, 240's, 363's, 368's,
-        // 420's, 421's, 426's, 449's, 452's, 457's and 472's), so the boot check keeps a
+        // 420's, 421's, 426's, 449's, 452's, 457's, 472's and 494's), so the boot check keeps a
         // single catalog probe.
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.proname::text FROM pg_proc p \
@@ -2685,6 +2709,7 @@ impl AppState {
                 .chain(MIGRATION_457_MARKERS.iter().copied())
                 .chain(MIGRATION_471_MARKERS.iter().copied())
                 .chain(MIGRATION_472_MARKERS.iter().copied())
+                .chain(MIGRATION_494_MARKERS.iter().copied())
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         )
@@ -2726,6 +2751,9 @@ impl AppState {
         let migration_472_applied = markers
             .iter()
             .any(|m| MIGRATION_472_MARKERS.contains(&m.as_str()));
+        let migration_494_applied = markers
+            .iter()
+            .any(|m| MIGRATION_494_MARKERS.contains(&m.as_str()));
 
         // 074 ran iff `claims_block_widening` is installed. It is created in
         // section 4, ahead of section 5's `DROP DEFAULT`, so this marker cannot
@@ -2780,6 +2808,9 @@ impl AppState {
         }
         if migration_472_applied {
             required.extend_from_slice(TENANCY_TRIGGERS_472);
+        }
+        if migration_494_applied {
+            required.extend_from_slice(TENANCY_TRIGGERS_494);
         }
 
         let mut missing: Vec<String> = Vec::new();

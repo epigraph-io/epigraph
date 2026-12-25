@@ -112,6 +112,7 @@ pub mod resolution;
 pub mod revoked_access_token;
 pub mod role_assignment;
 pub mod rulings_docket;
+pub mod run;
 pub mod scoped_belief;
 pub mod security_event;
 pub mod seed_posture;
@@ -341,6 +342,10 @@ pub use recall_event::{
     PRUNABLE_EVENT_TYPES,
 };
 pub use resolution::{ResolutionPlan, ResolutionRepository, ResolutionSubject, ResolutionView};
+pub use run::{
+    CreatedRun, NewRun, RevisedRun, RunFields, RunRecording, RunRepository, RunRevision, RunRow,
+    RUN_KINDS,
+};
 pub use scoped_belief::{CommunityFoldsCleared, ScopedBeliefRepository};
 pub use semantic_link::SemanticLinkRepository;
 pub use sheaf::{ClaimNeighborBetpRow, EpistemicEdgePairRow, SheafRepository};

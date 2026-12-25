@@ -351,6 +351,8 @@ const PRINCIPAL_ARMS: &[(&str, &str)] = &[
     ("challenges", "resolved_by"),
     ("analyses", "agent_id"),
     ("experiments", "created_by"),
+    ("experiments", "controller_agent_id"),
+    ("experiments", "revision_signer_id"),
     ("perspectives", "owner_agent_id"),
     ("paper_ingest_records", "ingested_by"),
     ("paper_ingest_records", "human_id"),
