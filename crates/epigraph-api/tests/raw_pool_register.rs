@@ -25,7 +25,7 @@
 //!
 //! Over the production source under `src/` (comments, literals and every
 //! `#[cfg(test)]` item blanked, out-of-line test modules skipped), except
-//! `src/bin/`, whose mains build the pools:
+//! `src/bin/` (see below):
 //!
 //! 1. the identifier `db_pool`: a field access, a destructured field, a
 //!    parameter or a local of that name;
@@ -40,14 +40,26 @@
 //! calls it; a helper that takes the pool as an argument is caught at the
 //! caller that names the pool to pass it.
 //!
+//! # What a site is spent on, and the other pools
+//!
+//! `raw_pool_register/uses.rs` records the USE of each of these sites, so a
+//! read traded for a write fails at an unchanged count, and registers in the
+//! same exact form every pool that is not `AppState`'s: a `PgPool` parameter
+//! or struct field, a call that returns a pool or a connection taken from one,
+//! one opened on the spot, and `src/bin/`.
+//!
 //! # What it does not see
 //!
-//! What a registered function does with the pool once it has passed it on (a
-//! callee's `&PgPool` parameter, a repo built over a clone, the MCP service
-//! context `McpWriteHost` builds), and any pool that is not `AppState`'s.
+//! What a function of ANOTHER crate does with the pool it is passed (a repo
+//! built over a clone, the MCP service context `McpWriteHost` builds, whose
+//! register is that crate's), or where a connection another crate's function
+//! returns came from.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+#[path = "raw_pool_register/uses.rs"]
+mod uses;
 
 /// Why a function may hold the raw pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +166,7 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
     ("routes/papers.rs", "create_paper", 1, ReadsBeforeTheStamp,
         "resolves the caller's home group through a SECURITY DEFINER function, which may mint it; the write is stamped"),
     ("routes/policies.rs", "create_challenge", 2, ReadsBeforeTheStamp,
-        "resolves the registered system agent and its home group, whose viewer then stamps the write: the challenge is the system agent's, not the caller's"),
+        "resolves the registered system agent and its home group, the author and the owner of the challenge; the write is stamped with the caller's viewer"),
     ("routes/policies.rs", "get_challenge", 1, ReadOnly,
         "GET: reads one policy challenge, a public claim, by id"),
     ("routes/revoke_signature.rs", "revoke_claim_signature", 8, ToConvert,
@@ -375,11 +387,12 @@ fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// A function's name and its extent: from the end of its name to the end of
-/// its body.
+/// A function's name, its extent (from the end of its name to the end of its
+/// body) and where its body opens.
 struct FnSpan {
     name: String,
     extent: (usize, usize),
+    body: usize,
 }
 
 fn fn_spans(b: &[char]) -> Vec<FnSpan> {
@@ -421,6 +434,7 @@ fn fn_spans(b: &[char]) -> Vec<FnSpan> {
             out.push(FnSpan {
                 name,
                 extent: (j, matching_brace(b, open)),
+                body: open,
             });
         }
         i = j;
@@ -512,41 +526,56 @@ fn alias_bound(b: &[char], at: usize, end: usize) -> Option<(Vec<char>, usize)> 
     Some((name.chars().collect(), close))
 }
 
-/// `(file, function) -> sites` of one file's text, added to `found`.
-fn scan_text(rel: &str, src: &str, found: &mut BTreeMap<(String, String), usize>) {
-    let b: Vec<char> = blank_test_items(&sanitize(src)).chars().collect();
-    let spans = fn_spans(&b);
+/// The sites of `AppState`'s pool in one file's blanked text, start to end.
+fn state_pool_sites(b: &[char], spans: &[FnSpan]) -> BTreeMap<usize, usize> {
     let field: Vec<char> = "db_pool".chars().collect();
     let inner: Vec<char> = ".inner()".chars().collect();
     let inner_path: Vec<char> = "ScopedPool::inner".chars().collect();
-    let mut sites: BTreeSet<usize> = BTreeSet::new();
     let mut work: Vec<(usize, usize)> = Vec::new();
     for at in 0..b.len() {
-        if ident_at(&b, at, &field) {
+        if ident_at(b, at, &field) {
             work.push((at, at + field.len()));
         } else if b[at..].starts_with(&inner) {
             work.push((at, at + inner.len()));
-        } else if ident_at(&b, at, &inner_path) {
-            work.push((at, call_end(&b, at + inner_path.len())));
+        } else if ident_at(b, at, &inner_path) {
+            work.push((at, call_end(b, at + inner_path.len())));
         }
     }
+    with_aliases(b, spans, work)
+}
+
+/// The sites of `work`, and each use of a local bound from one of them.
+fn with_aliases(
+    b: &[char],
+    spans: &[FnSpan],
+    mut work: Vec<(usize, usize)>,
+) -> BTreeMap<usize, usize> {
+    let mut sites = BTreeMap::new();
     while let Some((at, end)) = work.pop() {
-        if !sites.insert(at) {
+        if sites.contains_key(&at) {
             continue;
         }
-        let Some(span) = enclosing(&spans, at) else {
+        sites.insert(at, end);
+        let Some(span) = enclosing(spans, at) else {
             continue;
         };
-        let Some((alias, from)) = alias_bound(&b, at, end) else {
+        let Some((alias, from)) = alias_bound(b, at, end) else {
             continue;
         };
         for k in from..span.extent.1 {
-            if ident_at(&b, k, &alias) && b[k - 1] != '.' {
+            if ident_at(b, k, &alias) && b[k - 1] != '.' {
                 work.push((k, k + alias.len()));
             }
         }
     }
-    for at in sites {
+    sites
+}
+
+/// `(file, function) -> sites` of one file's text, added to `found`.
+fn scan_text(rel: &str, src: &str, found: &mut BTreeMap<(String, String), usize>) {
+    let b: Vec<char> = blank_test_items(&sanitize(src)).chars().collect();
+    let spans = fn_spans(&b);
+    for at in state_pool_sites(&b, &spans).into_keys() {
         let name = enclosing(&spans, at).map_or("<item>", |s| s.name.as_str());
         *found
             .entry((rel.to_string(), name.to_string()))
@@ -554,9 +583,16 @@ fn scan_text(rel: &str, src: &str, found: &mut BTreeMap<(String, String), usize>
     }
 }
 
-/// `(path under src/, text)` of every production source file: not `src/bin/`,
-/// and not a file declared `#[cfg(test)] mod name;`.
+/// [`all_sources`] without `src/bin/`.
 fn sources() -> Vec<(String, String)> {
+    let mut all = all_sources();
+    all.retain(|(rel, _)| !rel.starts_with("bin/"));
+    all
+}
+
+/// `(path under src/, text)` of every production source file: not a file
+/// declared `#[cfg(test)] mod name;`.
+fn all_sources() -> Vec<(String, String)> {
     let root = src_root();
     let mut tests: BTreeSet<PathBuf> = BTreeSet::new();
     let mut out = Vec::new();
@@ -583,7 +619,6 @@ fn sources() -> Vec<(String, String)> {
             let rel = p.strip_prefix(&root).expect("under src");
             (rel.to_string_lossy().replace('\\', "/"), src)
         })
-        .filter(|(rel, _)| !rel.starts_with("bin/"))
         .collect()
 }
 
