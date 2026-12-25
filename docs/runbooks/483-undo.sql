@@ -2,11 +2,14 @@
 -- `analyses.input_evidence_ids` back as 001 declared it, EMPTY in every row.
 --
 -- EFFECT: a binary from before the release that stopped using the column can
--- file and read analyses again. Such a binary reports the array together with
--- the `interpreted_by` edges, so every linked input is still reported. What
--- the arrays held is not restored: 483 refused to drop a reference to an
--- existing row that had no edge, so only references to rows that no longer
--- existed are gone.
+-- file and read analyses again. The arrays' values are NOT restored; the copy
+-- saved before 483 is the only one. Such a binary reports the array together
+-- with the `interpreted_by` edges, so with the arrays empty it reports every
+-- input that has an evidence link with no end date, and no longer reports:
+--   * an input whose link was retired, or has an end date;
+--   * a claim named as an input: its edge stands, but the edge half of the read
+--     takes evidence only;
+--   * a reference to a row that no longer existed.
 --
 -- ORDER: run it BEFORE rolling the binary back. It shares no object with any
 -- other undo. A newer binary runs the same with the column and without it.

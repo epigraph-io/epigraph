@@ -14,10 +14,16 @@
 -- that id to the analysis: the array would be the only record of that input.
 --   * A retired edge (`valid_to` set) counts as the link: it still records the
 --     input, and retiring it was somebody's act.
+--   * The link may start from a claim. That input stays in the graph as its
+--     edge, but the reads of an analysis's inputs (`input_evidence_ids`,
+--     `input_evidence_count`) take evidence only, so they do not report it.
 --   * An id that exists as neither names nothing an edge could start from. It
 --     is dropped, and the number of them is reported.
 -- To resolve a refusal, write the missing edge, or remove the id from the
 -- array if it was never an input; then run this again.
+--
+-- BEFORE IT: save `id, input_evidence_ids` of every analysis whose array is not
+-- empty to a private file. The undo does not bring the values back.
 --
 -- Run it as a superuser, or as a login that owns the table and is a member of
 -- `epigraph_maintenance`: the four tables are under FORCEd row security, and a
@@ -31,6 +37,8 @@
 -- DEPLOY ORDER: at least one deploy AFTER the release that stopped using the
 -- column. A binary from before that release names it in every statement that
 -- files or reads an analysis, and each of those fails (42703) once it is gone.
+-- That includes every installed `experiment` CLI (its `analyze`), which is not
+-- a service and is updated on its own.
 -- To go back to such a binary, run the undo first.
 --
 -- UNDO: `docs/runbooks/483-undo.sql` puts the column back, empty.

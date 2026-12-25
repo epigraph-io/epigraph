@@ -3,7 +3,8 @@
 //!
 //! * an array entry that exists as evidence or as a claim, with no
 //!   `interpreted_by` edge onto its analysis, refuses the drop (55000) and
-//!   nothing changes; the same database passes once the edge is written;
+//!   nothing changes, also when an edge of another relationship ties the two;
+//!   the same database passes once the `interpreted_by` edge is written;
 //! * a current or a retired edge is the link, and an id that names no row is
 //!   no reason to refuse;
 //! * a role that cannot read every row is refused (42501) before the check;
@@ -85,16 +86,21 @@ async fn analysis(pool: &PgPool, agent: Uuid, inputs: &[Uuid]) -> Uuid {
 }
 
 async fn link(pool: &PgPool, source: Uuid, source_type: &str, analysis: Uuid) {
+    edge(pool, source, source_type, "interpreted_by", analysis).await;
+}
+
+async fn edge(pool: &PgPool, source: Uuid, source_type: &str, relationship: &str, analysis: Uuid) {
     sqlx::query(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
-         VALUES ($1, $2, $3, 'analysis', 'interpreted_by')",
+         VALUES ($1, $2, $3, 'analysis', $4)",
     )
     .bind(source)
     .bind(source_type)
     .bind(analysis)
+    .bind(relationship)
     .execute(pool)
     .await
-    .expect("link an input");
+    .expect("write an edge onto the analysis");
 }
 
 fn refusal(err: &sqlx::Error) -> (String, String) {
@@ -120,6 +126,8 @@ async fn an_unlinked_input_that_exists_refuses_the_drop(pool: PgPool) {
 
     for (input, kind) in [(evidence, "evidence"), (claim, "claim")] {
         let id = analysis(&pool, agent, &[gone, input]).await;
+        // An edge of another relationship onto the same analysis is no link.
+        edge(&pool, input, kind, "relates_to", id).await;
         let before = arrays(&pool).await;
         let (code, message) = refusal(&apply(&pool).await.expect_err("an unlinked input"));
         assert_eq!(code, "55000", "{kind}: {message}");
