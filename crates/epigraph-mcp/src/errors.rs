@@ -510,7 +510,8 @@ where
 ///   (the reference extension's `internal_error` formats `e` into the
 ///   message), and this server keeps that text from every caller
 ///   ([`internal_error`]). The caller is told which extension failed; the
-///   downstream's message goes to the server log ([`internal_error_logged`]).
+///   server log has the downstream's code and the message's length
+///   ([`internal_error_logged`]), and the message is in the extension's log.
 ///   The operator ruled redaction over pass-through on 2026-11-16.
 /// - The extension could not be reached, or did not answer in time: a designed
 ///   message naming the extension and what happened, so "the tool is down"
@@ -532,12 +533,11 @@ pub fn federated_call_error(
             return internal_error_logged(
                 format!(
                     "`{tool}` failed with an internal error in extension `{extension}`; the \
-                     detail is in the server log"
+                     detail is in the extension's log"
                 ),
                 format_args!(
-                    "federated extension `{extension}` answered `{tool}` with an internal \
-                     error: {}",
-                    downstream.message
+                    "`{extension}`, called for `{tool}`: {}",
+                    crate::federation::client::described_answer(&downstream)
                 ),
             );
         }

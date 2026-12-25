@@ -648,7 +648,7 @@ impl LlmEnricher {
 
         // Parse response as Vec<ExtractedRelationship>
         let relationships: Vec<prompts::ExtractedRelationship> =
-            serde_json::from_value(response)
+            epigraph_cli::enrichment::llm_client::typed_answer(response)
                 .map_err(|e| format!("Failed to parse LLM relationship response: {e}"))?;
 
         // Validate and filter
