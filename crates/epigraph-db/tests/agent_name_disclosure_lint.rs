@@ -101,6 +101,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          the rule's privileged arm admits; its report is the operator's own",
     ),
     (
+        "epigraph-cli/src/model_dependence_census.rs",
+        "agent_models",
+        "read-only operator census on the maintenance DSN (the binary refuses without it): reads \
+         each assessing agent's type and model fields, never a name, for the operator's own \
+         owner-only findings file",
+    ),
+    (
         "epigraph-cli/src/operator/backfill_markers.rs",
         "signers_statement",
         "operator backfill CLI on the maintenance DSN: identifies signer rows for a marker \
