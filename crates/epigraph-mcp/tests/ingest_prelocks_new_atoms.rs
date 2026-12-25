@@ -16,6 +16,10 @@
 //! in document order, or pre-locking the atoms only, it would wait there
 //! holding other claims' locks.
 //!
+//! An ingest with more new claims than
+//! `ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT` holds one lock on its agent
+//! instead: the last test counts the lock-table entries at the end of the walk.
+//!
 //! Both server pools are `epigraph_app` (row security enforced).
 
 #[path = "viewer_fixture.rs"]
@@ -243,5 +247,94 @@ async fn waits_on_its_lowest_new_claim(pool: PgPool, atom: bool) {
         written,
         i64::try_from(hashes.len()).expect("count"),
         "every claim was written once"
+    );
+}
+
+/// Records, when an ingest writes its closing `processed_by` edge (the end of
+/// the walk, everything still held), each kind of advisory lock its backend
+/// holds.
+async fn record_locks_at_the_end_of_a_walk(pool: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE TABLE lock_probe (paper uuid, class bigint, held bigint); \
+         CREATE FUNCTION lock_probe() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+         BEGIN \
+             INSERT INTO lock_probe \
+             SELECT NEW.source_id, classid::bigint, count(*) FROM pg_locks \
+              WHERE locktype = 'advisory' AND pid = pg_backend_pid() GROUP BY 2; \
+             RETURN NULL; \
+         END $$; \
+         CREATE TRIGGER lock_probe AFTER INSERT ON edges FOR EACH ROW \
+             WHEN (NEW.relationship = 'processed_by') EXECUTE FUNCTION lock_probe();",
+    )
+    .execute(pool)
+    .await
+    .expect("install the probe");
+}
+
+/// `(pair locks, agent locks, every other advisory lock)` the ingest of `doi`
+/// held at the end of its walk.
+async fn locks_held_by(pool: &PgPool, title: &str) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT COALESCE(sum(held) FILTER (WHERE class = pair), 0)::bigint, \
+                COALESCE(sum(held) FILTER (WHERE class = agent), 0)::bigint, \
+                COALESCE(sum(held) FILTER (WHERE class NOT IN (pair, agent)), 0)::bigint \
+           FROM lock_probe JOIN papers p ON p.id = paper, \
+                (SELECT hashtext('epigraph.claim_dedup')::bigint & 4294967295 AS pair, \
+                        hashtext('epigraph.claim_dedup_agent')::bigint & 4294967295 AS agent) k \
+          WHERE p.title = $1",
+    )
+    .bind(title)
+    .fetch_one(pool)
+    .await
+    .expect("the probe")
+}
+
+/// A document with more new claims than the limit ends its walk holding a
+/// handful of advisory locks, not one (or two, with its evidence) per claim. A
+/// small one holds one per new claim and one on its agent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
+    record_locks_at_the_end_of_a_walk(&pool).await;
+    let mut others = Vec::new();
+    for (doi, atoms) in [
+        ("10.9999/lock-count-small", 3),
+        (
+            "10.9999/lock-count-large",
+            ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT + 50,
+        ),
+    ] {
+        let atoms: Vec<String> = (0..atoms)
+            .map(|n| format!("Lock count atom {n} {}", Uuid::new_v4()))
+            .collect();
+        let doc = extraction(doi, &atoms);
+        let new = i64::try_from(new_claims(&doc, doi).len()).expect("count");
+        do_ingest_document(
+            &server,
+            &viewer,
+            &doc,
+            None,
+            epigraph_core::VisibilityChoice::Public,
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+        .expect("ingest");
+        let (pairs, agents, other) = locks_held_by(&pool, &format!("Prelock doc {doi}")).await;
+        eprintln!("{doi}: {new} new claims, {pairs} pair, {agents} agent, {other} other locks");
+        let limit = i64::try_from(ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT).expect("limit");
+        assert_eq!(
+            pairs,
+            if new > limit { 0 } else { new },
+            "{doi}: pair locks"
+        );
+        assert_eq!(agents, 1, "{doi}: the agent's lock");
+        others.push(other);
+    }
+    assert_eq!(
+        others[0], others[1],
+        "the walk's other advisory locks do not grow with the document"
     );
 }

@@ -1764,7 +1764,8 @@ async fn walk_document(
     // lock on a miss: for an atom resolved by its text, the hash of that text;
     // for a claim written by id, the digest the plan stores with it. Only for
     // the claims this walk writes: a spine walk writes no atom and takes none
-    // of their locks.
+    // of their locks. For a document with many new claims, one lock on the
+    // agent stands in for them all ("Two levels" there).
     let new_claims: Vec<(Option<Uuid>, Vec<u8>, Uuid)> = plan
         .claims
         .iter()
@@ -1945,7 +1946,7 @@ async fn walk_document(
         EvidenceRepository::create(
             &mut *tx,
             &evidence,
-            epigraph_db::EvidenceEdge::supports(edge_key),
+            epigraph_db::EvidenceEdge::supports(edge_key).on_claim_inserted_here(),
         )
         .await
         .map_err(internal_error)?;

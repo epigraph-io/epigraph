@@ -83,6 +83,8 @@ pub struct EvidenceEdge<'k> {
     pub key: Option<EdgeSigningKey<'k>>,
     /// The relationship the edge is stored with.
     pub direction: EvidenceDirection,
+    /// See [`Self::on_claim_inserted_here`].
+    claim_is_uncommitted: bool,
 }
 
 impl<'k> EvidenceEdge<'k> {
@@ -92,6 +94,7 @@ impl<'k> EvidenceEdge<'k> {
         Self {
             key,
             direction: EvidenceDirection::Supports,
+            claim_is_uncommitted: false,
         }
     }
 
@@ -101,6 +104,7 @@ impl<'k> EvidenceEdge<'k> {
         Self {
             key,
             direction: EvidenceDirection::Refutes,
+            claim_is_uncommitted: false,
         }
     }
 
@@ -110,7 +114,21 @@ impl<'k> EvidenceEdge<'k> {
         Self {
             key,
             direction: EvidenceDirection::from_supports(supports),
+            claim_is_uncommitted: false,
         }
+    }
+
+    /// The caller INSERTed the claim in this same transaction. No other session
+    /// can see it, so none can write evidence on it, and the evidence
+    /// de-duplication takes no advisory lock (it still looks). A document
+    /// ingest writes one evidence row per new claim and would otherwise hold
+    /// one lock-table entry for each until it commits.
+    ///
+    /// Not for a claim the transaction only updated or found.
+    #[must_use]
+    pub const fn on_claim_inserted_here(mut self) -> Self {
+        self.claim_is_uncommitted = true;
+        self
     }
 }
 
@@ -446,7 +464,15 @@ impl EvidenceRepository {
         .fetch_one(&mut *tx)
         .await?;
 
-        if Self::same_tenancy_duplicate(&mut tx, row.id, &row.content_hash, row.claim_id).await? {
+        if Self::same_tenancy_duplicate(
+            &mut tx,
+            row.id,
+            &row.content_hash,
+            row.claim_id,
+            edge.claim_is_uncommitted,
+        )
+        .await?
+        {
             tx.rollback().await?;
             return Err(Self::duplicate());
         }
@@ -620,7 +646,9 @@ impl EvidenceRepository {
             Err(e) => return Err(e),
         };
 
-        if Self::same_tenancy_duplicate(&mut tx, id, content_hash.as_slice(), claim_id).await? {
+        if Self::same_tenancy_duplicate(&mut tx, id, content_hash.as_slice(), claim_id, false)
+            .await?
+        {
             tx.rollback().await?;
             return Ok(DerivationEvidence::AlreadyPresent);
         }
@@ -752,6 +780,9 @@ impl EvidenceRepository {
     /// and the public `writer_owned` rows of the session's writer group (114).
     /// The caller could write a row in either, so the paragraph above holds.
     ///
+    /// `claim_is_uncommitted` ([`EvidenceEdge::on_claim_inserted_here`]) skips
+    /// the lock, not the lookup.
+    ///
     /// A row the session cannot read back (no such row, or RLS) is not
     /// de-duplicated: there is no tenancy to key the lock on.
     async fn same_tenancy_duplicate(
@@ -759,6 +790,7 @@ impl EvidenceRepository {
         id: Uuid,
         content_hash: &[u8],
         claim_id: Uuid,
+        claim_is_uncommitted: bool,
     ) -> Result<bool, DbError> {
         let tenancy: Option<(Uuid, String, bool)> = sqlx::query_as(
             "SELECT owner_group_id, visibility::text, \
@@ -783,7 +815,10 @@ impl EvidenceRepository {
         } else {
             None
         };
-        for group in std::iter::once(owner).chain(attacher) {
+        for group in std::iter::once(owner)
+            .chain(attacher)
+            .filter(|_| !claim_is_uncommitted)
+        {
             sqlx::query(
                 "SELECT pg_advisory_xact_lock(hashtext('epigraph.evidence_dedup'), \
                         hashtext(encode($1, 'hex') || $2::text || $3::text))",
@@ -1614,7 +1649,7 @@ impl EvidenceRepository {
         };
         let digest = content_hash.as_bytes().as_slice();
         if previous.as_deref() != Some(digest)
-            && Self::same_tenancy_duplicate(&mut tx, uuid, digest, claim_id).await?
+            && Self::same_tenancy_duplicate(&mut tx, uuid, digest, claim_id, false).await?
         {
             tx.rollback().await?;
             return Err(Self::duplicate());
@@ -2363,7 +2398,7 @@ impl EvidenceRepository {
             (&a.content_hash, a.claim_id, a.id).cmp(&(&b.content_hash, b.claim_id, b.id))
         });
         for row in in_key_order {
-            if Self::same_tenancy_duplicate(&mut tx, row.id, &row.content_hash, row.claim_id)
+            if Self::same_tenancy_duplicate(&mut tx, row.id, &row.content_hash, row.claim_id, false)
                 .await?
             {
                 return Err(Self::duplicate());
