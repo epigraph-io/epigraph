@@ -197,6 +197,8 @@ async fn contradiction_predicted_follows_the_direction_of_the_mass(pool: PgPool)
         reliability: f64,
         masses: serde_json::Value,
         predicted: bool,
+        /// The existing edge's `candidate_state`.
+        edge_state: &'static str,
     }
     let case = |name, existing_edge, linked_at, reliability, masses, predicted| Case {
         name,
@@ -205,6 +207,7 @@ async fn contradiction_predicted_follows_the_direction_of_the_mass(pool: PgPool)
         reliability,
         masses,
         predicted,
+        edge_state: "committed",
     };
     let refuting = serde_json::json!({"1": 0.9, "0,1": 0.1});
     let supporting = serde_json::json!({"0": 0.9, "0,1": 0.1});
@@ -286,6 +289,18 @@ async fn contradiction_predicted_follows_the_direction_of_the_mass(pool: PgPool)
             supporting,
             true,
         ),
+        // Not committed, so there is nothing to contradict (migration 417).
+        Case {
+            edge_state: "candidate",
+            ..case(
+                "refuting under a waiting support",
+                "supports",
+                None,
+                1.0,
+                serde_json::json!({"1": 0.9, "0,1": 0.1}),
+                false,
+            )
+        },
     ];
 
     let state = state(&pool).await;
@@ -297,12 +312,14 @@ async fn contradiction_predicted_follows_the_direction_of_the_mass(pool: PgPool)
         let other = seed_public_claim(&pool, author, &format!("other: {}", c.name)).await;
         sqlx::query(
             "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
-                                relationship, properties) \
-             VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', $3, '{\"strength\": 0.8}')",
+                                relationship, properties, candidate_state) \
+             VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', $3, '{\"strength\": 0.8}', \
+                     $4::epigraph_candidate_state)",
         )
         .bind(other)
         .bind(target)
         .bind(c.existing_edge)
+        .bind(c.edge_state)
         .execute(&pool)
         .await
         .expect("existing edge");

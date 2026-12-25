@@ -15,11 +15,14 @@
 //! Committing wires the row the way the normal write would have; that is the
 //! engine's `candidate_review`, which calls the decisions here and then wires.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::claim::KeysetPosition;
 use crate::visibility::Viewer;
 
 /// A reviewer's decision on a candidate.
@@ -58,6 +61,59 @@ pub struct DecidedEdge {
     pub source_agent_id: Option<Uuid>,
 }
 
+/// Which kind of row a queue page lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateKind {
+    Claim,
+    Edge,
+}
+
+impl CandidateKind {
+    /// The [`CandidateQueueRow::kind`] spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Edge => "edge",
+        }
+    }
+
+    /// The kind `raw` spells, exactly.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        [Self::Claim, Self::Edge]
+            .into_iter()
+            .find(|k| k.as_str() == raw)
+    }
+}
+
+/// The rows [`CandidateStateRepository::uncommitted_among`] found, by id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UncommittedRows(BTreeMap<Uuid, (CandidateKind, String)>);
+
+impl UncommittedRows {
+    /// `candidate` or `rejected` for a row that is not committed, else `None`:
+    /// the `candidate_state` field of a reader's row.
+    #[must_use]
+    pub fn state_of(&self, id: Uuid) -> Option<String> {
+        self.0.get(&id).map(|(_, state)| state.clone())
+    }
+
+    /// Whether the row was found, so is not committed.
+    #[must_use]
+    pub fn contains(&self, id: Uuid) -> bool {
+        self.0.contains_key(&id)
+    }
+
+    /// The rows still waiting for review, in id order.
+    pub fn waiting(&self) -> impl Iterator<Item = (CandidateKind, Uuid)> + '_ {
+        self.0
+            .iter()
+            .filter(|(_, (_, state))| state == "candidate")
+            .map(|(id, (kind, _))| (*kind, *id))
+    }
+}
+
 /// One row of the review queue.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct CandidateQueueRow {
@@ -70,8 +126,53 @@ pub struct CandidateQueueRow {
     pub relationship: Option<String>,
     pub source_id: Option<Uuid>,
     pub target_id: Option<Uuid>,
+    /// The claim's author (claims only).
+    pub agent_id: Option<Uuid>,
     pub owner_group_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
+    /// Whether the reader may commit or reject it ([`session_decides_sql`]).
+    pub can_decide: bool,
+}
+
+/// THE test of who may commit or reject the candidate row `alias` of `claims`
+/// or `edges` (migration 417): the session writes for the group that owns it.
+/// The decisions, the queue's `can_decide` and the dedup probes of live writes
+/// ([`write_sees_sql`]) all spend this one. The groups are the ones the
+/// transaction is stamped with, so an unstamped session decides nothing.
+fn session_decides_sql(alias: &str) -> String {
+    format!("{alias}.owner_group_id = ANY((SELECT public.epigraph_writable_groups())::uuid[])")
+}
+
+/// What the dedup probe of a live write matches, over the row `alias` of
+/// `claims` or `edges`: a committed row, or a candidate this session could
+/// decide. A rejected row is a record, and a candidate that waits for somebody
+/// else is theirs to decide: the write goes through beside either, and leaves
+/// it as it is.
+pub(crate) fn write_sees_sql(alias: &str) -> String {
+    format!(
+        "({alias}.candidate_state = 'committed' \
+          OR ({alias}.candidate_state = 'candidate' AND {}))",
+        session_decides_sql(alias)
+    )
+}
+
+/// A row just committed, and a committed one the reviewer can read that says
+/// the same: the same text, or the same link in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow, serde::Serialize)]
+pub struct LiveTwin {
+    pub id: Uuid,
+    pub live_id: Uuid,
+}
+
+impl CandidateQueueRow {
+    /// The position after this row.
+    #[must_use]
+    pub const fn cursor(&self) -> KeysetPosition {
+        KeysetPosition {
+            created_at: self.created_at,
+            id: self.id,
+        }
+    }
 }
 
 /// Reads and decisions on candidate rows.
@@ -88,6 +189,20 @@ impl CandidateStateRepository {
     /// `DbError::QueryFailed` if the statement fails.
     pub async fn arm_candidate_writes(conn: &mut PgConnection) -> Result<(), DbError> {
         sqlx::query("SELECT set_config('epigraph.candidate_writes', 'on', true)")
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// End what [`Self::arm_candidate_writes`] began: the claims and edges
+    /// this transaction inserts from now on are committed again. A route that
+    /// stages one row arms only around that row's INSERT, so the record's own
+    /// links (its authorship, its evidence) are not queued for review.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the statement fails.
+    pub async fn disarm_candidate_writes(conn: &mut PgConnection) -> Result<(), DbError> {
+        sqlx::query("SELECT set_config('epigraph.candidate_writes', 'off', true)")
             .execute(&mut *conn)
             .await?;
         Ok(())
@@ -124,9 +239,57 @@ impl CandidateStateRepository {
         Ok(q.fetch_one(&mut *conn).await?)
     }
 
+    /// The rows among `claim_ids` and `edge_ids` that are not committed, of
+    /// those this session can see: what a reader marks its rows by, and what an
+    /// ingest that converged on existing rows reports.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a query fails.
+    pub async fn uncommitted_among(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        claim_ids: &[Uuid],
+        edge_ids: &[Uuid],
+    ) -> Result<UncommittedRows, DbError> {
+        let mut found = UncommittedRows::default();
+        for (kind, ids, sql) in [
+            (
+                CandidateKind::Claim,
+                claim_ids,
+                "SELECT c.id, c.candidate_state::text FROM claims c \
+                  WHERE c.id = ANY($1) AND c.candidate_state <> 'committed' /* {VISIBILITY:c} */",
+            ),
+            (
+                CandidateKind::Edge,
+                edge_ids,
+                "SELECT e.id, e.candidate_state::text FROM edges e \
+                  WHERE e.id = ANY($1) AND e.candidate_state <> 'committed' \
+                    /* {EDGE_VISIBILITY:e} */",
+            ),
+        ] {
+            if ids.is_empty() {
+                continue;
+            }
+            let sql = viewer.splice(sql, 2);
+            let mut q = sqlx::query_as::<_, (Uuid, String)>(&sql).bind(ids);
+            if let Some(g) = viewer.group_bind() {
+                q = q.bind(g);
+            }
+            for (id, state) in q.fetch_all(&mut *conn).await? {
+                found.0.insert(id, (kind, state));
+            }
+        }
+        Ok(found)
+    }
+
     /// Commit or reject the candidate edges among `ids` the viewer may write;
     /// returns the edges decided. An id that is not a candidate, or not
     /// writable by the viewer, is left as it is and not returned.
+    ///
+    /// A rejected edge is also closed (`valid_to`), as a retracted one is: it
+    /// leaves every in-force read and the in-force unique indexes, and its
+    /// row keeps who rejected it, when and why. Not when it has not started
+    /// yet (`valid_from` ahead), which `temporal_ordering` would refuse.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the update fails; a guard refusal
@@ -139,14 +302,22 @@ impl CandidateStateRepository {
         decision: CandidateDecision,
         reason: Option<&str>,
     ) -> Result<Vec<DecidedEdge>, DbError> {
+        let decides = session_decides_sql("e");
         let sql = viewer.splice_write(
-            "UPDATE edges AS e \
-                SET candidate_state = $2::epigraph_candidate_state, candidate_reason = $3 \
-              WHERE e.id = ANY($1) AND e.candidate_state = 'candidate' /* {WRITABLE:e} */ \
+            &format!(
+                "UPDATE edges AS e \
+                SET candidate_state = $2::epigraph_candidate_state, candidate_reason = $3, \
+                    valid_to = CASE WHEN $2 = 'rejected' \
+                                     AND (e.valid_from IS NULL OR e.valid_from < now()) \
+                                    THEN LEAST(COALESCE(e.valid_to, now()), now()) \
+                                    ELSE e.valid_to END \
+              WHERE e.id = ANY($1) AND e.candidate_state = 'candidate' AND {decides} \
+                    /* {{WRITABLE:e}} */ \
           RETURNING e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
                     e.relationship, \
                     (SELECT s.agent_id FROM claims s \
-                      WHERE e.source_type = 'claim' AND s.id = e.source_id) AS source_agent_id",
+                      WHERE e.source_type = 'claim' AND s.id = e.source_id) AS source_agent_id"
+            ),
             4,
         );
         let mut q = sqlx::query_as::<_, DecidedEdge>(&sql)
@@ -172,11 +343,15 @@ impl CandidateStateRepository {
         decision: CandidateDecision,
         reason: Option<&str>,
     ) -> Result<Vec<Uuid>, DbError> {
+        let decides = session_decides_sql("c");
         let sql = viewer.splice_write(
-            "UPDATE claims AS c \
+            &format!(
+                "UPDATE claims AS c \
                 SET candidate_state = $2::epigraph_candidate_state, candidate_reason = $3 \
-              WHERE c.id = ANY($1) AND c.candidate_state = 'candidate' /* {WRITABLE:c} */ \
-          RETURNING c.id",
+              WHERE c.id = ANY($1) AND c.candidate_state = 'candidate' AND {decides} \
+                    /* {{WRITABLE:c}} */ \
+          RETURNING c.id"
+            ),
             4,
         );
         let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
@@ -220,34 +395,115 @@ impl CandidateStateRepository {
         Ok(q.fetch_all(&mut *conn).await?)
     }
 
-    /// The review queue: candidate claims and edges the viewer can read,
-    /// oldest first, at most `limit`.
+    /// For each row of `kind` among `ids`, the oldest OTHER committed row the
+    /// viewer can read that says the same: a current claim with the same text,
+    /// or a link in force over the same pair (either direction for a symmetric
+    /// relationship). What a commit reports, because a live write goes through
+    /// beside a candidate it could not decide.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the query fails.
+    pub async fn live_twins(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        kind: CandidateKind,
+        ids: &[Uuid],
+    ) -> Result<Vec<LiveTwin>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = match kind {
+            CandidateKind::Claim => viewer.splice(
+                "SELECT DISTINCT ON (d.id) d.id, c.id AS live_id \
+                   FROM claims d \
+                   JOIN claims c ON c.content_hash = d.content_hash AND c.id <> d.id \
+                  WHERE d.id = ANY($1) AND c.candidate_state = 'committed' \
+                    AND COALESCE(c.is_current, true) \
+                    /* {VISIBILITY:d} */ /* {VISIBILITY:c} */ \
+                  ORDER BY d.id, c.created_at, c.id",
+                2,
+            ),
+            CandidateKind::Edge => viewer.splice(
+                "SELECT DISTINCT ON (d.id) d.id, e.id AS live_id \
+                   FROM edges d \
+                   JOIN edges e ON e.id <> d.id AND lower(e.relationship) = lower(d.relationship) \
+                    AND ((e.source_id = d.source_id AND e.target_id = d.target_id) \
+                         OR (lower(d.relationship) = ANY($2) \
+                             AND e.source_id = d.target_id AND e.target_id = d.source_id)) \
+                  WHERE d.id = ANY($1) AND e.candidate_state = 'committed' \
+                    AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                    /* {EDGE_VISIBILITY:d} */ /* {EDGE_VISIBILITY:e} */ \
+                  ORDER BY d.id, e.created_at, e.id",
+                3,
+            ),
+        };
+        let mut q = sqlx::query_as::<_, LiveTwin>(&sql).bind(ids);
+        if kind == CandidateKind::Edge {
+            q = q.bind(epigraph_core::edge::relationships::SYMMETRIC_CLAIM_RELATIONSHIPS);
+        }
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
+    /// One page of the review queue: candidate claims and edges the viewer
+    /// can read, oldest first, at most `limit`, after `after`; one kind only
+    /// when `kind` names it.
+    ///
+    /// Each arm carries the keyset, the order and the limit itself, and names
+    /// the state as a literal, so a partial index `(created_at, id) WHERE
+    /// candidate_state = 'candidate'` serves it (migration 490 on `claims`, 492
+    /// on `edges`).
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the query fails.
     pub async fn list_queue(
         conn: &mut PgConnection,
         viewer: &Viewer,
+        kind: Option<CandidateKind>,
+        after: Option<KeysetPosition>,
         limit: i64,
     ) -> Result<Vec<CandidateQueueRow>, DbError> {
+        let decides = session_decides_sql("q");
         let sql = viewer.splice(
-            "SELECT q.kind, q.id, q.content, q.relationship, q.source_id, q.target_id, \
-                    q.owner_group_id, q.created_at \
-               FROM (SELECT 'claim'::text AS kind, c.id, c.content, NULL::text AS relationship, \
-                            NULL::uuid AS source_id, NULL::uuid AS target_id, c.owner_group_id, \
-                            c.created_at \
-                       FROM claims c \
-                      WHERE c.candidate_state = 'candidate' /* {VISIBILITY:c} */ \
+            &format!(
+                "SELECT q.kind, q.id, q.content, q.relationship, q.source_id, q.target_id, \
+                    q.agent_id, q.owner_group_id, q.created_at, \
+                    COALESCE({decides}, false) AS can_decide \
+               FROM ((SELECT 'claim'::text AS kind, c.id, c.content, \
+                             NULL::text AS relationship, NULL::uuid AS source_id, \
+                             NULL::uuid AS target_id, c.agent_id, c.owner_group_id, \
+                             c.created_at \
+                        FROM claims c \
+                       WHERE c.candidate_state = 'candidate' \
+                         AND ($4::text IS NULL OR $4 = 'claim') \
+                         AND (c.created_at, c.id) > \
+                             (COALESCE($2::timestamptz, '-infinity'::timestamptz), \
+                              COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000'::uuid)) \
+                             /* {{VISIBILITY:c}} */ \
+                       ORDER BY c.created_at, c.id LIMIT $1) \
                      UNION ALL \
-                     SELECT 'edge', e.id, NULL, e.relationship, e.source_id, e.target_id, \
-                            e.owner_group_id, e.created_at \
-                       FROM edges e \
-                      WHERE e.candidate_state = 'candidate' /* {EDGE_VISIBILITY:e} */) q \
+                     (SELECT 'edge', e.id, NULL, e.relationship, e.source_id, e.target_id, \
+                             NULL::uuid, e.owner_group_id, e.created_at \
+                        FROM edges e \
+                       WHERE e.candidate_state = 'candidate' \
+                         AND ($4::text IS NULL OR $4 = 'edge') \
+                         AND (e.created_at, e.id) > \
+                             (COALESCE($2::timestamptz, '-infinity'::timestamptz), \
+                              COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000'::uuid)) \
+                             /* {{EDGE_VISIBILITY:e}} */ \
+                       ORDER BY e.created_at, e.id LIMIT $1)) q \
               ORDER BY q.created_at, q.id \
-              LIMIT $1",
-            2,
+              LIMIT $1"
+            ),
+            5,
         );
-        let mut q = sqlx::query_as::<_, CandidateQueueRow>(&sql).bind(limit);
+        let mut q = sqlx::query_as::<_, CandidateQueueRow>(&sql)
+            .bind(limit)
+            .bind(after.map(|a| a.created_at))
+            .bind(after.map(|a| a.id))
+            .bind(kind.map(CandidateKind::as_str));
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

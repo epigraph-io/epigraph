@@ -42,9 +42,13 @@ async fn claim_responses(
     claims: Vec<epigraph_core::Claim>,
 ) -> Result<Vec<ClaimResponse>, McpError> {
     let ids: Vec<uuid::Uuid> = claims.iter().map(|c| c.id.as_uuid()).collect();
-    let labels_map = ClaimRepository::labels_by_ids(conn, viewer, &ids)
+    let labels_map = ClaimRepository::labels_by_ids(&mut *conn, viewer, &ids)
         .await
         .map_err(internal_error)?;
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(conn, viewer, &ids, &[])
+            .await
+            .map_err(internal_error)?;
     Ok(claims
         .into_iter()
         .map(|claim| {
@@ -60,6 +64,7 @@ async fn claim_responses(
                 is_current: claim.is_current,
                 supersedes: claim.supersedes.map(|s| s.as_uuid().to_string()),
                 belief_score: None,
+                candidate_state: uncommitted.state_of(id),
             }
         })
         .collect())
@@ -289,6 +294,10 @@ pub async fn query_paper(
     let labels_map = ClaimRepository::labels_by_ids(&mut *read, viewer, &ids)
         .await
         .map_err(internal_error)?;
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, viewer, &ids, &[])
+            .await
+            .map_err(internal_error)?;
 
     let mut claims = Vec::with_capacity(claim_rows.len());
     for row in claim_rows {
@@ -305,6 +314,7 @@ pub async fn query_paper(
                 is_current: c.is_current,
                 supersedes: c.supersedes.map(|s| s.to_string()),
                 belief_score: None,
+                candidate_state: uncommitted.state_of(c.id),
             },
             created_claim: row.created_claim,
         });
@@ -493,11 +503,15 @@ pub async fn query_claims_by_label(
     .await
     .map_err(internal_error)?;
     let next_cursor = LabelCursor::next_page(&rows, limit).map(|c| c.encode());
+    let ids: Vec<uuid::Uuid> = rows.iter().map(|(c, _)| c.id.as_uuid()).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, viewer, &ids, &[])
+            .await
+            .map_err(internal_error)?;
 
     // Opt-in only: without the flag no evidence query runs and the response
     // carries no `source_urls` key (backlog 43ab8c73).
     let mut source_urls = if params.include_source_urls {
-        let ids: Vec<uuid::Uuid> = rows.iter().map(|(c, _)| c.id.as_uuid()).collect();
         Some(
             EvidenceRepository::source_urls_by_claim_ids(&mut *read, viewer, &ids)
                 .await
@@ -522,6 +536,7 @@ pub async fn query_claims_by_label(
                 is_current: c.is_current,
                 supersedes: c.supersedes.map(|s| s.as_uuid().to_string()),
                 belief_score: None,
+                candidate_state: uncommitted.state_of(id),
             },
             source_urls: source_urls
                 .as_mut()

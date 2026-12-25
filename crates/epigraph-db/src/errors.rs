@@ -616,7 +616,40 @@ impl DbError {
             if refusal_codes::lookup_message(message)
                 .is_some_and(|c| c.code == refusal_codes::DECOMPOSES_TO_ROOT_ATTACH_REFUSED))
     }
+
+    /// The answer to a live write of a claim or link (`what`) that is already
+    /// staged and waiting for review as `id` (migration 417): nothing was
+    /// written, and the candidate is not committed by being asserted again. A
+    /// state refusal, so HTTP answers 409 and MCP an invalid request, both
+    /// with this text. Built only from a row the caller's session can see.
+    #[must_use]
+    pub fn waiting_candidate(what: &str, id: Uuid) -> Self {
+        Self::Refused {
+            kind: RefusalKind::State,
+            message: format!(
+                "{WAITING_CANDIDATE_PREFIX}{id}: this {what} is staged and not yet decided, so \
+                 nothing was written; commit or reject the candidate first"
+            ),
+        }
+    }
+
+    /// The candidate named by a [`Self::waiting_candidate`] refusal.
+    #[must_use]
+    pub fn waiting_candidate_id(&self) -> Option<Uuid> {
+        let Self::Refused { message, .. } = self else {
+            return None;
+        };
+        message
+            .strip_prefix(WAITING_CANDIDATE_PREFIX)?
+            .split(':')
+            .next()?
+            .parse()
+            .ok()
+    }
 }
+
+/// How a [`DbError::waiting_candidate`] refusal begins; the id follows.
+const WAITING_CANDIDATE_PREFIX: &str = "a candidate is waiting for review: ";
 
 impl From<serde_json::Error> for DbError {
     fn from(err: serde_json::Error) -> Self {
@@ -848,6 +881,28 @@ mod tests {
                 "{code} {message:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_waiting_candidate_refusal_names_its_candidate() {
+        let id = Uuid::from_u128(7);
+        let refusal = DbError::waiting_candidate("link", id);
+        assert_eq!(refusal.waiting_candidate_id(), Some(id));
+        assert!(matches!(
+            refusal,
+            DbError::Refused {
+                kind: RefusalKind::State,
+                ..
+            }
+        ));
+        assert_eq!(
+            DbError::Refused {
+                kind: RefusalKind::State,
+                message: format!("another refusal: {id}"),
+            }
+            .waiting_candidate_id(),
+            None
+        );
     }
 
     #[test]

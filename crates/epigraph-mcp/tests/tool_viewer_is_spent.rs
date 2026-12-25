@@ -943,6 +943,32 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
         ],
     ),
+    // opener: `claim_helper::begin_author_stamped_tx`; the decision itself
+    // (`ReviewRequest::apply`) takes the viewer.
+    (
+        "candidates.rs",
+        "decide",
+        &["claim_helper::begin_author_stamped_tx"],
+    ),
+    // write: `upsert_link_edge`, armed and disarmed by `set_config` on the same
+    // transaction (`CandidateStateRepository::arm_candidate_writes` /
+    // `disarm_candidate_writes`, no table); opener: `claim_helper::begin_author_stamped_tx`;
+    // stamped: `EdgeRepository::owned_by_session`, `screen_compound_target` (over a target
+    // read through the viewer just before); audit: `record_link_edge`. As
+    // `link_epistemic`'s own entries.
+    (
+        "candidates.rs",
+        "stage_candidate_edge",
+        &[
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
+            "EdgeRepository::owned_by_session",
+            "claim_helper::begin_author_stamped_tx",
+            "record_link_edge",
+            "screen_compound_target",
+            "upsert_link_edge",
+        ],
+    ),
     // write: `ChallengeRepository::create`; opener: `claim_helper::begin_author_stamped_tx`;
     // audit: `EventRepository::publish_or_log_conn`.
     (
@@ -1066,6 +1092,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "require_owner_or_admin",
             "require_owner_or_admin",
         ],
+    ),
+    // opener: `claim_helper::begin_author_stamped_tx_for`.
+    (
+        "claims.rs",
+        "stage_claim_response",
+        &["claim_helper::begin_author_stamped_tx_for"],
     ),
     // opener: `claim_helper::begin_author_stamped_tx_for`.
     (
@@ -1879,13 +1911,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // below). Moved from `memory.rs`, where it was `server.scoped` (6c79d2df).
     // opener: `optional_read`, the savepoint on the page's own stamped read that
     // one degradable read runs in (backlog d6d73a05). It returns no row; the
-    // read inside it is handed the viewer. Five: belief, lens, dispute,
-    // diversity and the open-challenge count (backlog 9bc507f2).
+    // read inside it is handed the viewer. Six: belief, lens, dispute,
+    // diversity, the open-challenge count (backlog 9bc507f2) and the
+    // `candidate_state` marks (backlog d24e7189).
     (
         "epigraph-service/src/recall.rs",
         "recall_post_embed",
         &[
             "host.audit_scoped",
+            "optional_read",
             "optional_read",
             "optional_read",
             "optional_read",
@@ -2022,11 +2056,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `emit_verb_edge_best_effort` (the AUTHORED edge, with the novelty
     // gate's telemetry since backlog c9e81bb0; `create_claim_idempotent` now
     // delegates here). (This entry and the next are keyed by their
-    // service-crate path since backlog 371bd58a moved them.)
+    // service-crate path since backlog 371bd58a moved them.) no SQL on a table:
+    // `CandidateStateRepository::arm_candidate_writes` / `disarm_candidate_writes`,
+    // a `set_config` around a staged claim's INSERT.
     (
         "epigraph-service/src/claims.rs",
         "create_claim_idempotent_gated",
-        &["emit_verb_edge_best_effort"],
+        &[
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
+            "emit_verb_edge_best_effort",
+        ],
     ),
     // write: `ClaimRepository::update_truth_value_conn`.
     (

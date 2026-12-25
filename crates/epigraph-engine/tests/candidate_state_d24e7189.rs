@@ -487,7 +487,7 @@ async fn a_reviewer_decides_only_what_it_may_write_and_sees_only_what_it_may_rea
     let out = commit_edges(&mut tx, &w.outsider, &[edge], None)
         .await
         .expect("the outsider's commit decides nothing");
-    let queue = CandidateStateRepository::list_queue(&mut tx, &w.outsider, 100)
+    let queue = CandidateStateRepository::list_queue(&mut tx, &w.outsider, None, None, 100)
         .await
         .expect("outsider's queue");
     tx.commit().await.expect("commit");
@@ -505,7 +505,7 @@ async fn a_reviewer_decides_only_what_it_may_write_and_sees_only_what_it_may_rea
     );
 
     let mut tx = w.scoped.begin_as(&w.viewer).await.expect("stamped session");
-    let queue = CandidateStateRepository::list_queue(&mut tx, &w.viewer, 100)
+    let queue = CandidateStateRepository::list_queue(&mut tx, &w.viewer, None, None, 100)
         .await
         .expect("author's queue");
     drop(tx);
@@ -543,7 +543,7 @@ async fn a_reviewer_decides_only_what_it_may_write_and_sees_only_what_it_may_rea
         rows.into_iter().map(|r| r.id).collect::<Vec<Uuid>>()
     };
     let group_ids = unguarded(
-        CandidateStateRepository::list_queue(&mut conn, &w.viewer, 100)
+        CandidateStateRepository::list_queue(&mut conn, &w.viewer, None, None, 100)
             .await
             .expect("author's queue, owner connection"),
     );
@@ -552,7 +552,7 @@ async fn a_reviewer_decides_only_what_it_may_write_and_sees_only_what_it_may_rea
         "PREMISE: the group's queue lists both on the owner connection: {group_ids:?}"
     );
     let outsider_ids = unguarded(
-        CandidateStateRepository::list_queue(&mut conn, &w.outsider, 100)
+        CandidateStateRepository::list_queue(&mut conn, &w.outsider, None, None, 100)
             .await
             .expect("outsider's queue, owner connection"),
     );

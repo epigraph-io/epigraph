@@ -285,3 +285,198 @@ async fn an_attesting_context_never_authors_as_its_signer(pool: PgPool) {
         "authored by the caller, signed by the signer"
     );
 }
+
+/// An ingest that meets its own waiting atom or link leaves it waiting, gives
+/// it no belief and reports it; a rejected atom is written afresh beside the
+/// rejected row (migration 417).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_reports_what_is_waiting_and_writes_over_what_was_rejected(pool: PgPool) {
+    // Migration 365: a public ingest needs a licence that permits retention.
+    sqlx::query("ALTER TABLE public.papers ALTER COLUMN licence SET DEFAULT 'CC-BY-4.0'")
+        .execute(&pool)
+        .await
+        .expect("an open default licence");
+    let (author, group) = seed_author(&pool).await;
+    let scoped = epigraph_db::ScopedPool::connect(
+        &database_url_for(&pool).await,
+        epigraph_db::SessionGucMode::Session,
+    )
+    .await
+    .expect("ScopedPool::connect");
+    let signer = Arc::new(AgentSigner::from_bytes(&[0x17u8; 32]).expect("signer"));
+    let host = Host {
+        ctx: Ctx::new(pool.clone(), signer, None).with_scoped_pool(scoped),
+    };
+    let viewer = Viewer::resolve(&pool, author).await.expect("viewer");
+    let token = caller_token(author);
+    let staged = |text: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let hash = epigraph_crypto::ContentHasher::hash(text.as_bytes());
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                                     visibility, owner_group_id, candidate_state) \
+                 VALUES ($1, $2, 0.6, $3, true, 'group', $4, 'candidate') RETURNING id",
+            )
+            .bind(text)
+            .bind(&hash[..])
+            .bind(author)
+            .bind(group)
+            .fetch_one(&pool)
+            .await
+            .expect("stage an atom")
+        }
+    };
+    let waiting = staged("Waiting atom").await;
+    let rejected = staged("Rejected atom").await;
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+        .bind(author.to_string())
+        .execute(&mut *tx)
+        .await
+        .expect("principal");
+    sqlx::query(
+        "UPDATE claims SET candidate_state = 'rejected', candidate_reason = 'no source' \
+          WHERE id = $1",
+    )
+    .bind(rejected)
+    .execute(&mut *tx)
+    .await
+    .expect("reject an atom");
+    tx.commit().await.expect("commit");
+
+    let document: DocumentExtraction = serde_json::from_value(serde_json::json!({
+        "source": {"title": "Queue Walk", "doi": "10.9999/queue-walk", "source_type": "Paper",
+                   "authors": []},
+        "thesis": "Queue walk thesis",
+        "thesis_derivation": "TopDown",
+        "sections": [{"title": "S", "paragraphs": [{
+            "text": "Queue walk paragraph",
+            "atoms": ["Waiting atom", "Rejected atom"],
+            "generality": [3, 3], "confidence": 0.8
+        }]}],
+        "relationships": []
+    }))
+    .expect("extraction");
+    // A non-public walk finds the atom among its group's rows, a public one by
+    // content hash.
+    for visibility in [VisibilityChoice::Private, VisibilityChoice::Public] {
+        let out = do_ingest_document(&host, &viewer, &document, Some(&token), visibility)
+            .await
+            .unwrap_or_else(|e| panic!("the ingest failed: {e}"));
+        let reported: Vec<(&str, String)> = out
+            .waiting_candidates
+            .iter()
+            .map(|w| (w.kind, w.id.clone()))
+            .collect();
+        assert_eq!(reported, [("claim", waiting.to_string())], "{visibility:?}");
+    }
+    let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT c.id, c.candidate_state::text, \
+                (SELECT count(*) FROM mass_functions m WHERE m.claim_id = c.id) \
+           FROM claims c WHERE c.content = ANY($1) ORDER BY c.content, c.candidate_state",
+    )
+    .bind(vec!["Rejected atom", "Waiting atom"])
+    .fetch_all(&pool)
+    .await
+    .expect("the atoms");
+    // Each scope's walk writes its own copy of the rejected atom.
+    let states: Vec<(&str, i64)> = rows.iter().map(|r| (r.1.as_str(), r.2)).collect();
+    let fresh = ("committed", 1);
+    assert_eq!(
+        states,
+        [fresh, fresh, ("rejected", 0), ("candidate", 0)],
+        "{rows:?}"
+    );
+    assert_eq!((rows[2].0, rows[3].0), (rejected, waiting));
+}
+
+/// A document atom that repeats a claim waiting for another group's review is
+/// written as the ingest's own, whatever the scope, and the answer does not
+/// mention that claim. Committing it afterwards names the live copy.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_does_not_converge_on_another_groups_candidate(pool: PgPool) {
+    sqlx::query("ALTER TABLE public.papers ALTER COLUMN licence SET DEFAULT 'CC-BY-4.0'")
+        .execute(&pool)
+        .await
+        .expect("an open default licence");
+    let (author, group) = seed_author(&pool).await;
+    let (stranger, stranger_group) = seed_author(&pool).await;
+    let scoped = epigraph_db::ScopedPool::connect(
+        &database_url_for(&pool).await,
+        epigraph_db::SessionGucMode::Session,
+    )
+    .await
+    .expect("ScopedPool::connect");
+    let signer = Arc::new(AgentSigner::from_bytes(&[0x17u8; 32]).expect("signer"));
+    let host = Host {
+        ctx: Ctx::new(pool.clone(), signer, None).with_scoped_pool(scoped.clone()),
+    };
+    let text = "Service walk atom";
+    let staged: Uuid = sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, candidate_state) \
+         VALUES ($1, $2, 0.6, $3, true, 'public', $4, 'candidate') RETURNING id",
+    )
+    .bind(text)
+    .bind(&epigraph_crypto::ContentHasher::hash(text.as_bytes())[..])
+    .bind(author)
+    .bind(stranger_group)
+    .fetch_one(&pool)
+    .await
+    .expect("stage an atom");
+
+    let viewer = Viewer::resolve(&pool, author).await.expect("viewer");
+    let token = caller_token(author);
+    let document = extraction("10.9999/beside-a-candidate");
+    // Twice in public: the second converges on the first's committed copy.
+    for visibility in [
+        VisibilityChoice::Public,
+        VisibilityChoice::Public,
+        VisibilityChoice::Private,
+    ] {
+        let out = do_ingest_document(&host, &viewer, &document, Some(&token), visibility)
+            .await
+            .unwrap_or_else(|e| panic!("the ingest failed: {e}"));
+        assert_eq!(out.waiting_candidates, []);
+        let said = serde_json::to_string(&out).expect("json");
+        assert!(!said.contains(&staged.to_string()), "{said}");
+    }
+    let live: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT id, owner_group_id, visibility::text FROM claims \
+          WHERE content = $1 AND candidate_state = 'committed' ORDER BY visibility::text DESC",
+    )
+    .bind(text)
+    .fetch_all(&pool)
+    .await
+    .expect("the live atoms");
+    let scopes: Vec<_> = live.iter().map(|r| (r.1, r.2.as_str())).collect();
+    assert_eq!(scopes, [(group, "public"), (group, "group")]);
+    let asserted: i64 = sqlx::query_scalar("SELECT count(*) FROM edges WHERE target_id = $1")
+        .bind(staged)
+        .fetch_one(&pool)
+        .await
+        .expect("links to the candidate");
+    assert_eq!(asserted, 0, "the document does not point at the candidate");
+
+    let reviewer = Viewer::resolve(&pool, stranger).await.expect("viewer");
+    let mut tx = scoped.begin_as(&reviewer).await.expect("begin");
+    let report = epigraph_engine::candidate_review::ReviewRequest::new(
+        epigraph_db::CandidateKind::Claim,
+        "commit",
+        &[staged],
+        None,
+    )
+    .expect("a request")
+    .apply(&mut tx, &reviewer)
+    .await
+    .expect("commit the candidate");
+    tx.commit().await.expect("commit");
+    assert_eq!(report.outcome.decided, [staged]);
+    let twins: Vec<_> = report
+        .live_twins
+        .iter()
+        .map(|t| (t.id, t.live_id))
+        .collect();
+    assert_eq!(twins, [(staged, live[0].0)]);
+}

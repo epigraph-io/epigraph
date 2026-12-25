@@ -31,7 +31,12 @@ use std::path::Path;
 
 /// Route files (relative to `src/routes/`) whose page size comes from
 /// `PageParams::limit`.
-const ADOPTERS: &[&str] = &["claims.rs", "claims_query.rs", "graph_layout.rs"];
+const ADOPTERS: &[&str] = &[
+    "candidates.rs",
+    "claims.rs",
+    "claims_query.rs",
+    "graph_layout.rs",
+];
 
 /// Calls that bound a value.
 const BOUNDS: &[&str] = &[".clamp(", ".min(", ".max(", "cmp::min(", "cmp::max("];

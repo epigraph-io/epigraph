@@ -53,7 +53,9 @@ use std::collections::{HashMap, HashSet};
 
 use axum::{extract::rejection::JsonRejection, extract::State, Json};
 use epigraph_core::Claim;
-use epigraph_db::{ClaimEncryptionRepository, ClaimRepository, ReasoningTraceRepository};
+use epigraph_db::{
+    CandidateStateRepository, ClaimEncryptionRepository, ClaimRepository, ReasoningTraceRepository,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -179,6 +181,9 @@ pub async fn batch_get_claims(
     let mut enc =
         ClaimEncryptionRepository::get_by_claim_ids_conn(&mut read, &viewer, &found).await?;
 
+    let uncommitted =
+        CandidateStateRepository::uncommitted_among(&mut read, &viewer, &found, &[]).await?;
+
     crate::routes::finish_scoped_read(read, "batch_get_claims").await?;
 
     let mut by_id: HashMap<Uuid, (Claim, Vec<String>)> = rows
@@ -209,7 +214,10 @@ pub async fn batch_get_claims(
             None => true,
         };
         let item = BatchGetClaim {
-            claim: claims::claim_response_for_read(claim, labels, enc.remove(&id), trace_readable),
+            claim: claims::ClaimResponse {
+                candidate_state: uncommitted.state_of(id),
+                ..claims::claim_response_for_read(claim, labels, enc.remove(&id), trace_readable)
+            },
             is_current,
         };
         // Each item after the first also costs the comma before it.

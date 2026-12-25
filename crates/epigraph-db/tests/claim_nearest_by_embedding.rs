@@ -230,3 +230,42 @@ async fn nearest_by_embedding_respects_limit(pool: PgPool) {
 
     assert_eq!(hits.len(), 3, "limit must cap the returned hit count");
 }
+
+/// A claim waiting for review, or rejected, is no neighbour: the gate would
+/// answer a live write with it and leave the author no committed claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn nearest_by_embedding_excludes_candidates(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = seed_agent(&pool).await;
+    let vector = unit_vec(0, 1.0);
+    let claim = seed_claim_with_embedding(&pool, agent, "the text", 1, &vector, true).await;
+    for (state, expected) in [
+        ("committed", vec![claim]),
+        ("candidate", vec![]),
+        ("rejected", vec![]),
+    ] {
+        // Planted: a committed row does not become a candidate.
+        sqlx::raw_sql(&format!(
+            "SET session_replication_role = replica; \
+             UPDATE claims SET candidate_state = '{state}', \
+                    candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                    candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                    candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+              WHERE id = '{claim}'; \
+             RESET session_replication_role;"
+        ))
+        .execute(&pool)
+        .await
+        .expect("plant the state");
+        let hits = ClaimRepository::nearest_by_embedding(
+            &mut pool.acquire().await.expect("acquire"),
+            &viewer,
+            &vector,
+            5,
+        )
+        .await
+        .expect("nearest_by_embedding");
+        let ids: Vec<Uuid> = hits.iter().map(|h| h.claim_id).collect();
+        assert_eq!(ids, expected, "{state}");
+    }
+}

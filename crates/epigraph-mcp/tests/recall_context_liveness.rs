@@ -358,3 +358,76 @@ async fn recall_context_returns_no_superseded_claim_and_no_retracted_corroborate
         violations.join("\n  ")
     );
 }
+
+/// A link that waits for review, and a committed link to a claim that waits,
+/// are not a hit's context either (migration 417).
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_context_returns_no_candidate_link_or_neighbour(pool: PgPool) {
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "candidates").await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let p = claim(&pool, agent, "candidates: paragraph", 2, None).await;
+    let atom = claim(&pool, agent, "candidates: atom", 3, None).await;
+    edge(&pool, p, atom, "decomposes_to", false).await;
+    // The bridge leg follows atom-to-atom links only, so the atom's three
+    // neighbours are atoms and the paragraph's are paragraphs.
+    let mut live = Vec::new();
+    for (from, level, relationships) in [
+        (p, 2, &["corroborates", "contradicts"][..]),
+        (atom, 3, &["supports"][..]),
+    ] {
+        let committed = claim(
+            &pool,
+            agent,
+            &format!("candidates: live {level}"),
+            level,
+            None,
+        )
+        .await;
+        let linked = claim(
+            &pool,
+            agent,
+            &format!("candidates: linked {level}"),
+            level,
+            None,
+        )
+        .await;
+        let waiting: Uuid = sqlx::query_scalar(
+            "INSERT INTO claims (content, content_hash, truth_value, agent_id, visibility, \
+                                 owner_group_id, properties, candidate_state) \
+             SELECT content || ' waiting', sha256(id::text::bytea), 0.5, agent_id, \
+                    visibility, owner_group_id, properties, 'candidate' \
+               FROM claims WHERE id = $1 RETURNING id",
+        )
+        .bind(committed)
+        .fetch_one(&pool)
+        .await
+        .expect("a waiting claim");
+        for relationship in relationships {
+            edge(&pool, from, committed, relationship, false).await;
+            edge(&pool, from, waiting, relationship, false).await;
+            sqlx::query(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, candidate_state) \
+                 VALUES ($1, 'claim', $2, 'claim', $3, 'candidate')",
+            )
+            .bind(from)
+            .bind(linked)
+            .bind(relationship)
+            .execute(&pool)
+            .await
+            .expect("a waiting link");
+        }
+        live.push(committed);
+    }
+
+    let ctx = fetch_batched_context(&pool, &viewer, &[p], 50, 50, 50)
+        .await
+        .expect("fetch_batched_context");
+    let corroborates = ctx.corroborates_by_paragraph.get(&p).into_iter().flatten();
+    assert_eq!(set(corroborates.map(|c| c.claim_id)), set([live[0]]));
+    assert_eq!(ctx.corroborates_total_by_paragraph.get(&p), Some(&1));
+    let epistemic = ctx.epistemic_edges_by_paragraph.get(&p).into_iter();
+    assert_eq!(set(epistemic.flatten().map(|c| c.claim_id)), set([live[0]]));
+    let bridges = ctx.atom_atom_links_by_atom.get(&atom).into_iter().flatten();
+    assert_eq!(set(bridges.map(|(b, _)| *b)), set([live[1]]));
+}

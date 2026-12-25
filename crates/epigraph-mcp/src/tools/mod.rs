@@ -6,6 +6,7 @@ pub mod batch;
 pub mod batch_link_epistemic;
 pub mod bba_retract;
 pub mod bug_report;
+pub mod candidates;
 pub mod cdst_maintenance;
 pub mod challenges;
 pub mod claim_ids;

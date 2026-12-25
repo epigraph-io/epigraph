@@ -240,10 +240,12 @@ mod tests {
     fn edge_and_evidence_writers_ask_for_their_own_scopes() {
         for tool in [
             "batch_link_epistemic",
+            "decide_candidate_edges",
             "link_alternative",
             "link_epistemic",
             "link_hierarchical",
             "patch_edge",
+            "stage_candidate_edge",
         ] {
             assert_eq!(required_scope(tool), Some("edges:write"), "{tool}");
         }

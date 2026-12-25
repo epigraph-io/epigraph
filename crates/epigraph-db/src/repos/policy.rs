@@ -58,6 +58,7 @@ impl PolicyRepository {
             "SELECT id FROM claims \
              WHERE content_hash = $1 AND agent_id = $2 \
                AND 'policy:challenge' = ANY(labels) \
+               AND candidate_state = 'committed' \
              ORDER BY created_at, id \
              LIMIT 1",
         )

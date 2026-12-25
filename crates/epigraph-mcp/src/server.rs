@@ -3135,6 +3135,73 @@ impl EpiGraphMcpFull {
         tools::matching::retire_match_candidate(self, viewer, params, auth).await
     }
 
+    // ── Candidate review (5 tools; backlog d24e7189) ──
+
+    #[tool(
+        description = "List the claims and edges waiting for review (candidates) that you can read, oldest first. A candidate is stored but moves no belief until it is committed. Each row gives its kind and id, a claim's content and author or an edge's relationship, source_id and target_id, the owning group, and can_decide: whether you write for that group and so may decide it with decide_candidate_claims or decide_candidate_edges. Filter with kind; page with limit and after (pass back next_cursor, which is absent on the last page). These are not the cross-source match rows of list_match_candidates."
+    )]
+    async fn list_candidates(
+        &self,
+        Parameters(params): Parameters<ListCandidatesParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::list_candidates(self, viewer, params).await
+    }
+
+    #[tool(
+        description = "Commit or reject candidate claims, up to 500 in one call, all in one transaction. 'commit' makes each claim an ordinary one and gives the committed edges out of it the evidence they were waiting for, then refolds the claims those edges point at. 'reject' keeps the claim with your reason and it never moves belief. A committed claim whose text another live claim you can read already states is listed in live_twins with that claim's id; both stand. A decision is final. You can decide only claims owned by a group you write for; an id that is not a candidate claim you can decide is left as it is and listed in not_decided, without saying why. Refused, with nothing decided, when ids is empty or over 500, when decision is neither word, or when a rejection has no reason. Edges between the claims are decided separately, with decide_candidate_edges. Honours read-only mode."
+    )]
+    async fn decide_candidate_claims(
+        &self,
+        Parameters(params): Parameters<DecideCandidatesParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::decide_candidate_claims(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "Commit or reject candidate edges, up to 500 in one call, all in one transaction. 'commit' puts each edge in force as link_epistemic would have: its evidence is stored from the source claim's belief and each target is refolded once. An edge out of a claim that is itself still a candidate is committed but moves nothing until that claim is committed too (decide_candidate_claims). 'reject' keeps the edge with your reason and it never moves belief. A committed edge that repeats a live link you can read is listed in live_twins with that link's id; both stand. A decision is final. You can decide only edges owned by a group you write for; an id that is not a candidate edge you can decide is left as it is and listed in not_decided, without saying why. Refused, with nothing decided, when ids is empty or over 500, when decision is neither word, or when a rejection has no reason. Requires scope edges:write. Honours read-only mode."
+    )]
+    async fn decide_candidate_edges(
+        &self,
+        Parameters(params): Parameters<DecideCandidatesParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::decide_candidate_edges(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "Store a new claim for review instead of publishing it as settled: the claim is a candidate, and the edges out of it move no other claim's belief until a writer of its owning group commits it with decide_candidate_claims. Takes submit_claim's inputs (content, methodology, evidence_data, evidence_type and confidence are required) and stores the same evidence, trace and visibility. Readers of the owning group can already read it. Unlike submit_claim it never adds to an existing claim: content you already submitted, or a near-duplicate within novelty_threshold, is refused with the existing claim's id and nothing is written. Use submit_claim when no review is wanted. Honours read-only mode."
+    )]
+    async fn stage_candidate_claim(
+        &self,
+        Parameters(params): Parameters<SubmitClaimParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::stage_candidate_claim(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "Store a link between two claims for review instead of putting it in force: the edge is a candidate and moves no belief until a writer of its owning group commits it with decide_candidate_edges. Takes link_epistemic's inputs and relationships (not shifted_to), and refuses what it refuses: a claim you cannot read, a self-loop, an unknown relationship. Also refused, with nothing written, when the link already exists or is already waiting for review; a rejected one may be staged again. Returns edge_id and owned_by_caller. Use link_epistemic when no review is wanted. Requires scope edges:write. Honours read-only mode."
+    )]
+    async fn stage_candidate_edge(
+        &self,
+        Parameters(params): Parameters<LinkEpistemicParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::stage_candidate_edge(self, viewer, params, auth).await
+    }
+
     // ── Elevation (3 tools; elevation plan EL-11, EL-12b) ──
 
     #[tool(

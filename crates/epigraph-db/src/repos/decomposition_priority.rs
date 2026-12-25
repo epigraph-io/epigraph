@@ -205,6 +205,7 @@ impl DecompositionPriorityRepository {
                       AND e.source_type = 'claim' AND e.target_type = 'claim'
                       AND (e.valid_to IS NULL OR e.valid_to > now())
                       AND COALESCE(s.is_current, true) = true
+                      AND e.candidate_state = 'committed' AND s.candidate_state = 'committed'
                       /* {EDGE_VISIBILITY:e} */
                       /* {VISIBILITY:s} */
                     GROUP BY e.target_id
@@ -491,6 +492,8 @@ impl DecompositionPriorityRepository {
               AND (e.valid_to IS NULL OR e.valid_to > now())
               AND COALESCE(s.is_current, true) = true
               AND COALESCE(p.is_current, true) = true
+              AND e.candidate_state = 'committed' AND s.candidate_state = 'committed'
+              AND p.candidate_state = 'committed'
               AND ($3::bool
                    OR NOT (e.properties ? 'retargeted_to')
                    OR (e.properties -> 'retarget_unwired' IS NOT NULL

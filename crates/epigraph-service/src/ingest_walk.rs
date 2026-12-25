@@ -1211,6 +1211,7 @@ async fn ingest_document_walk_reporting<H: IngestHost>(
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
         refused_root_attach: walk.refused_root_attach,
+        waiting_candidates: walk.waiting_candidates,
         other_scope_copies: walk.other_scope_copies,
         other_scope_warning: walk.other_scope_warning,
     };
@@ -1334,6 +1335,8 @@ struct DocumentWalk {
     /// Plan `decomposes_to` edges the database refused and the walk skipped
     /// ([`write_decomposition_edge`]).
     refused_root_attach: Vec<RefusedRootAttach>,
+    /// See `IngestDocumentResponse::waiting_candidates`.
+    waiting_candidates: Vec<WaitingCandidate>,
 }
 
 /// The BLAKE3 (plain, unkeyed, lowercase hex) of a Tier-1 extraction's exact
@@ -1761,7 +1764,7 @@ async fn walk_document(
     // this walk already locked (backlog 5b587ae8; see
     // `ClaimRepository::lock_content_hash_agent`, "Deadlocks and lock-table
     // use"). The pairs are the ones `persist_planned_claim`'s
-    // `create_signed_reporting_conn` would lock on a miss: the content hash
+    // `create_signed_converging_conn` would lock on a miss: the content hash
     // of the atom's text and the ingesting agent. Only for the atoms this walk
     // writes: a spine walk writes none and takes none of their locks.
     let atom_pairs: Vec<(Vec<u8>, Uuid)> = plan
@@ -1778,6 +1781,8 @@ async fn walk_document(
     ClaimRepository::lock_new_content_hash_agents(&mut tx, &atom_pairs)
         .await
         .map_err(internal_error)?;
+    // The claims this walk resolved to rather than created.
+    let mut converged_ids: Vec<Uuid> = Vec::new();
     for planned in &plan.claims {
         if !levels.includes(planned.level) {
             continue;
@@ -1864,6 +1869,7 @@ async fn walk_document(
             .map_err(internal_error)?;
             id_map.insert(planned.id, persisted_id);
             claim_ids.push(persisted_id.to_string());
+            converged_ids.push(persisted_id);
             dedup_count += 1;
             if planned.level == 2 {
                 para_dedup_count += 1;
@@ -2031,6 +2037,15 @@ async fn walk_document(
     // Backlog 411124c3: an atom an earlier walk stored but whose post-commit DS
     // half was lost has no BBA, and a retry converges on it, so it is wired
     // here with the walk's new atoms.
+    //
+    // A converged claim that is waiting for review (migration 417) stays a
+    // candidate and is never given belief here; it is reported.
+    let mut waiting_candidates =
+        waiting_candidates_of(&mut tx, viewer, &converged_ids, &[]).await?;
+    converged_atoms.retain(|a| {
+        let id = a.entry.claim_id.to_string();
+        waiting_candidates.iter().all(|w| w.id != id)
+    });
     let backfill = atoms_missing_a_bba(
         &mut tx,
         viewer,
@@ -2162,6 +2177,12 @@ async fn walk_document(
             relationship: edge.relationship.clone(),
         });
     }
+    let converged_edges: Vec<Uuid> = wired_edges
+        .iter()
+        .filter(|e| !e.was_created)
+        .map(|e| e.edge_id)
+        .collect();
+    waiting_candidates.extend(waiting_candidates_of(&mut tx, viewer, &[], &converged_edges).await?);
 
     // ── 5b. Mark paper as processed by this pipeline — INSIDE the walk ──
     // Idempotent PER STAMP: the first ingest at a given `pipeline_version`
@@ -2318,7 +2339,32 @@ async fn walk_document(
         atom_bbas_backfilled,
         source_digest_mismatch,
         refused_root_attach,
+        waiting_candidates,
     })
+}
+
+/// The candidates waiting for review among the rows a walk converged on, as
+/// the ingest responses report them. Reads nothing when it converged on none.
+async fn waiting_candidates_of(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+    edge_ids: &[Uuid],
+) -> Result<Vec<WaitingCandidate>, ServiceError> {
+    if claim_ids.is_empty() && edge_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(
+        epigraph_db::CandidateStateRepository::uncommitted_among(conn, viewer, claim_ids, edge_ids)
+            .await
+            .map_err(internal_error)?
+            .waiting()
+            .map(|(kind, id)| WaitingCandidate {
+                kind: kind.as_str(),
+                id: id.to_string(),
+            })
+            .collect(),
+    )
 }
 
 /// URN prefix for a synthesized (non-DOI) document identity key.
@@ -2785,7 +2831,7 @@ async fn persist_planned_claim(
 
     // Atom: content-addressed, so `create` dedupes on content_hash and
     // returns the existing row. Whether THIS call created the row is what its
-    // INSERT reports (`create_signed_reporting_conn`), never inferred from the
+    // INSERT reports (`create_signed_converging_conn`), never inferred from the
     // row: an existing row is resolved to, never rewritten (no
     // `set_properties`, no trace or evidence hung on it) and never recorded as
     // this ingest's creation, whoever filed it and whether or not it has a
@@ -2805,7 +2851,7 @@ async fn persist_planned_claim(
     // existed). `persisted_id != planned.id` still catches a hash collision
     // against some other claim.
     let (persisted, inserted) =
-        ClaimRepository::create_signed_reporting_conn(&mut *conn, claim, decl, Some(signer_id))
+        ClaimRepository::create_signed_converging_conn(&mut *conn, claim, decl, Some(signer_id))
             .await
             .map_err(internal_error)?;
     let persisted_id: Uuid = persisted.id.into();
@@ -2992,6 +3038,7 @@ pub async fn spine_walk<H: IngestHost>(
         already_ingested: walk.paragraphs_new == 0 && walk.paragraphs_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
         refused_root_attach: walk.refused_root_attach,
+        waiting_candidates: walk.waiting_candidates,
         other_scope_copies: walk.other_scope_copies,
         other_scope_warning: walk.other_scope_warning,
     })
@@ -3183,6 +3230,9 @@ pub struct IngestDocumentSpineResponse {
     /// converged on is another group's root.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_root_attach: Vec<RefusedRootAttach>,
+    /// See `IngestDocumentResponse::waiting_candidates`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting_candidates: Vec<WaitingCandidate>,
     /// See `IngestDocumentResponse::other_scope_copies`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_scope_copies: Vec<DocumentCopy>,
@@ -3304,6 +3354,12 @@ pub struct IngestDocumentResponse {
     /// per refused edge (target `tenancy.scoped_write`) instead.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_root_attach: Vec<RefusedRootAttach>,
+    /// Claims and links the document repeats that are staged and WAITING FOR
+    /// REVIEW (migration 417). The ingest points at each and leaves it a
+    /// candidate: it moves no belief until a writer of its group commits it.
+    /// Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting_candidates: Vec<WaitingCandidate>,
     /// Readable `papers` rows of the same document in a scope other than
     /// this ingest's (backlog 1b1e16a5): this ingest did not write to them,
     /// so the document now has several copies. Each names its `paper_id` and
@@ -3324,6 +3380,15 @@ pub struct RefusedRootAttach {
     pub source_id: String,
     /// The existing claim it would have attached above.
     pub target_id: String,
+}
+
+/// A candidate waiting for review that a document ingest converged on (see
+/// [`IngestDocumentResponse::waiting_candidates`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaitingCandidate {
+    /// `claim` or `edge`.
+    pub kind: &'static str,
+    pub id: String,
 }
 
 #[cfg(test)]

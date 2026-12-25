@@ -677,6 +677,10 @@ pub struct EdgeResponse {
     pub properties: serde_json::Value,
     pub valid_from: Option<chrono::DateTime<chrono::Utc>>,
     pub valid_to: Option<chrono::DateTime<chrono::Utc>>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent on a
+    /// committed row and on the response to a write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// Response body for `POST /api/v1/edges`: the stored edge plus whether the
@@ -800,7 +804,7 @@ pub async fn create_edge(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
-    Json(mut request): Json<CreateEdgeRequest>,
+    Json(request): Json<CreateEdgeRequest>,
 ) -> Result<(StatusCode, Json<CreateEdgeResponse>), ApiError> {
     // The scope check is unconditional: `ViewerExtractor` has already refused a
     // request with no `AuthContext`, so there is always one to check (W12b).
@@ -811,6 +815,106 @@ pub async fn create_edge(
     };
     crate::middleware::scopes::check_scopes(auth, &["edges:write"])?;
     crate::middleware::provenance::record_write_call(&state, &viewer, auth, "create_edge").await;
+    create_edge_core(state, &viewer, auth, request, false).await
+}
+
+/// `POST /api/v1/candidates/edges`: a link between two claims, stored for
+/// review.
+#[cfg(feature = "db")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageCandidateEdgeRequest {
+    pub source_id: Uuid,
+    pub target_id: Uuid,
+    /// One of `epigraph_engine::candidate_review::STAGEABLE_RELATIONSHIPS`,
+    /// in any spelling [`create_edge`] takes.
+    pub relationship: String,
+    #[serde(default)]
+    pub properties: Option<serde_json::Value>,
+}
+
+/// A staged edge.
+#[cfg(feature = "db")]
+#[derive(Debug, Serialize)]
+pub struct StageCandidateEdgeResponse {
+    #[serde(flatten)]
+    pub edge: CreateEdgeResponse,
+    /// `candidate`.
+    pub candidate_state: &'static str,
+}
+
+/// Store a link between two claims for review (migration 417, backlog
+/// d24e7189): [`create_edge`]'s write and refusals, except that the edge is a
+/// candidate. It moves no belief until a writer of its owning group commits
+/// it (`POST /api/v1/candidates/edges/decide`).
+///
+/// # Errors
+/// As [`create_edge`]; 400 for a link that is not stageable
+/// (`epigraph_engine::candidate_review::stage_refusal`); 409 when the link
+/// already exists or is already waiting for review. A link that was rejected
+/// may be staged again. Nothing is written on an error.
+#[cfg(feature = "db")]
+pub async fn stage_candidate_edge(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    crate::middleware::bearer::RequireScopeEdgesWrite(auth): crate::middleware::bearer::RequireScopeEdgesWrite,
+    Json(body): Json<StageCandidateEdgeRequest>,
+) -> Result<(StatusCode, Json<StageCandidateEdgeResponse>), ApiError> {
+    let canonical = epigraph_core::edge::relationships::canonical_relationship(&body.relationship);
+    if let Some(reason) =
+        epigraph_engine::candidate_review::stage_refusal(canonical, body.properties.as_ref())
+    {
+        return Err(ApiError::ValidationError {
+            field: "relationship".to_string(),
+            reason,
+        });
+    }
+    crate::middleware::provenance::record_write_call(
+        &state,
+        &viewer,
+        &auth,
+        "stage_candidate_edge",
+    )
+    .await;
+    let request = CreateEdgeRequest {
+        source_id: body.source_id,
+        target_id: body.target_id,
+        source_type: "claim".to_string(),
+        target_type: "claim".to_string(),
+        relationship: body.relationship,
+        properties: body.properties,
+        labels: None,
+        valid_from: None,
+        valid_to: None,
+        if_not_exists: true,
+    };
+    let (status, Json(edge)) = create_edge_core(state, &viewer, &auth, request, true).await?;
+    Ok((
+        status,
+        Json(StageCandidateEdgeResponse {
+            edge,
+            candidate_state: "candidate",
+        }),
+    ))
+}
+
+/// The body of [`create_edge`], whose caller has checked the scope.
+///
+/// A live write of a link that is waiting for a review the caller could give is
+/// refused (409) with the candidate's id. A link that waits for somebody else,
+/// or was rejected, does not stop it.
+///
+/// `staged` stores the edge as a candidate: it is refused (409) if the link
+/// already exists, and nothing is wired for it. The request must dedup
+/// (`if_not_exists`), or that refusal could not see the existing link.
+#[cfg(feature = "db")]
+async fn create_edge_core(
+    state: AppState,
+    viewer: &epigraph_db::visibility::Viewer,
+    auth: &crate::middleware::bearer::AuthContext,
+    mut request: CreateEdgeRequest,
+    staged: bool,
+) -> Result<(StatusCode, Json<CreateEdgeResponse>), ApiError> {
     // An edge whose SOURCE is a workflow, by name and before anything is
     // read or written (operator ruling 2026-12-07, option a): it is the
     // workflow group's (migration 413) and only the workflow tools, which
@@ -836,7 +940,7 @@ pub async fn create_edge(
     // refused. Stamped, the edge is the caller's writer group's, and the
     // database decides a mixed or private edge by the caller's writable set
     // (42501 -> 403, nothing written).
-    let mut tx = state.write_as(&viewer, "create_edge").await?;
+    let mut tx = state.write_as(viewer, "create_edge").await?;
 
     // Validate entity types against the registry cache (single source of truth).
     if !is_valid_entity_type(&state, &mut tx, &request.source_type).await {
@@ -1023,7 +1127,7 @@ pub async fn create_edge(
     {
         let target = epigraph_db::ClaimRepository::get_by_id(
             &mut *tx,
-            &viewer,
+            viewer,
             epigraph_core::ClaimId::from_uuid(request.target_id),
         )
         .await?;
@@ -1101,6 +1205,9 @@ pub async fn create_edge(
         epigraph_core::edge::relationships::is_symmetric_claim_relationship(&request.relationship)
             && request.source_type == "claim"
             && request.target_type == "claim";
+    if staged {
+        epigraph_db::CandidateStateRepository::arm_candidate_writes(&mut tx).await?;
+    }
     let (edge_row, was_created) = if symmetric_claim_pair {
         EdgeRepository::create_symmetric_if_absent_row_signed_conn(
             &mut tx,
@@ -1130,6 +1237,17 @@ pub async fn create_edge(
         .await
         .map_err(refused)?
     } else {
+        // This arm repeats a committed link by contract, but a link waiting
+        // for review is refused here as in the deduplicating arms.
+        if request.source_type == "claim" && request.target_type == "claim" {
+            EdgeRepository::refuse_waiting_claim_link_conn(
+                &mut tx,
+                request.source_id,
+                request.target_id,
+                &request.relationship,
+            )
+            .await?;
+        }
         let id = EdgeRepository::create_signed_conn(
             &mut tx,
             state.edge_signing_key(),
@@ -1162,6 +1280,15 @@ pub async fn create_edge(
     };
 
     let edge_id = edge_row.id;
+    if staged {
+        if !was_created {
+            // Dropped, not committed: the existing link is left as it is.
+            return Err(ApiError::Conflict {
+                reason: format!("this link already exists (edge {edge_id}); nothing was staged"),
+            });
+        }
+        epigraph_db::CandidateStateRepository::disarm_candidate_writes(&mut tx).await?;
+    }
 
     // Migration 120 (D8): a dedup hit on another writer's edge returns THEIR
     // edge, which this caller can neither patch, retract nor delete. Say so.
@@ -1203,7 +1330,19 @@ pub async fn create_edge(
         properties: edge_row.properties,
         valid_from: edge_row.valid_from,
         valid_to: edge_row.valid_to,
+        candidate_state: None,
     };
+    // A candidate is wired when it is committed.
+    if staged {
+        return Ok((
+            StatusCode::CREATED,
+            Json(CreateEdgeResponse {
+                edge: response,
+                owned_by_caller,
+                partial_contradiction_risk,
+            }),
+        ));
+    }
 
     // Edge-triggered DS recomputation. Deliberately OUTSIDE the `if
     // was_created` block below: an edge can be written durably while its
@@ -1230,10 +1369,10 @@ pub async fn create_edge(
     // edge. It used to run on the raw pool, where production's application
     // role admits public rows only and refuses every unstamped write.
     let wired = async {
-        let mut wire_tx = state.write_as(&viewer, "create_edge_auto_wire").await?;
+        let mut wire_tx = state.write_as(viewer, "create_edge_auto_wire").await?;
         trigger_edge_ds_recomputation(
             &mut wire_tx,
-            &viewer,
+            viewer,
             was_created,
             edge_id,
             edge_row.source_id,
@@ -1712,6 +1851,7 @@ pub async fn patch_edge(
         properties: updated.properties,
         valid_from: updated.valid_from,
         valid_to: updated.valid_to,
+        candidate_state: None,
     };
 
     Ok(Json(response))
@@ -2092,6 +2232,14 @@ pub async fn list_edges(
     // PR-13 made an edge's own tenancy the MEET of its two endpoints, so an
     // edge touching a claim this viewer cannot read is already absent from
     // `rows` — enforced by the database rather than re-derived per row here.
+    let edge_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read,
+        &viewer,
+        &[],
+        &edge_ids,
+    )
+    .await?;
     let edges: Vec<EdgeResponse> = rows
         .into_iter()
         .map(|row| EdgeResponse {
@@ -2104,6 +2252,7 @@ pub async fn list_edges(
             properties: row.properties,
             valid_from: row.valid_from,
             valid_to: row.valid_to,
+            candidate_state: uncommitted.state_of(row.id),
         })
         .collect();
 
@@ -2211,6 +2360,14 @@ pub async fn claim_neighborhood(
     // Every `incident_page` above was spliced with `&viewer`, so an edge onto
     // an unreadable claim never entered `unique`
     // and there is no second population to subtract.
+    let edge_ids: Vec<Uuid> = unique.iter().map(|row| row.id).collect();
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read,
+        &viewer,
+        &[],
+        &edge_ids,
+    )
+    .await?;
     let unique_edges: Vec<EdgeResponse> = unique
         .into_iter()
         .map(|row| EdgeResponse {
@@ -2223,6 +2380,7 @@ pub async fn claim_neighborhood(
             properties: row.properties,
             valid_from: row.valid_from,
             valid_to: row.valid_to,
+            candidate_state: uncommitted.state_of(row.id),
         })
         .collect();
 
@@ -3450,6 +3608,7 @@ mod tests {
             properties: serde_json::json!({"strength": 0.8}),
             valid_from: None,
             valid_to: None,
+            candidate_state: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["source_type"], "claim");
