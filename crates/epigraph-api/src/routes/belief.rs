@@ -1385,9 +1385,15 @@ pub async fn submit_evidence(
 
     // 4b. Apply active context modifiers for this frame (between discount and store)
     let mut modified = discounted;
+    // Propagate a failure here instead of treating it as "no active contexts":
+    // swallowing the error would silently store the UNMODIFIED mass whenever
+    // the context read failed, so a reader could not tell a genuine absence of
+    // contexts from a read that errored out.
     let active_contexts = epigraph_db::ContextRepository::list_for_frame(pool, &viewer, frame_id)
         .await
-        .unwrap_or_default();
+        .map_err(|e| ApiError::DatabaseError {
+            message: format!("failed to load active context modifiers: {e}"),
+        })?;
     let now = chrono::Utc::now();
     // The contexts whose modifier applied, for the SCOPED_BY edges step 14
     // writes on the stamped transaction.
