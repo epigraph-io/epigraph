@@ -740,6 +740,7 @@ async fn main() {
             .with_bp_apply(bp_apply_from_env())
             .with_bp_max_concurrent(bp_max_concurrent_from_env())
             .with_guest_reads(guest_reads)
+            .with_explorer_base(env.explorer_base)
             .with_passkeys(passkeys)
             .with_edge_signer(edge_signer);
 

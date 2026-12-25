@@ -141,6 +141,7 @@ pub mod reasoning;
 /// The caller's own recall history (`GET /api/v1/recall-events`).
 #[cfg(feature = "db")]
 pub mod recall_events;
+#[cfg(feature = "db")]
 pub mod records;
 pub mod revoke_signature;
 /// The Rulings Docket read API (`GET /api/v1/rulings/...`).
