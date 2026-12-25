@@ -254,7 +254,7 @@ WALKERS = {
     "crates/epigraph-db/tests/refusal_code_matches_ratchet.rs": ("crates/*/src/*",),
     # The walk of shared_test_pool_ratchet.rs (every Rust source under crates/
     # and the workspace tests/, backlog d69abba9) and write_gate_crates_lint.rs
-    # (three crates' src, 47576915).
+    # (four crates' src, 47576915).
     "crates/epigraph-db/tests/rust_source/mod.rs": ("crates/*.rs", "tests/*.rs"),
     "crates/epigraph-db/tests/schema_contract.rs": (),
     # Every vector writer in every crate's src.
