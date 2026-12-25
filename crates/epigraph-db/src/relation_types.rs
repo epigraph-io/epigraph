@@ -9,10 +9,17 @@
 //!
 //! * a relation enforced on write refuses a wrong-typed edge
 //!   (`DbError::InvalidData`: 400 over HTTP) and nothing is written;
-//! * a registered relation that is not enforced yet is REPORT-ONLY: the edge
-//!   is written and one warning names the relation and the two types, never an
-//!   id;
+//! * a registered relation that is not enforced yet is REPORT-ONLY: the write
+//!   goes on and one warning names the relation and the two types, never an
+//!   id. It can fire for `associated_with`, `generated` and
+//!   `tests_hypothesis`: the epistemic relations are registered with
+//!   unconstrained ends;
 //! * an unregistered relation is unconstrained.
+//!
+//! It judges the edge submitted, not the row written. The create-if-absent
+//! probe answers with an existing row before it asks; the symmetric forms ask
+//! first, so they refuse a wrong-typed edge even where such a row is in force,
+//! and may report one that their guard then finds already stored.
 //!
 //! Outside it, each writing a fixed or allow-listed set that holds no enforced
 //! relation: the `INSERT` of `dekg migrate` (`PERSPECTIVE_OF`, `MEMBER_OF`,
@@ -41,7 +48,7 @@ pub(crate) fn check(
                 source_type,
                 target_type,
                 reason = %reason,
-                "an edge outside the relation registry was written (report-only)"
+                "an edge outside the relation registry was submitted (report-only)"
             );
             Ok(())
         }
