@@ -590,3 +590,65 @@ async fn a_create_resolves_to_a_public_row_then_to_the_oldest(pool: PgPool) {
         assert_eq!((row.id, inserted), (filed[1], false), "{decl:?}: {filed:?}");
     }
 }
+
+/// Of two public rows a document takes the one its paper asserts, though it is
+/// the younger, for as long as the assertion is in force; after that, the
+/// oldest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_withdrawn_assertion_no_longer_picks_the_documents_row(pool: PgPool) {
+    use epigraph_core::TenancyDecl;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "asserted-row").await;
+    let content = format!("asserted row {}", Uuid::new_v4());
+    let mut conn = pool.acquire().await.expect("conn");
+    let mut filed = Vec::new();
+    for age_hours in [1, 2] {
+        let mut claim = make_claim(&content, agent);
+        claim.created_at -= chrono::Duration::hours(age_hours);
+        ClaimRepository::create_strict(&mut conn, &claim, TenancyDecl::public(group))
+            .await
+            .expect("file a row");
+        filed.push(claim.id);
+    }
+    let [younger, older] = filed[..] else {
+        panic!("two rows: {filed:?}");
+    };
+    let paper = Uuid::new_v4();
+    sqlx::query("INSERT INTO papers (id, doi, title) VALUES ($1, '10.9999/asserted-row', 'P')")
+        .bind(paper)
+        .execute(&pool)
+        .await
+        .expect("paper");
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'paper', $2, 'claim', 'asserts') RETURNING id",
+    )
+    .bind(paper)
+    .bind(younger.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .expect("asserts edge");
+
+    // `valid_to`, as hours from now, and the row a create of the text resolves to.
+    for (ends_in_hours, expected) in [(None, younger), (Some(1), younger), (Some(-1), older)] {
+        sqlx::query("UPDATE edges SET valid_to = now() + make_interval(hours => $2) WHERE id = $1")
+            .bind(edge)
+            .bind(ends_in_hours)
+            .execute(&pool)
+            .await
+            .expect("set the end of the assertion");
+        let (row, inserted) = ClaimRepository::create_signed_reporting_conn(
+            &mut conn,
+            &make_claim(&content, agent),
+            TenancyDecl::public(group),
+            None,
+            Some(paper),
+        )
+        .await
+        .expect("create");
+        assert_eq!(
+            (row.id, inserted),
+            (expected, false),
+            "ends in {ends_in_hours:?} h: {filed:?}"
+        );
+    }
+}
