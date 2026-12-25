@@ -3684,6 +3684,10 @@ pub struct VisibilityActResponse {
     /// Saved revisions you read that the new audience cannot open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
+    /// The authors of what moved: `widened`, `merged` or `kept`; on a dry run,
+    /// what would happen to them (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 #[derive(Debug, Serialize)]

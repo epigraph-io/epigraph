@@ -145,6 +145,20 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          agent id and the document's spelling only",
     ),
     (
+        "epigraph-cli/src/operator/merge_authors.rs",
+        "describe",
+        "operator merge-authors CLI on the maintenance DSN (spec 7.J): prints the two author \
+         records the operator named, so that they can tell which two they join; a privileged \
+         operator act",
+    ),
+    (
+        "epigraph-db/src/repos/claim_visibility.rs",
+        "author_outcomes_conn",
+        "only the ids migration 476's act reports as `widened`, which are author records of an \
+         ingest: `epigraph_author_hold` keeps a person or any other principal out of them. Read \
+         on the caller's own session, to say whose name the act makes readable",
+    ),
+    (
         "epigraph-cli/src/operator/author_orcid_report.rs",
         "run",
         "operator report on the maintenance DSN (spec 7.J): a privileged operator act; it prints \

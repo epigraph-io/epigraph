@@ -16,6 +16,9 @@
 --     `epigraph_widen_act_papers`, `epigraph_paper_merged_into` and
 --     `epigraph_revert_paper_merge`, and the table `paper_merges`;
 --   * REFUSES, changing nothing:
+--       - while 476 is applied (the table `agent_merges` exists): it re-states
+--         `epigraph_widen_act_papers`, which this undo drops. Run
+--         docs/runbooks/476-undo.sql first;
 --       - while any `paper_merges` row is not reverted: its merged paper
 --         would lose its redirect and its revert record. Revert each first
 --         (`SELECT epigraph_revert_paper_merge(id, '<reason>') FROM
@@ -62,6 +65,11 @@ BEGIN
     IF v_live > 0 THEN
         RAISE EXCEPTION '406-undo: % paper merge(s) are not reverted; revert them first '
                         '(epigraph_revert_paper_merge). Nothing was changed', v_live
+            USING ERRCODE = '55000';
+    END IF;
+    IF to_regclass('public.agent_merges') IS NOT NULL THEN
+        RAISE EXCEPTION '406-undo: migration 476 is applied; run docs/runbooks/476-undo.sql '
+                        'first. Nothing was changed'
             USING ERRCODE = '55000';
     END IF;
     -- 406's body is 370's plus one statement: stripped of it, 370's md5.

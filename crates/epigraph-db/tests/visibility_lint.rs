@@ -2477,6 +2477,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "clear_author_outcomes_conn",
+        "SETs migration 476's transaction-local report setting to empty before a widening act, \
+         so that the act's own answer is what is read. Reads and writes no table.",
+    ),
+    (
+        "claim_visibility.rs",
+        "author_outcomes_conn",
+        "READ of migration 476's transaction setting, the ids the widening act that just ran on \
+         this transaction reported, and of `agents.display_name` for the author records it \
+         widened. `agents` has no `visibility` column; its row security on the act's \
+         caller-STAMPED transaction leaves out a group's record the caller may not read. \
+         `epigraph_engine::visibility_act::apply` is the only caller.",
+    ),
+    (
+        "claim_visibility.rs",
         "set_agent_default_conn",
         "WRITE through 209's definer `epigraph_set_agent_default_group` on a STAMPED \
          transaction: one agent's `default_group_id` / `default_private`, authority decided in the \
@@ -4493,6 +4508,13 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "UPDATE by id of `activities` (no visibility or owner_group_id column, no row \
          security), so there is no predicate to splice. routes/activities.rs first checks that \
          the caller speaks for the activity's agent, on the same stamped transaction.",
+    ),
+    (
+        "agent.rs",
+        "merged_into",
+        "READ through migration 476's app-callable definer `epigraph_agent_merged_into(agent)`: \
+         one agent id, only when the stamped session may read both author records. No corpus \
+         row; the caller then reads the answered id on the same stamped connection.",
     ),
     (
         "agent.rs",

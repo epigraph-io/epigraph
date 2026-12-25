@@ -1192,6 +1192,24 @@ impl AgentRepository {
         }
     }
 
+    /// The author record that `id` was merged into (migration 476), at the end
+    /// of its chain of merges in force; `None` when it was not merged, and to
+    /// a session that may not read both records.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    pub async fn merged_into<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<Option<Uuid>, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT public.epigraph_agent_merged_into($1)")
+                .bind(id)
+                .fetch_one(executor)
+                .await?,
+        )
+    }
+
     /// Get an agent by their public key
     ///
     /// # Errors

@@ -7855,6 +7855,36 @@ the commit that closes it. No block is open.
   function a trigger of 472 calls, and before 426's and 421's, since it restores their bodies). **Deploy order:** migrate, then restart on the binary without a
   pause (`docs/deploy.md`, row 472, has the repair of an analysis recorded in between). **Validated
   on a throwaway database when written.**
+- **476**: `author_widening_and_merge` (backlog 34864fb5, the author half of 406's widening). At
+  the end of `epigraph_widen_act_papers` (406's body plus one call; md5 precondition, 55000) both
+  widening acts take along the group author nodes (405) of the claims and documents they moved
+  (`epigraph_widen_act_authors`): a node with an ORCID the target scope already has is MERGED into
+  that node, one with only a name match is kept and reported, any other is widened in place. Only
+  its authorships open; every edge that did is in the answer. An
+  organization they are affiliated with follows in place, once all its authors' work may be read
+  there. The ORCID is the one an ingest recorded on the node's `authored` edge, never `agents.orcid`, and one the session can
+  read. Three
+  rules have one small function each and can be changed alone: which authors follow
+  (`epigraph_author_widening_candidates`), what keeps one out of a share
+  (`epigraph_author_narrower_reference`), what counts as the same name
+  (`epigraph_author_name_matches`). A merge moves every edge (ingest marker and signature
+  kept), re-meets it, closes parallels, moves the 371 links,
+  rewrites the ingest records' author lists, keeps the merged row in its group under a retired
+  key, and leaves one `agent_merges` row. `epigraph_agent_merged_into(agent)` (application
+  EXECUTE) resolves a merged id for a caller who may read both rows.
+  `epigraph_revert_agent_merge(merge, reason)` puts everything back and records the pair in
+  `agent_kept_distinct`, which stops every later automatic merge of the two, also through a third
+  node; `epigraph_merge_authors(canonical, duplicate, reason)` is a person naming both, and ends
+  the mark. Both maintenance only; refusals AGM01-AGM12. The two tables hold no application
+  privilege and are on `rls_enforcement.rs::NO_APP_SELECT`. The act's answer about the authors is
+  the transaction setting `epigraph.author_widening_report`; `epigraph.author_widening_act` is the
+  declaration around each change of a node's scope. Registered in `tenancy_backfill`'s
+  deferred-definer and EXECUTE registers. Pinned by `epigraph-db/tests/author_widening_476.rs` and,
+  as the application role, `epigraph-mcp/tests/author_widening_app_role.rs`. Undo:
+  `docs/runbooks/476-undo.sql` (binary first; refuses while a merge is not reverted or a pair is
+  kept distinct; before the undos of 475, 472, 470, 456, 455, 406, 405 and 368). **Deploy order:** migrate before
+  the binary, whose `get_agent` calls `epigraph_agent_merged_into`. **Validated on a throwaway
+  database when written.**
 
 - **474**: `narrowing_estimate_skips_group_author_nodes` (backlog 34864fb5, in part).
   `epigraph_narrowing_readers_losing(boolean, uuid, uuid)` (396), the number `narrow_claims`
