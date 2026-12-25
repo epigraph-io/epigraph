@@ -34,7 +34,7 @@
 
 use async_trait::async_trait;
 use epigraph_cli::cross_source_recent::{
-    select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs,
+    due_seeds_sql, select_due_seeds, select_recent_seeds, sweep_seeds, SweepInputs,
 };
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient, VerifyReport};
@@ -478,10 +478,10 @@ async fn seed_selection_skips_structural_claims(pool: PgPool) {
     );
 }
 
-/// `CorpusStatsRepository::cross_source_sweep_status_conn` states the default
-/// sweep's selection rule a second time, on another crate's side. Where nothing
-/// was ever stamped the two must agree claim for claim, whichever kinds of
-/// claim the corpus holds.
+/// `CorpusStatsRepository::cross_source_sweep_status_conn` counts with the
+/// default sweep's own rule. Where nothing was ever stamped the two agree, and
+/// the sweep's query holds no condition besides that rule and the due time: one
+/// added there would leave the count behind, whatever claims this corpus holds.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_never_scanned_count_is_what_the_default_sweep_would_take(pool: PgPool) {
     async fn status(pool: &PgPool) -> epigraph_db::repos::corpus_stats::CrossSourceSweepStatus {
@@ -491,6 +491,20 @@ async fn the_never_scanned_count_is_what_the_default_sweep_would_take(pool: PgPo
             .await
             .expect("sweep status")
     }
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        words(&due_seeds_sql()),
+        words(&format!(
+            "SELECT id FROM claims \
+              WHERE (last_match_scan_at IS NULL \
+                     OR last_match_scan_at < now() - INTERVAL '7 days') \
+                AND {} \
+              ORDER BY created_at DESC LIMIT $2",
+            epigraph_db::repos::corpus_stats::CROSS_SOURCE_SEED_RULE
+        )),
+        "a condition on the seeds belongs in CROSS_SOURCE_SEED_RULE, so that the count has it too"
+    );
+
     let a = insert_agent(&pool).await;
     // No (superseded, embedded) row: migration 052's CHECK refuses one.
     for level in [None, Some(0), Some(1), Some(2), Some(3)] {
