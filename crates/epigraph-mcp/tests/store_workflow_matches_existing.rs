@@ -46,6 +46,8 @@ fn goal_vector(text: &str) -> Vec<f32> {
     let mut words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty() && !STOP_WORDS.contains(w))
+        // A real embedding hardly moves with a number, so none is counted.
+        .filter(|w| !w.bytes().all(|b| b.is_ascii_digit()))
         .collect();
     words.sort_unstable();
     words.dedup();
@@ -205,6 +207,27 @@ async fn a_reworded_goal_matches_the_existing_lineage_unless_forced(pool: PgPool
     assert_eq!(row_count(&pool).await, base + 3);
 }
 
+/// Two goals that differ only in their date are two plans, though they embed
+/// to the same vector here; the same date worded another way is one plan
+/// (backlog b8dfc935; the rule's own tests are
+/// `epigraph-ingest-executor/tests/workflow_goal_token_match.rs`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn goals_that_differ_in_a_date_are_different_lineages(pool: PgPool) {
+    let (server, viewer) = server_with_goal_embedder(&pool).await;
+    let first = store(&server, &viewer, "Tidy the garden shed on 2026-10-22", None).await;
+    let next = store(&server, &viewer, "Tidy the garden shed on 2026-10-29", None).await;
+    assert_eq!(next["matched_existing"], serde_json::json!(false), "{next}");
+    assert_ne!(next["workflow_id"], first["workflow_id"], "{next}");
+
+    let reworded = store(&server, &viewer, "On 2026/10/29, tidy garden shed", None).await;
+    assert_eq!(
+        reworded["matched_existing"],
+        serde_json::json!(true),
+        "{reworded}"
+    );
+    assert_eq!(reworded["workflow_id"], next["workflow_id"], "{reworded}");
+}
+
 /// The exact goal of a row with NO goal embedding (rows stored before
 /// store_workflow embedded goals, and `embed: false` ingests) is still the
 /// ingest's own no-op: it must not be "matched" to another lineage whose goal
@@ -308,7 +331,9 @@ async fn tenancy_of(pool: &PgPool, workflow_id: &serde_json::Value) -> (String, 
 ///   (goal text, deviation reasons, outcome_details) onto a public plan. The
 ///   new lineage lands private to the stranger's own group;
 /// * a paraphrase of a plan in its own default tenancy IS matched (the
-///   positive control: the matching runs at all here).
+///   positive control: the matching runs at all here);
+/// * a lineage of its own tenancy whose newer generation it cannot read is
+///   not matched: the generation it can read is not the real head.
 #[sqlx::test(migrations = "../../migrations")]
 async fn matching_never_discloses_a_plan_the_caller_cannot_read(pool: PgPool) {
     let (_, group) = fixture::seed_agent_with_group(&pool, "swm-owner").await;
@@ -393,6 +418,46 @@ async fn matching_never_discloses_a_plan_the_caller_cannot_read(pool: PgPool) {
     let json = first_text(&r);
     assert_eq!(json["matched_existing"], serde_json::json!(true), "{json}");
     assert_eq!(json["workflow_id"], serde_json::json!(own.to_string()));
+
+    let forked = format!("forked-{tag}");
+    let forked_goal = format!("Index the photo archive on the laptop {tag}");
+    let (gen0, gen1) = (Uuid::new_v4(), Uuid::new_v4());
+    seeded_generation(
+        &pool,
+        gen0,
+        &forked,
+        0,
+        None,
+        &forked_goal,
+        "group",
+        own_group,
+    )
+    .await;
+    seeded_generation(
+        &pool,
+        gen1,
+        &forked,
+        1,
+        Some(gen0),
+        &forked_goal,
+        "group",
+        group,
+    )
+    .await;
+    let r = epigraph_mcp::tools::workflows::store_workflow(
+        &server,
+        &stranger,
+        params(&format!("Index photo archive on laptop {tag}"), None),
+        None,
+    )
+    .await
+    .expect("store_workflow");
+    let json = first_text(&r);
+    assert_eq!(
+        json["matched_existing"],
+        serde_json::json!(false),
+        "sent to a generation that is not the lineage's head: {json}"
+    );
 }
 
 /// A keyed TEAM group (kind 'team' carries a 32-byte key) with `member` as a
@@ -503,7 +568,7 @@ async fn a_match_names_the_lineage_head_not_a_superseded_generation(pool: PgPool
     let gen1 = Uuid::new_v4();
     let goal0 = format!("Archive the stale build caches on the runners {tag}");
     // The head's goal was reworded enough that it is NOT itself a hit.
-    let goal1 = format!("Prune runner disk space weekly with a retention policy {tag}");
+    let goal1 = format!("Prune runner disk space with a retention policy {tag}");
     seeded_generation(&pool, gen0, &canonical, 0, None, &goal0, "group", own_group).await;
     seeded_generation(
         &pool,
