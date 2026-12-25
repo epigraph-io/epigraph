@@ -1141,36 +1141,90 @@ pub async fn unmark_duplicate(
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
     let dup = parse_uuid(&params.claim_id)?;
-    let out =
-        unmark_duplicate_expecting(server, viewer, auth, dup, UnmarkExpectation::default()).await?;
+    let UnmarkGate {
+        canonical,
+        chain,
+        author,
+        content,
+        caller,
+        borrowed,
+    } = unmark_gate(server, viewer, auth, dup).await?;
+    let chain =
+        chain.map_err(|why| invalid_params(format!("claim {dup} {why}; nothing was written")))?;
+
+    // No administrative connection: refuse before anything is written.
+    let mut session = crate::maintenance::admin_cascade_session(server)
+        .await
+        .map_err(|reason| {
+            crate::errors::denied(format!("{UNMARK_NEEDS_ADMIN_CONNECTION} ({reason})"))
+        })?;
+
+    let trigger = CascadeTrigger::new(
+        CascadeCause::Undedup,
+        Some(caller),
+        auth.map(OauthPrincipal::from),
+        dup,
+        Some(canonical),
+    );
+    let audit = borrowed.map(|borrow| BorrowedUnmarkAudit {
+        caller,
+        borrow,
+        claim: dup,
+    });
+    let (conn, admin_viewer) = session.split();
+    let (outcome, belief_cascade) = admin_cascade::apply_unmark_checked(
+        conn,
+        admin_viewer,
+        viewer,
+        &trigger,
+        dup,
+        canonical,
+        Some(&chain),
+        audit
+            .as_ref()
+            .map(|a| a as &dyn admin_cascade::UnmarkPrecondition),
+    )
+    .await
+    .map_err(unmark_refusal)?;
+
+    // Current again: embed post-commit, best-effort (CLAUDE.md's write-path
+    // rule), through the claim's author like every other write path.
+    let embedded = crate::claim_helper::embed_claim_author_stamped(
+        server,
+        author,
+        dup,
+        &content,
+        None,
+        "unmark_duplicate",
+    )
+    .await;
+
+    let out = serde_json::json!({
+        "duplicate_id": dup,
+        "canonical_id": outcome.canonical_id,
+        "current_canonical_id": outcome.current_canonical_id,
+        "mode": "unmark_duplicate",
+        "embedded": embedded,
+        "cascade": outcome.cascade,
+        "belief_cascade": belief_cascade,
+    });
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&out).map_err(internal_error)?,
     )]))
 }
 
-/// Which mark a caller means to undo (`revert_label_dedup`): the canonical it
-/// was marked onto and, when known, the identity edge that mark wrote. A claim
-/// marked since onto another claim, or marked again (a new identity edge),
-/// is refused with nothing written.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct UnmarkExpectation {
-    pub canonical: Option<uuid::Uuid>,
-    pub identity_edge: Option<uuid::Uuid>,
-}
-
 /// What [`unmark_gate`] proved: the claim's canonical, its author and text,
 /// and who the un-mark is attributed to.
-pub(crate) struct UnmarkGate {
-    pub canonical: uuid::Uuid,
+struct UnmarkGate {
+    canonical: uuid::Uuid,
     /// The canonical, then each claim that replaced it since, ending with the
     /// current one the duplicate is restored against (operator ruling R-11);
     /// the caller's authority was checked over every one of them. `Err` with
     /// the reason when the duplicate has no dedup identity edge (reported
     /// first, as the act does: R-7), or there is no current canonical (one of
     /// the chain is itself a marked duplicate, or was deprecated): the un-mark
-    /// refuses then, and a batch that un-marks that claim first may still
-    /// proceed.
-    pub chain: Result<Vec<uuid::Uuid>, String>,
+    /// refuses then.
+    chain: Result<Vec<uuid::Uuid>, String>,
     author: uuid::Uuid,
     content: String,
     /// The agent that called. The un-mark is attributed to it on the
@@ -1184,19 +1238,17 @@ pub(crate) struct UnmarkGate {
 
 /// Every check `unmark_duplicate` makes before it writes, and nothing else:
 /// the claim and its canonical read through the CALLER (a claim it cannot
-/// read is "not found", like a missing one), the expectation, then the same
-/// gate as mark_duplicate and the database's own write predicate on the
-/// caller's stamped transaction, rolled back. Not a rehearsal of the act:
+/// read is "not found", like a missing one), then the same gate as
+/// mark_duplicate and the database's own write predicate on the caller's
+/// stamped transaction, rolled back. Not a rehearsal of the act:
 /// once operator binding is armed, an application session may not clear a
 /// `supersedes` at all (migration 153), and the act that commits runs with
-/// the reversal on the administrative connection. Read-only, so a caller can
-/// prove a batch of un-marks admissible before writing any of it.
-pub(crate) async fn unmark_gate(
+/// the reversal on the administrative connection.
+async fn unmark_gate(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,
     dup: uuid::Uuid,
-    expected: UnmarkExpectation,
 ) -> Result<UnmarkGate, McpError> {
     let (canonical, chain, author, content) = {
         let mut tx = crate::claim_helper::begin_author_stamped_tx(
@@ -1213,17 +1265,6 @@ pub(crate) async fn unmark_gate(
             .supersedes
             .ok_or_else(|| invalid_params(format!("claim {dup} is not a marked duplicate")))?
             .into();
-        if let Some(edge) = expected.identity_edge {
-            let live = ClaimRepository::dedup_identity_edge_of(&mut *tx, viewer, dup)
-                .await
-                .map_err(internal_error)?;
-            if live.map(|(id, _)| id) != Some(edge) {
-                return Err(invalid_params(format!(
-                    "claim {dup} no longer carries the mark with identity edge {edge} (it was \
-                     un-marked or marked again since); nothing was written"
-                )));
-            }
-        }
         // A canonical superseded or consolidated since is followed to its
         // current replacement, and the reversal acts on every claim of that
         // chain, so the caller's authority is checked over each below.
@@ -1237,12 +1278,6 @@ pub(crate) async fn unmark_gate(
             claim.content.clone(),
         )
     };
-    if let Some(expected) = expected.canonical.filter(|e| *e != canonical) {
-        return Err(invalid_params(format!(
-            "claim {dup} is now a duplicate of {canonical}, not of {expected}; nothing was \
-             written"
-        )));
-    }
     let (mut tx, _, caller, borrowed) = begin_claim_act(
         server,
         viewer,
@@ -1307,12 +1342,12 @@ pub(crate) async fn unmark_gate(
     })
 }
 
-/// The answer the un-mark tools give when the administrative un-mark changed
+/// The answer `unmark_duplicate` gives when the administrative un-mark changed
 /// nothing ([`admin_cascade::UnmarkRefusal`]): an act refusal of authority is
 /// a denial (`INVALID_REQUEST`), as on every other write tool; any other act
 /// refusal, and a mark with no record to reverse, is the caller's to correct
 /// (`INVALID_PARAMS`), with its text; a failure is a redacted internal error.
-pub(crate) fn unmark_refusal(e: admin_cascade::UnmarkRefusal) -> McpError {
+fn unmark_refusal(e: admin_cascade::UnmarkRefusal) -> McpError {
     match e {
         admin_cascade::UnmarkRefusal::Act {
             kind: epigraph_db::RefusalKind::Authority,
@@ -1365,85 +1400,6 @@ impl admin_cascade::UnmarkPrecondition for BorrowedUnmarkAudit {
             })
         }
     }
-}
-
-/// [`unmark_duplicate`]'s body, for a caller that knows which dedup it means
-/// to undo (`revert_label_dedup`, see [`UnmarkExpectation`]). Returns the
-/// tool's response object.
-pub(crate) async fn unmark_duplicate_expecting(
-    server: &EpiGraphMcpFull,
-    viewer: &epigraph_db::visibility::Viewer,
-    auth: Option<&epigraph_auth::AuthContext>,
-    dup: uuid::Uuid,
-    expected: UnmarkExpectation,
-) -> Result<serde_json::Value, McpError> {
-    let UnmarkGate {
-        canonical,
-        chain,
-        author,
-        content,
-        caller,
-        borrowed,
-    } = unmark_gate(server, viewer, auth, dup, expected).await?;
-    let chain =
-        chain.map_err(|why| invalid_params(format!("claim {dup} {why}; nothing was written")))?;
-
-    // No administrative connection: refuse before anything is written.
-    let mut session = crate::maintenance::admin_cascade_session(server)
-        .await
-        .map_err(|reason| {
-            crate::errors::denied(format!("{UNMARK_NEEDS_ADMIN_CONNECTION} ({reason})"))
-        })?;
-
-    let trigger = CascadeTrigger::new(
-        CascadeCause::Undedup,
-        Some(caller),
-        auth.map(OauthPrincipal::from),
-        dup,
-        Some(canonical),
-    );
-    let audit = borrowed.map(|borrow| BorrowedUnmarkAudit {
-        caller,
-        borrow,
-        claim: dup,
-    });
-    let (conn, admin_viewer) = session.split();
-    let (outcome, belief_cascade) = admin_cascade::apply_unmark_checked(
-        conn,
-        admin_viewer,
-        viewer,
-        &trigger,
-        dup,
-        canonical,
-        Some(&chain),
-        audit
-            .as_ref()
-            .map(|a| a as &dyn admin_cascade::UnmarkPrecondition),
-    )
-    .await
-    .map_err(unmark_refusal)?;
-
-    // Current again: embed post-commit, best-effort (CLAUDE.md's write-path
-    // rule), through the claim's author like every other write path.
-    let embedded = crate::claim_helper::embed_claim_author_stamped(
-        server,
-        author,
-        dup,
-        &content,
-        None,
-        "unmark_duplicate",
-    )
-    .await;
-
-    Ok(serde_json::json!({
-        "duplicate_id": dup,
-        "canonical_id": outcome.canonical_id,
-        "current_canonical_id": outcome.current_canonical_id,
-        "mode": "unmark_duplicate",
-        "embedded": embedded,
-        "cascade": outcome.cascade,
-        "belief_cascade": belief_cascade,
-    }))
 }
 
 #[cfg(test)]

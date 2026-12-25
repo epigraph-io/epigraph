@@ -7,10 +7,10 @@ a canonical claim and marks every other member a duplicate of it through the
 API, `POST /api/v1/claims/{dup}/dedup {"canonical_id": ...}`: the same act as
 MCP `mark_duplicate`. That act retires the duplicate (`supersedes = canonical`,
 `is_current = false`, both embeddings nulled), writes its `same_as` identity
-edge carrying `properties.dedup` (so `unmark_duplicate` can reverse it and
-`label_dedup_index_view` reads it), and runs the administrative cascade that
-moves its evidence, edges and mass functions onto the canonical with a revert
-record, plus the belief re-derivation.
+edge carrying `properties.dedup` (so `unmark_duplicate` can reverse it),
+and runs the administrative cascade that moves its evidence, edges and mass
+functions onto the canonical with a revert record, plus the belief
+re-derivation.
 
 The database is READ ONLY here (a read-only session): it picks canonicals and
 skips members already retired. Until 2026-10 the script marked duplicates with
@@ -20,8 +20,8 @@ wrote no identity edge. Those marks are un-markable once an operator's
 `unmark_duplicate` then makes the claim current again and restores nothing
 (that SQL kept no repair record; the answer says `legacy_mark`). A legacy mark
 the backfill cannot reconstruct is refused with the reason. Until backfilled,
-the index view does not see them. The backfill is an operator task, not this
-script's.
+no reader of the identity edge sees them. The backfill is an operator task,
+not this script's.
 
 This is the *S3 fuzzy* layer (cross-agent semantic equivalence). The S2
 content-hash-keyed dedup that gates migration 107 is a separate tool.

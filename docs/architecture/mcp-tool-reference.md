@@ -1306,9 +1306,8 @@ USE IT when one claim restates another and only one should stay current; the
 canonical must be CURRENT (a mark onto a retired claim is refused with nothing
 written). For two claims that should BOTH stay current, link them instead
 (link_epistemic with SAME_MEANING_AS for a belief-neutral identity link, or
-link_epistemic corroborates when one should support the other's belief); for
-an operational index family (a lead list, a tracker), use plan_label_dedup /
-apply_label_dedup (docs/conventions/duplicates-and-index-hygiene.md).
+link_epistemic corroborates when one should support the other's belief). See
+docs/conventions/duplicates-and-index-hygiene.md.
 
 WHO MAY: scope claims:write, and the caller must WRITE the group that owns the
 DUPLICATE (admin or writer membership; being its author is not enough), or

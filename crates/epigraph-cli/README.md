@@ -43,7 +43,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `epigraph-privatize` | admin | Client half of the seal ceremony: seals, unseals and reseals a plan's members over HTTP with locally derived keys. |
 | `epigraph-tenancy-backfill` | admin | The batched tenancy backfill of pre-existing rows (`run`, one-shot), and the `verify` subcommand used as a standing deploy pre-flight. |
 | `bootstrap_clients` | admin | Idempotently provisions the three service OAuth clients of a new deployment. |
-| `unmark_duplicate` | admin | Un-marks a duplicate (or every mark of one label-dedup apply) on the maintenance connection. |
+| `unmark_duplicate` | admin | Un-marks a duplicate on the maintenance connection. |
 | `export_provenance` | admin | Exports a claim's provenance graph as PROV-O JSON-LD; read-only. |
 | `recompute_claim_belief` | standing | Drains the belief recompute queue (`--from-queue`, every 5 min on the recompute-belief timer, migration 386), and recomputes the cached belief columns of listed claims from their current mass functions as an operator wave. |
 | `recompute_betp` | admin | Reviewed belief-cache waves over evidenced atoms, and the accepted-vacate path. |

@@ -155,11 +155,6 @@ pub struct EpiGraphMcpFull {
     /// constructor and unless `main` reads it: with none, both refuse (they
     /// cannot name a page or a record).
     pub(crate) public_base_url: Option<String>,
-    /// The label-dedup tools' profile root, stdio pin and `max_claims` cap,
-    /// read once at startup ([`Self::with_label_dedup_config`]). The default
-    /// has no root and no pin, so stdio `profile_path` is refused until `main`
-    /// sets one.
-    pub(crate) label_dedup: Arc<crate::tools::label_dedup::LabelDedupConfig>,
     /// What a textless BBA write aimed at a compound does
     /// (`EPIGRAPH_COMPOUND_WRITE_GUARD`, `epigraph_engine::compound_write_guard`):
     /// `submit_ds_evidence` reads it. Every constructor takes the mode this
@@ -1095,8 +1090,7 @@ impl EpiGraphMcpFull {
     ///
     /// Not the dispatch gate: [`Self::refuse_if_read_only`] refuses every
     /// write tool in `call_tool`. This guards a tool function a test or
-    /// another module calls directly, past dispatch (`tools::matching`,
-    /// `tools::label_dedup`).
+    /// another module calls directly, past dispatch (`tools::matching`).
     pub(crate) fn reject_if_read_only(&self) -> Result<(), McpError> {
         if self.read_only {
             Err(crate::errors::denied(
@@ -1168,7 +1162,6 @@ impl EpiGraphMcpFull {
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
             public_base_url: None,
-            label_dedup: Arc::new(crate::tools::label_dedup::LabelDedupConfig::default()),
             compound_write_guard: epigraph_engine::belief_modes::current().compound_write_guard(),
             contradict_compound_guard: epigraph_engine::belief_modes::current()
                 .contradict_compound_guard(),
@@ -1261,17 +1254,6 @@ impl EpiGraphMcpFull {
         self
     }
 
-    /// Set the label-dedup tools' profile root, stdio pin and `max_claims`
-    /// cap (`main` passes `LabelDedupConfig::from_env()`).
-    #[must_use]
-    pub fn with_label_dedup_config(
-        mut self,
-        config: crate::tools::label_dedup::LabelDedupConfig,
-    ) -> Self {
-        self.label_dedup = Arc::new(config);
-        self
-    }
-
     /// Declare that this server's `pool` is a PRIVILEGED (BYPASSRLS)
     /// maintenance pool, so a write path that would otherwise stamp a
     /// connection may run a plain transaction on it instead. `reason` is
@@ -1337,7 +1319,6 @@ impl EpiGraphMcpFull {
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
             public_base_url: None,
-            label_dedup: Arc::new(crate::tools::label_dedup::LabelDedupConfig::default()),
             compound_write_guard: epigraph_engine::belief_modes::current().compound_write_guard(),
             contradict_compound_guard: epigraph_engine::belief_modes::current()
                 .contradict_compound_guard(),
@@ -1637,7 +1618,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Mark a claim as a duplicate of a CURRENT canonical claim WITHOUT creating a new claim: the duplicate gets supersedes and is_current=false plus a same_as identity edge to the canonical (properties.dedup records this tool, the rule and your reason); the canonical's row is untouched. A duplicate that is already retired (superseded, retracted or deprecated) is refused, nothing written. A mark can be undone: unmark_duplicate (or HTTP POST /api/v1/claims/:id/undedup) on a server holding the maintenance connection; request servers refuse it, and there an operator runs the `unmark_duplicate` CLI on the maintenance DSN. Undoing a mark therefore takes an operator: mark only what you are sure of. For two claims that should BOTH stay current use link_epistemic (SAME_MEANING_AS or corroborates); for an index family use plan_label_dedup / apply_label_dedup. WHO MAY: claims:write and WRITE access to the groups that own the duplicate and the canonical (authorship is not enough), or claims:admin (acting with this server's agent's authority only while the token's client record still grants claims:admin; else ADM02, nothing written). An unreadable claim is not found; a readable duplicate you may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\". The cascade is reported as cascade.status=\"deferred\" (the replay timer applies it): the duplicate's edges move to the canonical, except the edges that record the duplicate itself, which stay on it: an agent's authorship of it, a supersede act edge, retracted edges, lineage (supersedes, in any case) edges, the same_as identity edge, the document ingest's own edges, and a non-public duplicate's executes edges; an edge the canonical already has is retracted instead of moved, and edge-keyed mass functions move with their edges. Use POST /api/v1/claims/:id/dedup for audit-trail provenance. Details: docs/architecture/mcp-tool-reference.md#mark_duplicate"
+        description = "Mark a claim as a duplicate of a CURRENT canonical claim WITHOUT creating a new claim: the duplicate gets supersedes and is_current=false plus a same_as identity edge to the canonical (properties.dedup records this tool, the rule and your reason); the canonical's row is untouched. A duplicate that is already retired (superseded, retracted or deprecated) is refused, nothing written. A mark can be undone: unmark_duplicate (or HTTP POST /api/v1/claims/:id/undedup) on a server holding the maintenance connection; request servers refuse it, and there an operator runs the `unmark_duplicate` CLI on the maintenance DSN. Undoing a mark therefore takes an operator: mark only what you are sure of. For two claims that should BOTH stay current use link_epistemic (SAME_MEANING_AS or corroborates). WHO MAY: claims:write and WRITE access to the groups that own the duplicate and the canonical (authorship is not enough), or claims:admin (acting with this server's agent's authority only while the token's client record still grants claims:admin; else ADM02, nothing written). An unreadable claim is not found; a readable duplicate you may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\". The cascade is reported as cascade.status=\"deferred\" (the replay timer applies it): the duplicate's edges move to the canonical, except the edges that record the duplicate itself, which stay on it: an agent's authorship of it, a supersede act edge, retracted edges, lineage (supersedes, in any case) edges, the same_as identity edge, the document ingest's own edges, and a non-public duplicate's executes edges; an edge the canonical already has is retracted instead of moved, and edge-keyed mass functions move with their edges. Use POST /api/v1/claims/:id/dedup for audit-trail provenance. Details: docs/architecture/mcp-tool-reference.md#mark_duplicate"
     )]
     async fn mark_duplicate(
         &self,
@@ -1673,71 +1654,6 @@ impl EpiGraphMcpFull {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         crate::tools::supersede::unmark_duplicate(self, viewer, params, auth).await
-    }
-
-    #[tool(
-        description = "Plan a label-family dedup pass over an operational INDEX family (label dedup is index bookkeeping, never a merge of knowledge claims: mark those one by one with mark_duplicate). READ-ONLY. The family and its rules come from a dedup profile (schema label-dedup-profile/v2, every family declared family_kind 'index') pinned by profile_hash, and every family it names must be on this server's index-family allowlist (EPIGRAPH_LABEL_DEDUP_INDEX_FAMILIES; empty refuses all, FAMILY_NOT_ALLOWED / FAMILY_NOT_INDEX before any family read): on stdio a profile_path under this server's profile root (EPIGRAPH_MCP_PROFILE_ROOT), and profile_hash must equal the server's pin (EPIGRAPH_MCP_PROFILE_PIN) when one is set; over HTTP inline profile_json; or profile_claim_id, a claim (read as you) whose content is the profile's exact bytes, over HTTP or, under a pin, on stdio. profile_source reports which. Reads every CURRENT family claim YOU can read (rows you cannot read are invisible), in id order, up to max_claims (default and server cap 5000; a larger request is clamped and reported), each with the duplicates its own owner already marked onto it (their fields, such as a later deadline, count where the claim's own do; another owner's are ignored and listed in coverage.foreign_duplicates_ignored). Returns plan_hash, coverage (members, truncated, snapshot_at), hygiene, clusters (survivor, losers, carried ids), review_pairs, vetoed_chains, past_due, lifecycle, signal sections, the write units apply would run (label writes, and per cluster the losers it marks duplicates of the survivor), write_check (per write target, whether your identity may write it) and unit_check (per unit, whether it is predicted to apply: every member owned, ONE owner across the cluster, else review, and per mark whether your own write authority admits the dedup act). plan_hash covers profile_hash, run_tag, as_of, sections and the units (marks included) only."
-    )]
-    async fn plan_label_dedup(
-        &self,
-        Parameters(params): Parameters<crate::types::PlanLabelDedupParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::plan_label_dedup(self, viewer, params, auth).await
-    }
-
-    #[tool(
-        description = "Apply a label-family dedup plan you reviewed. Takes the plan_label_dedup arguments plus plan_hash. Re-plans from live state first and writes nothing when the family read was truncated (refused TRUNCATED) or the fresh plan_hash differs (refused PLAN_DRIFT, with the fresh plan to review). Otherwise runs each unit in ONE transaction as your write identity: a cluster MARKS every loser a duplicate of its survivor through mark_duplicate's act (the loser becomes non-current, keeps its labels and evidence, and gains a same_as identity edge whose properties.dedup records this tool, the matching tier, run_tag and plan_hash; the cascade runs on the administrative connection or is deferred), then writes the survivor's labels; a hygiene, close-out or lifecycle unit writes labels through the update_labels path. A cluster of more than one owner is never marked, whatever your grant: it fails CROSS_OWNER_MEMBER and is listed in review. Every member and every write target must be yours (CROSS_OWNER_MEMBER / TARGET_NOT_OWNED); over HTTP claims:admin passes ownership, but a mark still needs your own write authority, as mark_duplicate's: you must write the duplicate and the group that owns the (still current) canonical (MARK_REFUSED otherwise). A refused unit writes nothing and later units continue. Returns status applied | nothing_to_do | refused, per-unit results, counts, review, applied_marks and applied_units (every label each committed write actually changed): pass both to revert_label_dedup to undo the apply. Its un-marks need the administrative (maintenance) connection, which request-serving servers do not hold, so no tool reverts a whole apply with marks and undoing a mark takes an operator: the operator un-marks the apply's marks with the `unmark_duplicate` CLI (--applied-marks <this response>) on the maintenance DSN, and revert_label_dedup with applied_units alone reverses the label writes."
-    )]
-    async fn apply_label_dedup(
-        &self,
-        Parameters(params): Parameters<crate::types::ApplyLabelDedupParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::apply_label_dedup(self, viewer, params, auth).await
-    }
-
-    #[tool(
-        description = "Classify up to 100 would-be claims against a label family before filing them. READ-ONLY. Same profile arguments as plan_label_dedup. Each candidate gets verdict new (file it), match (an auto-merge rule matched a live member: matched_id, tier), review (similar, a human decides), or match_only (matched only a closed signal, with include_closed_signals). Reads only claims you can read; a family read that hit max_claims is refused (TRUNCATED) rather than answered new."
-    )]
-    async fn probe_label_dedup(
-        &self,
-        Parameters(params): Parameters<crate::types::ProbeLabelDedupParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::probe_label_dedup(self, viewer, params, auth).await
-    }
-
-    #[tool(
-        description = "Undo one apply_label_dedup from its own response: pass its applied_units and applied_marks verbatim. With marks, it runs only on a server holding the administrative (maintenance) connection; request-serving servers refuse it (a label-only revert runs anywhere). There undoing the marks takes an operator: the `unmark_duplicate` CLI (--applied-marks <the apply response>) on the maintenance DSN un-marks them, and this tool with applied_units alone (no applied_marks) reverses the label writes. Nothing is written until every un-mark is proved admissible: the server's administrative connection (ADMIN_CONNECTION_REQUIRED), and per un-mark unmark_duplicate's own gate with the claim still carrying the mark the apply made (same canonical and identity_edge; a canonical itself marked must be un-marked earlier in the same call), else UNMARK_REFUSED naming each. Then reverses the label writes (newest first, each through the update_labels path), then un-marks each duplicate (newest first, through unmark_duplicate). Every step takes the gates its single-claim tool takes. Returns status reverted | partial and every step with its outcome."
-    )]
-    async fn revert_label_dedup(
-        &self,
-        Parameters(params): Parameters<crate::types::RevertLabelDedupParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::revert_label_dedup(self, viewer, params, auth).await
-    }
-
-    #[tool(
-        description = "List up to 100 canonical claims by id, each with every claim marked a duplicate of it (followed down a chain of marks): the label-dedup index view. READ-ONLY. A marked duplicate leaves the index family yet keeps its own fields, so read a cluster's latest deadline or extra ids here. Only claims you can read are returned; an unreadable canonical is listed in missing. Each duplicate carries its agent_id. Like the plan, a duplicate whose author has another owner than the canonical's is left out and listed in foreign_duplicates_ignored (same_owner_only, default true; false returns every duplicate). max_claims caps the duplicates read (default and server cap 5000; truncated when hit)."
-    )]
-    async fn label_dedup_index_view(
-        &self,
-        Parameters(params): Parameters<crate::types::LabelDedupIndexViewParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::label_dedup_index_view(self, viewer, params, auth).await
     }
 
     #[tool(
