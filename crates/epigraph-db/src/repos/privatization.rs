@@ -209,6 +209,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::claim::KeysetPosition;
 use crate::visibility::Viewer;
 
 /// Edge relationships that point at CONTAINERS rather than at restated content.
@@ -2511,6 +2512,15 @@ impl PrivatizationRepository {
     /// there is deliberately no `epigraph_bypass()` arm, because no maintenance
     /// caller lists plans and adding one would re-open exactly what this closes.
     ///
+    /// # The page
+    ///
+    /// Up to `limit` plans strictly after `after` in `(created_at DESC,
+    /// id DESC)` order, the order a [`KeysetPosition`] is defined in. A position
+    /// only moves where the read starts: the predicate below still decides every
+    /// row, so a position naming a plan the caller may not read serves nothing
+    /// more. `created_at` is never updated, so a plan that changes state between
+    /// two pages neither moves nor repeats.
+    ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault.
@@ -2518,6 +2528,7 @@ impl PrivatizationRepository {
         conn: &mut PgConnection,
         state: Option<&str>,
         target_group_id: Option<Uuid>,
+        after: Option<KeysetPosition>,
         limit: i64,
     ) -> Result<Vec<PlanRow>, DbError> {
         sqlx::query_as::<_, PlanRow>(&format!(
@@ -2529,12 +2540,16 @@ impl PrivatizationRepository {
                AND (SELECT public.epigraph_is_instance_admin(
                              (SELECT public.epigraph_principal_id())))
                AND public.epigraph_is_group_admin(p.target_group_id)
-             ORDER BY p.created_at DESC, p.id
-             LIMIT $3
+               AND ($3::timestamptz IS NULL
+                    OR (p.created_at, p.id) < ($3::timestamptz, $4::uuid))
+             ORDER BY p.created_at DESC, p.id DESC
+             LIMIT $5
             "#
         ))
         .bind(state)
         .bind(target_group_id)
+        .bind(after.map(|a| a.created_at))
+        .bind(after.map(|a| a.id))
         .bind(limit)
         .fetch_all(&mut *conn)
         .await

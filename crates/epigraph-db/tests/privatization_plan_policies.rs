@@ -36,6 +36,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture as fixture;
 
+use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::repos::privatization::{
     ClosureDirection, ClosureRequest, NewPlan, PrivatizationRepository, SelectedClaim,
     SelectionError, SelectionRefusal, UnfilteredSelection, MAX_NODE_CAP, MAX_TRAVERSAL_DEPTH,
@@ -94,7 +95,7 @@ async fn a_plan_persists_on_maintenance_and_reads_back_for_the_target_groups_adm
         "the seed must be recorded at depth 0"
     );
 
-    let listed = PrivatizationRepository::list_plans_conn(&mut conn, None, None, 50)
+    let listed = PrivatizationRepository::list_plans_conn(&mut conn, None, None, None, 50)
         .await
         .expect("list_plans");
     assert!(
@@ -168,7 +169,7 @@ async fn an_instance_admin_who_does_not_administer_the_target_group_reads_no_pla
          every entity the plan would privatize"
     );
     assert!(
-        PrivatizationRepository::list_plans_conn(&mut conn, None, None, 50)
+        PrivatizationRepository::list_plans_conn(&mut conn, None, None, None, 50)
             .await
             .expect("list_plans")
             .is_empty(),
@@ -212,13 +213,66 @@ async fn the_plan_list_is_narrowed_by_its_own_predicate_and_not_only_by_the_poli
     );
 
     assert!(
-        PrivatizationRepository::list_plans_conn(&mut conn, None, None, 50)
+        PrivatizationRepository::list_plans_conn(&mut conn, None, None, None, 50)
             .await
             .expect("list_plans_conn")
             .is_empty(),
         "the list statement's own §6.6 predicate must refuse a connection with no stamped \
          principal, independently of whether the policy is filtering"
     );
+}
+
+/// **A list position moves where the read starts and widens nothing.** A caller
+/// who may not read a plan reads nothing from any position around it, including
+/// one that names it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_list_position_does_not_widen_what_the_caller_reads(pool: PgPool) {
+    let world = World::seed(&pool).await;
+    let frozen = world.freeze_a_plan(&pool).await;
+    let (outsider, _own_group) = fixture::seed_agent_with_group(&pool, "pp-outsider").await;
+    fixture::make_custodian(&pool, outsider).await;
+
+    let mut conn = stamped_admin_conn(&pool, world.actor).await;
+    let plan = PrivatizationRepository::load_plan_conn(&mut conn, frozen.plan_id)
+        .await
+        .expect("load_plan")
+        .expect("the plan");
+    let named = KeysetPosition {
+        created_at: plan.created_at,
+        id: plan.id,
+    };
+    let before = KeysetPosition {
+        created_at: plan.created_at + chrono::Duration::seconds(1),
+        id: Uuid::nil(),
+    };
+
+    let from_before =
+        PrivatizationRepository::list_plans_conn(&mut conn, None, None, Some(before), 50)
+            .await
+            .expect("list_plans");
+    assert_eq!(
+        from_before.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![frozen.plan_id],
+        "CALIBRATION: the plan lies after this position for its own admin"
+    );
+    assert!(
+        PrivatizationRepository::list_plans_conn(&mut conn, None, None, Some(named), 50)
+            .await
+            .expect("list_plans")
+            .is_empty(),
+        "the position is exclusive: the row it names is not served again"
+    );
+
+    let mut conn = stamped_admin_conn(&pool, outsider).await;
+    for position in [before, named] {
+        assert!(
+            PrivatizationRepository::list_plans_conn(&mut conn, None, None, Some(position), 50)
+                .await
+                .expect("list_plans")
+                .is_empty(),
+            "no position reaches a plan the caller does not administer"
+        );
+    }
 }
 
 /// A group admin of the target group who is NOT an instance admin reads nothing

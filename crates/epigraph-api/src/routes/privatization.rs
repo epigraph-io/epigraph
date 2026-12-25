@@ -240,6 +240,9 @@ pub struct PlanListQuery {
     pub target_group_id: Option<Uuid>,
     /// Page size, clamped to `MAX_PAGE`.
     pub limit: Option<i64>,
+    /// Opaque cursor: a previous page's `next_cursor`, passed back unchanged
+    /// with the same filters.
+    pub cursor: Option<String>,
 }
 
 /// `GET /api/v1/admin/privatization/plans/:id/items` query.
@@ -496,8 +499,11 @@ pub struct BoundaryEdges {
 /// `GET /plans` body.
 #[derive(Serialize, Debug)]
 pub struct PlanListResponse {
-    /// Plans whose target group the caller administers.
+    /// Plans whose target group the caller administers, newest first.
     pub plans: Vec<PlanSummary>,
+    /// Cursor for the next page; `null` when this page is the last. It names
+    /// the last plan ON this page, so it discloses nothing the page has not.
+    pub next_cursor: Option<String>,
 }
 
 /// One row of `GET /plans`, and the body of `GET /plans/:id`.
@@ -1455,15 +1461,14 @@ pub async fn create_plan(
 ///
 /// # Errors
 ///
-/// `401` no auth context; `403` without the `instance:admin` scope; `500` a
-/// database fault.
+/// `400` a malformed `cursor`; `401` no auth context; `403` without the
+/// `instance:admin` scope; `500` a database fault.
 ///
-/// # Divergence from FINAL-PLAN §6.5.7, recorded rather than silent
+/// # Paging
 ///
-/// §6.5.7 gives this row the response `{ plans, next_cursor }` and the query
-/// `?state=&target_group_id=&limit=&cursor=`. This build serves `plans` and no
-/// `cursor`: the list truncates at `MAX_PAGE` instead of paging. Owned by the
-/// apply/revert slice; also recorded in `docs/tenancy/progress.json`.
+/// Newest first, by a `KeysetPosition` over `(created_at, id)`. Unlike the item
+/// page's cursor this one does carry an id, and it may: it is the id of a plan
+/// the same response has just served.
 #[cfg(feature = "db")]
 pub async fn list_plans(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1472,6 +1477,7 @@ pub async fn list_plans(
     Query(params): Query<PlanListQuery>,
 ) -> Result<Json<PlanListResponse>, ApiError> {
     lifecycle_served(&state, "list_plans")?;
+    use epigraph_db::repos::claim::KeysetPosition;
     use epigraph_db::repos::privatization::PrivatizationRepository;
 
     let Some(axum::Extension(ref auth)) = auth_ctx else {
@@ -1485,18 +1491,37 @@ pub async fn list_plans(
     crate::middleware::scopes::check_scopes(auth, &["instance:admin"])?;
 
     let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let after = params
+        .cursor
+        .as_deref()
+        .map(|token| KeysetPosition::decode(token).ok_or_else(malformed_cursor))
+        .transpose()?;
     let mut read = state.read_as(&viewer).await.map_err(scoped_read_error)?;
+    // One row past the page, so the last page says it is the last.
     let rows = PrivatizationRepository::list_plans_conn(
         &mut read,
         params.state.as_deref(),
         params.target_group_id,
-        limit,
+        after,
+        limit + 1,
     )
     .await?;
     read.commit().await.map_err(scoped_read_error)?;
 
+    let page = super::pagination::Page::from_overfetch(
+        rows,
+        usize::try_from(limit).unwrap_or(usize::MAX),
+        |last| {
+            KeysetPosition {
+                created_at: last.created_at,
+                id: last.id,
+            }
+            .encode()
+        },
+    );
     Ok(Json(PlanListResponse {
-        plans: rows.into_iter().map(summarise).collect(),
+        plans: page.items.into_iter().map(summarise).collect(),
+        next_cursor: page.next_cursor,
     }))
 }
 
@@ -4221,16 +4246,23 @@ const CURSOR_PREFIX: &str = "o:";
 /// `400` for anything that is not `o:` followed by a non-negative integer.
 #[cfg(feature = "db")]
 fn parse_cursor(cursor: &str) -> Result<i64, ApiError> {
-    let malformed = || ApiError::BadRequest {
-        message: "malformed cursor; pass back the `next_cursor` of the previous page unchanged"
-            .to_string(),
-    };
-    let digits = cursor.strip_prefix(CURSOR_PREFIX).ok_or_else(malformed)?;
-    let offset: i64 = digits.parse().map_err(|_| malformed())?;
+    let digits = cursor
+        .strip_prefix(CURSOR_PREFIX)
+        .ok_or_else(malformed_cursor)?;
+    let offset: i64 = digits.parse().map_err(|_| malformed_cursor())?;
     if offset < 0 {
-        return Err(malformed());
+        return Err(malformed_cursor());
     }
     Ok(offset)
+}
+
+/// The refusal of a `cursor` neither list here issued.
+#[cfg(feature = "db")]
+fn malformed_cursor() -> ApiError {
+    ApiError::BadRequest {
+        message: "malformed cursor; pass back the `next_cursor` of the previous page unchanged"
+            .to_string(),
+    }
 }
 
 /// A selection refusal is a 400; a database fault is a 500.
