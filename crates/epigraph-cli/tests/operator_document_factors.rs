@@ -1123,6 +1123,79 @@ async fn an_edge_of_an_unstamped_second_ingest_is_left_with_its_likely_agent(poo
     login.drop(&pool).await;
 }
 
+/// Run `sql` between an applied run's plan and its first factor: the run's
+/// audit row is its first write after the plan.
+async fn after_the_plan(pool: &PgPool, sql: &str) {
+    for ddl in [
+        format!(
+            "CREATE FUNCTION test_after_the_plan() RETURNS trigger LANGUAGE plpgsql \
+               SECURITY DEFINER SET search_path = public AS $$ BEGIN \
+               IF NEW.event_type = 'operator.document_factors_wired' THEN {sql} END IF; \
+               RETURN NEW; END $$"
+        ),
+        "CREATE TRIGGER test_after_the_plan AFTER INSERT ON security_events \
+         FOR EACH ROW EXECUTE FUNCTION test_after_the_plan()"
+            .to_string(),
+    ] {
+        sqlx::query(&ddl).execute(pool).await.expect("test trigger");
+    }
+}
+
+/// An edge that ended, or whose target was retired or moved to another group,
+/// since the plan was read is left.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_that_changed_since_the_plan_is_left(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(
+        &author,
+        "changed",
+        &[('A', '+', 'B'), ('C', '+', 'D'), ('E', '+', 'F')],
+    )
+    .await;
+    strip_factors(&pool).await;
+    // The agent may write the group F moves to: only the move itself counts.
+    let group = team(&pool).await;
+    joins(&pool, author.agent, group).await;
+    let (ended, retired, moved) = (
+        edge(&pool, "changed", 'A', 'B').await,
+        edge(&pool, "changed", 'C', 'D').await,
+        edge(&pool, "changed", 'E', 'F').await,
+    );
+    let (d, f) = (
+        claim(&pool, "changed", 'D').await,
+        claim(&pool, "changed", 'F').await,
+    );
+    after_the_plan(
+        &pool,
+        &format!(
+            "UPDATE edges SET valid_to = now() - interval '1 hour' WHERE id = '{ended}'; \
+             UPDATE claims SET is_current = false WHERE id = '{d}'; \
+             UPDATE claims SET owner_group_id = '{group}' WHERE id = '{f}';"
+        ),
+    )
+    .await;
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(count(&plan, "factors_to_store"), 3, "{plan}");
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 3, "{}", run.show());
+    for line in [
+        "left, changed since the plan: 3".to_string(),
+        format!("  {ended}: the edge has ended or was changed"),
+        format!("  {retired}: one of its claims was retired"),
+        format!("  {moved}: the target belongs to another group"),
+    ] {
+        assert!(run.stdout.contains(&line), "{line}\n{}", run.show());
+    }
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mass_functions WHERE slot_kind = 'edge'")
+            .fetch_one(&pool)
+            .await
+            .expect("factors");
+    assert_eq!(stored, 0);
+    login.drop(&pool).await;
+}
+
 /// The agent's rights are asked again when a factor is stored: a source it may
 /// no longer read, or a target it may no longer write, since the plan was
 /// read, leaves the edge.
@@ -1143,27 +1216,14 @@ async fn rights_that_ended_since_the_plan_leave_the_edge(pool: PgPool) {
         claim(&pool, "rights", 'D').await,
     );
     own(&pool, d, shared).await;
-    // The run's audit row is its first write after the plan.
-    for ddl in [
-        format!(
-            "CREATE FUNCTION test_rights_end() RETURNS trigger LANGUAGE plpgsql \
-               SECURITY DEFINER SET search_path = public AS $$ BEGIN \
-               IF NEW.event_type = 'operator.document_factors_wired' THEN \
-                 UPDATE claims SET visibility = 'group', owner_group_id = '{theirs}' \
-                  WHERE id = '{a}'; \
-                 UPDATE group_memberships SET revoked_at = now() \
-                  WHERE group_id = '{shared}'; \
-               END IF; RETURN NEW; END $$"
+    after_the_plan(
+        &pool,
+        &format!(
+            "UPDATE claims SET visibility = 'group', owner_group_id = '{theirs}' WHERE id = '{a}'; \
+             UPDATE group_memberships SET revoked_at = now() WHERE group_id = '{shared}';"
         ),
-        "CREATE TRIGGER test_rights_end AFTER INSERT ON security_events \
-         FOR EACH ROW EXECUTE FUNCTION test_rights_end()"
-            .to_string(),
-    ] {
-        sqlx::query(&ddl)
-            .execute(&pool)
-            .await
-            .expect("test trigger");
-    }
+    )
+    .await;
     let login = login(&pool).await;
     let plan = login.plan();
     assert_eq!(count(&plan, "factors_to_store"), 3, "{plan}");
