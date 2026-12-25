@@ -244,6 +244,17 @@
 //!   ingest provenance), re-pointing each work's `asserts` edges and ingest
 //!   records with their markers kept; `reverse-split-paper` undoes it.
 //!
+//! And the belief factors older document ingests left out (see
+//! [`document_factors`]):
+//!
+//! * `wire-document-factors --out <file>`: every claim-to-claim belief edge of
+//!   an ingested paper that has no factor, what storing it would do to each
+//!   claim's belief, and the edges left alone with the reason; read-only.
+//!   `--apply` with the dry run's plan digest stores them in the ingest's own
+//!   order, signed by each document's ingesting agent
+//!   ([`document_factors_apply`]); `reverse-document-factors` retracts what a
+//!   manifest's run stored.
+//!
 //! And report-only data-quality screens (backlog a784836c; see
 //! [`hallucination_screen`]):
 //!
@@ -336,6 +347,8 @@ pub mod dcr_sweep;
 mod declared;
 pub mod default_group;
 pub mod delete_frames;
+pub mod document_factors;
+pub mod document_factors_apply;
 pub mod elevation;
 pub mod evidence_edges;
 pub mod evidence_strip;

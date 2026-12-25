@@ -4718,6 +4718,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          splice; the viewer-scoped twin `viewer_derived` takes a `&Viewer` and splices.",
     ),
     (
+        "derivation_scope.rs",
+        "edge_factor_would_be_admissible",
+        "READ of one boolean: whether a factor of the given edge, carrying the target claim's own \
+         tenancy, could enter that claim's cached belief. `cache_admissible`'s rule (above) \
+         asked before the row exists: the audience is the claim's readers, not a viewer's, so \
+         there is no viewer predicate to splice, and no row content is returned.",
+    ),
+    (
         "admin_scope_enforcement.rs",
         "read",
         "READ of migration 128's admin-scope switch through its app-callable definer \
