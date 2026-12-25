@@ -10,6 +10,8 @@
 //!   other scheme's rows, and the CHECK refuses an unfolded row;
 //! * it refuses 23505, changing nothing, when two current records of one owner
 //!   group declare one DOI in different case, and 55000 over another body;
+//! * it and the undo refuse 55000 under a role that row security filters, even
+//!   one that owns everything they change;
 //! * `docs/runbooks/493-undo.sql` restores 429's body and the rows as written,
 //!   is idempotent and refuses a later re-statement.
 
@@ -310,9 +312,7 @@ async fn the_migration_refuses_two_current_holders_and_an_unknown_body(pool: PgP
     .execute(&pool)
     .await
     .expect("restore the body");
-    // A row whose record cannot be read back is not dropped in silence. An
-    // orphan row stands for it; the same check covers a role that row security
-    // filters on the record tables.
+    // A row whose record is gone is not dropped in silence.
     let orphan = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO external_identifiers \
@@ -323,7 +323,7 @@ async fn the_migration_refuses_two_current_holders_and_an_unknown_body(pool: PgP
     .bind(group)
     .execute(&pool)
     .await
-    .expect("an unreadable record's row");
+    .expect("a row without a record");
     let err = migrate(&pool, 493).await.expect_err("a row would be lost");
     assert!(
         err.contains("55000") && err.contains("DOI rows of 1 record(s)"),
@@ -348,4 +348,77 @@ async fn the_migration_refuses_two_current_holders_and_an_unknown_body(pool: PgP
             vec![row("doi", "10.5555/clash", None)]
         );
     }
+}
+
+const FILTERED: &str = "k9_493_filtered";
+
+/// Run `sql` in one transaction on a session of [`FILTERED`], a role that owns
+/// the crosswalk and its sync function but that row security filters.
+async fn run_filtered(pool: &PgPool, sql: &str) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await.expect("conn");
+    sqlx::raw_sql(&format!("SET SESSION AUTHORIZATION {FILTERED}"))
+        .execute(&mut *conn)
+        .await
+        .expect("become the filtered role");
+    let r = sqlx::raw_sql(sql).execute(&mut *conn).await.map(|_| ());
+    sqlx::raw_sql("ROLLBACK; RESET SESSION AUTHORIZATION; RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("restore the session");
+    r
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_role_row_security_filters_is_refused_both_ways(pool: PgPool) {
+    migrate(&pool, 492).await.expect("migrate below 493");
+    let (_, group) = fixture::seed_agent_with_group(&pool, "k9filter").await;
+    let doi = json!([{"scheme": "doi", "id": "10.5555/FILTER"}]);
+    let p = paper(&pool, "10.5555/filter", group, doi).await;
+    // A role is cluster-wide: another run may have left it.
+    sqlx::raw_sql(&format!(
+        "DO $$ BEGIN CREATE ROLE {FILTERED} NOSUPERUSER NOBYPASSRLS; \
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$; \
+         GRANT ALL ON SCHEMA public TO {FILTERED}; \
+         GRANT SELECT ON ALL TABLES IN SCHEMA public TO {FILTERED}; \
+         GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO {FILTERED}; \
+         ALTER TABLE public.external_identifiers OWNER TO {FILTERED}; \
+         ALTER FUNCTION public.epigraph_sync_external_identifiers() OWNER TO {FILTERED}"
+    ))
+    .execute(&pool)
+    .await
+    .expect("the filtered role");
+    let refused = |r: Result<(), sqlx::Error>, what: &str| {
+        let e = r.expect_err(what);
+        assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{what}: {e}");
+        assert!(
+            e.to_string().contains("row security filters"),
+            "{what}: {e}"
+        );
+    };
+
+    let file = MIGRATOR
+        .migrations
+        .iter()
+        .find(|m| m.version == 493)
+        .expect("493");
+    let up = format!("BEGIN; {}\nCOMMIT;", file.sql);
+    refused(run_filtered(&pool, &up).await, "493");
+    assert_eq!(sync_fn(&pool).await.0, BODY_429, "nothing was changed");
+    assert_eq!(
+        rows_of(&pool, p).await,
+        vec![row("doi", "10.5555/FILTER", None)]
+    );
+
+    migrate(&pool, 493).await.expect("apply 493 as a superuser");
+    let folded = vec![row("doi", "10.5555/filter", None)];
+    let body = sync_fn(&pool).await;
+    assert_eq!(rows_of(&pool, p).await, folded);
+    refused(run_filtered(&pool, UNDO).await, "493-undo");
+    assert_eq!(sync_fn(&pool).await, body, "nothing was undone");
+    assert_eq!(rows_of(&pool, p).await, folded);
+
+    sqlx::raw_sql(&format!("DROP OWNED BY {FILTERED} CASCADE"))
+        .execute(&pool)
+        .await
+        .expect("drop what the role owns in this database");
 }

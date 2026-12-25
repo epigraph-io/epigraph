@@ -30,6 +30,9 @@
 -- source's spelling.
 --
 -- REFUSALS (nothing is changed):
+--   * 55000 when row security filters what the migrating role reads of the
+--     crosswalk, `claims`, `edges` or `papers` (apply as a superuser or a
+--     maintenance login);
 --   * 55000 when the live body is not 429's;
 --   * 23505 when two CURRENT records of one owner group declare one DOI in
 --     different letter case. Which of them keeps the identity is a decision
@@ -40,9 +43,8 @@
 --         FROM external_identifiers WHERE scheme = 'doi' AND is_current
 --        GROUP BY 1, 2 HAVING count(*) > 1;
 --     Remove the declaration from all but one of each, then re-run;
---   * 55000 when a record's rows cannot be re-derived: the migrating role does
---     not read the record (apply as a superuser or a maintenance login), or
---     the crosswalk held a row its record no longer declares.
+--   * 55000 when a record's rows cannot be re-derived: the crosswalk held a
+--     row whose record is gone or no longer declares a DOI.
 --
 -- Locks: ACCESS EXCLUSIVE on `external_identifiers` from the start (writers
 -- of declaring records and external-id lookups wait), held for the re-derive,
@@ -55,6 +57,31 @@
 -- database without it misses DOIs stored in upper case.
 
 SET LOCAL lock_timeout = '3s';
+
+-- Row security must not filter this session. A filtered role reads part of the
+-- crosswalk or none of it, so every check and re-derive below would run over
+-- the rows it happens to see.
+DO $$
+DECLARE
+    v_admitted boolean;
+BEGIN
+    -- The two memberships epigraph_bypass() and epigraph_definer_bypass() ask
+    -- for, spelled out: EXECUTE on the second is revoked from PUBLIC.
+    v_admitted := COALESCE((
+        SELECT pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
+               OR pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER')
+          FROM pg_catalog.pg_roles r WHERE r.rolname = 'epigraph_maintenance'), false);
+    IF NOT v_admitted
+       AND (pg_catalog.row_security_active('public.external_identifiers')
+            OR pg_catalog.row_security_active('public.claims')
+            OR pg_catalog.row_security_active('public.edges')
+            OR pg_catalog.row_security_active('public.papers')) THEN
+        RAISE EXCEPTION '493: row security filters what role % reads of external_identifiers '
+                        'or its record tables; nothing was changed', current_user
+            USING ERRCODE = '55000',
+                  HINT = 'Run as a superuser or a maintenance login.';
+    END IF;
+END $$;
 
 DO $$
 DECLARE
@@ -225,18 +252,15 @@ BEGIN
      ORDER BY r.record_kind, r.record_id, lower(btrim(el.v ->> 'id') COLLATE "C"), el.n;
 
     -- Every record whose rows were deleted above must have its rows back. One
-    -- without them is a record this session cannot read (`claims`, `edges` and
-    -- `papers` are FORCEd) or a row whose record no longer declares the DOI.
+    -- without them is a row whose record is gone or no longer declares a DOI.
     SELECT count(*) INTO v_bad FROM pg_temp.ext493 t
      WHERE NOT EXISTS (SELECT 1 FROM public.external_identifiers x
                         WHERE x.record_kind = t.record_kind AND x.record_id = t.record_id
                           AND x.scheme = 'doi');
     IF v_bad > 0 THEN
-        RAISE EXCEPTION '493: the DOI rows of % record(s) could not be re-derived: role % '
-                        'cannot read them, or they no longer declare a DOI; nothing was '
-                        'changed', v_bad, current_user
-            USING ERRCODE = '55000',
-                  HINT = 'Run as a superuser or a maintenance login.';
+        RAISE EXCEPTION '493: the DOI rows of % record(s) could not be re-derived: the record '
+                        'is gone or no longer declares a DOI; nothing was changed', v_bad
+            USING ERRCODE = '55000';
     END IF;
 END $$;
 
