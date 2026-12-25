@@ -32,8 +32,9 @@
 //! the same content is a no-op; the same identity with changed content
 //! supersedes the current record (lineage through `supersedes`, and the
 //! successor inherits the retired record's identities); a new identity
-//! inserts. Edges and papers have no supersession yet, so they are resolved
-//! but not imported here.
+//! inserts. A paper has no
+//! successor: [`ExternalIdentityRepository::import_paper_conn`] reports a
+//! changed record and writes nothing. Edges are resolved but not imported here.
 //!
 //! Content that a RETIRED claim of the identity already had (a withdrawn
 //! record, or a source that went back to an earlier version) is refused: an
@@ -47,6 +48,9 @@ use uuid::Uuid;
 use crate::errors::DbError;
 use crate::repos::claim::{ClaimRepository, SupersedeActor};
 use crate::repos::edge_signature::EdgeSigningKey;
+use crate::repos::paper::{
+    canonical_document_key, is_placeholder_document_key, PaperRepository, StoredPaper,
+};
 use epigraph_core::{Claim, ClaimId, TenancyDecl};
 use epigraph_crypto::ContentHasher;
 
@@ -168,6 +172,42 @@ pub struct ClaimImport<'a> {
     /// The supersession's reason when the content changed.
     pub reason: &'a str,
 }
+
+/// One paper import: the identity and the bibliographic record as the source
+/// now states it.
+pub struct PaperImport<'a> {
+    pub external: &'a ExternalRef,
+    /// The document key `papers.doi` holds (a DOI, or the ingest's own key),
+    /// as the source writes it. Separate from the identity: a paper can be
+    /// imported under a scheme that is no DOI.
+    pub document_key: &'a str,
+    pub title: Option<&'a str>,
+    pub journal: Option<&'a str>,
+    /// Must be [`TenancyDecl::Declared`], as for a claim.
+    pub decl: TenancyDecl,
+}
+
+/// What [`ExternalIdentityRepository::import_paper_conn`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalPaperImport {
+    /// The identity's paper already holds everything the source states.
+    Unchanged { paper_id: Uuid },
+    /// A title or journal the paper lacked was filled in.
+    Filled { paper_id: Uuid },
+    /// The source states another title, journal or document key than the
+    /// paper holds. Nothing written: a paper has no successor, and a stored
+    /// value is corrected by the maintenance path only.
+    Changed { paper_id: Uuid },
+    /// The identity and the document were new: `paper_id` carries the identity.
+    Inserted { paper_id: Uuid },
+    /// The document is already stored as `paper_id`, which does not declare
+    /// the identity. Nothing written: an ingest's session declares a paper's
+    /// identity only when it creates the paper.
+    Undeclared { paper_id: Uuid },
+}
+
+/// A paper's compared fields: `(id, doi, title, journal, declares)`.
+type StoredPaperFields = (Uuid, String, Option<String>, Option<String>, bool);
 
 pub struct ExternalIdentityRepository;
 
@@ -420,6 +460,122 @@ impl ExternalIdentityRepository {
         }
         Ok(())
     }
+
+    /// Import a paper under `import.external` in the declared scope, on the
+    /// caller's stamped transaction. The identity's paper there, else the
+    /// scope's paper of `document_key`, is compared field by field with what
+    /// the source states (a field the source leaves out is not compared); see
+    /// [`ExternalPaperImport`] for each outcome. No stored value is replaced.
+    ///
+    /// # Errors
+    /// * [`DbError::InvalidData`] when `decl` is not declared, when the
+    ///   document key is a placeholder, or when the identity's current record
+    ///   in the owner group is no paper;
+    /// * whatever [`PaperRepository::get_or_create_stored`] returns.
+    pub async fn import_paper_conn(
+        conn: &mut sqlx::PgConnection,
+        import: PaperImport<'_>,
+    ) -> Result<ExternalPaperImport, DbError> {
+        let TenancyDecl::Declared { owner_group_id, .. } = import.decl else {
+            return Err(undeclared_scope());
+        };
+        let ext = import.external;
+        if is_placeholder_document_key(import.document_key) {
+            return Err(DbError::InvalidData {
+                reason: "a paper import names its document; the document key is empty or a \
+                         placeholder"
+                    .to_string(),
+            });
+        }
+        lock_identity(&mut *conn, owner_group_id, ext).await?;
+
+        let holder: Option<(String, Uuid)> = sqlx::query_as(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, as `import_claim_conn`'s holder read.
+             SELECT record_kind, record_id FROM external_identifiers
+              WHERE record_group_id = $1 AND scheme = $2 AND external_id = $3 AND is_current"#,
+        )
+        .bind(owner_group_id)
+        .bind(&ext.scheme)
+        .bind(&ext.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let found = match holder {
+            Some((kind, _)) if kind != "paper" => {
+                return Err(held_by_another_kind(ext, &kind, "paper"))
+            }
+            Some((_, id)) => Some(id),
+            None => {
+                PaperRepository::find_in_scope(&mut *conn, import.document_key, import.decl).await?
+            }
+        };
+
+        let Some(paper_id) = found else {
+            let properties = serde_json::json!({ "external": [ext.to_json()] });
+            let StoredPaper { id, .. } = PaperRepository::get_or_create_declaring(
+                &mut *conn,
+                import.document_key,
+                import.title,
+                import.journal,
+                import.decl,
+                None,
+                Some(&properties),
+            )
+            .await?;
+            // A concurrent ingest of the document can have won the insert.
+            let declares = paper_fields(&mut *conn, id, ext)
+                .await?
+                .is_some_and(|p| p.4);
+            return Ok(if declares {
+                ExternalPaperImport::Inserted { paper_id: id }
+            } else {
+                ExternalPaperImport::Undeclared { paper_id: id }
+            });
+        };
+
+        let Some((_, doi, title, journal, declares)) =
+            paper_fields(&mut *conn, paper_id, ext).await?
+        else {
+            return Err(DbError::NotFound {
+                entity: "Paper".to_string(),
+                id: paper_id,
+            });
+        };
+        if !declares {
+            return Ok(ExternalPaperImport::Undeclared { paper_id });
+        }
+        let differs = |stated: Option<&str>, stored: &Option<String>| matches!((stated, stored), (Some(a), Some(b)) if a != b);
+        if !canonical_document_key(&doi)
+            .eq_ignore_ascii_case(&canonical_document_key(import.document_key))
+            || differs(import.title, &title)
+            || differs(import.journal, &journal)
+        {
+            return Ok(ExternalPaperImport::Changed { paper_id });
+        }
+        if (import.title.is_none() || title.is_some())
+            && (import.journal.is_none() || journal.is_some())
+        {
+            return Ok(ExternalPaperImport::Unchanged { paper_id });
+        }
+        // The stored key, not the source's spelling of it: the lookup is
+        // case-exact, and another spelling would insert a second paper.
+        let filled = PaperRepository::get_or_create_stored(
+            &mut *conn,
+            &doi,
+            import.title,
+            import.journal,
+            import.decl,
+            None,
+        )
+        .await?;
+        if filled.id != paper_id {
+            return Err(DbError::InvalidData {
+                reason: "this document has more than one paper in the declared scope; merge \
+                         them, then import again"
+                    .to_string(),
+            });
+        }
+        Ok(ExternalPaperImport::Filled { paper_id })
+    }
 }
 
 /// Serialize imports of one identity in one owner group until the caller's
@@ -439,6 +595,27 @@ async fn lock_identity(
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// The compared fields of paper `id`, and whether it declares `ext`.
+async fn paper_fields(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    ext: &ExternalRef,
+) -> Result<Option<StoredPaperFields>, DbError> {
+    Ok(sqlx::query_as(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. The import's own paper, on the caller's stamped transaction.
+         SELECT p.id, p.doi, p.title, p.journal,
+                EXISTS (SELECT 1 FROM external_identifiers x
+                         WHERE x.record_kind = 'paper' AND x.record_id = p.id
+                           AND x.scheme = $2 AND x.external_id = $3)
+           FROM papers p WHERE p.id = $1"#,
+    )
+    .bind(id)
+    .bind(&ext.scheme)
+    .bind(&ext.id)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 fn undeclared_scope() -> DbError {

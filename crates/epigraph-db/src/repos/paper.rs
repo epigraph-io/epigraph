@@ -242,6 +242,25 @@ impl PaperRepository {
         decl: epigraph_core::TenancyDecl,
         group_copy_id: Option<Uuid>,
     ) -> Result<StoredPaper, DbError> {
+        Self::get_or_create_declaring(conn, doi, title, journal, decl, group_copy_id, None).await
+    }
+
+    /// [`Self::get_or_create_stored`], a NEW row carrying `properties` (an
+    /// external import's `{external: [...]}`; none is `{}`). A hit never
+    /// touches the stored properties: the application role may set them only
+    /// at INSERT.
+    ///
+    /// # Errors
+    /// As [`Self::get_or_create_stored`].
+    pub(crate) async fn get_or_create_declaring(
+        conn: &mut sqlx::PgConnection,
+        doi: &str,
+        title: Option<&str>,
+        journal: Option<&str>,
+        decl: epigraph_core::TenancyDecl,
+        group_copy_id: Option<Uuid>,
+        properties: Option<&serde_json::Value>,
+    ) -> Result<StoredPaper, DbError> {
         let (visibility, owner) = declared(decl)?;
         let canonical = canonical_document_key(doi);
         let spellings = document_key_spellings(doi);
@@ -273,8 +292,9 @@ impl PaperRepository {
                 RETURNING p.id, p.title
             ),
             inserted AS (
-                INSERT INTO papers (id, doi, title, journal, visibility, owner_group_id)
-                SELECT $7::uuid, $2::text, $3::text, $4::text, $5::text, $6::uuid
+                INSERT INTO papers (id, doi, title, journal, visibility, owner_group_id, properties)
+                SELECT $7::uuid, $2::text, $3::text, $4::text, $5::text, $6::uuid,
+                       COALESCE($8::jsonb, '{{}}'::jsonb)
                 WHERE NOT EXISTS (SELECT 1 FROM found)
                 ON CONFLICT DO NOTHING
                 RETURNING id, title
@@ -302,6 +322,7 @@ impl PaperRepository {
                     .bind(visibility)
                     .bind(owner)
                     .bind(id)
+                    .bind(properties)
                     .fetch_optional(&mut *conn)
                     .await?;
                 if let Some((id, title)) = row {

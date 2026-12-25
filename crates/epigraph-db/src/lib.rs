@@ -255,8 +255,8 @@ pub use repos::AtlasMapRepository;
 pub use repos::AtlasServeRepository;
 pub use repos::{id_prefix_bounds, ID_PREFIX_CONTENT_CHARS, MIN_ID_PREFIX_HEX};
 pub use repos::{
-    ClaimImport, ExternalIdMatch, ExternalIdentityRepository, ExternalImport, ExternalRef,
-    IdPrefixKind, IdPrefixRepository,
+    ClaimImport, ExternalIdMatch, ExternalIdentityRepository, ExternalImport, ExternalPaperImport,
+    ExternalRef, IdPrefixKind, IdPrefixRepository, PaperImport,
 };
 // The Atlas leaf node sets (Atlas W3).
 pub use repos::AtlasLeafRepository;
