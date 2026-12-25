@@ -149,6 +149,27 @@ pub const EDGE_IN_FORCE: &str = "(e.valid_to IS NULL OR e.valid_to > now())";
 /// `EDGE_IN_FORCE`.
 pub const EDGE_IN_FORCE_UNALIASED: &str = "(valid_to IS NULL OR valid_to > now())";
 
+/// One live BBA an in-force `claim -> claim` edge gives, as
+/// [`EdgeRepository::live_edge_bbas_sourced_by`] reads it.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct SourcedEdgeBba {
+    /// The row.
+    pub mass_function_id: Uuid,
+    /// The claim holding it: the edge's target, except for a row left behind
+    /// on a claim the edge no longer points at.
+    pub holder_id: Uuid,
+    /// The edge it is keyed on.
+    pub edge_id: Uuid,
+    /// The edge's source, whose interval the row was derived from.
+    pub source_id: Uuid,
+    /// The edge's target now.
+    pub target_id: Uuid,
+    /// The edge's relationship, as stored.
+    pub relationship: String,
+    /// Whether the source is a current claim.
+    pub source_current: bool,
+}
+
 /// One edge's endpoints and stored tenancy, as
 /// [`EdgeRepository::tenancy_incident_to_claims`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -491,7 +512,72 @@ async fn lock_executes_target(
     Ok(())
 }
 
+/// Key class of the per-claim link lock: the first key of
+/// `pg_advisory_xact_lock(hashtext(LINK_ENDPOINT_LOCK), hashtext(<claim id>))`.
+const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
+
+/// Before a create-or-get claim link probes for an edge in force, take both
+/// endpoints' link locks in SHARE mode (backlog 54ae8f50), held to the end of
+/// the writer's transaction. A supersession cascade holds the same lock
+/// EXCLUSIVELY on the claim it moves edges onto
+/// ([`EdgeRepository::lock_link_endpoint_for_repoint`]), so of a link and a
+/// cascade that state one fact, the second waits and then sees the first's
+/// edge: the cascade leaves its twin on the retired claim, the link returns the
+/// moved edge. Link writers do not wait for each other.
+///
+/// Claim-to-claim links only: they are what a cascade moves and what the link
+/// tools repeat. The document ingest's walks (retracted rows count as present)
+/// take none, so a large document does not fill the lock table.
+///
+/// In a transaction only; the probe that follows must be a statement of its
+/// own, whose snapshot is taken after the wait.
+///
+/// The order a caller keeps: LINK FIRST, then write the endpoints' claim rows
+/// (belief, labels, retirement). A cascade onto a chain's head holds the
+/// exclusive lock while it waits for the chain's rows, so a transaction that
+/// updated an existing head's row and then links that head deadlocks with it.
+/// A claim the transaction itself inserted is exempt: no cascade can name it.
+async fn lock_link_endpoints(
+    conn: &mut sqlx::PgConnection,
+    source: (Uuid, &str),
+    target: (Uuid, &str),
+) -> Result<(), DbError> {
+    if source.1 != "claim" || target.1 != "claim" {
+        return Ok(());
+    }
+    // One order for every writer, two statements: a single SELECT over a set
+    // does not promise the order it locks in.
+    for id in [source.0.min(target.0), source.0.max(target.0)] {
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext($1), hashtext($2::uuid::text))")
+            .bind(LINK_ENDPOINT_LOCK)
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 impl EdgeRepository {
+    /// The exclusive half of the per-claim link lock (`lock_link_endpoints`): a
+    /// supersession cascade takes it on the claim it is about to move edges
+    /// onto, and holds it to the end of its transaction. Links that name the
+    /// claim and are in flight commit first; later ones wait and then see the
+    /// moved edges. One key per cascade.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub(crate) async fn lock_link_endpoint_for_repoint(
+        conn: &mut sqlx::PgConnection,
+        claim: Uuid,
+    ) -> Result<(), DbError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2::uuid::text))")
+            .bind(LINK_ENDPOINT_LOCK)
+            .bind(claim)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     /// The subset of `ids` that name an edge `viewer` cannot read: the edge
     /// twin of [`crate::ClaimRepository::hidden_claim_ids`], over migration
     /// 450's `epigraph_edge_tenancy_by_ids` and the viewer's own edge predicate
@@ -1453,6 +1539,10 @@ impl EdgeRepository {
         use sqlx::Acquire;
         let mut tx = conn.begin().await?;
         lock_executes_target(&mut tx, relationship, target_type, target_id).await?;
+        if probe == DedupProbe::InForce {
+            lock_link_endpoints(&mut tx, (source_id, source_type), (target_id, target_type))
+                .await?;
+        }
 
         // VISIBILITY-EXEMPT (both spellings): dedup probe inside a WRITE path
         // (`create_or_get`). It must see an existing edge regardless of who is
@@ -1476,6 +1566,7 @@ impl EdgeRepository {
                         e.relationship, e.properties, e.valid_from, e.valid_to \
                    FROM edges e \
                   WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
+                  ORDER BY (e.valid_to IS NULL OR e.valid_to > now()) DESC, e.created_at, e.id \
                   LIMIT 1"
                 .to_string(),
             DedupProbe::IngestPrincipal(_) => {
@@ -1814,6 +1905,7 @@ impl EdgeRepository {
         relationship: &str,
         properties: serde_json::Value,
     ) -> Result<bool, DbError> {
+        lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
         if let Some(key) = key {
             let att = new_attestation(a, "claim", b, "claim", relationship, properties, None);
             return Ok(
@@ -1946,6 +2038,7 @@ impl EdgeRepository {
         relationship: &str,
         properties: serde_json::Value,
     ) -> Result<(Uuid, bool), DbError> {
+        lock_link_endpoints(conn, (a, endpoint_type), (b, endpoint_type)).await?;
         if let Some(key) = key {
             let att = new_attestation(
                 a,
@@ -2104,6 +2197,7 @@ impl EdgeRepository {
         relationship: &str,
         properties: serde_json::Value,
     ) -> Result<SymmetricEdgeUpsert, DbError> {
+        lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
         if let Some(key) = key {
             let att = new_attestation(a, "claim", b, "claim", relationship, properties, None);
             if let Some(row) =
@@ -2265,6 +2359,7 @@ impl EdgeRepository {
         valid_from: Option<chrono::DateTime<chrono::Utc>>,
         valid_to: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<(EdgeRow, bool), DbError> {
+        lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
         if let Some(key) = key {
             let att = new_attestation(
                 a,
@@ -2620,6 +2715,92 @@ impl EdgeRepository {
         let rows: Vec<(Uuid, Uuid, String)> = q.fetch_all(executor).await?;
 
         Ok(rows)
+    }
+
+    /// The claims the in-force edges sourced at `sources` point at, each with
+    /// the edge's relationship and whether the claim's cached belief changed at
+    /// or after `since` (`claims.belief_folded_at`, migration 415). Edges
+    /// without a BBA are included.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, sources))]
+    pub async fn targets_with_refold_since<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        sources: &[Uuid],
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<(Uuid, String, bool)>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT DISTINCT e.target_id, e.relationship,
+                   COALESCE(t.belief_folded_at >= $2, false)
+            FROM edges e
+            JOIN claims t ON t.id = e.target_id
+            WHERE e.source_id = ANY($1)
+              AND e.source_type = 'claim'
+              AND e.target_type = 'claim'
+              AND e.relationship <> 'supersedes'
+              AND {EDGE_IN_FORCE}
+              /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:t}} */
+            ORDER BY 1, 2
+            "#
+            ),
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, String, bool)>(&sql)
+            .bind(sources)
+            .bind(since);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
+    /// The live (not retracted) BBAs that the in-force edges sourced at
+    /// `sources` give other claims, holders retired or not: what holds a value
+    /// derived from those claims. Ordered by holder, edge and row.
+    ///
+    /// Read through `viewer`: a BBA on an edge or a holder it cannot read is
+    /// absent, and nothing says so.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, sources))]
+    pub async fn live_edge_bbas_sourced_by<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        sources: &[Uuid],
+    ) -> Result<Vec<SourcedEdgeBba>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            SELECT mf.id AS mass_function_id, mf.claim_id AS holder_id, e.id AS edge_id,
+                   e.source_id, e.target_id, e.relationship,
+                   COALESCE(s.is_current, true) AS source_current
+            FROM edges e
+            JOIN mass_functions mf
+              ON mf.slot_kind = 'edge' AND mf.slot_id = e.id AND mf.retracted_at IS NULL
+            JOIN claims s ON s.id = e.source_id
+            JOIN claims h ON h.id = mf.claim_id
+            WHERE e.source_id = ANY($1)
+              AND e.source_type = 'claim'
+              AND e.target_type = 'claim'
+              AND e.relationship <> 'supersedes'
+              AND {EDGE_IN_FORCE}
+              /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:mf}} */
+              /* {{VISIBILITY:s}} */ /* {{VISIBILITY:h}} */
+            ORDER BY mf.claim_id, e.id, mf.id
+            "#
+            ),
+            2,
+        );
+        let mut q = sqlx::query_as::<_, SourcedEdgeBba>(&sql).bind(sources);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
     }
 
     /// `agent`'s write-path classifications since `since`, counted from the
@@ -3310,6 +3491,9 @@ impl EdgeRepository {
     /// "Now" is the clock, not the transaction's start: a retraction that began
     /// after the caller's transaction did closes the edge at a time `now()`
     /// there is still short of.
+    ///
+    /// Lock order: the edge's target claim first
+    /// (`MassFunctionRepository::lock_claim_for_refold`, which states it).
     ///
     /// A session that may read the edge but not update it gets no row from a
     /// locking read (the UPDATE policy filters it). For that session the answer

@@ -1340,54 +1340,18 @@ pub(crate) async fn create_claim_core(
                 ));
             }
         }
-        // A group-visible claim (the team / private default,
-        // docs/tenancy/claim-visibility-controls.md) is invisible to the
-        // unstamped pool, so the edge trigger's reference check refuses these
-        // inserts there and the `let _` below would drop them silently. Write
-        // them as the caller that just wrote the claim, one transaction per
-        // edge so one bad reference does not take the others with it (the
-        // same best-effort contract as the public path).
-        //
-        // A dedup hit's row is the one the author wrote EARLIER, whose
-        // visibility need not be the one this request asked for (a public
-        // resubmit can match the author's private claim), so that arm always
-        // writes as the caller: the author can see and reference its own row.
-        let group_visible =
-            resubmitted_by_author || resolved.decl.visibility_bind() == Some("group");
+        // Written as the caller that just wrote the claim: a group-visible
+        // claim (docs/tenancy/claim-visibility-controls.md) or evidence row is
+        // invisible to an unstamped session, whose edge trigger would refuse
+        // the reference. One transaction per edge, so one bad reference does
+        // not take the others with it; best-effort, and logged.
         for (source, source_type, target, target_type, relationship, properties) in structural {
-            if group_visible {
-                let written = async {
-                    let mut etx = state
-                        .begin_claim_write(viewer, "create_claim_edges")
-                        .await?;
-                    epigraph_db::EdgeRepository::create_signed_conn(
-                        &mut etx,
-                        state.edge_signing_key(),
-                        source,
-                        source_type,
-                        target,
-                        target_type,
-                        relationship,
-                        properties,
-                        None,
-                        None,
-                    )
+            let written = async {
+                let mut etx = state
+                    .begin_claim_write(viewer, "create_claim_edges")
                     .await?;
-                    etx.commit().await?;
-                    Ok::<(), ApiError>(())
-                }
-                .await;
-                if let Err(e) = written {
-                    tracing::warn!(
-                        claim_id = %claim_uuid,
-                        relationship,
-                        error = ?e,
-                        "could not write a group-visible claim's structural edge"
-                    );
-                }
-            } else {
-                let _ = epigraph_db::EdgeRepository::create_signed(
-                    &state.db_pool,
+                epigraph_db::EdgeRepository::create_signed_conn(
+                    &mut etx,
                     state.edge_signing_key(),
                     source,
                     source_type,
@@ -1398,7 +1362,18 @@ pub(crate) async fn create_claim_core(
                     None,
                     None,
                 )
-                .await;
+                .await?;
+                etx.commit().await?;
+                Ok::<(), ApiError>(())
+            }
+            .await;
+            if let Err(e) = written {
+                tracing::warn!(
+                    claim_id = %claim_uuid,
+                    relationship,
+                    error = ?e,
+                    "could not write a claim's structural edge"
+                );
             }
         }
     }
@@ -3499,33 +3474,8 @@ mod db_tests {
     use axum::routing::patch;
     use axum::Extension;
     use axum::Router;
-    use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
     use uuid::Uuid;
-
-    async fn try_test_pool() -> Option<epigraph_db::PgPool> {
-        let url = std::env::var("DATABASE_URL").ok()?;
-        let pool = PgPoolOptions::new()
-            .max_connections(3)
-            .connect(&url)
-            .await
-            .ok()?;
-        // Run migrations so all tables exist before tests touch the DB.
-        sqlx::migrate!("../../migrations").run(&pool).await.ok()?;
-        Some(pool)
-    }
-
-    macro_rules! test_pool_or_skip {
-        () => {{
-            match try_test_pool().await {
-                Some(p) => p,
-                None => {
-                    eprintln!("Skipping DB test: DATABASE_URL not set or unreachable");
-                    return;
-                }
-            }
-        }};
-    }
 
     /// Insert a minimal agent + claim directly for test setup.
     ///
@@ -3615,20 +3565,13 @@ mod db_tests {
     /// REFUSES (500) on a state built with `AppState::with_db`: that state has
     /// no `ScopedPool`, and a fallback to the raw pool would be an unstamped
     /// read. The server binary and `tests/common` build their state this way
-    /// for the same reason. The pool the tests seed with stays the plain
-    /// `try_test_pool` one; both connect to `DATABASE_URL`.
-    async fn scoped_test_state() -> AppState {
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL (the pool connected)");
-        let scoped = epigraph_db::ScopedPool::connect_with_options(
-            &url,
+    /// for the same reason. It is on the test's own private database, over the
+    /// seeding pool's connect options.
+    fn scoped_test_state(pool: &epigraph_db::PgPool) -> AppState {
+        let scoped = epigraph_db::ScopedPool::connect_lazy_for_tests(
+            (*pool.connect_options()).clone(),
             epigraph_db::SessionGucMode::Session,
-            epigraph_db::ScopedPoolOptions {
-                max_connections: 3,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("scoped pool connect");
+        );
         AppState::with_scoped_pool(
             scoped,
             ApiConfig {
@@ -3676,9 +3619,8 @@ mod db_tests {
     // TEST 1: Properties are merged, not replaced
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_properties_merges() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_properties_merges(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -3692,7 +3634,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -3719,9 +3661,8 @@ mod db_tests {
     // TEST 2: Patch key overwrites, other keys preserved
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_properties_overwrites_key() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_properties_overwrites_key(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -3735,7 +3676,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -3765,15 +3706,14 @@ mod db_tests {
     // TEST 3: truth_value in body is ignored (field removed from PatchClaimRequest)
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_truth_value_ignored() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_truth_value_ignored(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
         insert_test_claim(&pool, claim_id, client_id, 0.5, serde_json::json!({}), &[]).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         // Sending truth_value alongside a real patchable field: truth_value is silently dropped,
@@ -3818,9 +3758,8 @@ mod db_tests {
     // TEST 4: Labels add/remove semantics
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_labels_add_remove() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_labels_add_remove(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -3834,7 +3773,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -3865,15 +3804,14 @@ mod db_tests {
     // TEST 5: Multiple fields → diff has exactly N entries
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_multi_field_diff_entries() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_multi_field_diff_entries(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
         insert_test_claim(&pool, claim_id, client_id, 0.5, serde_json::json!({}), &[]).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         // Patch two fields at once
@@ -3904,9 +3842,8 @@ mod db_tests {
     // TEST 6: No-op patch still records provenance with empty diff
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_noop_still_records_provenance() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_noop_still_records_provenance(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -3920,7 +3857,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         // Patch properties with a value that is already set → no actual change
@@ -3950,15 +3887,14 @@ mod db_tests {
     // TEST 7: Empty request → 400
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_empty_request_400() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_empty_request_400(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
         insert_test_claim(&pool, claim_id, client_id, 0.7, serde_json::json!({}), &[]).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -3972,14 +3908,12 @@ mod db_tests {
     // TEST 8: No auth → 401
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_requires_auth_401() {
-        // Only the skip matters here: the request is refused before any read.
-        let _pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_requires_auth_401(pool: epigraph_db::PgPool) {
         let claim_id = Uuid::new_v4();
 
         // Router WITHOUT injected AuthContext extension
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = Router::new()
             .route("/api/v1/claims/:id", patch(patch_claim))
             .with_state(state);
@@ -3998,9 +3932,8 @@ mod db_tests {
     // TEST 9: Auth present but wrong scope → 403
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_missing_scope_403() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_missing_scope_403(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -4021,7 +3954,7 @@ mod db_tests {
             delegated_by: None,
         };
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth);
 
         let resp = router
@@ -4038,15 +3971,14 @@ mod db_tests {
     // TEST 10: truth_value in body is silently ignored; request with only truth_value → 400
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_truth_value_only_is_400() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_truth_value_only_is_400(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
         insert_test_claim(&pool, claim_id, client_id, 0.7, serde_json::json!({}), &[]).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         // truth_value is an unknown field; after deserialization nothing to patch → 400
@@ -4064,13 +3996,12 @@ mod db_tests {
     // TEST 11: Unknown claim → 404
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_unknown_claim_404() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_unknown_claim_404(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -4087,9 +4018,8 @@ mod db_tests {
     // TEST 12: Provenance failure rolls back — claim unchanged, no prov row
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_provenance_failure_rolls_back() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_provenance_failure_rolls_back(pool: epigraph_db::PgPool) {
         // Use a client_id that does NOT exist in oauth_clients → provenance FK fails
         let bad_client_id = Uuid::new_v4(); // NOT inserted into oauth_clients
         let claim_id = Uuid::new_v4();
@@ -4103,7 +4033,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
 
         // Calibration: this state serves the route's scoped read, so the 500
         // asserted below comes from a later step. On a state with no
@@ -4180,9 +4110,8 @@ mod db_tests {
     /// `create_claim` entirely, so it fails if the check is hoisted out of
     /// the core and left only in the handler (every other caller of the core,
     /// including a future batch-item path, would then write unchecked).
-    #[tokio::test]
-    async fn test_create_claim_core_missing_scope_403() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_create_claim_core_missing_scope_403(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
 
         // No `oauth_clients` row and no `AgentRepository::ensure_for_client`
@@ -4289,9 +4218,8 @@ mod db_tests {
     /// WHERE content = ..` read-back would add a second scalar read to this
     /// module's `TEST_ONLY_INLINE_READS` register in
     /// `tests/viewer_route_table_lint.rs` for no extra evidence.
-    #[tokio::test]
-    async fn test_create_claim_core_without_auth_ctx_is_401() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_create_claim_core_without_auth_ctx_is_401(pool: epigraph_db::PgPool) {
         let principal = Uuid::new_v4();
         let viewer = epigraph_db::visibility::Viewer::resolve(&pool, principal)
             .await

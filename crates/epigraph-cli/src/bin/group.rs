@@ -22,8 +22,18 @@
 //! cannot reach a log through a stray trace, but a shell history and a
 //! terminal scrollback are the caller's problem and the tool says so on
 //! stderr.
+//!
+//! # Key material as input
+//!
+//! Each secret key is read from the file named by its `--<name>-file` option,
+//! or from standard input when that is `-`. A process's arguments are readable
+//! by other local users, so the options that carry a key itself still work but
+//! print a warning on stderr. So does a key file that the group or every local
+//! user may read.
 
 use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -171,6 +181,79 @@ fn epoch_from_api(value: i32) -> Result<u32, String> {
     })
 }
 
+/// `-` as a secret's file names standard input.
+fn is_stdin(path: &Path) -> bool {
+    path == Path::new("-")
+}
+
+/// How an error names the file given to `{flag}-file`. A key given there by
+/// mistake is not echoed: a run of 32 or more hex digits, ignoring spaces and
+/// colons, is taken for one, whatever surrounds it (`0x`, `EPOCH=`).
+fn shown_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut run = 0;
+    for c in text.chars().filter(|c| !c.is_whitespace() && *c != ':') {
+        run = if c.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run >= 32 {
+            return "(not shown: the value looks like a key, and this option takes the path of \
+                    a file that holds one)"
+                .to_string();
+        }
+    }
+    text.into_owned()
+}
+
+/// Warn, without refusing, when the group or every local user may read a
+/// secret's file.
+#[cfg(unix)]
+fn warn_if_others_can_read(flag: &str, path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).map_or(0, |m| m.permissions().mode());
+    if mode & 0o044 != 0 {
+        eprintln!(
+            "epigraph-group: warning: the {flag}-file {} can be read by other local users \
+             (mode {:03o}). Restrict it with chmod 600.",
+            shown_path(path),
+            mode & 0o777
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_others_can_read(_flag: &str, _path: &Path) {}
+
+/// The hex text of one secret, from its file (or standard input) or from the
+/// deprecated argument, which is warned about. `flag` is the argument's name;
+/// no message carries the value.
+fn read_secret(flag: &str, arg: Option<String>, file: Option<PathBuf>) -> Result<String, String> {
+    match (arg, file) {
+        (Some(value), None) => {
+            eprintln!(
+                "epigraph-group: warning: {flag} puts a secret key in the process list, where \
+                 other local users can read it. Use {flag}-file <PATH>, or {flag}-file - for \
+                 standard input."
+            );
+            Ok(value)
+        }
+        (None, Some(path)) if is_stdin(&path) => {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| format!("reading {flag}-file from standard input: {e}"))?;
+            Ok(text)
+        }
+        (None, Some(path)) => {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("reading {flag}-file {}: {e}", shown_path(&path)))?;
+            warn_if_others_can_read(flag, &path);
+            Ok(text)
+        }
+        // clap refuses both of these before `run` is reached.
+        (None, None) => Err(format!("supply {flag}-file")),
+        (Some(_), Some(_)) => Err(format!("give {flag} or {flag}-file, not both")),
+    }
+}
+
 fn parse_key32(label: &str, hex_str: &str) -> Result<[u8; 32], String> {
     let bytes = hex::decode(hex_str.trim()).map_err(|e| format!("{label} is not hex: {e}"))?;
     <[u8; 32]>::try_from(bytes.as_slice())
@@ -220,11 +303,29 @@ enum Command {
     /// Wrap the group base key for a member; prints the POST members body.
     Wrap {
         /// Group base key (hex, 32 bytes).
+        /// Deprecated: prefer `--base-key-file`, which keeps the key out of the
+        /// process list.
         #[arg(long)]
-        base_key: String,
+        base_key: Option<String>,
+        /// File holding the `--base-key` value; `-` reads standard input.
+        #[arg(
+            long,
+            required_unless_present = "base_key",
+            conflicts_with = "base_key"
+        )]
+        base_key_file: Option<PathBuf>,
         /// The wrapping admin's Ed25519 secret key (hex, 32 bytes).
+        /// Deprecated: prefer `--admin-secret-file`, which keeps the key out of the
+        /// process list.
         #[arg(long)]
-        admin_secret: String,
+        admin_secret: Option<String>,
+        /// File holding the `--admin-secret` value; `-` reads standard input.
+        #[arg(
+            long,
+            required_unless_present = "admin_secret",
+            conflicts_with = "admin_secret"
+        )]
+        admin_secret_file: Option<PathBuf>,
         /// The member's Ed25519 public key (hex, 32 bytes).
         #[arg(long)]
         member_public: String,
@@ -247,8 +348,17 @@ enum Command {
         #[arg(long)]
         wrapped_key_share: String,
         /// This member's Ed25519 secret key (hex, 32 bytes).
+        /// Deprecated: prefer `--member-secret-file`, which keeps the key out of the
+        /// process list.
         #[arg(long)]
-        member_secret: String,
+        member_secret: Option<String>,
+        /// File holding the `--member-secret` value; `-` reads standard input.
+        #[arg(
+            long,
+            required_unless_present = "member_secret",
+            conflicts_with = "member_secret"
+        )]
+        member_secret_file: Option<PathBuf>,
         /// The wrapping admin's Ed25519 public key (hex, 32 bytes).
         #[arg(long)]
         admin_public: String,
@@ -271,8 +381,17 @@ enum Command {
     /// Derive an epoch key from a base key.
     EpochKey {
         /// Group base key (hex, 32 bytes).
+        /// Deprecated: prefer `--base-key-file`, which keeps the key out of the
+        /// process list.
         #[arg(long)]
-        base_key: String,
+        base_key: Option<String>,
+        /// File holding the `--base-key` value; `-` reads standard input.
+        #[arg(
+            long,
+            required_unless_present = "base_key",
+            conflicts_with = "base_key"
+        )]
+        base_key_file: Option<PathBuf>,
         /// Epoch to derive for.
         #[arg(long)]
         epoch: i32,
@@ -283,8 +402,17 @@ enum Command {
         #[arg(long)]
         wrapped_key_share: String,
         /// The holder's Ed25519 secret key (hex, 32 bytes).
+        /// Deprecated: prefer `--holder-secret-file`, which keeps the key out of the
+        /// process list.
         #[arg(long)]
-        holder_secret: String,
+        holder_secret: Option<String>,
+        /// File holding the `--holder-secret` value; `-` reads standard input.
+        #[arg(
+            long,
+            required_unless_present = "holder_secret",
+            conflicts_with = "holder_secret"
+        )]
+        holder_secret_file: Option<PathBuf>,
         /// The Ed25519 public key of whoever wrapped the holder's share.
         #[arg(long)]
         wrapped_by: String,
@@ -366,7 +494,9 @@ fn run(cli: Cli) -> Result<String, String> {
 
         Command::Wrap {
             base_key,
+            base_key_file,
             admin_secret,
+            admin_secret_file,
             member_public,
             group_id,
             epoch,
@@ -374,6 +504,17 @@ fn run(cli: Cli) -> Result<String, String> {
             role,
         } => {
             let role = parse_role(&role)?;
+            if [&base_key_file, &admin_secret_file]
+                .iter()
+                .all(|f| f.as_deref().is_some_and(is_stdin))
+            {
+                return Err(
+                    "--base-key-file and --admin-secret-file cannot both read standard input"
+                        .to_string(),
+                );
+            }
+            let base_key = read_secret("--base-key", base_key, base_key_file)?;
+            let admin_secret = read_secret("--admin-secret", admin_secret, admin_secret_file)?;
             let binding = ShareBinding::new(group_id, epoch_from_api(epoch)?, member_agent_id);
             let wrapped = wrap_key_for_member(
                 &parse_key32("--base-key", &base_key)?,
@@ -397,11 +538,13 @@ fn run(cli: Cli) -> Result<String, String> {
         Command::Unwrap {
             wrapped_key_share,
             member_secret,
+            member_secret_file,
             admin_public,
             group_id,
             epoch,
             member_agent_id,
         } => {
+            let member_secret = read_secret("--member-secret", member_secret, member_secret_file)?;
             let binding = ShareBinding::new(group_id, epoch_from_api(epoch)?, member_agent_id);
             let base_key = unwrap_key_as_member(
                 &parse_payload(&wrapped_key_share)?,
@@ -433,8 +576,13 @@ fn run(cli: Cli) -> Result<String, String> {
             })))
         }
 
-        Command::EpochKey { base_key, epoch } => {
+        Command::EpochKey {
+            base_key,
+            base_key_file,
+            epoch,
+        } => {
             let epoch = epoch_from_api(epoch)?;
+            let base_key = read_secret("--base-key", base_key, base_key_file)?;
             let key = derive_epoch_key(&parse_key32("--base-key", &base_key)?, epoch);
             Ok(pretty(&serde_json::json!({
                 "epoch": epoch,
@@ -445,6 +593,7 @@ fn run(cli: Cli) -> Result<String, String> {
         Command::Rewrap {
             wrapped_key_share,
             holder_secret,
+            holder_secret_file,
             wrapped_by,
             from_group_id,
             from_epoch,
@@ -456,6 +605,7 @@ fn run(cli: Cli) -> Result<String, String> {
             role,
         } => {
             let role = parse_role(&role)?;
+            let holder_secret = read_secret("--holder-secret", holder_secret, holder_secret_file)?;
             let to = ShareBinding::new(to_group_id, epoch_from_api(to_epoch)?, to_member_agent_id);
             let rewrapped = rewrap_for_recipient(
                 &parse_payload(&wrapped_key_share)?,
@@ -728,8 +878,10 @@ mod tests {
 
         let out = run(Cli {
             command: Command::Wrap {
-                base_key: hex::encode(keys.base_key),
-                admin_secret: hex::encode(admin.to_bytes()),
+                base_key: Some(hex::encode(keys.base_key)),
+                base_key_file: None,
+                admin_secret: Some(hex::encode(admin.to_bytes())),
+                admin_secret_file: None,
                 member_public: hex::encode(member.verifying_key().to_bytes()),
                 group_id,
                 epoch: 0,
@@ -789,7 +941,8 @@ mod tests {
         let out = run(Cli {
             command: Command::Rewrap {
                 wrapped_key_share: hex::encode(held.to_bytes()),
-                holder_secret: hex::encode(holder.to_bytes()),
+                holder_secret: Some(hex::encode(holder.to_bytes())),
+                holder_secret_file: None,
                 wrapped_by: hex::encode(admin.verifying_key().to_bytes()),
                 from_group_id: group_id,
                 from_epoch: 0,
@@ -828,7 +981,8 @@ mod tests {
         assert!(run(Cli {
             command: Command::Rewrap {
                 wrapped_key_share: hex::encode(held.to_bytes()),
-                holder_secret: hex::encode(holder.to_bytes()),
+                holder_secret: Some(hex::encode(holder.to_bytes())),
+                holder_secret_file: None,
                 wrapped_by: hex::encode(admin.verifying_key().to_bytes()),
                 from_group_id: group_id,
                 from_epoch: 0,
@@ -847,7 +1001,8 @@ mod tests {
     fn a_negative_epoch_is_refused_by_every_subcommand_that_takes_one() {
         let err = run(Cli {
             command: Command::EpochKey {
-                base_key: hex::encode([1u8; 32]),
+                base_key: Some(hex::encode([1u8; 32])),
+                base_key_file: None,
                 epoch: -1,
             },
         })

@@ -2443,8 +2443,11 @@ first; one that has failed `--max-failures` times (default 5; the timer passes
 `--retire <event id> --reason <text>`. Under D9 it runs on
 `epigraph-cascade-replay.timer` as a non-superuser maintenance login, takes its
 own advisory lock (a concurrent run does nothing), and
-`--report-only` prints `{"pending","stuck","oldest_age_s"}` read-only for the
-staleness alert.
+`--report-only` prints
+`{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s"}`
+read-only for the staleness alert. `unwalked` counts the publicize and share
+acts the replay has not followed up yet (`share-with-team.md`, section 4.6);
+they are not among `pending`.
 
 **Maintenance work lives in timers and operator CLIs (D9).** Besides the
 replay: the job queue is drained by `drain_jobs` (`epigraph-jobs-drain.timer`);

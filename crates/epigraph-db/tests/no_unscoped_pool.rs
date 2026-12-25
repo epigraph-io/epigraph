@@ -1009,7 +1009,15 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 38 -> 36 (backlog 75d6dd3c): `create_analysis` writes on the caller's
 /// stamped transactions (`routes/crud.rs` 2 -> 0, key DELETED:
 /// `HIGH_WATER_FILES` falls by one with it).
-const HIGH_WATER: usize = 36;
+/// 36 -> 25 (backlog 97ae5b9c): `create_agent` (`routes/agents.rs` 2 -> 0),
+/// `create_frame` and `refine_frame` (`routes/belief.rs` 3 -> 1),
+/// `create_claim_core`'s post-commit edges (`routes/claims.rs` 4 -> 3),
+/// `add_member`'s existence checks (`routes/community.rs` 1 -> 0),
+/// `create_context` (`routes/context.rs` 1 -> 0), `decide_candidate`
+/// (`routes/cross_source.rs` 2 -> 0) and the two workflow events
+/// (`routes/workflows.rs` 2 -> 0) run on the caller's stamped transactions.
+/// Five keys DELETED: `HIGH_WATER_FILES` falls by five.
+const HIGH_WATER: usize = 25;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1099,7 +1107,10 @@ const HIGH_WATER: usize = 36;
 /// 19 -> 18 when `routes/timeline.rs` reached zero (backlog 02b9337d).
 /// 18 -> 17 when `routes/perspective.rs` reached zero.
 /// 17 -> 16 when `routes/crud.rs` reached zero (backlog 75d6dd3c).
-const HIGH_WATER_FILES: usize = 16;
+/// 16 -> 11 when `routes/agents.rs`, `routes/community.rs`,
+/// `routes/context.rs`, `routes/cross_source.rs` and `routes/workflows.rs`
+/// reached zero (backlog 97ae5b9c).
+const HIGH_WATER_FILES: usize = 11;
 
 /// The seeded ratchet: per-file counts of sites still reaching the raw pool.
 ///
@@ -1108,27 +1119,21 @@ const HIGH_WATER_FILES: usize = 16;
 const UNCONVERTED: &[(&str, usize)] = &[
     ("routes/admin.rs", 4),
     ("routes/agent_keys.rs", 1),
-    // 9 -> 5 (backlog 34864fb5, migration 405): `list_agents`' label and
-    // unfiltered arms (rows and counts) read on the caller's stamped connection.
-    // 5 -> 4 (backlog 95c3f4fc, migration 421): `update_agent`'s provenance
-    // row is written on a transaction stamped from the caller's viewer.
-    // 4 -> 2: `update_agent`'s read and write run on `AppState::write_as`.
-    ("routes/agents.rs", 2),
+    // `routes/agents.rs` was 2 and is GONE (backlog 97ae5b9c): `create_agent`
+    // registers the agent and its OAuth client on one `AppState::write_as`
+    // transaction.
     // `routes/assess.rs` was 1 and is GONE (backlog 74feb76b): `assess_claim`
     // reads and writes on one `AppState::write_as` transaction.
     // `routes/audit.rs` was 1 and is GONE, not zeroed (backlog 8a168dd6):
     // `query_security_events` reads on `AppState::read_as` with the caller's
     // viewer.
-    // 17 before this PR. Shard 4 converted the FOURTEEN read-only handlers onto
-    // `AppState::read_as`. The row SURVIVES at 3 rather than being deleted, and
-    // the remainder is a class rather than a leftover: `create_frame`,
-    // `submit_evidence` and `refine_frame` each WRITE through their alias. Every
-    // site in this file is one handler-level `let pool = &state.db_pool;`, so
-    // those three cannot be split off the reads beside them without splitting
-    // the handler, and `read_as` is documented read-only — see that file's
-    // module doc for why routing a write through it compiles and then discards
-    // the write. Their owner is `ScopedPool::begin_as` plus 16b's write gate.
-    ("routes/belief.rs", 3),
+    // 17 before conversion shard 4 moved the fourteen read-only handlers onto
+    // `AppState::read_as`; 3 -> 1 (backlog 97ae5b9c): `create_frame` and
+    // `refine_frame` write on `AppState::write_as`. The one that remains is
+    // `submit_evidence`'s alias: reads, and the best-effort `events` inserts
+    // after its commit (`record_event`), which need no stamp because `events`
+    // carries no row security. Its other writes are stamped.
+    ("routes/belief.rs", 1),
     // `routes/challenge.rs` was 2 and is GONE: ruling R-CH1 resolved
     // `D-PR16-claim-authorship-is-not-a-credential`, and `submit_challenge`
     // (backlog 2f2eeaea) now writes its challenge and its event on one
@@ -1179,7 +1184,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // 6 -> 4 (backlog 95c3f4fc, migration 421): `create_claim_core`'s and
     // `update_claim`'s provenance rows are written on a transaction stamped
     // from the caller's viewer.
-    ("routes/claims.rs", 4),
+    // 4 -> 3 (backlog 97ae5b9c): `create_claim_core`'s post-commit edges are
+    // written on its author's stamped transaction. The three that remain are
+    // reads that run before a stamp for the author can be resolved.
+    ("routes/claims.rs", 3),
     // `routes/claims_query.rs` was 5 and is GONE, not zeroed: PR-28, conversion
     // shard 2, moved all five onto `AppState::read_as`. Same rule as
     // `routes/lineage.rs` below — `measure()` only ever emits non-zero entries,
@@ -1187,13 +1195,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `routes/clusters.rs` was 1 and is GONE (backlog 67c905a3):
     // `build_from_bridges` runs its reads and writes on one transaction from
     // the caller's `AppState::write_as` instead of `state.db_pool`.
-    // 3 before batch F. `remove_member` no longer touches `state.db_pool` at
-    // all: both membership writes run on a transaction stamped from the
-    // caller's viewer (`routes/community.rs::membership_tx`), because migration
-    // 106's definer takes the actor from the stamped principal. The one that
-    // remains is `add_member`'s existence checks; `create_community` runs on
-    // `AppState::write_as`.
-    ("routes/community.rs", 1),
+    // `routes/community.rs` was 1 and is GONE (backlog 97ae5b9c): `add_member`
+    // reads, writes the membership and its edge on one transaction stamped
+    // from the caller's viewer (`routes/community.rs::membership_tx`), because
+    // migration 106's definer takes the actor from the stamped principal.
     // `routes/computation.rs` was 15 and is GONE, not zeroed. Shard 4
     // converted its four read-only handlers; `propagate_beliefs` followed
     // (backlog 073d24a3, finding F-SHARD4-A2). 3 -> 0, key DELETED (backlog
@@ -1205,15 +1210,8 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `epigraph-api/tests/scoped_read_is_fail_closed.rs`); the last 8 sites
     // followed (backlog 30c84267). Pinned by
     // `epigraph-api/tests/activity_conflict_routes_app_role.rs`.
-    // 5 before conversion shard 5, which moved `list_contexts`, `get_context`,
-    // `list_active_contexts` and `frame_contexts` onto `AppState::read_as`. The
-    // one that remains is `create_context`, which WRITES through its alias:
-    // `read_as` is documented read-only, `ScopedRead::commit` is not called by
-    // `Drop`, and under `SessionGucMode::Transaction` a write routed through it
-    // is rolled back while still type-checking. Its owner is
-    // `ScopedPool::begin_as` plus `Viewer::splice_write`, and
-    // `ContextRepository::create` takes no `Viewer` at all.
-    ("routes/context.rs", 1),
+    // `routes/context.rs` was 1 and is GONE (backlog 97ae5b9c):
+    // `create_context` writes on one `AppState::write_as` transaction.
     // 4 before conversion shard 7, which moved `list_skills` onto
     // `AppState::read_as` through the same `WorkflowRepository::list` widening
     // that serves `routes/workflows.rs::list_workflows` — one signature change
@@ -1221,38 +1219,10 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // `learn_convention` writes every row on the caller's `AppState::write_as`
     // transaction and holds no `pool` alias. 2 -> 0 (backlog d7368e01): nor
     // do `forget_convention` and `share_skill`, so the key is GONE, not zeroed.
-    // 7 until U012 (concurrent match-candidate decides), which removed the
-    // promote arm's own `EdgeRepository::create_symmetric_if_absent(&state.db_pool, …)`:
-    // the edge is now written inside `MatchCandidateRepo::promote_if_pending`,
-    // on the same transaction as the status flip, through the repo's own pool.
-    // Since migration 482 that is the caller's `AppState::write_as` transaction
-    // (`promote_if_pending_conn`; the pool form is gone).
-    // The rest of this note is the measurement that held the count at 7.
-    //
-    // UNCHANGED at 7, and that is a measurement rather than an omission.
-    // Conversion shard 5 was sized to include this file (4 of its 7 sites were
-    // classified as convertible reads) and then measured it site by site. Three
-    // of the seven construct `MatchCandidateRepo::new(state.db_pool.clone())`,
-    // which takes an OWNED `PgPool` and stores it; `read_as` yields a borrowed
-    // `ScopedRead<'_>` that cannot be cloned into one, and giving that repo a
-    // connection-taking form is a cross-crate signature change reaching
-    // `epigraph-mcp`, `epigraph-engine`'s matching pipeline and an
-    // `epigraph-cli` binary -- not an executor swap. [6 -> 2, 2026-11-05: that
-    // premise no longer holds for the reads. `MatchCandidateRepo` gained
-    // executor-taking `list_conn`, `list_for_claim_conn` and
-    // `corroborates_edges_for_claim_conn` (the `&self` forms delegate, so the
-    // MCP and engine callers are untouched), and the two read-only handlers
-    // `get_cross_source_matches` and `list_candidates` moved onto ONE
-    // `AppState::read_as` each. The 2 that remain are `decide_candidate`,
-    // which writes. The rest of this note is the earlier measurement.] One of those three is also
-    // WRITE-BEARING (`set_status`, and a `retire` that opens its own
-    // transaction). The remaining four sites are individually swappable, but
-    // each shares a handler with one that is not, so converting them would
-    // produce a handler whose statements run on two different connections: the
-    // `read_as` doc's own stated hazard, and the disposition shard 4 already
-    // took when `routes/computation.rs` offered the same choice. Whole handlers
-    // or nothing.
-    ("routes/cross_source.rs", 2),
+    // `routes/cross_source.rs` was 2 and is GONE (backlog 97ae5b9c):
+    // `decide_candidate` reads on `AppState::read_as` and flips the candidate
+    // (with the promote's matcher edge) on one `AppState::write_as`
+    // transaction, through `MatchCandidateRepo`'s connection-taking forms.
     // 40 before conversion shard 7, which moved the four read-only
     // `ClaimThemeRepository` handlers (`get_boundary_claims`,
     // `get_split_candidates`, `get_distant_claims`, `get_theme_embeddings`) onto
@@ -1452,77 +1422,9 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // owned by the principal that registered it, so these three are ordinary
     // authenticated CRUD, not a pre-auth receiver.
     ("routes/webhooks.rs", 3),
-    // 40 before conversion shard 7, which moved `search_workflows` (6 sites),
-    // `find_workflow_hierarchical` (3) and `list_workflows` (1) onto
-    // `AppState::read_as` — the densest conversion in that shard. Of the thirty
-    // that remain, twenty-eight sit in WRITE handlers (`store_workflow`,
-    // `report_outcome`, `deprecate_workflow`, `report_hierarchical_outcome`,
-    // `ingest_workflow`, `record_behavioral_execution`, `evolve_step`,
-    // `add_step`, `delete_step`) and two in `get_workflow`, a routed GET that
-    // holds no `Viewer` at all — the same no-Viewer class shard 6 declined in
-    // `routes/agents.rs`.
-    //
-    // 30 -> 27: the workflow-ingest executor conversion moved `POST /workflows`,
-    // `POST /workflows/ingest`, `POST /workflows/steps` and
-    // `/workflows/steps/delete` off `state.db_pool` and onto a transaction
-    // stamped from the `workflow-ingest-system` agent's viewer
-    // (`begin_system_ingest_stamped_tx` in that file). FOUR call sites became
-    // THREE removals because the new helper reads `state.db_pool` once itself,
-    // to resolve that agent's write authority — a read the SECURITY DEFINER
-    // `epigraph_live_memberships` makes non-blind on an unstamped session, which
-    // is exactly why it is the bootstrap and cannot be stamped.
-    //
-    // 27 -> 25: the DS-substrate conversion then moved `auto_wire_inserted_edges`
-    // — the post-ingest edge-factor wiring for BOTH ingest handlers — onto its own
-    // system-agent-stamped transaction, so its two `&state.db_pool` sites went
-    // with it. Both counts were read off this test's own failure output rather than
-    // derived by subtraction, which is the method every shard since 5 has used.
-    //
-    // 25 -> 24: the bootstrap read named above no longer takes `state.db_pool`.
-    // `system_agent_write_authority` now takes the `ScopedPool`, because deciding
-    // whether it may provision needs a PRINCIPAL-stamped read of the agent's own
-    // revoked memberships (the first revision minted on an empty live set and
-    // revived a revoked admin). Read off this test's failure output.
-    //
-    // 24 -> 23 (batch H6): `deprecate_workflow`'s existence gate moved onto
-    // `AppState::read_as` + `ClaimRepository::get_by_id_with_labels` with the
-    // caller's viewer (F-write-authz-reads-unfiltered). Read off this test's
-    // failure output.
-    //
-    // 15 -> 14 (operator binding, round 2): REST `evolve_step` takes the
-    // caller's `ViewerExtractor` and authors as its principal, so its
-    // `Viewer::resolve(&state.db_pool, ..)` of an OAuth client row id is gone.
-    // Read off this test's failure output.
-    //
-    // 14 -> 12 (backlog 5ce88457): the post-commit claim-embedding `UPDATE` in
-    // `store_workflow` and `ingest_workflow` ran on `state.db_pool`, which row
-    // security refused for every system-owned claim while the route still
-    // answered 200. Both now go through `embed_inserted_workflow_claims`, which
-    // stores on a system-agent-stamped transaction. This ratchet had kept the
-    // two sites as allowed count, which is how the refusal stayed hidden. Read
-    // off this test's failure output (`recorded 14, measured 12`).
-    //
-    // 12 -> 9 (U033, 2026-10-13): `report_hierarchical_outcome`'s four
-    // `state.db_pool` statements (metadata read, counter UPDATE, step lookup,
-    // step-row inserts) now run on ONE `state.db_pool.begin()` transaction, so
-    // a refused step row rolls the counters back. A plain transaction: neither
-    // `workflows` nor `behavioral_executions` has row security. Read off this
-    // test's failure output (`recorded 12, measured 9`).
-    //
-    // 9 -> 8: that `state.db_pool.begin()` became `AppState::write_as` with
-    // the caller's viewer. The two writes still need no stamp; the step lookup
-    // does, or row security hides every group-private step from the group's
-    // own members. Read off this test's failure output (`recorded 9, measured
-    // 8`).
-    // 8 -> 4 (ruling R-74, migration 183): `get_workflow`'s two reads moved to
-    // the caller's stamped read, and both post-commit goal embeds to the
-    // system-agent stamp (`store_workflow_goal_embedding`).
-    // 4 -> 3 (backlog 08061583): `record_behavioral_execution`'s workflow
-    // existence check moved to the caller's stamped read.
-    // 3 -> 2 (backlog 88cf603b, migration 240): its insert followed, onto the
-    // caller's stamped transaction: `behavioral_executions` now has row
-    // security keyed on its workflow's tenancy.
-    ("routes/workflows.rs", 2),
+    // `routes/workflows.rs` was 40, then 2, and is GONE (backlog 97ae5b9c):
+    // the `workflow.created` and `workflow.deprecated` events are written on
+    // their workflow's own stamped transaction, under a savepoint.
 ];
 
 /// Repo root. `CARGO_MANIFEST_DIR` is `crates/epigraph-db`; two parents up is

@@ -48,6 +48,43 @@ fn requires_dry_run_or_apply() {
     );
 }
 
+/// The arguments of the shipped timer's service parse: with no DSN set the
+/// run stops at the missing database, not at argument misuse.
+#[test]
+fn the_shipped_unit_passes_accepted_arguments() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/systemd/epigraph-cross-source-recent.service.example");
+    let unit = std::fs::read_to_string(&path).unwrap();
+    let exec = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .expect("ExecStart=");
+    // The lock script, the binary, then the binary's own arguments.
+    let args: Vec<&str> = exec.split_whitespace().skip(2).collect();
+    assert!(args.contains(&"--recent"), "{args:?}");
+    // systemd replaces `${CALIBRATION_PATH}` with the variable's value, or
+    // with an empty argument when the environment file does not set it.
+    let run = |calibration: &str| {
+        let out = Command::new(bin_path())
+            .args(args.iter().map(|a| match *a {
+                "${CALIBRATION_PATH}" => calibration,
+                other => other,
+            }))
+            .env_remove("DATABASE_URL")
+            .env_remove("MAINTENANCE_DATABASE_URL")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        (out.status.code(), err)
+    };
+    let (code, err) = run("/etc/epigraph/calibration.toml");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("DATABASE_URL"), "{err}");
+    let (code, err) = run("");
+    assert_eq!(code, Some(2), "an unset path must stop the run: {err}");
+    assert!(err.contains("--calibration"), "{err}");
+}
+
 #[test]
 fn mutually_exclusive_flags_rejected() {
     let out = Command::new(bin_path())

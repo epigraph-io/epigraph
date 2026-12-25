@@ -22,26 +22,16 @@
 //! every other statement has since joined the edge on that one
 //! `AppState::write_as` transaction (backlog d7368e01). Nor is `conventions.rs::learn_convention` (backlog
 //! 1c822492): its claim, evidence, trace and AUTHORED / TRACES / HAS_TRACE
-//! edges are one write on the caller's stamped transaction. None of the sites below holds a stamped transaction
-//! where it writes. Each in-scope site's disposition is in the table: a
-//! STRUCTURAL site (an agent, trace, frame, context, span, perspective or
-//! community endpoint) is administrative by D8's own rule, and stamping it
-//! would only record `writer_group_id`.
+//! edges are one write on the caller's stamped transaction.
 //!
-//! # The register (per site, at this commit)
+//! # The register is empty
 //!
-//! | file | handler | endpoints -> relationship | in D8 scope | disposition |
-//! |---|---|---|---|---|
-//! | belief.rs | submit_evidence | claim -> context SCOPED_BY | no | structural |
-//! | belief.rs | submit_evidence | claim -> frame WITHIN_FRAME | no | structural |
-//! | belief.rs | submit_evidence | evidence -> claim SUPPORTS | yes | DEAD WRITE: the same `mass_functions`-id-as-evidence shape |
-//! | belief.rs | submit_evidence | evidence -> claim CONTRADICTS | yes | DEAD WRITE, as above |
-//! | belief.rs | submit_evidence | evidence -> agent GENERATED_BY | no | structural (and the same dead shape) |
-//! | belief.rs | submit_evidence | perspective -> claim CONTRIBUTES_TO | no | structural |
-//! | claims.rs | create_claim | agent -> claim AUTHORED | no | structural |
-//! | claims.rs | create_claim | claim -> trace HAS_TRACE | no | structural |
-//! | claims.rs | create_claim | claim -> evidence DERIVED_FROM | yes | holds a `Viewer`; a post-commit best-effort statement; conversion deferred (no direct test harness for the signed create path yet) |
-//! | community.rs | add_member | perspective -> community MEMBER_OF | no | structural |
+//! Its last two rows left with backlog 97ae5b9c: `claims.rs::create_claim_core`
+//! writes its AUTHORED, HAS_TRACE and DERIVED_FROM edges on its author's
+//! stamped transaction whatever the claim's visibility, and
+//! `community.rs::add_member` writes its MEMBER_OF edge on the membership's own
+//! stamped transaction. A new site fails
+//! [`the_unstamped_http_edge_writes_are_exactly_the_register`].
 //!
 //! `experiment_loop.rs` once had four rows here (its raw `INSERT INTO edges`
 //! statements, moved onto `EdgeRepository::create_signed` under ruling R-50 on
@@ -86,11 +76,8 @@
 //! writing edges of their own) is not counted here. On the request paths those
 //! repo edges are now signed at INSERT (backlog `dae795f8`); signing does not
 //! stamp them.
-//! `cross_source.rs::decide_candidate`'s promote was in that unseen set from
-//! U012 until migration 482: its matcher edge (claim -> claim) is written inside
-//! `MatchCandidateRepo::promote_if_pending_conn`, on the same transaction as the
-//! candidate's status flip, and that transaction is now the decider's
-//! (`AppState::write_as`), as on the MCP twin `decide_match_candidate`.
+//! Which functions reach the raw pool at all, whatever they write, is the
+//! register of `crates/epigraph-api/tests/raw_pool_register.rs`.
 //!
 //! # How a site is counted
 //!
@@ -119,33 +106,7 @@ const ROUTES: &str = "crates/epigraph-api/src/routes";
 
 /// The unstamped HTTP edge writes, per file. Lower a row when a handler is
 /// stamped; delete it at zero. Never raise one.
-const UNSTAMPED: &[(&str, usize)] = &[
-    // `assess.rs` (3) is gone (backlog 74feb76b): `assess_claim` writes its
-    // WITHIN_FRAME edge on its stamped transaction, and its two DEAD
-    // `evidence -> claim` SUPPORTS / CONTRADICTS writes (a `mass_functions` id
-    // typed `evidence`, refused by `edges_validate_refs`) were deleted.
-    // `belief.rs` (6) is gone: `submit_evidence`'s WITHIN_FRAME, SCOPED_BY
-    // and CONTRIBUTES_TO edges are written on its stamped transaction (fb9cff66).
-    // 3 before the claim visibility controls folded `create_claim_core`'s
-    // AUTHORED / HAS_TRACE / DERIVED_FROM writes into one loop: a group-visible
-    // claim's edges go on the caller's stamped transaction, and only the
-    // public claim's one pool call is left here.
-    ("claims.rs", 1),
-    ("community.rs", 1),
-    // `conventions.rs` (3) is gone (backlog 1c822492): `learn_convention`'s
-    // AUTHORED / TRACES / HAS_TRACE edges are written on the caller's stamped
-    // transaction with the claim. 6 before the W12b revise, which stamped
-    // `share_skill`'s and `forget_convention`'s in-scope edge statements.
-    // `cross_source.rs` (1) left in U012: the promote's matcher edge moved into
-    // `MatchCandidateRepo::promote_if_pending_conn`, on the decider's stamped
-    // transaction since migration 482.
-    // R-50: moved here from RAW_INSERTS (its four raw INSERTs became
-    // `EdgeRepository::create_signed` on the same raw pool); not new writes.
-    // `experiment_loop.rs` (4) left with the D1127c-03 conversion: `create_experiment`,
-    // `submit_results` and `analyze_result` write their edges on the caller's
-    // viewer-stamped transaction, so the file has no raw-pool edge write to count.
-    // `spans.rs` (2) is gone: the span routes were deleted (backlog a9ef44ac).
-];
+const UNSTAMPED: &[(&str, usize)] = &[];
 
 /// The total the register may never exceed. 28 before U012 (`cross_source.rs`
 /// left the register; see its note in [`UNSTAMPED`]); 27 -> 31 under R-50 only
@@ -177,7 +138,10 @@ const UNSTAMPED: &[(&str, usize)] = &[
 /// `spans.rs` row (2) with them.
 /// 15 -> 14: `create_perspective` writes its `PERSPECTIVE_OF` edge on the
 /// caller's stamped transaction, and the `perspective.rs` row (1) was deleted.
-const HIGH_WATER: usize = 14;
+/// 14 -> 0 (backlog 97ae5b9c): the last two rows (`claims.rs` 1,
+/// `community.rs` 1) were stamped. The figure had stayed above the register's
+/// sum while earlier rows were deleted.
+const HIGH_WATER: usize = 0;
 
 /// Route-layer raw `INSERT INTO edges` statements, per file (see the module
 /// doc's second register). Lower a row when a statement moves to the repo
@@ -539,8 +503,8 @@ fn the_unstamped_http_edge_writes_are_exactly_the_register() {
 #[test]
 fn the_register_can_only_shrink() {
     let total: usize = UNSTAMPED.iter().map(|(_, n)| n).sum();
-    assert!(
-        total <= HIGH_WATER,
+    assert_eq!(
+        total, HIGH_WATER,
         "the register grew past its high-water mark ({total} > {HIGH_WATER})"
     );
 }
@@ -557,11 +521,17 @@ fn the_scanner_sees_a_raw_pool_executor_and_not_a_stamped_one() {
     assert!(!is_raw_pool_executor(
         "EdgeRepository::create_if_not_exists_conn( &mut tx, a,"
     ));
-    // The converted edges.rs is skipped; everything else is found.
-    assert!(!measure().contains_key("edges.rs"));
+    // The register is empty, so the live tree holds no site to prove the
+    // counter on: a planted one does, beside a stamped call and a comment.
+    let planted = "fn a() {\n\
+                   EdgeRepository::create_signed(\n&state.db_pool,\nx, y);\n\
+                   // EdgeRepository::create(&state.db_pool, x)\n\
+                   EdgeRepository::create_signed_conn(&mut tx, x, y);\n\
+                   }\n";
+    assert_eq!(count_unstamped_creates(planted), 1);
     assert!(
-        measure().values().sum::<usize>() > 0,
-        "the scanner is vacuous"
+        route_files().len() > 10,
+        "the scanner reads the route files"
     );
 }
 

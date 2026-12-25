@@ -1471,3 +1471,283 @@ async fn a_resolver_recomputes_the_digest_from_items_whatever_chain_order_says(p
     chained.swap(pos(s11), pos(s12));
     assert_ne!(json!(digest_of(&chained)), p["digest_echo"]);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A plan stored without plan_index
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Make the plan one stored without `plan_index` (harness write; every current
+/// ingest records it): each `executes` edge keeps `{"level": n}` alone.
+async fn strip_plan_index(pool: &PgPool, workflow_id: Uuid) {
+    let n = sqlx::query(
+        "UPDATE edges SET properties = properties - 'plan_index' \
+          WHERE source_id = $1 AND relationship = 'executes' AND properties ? 'plan_index'",
+    )
+    .bind(workflow_id)
+    .execute(pool)
+    .await
+    .expect("harness: strip plan_index")
+    .rows_affected();
+    assert_eq!(n, vector_plan().len() as u64, "calibration: every edge");
+}
+
+fn vector_id(plan_index: usize) -> Uuid {
+    uuid_of(&vector_plan()[plan_index]["claim_id"])
+}
+
+/// The body has no frozen item and no digest; its `reconstructed` object.
+fn reconstructed(p: &Value) -> &Value {
+    assert_eq!(p["items"], json!([]), "{p}");
+    assert_eq!(p["digest_echo"], Value::Null, "{p}");
+    let r = &p["reconstructed"];
+    assert!(r.is_object(), "{p}");
+    r
+}
+
+/// A member reads the order from the structure edges the real ingest wrote:
+/// the vectors' order, except that the two operations of step 1.1 are marked
+/// as not ordered. A second successor of a step makes the order ambiguous and
+/// the read lists nothing. Once that pair is retracted the rest has one order
+/// again, and the read still lists nothing: the retracted pair contradicts it,
+/// and nothing says whether it was wrong or another generation's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_without_plan_index_is_read_from_its_structure(pool: PgPool) {
+    let w = private_workflow(&pool).await;
+    let t = token(w.reader, READ_SCOPES);
+    let indexed = w.api.plan(&t, w.workflow_id).await;
+    assert!(indexed.get("reconstructed").is_none(), "{indexed}");
+    strip_plan_index(&pool, w.workflow_id).await;
+
+    let p = w.api.plan(&t, w.workflow_id).await;
+    assert_eq!(p["unindexed_edges"], json!(9), "{p}");
+    let r = reconstructed(&p);
+    assert_eq!(r["resolved"], json!(true), "{r}");
+    assert_eq!(r["unresolved_reasons"], json!([]));
+    assert_eq!(r["unordered_operations"], json!(2));
+    let got: Vec<Uuid> = item_ids(r);
+    let mut want: Vec<Uuid> = (0..9).map(vector_id).collect();
+    want[3..5].sort(); // step 1.1's operations: listed by id, marked below
+    assert_eq!(got, want);
+    let items = r["items"].as_array().expect("items");
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(item["order_established"], json!(!(3..5).contains(&i)));
+        assert!(item.get("plan_index").is_none(), "{item}");
+    }
+    let step = &items[2];
+    for key in ["level", "content", "content_hash"] {
+        assert_eq!(step[key], vector_plan()[2][key], "{key}");
+    }
+    assert_eq!(step["content_hash_ok"], json!(true));
+    assert_eq!(step["owner_group_id"], json!(w.g.to_string()));
+    assert_eq!(step["parent_claim_ids"], json!([vector_id(1)]));
+
+    let (status, body) = w
+        .api
+        .plan_status(&token(w.stranger, READ_SCOPES), w.workflow_id)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a non-member: {body}");
+
+    // The two phases now follow each other both ways.
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'phase_follows') RETURNING id",
+    )
+    .bind(vector_id(6))
+    .bind(vector_id(1))
+    .fetch_one(&pool)
+    .await
+    .expect("harness: phase 2 -> phase 1");
+    let p = w.api.plan(&t, w.workflow_id).await;
+    let r = reconstructed(&p);
+    assert_eq!(r["resolved"], json!(false), "{r}");
+    assert_eq!(r["unresolved_reasons"], json!(["phase_order_not_unique"]));
+    assert_eq!(r["items"], json!([]));
+
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(edge)
+        .execute(&pool)
+        .await
+        .expect("harness: retract it");
+    let p = w.api.plan(&t, w.workflow_id).await;
+    let r = reconstructed(&p);
+    assert_eq!(r["resolved"], json!(false), "{r}");
+    assert_eq!(
+        r["unresolved_reasons"],
+        json!(["retracted_order_contradicts"])
+    );
+    assert_eq!(r["items"], json!([]));
+}
+
+/// Two generations share their steps and run them in opposite orders, so the
+/// steps follow each other both ways. Retracting one of the two pairs, as
+/// `delete_edge` does, leaves the OTHER generation's order alone in force: it
+/// must not be reported as this one's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_generations_order_is_not_read_after_a_retraction(pool: PgPool) {
+    let (curator, own) = fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let api = Api::prod_shaped(&pool).await;
+    let t = token(curator, WRITE_SCOPES);
+    let gen0 = api.ingest(&t, &public_in(extraction(), own)).await;
+    strip_plan_index(&pool, gen0).await;
+    let (s1, s2) = (vector_id(2), vector_id(5));
+    let p = api.plan(&t, gen0).await;
+    let truth = p["chain_order"].clone();
+    assert_eq!(reconstructed(&p)["resolved"], json!(true), "{p}");
+
+    let mut swapped = public_in(extraction(), own);
+    swapped["source"]["generation"] = json!(1);
+    swapped["phases"][0]["steps"]
+        .as_array_mut()
+        .expect("steps")
+        .swap(0, 1);
+    let gen1 = api.ingest(&t, &swapped).await;
+    assert_ne!(gen0, gen1);
+    let p = api.plan(&t, gen0).await;
+    assert_eq!(
+        reconstructed(&p)["unresolved_reasons"],
+        json!(["step_order_not_unique"]),
+        "calibration: a pair each way: {p}"
+    );
+
+    let edge: Uuid = sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'step_follows' AND valid_to IS NULL",
+    )
+    .bind(s1)
+    .bind(s2)
+    .fetch_one(&pool)
+    .await
+    .expect("generation 0's own pair");
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert!(epigraph_db::EdgeRepository::retract_by_id(&mut conn, edge)
+        .await
+        .expect("retract"));
+    drop(conn);
+
+    let p = api.plan(&t, gen0).await;
+    assert_eq!(p["chain_order"], truth, "{p}");
+    let r = reconstructed(&p);
+    assert_eq!(r["resolved"], json!(false), "{r}");
+    assert_eq!(
+        r["unresolved_reasons"],
+        json!(["retracted_order_contradicts"])
+    );
+    assert_eq!(r["items"], json!([]));
+}
+
+/// The real `delete_step` on a step with operations: it retires the step's
+/// `executes` edge alone, and the operations it leaves are not read as holes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_without_plan_index_is_read_after_a_step_is_deleted(pool: PgPool) {
+    let (curator, own) = fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let api = Api::prod_shaped(&pool).await;
+    let t = token(curator, WRITE_SCOPES);
+    let body = public_in(extraction(), own);
+    let workflow_id = api.ingest(&t, &body).await;
+    strip_plan_index(&pool, workflow_id).await;
+    let lineage: Uuid = sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE id = $1")
+        .bind(vector_id(2))
+        .fetch_one(&pool)
+        .await
+        .expect("step 1.1's lineage");
+    let mut tx = pool.begin().await.expect("begin");
+    epigraph_ingest_executor::workflow_steps::delete_step(
+        &mut tx,
+        None,
+        body["source"]["canonical_name"].as_str().expect("name"),
+        lineage,
+    )
+    .await
+    .expect("delete_step");
+    tx.commit().await.expect("commit");
+
+    let p = api.plan(&t, workflow_id).await;
+    assert_eq!(p["retracted_edges"], json!(1), "{p}");
+    assert_eq!(p["unindexed_edges"], json!(8), "the operations are live");
+    let r = reconstructed(&p);
+    assert_eq!(r["unresolved_reasons"], json!([]), "{r}");
+    let want: Vec<Uuid> = [0, 1, 5, 6, 7, 8].map(vector_id).into();
+    assert_eq!(item_ids(r), want, "without step 1.1 and its two operations");
+}
+
+/// One indexed edge is a mixed plan: the body it has always had.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_partly_indexed_plan_is_not_reconstructed(pool: PgPool) {
+    let w = private_workflow(&pool).await;
+    strip_plan_index(&pool, w.workflow_id).await;
+    sqlx::query(
+        "UPDATE edges SET properties = properties || '{\"plan_index\": 0}' \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'executes'",
+    )
+    .bind(w.workflow_id)
+    .bind(vector_id(0))
+    .execute(&pool)
+    .await
+    .expect("harness: index the thesis");
+    let p = w
+        .api
+        .plan(&token(w.reader, READ_SCOPES), w.workflow_id)
+        .await;
+    assert!(p.get("reconstructed").is_none(), "{p}");
+    assert_eq!(item_ids(&p), vec![vector_id(0)]);
+    assert_eq!(p["unindexed_edges"], json!(8));
+    assert_eq!(p["digest_echo"], Value::Null);
+}
+
+/// A phase moved to a group the reader is not in: its edges are hidden, so it
+/// is not countable (as in the indexed read), and the steps left without a
+/// phase make the reading unresolved. Neither its id nor its text appears.
+/// With the member edge itself kept visible, the target is counted and the
+/// only reason given is that something is hidden.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_hidden_item_of_a_plan_without_plan_index_is_not_named_or_placed(pool: PgPool) {
+    let w = private_workflow(&pool).await;
+    let (other_admin, _) = fixture::seed_agent_with_group(&pool, "workflow-plan-other").await;
+    let g2 = team_group(&pool, other_admin, "workflow-plan second group").await;
+    let hidden = vector_plan()[1].clone();
+    let hidden_id = vector_id(1);
+    restrict(&pool, w.workflow_id, &[hidden_id], g2).await;
+    let t = token(w.reader, READ_SCOPES);
+    let indexed = w.api.plan(&t, w.workflow_id).await;
+    strip_plan_index(&pool, w.workflow_id).await;
+
+    let silent = |p: &Value| {
+        let text = p.to_string();
+        assert!(!text.contains(&hidden_id.to_string()), "{text}");
+        assert!(!text.contains(hidden["content"].as_str().unwrap()));
+    };
+    let p = w.api.plan(&t, w.workflow_id).await;
+    assert_eq!(p["hidden_count"], indexed["hidden_count"], "{p}");
+    let r = reconstructed(&p);
+    assert_eq!(r["resolved"], json!(false), "{r}");
+    assert_eq!(r["unresolved_reasons"], json!(["missing_parent"]));
+    silent(&p);
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut *conn)
+        .await
+        .expect("harness: skip triggers");
+    let n = sqlx::query(
+        "UPDATE edges SET owner_group_id = $3, co_owner_group_id = NULL \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'executes'",
+    )
+    .bind(w.workflow_id)
+    .bind(hidden_id)
+    .bind(w.g)
+    .execute(&mut *conn)
+    .await
+    .expect("harness: keep the edge in G")
+    .rows_affected();
+    assert_eq!(n, 1);
+    sqlx::query("SET session_replication_role = origin")
+        .execute(&mut *conn)
+        .await
+        .expect("restore");
+    drop(conn);
+    let p = w.api.plan(&t, w.workflow_id).await;
+    assert_eq!(p["hidden_count"], json!(1), "{p}");
+    let r = reconstructed(&p);
+    assert_eq!(r["unresolved_reasons"], json!(["hidden_items"]), "{r}");
+    silent(&p);
+}

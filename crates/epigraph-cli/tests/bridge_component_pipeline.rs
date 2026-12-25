@@ -13,7 +13,9 @@ use uuid::Uuid;
 async fn pipeline_dry_run_with_isolated_components(pool: PgPool) {
     use epigraph_cli::bridge::candidates::{build_candidate_table, CandidateTableLifetime};
     use epigraph_cli::bridge::components::compute_components;
-    use epigraph_cli::rerank::{find_candidates_from_table, rerank_candidates, RerankConfig};
+    use epigraph_cli::rerank::{
+        find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig,
+    };
 
     // Seed: agent + 2 disconnected components, each with one level=3 atom
     // that has a 1536d embedding.
@@ -85,6 +87,7 @@ async fn pipeline_dry_run_with_isolated_components(pool: PgPool) {
         model: None,
         dry_run: true, // dry-run: no edge creation
         limit: None,
+        scope: ClaimScope::PublicCurrent,
         verbose: false,
     };
     let candidates = find_candidates_from_table(&mut tx, &table, &config)

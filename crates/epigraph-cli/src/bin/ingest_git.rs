@@ -3320,6 +3320,11 @@ async fn create_prov_edge(
 // TESTS
 // =============================================================================
 
+// The one canonical viewer fixture, at the crate root as `protocol_gen` has it.
+#[cfg(all(test, feature = "db"))]
+#[path = "../../../epigraph-db/tests/viewer_fixture.rs"]
+mod viewer_fixture;
+
 #[cfg(test)]
 #[path = "ingest_git/tests.rs"]
 mod tests;

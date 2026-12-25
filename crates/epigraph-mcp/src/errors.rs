@@ -177,6 +177,25 @@ pub fn refused(kind: epigraph_db::errors::RefusalKind, message: impl Into<String
     )
 }
 
+/// The answer for a write PostgreSQL ended because it and another transaction
+/// waited for each other (`DbError::is_deadlock`): nothing was written and the
+/// same call can be sent again. `INVALID_REQUEST` with
+/// [`epigraph_db::DEADLOCK_RETRY`] and `data: {"error": "deadlock",
+/// "retryable": true}`, the shape `challenge_claim`'s tools answer with; it
+/// names no row. REST answers 409.
+#[must_use]
+pub fn deadlock_retry() -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: Cow::from(epigraph_db::DEADLOCK_RETRY),
+        data: Some(serde_json::json!({
+            "error": "deadlock",
+            "kind": McpErrorKind::Conflict.as_str(),
+            "retryable": true,
+        })),
+    }
+}
+
 /// `e` with its kind in `data` (backlog 63e7fa8d): the dispatcher's last step
 /// for every kernel tool error, so an error built outside this module's
 /// helpers (rmcp's own constructors, a tool's designed `data` body) still

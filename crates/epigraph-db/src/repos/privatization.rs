@@ -3108,6 +3108,38 @@ impl PrivatizationRepository {
         .map_err(|source| DbError::QueryFailed { source })
     }
 
+    /// Lock the PUBLIC `workflows` rows that execute any of `claim_ids`, in id
+    /// order, before the batch locks a claim.
+    ///
+    /// `add_step`, `delete_step` and `evolve_step` lock the plan first
+    /// (`WorkflowRepository::lock_for_plan_edit`) and its steps after. The
+    /// batch writes both too: the claims, then the rows
+    /// [`Self::restrict_plan_workflows_conn`] moves. Taking the rows here first
+    /// gives every one of them the same order, so a plan edit and a batch wait
+    /// for each other and neither is ended as a deadlock. Only a public row can
+    /// be moved by the batch, so only those are locked; the later statement
+    /// still decides, on the state after the claims moved, which of them move.
+    async fn lock_public_plans_of_claims_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT 1 FROM public.workflows w \
+              WHERE w.visibility = 'public' \
+                AND EXISTS (SELECT 1 FROM public.edges e \
+                             WHERE e.source_id = w.id \
+                               AND e.source_type = 'workflow' AND e.target_type = 'claim' \
+                               AND e.relationship = 'executes' \
+                               AND e.target_id = ANY($1)) \
+              ORDER BY w.id FOR UPDATE OF w",
+        )
+        .bind(claim_ids)
+        .execute(&mut *conn)
+        .await
+        .map(|_| ())
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
     /// `restrict`: move a batch of claims into the target group.
     ///
     /// This is the whole of `restrict` mode. `content`, `content_tsv` and
@@ -3204,7 +3236,9 @@ impl PrivatizationRepository {
     ///
     /// # Lock, then classify, then write
     ///
-    /// Three statements on purpose. The classification must see the rows as
+    /// The plans that execute the claims are locked first, then the claims
+    /// ([`Self::lock_public_plans_of_claims_conn`]). Separate statements on
+    /// purpose. The classification must see the rows as
     /// they stand once every one of them is locked, and under READ COMMITTED a
     /// statement's snapshot is taken when it starts: classifying in the
     /// locking statement itself would judge rows by a snapshot older than the
@@ -3224,6 +3258,7 @@ impl PrivatizationRepository {
         if claim_ids.is_empty() {
             return Ok(PlanItemMoves::default());
         }
+        Self::lock_public_plans_of_claims_conn(conn, claim_ids).await?;
         Self::lock_claims_in_id_order_conn(conn, claim_ids).await?;
         // LEFT JOIN: an item whose claim is gone still gets an answer.
         let sql = format!(

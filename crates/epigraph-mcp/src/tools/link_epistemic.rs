@@ -553,6 +553,7 @@ pub(crate) async fn wire_link_belief(
         relationship,
         agent_id,
         refold,
+        None,
     )
     .await;
     // Release the savepoint only when a BBA was actually materialized. On

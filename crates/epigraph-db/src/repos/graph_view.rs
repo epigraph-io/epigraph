@@ -375,7 +375,8 @@ impl GqlNodeTable {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GqlColumn {
     TruthValue,
-    /// `(properties->>'confidence')::float8`.
+    /// `properties->>'confidence'` as a finite number; NULL (no match) when it
+    /// is not one, as in [`GraphViewRepository::subgraph_claims`].
     Confidence,
     /// `properties->>'<name>'`; `name` must be ASCII alphanumeric or `_`.
     Property(String),
@@ -1006,6 +1007,9 @@ impl GraphViewRepository {
     /// atom from the response, and its absence would tell the viewer a hidden
     /// edge exists.
     ///
+    /// `frame_id` is the lowest of the claim's frames whose `claim_frames` row
+    /// the viewer can read, as in [`Self::theme_neighborhoods`].
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer))]
@@ -1041,12 +1045,16 @@ impl GraphViewRepository {
             )
             SELECT c.id, COALESCE(c.content, c.id::text) AS label, 'compound'::text AS kind,
                    cn.atom_count, c.pignistic_prob,
-                   (SELECT cf.frame_id FROM claim_frames cf WHERE cf.claim_id = c.id LIMIT 1) AS frame_id
+                   (SELECT cf.frame_id FROM claim_frames cf
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    ORDER BY cf.frame_id LIMIT 1) AS frame_id
             FROM compound_nodes cn JOIN claims c ON c.id = cn.id
             WHERE true /* {VISIBILITY:c} */
             UNION ALL
             SELECT c.id, COALESCE(c.content, c.id::text), 'standalone'::text, 0, c.pignistic_prob,
-                   (SELECT cf.frame_id FROM claim_frames cf WHERE cf.claim_id = c.id LIMIT 1)
+                   (SELECT cf.frame_id FROM claim_frames cf
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    ORDER BY cf.frame_id LIMIT 1)
             FROM standalone_nodes s JOIN claims c ON c.id = s.id
             WHERE true /* {VISIBILITY:c} */
             "#,
@@ -1062,7 +1070,9 @@ impl GraphViewRepository {
     /// Claim-level nodes belonging to one precomputed neighborhood.
     ///
     /// `compound_id` is a projected identifier, so its subquery walks only a
-    /// `decomposes_to` edge the viewer can read.
+    /// `decomposes_to` edge the viewer can read; of several compounds it names
+    /// the one with the lowest id. `frame_id` is chosen
+    /// as in [`Self::neighborhood_compound_nodes`].
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1079,9 +1089,11 @@ impl GraphViewRepository {
                    (SELECT e.source_id FROM edges e
                     WHERE e.target_id = c.id AND e.relationship = 'decomposes_to'
                       /* {EDGE_VISIBILITY:e} */
-                    LIMIT 1) AS compound_id,
+                    ORDER BY e.source_id LIMIT 1) AS compound_id,
                    c.pignistic_prob,
-                   (SELECT cf.frame_id FROM claim_frames cf WHERE cf.claim_id = c.id LIMIT 1) AS frame_id
+                   (SELECT cf.frame_id FROM claim_frames cf
+                    WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */
+                    ORDER BY cf.frame_id LIMIT 1) AS frame_id
             FROM claim_neighborhood_membership m
             JOIN claims c ON c.id = m.claim_id
             WHERE m.neighborhood_id = $1 /* {VISIBILITY:c} */ /* {VISIBILITY:m} */
@@ -1542,6 +1554,10 @@ impl GraphViewRepository {
     /// reviewer to notice — every caller looked filtered and none was. That is
     /// what makes it worth its own repo function rather than a fix in place.
     ///
+    /// `confidence` is `None` where the free-form `properties` hold anything
+    /// that is not a finite `float8`, so one such claim does not fail the whole
+    /// read. PostgreSQL sorts NaN above every number, so the bound drops it too.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer, node_ids))]
@@ -1552,7 +1568,9 @@ impl GraphViewRepository {
     ) -> Result<Vec<SubgraphClaimRow>, DbError> {
         let sql = viewer.splice(
             "SELECT id, content, truth_value, \
-                    (properties->>'confidence')::float8 AS confidence, \
+                    CASE WHEN NOT pg_input_is_valid(properties->>'confidence', 'float8') THEN NULL \
+                         WHEN abs((properties->>'confidence')::float8) < 'Infinity' \
+                         THEN (properties->>'confidence')::float8 END AS confidence, \
                     properties->>'methodology' AS methodology, \
                     belief, plausibility, pignistic_prob, mass_on_missing \
              FROM claims \
@@ -1726,7 +1744,12 @@ impl GraphViewRepository {
         for c in conditions {
             let column = match &c.column {
                 GqlColumn::TruthValue => "truth_value".to_string(),
-                GqlColumn::Confidence => "(properties->>'confidence')::float8".to_string(),
+                GqlColumn::Confidence => {
+                    "CASE WHEN NOT pg_input_is_valid(properties->>'confidence', 'float8') THEN NULL \
+                     WHEN abs((properties->>'confidence')::float8) < 'Infinity' \
+                     THEN (properties->>'confidence')::float8 END"
+                        .to_string()
+                }
                 GqlColumn::Property(name) => {
                     if name.is_empty()
                         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

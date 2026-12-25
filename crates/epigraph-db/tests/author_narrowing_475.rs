@@ -6,6 +6,8 @@
 //!   between groups needs the act that names it.
 //! * An admitted narrowing hides the node and its edges in the same statement.
 //! * A paper or a workflow that moves keeps the author's group on the edge.
+//! * An edge declared private to a node's group outlives the node's widening
+//!   (migration 450's rule, on an author node).
 //! * `docs/runbooks/475-undo.sql`.
 //!
 //! The writes run as `epigraph_maintenance` (no superuser, row security on),
@@ -14,6 +16,7 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use epigraph_db::repos::privatization::PrivatizationRepository;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::AgentRepository;
 use sqlx::{PgConnection, PgPool};
@@ -1202,6 +1205,107 @@ async fn a_declared_edge_is_held_and_restored_through_both_followers(pool: PgPoo
     re_scope(&pool, node, None, false).await.expect("widen");
     assert_eq!(tuple(&pool, e).await, t(g, Some(h)));
     assert_eq!(tuple(&pool, plain).await, t(g, None));
+}
+
+/// Run `sql` (bound to `id`) as `agent` on the application role, stamped with
+/// the groups it reads and writes.
+async fn app_write(pool: &PgPool, agent: Uuid, sql: &str, id: Uuid) -> Result<u64, sqlx::Error> {
+    let csv = |ids: &[Uuid]| {
+        ids.iter()
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let v = Viewer::resolve(pool, agent).await.expect("viewer");
+    let groups = csv(v.group_bind().expect("scoped viewer"));
+    let writable = csv(v.writable_groups());
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        sqlx::query(
+            "SELECT set_config('epigraph.group_ids', $1, false), \
+                    set_config('epigraph.writable_group_ids', $2, false), \
+                    set_config('epigraph.principal_id', $3, false)",
+        )
+        .bind(&groups)
+        .bind(&writable)
+        .bind(agent.to_string())
+        .execute(&mut *conn)
+        .await
+        .expect("stamp");
+        let r = sqlx::query(sql).bind(id).execute(&mut *conn).await;
+        (conn, r.map(|d| d.rows_affected()))
+    })
+    .await
+}
+
+/// An edge a member of g declares private to g, on a node of g whose other end
+/// is public, stays g's when the node is made public, and a member cannot make
+/// it public with a plain UPDATE. The twin nobody declared is the control: the
+/// same re-meet makes it public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_edge_on_a_group_node_stays_private_when_the_node_is_widened(pool: PgPool) {
+    let (member, g) = fixture::seed_agent_with_group(&pool, "node-edge-g").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "node-edge-h").await;
+    let node = author(&pool, "Scoped Node").await;
+    let other = author(&pool, "Unscoped Node").await;
+    let open = fixture::seed_public_claim(&pool, member, "a public end").await;
+    re_scope(&pool, node, Some(g), false).await.expect("scope");
+
+    let mut edges = Vec::new();
+    for (st, source, tt, target) in [
+        ("agent", node, "agent", other),
+        ("agent", other, "agent", node),
+        ("agent", node, "claim", open),
+    ] {
+        let id = Uuid::new_v4();
+        let sql = format!(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, visibility, owner_group_id) \
+             VALUES ($1, '{source}', '{st}', '{target}', '{tt}', 'relates_to', 'group', '{g}')"
+        );
+        app_write(&pool, member, &sql, id)
+            .await
+            .expect("a member declares the edge");
+        assert_eq!(tuple(&pool, id).await, t(g, None), "{st} to {tt}: stored");
+        edges.push(id);
+    }
+    let recorded: Vec<Option<Uuid>> =
+        sqlx::query_scalar("SELECT declared_owner_group_id FROM edges WHERE id = ANY($1)")
+            .bind(&edges)
+            .fetch_all(&pool)
+            .await
+            .expect("declarations");
+    assert_eq!(recorded, vec![Some(g); 3], "each declaration is recorded");
+    let twin = edge(&pool, (node, "agent"), (open, "claim"), "relates_to").await;
+    assert_eq!(tuple(&pool, twin).await, t(g, None), "the twin: the meet");
+
+    re_scope(&pool, node, None, false).await.expect("widen");
+    let mut tx = pool.begin().await.expect("begin");
+    PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &[open])
+        .await
+        .expect("re-meet");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        tuple(&pool, twin).await,
+        (WORLD, "public".to_string(), None),
+        "CONTROL: an undeclared edge follows its ends"
+    );
+
+    for e in edges {
+        assert_eq!(tuple(&pool, e).await, t(g, None), "widened: still g's");
+        let r = app_write(
+            &pool,
+            member,
+            "UPDATE edges SET visibility = 'public' WHERE id = $1",
+            e,
+        )
+        .await;
+        let refused = r.expect_err("a plain UPDATE to public is refused");
+        let message = refused.as_database_error().expect("a refusal").message();
+        assert!(message.starts_with("TEN08: "), "{message}");
+        assert_eq!(tuple(&pool, e).await, t(g, None), "refused: still g's");
+        assert!(reads(&pool, member, "edges", e).await, "a member reads it");
+        assert!(!reads(&pool, stranger, "edges", e).await, "a stranger");
+    }
 }
 
 /// No follower makes an edge public. When the change leaves both ends public,

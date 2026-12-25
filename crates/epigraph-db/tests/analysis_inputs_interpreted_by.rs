@@ -1,36 +1,35 @@
-//! An analysis's inputs are read from its `evidence --interpreted_by-->
-//! analysis` edges, with `analyses.input_evidence_ids` still read beside them
-//! (backlog 6e68279f).
+//! An analysis's inputs are its `evidence --interpreted_by--> analysis` edges
+//! and nothing else (backlogs 6e68279f, 93184de6).
 //!
 //! The edge is the graph's record of what an analysis interpreted: every
 //! writer of an analysis writes it (`AnalysisRepository::persist_bundle`, and
-//! the experiment loop's `analyze`). The array column is the older record and
-//! is due to be dropped, so until then a read takes BOTH:
+//! the experiment loop's `analyze`). So:
 //!
-//! * an analysis whose inputs are edges only (the array empty) reports them
-//!   (before this the read returned the array alone, so it reported none);
-//! * a legacy analysis whose inputs are in the array only still reports them;
-//! * an input named both ways is reported once, the array's order first and
-//!   then each edge-only input;
+//! * a read reports each linked input once, by when it was first linked and
+//!   then by id, while a link is in force: not once it has ended, but still
+//!   when it ends later;
+//! * only `evidence --interpreted_by--> analysis` is an input link: another
+//!   relationship, source type or target type is not;
+//! * writing and reading an analysis name no other record: both work on a
+//!   database without the older `analyses.input_evidence_ids` column;
 //! * the edge read takes the caller's viewer: an `interpreted_by` edge the
 //!   viewer cannot see is not reported to it, while the bypass viewer sees it.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_db::{AnalysisRecord, AnalysisRepository};
+use epigraph_db::{AnalysisRepository, NewAnalysis};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-fn record(agent: Uuid, input_evidence_ids: Vec<Uuid>) -> AnalysisRecord {
-    AnalysisRecord {
+fn record(agent: Uuid) -> NewAnalysis {
+    NewAnalysis {
         id: Uuid::new_v4(),
         analysis_type: "6e68279f inputs".to_string(),
         method_description: "fixture".to_string(),
         inference_path: "novel".to_string(),
         constraints: None,
         coverage_context: serde_json::json!({}),
-        input_evidence_ids,
         agent_id: agent,
         properties: serde_json::json!({}),
         created_at: chrono::Utc::now(),
@@ -60,88 +59,175 @@ async fn inputs_for_claim(
         .input_evidence_ids
 }
 
-/// Edge-only, array-only and both: each read reports the union, once each,
-/// the array's order first.
+async fn link(
+    pool: &PgPool,
+    (source, source_type): (Uuid, &str),
+    relationship: &str,
+    (target, target_type): (Uuid, &str),
+) {
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(source)
+    .bind(source_type)
+    .bind(target)
+    .bind(target_type)
+    .bind(relationship)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("{source_type} {relationship} {target_type}: {e}"));
+}
+
+/// Every read of `analysis`'s inputs answers `want`, in that order.
+async fn assert_inputs(
+    pool: &PgPool,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim: Uuid,
+    analysis: Uuid,
+    want: &[Uuid],
+    what: &str,
+) {
+    assert_eq!(inputs_by_id(pool, analysis).await, want, "get: {what}");
+    assert_eq!(
+        inputs_for_claim(pool, viewer, claim, analysis).await,
+        want,
+        "get_for_claim: {what}"
+    );
+    assert_eq!(
+        AnalysisRepository::visible_input_ids(pool, viewer, analysis)
+            .await
+            .expect("visible_input_ids"),
+        want,
+        "visible_input_ids: {what}"
+    );
+}
+
+/// File an analysis and its links in one transaction, as the writers do.
+async fn file(pool: &PgPool, analysis: &NewAnalysis, claim: Uuid, inputs: &[Uuid]) -> Uuid {
+    let mut tx = pool.begin().await.expect("begin");
+    let id = AnalysisRepository::persist_bundle(&mut tx, None, analysis, &[claim], inputs)
+        .await
+        .expect("analysis");
+    tx.commit().await.expect("commit");
+    id
+}
+
+/// An agent, a public claim to conclude on, and three evidence rows, the
+/// highest id first.
+async fn seed(pool: &PgPool) -> (Uuid, Uuid, Vec<Uuid>) {
+    let (agent, _) = fixture::seed_agent_with_group(pool, "6e68279f-inputs").await;
+    let claim = fixture::seed_public_claim(pool, agent, "6e68279f concluded claim").await;
+    let mut ev = Vec::new();
+    for (i, t) in ["document", "observation", "testimony"]
+        .into_iter()
+        .enumerate()
+    {
+        let on = fixture::seed_public_claim(pool, agent, &format!("6e68279f source {i}")).await;
+        ev.push(fixture::seed_evidence(pool, on, t).await);
+    }
+    ev.sort();
+    ev.reverse();
+    (agent, claim, ev)
+}
+
+/// Each linked input once, from every read, by when it was first linked and
+/// then by id; a link counts until it ends. The older column is dropped first,
+/// so a statement that names it fails here.
 #[sqlx::test(migrations = "../../migrations")]
-async fn analysis_inputs_are_the_interpreted_by_edges_and_the_legacy_array(pool: PgPool) {
-    let (_scoped, bypass) = fixture::bypass(&pool).await;
-    let agent = Uuid::new_v4();
-    sqlx::query("INSERT INTO agents (id, public_key, agent_type) VALUES ($1, $2, 'system')")
-        .bind(agent)
-        .bind(agent.as_bytes().repeat(2))
+async fn analysis_inputs_are_the_interpreted_by_edges_alone(pool: PgPool) {
+    sqlx::query("ALTER TABLE analyses DROP COLUMN IF EXISTS input_evidence_ids")
         .execute(&pool)
         .await
-        .expect("seed agent");
-    let claim = fixture::seed_public_claim(&pool, agent, "6e68279f concluded claim").await;
-    let mut ev = Vec::new();
-    for (i, t) in [
-        "document",
-        "observation",
-        "testimony",
-        "computation",
-        "figure",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let on = fixture::seed_public_claim(&pool, agent, &format!("6e68279f source {i}")).await;
-        ev.push(fixture::seed_evidence(&pool, on, t).await);
-    }
+        .expect("drop the older record");
+    let (_scoped, bypass) = fixture::bypass(&pool).await;
+    let (agent, claim, ev) = seed(&pool).await;
 
-    // Written today: the edge, and an empty array.
-    let edge_only = AnalysisRepository::persist_bundle(
-        &mut pool.acquire().await.expect("connection"),
-        None,
-        &record(agent, Vec::new()),
-        &[claim],
-        &[ev[0]],
+    // One transaction, listed highest id first: the answer is by id. The input
+    // linked later comes last, though its id is the lowest.
+    let ordered = file(&pool, &record(agent), claim, &[ev[0], ev[1], ev[0]]).await;
+    link(
+        &pool,
+        (ev[2], "evidence"),
+        "interpreted_by",
+        (ordered, "analysis"),
     )
-    .await
-    .expect("edge-only analysis");
-    // Legacy: the array, and no edge.
-    let array_only = AnalysisRepository::persist_bundle(
-        &mut pool.acquire().await.expect("connection"),
-        None,
-        &record(agent, vec![ev[1]]),
-        &[claim],
-        &[],
+    .await;
+    assert_inputs(
+        &pool,
+        &bypass,
+        claim,
+        ordered,
+        &[ev[1], ev[0], ev[2]],
+        "each input once, by first link, then by id",
     )
-    .await
-    .expect("array-only analysis");
-    // Both, overlapping on ev[3].
-    let both = AnalysisRepository::persist_bundle(
-        &mut pool.acquire().await.expect("connection"),
-        None,
-        &record(agent, vec![ev[2], ev[3]]),
-        &[claim],
-        &[ev[3], ev[4]],
-    )
-    .await
-    .expect("analysis named both ways");
+    .await;
 
-    for (analysis, want, what) in [
-        (edge_only, vec![ev[0]], "an edge-only input is reported"),
+    let none = file(&pool, &record(agent), claim, &[]).await;
+    assert_inputs(&pool, &bypass, claim, none, &[], "nothing linked").await;
+
+    let ending = file(&pool, &record(agent), claim, &[ev[2]]).await;
+    for (end, want, what) in [
         (
-            array_only,
-            vec![ev[1]],
-            "a legacy array input is still reported",
+            "now() + interval '30 days'",
+            &ev[2..],
+            "a link ending later",
         ),
-        (
-            both,
-            vec![ev[2], ev[3], ev[4]],
-            "the union, the array first, an input named both ways once",
-        ),
+        ("now()", &[][..], "a link that has ended"),
     ] {
-        assert_eq!(inputs_by_id(&pool, analysis).await, want, "get: {what}");
-        assert_eq!(
-            inputs_for_claim(&pool, &bypass, claim, analysis).await,
-            want,
-            "get_for_claim: {what}"
-        );
+        let ended = sqlx::query(&format!(
+            "UPDATE edges SET valid_to = {end} \
+              WHERE target_id = $1 AND relationship = 'interpreted_by'"
+        ))
+        .bind(ending)
+        .execute(&pool)
+        .await
+        .expect("end the link")
+        .rows_affected();
+        assert_eq!(ended, 1, "CALIBRATION: the analysis has one link");
+        assert_inputs(&pool, &bypass, claim, ending, want, what).await;
     }
 }
 
-/// The edge half of the read is filtered by the viewer: a group-private
+/// Three edges that share all but one term with an input link are not inputs:
+/// another relationship, a claim as the source, and a target of another type
+/// that carries the analysis's id.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_evidence_interpreted_by_the_analysis_is_its_input(pool: PgPool) {
+    let (_scoped, bypass) = fixture::bypass(&pool).await;
+    let (agent, claim, ev) = seed(&pool).await;
+    // The analysis takes the id of an existing claim.
+    let twin = fixture::seed_public_claim(&pool, agent, "6e68279f same id").await;
+    let analysis = NewAnalysis {
+        id: twin,
+        ..record(agent)
+    };
+    let analysis = file(&pool, &analysis, claim, &[ev[0]]).await;
+    let source = fixture::seed_public_claim(&pool, agent, "6e68279f claim source").await;
+
+    let to = (analysis, "analysis");
+    link(&pool, (ev[1], "evidence"), "relates_to", to).await;
+    link(&pool, (source, "claim"), "interpreted_by", to).await;
+    link(
+        &pool,
+        (ev[2], "evidence"),
+        "interpreted_by",
+        (twin, "claim"),
+    )
+    .await;
+
+    assert_inputs(
+        &pool,
+        &bypass,
+        claim,
+        analysis,
+        &ev[..1],
+        "only the input link",
+    )
+    .await;
+}
+
+/// The read is filtered by the viewer: a group-private
 /// input's edge is not reported to the public viewer, while the bypass viewer
 /// sees it (calibration: the edge exists and the analysis is visible to both).
 #[sqlx::test(migrations = "../../migrations")]
@@ -159,7 +245,7 @@ async fn an_interpreted_by_edge_the_viewer_cannot_see_is_not_reported(pool: PgPo
     let analysis = AnalysisRepository::persist_bundle(
         &mut pool.acquire().await.expect("connection"),
         None,
-        &record(agent, Vec::new()),
+        &record(agent),
         &[claim],
         &[open, hidden],
     )
@@ -178,5 +264,12 @@ async fn an_interpreted_by_edge_the_viewer_cannot_see_is_not_reported(pool: PgPo
         inputs_for_claim(&pool, &public, claim, analysis).await,
         vec![open],
         "the public viewer is told of the public input only"
+    );
+    assert_eq!(
+        AnalysisRepository::visible_input_ids(&pool, &public, analysis)
+            .await
+            .expect("visible_input_ids"),
+        vec![open],
+        "visible_input_ids: the public input only"
     );
 }

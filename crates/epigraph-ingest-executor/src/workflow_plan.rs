@@ -12,6 +12,9 @@ use epigraph_db::WorkflowRepository;
 use epigraph_ingest::workflow::frozen_plan::{
     assemble, ExecutesEdge, FrozenPlan, FrozenPlanInput, PlanClaim,
 };
+use epigraph_ingest::workflow::reconstructed_plan::{
+    is_wholly_unindexed, StructureEdge, StructureKind,
+};
 use uuid::Uuid;
 
 /// The frozen plan of `workflow_id` as `viewer` reads it, on the request's
@@ -35,6 +38,10 @@ use uuid::Uuid;
 /// nothing new (public edges and their properties are readable on their own),
 /// but "not found" is not a general sign of hiding.
 ///
+/// A plan none of whose visible edges carries a `plan_index` gets one more
+/// read, the structure edges among its readable targets, from which
+/// [`FrozenPlan::reconstructed`] is derived; any other plan is read as before.
+///
 /// # Errors
 /// [`DbError`] for a query fault, and [`DbError::InvalidData`] for a row whose
 /// `generation` is negative (no ingest path writes one).
@@ -49,6 +56,31 @@ pub async fn frozen_plan(
     if read.edges.is_empty() {
         return Ok(None);
     }
+    let edges: Vec<ExecutesEdge> = read.edges.into_iter().map(executes_edge).collect();
+    let structure = if is_wholly_unindexed(&edges) {
+        // Readable targets only: an unreadable one is not named to the query.
+        let targets = |retracted: bool| -> Vec<Uuid> {
+            edges
+                .iter()
+                .filter(|e| e.retracted == retracted && e.target.is_some())
+                .map(|e| e.target_id)
+                .collect()
+        };
+        WorkflowRepository::plan_structure_edges(conn, viewer, &targets(false), &targets(true))
+            .await?
+            .into_iter()
+            .filter_map(|e| {
+                StructureKind::from_relationship(&e.relationship).map(|kind| StructureEdge {
+                    source: e.source_id,
+                    target: e.target_id,
+                    kind,
+                    retracted: e.retracted,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let row = read.row;
     let generation = u32::try_from(row.generation).map_err(|_| DbError::InvalidData {
         reason: format!(
@@ -72,8 +104,9 @@ pub async fn frozen_plan(
         retired: row.retired_at.is_some(),
         submitter,
         owner_group_id: row.owner_group_id,
-        edges: read.edges.into_iter().map(executes_edge).collect(),
+        edges,
         chain_order: read.chain_order,
+        structure,
     })))
 }
 

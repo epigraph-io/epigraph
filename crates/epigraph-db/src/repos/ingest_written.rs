@@ -295,15 +295,28 @@ pub fn countersign_label_sql(alias: &str, prefix: &str) -> String {
 /// row its named person DECLINED (migration 208) is retracted but stops no
 /// other principal: it was a third party's naming, withdrawn by the person
 /// named, and must never keep that person's own later ingest from writing
-/// its own row. An in-force UNMARKED row stops the ordinary write too, which
-/// the ingest's dedup probe adds; [`record_author_replacement_signed_conn`]
-/// writes beside such a row, under this condition alone.
+/// its own row. Nor does a retired row with an identical copy (same
+/// properties and labels) still in force: one repeat of the fact was retired
+/// (`epigraph-operator retire-repeated-edges`), not the fact, and once the
+/// copy is retracted too both stop. An in-force UNMARKED row stops the
+/// ordinary write too, which the ingest's dedup probe adds;
+/// [`record_author_replacement_signed_conn`] writes beside such a row, under
+/// this condition alone.
 #[must_use]
 pub(crate) fn earlier_row_stops_ingest_sql(alias: &str, by: &str) -> String {
     format!(
-        "(COALESCE({written_by} = {by}, false) OR (NOT {in_force} AND NOT {declined}))",
+        "(COALESCE({written_by} = {by}, false) \
+          OR (NOT {in_force} AND NOT {declined} \
+              AND NOT EXISTS (SELECT 1 FROM edges kept \
+                               WHERE kept.source_id = {alias}.source_id \
+                                 AND kept.target_id = {alias}.target_id \
+                                 AND kept.relationship = {alias}.relationship \
+                                 AND kept.properties = {alias}.properties \
+                                 AND kept.labels = {alias}.labels \
+                                 AND {kept_in_force})))",
         written_by = ingest_written_by_sql(alias),
         in_force = crate::repos::edge::EDGE_IN_FORCE.replace("e.", &format!("{alias}.")),
+        kept_in_force = crate::repos::edge::EDGE_IN_FORCE.replace("e.", "kept."),
         declined = countersign_label_sql(alias, COUNTERSIGN_DECLINED_LABEL_PREFIX),
     )
 }

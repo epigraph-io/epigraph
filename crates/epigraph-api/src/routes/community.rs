@@ -375,10 +375,13 @@ pub async fn add_member(
     Path(community_id): Path<Uuid>,
     Json(request): Json<AddMemberRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let pool = &state.db_pool;
+    // One transaction stamped from the caller's viewer: the two existence
+    // checks see what the caller sees, a perspective private to its own group
+    // included.
+    let mut tx = membership_tx(&state, &viewer, "community::add_member").await?;
 
     // Verify community exists
-    epigraph_db::CommunityRepository::get_by_id(pool, &viewer, community_id)
+    epigraph_db::CommunityRepository::get_by_id(&mut *tx, &viewer, community_id)
         .await?
         .ok_or(ApiError::NotFound {
             entity: "community".to_string(),
@@ -386,7 +389,7 @@ pub async fn add_member(
         })?;
 
     // Verify perspective exists
-    epigraph_db::PerspectiveRepository::get_by_id(pool, &viewer, request.perspective_id)
+    epigraph_db::PerspectiveRepository::get_by_id(&mut *tx, &viewer, request.perspective_id)
         .await?
         .ok_or(ApiError::NotFound {
             entity: "perspective".to_string(),
@@ -409,7 +412,6 @@ pub async fn add_member(
     // Batch F: the rule and the write are ONE statement in a SECURITY DEFINER
     // function, on a transaction stamped from the caller's viewer, so the actor
     // the function trusts is the stamped principal (see migration 106).
-    let mut tx = membership_tx(&state, &viewer, "community::add_member").await?;
     let outcome = epigraph_db::CommunityRepository::add_member(
         &mut *tx,
         viewer.principal(),
@@ -440,24 +442,40 @@ pub async fn add_member(
         }
         epigraph_db::MembershipOutcome::Applied | epigraph_db::MembershipOutcome::NotFound => {}
     }
+
+    // Materialize MEMBER_OF edge (perspective → community), best-effort in a
+    // SAVEPOINT of the membership transaction.
+    let edge = async {
+        use sqlx::Acquire as _;
+        let mut sp = (*tx).begin().await?;
+        epigraph_db::EdgeRepository::create_signed_conn(
+            &mut sp,
+            state.edge_signing_key(),
+            request.perspective_id,
+            "perspective",
+            community_id,
+            "community",
+            "MEMBER_OF",
+            None,
+            None,
+            None,
+        )
+        .await?;
+        sp.commit().await?;
+        Ok::<(), epigraph_db::DbError>(())
+    }
+    .await;
+    if let Err(e) = edge {
+        tracing::warn!(
+            %community_id,
+            perspective_id = %request.perspective_id,
+            error = %e,
+            "community::add_member: could not write the MEMBER_OF edge"
+        );
+    }
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the membership change: {e}"),
     })?;
-
-    // Materialize MEMBER_OF edge (perspective → community)
-    let _ = epigraph_db::EdgeRepository::create_signed(
-        pool,
-        state.edge_signing_key(),
-        request.perspective_id,
-        "perspective",
-        community_id,
-        "community",
-        "MEMBER_OF",
-        None,
-        None,
-        None,
-    )
-    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }

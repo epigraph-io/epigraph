@@ -367,6 +367,7 @@ async fn system_stats() {}
         (status = 400, description = "Invalid challenge request", body = ErrorResponse),
         (status = 401, description = "Invalid or missing signature", body = ErrorResponse),
         (status = 404, description = "Claim not found", body = ErrorResponse),
+        (status = 409, description = "The caller's identical challenge is still open", body = ErrorResponse),
     ),
     security(
         ("ed25519_signature" = [])

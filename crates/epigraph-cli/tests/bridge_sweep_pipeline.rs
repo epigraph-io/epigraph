@@ -10,7 +10,9 @@ use uuid::Uuid;
 use epigraph_cli::bridge::candidates::{build_candidate_table, CandidateTableLifetime};
 use epigraph_cli::bridge::components::{compute_components, ComponentSummary};
 use epigraph_cli::bridge::spine::compute_spine_destination;
-use epigraph_cli::rerank::{find_candidates_from_table, rerank_candidates, RerankConfig};
+use epigraph_cli::rerank::{
+    find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig,
+};
 
 async fn seed_agent(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
@@ -181,6 +183,7 @@ async fn sweep_dry_run_with_two_small_components(pool: PgPool) {
             model: None,
             dry_run: true, // dry-run
             limit: None,
+            scope: ClaimScope::PublicCurrent,
             verbose: false,
         };
         let candidates = find_candidates_from_table(&mut tx, &table, &config)

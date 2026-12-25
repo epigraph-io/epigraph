@@ -10,6 +10,34 @@ pub(crate) fn is_safe_table_name(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// SQL predicate: the claim aliased `alias` is public and current.
+///
+/// The claims the bridge programs and the reranker propose to the model, the
+/// same rule `embed_bridge` follows.
+pub(crate) fn public_current(alias: &str) -> String {
+    format!("({alias}.visibility = 'public' AND {alias}.is_current)")
+}
+
+/// The level-3 atoms among `claim_ids` that a bridge may be proposed for:
+/// public, current and embedded.
+///
+/// Both sides of [`build_candidate_table`] are selected here, before its
+/// top-K, so that a claim which cannot be proposed takes no candidate's place.
+///
+/// # Errors
+/// The database error of the read.
+pub async fn bridgeable_atoms(pool: &PgPool, claim_ids: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "SELECT c.id FROM claims c \
+          WHERE c.id = ANY($1) AND (c.properties->>'level')::int = 3 \
+            AND c.embedding IS NOT NULL AND {}",
+        public_current("c")
+    ))
+    .bind(claim_ids)
+    .fetch_all(pool)
+    .await
+}
+
 /// Column list shared by both [`CandidateTableLifetime`]s.
 const CANDIDATE_COLUMNS: &str = "(\
     source_id uuid NOT NULL, \

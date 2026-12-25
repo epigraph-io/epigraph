@@ -29,35 +29,15 @@
 //!   control on the new row, which is a different mechanism and a different
 //!   shard.
 //! * **Scoped writes issued from outside `src/repos/` and outside
-//!   `epigraph-api/src/routes/`.** This is stated in the PRESENT tense on
-//!   purpose. An earlier revision of this paragraph said "a NEW write issued
-//!   from outside `src/repos/` is not caught", which reads as a future risk.
-//!   It is not: **12 such writes exist today**, and neither register here nor
-//!   `ROUTE_LAYER_WRITES` measures any of them. Measured over the scoped tables
-//!   in [`WRITE_GATED_TABLES`]:
-//!
-//!   | crate | scoped writes | reachability |
-//!   |---|---|---|
-//!   | `epigraph-ingest-executor` | 3 (`claims` ×2, `edges` ×1) | **request-reachable over BOTH transports** |
-//!   | `epigraph-embeddings` | 2 (`claims.embedding`) | background |
-//!   | `epigraph-cli` | 7 (`claims`, `edges`, and a harvester table migration 354 dropped) | operator binaries |
-//!
-//!   The same revision named "the MCP write tools in particular" as the
-//!   uncovered surface. That was the WRONG POPULATION and it mattered: the MCP
-//!   write tools overwhelmingly call the repo layer and are therefore covered
-//!   TRANSITIVELY by [`UNGATED_REPO_WRITES`] — measured, `epigraph-mcp` issues
-//!   **zero** scoped writes of its own, as does `epigraph-jobs`. The genuinely
-//!   uncovered crate was unnamed. `epigraph-ingest-executor` contains **no
-//!   occurrence of `Viewer` at all**, and its writes take a caller-supplied
-//!   lineage identifier, select a row from it, and update that row with no
-//!   tenancy predicate.
-//!
-//!   None of this is introduced here and none of it is closed here. It is
-//!   written down in the present tense with a measured count so that a future
-//!   shard which walks [`UNGATED_REPO_WRITES`] and `ROUTE_LAYER_WRITES` to zero
-//!   cannot conclude from that alone that the write side is gated. A third
-//!   register keyed on `(crate, file, fn)` is the natural next deliverable;
-//!   unmeasured debt is the debt no shard ever finds.
+//!   `epigraph-api/src/routes/`.** They are measured by
+//!   `write_gate_crates_lint.rs` for `epigraph-ingest-executor`,
+//!   `epigraph-embeddings` and `epigraph-cli`: an exact register keyed on
+//!   `(crate, file, fn)`, each row with a reason, `INSERT` included. A new
+//!   scoped write in one of those crates fails there until it is listed. It
+//!   reads those three crates and no other, so three empty registers would not
+//!   by themselves say that every scoped write in the workspace is gated. The
+//!   MCP write tools issue none of their own; they call the repo layer and are
+//!   covered through [`UNGATED_REPO_WRITES`].
 //!
 //! # Why three registers and not one total
 //!

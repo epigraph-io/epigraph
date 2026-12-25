@@ -683,9 +683,10 @@ pub struct ReasoningTraceResponse {
 /// (`AppState::write_as`), so the database decides the trace's owner from the
 /// caller's writable groups.
 ///
-/// The claim is read as the caller on that transaction first: a claim the
-/// caller cannot read gets the same `404` as one that does not exist, so the
-/// route is no existence oracle (as `belief.rs::submit_evidence` step 5a). A
+/// The claim, and every claim `inputs` cites, is read as the caller on that
+/// transaction first: a claim the caller cannot read gets the same `404` as one
+/// that does not exist, so the route is no existence oracle (as
+/// `belief.rs::submit_evidence` step 5a and `submit.rs` step 2b). A
 /// readable claim the database refuses the trace on is `403` with nothing
 /// written. The edge stays best-effort, as it was, under a savepoint so a
 /// refused edge does not roll the trace back.
@@ -756,14 +757,20 @@ pub async fn create_reasoning_trace(
     };
     let mut tx = state.write_as(&viewer, "create_reasoning_trace").await?;
 
-    // The claim, read as the caller. Unreadable and nonexistent answer alike.
+    // The claim and every claim the inputs cite, read as the caller.
+    // Unreadable and nonexistent answer alike.
+    let named: Vec<Uuid> = std::iter::once(request.claim_id)
+        .chain(inputs.iter().filter_map(|input| match input {
+            TraceInput::Claim { id } => Some(id.as_uuid()),
+            TraceInput::Evidence { .. } => None,
+        }))
+        .collect();
     let readable =
-        epigraph_db::ClaimRepository::visible_claim_ids(&mut *tx, &viewer, &[request.claim_id])
-            .await?;
-    if !readable.contains(&request.claim_id) {
+        epigraph_db::ClaimRepository::visible_claim_ids(&mut *tx, &viewer, &named).await?;
+    if let Some(unknown) = named.iter().find(|id| !readable.contains(id)) {
         return Err(ApiError::NotFound {
             entity: "claim".to_string(),
-            id: request.claim_id.to_string(),
+            id: unknown.to_string(),
         });
     }
 
@@ -884,6 +891,8 @@ pub struct CreateAnalysisResponse {
     pub id: Uuid,
     pub analysis_type: String,
     pub agent_id: Uuid,
+    /// How many evidence rows the analysis is linked to as its inputs, of
+    /// those links the caller can see
     pub input_evidence_count: usize,
     pub claim_count: usize,
     pub created_at: String,
@@ -926,14 +935,13 @@ pub async fn create_analysis(
     }
 
     let now = chrono::Utc::now();
-    let analysis = epigraph_db::AnalysisRecord {
+    let analysis = epigraph_db::NewAnalysis {
         id: Uuid::new_v4(),
         analysis_type: request.analysis_type.clone(),
         method_description: request.method_description,
         inference_path: request.inference_path,
         constraints: request.constraints,
         coverage_context: request.coverage_context.unwrap_or(serde_json::json!({})),
-        input_evidence_ids: request.input_evidence_ids.clone(),
         agent_id: request.agent_id,
         properties: request.properties.unwrap_or(serde_json::json!({})),
         created_at: now,
@@ -977,6 +985,7 @@ pub async fn create_analysis(
     {
         return Err(crate::errors::write_refused("analysis"));
     }
+    let inputs = AnalysisRepository::visible_input_ids(&mut *tx, &viewer, analysis_id).await?;
     tx.commit().await.map_err(failed)?;
 
     // Record provenance
@@ -1005,7 +1014,7 @@ pub async fn create_analysis(
             id: analysis_id,
             analysis_type: request.analysis_type,
             agent_id: request.agent_id,
-            input_evidence_count: request.input_evidence_ids.len(),
+            input_evidence_count: inputs.len(),
             claim_count: claim_ids.len(),
             created_at: now.to_rfc3339(),
         }),

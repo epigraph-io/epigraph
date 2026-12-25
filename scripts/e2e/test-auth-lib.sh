@@ -5,7 +5,8 @@
 #
 # Asserts that:
 #   1. e2e_auth_init makes a per-run HS256 secret, a writer agent with its
-#      personal group, and a claims:read,claims:write bearer for that agent
+#      personal group, and a claims:read,claims:write,edges:write,evidence:write
+#      bearer for that agent
 #      that verifies under the secret, in /oauth/token's claim shape;
 #   2. e2e_writer_exec starts the server with the secret in its ENVIRONMENT
 #      (never on its argv) and without --allow-unauthenticated-http, whose
@@ -79,7 +80,7 @@ print(ok, h["alg"], c["agent_id"], ",".join(c["scopes"]), c["iss"], c["aud"], c[
 PY
 )
 eq "bearer verifies under the run's secret, for the writer" \
-  "True HS256 $WRITER_ID claims:read,claims:write epigraph epigraph-api human True" "$verdict"
+  "True HS256 $WRITER_ID claims:read,claims:write,edges:write,evidence:write epigraph epigraph-api human True" "$verdict"
 
 # --- 2. the write listener -----------------------------------------------------
 OUT="$tmp/w" e2e_writer_exec "$tmp/server" --agent-key k --listen unix:/s &

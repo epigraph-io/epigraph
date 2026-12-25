@@ -582,6 +582,11 @@ path = "tests/atlas_nightly.rs"
 required-features = ["db"]
 
 [[test]]
+name = "maintenance_units"
+path = "tests/maintenance_units.rs"
+required-features = ["db"]
+
+[[test]]
 name = "atlas_nightly_units"
 path = "tests/atlas_nightly_units.rs"
 required-features = ["db"]
@@ -718,7 +723,7 @@ serde = { workspace = true }
 # graph through sqlx-core's `json` feature.
 serde_json = { workspace = true, features = ["raw_value"] }
 anyhow = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["default", "json"] }
 futures = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }

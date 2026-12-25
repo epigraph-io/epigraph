@@ -121,6 +121,10 @@ impl EventRepository {
     /// transaction. See `epigraph_api::routes::assess::ASSESSMENT_EVENT_TYPE`.
     pub const ASSESSMENT_EVENT_TYPE: &'static str = "claim.assessed";
 
+    /// A claim's cached belief moved: recorded by the evidence route
+    /// (`epigraph_api::routes::belief::submit_evidence`) for its own write.
+    pub const BELIEF_UPDATED_EVENT_TYPE: &'static str = "belief.updated";
+
     /// Event types that only a server write path may record. The caller-typed
     /// publish surfaces (`POST /api/v1/events`, the MCP `publish_event` tool)
     /// refuse them, because a reader trusts a record of one of these types as
@@ -136,8 +140,9 @@ impl EventRepository {
     /// refuses every other spelling, read as this function reads it
     /// (`epigraph_event_type_norm`: Unicode whitespace trimmed, lower-cased).
     /// A new reserved type needs its own database guard; this list does not
-    /// create one.
-    pub const RESERVED_EVENT_TYPES: &'static [&'static str] = &[Self::ASSESSMENT_EVENT_TYPE];
+    /// create one. `belief.updated` is reserved at the publish surfaces.
+    pub const RESERVED_EVENT_TYPES: &'static [&'static str] =
+        &[Self::ASSESSMENT_EVENT_TYPE, Self::BELIEF_UPDATED_EVENT_TYPE];
 
     /// Event types whose rows [`Self::list`] returns only to the agent they
     /// name as actor (or to a maintenance `Bypass` viewer), never to another

@@ -308,7 +308,7 @@ impl<'a> Api<'a> {
             // the credential is dead, so the session is too.
             Err(e @ (auth::RefreshError::Rejected(_) | auth::RefreshError::NoSession)) => {
                 tracing::info!(error = %e, %path, upstream_reason = %reason, "upstream 401 and refresh rejected; ending session");
-                self.state.sessions.remove(id);
+                auth::end_session(self.state, id);
                 return Err(UpstreamError::SessionExpired);
             }
             // We could not *reach* `/oauth/token` (transport, timeout, 5xx).
@@ -331,7 +331,7 @@ impl<'a> Api<'a> {
             // `principal_agent_id`, so this is not a missing principal:
             // the session is genuinely over.
             tracing::info!(%path, first_reason = %reason, upstream_reason = %error_message(&second), "upstream 401 after refresh; ending session");
-            self.state.sessions.remove(id);
+            auth::end_session(self.state, id);
             return Err(UpstreamError::SessionExpired);
         }
         Ok(second)

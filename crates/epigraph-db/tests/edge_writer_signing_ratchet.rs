@@ -411,10 +411,12 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // 2 -> 1 (backlog 97ae5b9c): one signed call in the loop over the structural
+    // edges, whatever the claim's visibility.
     site(
         "crates/epigraph-api/src/routes/claims.rs",
         "create_claim_core",
-        2,
+        1,
         Signed,
     ),
     site(

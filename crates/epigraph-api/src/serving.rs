@@ -285,7 +285,10 @@ impl RequestPoolSettings {
 pub fn apply_layers(router: Router, settings: &ServeSettings) -> Router {
     let router = router.layer(CatchPanicLayer::new());
     let router = match settings.request_timeout {
-        Some(timeout) => router.layer(TimeoutLayer::new(timeout)),
+        Some(timeout) => router.layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            timeout,
+        )),
         None => router,
     };
     router.layer(
