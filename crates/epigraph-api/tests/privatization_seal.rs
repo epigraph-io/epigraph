@@ -2805,6 +2805,194 @@ async fn an_unsealed_claims_evidence_regains_its_vectors_when_the_queue_is_drain
     );
 }
 
+/// A claim with a figure and both services over one watched embedder.
+struct HeldRig {
+    claim: Uuid,
+    figure: Uuid,
+    embedder: std::sync::Arc<WatchedEmbedder>,
+    claims: epigraph_api::embedding_restore::ClaimEmbeddingJobService,
+    evidence: epigraph_api::embedding_restore::EvidenceEmbeddingRestoreService,
+}
+
+impl HeldRig {
+    async fn new(pool: &PgPool, world: &fx::World, text: &str) -> Self {
+        let claim = seed_subject(pool, world, text).await;
+        let scoped = fx::scoped(pool).await;
+        let embedder = WatchedEmbedder::new(100);
+        Self {
+            claim,
+            figure: seed_figure(pool, claim, Some("its caption")).await,
+            claims: epigraph_api::embedding_restore::ClaimEmbeddingJobService::new(
+                scoped.clone(),
+                embedder.clone(),
+            ),
+            evidence: epigraph_api::embedding_restore::EvidenceEmbeddingRestoreService::new(
+                scoped,
+                embedder.clone(),
+            ),
+            embedder,
+        }
+    }
+
+    /// Whether the claim job is handed the claim's text.
+    async fn claim_is_readable(&self) -> bool {
+        epigraph_jobs::EmbeddingJobService::get_claim_text(&self.claims, self.claim)
+            .await
+            .expect("the read")
+            .is_some()
+    }
+
+    /// Neither job gets a text or sends one, also when the claim job already has
+    /// the text in hand.
+    async fn assert_held(&self, when: &str) {
+        let sent = self.embedder.seen();
+        assert!(!self.claim_is_readable().await, "{when}: the claim");
+        assert_eq!(
+            restore_evidence(&self.evidence, self.figure).await,
+            Ok(epigraph_jobs::EvidenceEmbeddingOutcome::Skipped(
+                "held_for_sealing"
+            )),
+            "{when}"
+        );
+        let late = epigraph_jobs::EmbeddingJobService::generate_and_store(
+            &self.claims,
+            self.claim,
+            "read before",
+        )
+        .await;
+        assert!(
+            matches!(late, Err(epigraph_jobs::EmbeddingJobError::NotFound { .. })),
+            "{when}: {late:?}"
+        );
+        assert_eq!(self.embedder.seen(), sent, "{when}: something was sent");
+    }
+}
+
+/// Jobs an earlier unseal queued send nothing while a re-seal has the claim open;
+/// once the claim is unsealed for good, the jobs of that unseal restore both
+/// vectors.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_job_left_from_an_earlier_unseal_waits_out_a_reseal(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let rig = HeldRig::new(&pool, &world, "open for a page").await;
+    let plan = applied_seal_plan(&pool, &world, &[rig.claim]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+    unseal_through_routes(&pool, &world, plan, 1).await;
+    assert!(rig.claim_is_readable().await, "unsealed for good");
+    assert_eq!(queued_evidence(&pool).await, [rig.figure], "PREMISE");
+
+    seal_through_routes(&pool, &world, plan, 1).await;
+    let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
+    post_unseal_commit(&pool, &world, plan, unseal_body(&manifest, true))
+        .await
+        .expect("open for a re-seal");
+    rig.assert_held("open for a re-seal").await;
+    drain_with(&pool, &rig.embedder).await;
+    assert_eq!(rig.embedder.seen(), Vec::<String>::new());
+    assert_eq!(queued_evidence(&pool).await, Vec::<Uuid>::new());
+    assert_eq!(vectors(&pool, rig.claim).await.0, None);
+
+    // Sealed again: a text read before that is not sent either.
+    seal_through_routes(&pool, &world, plan, 1).await;
+    let late = epigraph_jobs::EmbeddingJobService::generate_and_store(
+        &rig.claims,
+        rig.claim,
+        "read before",
+    )
+    .await;
+    assert!(late.is_err(), "{late:?}");
+    assert_eq!(rig.embedder.seen(), Vec::<String>::new());
+
+    unseal_through_routes(&pool, &world, plan, 1).await;
+    drain_with(&pool, &rig.embedder).await;
+    assert!(vectors(&pool, rig.claim).await.0.is_some());
+    let mut seen = rig.embedder.seen();
+    seen.sort();
+    assert_eq!(seen, ["its caption", "open for a page"]);
+}
+
+/// Reverting the plan gives up a re-seal that was left half done, and the claim's
+/// text is no longer held.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_of_a_reverted_plan_is_not_held_for_sealing(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let rig = HeldRig::new(&pool, &world, "never sealed again").await;
+    // Owned by the target group before the plan, so still after the revert.
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(rig.claim)
+        .bind(world.target_group)
+        .execute(&pool)
+        .await
+        .expect("the group's own public claim");
+    let plan = applied_seal_plan(&pool, &world, &[rig.claim]).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+    let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
+    post_unseal_commit(&pool, &world, plan, unseal_body(&manifest, true))
+        .await
+        .expect("open for a re-seal");
+    rig.assert_held("open for a re-seal").await;
+
+    let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+    let job = fx::revert_job(plan, world.actor, &correlation);
+    fx::run_revert(&fx::scoped(&pool).await, &job, 50)
+        .await
+        .expect("revert");
+    assert_eq!(fx::plan_state(&pool, plan).await, "reverted", "PREMISE");
+    assert_eq!(
+        fx::tenancy(&pool, rig.claim).await,
+        ("public".to_string(), world.target_group),
+        "PREMISE"
+    );
+    assert!(rig.claim_is_readable().await, "public again");
+}
+
+/// A claim an applied seal plan may still seal is held from the first moment. It
+/// is not held once the plan has expired, once the group has unsealed it for good
+/// since, or for a plan of a group that does not own it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_due_its_first_seal_is_not_sent_to_the_provider(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let rig = HeldRig::new(&pool, &world, "about to be sealed").await;
+    assert!(rig.claim_is_readable().await, "CALIBRATION: no plan yet");
+
+    let first = applied_seal_plan(&pool, &world, &[rig.claim]).await;
+    rig.assert_held("applied, not sealed").await;
+
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "holder").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    re_own(&mut conn, &[rig.claim], other_group).await;
+    assert!(rig.claim_is_readable().await, "another group's claim");
+    re_own(&mut conn, &[rig.claim], world.target_group).await;
+    rig.assert_held("back with the plan's group").await;
+
+    let age = |plan: Uuid| {
+        sqlx::query(
+            "UPDATE privatization_plans SET created_at = created_at - interval '5 hours' \
+              WHERE id = $1",
+        )
+        .bind(plan)
+        .execute(&pool)
+    };
+    age(first).await.expect("age the plan");
+    assert!(
+        rig.claim_is_readable().await,
+        "expired: it can seal nothing"
+    );
+
+    // Of two plans over the claim, the one used speaks for both.
+    let second = applied_seal_plan(&pool, &world, &[rig.claim]).await;
+    let third = applied_seal_plan(&pool, &world, &[rig.claim]).await;
+    seal_through_routes(&pool, &world, third, 1).await;
+    unseal_through_routes(&pool, &world, third, 1).await;
+    assert!(rig.claim_is_readable().await, "unsealed for good: {second}");
+    // A plan made after that is a new decision to seal it.
+    applied_seal_plan(&pool, &world, &[rig.claim]).await;
+    rig.assert_held("a later plan").await;
+}
+
 /// What changes while the provider is answering decides whether the vector is
 /// stored: it is computed from what the row was, so it is written only while the
 /// row still is that. A row owed no vector any more ends the job; one that

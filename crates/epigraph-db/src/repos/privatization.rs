@@ -6233,6 +6233,67 @@ impl PrivatizationRepository {
         .map_err(|source| DbError::QueryFailed { source })
     }
 
+    /// Whether a seal keeps the text of `claim_id` from the embedding provider:
+    /// the claim is sealed, or it is open and due to be sealed. The drain's
+    /// embedding jobs ask it when they read a text and again before they send it.
+    ///
+    /// Due to be sealed, for the group that owns the claim, is either of:
+    ///
+    /// * a re-seal opened it and has not sealed it again
+    ///   ([`Self::left_open_by_reseal_conn`]'s rule, for one claim);
+    /// * it is in an applied seal plan younger than `plan_ttl_hours`, which may
+    ///   still seal it, and the group has neither sealed nor opened it since that
+    ///   plan was made. A claim unsealed for good after that is not held.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn seal_holds_text_conn(
+        conn: &mut PgConnection,
+        claim_id: Uuid,
+        plan_ttl_hours: i64,
+    ) -> Result<bool, DbError> {
+        sqlx::query_scalar::<_, bool>(
+            r"
+            SELECT EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = $1)
+                OR COALESCE((
+                    SELECT a.action = $2 AND s.state <> 'reverted'
+                      FROM public.privatization_audit a
+                      JOIN public.privatization_plans s ON s.id = a.plan_id
+                      JOIN public.claims c ON c.id = a.entity_id
+                     WHERE a.entity_id = $1
+                       AND s.target_group_id = c.owner_group_id
+                       AND a.action IN ('item.seal', 'item.unseal', $2)
+                     ORDER BY a.id DESC
+                     LIMIT 1), false)
+                OR EXISTS (
+                    SELECT 1
+                      FROM public.privatization_plans p
+                      JOIN public.privatization_plan_items i
+                        ON i.plan_id = p.id AND i.kind = 'claim' AND i.entity_id = $1
+                      JOIN public.claims c ON c.id = i.entity_id
+                     WHERE p.mode = 'seal'
+                       AND p.state IN ('applied', 'applied_with_drift')
+                       AND p.created_at > now() - make_interval(hours => $3::int)
+                       AND p.target_group_id = c.owner_group_id
+                       AND NOT EXISTS (
+                           SELECT 1
+                             FROM public.privatization_audit a
+                             JOIN public.privatization_plans s ON s.id = a.plan_id
+                            WHERE a.entity_id = $1
+                              AND s.target_group_id = p.target_group_id
+                              AND a.action IN ('item.seal', 'item.unseal', $2)
+                              AND a.created_at >= p.created_at))
+            ",
+        )
+        .bind(claim_id)
+        .bind(RESEAL_OPEN_ACTION)
+        .bind(plan_ttl_hours)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
     /// Those of `evidence_ids` whose kind is embedded
     /// ([`crate::evidence_embedding_text`]), in the order given: the rows an
     /// unseal queues a vector for.

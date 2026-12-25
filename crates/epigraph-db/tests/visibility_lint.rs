@@ -2059,6 +2059,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "seal_holds_text_conn",
+        "READ of one boolean about one claim id: whether it is sealed or due to be. Its callers are \
+         the drain's embedding jobs, which have no principal, on a maintenance connection. A \
+         filtered read would answer `false` for a claim it could not see, and its text would go to \
+         the provider.",
+    ),
+    (
+        "privatization.rs",
         "embedded_evidence_conn",
         "READ projecting back ids the caller passed in: the evidence rows of a commit it is \
          authorised for under §6.6, narrowed to the kind that is embedded. A row the caller \

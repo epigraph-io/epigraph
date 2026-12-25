@@ -2839,9 +2839,13 @@ group; no more than one page is ever in that state.
   claim's lock. A claim sealed again since is a `409` and keeps its newer text. This
   holds for a plain `unseal` too.
 - **An opened page is not embedded.** The unseal half of a re-seal queues no
-  embedding job, for a claim or its evidence, so the text does not go to the embedding provider in
-  between. A claim left open that way has no vector until it is sealed and then
-  unsealed for good, or a backfill reaches it.
+  embedding job, for a claim or its evidence, and a job an earlier unseal queued skips
+  a claim that a re-seal has open. The drain's jobs check that after they read a text
+  and before they send it (`PrivatizationRepository::seal_holds_text_conn`), and skip a
+  claim that an applied seal plan may still seal for the first time as well. A claim
+  left open that way has no vector until it is sealed and then unsealed for good, or a
+  backfill reaches it. `embed_backfill` and `epigraph-cli reembed` are operator runs
+  over every open claim: run them before or after a re-seal, not during one.
 - **A claim that changed hands is not opened.** The refusal covers a page with a
   claim the plan's target group no longer owns, or whose ciphertext is under
   another group's key, and names those claims. The unseal-commit says whether it is
@@ -2909,7 +2913,7 @@ A plain unseal enqueues one `embedding_generation` job per restored claim and on
 packet submission embeds, by the same rule (`epigraph_db::evidence_embedding_text`): a
 figure's caption, or a constant for a figure without one, and no other kind of evidence.
 The claim job's rule holds for the figure's claim too: current, not telemetry, not
-sealed, not in a workflow plan that opted out. The job stores the vector
+sealed or due to be, not in a workflow plan that opted out. The job stores the vector
 only while the row's kind, caption, claim, owner and visibility are what it read. What
 the two do not amount to:
 

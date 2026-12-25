@@ -997,7 +997,7 @@ const BOUNDARY_SAMPLE: i64 = 25;
 /// The preview TTL FINAL-PLAN §6.5.2 gives a plan. DERIVED from `created_at`;
 /// migration 080 stores no `expires_at`.
 #[cfg(feature = "db")]
-const PLAN_TTL_HOURS: i64 = 4;
+pub(crate) const PLAN_TTL_HOURS: i64 = 4;
 
 /// The bound acceptance clause 1 requires a preview to return within.
 ///
