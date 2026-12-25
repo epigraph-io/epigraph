@@ -245,7 +245,6 @@
       "required": [
         "@id",
         "@type",
-        "hypothesis_id",
         "created_by",
         "status",
         "created_at"

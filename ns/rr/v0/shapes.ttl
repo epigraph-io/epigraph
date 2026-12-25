@@ -49,7 +49,7 @@ shape:Run a sh:NodeShape ;
     sh:nodeKind sh:IRI ;
     sh:node shape:CarriesNoBelief ;
     sh:property
-        [ sh:path rr:hypothesis_id ; sh:node shape:ClaimReference ; sh:minCount 1 ; sh:maxCount 1 ] ,
+        [ sh:path rr:hypothesis_id ; sh:node shape:ClaimReference ; sh:maxCount 1 ] ,
         [ sh:path rr:created_by ; sh:node shape:AgentReference ; sh:minCount 1 ; sh:maxCount 1 ] ,
         [ sh:path rr:status ; sh:in ( "designed" "running" "collecting" "analyzing" "complete" "failed" ) ; sh:minCount 1 ; sh:maxCount 1 ] ,
         [ sh:path rr:started_at ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] ,
