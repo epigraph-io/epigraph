@@ -74,7 +74,7 @@ use epigraph_db::repos::maintenance_lock::{try_take, ATLAS_NIGHTLY_LOCK_KEY};
 /// (`EX_TEMPFAIL`): nothing ran.
 const EXIT_LOCKED: i32 = 75;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "atlas_nightly",
     about = "Refresh every Atlas map incrementally and write one new run per changed map \

@@ -66,7 +66,7 @@ use epigraph_db::ClaimRepository;
 use epigraph_engine::admin_cascade::{self, CascadeCause, CascadeTrigger};
 use uuid::Uuid;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "unmark_duplicate",
     about = "Un-mark a duplicate, audited, on the maintenance connection"

@@ -47,7 +47,7 @@ use serde_json::json;
 /// The same bound the nightly's theme step puts on its loop.
 const LOOP_GUARD: u64 = 100_000;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "assign_unthemed_themes",
     about = "Assign unthemed embedded claims to their nearest theme (dry run unless --apply), \

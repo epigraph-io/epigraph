@@ -193,13 +193,27 @@ pub fn ensure_private_base(base: &Path) -> std::io::Result<()> {
 /// `claude -p` (see [`cli_args`]), the prompt on stdin, run in its own
 /// process group in an empty owner-only directory, and the whole group
 /// killed at the timeout.
-#[derive(Debug)]
 pub struct ClaudeCliBackend {
     program: PathBuf,
     model: String,
     timeout: Duration,
     workdir: PathBuf,
     env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for ClaudeCliBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeCliBackend")
+            .field("program", &self.program)
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("workdir", &self.workdir)
+            .field(
+                "env_names",
+                &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClaudeCliBackend {
@@ -420,6 +434,22 @@ impl NameBackend for RecordingBackend {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn debug_leaves_out_the_values_of_the_child_environment() {
+        let shown = format!(
+            "{:?}",
+            ClaudeCliBackend {
+                program: "claude".into(),
+                model: "model-1".into(),
+                timeout: Duration::from_secs(1),
+                workdir: "/nowhere".into(),
+                env: vec![("A_NAME".into(), "marker-value".into())]
+            }
+        );
+        assert!(shown.contains("A_NAME"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     /// A stub `claude`: records its argument count, each argument on its own
     /// line and its working directory in `<dir>/argv`, then prints `body` as

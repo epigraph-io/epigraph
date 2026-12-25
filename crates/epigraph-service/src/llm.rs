@@ -319,7 +319,6 @@ impl LlmProvider for FixtureLlmClient {
 // =============================================================================
 
 /// Authentication method for Anthropic API
-#[derive(Debug)]
 enum AuthMethod {
     /// Pay-per-token API key — uses `x-api-key` header
     ApiKey(String),
@@ -417,6 +416,15 @@ pub struct AnthropicClient {
     /// [`ANTHROPIC_API_BASE`] outside tests; unit tests point it at a local
     /// mock server so `complete_json`'s response handling runs end to end.
     base_url: String,
+}
+
+impl std::fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKey(_) => f.write_str("ApiKey(<redacted>)"),
+            Self::OAuthToken(_) => f.write_str("OAuthToken(<redacted>)"),
+        }
+    }
 }
 
 /// Production Anthropic API origin (no trailing slash).
@@ -814,6 +822,26 @@ pub fn create_llm_client(provider: &str) -> Result<Arc<dyn LlmProvider>, LlmErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_leaves_out_the_api_key_of_a_client() {
+        let shown = format!(
+            "{:?}",
+            AnthropicClient::new("marker-value".into(), Some("model-1".into())).unwrap()
+        );
+        assert!(shown.contains("model-1"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_oauth_token_of_a_client() {
+        let shown = format!(
+            "{:?}",
+            AnthropicClient::with_oauth("marker-value".into(), Some("model-1".into())).unwrap()
+        );
+        assert!(shown.contains("model-1"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     #[tokio::test]
     async fn test_mock_llm_client_returns_valid_json() {

@@ -52,7 +52,7 @@ fn parse_token_request(headers: &HeaderMap, body: &[u8]) -> Result<TokenRequest,
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct TokenRequest {
     pub grant_type: String,
     /// Public client identifier (hex-encoded public key for agents)
@@ -98,6 +98,51 @@ pub struct TokenRequest {
     pub requested_token_type: Option<String>,
 }
 
+impl std::fmt::Debug for TokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenRequest")
+            .field("grant_type", &self.grant_type)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("client_assertion_type", &self.client_assertion_type)
+            .field(
+                "client_assertion",
+                &self.client_assertion.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("scope", &self.scope)
+            .field("id_token", &self.id_token.as_ref().map(|_| "<redacted>"))
+            .field("assertion", &self.assertion.as_ref().map(|_| "<redacted>"))
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .field(
+                "code_verifier",
+                &self.code_verifier.as_ref().map(|_| "<redacted>"),
+            )
+            .field("redirect_uri", &self.redirect_uri)
+            .field("ticket_id", &self.ticket_id)
+            .field(
+                "redeem_secret",
+                &self.redeem_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("agent_public_key", &self.agent_public_key)
+            .field("run_label", &self.run_label)
+            .field(
+                "subject_token",
+                &self.subject_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("subject_token_type", &self.subject_token_type)
+            .field("audience", &self.audience)
+            .field("requested_token_type", &self.requested_token_type)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The grant that redeems a confirmed grant-mode elevation ticket.
 pub const ELEVATE_GRANT_TYPE: &str = "urn:epigraph:grant:elevate";
 
@@ -105,7 +150,7 @@ pub const ELEVATE_GRANT_TYPE: &str = "urn:epigraph:grant:elevate";
 /// at most 15 minutes; the token never outlives its session).
 pub const ELEVATED_TOKEN_MAX_SECS: i64 = 900;
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct TokenResponse {
     pub access_token: String,
     pub token_type: String,
@@ -121,6 +166,22 @@ pub struct TokenResponse {
     /// token-exchange response, absent on every other grant's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issued_token_type: Option<String>,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("scope", &self.scope)
+            .field("issued_token_type", &self.issued_token_type)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Pure allowlist decision for the `refresh_token` grant — re-evaluates the
@@ -2514,5 +2575,54 @@ mod token_ttl_tests {
             assert_eq!(access_token_ttl(client_type), access, "{client_type}");
             assert_eq!(refresh_token_ttl(client_type), refresh, "{client_type}");
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::{TokenRequest, TokenResponse};
+
+    /// Each credential alone, so a failure names the one shown.
+    #[test]
+    fn debug_leaves_out_every_credential_of_a_token_request() {
+        for field in [
+            "client_secret",
+            "client_assertion",
+            "refresh_token",
+            "id_token",
+            "assertion",
+            "code",
+            "code_verifier",
+            "redeem_secret",
+            "subject_token",
+        ] {
+            let req: TokenRequest = serde_json::from_value(serde_json::json!({
+                "grant_type": "a-grant",
+                "client_id": "client-1",
+                field: "marker-value",
+            }))
+            .unwrap();
+            let shown = format!("{req:?}");
+            assert!(shown.contains("a-grant"), "{shown}");
+            assert!(shown.contains("client-1"), "{shown}");
+            assert!(!shown.contains("marker-value"), "{field}: {shown}");
+        }
+    }
+
+    #[test]
+    fn debug_leaves_out_the_issued_tokens() {
+        let shown = format!(
+            "{:?}",
+            TokenResponse {
+                access_token: "marker-value".into(),
+                token_type: "Bearer".into(),
+                expires_in: 900,
+                refresh_token: Some("marker-value".into()),
+                scope: "claims:read".into(),
+                issued_token_type: None
+            }
+        );
+        assert!(shown.contains("claims:read"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
     }
 }

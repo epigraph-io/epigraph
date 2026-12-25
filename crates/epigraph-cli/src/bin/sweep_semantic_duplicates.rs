@@ -51,7 +51,7 @@ use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 use epigraph_db::repos::claim::KeysetPosition;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "sweep_semantic_duplicates",
     about = "Sweep one page for semantic near-duplicates and (with --apply) collapse exact \
