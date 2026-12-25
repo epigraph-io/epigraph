@@ -46,6 +46,18 @@ pub struct WorkflowRowOutcome {
     /// Execution records and outcome reports that moved with the row (240,
     /// 363). One its reporter owns stays the reporter's and is not counted.
     pub records_moved: i64,
+    /// For `refused_records_since`: how many execution records and outcome
+    /// reports the workflow has that its share did not list.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub records_since: i64,
+    /// Those of them the caller reads, at most 100 of each workflow.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub records_since_ids: Vec<Uuid>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 impl WorkflowRowOutcome {
@@ -63,12 +75,30 @@ impl WorkflowRowOutcome {
 }
 
 /// One row of either definer's answer.
-type Row = (Uuid, Option<String>, Option<i32>, String, Vec<Uuid>, i64);
+type Row = (
+    Uuid,
+    Option<String>,
+    Option<i32>,
+    String,
+    Vec<Uuid>,
+    i64,
+    i64,
+    Vec<Uuid>,
+);
 
 fn outcomes(rows: Vec<Row>) -> Vec<WorkflowRowOutcome> {
     rows.into_iter()
         .map(
-            |(workflow_id, canonical_name, generation, outcome, claims_behind, records_moved)| {
+            |(
+                workflow_id,
+                canonical_name,
+                generation,
+                outcome,
+                claims_behind,
+                records_moved,
+                records_since,
+                records_since_ids,
+            )| {
                 WorkflowRowOutcome {
                     workflow_id,
                     canonical_name,
@@ -79,6 +109,8 @@ fn outcomes(rows: Vec<Row>) -> Vec<WorkflowRowOutcome> {
                     outcome,
                     claims_behind,
                     records_moved,
+                    records_since,
+                    records_since_ids,
                 }
             },
         )
@@ -126,6 +158,16 @@ fn workflow_refusal_text(outcome: &str) -> &'static str {
              has built on the workflow (an outcome, a generation, a step or another link); an \
              operator moves it"
         }
+        "refused_records_since" => {
+            "SHR13 built on: maintenance only: the workflow has run records or outcome reports \
+             filed since your share (records_since counts them, records_since_ids names the ones \
+             you can read); an operator moves it"
+        }
+        "refused_records_unknown" => {
+            "SHR13 built on: maintenance only: your share did not list the run records and \
+             outcome reports the workflow had, so the ones filed since cannot be told apart; an \
+             operator moves it"
+        }
         "refused_no_home" => "you have no home group to take the workflow back into",
         _ => refusal_text(outcome),
     }
@@ -159,11 +201,20 @@ pub fn workflow_refusal(act: &str, rows: &[WorkflowRowOutcome]) -> Option<DbErro
     let detail = refused
         .iter()
         .map(|o| {
-            let behind = if o.claims_behind.is_empty() {
+            let list = |ids: &[Uuid]| {
+                let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+                ids.join(", ")
+            };
+            let behind = if o.records_since > 0 {
+                format!(
+                    " [records_since: {}; {}]",
+                    o.records_since,
+                    list(&o.records_since_ids)
+                )
+            } else if o.claims_behind.is_empty() {
                 String::new()
             } else {
-                let ids: Vec<String> = o.claims_behind.iter().map(Uuid::to_string).collect();
-                format!(" [{}]", ids.join(", "))
+                format!(" [{}]", list(&o.claims_behind))
             };
             format!(
                 "workflow {}: {}{behind}",
@@ -311,7 +362,7 @@ impl WorkflowRepository {
     ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
         let rows = sqlx::query_as::<_, Row>(
             "SELECT workflow_id, canonical_name, generation, outcome, claims_behind, \
-                    records_moved \
+                    records_moved, 0::bigint, ARRAY[]::uuid[] \
                FROM public.epigraph_share_workflow_rows($1, $2, $3)",
         )
         .bind(workflow_ids)
@@ -336,7 +387,7 @@ impl WorkflowRepository {
     ) -> Result<Vec<WorkflowRowOutcome>, DbError> {
         let rows = sqlx::query_as::<_, Row>(
             "SELECT workflow_id, canonical_name, generation, outcome, claims_behind, \
-                    records_moved \
+                    records_moved, records_since, records_since_ids \
                FROM public.epigraph_return_workflow_rows($1, $2)",
         )
         .bind(workflow_ids)

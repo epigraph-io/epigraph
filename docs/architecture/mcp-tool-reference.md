@@ -869,8 +869,10 @@ security event carrying the caller's reason.
 `undo.workflow_ids`) takes back workflows the caller's own share moved, with
 their claims; if one cannot go back, nothing changes. A workflow whose whole
 plan goes home on the caller's own sign-in goes back without being named, when
-it can. Refused once somebody outside the home group has built on it. The
-response's `workflows` lists each one, `returned` or left and why.
+it can. Refused once somebody outside the home group has built on it, or the
+workflow has a run record or an outcome report the share did not list
+(`records_since`, `records_since_ids`). The response's `workflows` lists each
+one, `returned` or left and why.
 
 **Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |

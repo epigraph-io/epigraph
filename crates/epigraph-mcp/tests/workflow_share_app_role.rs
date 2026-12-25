@@ -21,7 +21,8 @@
 //!   operated agent, a reader of home the team does not have, another person's
 //!   workflow, a `workflow_id` with another target;
 //! * the undo takes rows and claims back together, and is refused once a
-//!   teammate has built on the workflow;
+//!   teammate has built on the workflow, or it has a run record or outcome
+//!   report the share did not list;
 //! * an application session cannot write either audit event itself;
 //! * operation atoms stay, and a teammate's generation that repeats one needs it
 //!   shared too;
@@ -418,13 +419,24 @@ async fn share_claims_only(conn: &mut sqlx::PgConnection, ids: &[Uuid], group: U
     );
 }
 
-/// The return definer called on its own, without the claims: `(id, outcome)`.
-async fn return_rows(pool: &PgPool, s: &AppRole, agent: Uuid, wf: Uuid) -> Vec<(Uuid, String)> {
+/// The return definer called on its own, without the claims.
+async fn return_outcomes(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    wf: Uuid,
+) -> Vec<epigraph_db::WorkflowRowOutcome> {
     let v = viewer(pool, agent).await;
     let mut conn = s.scoped.acquire_as(&v).await.expect("conn");
     WorkflowRepository::return_rows_conn(&mut conn, &[wf], "rows only")
         .await
         .expect("an outcome")
+}
+
+/// [`return_outcomes`] as `(id, outcome)`.
+async fn return_rows(pool: &PgPool, s: &AppRole, agent: Uuid, wf: Uuid) -> Vec<(Uuid, String)> {
+    return_outcomes(pool, s, agent, wf)
+        .await
         .into_iter()
         .map(|r| (r.workflow_id, r.outcome))
         .collect()
@@ -902,7 +914,7 @@ async fn a_workflow_a_teammate_built_on_is_not_taken_back(pool: PgPool) {
         answer("refused_plan_behind")
     );
     assert_eq!(image(&pool).await, before);
-    // A teammate's outcome report is somebody building on it.
+    // A teammate's outcome report is a record the share did not list.
     let report: Uuid = sqlx::query_scalar(
         "INSERT INTO workflow_outcome_reports \
              (workflow_id, reporter_id, success, outcome_details, result) \
@@ -915,7 +927,7 @@ async fn a_workflow_a_teammate_built_on_is_not_taken_back(pool: PgPool) {
     .expect("report");
     assert_eq!(
         return_rows(&pool, &c.s, c.alice, wf).await,
-        answer("refused_built_on")
+        answer("refused_records_since")
     );
     sqlx::query("DELETE FROM workflow_outcome_reports WHERE id = $1")
         .bind(report)
@@ -1304,4 +1316,206 @@ async fn a_teammates_generation_during_the_take_back_is_refused_in_words(pool: P
         vec![c.home],
         "nothing was written"
     );
+}
+
+/// A run record of `workflow`, written on `conn`; `owned`: one its reporter
+/// owns, in the session's own group. Its id.
+async fn run_record(conn: &mut sqlx::PgConnection, workflow: Uuid, owned: bool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO behavioral_executions \
+             (id, workflow_id, goal_text, success, step_beliefs, tool_pattern, deviation_count, \
+              total_steps, reporter_owned, counts_for_promotion) \
+         VALUES (gen_random_uuid(), $1, 'a run', true, '{}'::jsonb, '{}', 0, 1, $2, false) \
+         RETURNING id",
+    )
+    .bind(workflow)
+    .bind(owned)
+    .fetch_one(conn)
+    .await
+    .expect("run record")
+}
+
+/// An outcome report of `workflow`, as [`run_record`].
+async fn outcome_report(
+    conn: &mut sqlx::PgConnection,
+    workflow: Uuid,
+    reporter: Option<Uuid>,
+    owned: bool,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO workflow_outcome_reports \
+             (workflow_id, reporter_id, success, result, reporter_owned, counts_for_promotion) \
+         VALUES ($1, $2, true, '{}'::jsonb, $3, false) \
+         RETURNING id",
+    )
+    .bind(workflow)
+    .bind(reporter)
+    .bind(owned)
+    .fetch_one(conn)
+    .await
+    .expect("outcome report")
+}
+
+async fn delete_records(pool: &PgPool, ids: &[Uuid]) {
+    for table in ["behavioral_executions", "workflow_outcome_reports"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE id = ANY($1)"))
+            .bind(ids)
+            .execute(pool)
+            .await
+            .expect("delete records");
+    }
+}
+
+/// The group of each of `ids`, run records and outcome reports alike.
+async fn record_owners(pool: &PgPool, ids: &[Uuid]) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT owner_group_id FROM behavioral_executions WHERE id = ANY($1) \
+         UNION ALL SELECT owner_group_id FROM workflow_outcome_reports WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .expect("records")
+}
+
+/// `sql` with the triggers off, as the superuser, with `$1` and `$2` bound.
+async fn past_the_triggers(pool: &PgPool, sql: &str, a: Uuid, b: Uuid) {
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica");
+    let done = sqlx::query(sql)
+        .bind(a)
+        .bind(b)
+        .execute(&mut *tx)
+        .await
+        .expect(sql);
+    assert!(done.rows_affected() > 0, "PRECONDITION: {sql}");
+    tx.commit().await.expect("commit");
+}
+
+/// The share lists the workflow's records, and the undo goes ahead only while
+/// it has no other: a count, and the ids the caller reads.
+#[sqlx::test(migrations = "../../migrations")]
+async fn records_the_share_did_not_list_refuse_the_undo(pool: PgPool) {
+    let c = cast(&pool, "wfd").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfd-records", 0).await;
+    let earlier = {
+        let mut conn = pool.acquire().await.expect("conn");
+        vec![
+            run_record(&mut conn, wf, false).await,
+            outcome_report(&mut conn, wf, Some(c.alice), false).await,
+        ]
+    };
+    assert_eq!(
+        record_owners(&pool, &earlier).await,
+        vec![c.home; 2],
+        "PRECONDITION"
+    );
+
+    // A teammate's transaction that is older than the share, and ends after it.
+    let bob = viewer(&pool, c.bob).await;
+    let mut late = c.s.scoped.begin_as(&bob).await.expect("tx");
+    sqlx::query("SELECT now()")
+        .execute(&mut *late)
+        .await
+        .expect("begun");
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("share");
+    assert_eq!(record_owners(&pool, &earlier).await, vec![c.team; 2]);
+    let logged = audits(&pool, "workflow.shared_with_team").await;
+    assert_eq!(
+        (
+            uuids(&logged[0].1["run_record_ids"]),
+            uuids(&logged[0].1["outcome_report_ids"])
+        ),
+        (BTreeSet::from([earlier[0]]), BTreeSet::from([earlier[1]]))
+    );
+    assert_eq!(logged[0].1["records_moved"], 2);
+    let from_before = outcome_report(&mut late, wf, Some(c.bob), false).await;
+    late.commit().await.expect("commit");
+    let claims = strings(&done["undo"]["claim_ids"]);
+    let before = image(&pool).await;
+    let undo = || take_back(&pool, &c.s, c.alice, claims.clone(), vec![wf.to_string()]);
+
+    // Each on its own is enough: the late one, a teammate's run record, a
+    // report that names no reporter, and one of alice's own.
+    let mut one = from_before;
+    for next in 0..4 {
+        let out = return_outcomes(&pool, &c.s, c.alice, wf).await;
+        assert_eq!(
+            (out[0].outcome.as_str(), out[0].records_since),
+            ("refused_records_since", 1),
+            "record {next}: {out:?}"
+        );
+        assert_eq!(out[0].records_since_ids, vec![one], "record {next}");
+        delete_records(&pool, &[one]).await;
+        let mut conn = c.s.scoped.acquire_as(&bob).await.expect("conn");
+        one = match next {
+            0 => run_record(&mut conn, wf, false).await,
+            1 => outcome_report(&mut conn, wf, None, false).await,
+            _ => outcome_report(&mut conn, wf, Some(c.alice), false).await,
+        };
+    }
+    let mut since = vec![one];
+    {
+        let mut conn = c.s.scoped.acquire_as(&bob).await.expect("conn");
+        since.push(run_record(&mut conn, wf, false).await);
+        since.push(outcome_report(&mut conn, wf, Some(c.bob), false).await);
+        since.push(outcome_report(&mut conn, wf, None, false).await);
+    }
+    let unread = since[3];
+
+    // All four, one of them in a group alice does not read: counted, not named.
+    let (_, elsewhere) = fixture::seed_agent_with_group(&pool, "wfd-elsewhere").await;
+    let hide = "UPDATE workflow_outcome_reports SET owner_group_id = $1 WHERE id = $2";
+    past_the_triggers(&pool, hide, elsewhere, unread).await;
+    let err = undo().await.expect_err("records were filed since");
+    assert!(err.message.contains("records_since: 4"), "{err:?}");
+    for named in &since[..3] {
+        assert!(err.message.contains(&named.to_string()), "{err:?}");
+    }
+    assert!(!err.message.contains(&unread.to_string()), "{err:?}");
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+    past_the_triggers(&pool, hide, c.team, unread).await;
+    delete_records(&pool, &since).await;
+
+    // A share that lists no records says nothing about what came after it.
+    let share_event: Uuid =
+        sqlx::query_scalar("SELECT id FROM security_events WHERE event_type = $1")
+            .bind("workflow.shared_with_team")
+            .fetch_one(&pool)
+            .await
+            .expect("event");
+    for (without, with) in [
+        (
+            "details - 'run_record_ids'",
+            "details || jsonb_build_object('run_record_ids', jsonb_build_array($2))",
+        ),
+        (
+            "details || '{\"outcome_report_ids\": 1}'::jsonb",
+            "details || jsonb_build_object('outcome_report_ids', jsonb_build_array($2))",
+        ),
+    ] {
+        let set = |to: &str| {
+            format!("UPDATE security_events SET details = {to} WHERE id = $1 AND $2 IS NOT NULL")
+        };
+        past_the_triggers(&pool, &set(without), share_event, earlier[0]).await;
+        let err = undo().await.expect_err("an unlisted share");
+        assert!(err.message.contains("did not list"), "{err:?}");
+        assert_eq!(image(&pool).await, before, "nothing was changed");
+        let was = if without.contains("run_record") {
+            earlier[0]
+        } else {
+            earlier[1]
+        };
+        past_the_triggers(&pool, &set(with), share_event, was).await;
+    }
+
+    // CONTROL: with the listed ones alone, rows and records go home.
+    let back = undo().await.expect("undo");
+    assert_eq!(outcome_of(&back, wf), "returned", "{back}");
+    assert_eq!(record_owners(&pool, &earlier).await, vec![c.home; 2]);
 }

@@ -28,10 +28,12 @@
 --   3. `epigraph_return_workflow_rows(uuid[], text)`: the inverse, for the
 --      person whose own share moved the rows, under `share_settings`' undo
 --      window or when nobody loses them; refused once somebody outside the
---      home group has built on the plan (a reported outcome, a generation, a
---      step or another link; a run merely started is its starter's own record
---      and does not count), and while a plan claim is still
---      private to another group.
+--      home group has built on the plan (a generation, a step or another link;
+--      a run merely started is its starter's own record and does not count),
+--      once the workflow has an execution record or outcome report its share
+--      did not list, and while a plan claim is still private to another group.
+--      The share's audit row lists the records that moved with the rows. The
+--      ones their reporter owns do not move, so they are not listed.
 --   4. The audit events of both are the definers' to write, as 396 did for the
 --      claim acts: (3) decides on them.
 --
@@ -92,9 +94,11 @@ BEGIN
                 ('security_events', ARRAY['id', 'event_type', 'agent_id', 'success',
                                           'created_at', 'details']),
                 ('share_settings', ARRAY['singleton', 'undo_window', 'audit_trusted_from']),
-                ('behavioral_executions', ARRAY['workflow_id', 'reporter_owned', 'created_at']),
-                ('workflow_outcome_reports', ARRAY['workflow_id', 'reporter_id',
-                                                   'reporter_owned', 'created_at'])
+                ('behavioral_executions', ARRAY['id', 'workflow_id', 'reporter_owned',
+                                                'created_at', 'visibility', 'owner_group_id']),
+                ('workflow_outcome_reports', ARRAY['id', 'workflow_id', 'reporter_owned',
+                                                   'created_at', 'visibility',
+                                                   'owner_group_id'])
                ) AS t(tab, cols), unnest(t.cols) AS c(col)
          WHERE NOT EXISTS (
                 SELECT 1 FROM pg_catalog.pg_attribute a
@@ -181,7 +185,8 @@ DECLARE
     v_out_ids uuid[];
     v_out text[];
     v_go uuid[];
-    v_records bigint := 0;
+    v_runs uuid[] := ARRAY[]::uuid[];
+    v_reports uuid[] := ARRAY[]::uuid[];
 BEGIN
     IF v_principal IS NULL THEN
         RAISE EXCEPTION 'VIS01: sharing with a team needs an authenticated principal; '
@@ -322,17 +327,21 @@ BEGIN
             RAISE EXCEPTION 'VIS04: a workflow changed while it was being shared; nothing was '
                             'changed, retry' USING ERRCODE = '40001';
         END IF;
-        SELECT count(*) INTO v_records FROM (
-            SELECT 1 FROM public.behavioral_executions b
-             WHERE b.workflow_id = ANY(v_go) AND NOT b.reporter_owned
-            UNION ALL
-            SELECT 1 FROM public.workflow_outcome_reports r
-             WHERE r.workflow_id = ANY(v_go) AND NOT r.reporter_owned) x;
+        -- Which records moved: the undo refuses once there is another.
+        SELECT COALESCE(array_agg(b.id ORDER BY b.id), ARRAY[]::uuid[]) INTO v_runs
+          FROM public.behavioral_executions b
+         WHERE b.workflow_id = ANY(v_go) AND NOT b.reporter_owned;
+        SELECT COALESCE(array_agg(r.id ORDER BY r.id), ARRAY[]::uuid[]) INTO v_reports
+          FROM public.workflow_outcome_reports r
+         WHERE r.workflow_id = ANY(v_go) AND NOT r.reporter_owned;
         INSERT INTO public.security_events (event_type, agent_id, success, details)
         VALUES ('workflow.shared_with_team', v_principal, true,
                 jsonb_build_object('workflow_ids', to_jsonb(v_go),
                                    'from_group_id', v_home, 'to_group_id', p_group_id,
-                                   'reason', p_reason, 'records_moved', v_records,
+                                   'reason', p_reason,
+                                   'records_moved', cardinality(v_runs) + cardinality(v_reports),
+                                   'run_record_ids', to_jsonb(v_runs),
+                                   'outcome_report_ids', to_jsonb(v_reports),
                                    'migration', 487, 'session_user', session_user::text));
         PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     END IF;
@@ -373,7 +382,8 @@ COMMENT ON FUNCTION public.epigraph_share_workflow_rows(uuid[], uuid, text) IS
 
 CREATE FUNCTION public.epigraph_return_workflow_rows(p_workflow_ids uuid[], p_reason text)
 RETURNS TABLE (workflow_id uuid, canonical_name text, generation integer, outcome text,
-               claims_behind uuid[], records_moved bigint)
+               claims_behind uuid[], records_moved bigint, records_since bigint,
+               records_since_ids uuid[])
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 #variable_conflict use_column
@@ -392,6 +402,8 @@ DECLARE
     v_out_ids uuid[];
     v_out text[];
     v_go uuid[];
+    v_out_since bigint[];
+    v_out_named jsonb[];
 BEGIN
     IF v_principal IS NULL THEN
         RAISE EXCEPTION 'VIS01: taking a workflow back needs an authenticated principal; '
@@ -467,7 +479,10 @@ BEGIN
         -- The latest move of each row, when it is the caller's own share out
         -- of this home group into the group that owns the row now.
         SELECT w.id, w.canonical_name AS cn, w.visibility::text AS vis, w.owner_group_id AS own,
-               l.created_at AS at
+               l.created_at AS at,
+               CASE WHEN jsonb_typeof(l.details -> 'run_record_ids') = 'array'
+                     AND jsonb_typeof(l.details -> 'outcome_report_ids') = 'array'
+                    THEN l.details END AS listed
           FROM public.workflows w
           LEFT JOIN LATERAL (
                SELECT e.* FROM (
@@ -484,6 +499,33 @@ BEGIN
                   AND (e.details ->> 'to_group_id') = w.owner_group_id::text
                   AND (e.details ->> 'from_group_id') = v_home::text) l ON true
          WHERE w.id = ANY(v_rows)
+    ), known AS MATERIALIZED (
+        SELECT a.id AS wid, x.rid
+          FROM act a, LATERAL (
+               SELECT jsonb_array_elements_text(a.listed -> 'run_record_ids')
+               UNION ALL
+               SELECT jsonb_array_elements_text(a.listed -> 'outcome_report_ids')) x(rid)
+    ), since AS MATERIALIZED (
+        -- The records that would go home with the row and did not come with it.
+        SELECT x.wid, count(*) AS n,
+               COALESCE(jsonb_agg(x.rid ORDER BY x.rid) FILTER (WHERE x.readable AND x.nth <= 100),
+                        '[]'::jsonb) AS named
+          FROM (SELECT o.wid, o.rid, o.readable,
+                       row_number() OVER (PARTITION BY o.wid, o.readable ORDER BY o.rid) AS nth
+                  FROM (SELECT b.workflow_id AS wid, b.id::text AS rid,
+                               b.visibility::text = 'public'
+                               OR b.owner_group_id = ANY(v_readable) AS readable
+                          FROM public.behavioral_executions b
+                         WHERE b.workflow_id = ANY(v_away) AND NOT b.reporter_owned
+                        UNION ALL
+                        SELECT r.workflow_id, r.id::text,
+                               r.visibility::text = 'public'
+                               OR r.owner_group_id = ANY(v_readable)
+                          FROM public.workflow_outcome_reports r
+                         WHERE r.workflow_id = ANY(v_away) AND NOT r.reporter_owned) o
+                 WHERE NOT EXISTS (SELECT 1 FROM known k
+                                    WHERE k.wid = o.wid AND k.rid = o.rid)) x
+         GROUP BY x.wid
     ), away AS (
         SELECT a.*, public.epigraph_narrowing_readers_losing(false, a.own, v_home) AS losing
           FROM act a WHERE a.id = ANY(v_away) AND v_registered AND v_home IS NOT NULL
@@ -502,12 +544,12 @@ BEGIN
                  WHEN a.at IS NULL THEN 'refused_not_own'
                  WHEN y.losing > 0 AND a.at < pg_catalog.now() - v_window
                    THEN 'refused_readers_losing'
+                 WHEN a.listed IS NULL THEN 'refused_records_unknown'
+                 WHEN n.n > 0 THEN 'refused_records_since'
                  WHEN EXISTS (
                         SELECT 1 FROM public.workflow_outcome_reports r
                          WHERE r.workflow_id = a.id AND r.created_at >= a.at
-                           AND (r.reporter_owned
-                                OR (r.reporter_id IS NOT NULL AND NOT
-                                    public.epigraph_reads_group(r.reporter_id, v_home))))
+                           AND r.reporter_owned)
                    OR EXISTS (
                         SELECT 1 FROM public.behavioral_executions b
                          WHERE b.workflow_id = a.id AND b.created_at >= a.at
@@ -532,20 +574,22 @@ BEGIN
                            AND c.owner_group_id = ANY(v_readable))
                    THEN 'refused_plan_behind'
                  ELSE 'return'
-               END AS o
-          FROM act a LEFT JOIN away y ON y.id = a.id
+               END AS o, n.n, n.named
+          FROM act a LEFT JOIN away y ON y.id = a.id LEFT JOIN since n ON n.wid = a.id
     ), whole AS (
         SELECT j.id,
                CASE WHEN j.o = 'return'
                          AND EXISTS (SELECT 1 FROM judged k
                                       WHERE k.cn = j.cn
                                         AND k.o NOT IN ('return', 'already_there'))
-                    THEN 'refused_generation_behind' ELSE j.o END AS o
+                    THEN 'refused_generation_behind' ELSE j.o END AS o,
+               j.n, j.named
           FROM judged j
     )
     SELECT array_agg(h.id ORDER BY h.id), array_agg(h.o ORDER BY h.id),
-           COALESCE(array_agg(h.id ORDER BY h.id) FILTER (WHERE h.o = 'return'), ARRAY[]::uuid[])
-      INTO v_out_ids, v_out, v_go
+           COALESCE(array_agg(h.id ORDER BY h.id) FILTER (WHERE h.o = 'return'), ARRAY[]::uuid[]),
+           array_agg(h.n ORDER BY h.id), array_agg(h.named ORDER BY h.id)
+      INTO v_out_ids, v_out, v_go, v_out_since, v_out_named
       FROM whole h;
 
     IF cardinality(v_go) > 0 THEN
@@ -580,19 +624,25 @@ BEGIN
                       WHERE b.workflow_id = w.id AND NOT b.reporter_owned)
                   + (SELECT count(*) FROM public.workflow_outcome_reports r
                       WHERE r.workflow_id = w.id AND NOT r.reporter_owned)
-                    ELSE 0 END
-          FROM unnest(v_out_ids, v_out) AS u(id, o)
+                    ELSE 0 END,
+               CASE WHEN u.o = 'refused_records_since' THEN u.n ELSE 0 END,
+               CASE WHEN u.o = 'refused_records_since' THEN ARRAY(
+                    SELECT x::uuid FROM jsonb_array_elements_text(u.named) x ORDER BY 1)
+                    ELSE ARRAY[]::uuid[] END
+          FROM unnest(v_out_ids, v_out, v_out_since, v_out_named) AS u(id, o, n, named)
           JOIN public.workflows w ON w.id = u.id
         UNION ALL
-        SELECT i.id, NULL::text, NULL::integer, 'not_found', ARRAY[]::uuid[], 0::bigint
+        SELECT i.id, NULL::text, NULL::integer, 'not_found', ARRAY[]::uuid[], 0::bigint,
+               0::bigint, ARRAY[]::uuid[]
           FROM unnest(v_ids) AS i(id) WHERE NOT i.id = ANY(v_rows)
          ORDER BY 2, 3, 1;
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_return_workflow_rows(uuid[], text) FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_return_workflow_rows(uuid[], text) IS
     'Migration 487: takes back the caller''s own epigraph_share_workflow_rows, whole lineages, '
-    'inside share_settings.undo_window (or when no reader loses them) and while nobody outside '
-    'the home group has built on the plan; one workflow.returned_from_team audit row.';
+    'inside share_settings.undo_window (or when no reader loses them), while nobody outside the '
+    'home group has built on the plan and it has no run record or outcome report the share did '
+    'not list; one workflow.returned_from_team audit row.';
 
 -- ===================================================================
 -- 4. THE AUDIT ROWS ARE THE DEFINERS' (396 section 2's rule)

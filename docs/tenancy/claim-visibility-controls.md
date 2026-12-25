@@ -645,8 +645,11 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
   refused until the atom is shared too (by `claim_ids`).
 * **The undo** is the answer's `undo`: `narrow_claims {to: "private", claim_ids, workflow_ids}`,
   by the person who shared it, inside the undo window or while no reader loses the row. It is
-  refused once somebody outside the home group has built on the workflow: a generation, a step, an
-  outcome report, another link.
+  refused once somebody outside the home group has built on the workflow: a generation, a step or
+  another link. It is also refused (`refused_records_since`) once the workflow has a run record or
+  an outcome report that the share's audit row does not list, whoever filed it, the sharer
+  included: `records_since` counts them and `records_since_ids` names the ones the caller reads. A
+  share whose audit row has no such list is refused as `refused_records_unknown`.
 * `publicize_claims` moves no row.
 
 The rows are locked before the claims, as `add_step`, `evolve_step` and `delete_step` lock them, so
