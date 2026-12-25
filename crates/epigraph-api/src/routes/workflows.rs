@@ -3111,7 +3111,7 @@ async fn ingest_goal_match(
     request_body = serde_json::Value,
     responses(
         (status = 200, body = serde_json::Value),
-        (status = 400, description = "EmptyGeneration: a step-less generation > 0 or a claim-less plan; GenerationZeroNamesParent: generation 0 with a parent_canonical_name (generation 0 links no parent); InvalidContent: blank thesis, phase, step or operation content; ConfidenceOutOfRange: a step confidence outside 0.0-1.0; or a source.authors[].agent_id: the shared AuthorEntry schema lists it for document ingest, but workflow authors are resolved by name only and an agent_id is refused"),
+        (status = 400, description = "EmptyGeneration: a step-less generation > 0 or a claim-less plan; GenerationZeroNamesParent: generation 0 with a parent_canonical_name (generation 0 links no parent); InvalidContent: blank thesis, phase, step or operation content; ConfidenceOutOfRange: a step confidence outside 0.0-1.0; RepeatedItem: two items with the same text where an edge would join them (a step or phase repeated in a row, a step with its phase's text); or a source.authors[].agent_id: the shared AuthorEntry schema lists it for document ingest, but workflow authors are resolved by name only and an agent_id is refused"),
         (status = 401, description = "no authenticated caller"),
         (status = 403, description = "the token lacks claims:write, or a declared or inherited group the caller does not write, or no principal to write as"),
         (status = 500),
@@ -3708,6 +3708,12 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
         // A step confidence outside [0.0, 1.0], refused by the pre-flight:
         // 400 naming the field (backlog f489f694).
         e @ epigraph_ingest_executor::IngestExecutorError::ConfidenceOutOfRange(_) => {
+            ApiError::BadRequest {
+                message: format!("workflow ingest: {e}"),
+            }
+        }
+        // Two items with the same text where an edge would join them.
+        e @ epigraph_ingest_executor::IngestExecutorError::RepeatedItem { .. } => {
             ApiError::BadRequest {
                 message: format!("workflow ingest: {e}"),
             }

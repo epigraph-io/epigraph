@@ -737,7 +737,8 @@ async fn inherited_generation_tenancy(
 /// claim content ([`IngestExecutorError::InvalidContent`]), then a claim
 /// confidence outside `[0.0, 1.0]`
 /// ([`IngestExecutorError::ConfidenceOutOfRange`]), then a content-less
-/// generation ([`IngestExecutorError::EmptyGeneration`]), in that order. The
+/// generation ([`IngestExecutorError::EmptyGeneration`]), then an edge from a
+/// claim to itself ([`IngestExecutorError::RepeatedItem`]), in that order. The
 /// walk runs it before any write and before its idempotency gate; an entry
 /// point that answers a request WITHOUT the walk (the goal match of
 /// `ingest_workflow` on both transports, backlog 1e56802f) runs it first, so a
@@ -745,8 +746,9 @@ async fn inherited_generation_tenancy(
 ///
 /// # Errors
 /// [`IngestExecutorError::InvalidContent`],
-/// [`IngestExecutorError::ConfidenceOutOfRange`] or
-/// [`IngestExecutorError::EmptyGeneration`].
+/// [`IngestExecutorError::ConfidenceOutOfRange`],
+/// [`IngestExecutorError::EmptyGeneration`] or
+/// [`IngestExecutorError::RepeatedItem`].
 pub fn refuse_malformed_workflow_plan(
     plan: &IngestPlan,
     extraction: &WorkflowExtraction,
@@ -817,7 +819,36 @@ pub fn refuse_malformed_workflow_plan(
             });
         }
     }
+
+    // ── 0c. Pre-flight: refuse an edge from a claim to itself ───────────
+    if let Some(edge) = plan
+        .edges
+        .iter()
+        .find(|e| e.source_id == e.target_id && e.source_type == e.target_type)
+    {
+        return Err(IngestExecutorError::RepeatedItem {
+            relationship: edge.relationship.clone(),
+            items: paths_of(plan, edge.source_id).join(" and "),
+        });
+    }
     Ok(())
+}
+
+/// The extraction paths that name claim `id`, in document order.
+fn paths_of(plan: &IngestPlan, id: Uuid) -> Vec<&str> {
+    let mut paths: Vec<&str> = plan
+        .path_index
+        .iter()
+        .filter(|(_, claim)| **claim == id)
+        .map(|(path, _)| path.as_str())
+        .collect();
+    // By the indices in the path, so `steps[2]` comes before `steps[10]`.
+    paths.sort_by_key(|path| {
+        path.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect::<Vec<usize>>()
+    });
+    paths
 }
 
 /// An author of a group plan that names no system identity.

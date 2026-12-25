@@ -167,6 +167,21 @@ pub enum IngestExecutorError {
     #[error("{0}")]
     ConfidenceOutOfRange(epigraph_core::UnitIntervalError),
 
+    /// A planned edge would join a claim to itself, which `edges` does not
+    /// store. Equal texts at the thesis, phase and step levels of one workflow
+    /// are one claim, so this is a step or phase repeated in a row, an item
+    /// with its parent's text, or a relationship between two such items.
+    /// `items` names the extraction paths of that claim. Refused rather than
+    /// skipped: a plan holds a claim once, so a skipped repeat would leave a
+    /// gap in `plan_index` and move every later step's index. Raised before
+    /// anything is written.
+    #[error(
+        "the plan's {relationship} edge would join a claim to itself: {items}. Items of one \
+         workflow with the same text are one claim: give each its own text or drop the repeat. \
+         Nothing was written"
+    )]
+    RepeatedItem { relationship: String, items: String },
+
     /// The plan would write a content-less workflow generation: it plans no
     /// claims at all (any generation), or it is a NEW generation (> 0) that
     /// plans no level-2 step claims. Raised before anything is written.
