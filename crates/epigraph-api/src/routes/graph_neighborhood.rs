@@ -2,7 +2,8 @@
 //!
 //! Compound mode (the default): nodes are compound claims (those with
 //! decomposes_to children inside the neighborhood, and members with children
-//! anywhere) plus standalone claims (no decomposes_to in either direction).
+//! anywhere) plus standalone claims (members with no decomposes_to edge, up or
+//! down, that the caller can read to a claim the caller can read).
 //! Edges are induced from atom-level relationships (mass-weighted by
 //! `forward_strength`) plus direct compound-compound edges that exist outside
 //! the decomposition hierarchy.
@@ -513,8 +514,8 @@ pub async fn claim_compound_neighborhood(
     let kept = rows.into_iter().take(budget as usize);
 
     // Determine the kind of the center: compound if it has children;
-    // standalone if no decomposes_to in either direction; else atom. Both
-    // probes count only edges the viewer can read.
+    // atom if it has only a parent; else standalone. Both probes count only
+    // edges the viewer can read to claims the viewer can read.
     let (has_children, has_parent) =
         epigraph_db::GraphViewRepository::center_decomposition(&mut *read, &viewer, claim_id)
             .await

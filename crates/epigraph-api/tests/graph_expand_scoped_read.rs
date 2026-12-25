@@ -1035,9 +1035,8 @@ async fn neighborhoods_expand_direct_edges_describe_the_graph_its_nodes_do(pool:
 }
 
 /// A readable member is served as standalone when the claim at the other end of
-/// its readable `decomposes_to` edge is not readable, so a neighbourhood with a
-/// readable member never expands to no nodes, and `direct_edges` keeps that
-/// member's edges. `child` has an unreadable parent, `parent` an unreadable
+/// its readable `decomposes_to` edge is not readable, and `direct_edges` keeps
+/// that member's edges. `child` has an unreadable parent, `parent` an unreadable
 /// child; every edge is public, so only the claim predicate can act.
 ///
 /// `mine` (its parent private to the viewer's own group) is the calibration
