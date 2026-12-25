@@ -34,6 +34,11 @@
 //! successor inherits the retired record's identities); a new identity
 //! inserts. Edges and papers have no supersession yet, so they are resolved
 //! but not imported here.
+//!
+//! Content that a RETIRED claim of the identity already had (a withdrawn
+//! record, or a source that went back to an earlier version) is refused: an
+//! import never revives a retired record, nor writes its content again under
+//! the same identity.
 
 use serde::Serialize;
 use sqlx::FromRow;
@@ -226,17 +231,21 @@ impl ExternalIdentityRepository {
     ///   ([`ClaimRepository::create_signed_reporting_conn`]) and declares the
     ///   identity.
     ///
+    /// Before either write, content that a retired claim of this identity in
+    /// the owner group already had is refused: the source went back to an
+    /// earlier version, or its record was withdrawn here.
+    ///
     /// Concurrent imports of one identity in one owner group serialize on a
     /// transaction-scoped advisory lock, so two first imports insert once.
     ///
     /// # Errors
     /// * [`DbError::InvalidData`] when `decl` is not declared, when the
     ///   identity's current record in the owner group is not a claim, when
-    ///   the identity has no current holder and the content exists only as a
-    ///   retired claim (a withdrawn or superseded record is not revived by a
-    ///   re-import), or when the claim's content already exists from the same
-    ///   agent in another owner group (the identity would be keyed where the
-    ///   caller did not ask);
+    ///   the content is that of a retired claim (one of this identity, or, for
+    ///   a new identity, any the content dedup finds: a withdrawn or superseded
+    ///   record is not revived by a re-import), or when the claim's content
+    ///   already exists from the same agent in another owner group (the
+    ///   identity would be keyed where the caller did not ask);
     /// * whatever the claim writes return (a refused write, a unique
     ///   violation from 423 when the owner group's holder is hidden from the
     ///   caller).
@@ -251,22 +260,10 @@ impl ExternalIdentityRepository {
         import: ClaimImport<'_>,
     ) -> Result<ExternalImport, DbError> {
         let TenancyDecl::Declared { owner_group_id, .. } = import.decl else {
-            return Err(DbError::InvalidData {
-                reason: "an external import declares its owner group; it is never inherited"
-                    .to_string(),
-            });
+            return Err(undeclared_scope());
         };
         let ext = import.external;
-
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended( \
-                 'epigraph.external_identity:' || $1::text || ':' || $2 || ':' || $3, 0))",
-        )
-        .bind(owner_group_id)
-        .bind(&ext.scheme)
-        .bind(&ext.id)
-        .execute(&mut *conn)
-        .await?;
+        lock_identity(&mut *conn, owner_group_id, ext).await?;
 
         let holder: Option<(String, Uuid, Option<Vec<u8>>)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path. The caller's stamped transaction; 423's row policy and claims' row security hide a holder the caller cannot read, and this read only decides the import it guards.
@@ -283,18 +280,35 @@ impl ExternalIdentityRepository {
         .await?;
 
         let entry = serde_json::Value::Array(vec![ext.to_json()]);
+        let hash = ContentHasher::hash(import.claim.content.as_bytes());
+        match &holder {
+            Some((kind, _, _)) if kind != "claim" => {
+                return Err(held_by_another_kind(ext, kind, "claim"))
+            }
+            Some((_, id, stored)) if stored.as_deref() == Some(hash.as_slice()) => {
+                return Ok(ExternalImport::Unchanged { claim_id: *id });
+            }
+            _ => {}
+        }
+        let retired: bool = sqlx::query_scalar(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, as the holder read above.
+             SELECT EXISTS (SELECT 1 FROM external_identifiers x
+                              JOIN claims c ON c.id = x.record_id
+                             WHERE x.record_kind = 'claim' AND NOT x.is_current
+                               AND x.record_group_id = $1 AND x.scheme = $2
+                               AND x.external_id = $3 AND c.content_hash = $4)"#,
+        )
+        .bind(owner_group_id)
+        .bind(&ext.scheme)
+        .bind(&ext.id)
+        .bind(hash.as_slice())
+        .fetch_one(&mut *conn)
+        .await?;
+        if retired {
+            return Err(retired_content(ext, "claim"));
+        }
         match holder {
-            Some((kind, _, _)) if kind != "claim" => Err(DbError::InvalidData {
-                reason: format!(
-                    "external identity {}:{} names a {kind} in this owner group, not a claim",
-                    ext.scheme, ext.id
-                ),
-            }),
-            Some((_, old, stored)) => {
-                let hash = ContentHasher::hash(import.claim.content.as_bytes());
-                if stored.as_deref() == Some(hash.as_slice()) {
-                    return Ok(ExternalImport::Unchanged { claim_id: old });
-                }
+            Some((_, old, _)) => {
                 let (new, old) = ClaimRepository::supersede_act_conn(
                     &mut *conn,
                     key,
@@ -405,6 +419,51 @@ impl ExternalIdentityRepository {
             });
         }
         Ok(())
+    }
+}
+
+/// Serialize imports of one identity in one owner group until the caller's
+/// transaction ends.
+async fn lock_identity(
+    conn: &mut sqlx::PgConnection,
+    owner_group_id: Uuid,
+    ext: &ExternalRef,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended( \
+             'epigraph.external_identity:' || $1::text || ':' || $2 || ':' || $3, 0))",
+    )
+    .bind(owner_group_id)
+    .bind(&ext.scheme)
+    .bind(&ext.id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+fn undeclared_scope() -> DbError {
+    DbError::InvalidData {
+        reason: "an external import declares its owner group; it is never inherited".to_string(),
+    }
+}
+
+fn held_by_another_kind(ext: &ExternalRef, held: &str, wanted: &str) -> DbError {
+    DbError::InvalidData {
+        reason: format!(
+            "external identity {}:{} names a record of kind {held} in this owner group, not \
+             {wanted}",
+            ext.scheme, ext.id
+        ),
+    }
+}
+
+fn retired_content(ext: &ExternalRef, kind: &str) -> DbError {
+    DbError::InvalidData {
+        reason: format!(
+            "the content stated for {}:{} is that of a retired {kind} of this identity, and an \
+             import does not bring a retired record back; nothing was written",
+            ext.scheme, ext.id
+        ),
     }
 }
 
