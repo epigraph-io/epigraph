@@ -19,7 +19,9 @@
 //!   the first-party cookie and 303s to `return_to`; popup mode renders a page
 //!   that hands a single-use code to the opening iframe (`static/embed.js`).
 //! - `POST /auth/redeem` (Origin-checked) swaps that code for the
-//!   `SameSite=None; Partitioned` cookie the iframe can hold.
+//!   `SameSite=None; Partitioned` cookie the iframe can hold, and ends the
+//!   session the iframe presented, if that was another one. The popup's
+//!   callback ends none: the cookie it sees may be in use in another tab.
 //! - `POST /auth/logout` (Origin-checked) ends the session, revokes its tokens
 //!   upstream (`end.rs`) and clears both cookies.
 //! - `GET /auth/step-up?return_to=` (the ruling form, operator ruling
@@ -615,6 +617,13 @@ async fn redeem(
             "This sign-in code has expired or was already used. Sign in again.".into(),
         ));
     };
+
+    // As at a page-mode sign-in, the session this cookie replaces ends, and is
+    // revoked in the background.
+    let replaced = read_session_cookie(&state.config, &headers);
+    if let Some(old) = replaced.filter(|id| *id != handoff.session_id) {
+        end_session(&state, &old);
+    }
 
     let mut resp = StatusCode::NO_CONTENT.into_response();
     let h = resp.headers_mut();
