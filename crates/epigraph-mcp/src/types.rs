@@ -3074,6 +3074,12 @@ pub struct DsEvidenceResponse {
     /// True iff `write_outcome` is `unchanged`: an identical resubmission is
     /// stored once, not combined again.
     pub deduplicated: bool,
+    /// The BBA a `replaced` write overwrote, as it was stored before
+    /// (`epigraph_service::claim_bbas::replaced_bba`; backlog 5d0f3d49).
+    /// Omitted for any other outcome, and when the caller may not read that
+    /// BBA (no `claims:read` scope, or a source of it is not readable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_bba: Option<epigraph_service::claim_bbas::StoredBba>,
     /// Human-readable notes about inputs that were ACCEPTED but do not do what
     /// their name suggests (e.g. a non-default `combination_method` or any
     /// `gamma`, neither of which changes the returned belief). Omitted when

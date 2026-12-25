@@ -1204,6 +1204,18 @@ write and recomputable, and truth_value is never moved by a non-owner.
 
 ## submit_ds_evidence
 
+**The replaced BBA.** `list_claim_bbas` (HTTP: `GET /api/v1/claims/:id/bbas`)
+lists the BBAs you may read on a claim and frame with the key each one holds,
+so read it before you choose a `perspective_id`. When `write_outcome` is
+`replaced`, `replaced_bba` is the BBA this call overwrote, as it was stored:
+key, masses, combination_method, evidence_type, locality_tag and the rest of
+the row `list_claim_bbas` shows. Its `mass_function_id` is the row's id, which
+now holds the new BBA. The field is omitted for any other outcome, and when
+you may not read that BBA: over HTTP your token needs `claims:read`, and you
+must be able to read every source the BBA was derived from. The masses are the
+stored ones: where the writer applied a reliability discount, it is already in
+them.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.

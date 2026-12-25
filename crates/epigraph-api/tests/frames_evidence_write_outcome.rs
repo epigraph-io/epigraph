@@ -294,6 +294,82 @@ async fn each_rest_write_reports_whether_it_inserted_deduplicated_or_replaced(
     );
 }
 
+/// A `replaced` answer carries the BBA it overwrote as it was stored, and only
+/// to a caller that may read it (backlog 5d0f3d49): the token needs
+/// `claims:read`, the scope of `GET /claims/:id/bbas`, beside the write scope
+/// it submitted with, and every source of that BBA must be readable. The write
+/// itself is the same either way.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_replaced_answer_returns_the_prior_bba_to_a_caller_that_may_read_it(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let seed = pool_opts
+        .clone()
+        .connect_with(conn_opts.clone())
+        .await
+        .expect("seed pool");
+    let (a, group_a) = fixture::seed_agent_with_group(&seed, "5d0f3d49-a").await;
+    let (_, group_b) = fixture::seed_agent_with_group(&seed, "5d0f3d49-b").await;
+    let w = world(pool_opts, conn_opts, a, group_a).await;
+    let reads = common::mint_token_with_agent(&["claims:read", "claims:write"], a);
+    let writes = common::mint_token_with_agent(&["claims:write"], a);
+    let body = |m: f64| {
+        serde_json::json!({
+            "claim_id": w.claim, "reliability": 0.8, "evidence_type": "statistical",
+            "masses": {"0": m, "0,1": 1.0 - m},
+        })
+    };
+
+    let first = post(&w, &reads, body(0.7)).await;
+    assert!(first.get("replaced_bba").is_none(), "inserted: {first}");
+    let again = post(&w, &reads, body(0.7)).await;
+    assert!(again.get("replaced_bba").is_none(), "unchanged: {again}");
+
+    let before = stored(&w.pool, &first["mass_function_id"]).await;
+    let replaced = post(&w, &reads, body(0.4)).await;
+    assert_eq!(replaced["write_outcome"], "replaced", "{replaced}");
+    let prior = &replaced["replaced_bba"];
+    assert_eq!(prior["masses"], before.0, "the overwritten masses");
+    assert_eq!(prior["evidence_type"], "statistical", "{prior}");
+    assert_eq!(prior["mass_function_id"], first["mass_function_id"]);
+    assert_eq!(prior["source_agent_id"], serde_json::json!(a));
+    assert_eq!(prior["perspective_id"], Value::Null);
+    assert_ne!(
+        stored(&w.pool, &first["mass_function_id"]).await.0,
+        before.0,
+        "CALIBRATION: the write did overwrite them"
+    );
+
+    let blind = post(&w, &writes, body(0.5)).await;
+    assert_eq!(blind["write_outcome"], "replaced", "{blind}");
+    assert!(
+        blind.get("replaced_bba").is_none(),
+        "no claims:read, no masses: {blind}"
+    );
+
+    // The stored BBA now cites evidence of a group the caller is not in.
+    let hidden = fixture::seed_evidence(&w.pool, w.claim, "document").await;
+    sqlx::query("UPDATE evidence SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(hidden)
+        .bind(group_b)
+        .execute(&w.pool)
+        .await
+        .expect("narrow the evidence");
+    sqlx::query("UPDATE mass_functions SET evidence_id = $2 WHERE id = $1::uuid")
+        .bind(first["mass_function_id"].as_str().unwrap())
+        .bind(hidden)
+        .execute(&w.pool)
+        .await
+        .expect("cite it");
+    let unreadable = post(&w, &reads, body(0.6)).await;
+    assert_eq!(unreadable["write_outcome"], "replaced", "{unreadable}");
+    assert!(
+        unreadable.get("replaced_bba").is_none(),
+        "a source is not readable: {unreadable}"
+    );
+}
+
 async fn beta(pool: &PgPool, claim: Uuid) -> (f64, f64) {
     sqlx::query_as("SELECT beta_alpha, beta_beta FROM claims WHERE id = $1")
         .bind(claim)

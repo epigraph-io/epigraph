@@ -611,6 +611,16 @@ pub async fn submit_ds_evidence(
             epigraph_engine::ds_divergence::replaced_increments(row, &frame, prior_index),
         ),
     };
+    // The BBA about to be overwritten, if this caller may read it: taken now,
+    // because the upsert below reuses its row (backlog 5d0f3d49).
+    let replaced_bba = match prior_for(&rows, Some(agent_id), perspective_id) {
+        Some(prior) if write_outcome == BbaWriteOutcome::Replaced => {
+            epigraph_service::claim_bbas::replaced_bba(&mut tx, viewer, auth, prior)
+                .await
+                .map_err(internal_error)?
+        }
+        _ => None,
+    };
     match write_outcome {
         BbaWriteOutcome::Unchanged => warnings.push(
             "this BBA is identical to the one this agent already stored for this claim, frame \
@@ -915,6 +925,7 @@ pub async fn submit_ds_evidence(
         method_used: method_name,
         write_outcome: write_outcome.as_str().to_string(),
         deduplicated: write_outcome.deduplicated(),
+        replaced_bba,
         warnings,
         unknown_keys,
         unknown_locality_tag,

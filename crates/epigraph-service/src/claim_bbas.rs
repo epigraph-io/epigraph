@@ -6,7 +6,8 @@
 //! A BBA is stored on the key (claim, frame, source agent, perspective, slot),
 //! and a write to a key that already holds one overwrites it in place. This
 //! listing gives the keys and masses the caller may read, so an agent can pick
-//! a free `perspective_id` before it submits.
+//! a free `perspective_id` before it submits; [`replaced_bba`] gives the BBA a
+//! submission overwrote, for its answer.
 //!
 //! # What is listed
 //!
@@ -26,6 +27,7 @@
 //! viewer filter, so a cursor only ever names a row that was served.
 
 use chrono::{DateTime, Utc};
+use epigraph_auth::AuthContext;
 use epigraph_core::ClaimId;
 use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::visibility::Viewer;
@@ -199,4 +201,30 @@ fn page_of(
         items: rows.iter().map(StoredBba::from).collect(),
         next_cursor,
     }
+}
+
+/// `prior`, the BBA a submission is about to overwrite, as its answer may show
+/// it: `None` unless the caller may read it. That takes the scope the listing
+/// requires (`claims:read`; submitting needs only a write scope) and every
+/// source the BBA was derived from. `auth` is `None` only for the MCP server's
+/// own stdio session, which carries no token.
+///
+/// Call it BEFORE the store, on the write's transaction: the upsert overwrites
+/// the row under the same id, so afterwards neither the masses nor the sources
+/// of the replaced BBA can be read. The result is a record of what was
+/// overwritten; its `mass_function_id` now names the new BBA.
+///
+/// # Errors
+/// [`epigraph_db::DbError`] when the source read fails.
+pub async fn replaced_bba(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    auth: Option<&AuthContext>,
+    prior: &MassFunctionRow,
+) -> Result<Option<StoredBba>, epigraph_db::DbError> {
+    if auth.is_some_and(|a| !a.has_scope("claims:read")) {
+        return Ok(None);
+    }
+    let readable = retain_for_viewer(conn, viewer, vec![prior.clone()]).await?;
+    Ok(readable.first().map(StoredBba::from))
 }
