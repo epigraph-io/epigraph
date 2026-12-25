@@ -88,9 +88,11 @@ pub enum UnresolvedReason {
     MissingParent,
     /// A step under more than one phase.
     SeveralParents,
-    /// `phase_follows` does not give the phases exactly one order.
+    /// `phase_follows` does not give the phases exactly one order (a phase
+    /// that follows itself included).
     PhaseOrderNotUnique,
-    /// `step_follows` does not give the steps of a phase exactly one order.
+    /// `step_follows` does not give the steps of a phase exactly one order (a
+    /// step that follows itself, one repeated in a row, included).
     StepOrderNotUnique,
     /// A `step_follows` pair runs from a later phase to an earlier one.
     StepOrderContradictsPhases,
@@ -263,9 +265,6 @@ fn resolve(
         let (Some(from), Some(to)) = (levels.get(&e.source), levels.get(&e.target)) else {
             continue; // not between two members
         };
-        if e.source == e.target {
-            continue; // a text repeated in a row is one claim
-        }
         match (e.kind, *from, *to) {
             (StructureKind::DecomposesTo, from, to) if to == from + 1 => {
                 parents.entry(e.target).or_default().insert(e.source);

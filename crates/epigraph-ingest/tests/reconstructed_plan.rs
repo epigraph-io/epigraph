@@ -252,6 +252,23 @@ fn an_order_the_edges_do_not_fix_is_reported_and_nothing_is_listed() {
             with(&[pair(S1, P1, D)]),
             R::LevelMismatch,
         ),
+        (
+            "a step after a phase",
+            with(&[pair(P1, S1, S)]),
+            R::LevelMismatch,
+        ),
+        // The edges table refuses a row from a claim to itself, so these two
+        // hold the module's rule, not a stored plan's.
+        (
+            "a step repeated in a row",
+            with(&[pair(S2, S2, S)]),
+            R::StepOrderNotUnique,
+        ),
+        (
+            "a phase repeated in a row",
+            with(&[pair(P2, P2, P)]),
+            R::PhaseOrderNotUnique,
+        ),
     ];
     for (name, structure, want) in cases {
         let r = read(edges(), structure);
