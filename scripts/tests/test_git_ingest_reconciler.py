@@ -20,6 +20,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.endpoint, "http://127.0.0.1:8080")  # default
         self.assertGreater(cfg.window_minutes, 0)
 
+    def test_the_default_state_dir_is_the_one_the_template_and_readme_use(self):
+        template = gir.load_config(str(REPO / "scripts/git_ingest_reconciler.config.example.toml"))
+        self.assertEqual(gir.load_config_str("").state_dir, template.state_dir)
+        readme = (REPO / "scripts/README.md").read_text()
+        self.assertIn(f"--config {gir.DEFAULT_STATE_DIR}/config.toml", readme)
+
 class RangeTests(unittest.TestCase):
     def _git(self, d, *a): subprocess.run(["git","-C",d,*a], check=True, capture_output=True)
     def test_merge_commit_two_parents(self):

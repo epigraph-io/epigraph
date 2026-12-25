@@ -25,6 +25,7 @@
 //! | Verification: bullets| Evidence (Digital) |
 //! | Author email         | Agent              |
 //! | Commit hash          | Content hash       |
+//! | `Refs:` line         | `cites` edge from the commit's claim to each claim it names |
 
 use async_trait::async_trait;
 use epigraph_cli::text::prefix_on_char_boundary;
@@ -464,7 +465,8 @@ struct ParsedCommit {
     parent_hashes: Vec<String>,
     files_changed: Vec<String>,
     /// The message's trailer block (`Key: value` lines), e.g.
-    /// `Epigraph-Orchestrator-Id: <uuid>`; never part of a section.
+    /// `Epigraph-Orchestrator-Id: <uuid>`; never part of a section. Also every
+    /// `Refs:` line outside that block ([`commit_trailers`]).
     trailers: Vec<String>,
 }
 
@@ -868,6 +870,26 @@ fn split_trailers(message: &str) -> (String, Vec<String>) {
     (body, trailers)
 }
 
+/// The value of a `Refs:` line, the key in any case and at the start of the
+/// line, as the commit lint reads one (`REFS_RE` in commit-message-lint.py).
+fn refs_value(line: &str) -> Option<&str> {
+    let (key, value) = line.split_once(':')?;
+    key.eq_ignore_ascii_case("Refs").then_some(value)
+}
+
+/// The trailer block of `message`, and after it the `Refs:` lines that stand
+/// elsewhere in the message: most commits put theirs in a paragraph of its own
+/// above the block, and the commit lint accepts it anywhere.
+fn commit_trailers(message: &str) -> Vec<String> {
+    let (body, mut trailers) = split_trailers(message);
+    trailers.extend(
+        body.lines()
+            .filter(|l| refs_value(l).is_some())
+            .map(|l| l.trim_end().to_string()),
+    );
+    trailers
+}
+
 /// Strip a list marker (`- `, `* `, `+ `, `1. `, `1) `) from a trimmed line.
 /// Returns `None` when the line does not start a list item.
 fn strip_bullet(trimmed: &str) -> Option<&str> {
@@ -1088,7 +1110,7 @@ fn parse_git_log_output(output: &str) -> Result<Vec<ParsedCommit>, String> {
 
         let (commit_type, scope, claim_text, evidence, reasoning, verification) =
             parse_commit_message(message);
-        let (_, trailers) = split_trailers(message);
+        let trailers = commit_trailers(message);
 
         commits.push(ParsedCommit {
             hash,
@@ -2448,6 +2470,118 @@ async fn link_resolutions(
     Ok(linked)
 }
 
+// =============================================================================
+// REFS LINKING
+// =============================================================================
+
+/// The claim ids that the `Refs:` lines among `trailers` name, lower-cased and
+/// without repeats: a UUID, or its first 8 hex digits. The other forms the
+/// protocol allows (a numbered ruling, an issue or pull request number) and any
+/// other word ("backlog", "and") name no claim id and are left out.
+fn refs_claim_ids(trailers: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for word in trailers
+        .iter()
+        .filter_map(|line| refs_value(line))
+        .flat_map(|v| v.split(|c: char| c.is_whitespace() || c == ',' || c == ';'))
+        .filter(|w| !w.contains('#'))
+        .flat_map(|w| w.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
+    {
+        let short = word.len() == 8 && word.chars().all(|c| c.is_ascii_hexdigit());
+        let full = word.len() == 36 && word.parse::<Uuid>().is_ok();
+        let id = word.to_ascii_lowercase();
+        if (short || full) && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// The one claim that `id` ([`refs_claim_ids`]) names among those the caller
+/// may read. `None` when there is none, or when a short id fits more than one:
+/// the server gives a claim the caller cannot read the answer it gives an id
+/// that does not exist, and so does this.
+///
+/// # Errors
+/// The question was not answered (network, or a status that is no answer).
+async fn resolve_ref(
+    client: &reqwest::Client,
+    endpoint: &str,
+    id: &str,
+) -> Result<Option<Uuid>, String> {
+    if let Ok(uuid) = id.parse::<Uuid>() {
+        return Ok(claim_exists(client, endpoint, uuid).await?.then_some(uuid));
+    }
+    let resp = client
+        .get(format!("{endpoint}/api/v1/resolve/prefix"))
+        .query(&[("prefix", id), ("kind", "claim"), ("limit", "2")])
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("look up id {id}: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!(
+            "look up id {id}: {status}: {}",
+            resp.text().await.unwrap_or_default()
+        ));
+    }
+    let answer: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("decode the answer for id {id}: {e}"))?;
+    let matches = answer["matches"]
+        .as_array()
+        .ok_or_else(|| format!("look up id {id}: no `matches` list in the answer"))?;
+    match matches.as_slice() {
+        [one] => one["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .map(Some)
+            .ok_or_else(|| format!("look up id {id}: a match without an id")),
+        _ => Ok(None),
+    }
+}
+
+/// Create `commit --cites--> claim` for every claim the commit's `Refs:` lines
+/// name, datestamped at commit time, and return how many there are. `cites` is
+/// belief-neutral, and says no more than the line does: only a resolving word
+/// makes a `RESOLVED_BY` edge ([`extract_references`]). An id that names no
+/// claim the caller may read is reported on stderr and is not an error.
+///
+/// # Errors
+/// A lookup or an edge failed. Both are safe to repeat.
+async fn link_refs(
+    client: &reqwest::Client,
+    endpoint: &str,
+    commit: &ParsedCommit,
+    commit_claim_id: Uuid,
+) -> Result<usize, String> {
+    let mut linked = 0;
+    for id in refs_claim_ids(&commit.trailers) {
+        let Some(target) = resolve_ref(client, endpoint, &id).await? else {
+            eprintln!(
+                "{}: Refs {id}: names no single claim this caller can read; not linked",
+                prefix_on_char_boundary(&commit.hash, 12)
+            );
+            continue;
+        };
+        if target != commit_claim_id {
+            link_edge(
+                client,
+                endpoint,
+                commit_claim_id,
+                target,
+                "cites",
+                Some(&commit.date),
+            )
+            .await?;
+            linked += 1;
+        }
+    }
+    Ok(linked)
+}
+
 /// Resolve semantic edges from enrichment data and submit them as API edges.
 ///
 /// For each commit's enrichment, maps `target_hash` → `claim_id` via the
@@ -2609,6 +2743,16 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             commits.len(),
             refs
         );
+        for c in &commits {
+            let ids = refs_claim_ids(&c.trailers);
+            if !ids.is_empty() {
+                println!(
+                    "[dry-run] {} cites {}",
+                    prefix_on_char_boundary(&c.hash, 12),
+                    ids.join(", ")
+                );
+            }
+        }
         return Ok(());
     }
 
@@ -2695,6 +2839,7 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
 
     // 4) Commit children, attributed to their (stable) git-author agents.
     let mut author_cache = std::collections::HashMap::new();
+    let mut commit_ids = Vec::with_capacity(commits.len());
     for commit in &commits {
         let (signer, author_id) = resolve_author_agent(
             &client,
@@ -2725,13 +2870,21 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             Some(&commit.date),
         )
         .await?;
+        commit_ids.push(commit_id);
     }
 
     // 5) Resolution links (PR-level): create the RESOLVED_BY edges for the
     //    references gathered above (UUID refs + PR-number citations).
     let linked = link_resolutions(&client, &args.endpoint, pr_id, &refs, &meta.merged_at).await?;
+
+    // 6) Refs links (commit-level): each commit cites the claims its `Refs:`
+    //    lines name. Last, so that a failure here leaves the rest written.
+    let mut cited = 0;
+    for (commit, id) in commits.iter().zip(commit_ids) {
+        cited += link_refs(&client, &args.endpoint, commit, id).await?;
+    }
     println!(
-        "PR #{}: repo={repo_id} pr={pr_id} commits={} resolved_links={linked}",
+        "PR #{}: repo={repo_id} pr={pr_id} commits={} resolved_links={linked} refs_links={cited}",
         meta.number,
         commits.len()
     );
@@ -2989,6 +3142,10 @@ async fn main() {
                 packet.claim.initial_truth.unwrap_or(0.0),
             );
             println!("  Files changed: {}", commit.files_changed.len());
+            let refs = refs_claim_ids(&commit.trailers);
+            if !refs.is_empty() {
+                println!("  Cites: {}", refs.join(", "));
+            }
 
             // Show detected relationships
             if let Some(challenged) = tracker.find_challenged_feat(commit) {
@@ -3043,6 +3200,10 @@ async fn main() {
     )
     .await;
 
+    // `cites` edges of the commits' `Refs:` lines.
+    let mut refs_linked = 0;
+    let mut refs_failed = 0;
+
     // Provenance the run could not record: the claims are stored all the same.
     let mut provenance_failed = 0;
     if let Some(ref id) = activity_id {
@@ -3073,6 +3234,14 @@ async fn main() {
                 );
                 tracker.record(commit, result.claim_id);
                 submitted += 1;
+
+                match link_refs(&client, &args.endpoint, commit, result.claim_id).await {
+                    Ok(n) => refs_linked += n,
+                    Err(e) => {
+                        eprintln!("{progress} Refs not linked: {e}");
+                        refs_failed += 1;
+                    }
+                }
 
                 // Create edge: Activity --generated--> Claim
                 if let Some(act_id) = activity_id {
@@ -3110,6 +3279,10 @@ async fn main() {
         "\nClaim ingestion: {submitted} submitted, {skipped} skipped, {failed} failed, {} total",
         packets.len()
     );
+
+    if refs_linked > 0 || refs_failed > 0 {
+        println!("Refs links: {refs_linked} linked, {refs_failed} commit(s) failed");
+    }
 
     // Submit semantic edges discovered by enrichment
     let total_edges = count_semantic_edges(&enrichments);
@@ -3149,7 +3322,7 @@ async fn main() {
     }
     println!("\nIngestion complete.");
 
-    if failed > 0 || provenance_failed > 0 {
+    if failed > 0 || refs_failed > 0 || provenance_failed > 0 {
         std::process::exit(1);
     }
 }

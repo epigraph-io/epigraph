@@ -3542,3 +3542,53 @@ fn only_an_unavailable_server_counts_as_a_transient_key_lookup_failure() {
         );
     }
 }
+
+// -------------------------------------------------------------------------
+// Refs lines (backlog 010b9007)
+// -------------------------------------------------------------------------
+
+#[test]
+fn a_refs_line_names_claims_by_uuid_or_by_its_first_eight_digits() {
+    let ids = |line: &str| refs_claim_ids(&[line.to_string()]);
+    assert_eq!(ids("Refs: 0a1b2c3d"), ["0a1b2c3d"]);
+    assert_eq!(ids("refs: backlog 0A1B2C3D."), ["0a1b2c3d"]);
+    assert_eq!(ids(&format!("Refs: {U1}, {U2}")), [U1, U2]);
+    assert_eq!(
+        ids("Refs: 0a1b2c3d 1a1b2c3d; `2a1b2c3d` and 0A1B2C3D"),
+        ["0a1b2c3d", "1a1b2c3d", "2a1b2c3d"]
+    );
+    // The other references the protocol allows, and near misses, name no claim.
+    for none in [
+        "Refs: #12",
+        "Refs: PR 1534, owner/repo#12, deadbeef/repo#12",
+        "Refs: ruling R-25",
+        "Refs: 0a1b2c3",
+        "Refs: 0a1b2c3d4",
+        "Refs: 0a1b2c3d-1111",
+        "Refs: 0a1b2c3g",
+        "Co-Authored-By: 0a1b2c3d <a@example.com>",
+    ] {
+        assert!(ids(none).is_empty(), "{none}");
+    }
+}
+
+#[test]
+fn a_refs_line_is_read_wherever_the_commit_lint_accepts_it() {
+    let refs = |message: &str| refs_claim_ids(&commit_trailers(message));
+    let body = "fix(x): y\n\n**Verification:**\n- ran it\n\n";
+    for tail in [
+        "Refs: 0a1b2c3d\nCo-Authored-By: T <t@example.com>",
+        "Refs: 0a1b2c3d\n\nCo-Authored-By: T <t@example.com>",
+        "Unverified: the rest\nRefs: 0a1b2c3d\n\nCo-Authored-By: T <t@example.com>",
+        "Refs: 0a1b2c3d",
+    ] {
+        assert_eq!(refs(&format!("{body}{tail}")), ["0a1b2c3d"], "{tail}");
+    }
+    // Prose that only mentions one is not a `Refs:` line.
+    assert!(refs(&format!("{body}see Refs: 0a1b2c3d\n\nT-By: x")).is_empty());
+    // Reading them leaves the block itself as it was.
+    assert_eq!(
+        commit_trailers("fix(x): y\n\nRefs: 0a1b2c3d\n\nA-B: c\nD-E: f"),
+        ["A-B: c", "D-E: f", "Refs: 0a1b2c3d"]
+    );
+}

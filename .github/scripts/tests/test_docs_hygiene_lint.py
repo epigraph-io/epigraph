@@ -1,5 +1,6 @@
 """Tests for .github/scripts/docs-hygiene-lint.py: home paths, private-memory
-citations and private-repository file citations in the published tree.
+citations, private-repository file citations and private host directories in the
+published tree.
 
 Run from the repository root (the `plan` job does):
 
@@ -91,6 +92,15 @@ class ScanText(unittest.TestCase):
         # A `~/` path that names nothing private, and a host-side env var, pass.
         self.assertEqual(classes("docs/a.md", "install to `~/.cargo/bin/`"), [])
         self.assertEqual(classes("src/a.rs", "// epiclaw-host exports `EPIGRAPH_OAUTH_TOKEN_URL`"), [])
+
+    def test_private_host_directory_is_d4(self):
+        for path in ("/etc/epiclaw/x.env", "/var/lib/epiclaw/data/x.db", "/var/log/epiclaw.log",
+                     "/opt/epiclaw-host/bin"):
+            self.assertEqual(classes("docs/a.md", "read `" + path + "`"), ["D4"], path)
+            self.assertEqual(classes("scripts/a.py", 'DIR = "' + path + '"'), ["D4"], path)
+        # This repository's own directories, and the bare product name, pass.
+        for ok in ("/etc/epigraph/x.env", "/var/lib/epigraph-git-ingest", "'source', 'epiclaw'"):
+            self.assertEqual(classes("docs/a.md", ok), [], ok)
 
 
 class Scan(unittest.TestCase):
