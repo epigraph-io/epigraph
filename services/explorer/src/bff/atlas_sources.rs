@@ -17,7 +17,8 @@
 //! - `map` is a key of the page's map list, as in `bff::atlas_timeline`: the
 //!   counts are then of the claims that map draws in the theme, which it needs.
 //! - An agent lists the people it filed the claims for, as the API names them;
-//!   without that look-up the entry has no `people`.
+//!   without that look-up the entry has no `people`, and when it ran out of
+//!   time the body says `people_unavailable`.
 //! - Counts are the API's per-viewer counts, never summed: there is no total.
 //! - An API that predates the overview route is a 503 with
 //!   [`SOURCES_UNSUPPORTED`]; the API timing a corpus-wide page out is a 503
@@ -134,6 +135,9 @@ struct SourcesBody {
     sources: Vec<SourceOut>,
     /// Pass back as `after` for the next page; `null` on the last.
     next: Option<String>,
+    /// The API could not look the agents' people up in time; absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    people_unavailable: bool,
 }
 
 /// `kind`: one of [`SOURCE_KINDS`], lower-cased; blank is absent.
@@ -309,6 +313,7 @@ async fn sources(
         next: body
             .next_cursor
             .filter(|c| opaque_cursor(Some(c), "after").ok().flatten().is_some()),
+        people_unavailable: body.people_unavailable,
     })
 }
 

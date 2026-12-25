@@ -609,3 +609,12 @@ test('Sources names the people behind an agent’s claims', async () => {
   assert.match(more.text(), /Unnamed person and perhaps others/);
   assert.doesNotMatch((await open('#xc-' + simple(1))).text(), /Filed for/);
 });
+
+test('Sources says when the people could not be looked up, and still lists the sources', async () => {
+  const late = /Some of the people these agents filed for could not be looked up in time\./;
+  const answer = (extra) => (u) => (u.pathname === '/b/sources' ? { sources: [{ kind: 'agent', id: AGENT, name: 'An agent', claim_count: 2 }], next: null, ...extra } : undefined);
+  const page = await open('#xc-' + simple(1), { answer: answer({ people_unavailable: true }) });
+  assert.match(page.text(), late);
+  assert.match(page.text(), /An agent/);
+  assert.doesNotMatch((await open('#xc-' + simple(1), { answer: answer({}) })).text(), late);
+});
