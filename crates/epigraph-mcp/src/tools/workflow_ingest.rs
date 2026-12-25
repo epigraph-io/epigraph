@@ -1073,8 +1073,11 @@ async fn ingest_goal_match(
         viewer,
         auth,
         declared,
-        canonical_name,
-        &qvec,
+        epigraph_ingest_executor::WorkflowGoalQuery {
+            canonical_name,
+            goal: &extraction.source.goal,
+            qvec: &qvec,
+        },
         "workflow_ingest",
     )
     .await?;

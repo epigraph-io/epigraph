@@ -150,10 +150,11 @@ pub struct StoreWorkflowRequest {
     /// Mint a new generation-0 lineage even when an existing hierarchical
     /// workflow has a near-identical goal (default false). Without it, a goal
     /// whose embedding is at least 0.90 cosine-similar to a live workflow's
-    /// goal under a DIFFERENT canonical_name, in exactly the tenancy this
-    /// store would use, stores nothing and answers with the head of that
-    /// workflow's lineage, `matched_existing: true`, its `similarity` and a
-    /// `hint` (backlog 51d599a9; the rule MCP `store_workflow` applies).
+    /// goal, with the same dates, numbers, versions and ids, under a DIFFERENT
+    /// canonical_name, in exactly the tenancy this store would use, stores
+    /// nothing and answers with the head of that workflow's lineage,
+    /// `matched_existing: true`, its `similarity` and a `hint` (backlog
+    /// 51d599a9; the rule MCP `store_workflow` applies).
     #[serde(default)]
     pub force_new: Option<bool>,
 }
@@ -557,8 +558,11 @@ pub async fn store_workflow(
                 &viewer,
                 caller,
                 declared,
-                &canonical_name,
-                qvec,
+                epigraph_ingest_executor::WorkflowGoalQuery {
+                    canonical_name: &canonical_name,
+                    goal: &request.goal,
+                    qvec,
+                },
             )
             .await;
             // Read-only: roll back whatever the read left.
@@ -2987,11 +2991,11 @@ pub async fn record_behavioral_execution(
 ///   workflow has a near-identical goal (default `false`). Without it, an
 ///   ingest that would start a new lineage (no `parent_canonical_name`, and a
 ///   `canonical_name` that names no workflow yet) whose goal embedding is at
-///   least 0.90 cosine-similar to a live workflow's goal under a DIFFERENT
-///   canonical_name, in exactly the tenancy this ingest would use, stores
-///   nothing and answers with the head of that workflow's lineage,
-///   `matched_existing: true`, its `similarity` and a `hint` (backlog
-///   1e56802f; the rule `POST /api/v1/workflows` and MCP `store_workflow` /
+///   least 0.90 cosine-similar to a live workflow's goal, with the same
+///   dates, numbers, versions and ids, under a DIFFERENT canonical_name, in
+///   exactly the tenancy this ingest would use, stores nothing and answers
+///   with the head of that workflow's lineage, `matched_existing: true`, its
+///   `similarity` and a `hint` (backlog 1e56802f; the rule `POST /api/v1/workflows` and MCP `store_workflow` /
 ///   `ingest_workflow` apply).
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
@@ -3085,8 +3089,11 @@ async fn ingest_goal_match(
         viewer,
         caller,
         declared,
-        canonical_name,
-        &qvec,
+        epigraph_ingest_executor::WorkflowGoalQuery {
+            canonical_name,
+            goal: &extraction.source.goal,
+            qvec: &qvec,
+        },
     )
     .await;
     // Read-only: roll back whatever the read left.
