@@ -850,3 +850,40 @@ async fn migration_484_and_its_undo_refuse_over_another_body(pool: PgPool) {
         pool.execute(original.as_str()).await.expect("put it back");
     }
 }
+
+/// The undo drops the lock function 484 added only while its body is 484's.
+#[sqlx::test(migrations = false)]
+async fn the_undo_of_484_refuses_over_another_lock_body(pool: PgPool) {
+    migrate(&pool, 484).await.expect("migrate through 484");
+    let original: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef( \
+             'public.epigraph_lock_operator_claim_for_attach(uuid)'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("definition");
+    let other = original.replace("AS $function$", "AS $function$-- another body\n");
+    assert_ne!(other, original, "PREMISE");
+    pool.execute(other.as_str()).await.expect("another body");
+    let before = schema(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    let e = sqlx::raw_sql(&undo())
+        .execute(&mut conn)
+        .await
+        .expect_err("the undo refuses");
+    let refusal = e.as_database_error().expect("a refusal");
+    assert_eq!(refusal.code().as_deref(), Some("55000"), "{e}");
+    assert!(
+        refusal
+            .message()
+            .contains("epigraph_lock_operator_claim_for_attach"),
+        "{e}"
+    );
+    drop(conn);
+    assert_eq!(schema(&pool).await, before);
+    pool.execute(original.as_str()).await.expect("put it back");
+    sqlx::raw_sql(&undo())
+        .execute(&pool)
+        .await
+        .expect("over 484's own body it runs");
+}

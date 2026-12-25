@@ -12,9 +12,9 @@
 -- Run on the migration (superuser) DSN. One transaction, idempotent. CREATE OR
 -- REPLACE keeps the owners and the ACLs.
 --
--- PRECONDITION: each live body is 484's (or already the restored one), else
--- this refuses 55000 and changes nothing: a later migration re-stated the
--- function, and it is undone first.
+-- PRECONDITION: each live body is 484's (or already the restored one, and for
+-- the lock function already gone), else this refuses 55000 and changes nothing:
+-- a later migration re-stated the function, and it is undone first.
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 
@@ -22,11 +22,14 @@ DO $$
 DECLARE
     v_attach text;
     v_frame text;
+    v_lock text;
 BEGIN
     SELECT md5(p.prosrc) INTO v_attach FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_attach_writer_owner()');
     SELECT md5(p.prosrc) INTO v_frame FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_claim_frame_attach_lock()');
+    SELECT md5(p.prosrc) INTO v_lock FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('public.epigraph_lock_operator_claim_for_attach(uuid)');
     IF v_attach IS NULL OR v_frame IS NULL
        OR v_attach NOT IN ('3a220e1e019cc18d4bdfff1202dd20e9', '18a52556785554d98d57116e3a726e1d')
        OR v_frame NOT IN ('641606196e063760373229e975e806f4', 'defbd21ec1e8168273e06c4eb8448096') THEN
@@ -35,6 +38,12 @@ BEGIN
                         'nor the one 484 replaced: a later migration re-stated it. Undo that '
                         'migration first; nothing was changed',
                         COALESCE(v_attach, '(absent)'), COALESCE(v_frame, '(absent)')
+              USING ERRCODE = '55000';
+    END IF;
+    IF v_lock IS NOT NULL AND v_lock <> '64a9f0b0f6e278af0977f482287a7b47' THEN
+        RAISE EXCEPTION '484-undo: epigraph_lock_operator_claim_for_attach (prosrc md5 %) is not '
+                        '484''s body: a later migration re-stated it. Undo that migration first; '
+                        'nothing was changed', v_lock
               USING ERRCODE = '55000';
     END IF;
 END $$;
