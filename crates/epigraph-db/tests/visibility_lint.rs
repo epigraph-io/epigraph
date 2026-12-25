@@ -2544,6 +2544,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "lock_share_home_group_conn",
+        "LOCK, on the widening act's own caller-STAMPED transaction: the advisory lock 456's \
+         definer takes, keyed by the session principal's own home group. Returns nothing and \
+         reads no claim; the viewer is spent on the stamp.",
+    ),
+    (
+        "claim_visibility.rs",
         "narrow_conn",
         "WRITE through 396's definer `epigraph_narrow_claims` on a STAMPED transaction: the \
          definer classifies every id against the session's own readable groups (an unreadable \

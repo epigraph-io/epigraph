@@ -1140,6 +1140,40 @@ impl ClaimRepository {
         outcomes_or_refusal("publicize_claims", rows, &["publicized", "already_public"])
     }
 
+    /// Take the transaction's lock for a share that brings saved revisions
+    /// along: one such share at a time per home group (migration 456). The
+    /// share's definer takes the same lock, by the same key; a caller that
+    /// locks claims before it calls the definer calls this first, so the
+    /// group's lock always comes before any claim's.
+    ///
+    /// It locks the one group the definer acts from, resolved as the definer
+    /// resolves it: the personal group of the session principal's operator, or
+    /// the principal's own. A session that does not read that group, or has
+    /// none, takes no lock; the definer then refuses the act. It decides
+    /// nothing about authority.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the lock cannot be taken; a deadlock as
+    /// [`deadlock_as_retry`] answers it.
+    pub async fn lock_share_home_group_conn(conn: &mut PgConnection) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended( \
+                        'epigraph.share_hull:' || home.id::text, 0)) \
+               FROM (SELECT COALESCE( \
+                        (SELECT a.operator_group_id \
+                           FROM public.epigraph_operator_actor(public.epigraph_principal_id()) a), \
+                        (SELECT g.id FROM groups g \
+                          WHERE g.did_key = 'did:epigraph:personal:' \
+                                            || public.epigraph_principal_id()::text \
+                            AND g.kind = 'personal')) AS id) home \
+              WHERE home.id = ANY(public.epigraph_session_groups())",
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(map_vis_error)?;
+        Ok(())
+    }
+
     /// Move private claims (`('group', home)`) into a team the session principal
     /// writes. All or nothing. One `claim.shared_with_team` audit row is written
     /// (migration 206 section 5). With `hull` (migration 456) their saved

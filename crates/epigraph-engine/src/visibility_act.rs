@@ -239,6 +239,11 @@
 //! (`revisions_left_behind`), and [`narrow_claims`] those still with the
 //! wider one.
 //!
+//! Such shares from one home group run one at a time. A share takes its
+//! group's lock before any claim lock
+//! ([`ClaimRepository::lock_share_home_group_conn`]), then the claims in id
+//! order, then their edges.
+//!
 //! # Taking an act back
 //!
 //! The answer carries the `narrow_claims` call that reverses the act
@@ -360,9 +365,13 @@ pub async fn share_claims_with_team(
     reason: &str,
     hull: bool,
 ) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
+    // The home group's lock comes before any claim's (module doc, "Saved
+    // revisions").
+    //
     // The scoped keys are read before the act deletes the rows, so the
     // revisions it will take along are asked for first.
     let taken: Vec<Uuid> = if hull {
+        ClaimRepository::lock_share_home_group_conn(&mut *conn).await?;
         ClaimRepository::preview_share_with_team_conn(&mut *conn, claim_ids, group_id, hull)
             .await?
             .into_iter()

@@ -702,12 +702,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "refold_moved",
         &["ClaimRepository::claims_not_writable_on_session"],
     ),
-    // write, after the act's own preview names the revisions it will take
+    // write, after the lock of the caller's own home group (it reads no claim)
+    // and after the act's own preview names the revisions it will take
     // (their scoped keys are read through the viewer before it runs).
     (
         "visibility_act.rs",
         "share_claims_with_team",
         &[
+            "ClaimRepository::lock_share_home_group_conn",
             "ClaimRepository::preview_share_with_team_conn",
             "ClaimRepository::share_with_team_conn",
         ],

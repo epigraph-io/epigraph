@@ -4169,3 +4169,83 @@ async fn an_act_and_a_mark_that_meet_on_a_claim_both_finish(
         assert_eq!(edges, vec![canonical], "into_team={into_team}");
     }
 }
+
+/// The home groups whose share lock some transaction of this database holds.
+async fn share_locks_held(pool: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT g.id FROM groups g JOIN pg_locks l \
+             ON l.locktype = 'advisory' AND l.objsubid = 1 AND l.granted \
+            AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+            AND ((l.classid::bigint << 32) | l.objid::bigint) \
+                = hashtextextended('epigraph.share_hull:' || g.id::text, 0)",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read pg_locks")
+}
+
+/// Two shares by one person that meet on a claim, the first stopped after it
+/// has locked its claims and before its definer runs: the second waits for the
+/// person's group, not for a claim, and both finish. Another person's share
+/// does not wait for either. (The third connection holds the edge between the
+/// claims, which the first locks after them.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_takes_its_group_lock_before_any_claim_lock(
+    pool_opts: sqlx::postgres::PgPoolOptions,
+    conn_opts: sqlx::postgres::PgConnectOptions,
+) {
+    let pool = pool_opts
+        .max_connections(12)
+        .connect_with(conn_opts)
+        .await
+        .expect("pool");
+    let s = std::sync::Arc::new(app_role(&pool).await);
+    let t = team(&pool, "team").await;
+    let (eve, eves) = fixture::seed_human_operator(&pool, "share-first").await;
+    let (ann, anns) = fixture::seed_human_operator(&pool, "share-apart").await;
+    for person in [eve, ann] {
+        add_member(&pool, t, person, "writer").await;
+    }
+    let source = write(&pool, &s, eve, "what supports it", "private", None).await;
+    let target = write(&pool, &s, eve, "what it supports", "private", None).await;
+    let apart = write(&pool, &s, ann, "another person's draft", "private", None).await;
+    let edge = wire(&pool, source, eve, target, "supports").await;
+
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM edges WHERE id = $1 FOR UPDATE")
+        .bind(edge)
+        .fetch_one(&mut *held)
+        .await
+        .expect("hold the edge");
+    let sharing = |claim: Uuid| {
+        let (pool, s) = (pool.clone(), s.clone());
+        tokio::spawn(async move {
+            share(&pool, &s, eve, &[claim], t)
+                .await
+                .map_err(|e| e.message.to_string())
+        })
+    };
+    let first = sharing(source);
+    until_waiting(&pool, 1, &first).await;
+    let locked_first = share_locks_held(&pool).await;
+    let second = sharing(target);
+    until_waiting(&pool, 2, &second).await;
+    // Bounded: were it to wait for the others, it would wait for `held`.
+    let other = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        share(&pool, &s, ann, &[apart], t),
+    )
+    .await
+    .expect("another person's share does not wait");
+    held.commit().await.expect("release");
+
+    let first = first.await.expect("the first share's task");
+    let second = second.await.expect("the second share's task");
+    assert!(first.is_ok(), "the first share: {first:?}");
+    assert!(second.is_ok(), "the second share: {second:?}");
+    other.expect("another person's share");
+    assert_eq!(locked_first, vec![eves], "not {anns}, nor any other group");
+    for claim in [source, target, apart] {
+        assert_eq!(tenancy(&pool, "claims", claim).await, group(t));
+    }
+}
