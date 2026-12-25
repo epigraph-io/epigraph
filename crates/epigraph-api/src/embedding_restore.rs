@@ -486,8 +486,11 @@ impl EvidenceEmbeddingRestoreService {
             .await
             .map_err(|e| job_db_error("no maintenance connection", &e))?;
         let (conn, bypass) = session.split();
-        let row =
-            epigraph_db::EvidenceRepository::evidence_for_embedding(&mut *conn, bypass, evidence_id)
+        let row = epigraph_db::EvidenceRepository::evidence_for_embedding(
+            &mut *conn,
+            bypass,
+            evidence_id,
+        )
         .await
         .map_err(|e| job_db_error("evidence read failed", &e))?;
         let row = match row {
