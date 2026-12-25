@@ -157,10 +157,12 @@ LIGHT_TARGETS = {
         "no_unscoped_pool",
         "personal_group_mint_ratchet",
         "refusal_code_coverage",
+        "shared_test_pool_ratchet",
         "tenancy_coverage",
         "viewer_ratchet",
         "visibility_act_callers_ratchet",
         "visibility_lint",
+        "write_gate_crates_lint",
         "write_gate_lint",
     ),
     "epigraph-engine": ("belief_fold_literal_ratchet", "viewer_calls_register"),
@@ -250,6 +252,10 @@ WALKERS = {
     # Every coded refusal in every crate's src against the refusal_codes
     # registry (#1168).
     "crates/epigraph-db/tests/refusal_code_matches_ratchet.rs": ("crates/*/src/*",),
+    # The walk of shared_test_pool_ratchet.rs (every Rust source under crates/
+    # and the workspace tests/, backlog d69abba9) and write_gate_crates_lint.rs
+    # (three crates' src, 47576915).
+    "crates/epigraph-db/tests/rust_source/mod.rs": ("crates/*.rs", "tests/*.rs"),
     "crates/epigraph-db/tests/schema_contract.rs": (),
     # Every vector writer in every crate's src.
     "crates/epigraph-db/tests/sealed_vector_writer_ratchet.rs": ("crates/*/src/*",),

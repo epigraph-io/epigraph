@@ -920,51 +920,14 @@ mod db_tests {
     use axum::Json;
     use epigraph_db::PgPool;
     use serde_json::json;
-    use sqlx::postgres::PgPoolOptions;
 
-    /// Connect to the test database using DATABASE_URL, or return `None` to skip.
-    ///
-    /// Tests call `test_pool_or_skip!()` at their start so they become
-    /// no-ops (passing) when no database is available.
-    async fn try_test_pool() -> Option<PgPool> {
-        let url = std::env::var("DATABASE_URL").ok()?;
-        let pool = PgPoolOptions::new()
-            .max_connections(3)
-            .connect(&url)
-            .await
-            .ok()?;
-        // Run migrations so all tables exist before tests touch the DB.
-        sqlx::migrate!("../../migrations").run(&pool).await.ok()?;
-        Some(pool)
-    }
-
-    /// Skip the enclosing test when DATABASE_URL is unset or unreachable.
-    macro_rules! test_pool_or_skip {
-        () => {{
-            match try_test_pool().await {
-                Some(p) => p,
-                None => {
-                    eprintln!("Skipping DB test: DATABASE_URL not set or unreachable");
-                    return;
-                }
-            }
-        }};
-    }
-
-    /// An `AppState` over a viewer-stamping `ScopedPool` on the test database,
-    /// which `AppState::read_as` requires.
-    async fn scoped_state() -> AppState {
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set when a pool exists");
-        let scoped = epigraph_db::ScopedPool::connect_with_options(
-            &url,
+    /// An `AppState` over a viewer-stamping `ScopedPool` on the test's own
+    /// private database, which `AppState::read_as` requires.
+    fn scoped_state(pool: &PgPool) -> AppState {
+        let scoped = epigraph_db::ScopedPool::connect_lazy_for_tests(
+            (*pool.connect_options()).clone(),
             epigraph_db::SessionGucMode::Session,
-            epigraph_db::ScopedPoolOptions {
-                max_connections: 2,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("connect scoped pool");
+        );
         AppState::with_scoped_pool(scoped, ApiConfig::default())
     }
 
@@ -1076,10 +1039,8 @@ mod db_tests {
     // Creates two claims + one support edge in the DB, calls analyze with an
     // empty edges vec, and asserts the engine found the transitive support.
 
-    #[tokio::test]
-    async fn test_db_auto_loads_edges_when_empty() {
-        let pool = test_pool_or_skip!();
-
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_db_auto_loads_edges_when_empty(pool: PgPool) {
         // Use deterministic UUIDs so cleanup is reliable.
         let src_id = Uuid::from_u128(0xDEAD_BEEF_0000_0001_0000_0000_0000_0001);
         let tgt_id = Uuid::from_u128(0xDEAD_BEEF_0000_0001_0000_0000_0000_0002);
@@ -1089,7 +1050,7 @@ mod db_tests {
         insert_edge(&pool, src_id, tgt_id, "supports", 0.9).await;
 
         // Build AppState with a viewer-stamping pool on the real DB.
-        let state = scoped_state().await;
+        let state = scoped_state(&pool);
 
         let request = AnalyzeRequest {
             claim_ids: Some(vec![src_id, tgt_id]),
@@ -1132,10 +1093,8 @@ mod db_tests {
     // Even with a DB edge present, explicit request.edges takes precedence.
     // The engine should see only the explicitly supplied edge, not the DB one.
 
-    #[tokio::test]
-    async fn test_db_explicit_edges_skip_db_load() {
-        let pool = test_pool_or_skip!();
-
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_db_explicit_edges_skip_db_load(pool: PgPool) {
         let src_id = Uuid::from_u128(0xDEAD_BEEF_0000_0002_0000_0000_0000_0001);
         let tgt_id = Uuid::from_u128(0xDEAD_BEEF_0000_0002_0000_0000_0000_0002);
         let other_id = Uuid::from_u128(0xDEAD_BEEF_0000_0002_0000_0000_0000_0003);
@@ -1146,7 +1105,7 @@ mod db_tests {
         // DB has src → other, but caller will supply src → tgt explicitly.
         insert_edge(&pool, src_id, other_id, "supports", 0.9).await;
 
-        let state = scoped_state().await;
+        let state = scoped_state(&pool);
 
         let request = AnalyzeRequest {
             claim_ids: None,
