@@ -39,7 +39,7 @@ use std::path::PathBuf;
 
 use epigraph_cli::model_dependence_census::{run_read_only, ModelSource, Options, Report};
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "model_dependence_census",
     about = "Read-only census of agent assessments by model, with a dry-run refold under a \

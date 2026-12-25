@@ -54,6 +54,12 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
         "the refusal's fixed text, not a connection string",
     ),
     (
+        "crates/epigraph-api/src/boot.rs",
+        "BootRefusal",
+        "MigrationDsn",
+        "why no migration DSN is usable (it names the variables), not a connection string",
+    ),
+    (
         "crates/epigraph-api/src/oauth/providers/traits.rs",
         "ProviderError",
         "InvalidAssertion",
