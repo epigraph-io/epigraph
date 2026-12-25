@@ -951,6 +951,54 @@ async fn claims_beside_a_failing_one_do_not_keep_the_others_waiting(pool: PgPool
     assert!(due(&pool).await.is_empty(), "still due after {runs} runs");
 }
 
+/// Sweeps the due claims until none is left, at most 40 times: the number of
+/// runs, and of those that do not exit 0.
+async fn sweep_until_done(pool: &PgPool, failing: Uuid, cap: usize) -> (usize, usize) {
+    let (mut runs, mut not_zero) = (0, 0);
+    loop {
+        let seeds = due(pool).await;
+        if seeds.is_empty() || runs == 40 {
+            return (runs, not_zero);
+        }
+        runs += 1;
+        let (outcome, _) = sweep_without(pool, &seeds, &[failing], true, cap).await;
+        let fine = outcome.is_ok_and(|report| report.attention().is_empty());
+        not_zero += usize::from(!fine);
+    }
+}
+
+/// From a cap of 20 up, the smallest that the timer's unit file allows, a pair
+/// or a claim whose calls always fail holds the claims behind it back for no more
+/// than four runs, and no more than three of them need attention. After that
+/// nothing is due and nothing more is reported.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failing_pair_needs_attention_three_times_at_most(pool: PgPool) {
+    // As many matches as `[matcher.fan_out] max_per_claim`.
+    for (axis, peers, the_claim_fails) in [(0, 1, false), (10, 32, false), (20, 32, true)] {
+        let mut seeds = Vec::new();
+        let mut failing = Uuid::nil();
+        for (n, peers) in [peers, 1, 1, 1].into_iter().enumerate() {
+            let seed = a_claim_along(&pool, axis + n, 50 - n, false).await;
+            for _ in 0..peers {
+                let peer = a_claim_along(&pool, axis + n, 60, true).await;
+                if n == 0 {
+                    failing = if the_claim_fails { seed } else { peer };
+                }
+            }
+            seeds.push(seed);
+        }
+        for cap in [20, 50] {
+            reset(&pool, &seeds).await;
+            let (runs, not_zero) = sweep_until_done(&pool, failing, cap).await;
+            let case = format!("{peers} matches, {the_claim_fails}, cap {cap}");
+            // A verdict on another of its pairs finishes a seed one run sooner.
+            let most = if peers > 1 && !the_claim_fails { 3 } else { 4 };
+            assert!(runs <= most, "{case}: {runs} runs");
+            assert!((1..=3).contains(&not_zero), "{case}: {not_zero} of {runs}");
+        }
+    }
+}
+
 /// A claim the model always declines costs a run a few calls, however many
 /// matches it has, and the claim behind it is reached in the same run. The
 /// parts of a declined batch come before the next batch.
