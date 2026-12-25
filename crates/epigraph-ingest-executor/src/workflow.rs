@@ -1799,7 +1799,9 @@ async fn already_ingested_result(
     let targets: Vec<Uuid> = sqlx::query_scalar(
         "SELECT target_id FROM edges \
          WHERE source_id = $1 AND source_type = 'workflow' AND relationship = 'executes' \
-         ORDER BY created_at, id",
+         ORDER BY CASE WHEN properties->>'plan_index' ~ '^[0-9]{1,9}$' \
+                       THEN (properties->>'plan_index')::int ELSE 2147483647 END, \
+                  created_at, id",
     )
     .bind(existing_id)
     .fetch_all(&mut *conn)
