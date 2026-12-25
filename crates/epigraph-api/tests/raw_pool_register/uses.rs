@@ -251,16 +251,16 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
         PreViewer, "reads the admin-scope switch for the token layer; an instance setting, no tenancy"),
     ("passkey_boot.rs", "check_software_attestation_boot", 1,
         "boot_state",
-        Wiring, POSTURE),
+        Wiring, "boot: reads whether the database is armed for operator binding, and refuses to start on the answer; writes nothing"),
     ("routes/belief.rs", "record_event", 1,
         "epigraph_db::EventRepository::publish_or_log",
         NoRowSecurity, "inserts into `events`, which has no row security, after the caller's own transaction has committed"),
     ("routes/graph_query_utils.rs", "load_subgraph", 2,
         ".acquire; load_subgraph_conn",
-        ReadOnly, "reads for a viewer it is passed, whom every statement filters by; no route calls it"),
+        ReadOnly, "reads claims, evidence, traces and edges for the viewer it is passed, and agent names as the session may see them, on a connection with no principal the least audience; no route calls it"),
     ("routes/independence.rs", "analyze_independence", 1,
         "epigraph_db::AgentRepository::humans_of",
-        ReadOnly, "reads which human each agent belongs to; `agents` is readable by every session, and no route calls it"),
+        ReadOnly, "reads which human each agent belongs to; the `agents` rows of principals are readable by every session, and no route calls it"),
     ("routes/webhooks.rs", "agent_is_not_operated", 1,
         "epigraph_db::AgentRepository::operator_of_author_pool",
         ReadOnly, WEBHOOK),
@@ -293,7 +293,7 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
         ReadOnly, WEBHOOK),
     ("routes/workflows.rs", "get_or_create_system_agent", 2,
         ".acquire; epigraph_ingest_executor::get_or_create_system_agent",
-        ReadsBeforeTheStamp, "resolves the registered system agent (on an unarmed database without one it creates the agent), whose viewer then stamps the write of `routes/policies.rs::create_challenge`"),
+        ReadsBeforeTheStamp, "resolves the registered system agent (on an unarmed database without one it creates the agent), the author of the challenge that `routes/policies.rs::create_challenge` then writes stamped with the caller's viewer"),
     ("state.rs", "assert_rls_posture_on", 1,
         "Self::probe_rls_posture_on",
         Wiring, POSTURE),
@@ -320,7 +320,7 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
         ReadOnly, GAUGE),
     ("tenancy_gauge.rs", "sample_reseal_required", 1,
         "epigraph_db::GroupRepository::count_reseal_required_older_than",
-        ReadOnly, GAUGE),
+        ReadOnly, "reads `groups` for one number, the metric of re-keys past their deadline; no row, name or id of a group leaves it"),
 ];
 
 /// The sum of [`OTHER_POOLS`]. It only falls.
@@ -876,8 +876,12 @@ fn every_other_pool_is_registered_with_its_uses() {
     assert!(
         found.is_empty(),
         "\nThe uses of a pool that is not `AppState`'s changed:\n  {}\n\n\
-         A handler's helper takes `&mut PgConnection` from a stamped transaction, not a pool. \
-         Register the function in OTHER_POOLS only when it cannot be stamped.\n",
+         A handler's helper takes `&mut PgConnection` from a stamped transaction, not a pool.\n\
+         * NEW, or CHANGED upward: stamp it. Only when it cannot be stamped, add or edit its row \
+           in OTHER_POOLS with a true class and reason, and see OTHER_POOLS_HIGH_WATER, which \
+           moves with the rows and is the maintainer's to raise.\n\
+         * CHANGED at the same count: check the class and the reason, then record the new use.\n\
+         * CHANGED downward / GONE: lower or delete the row, and lower OTHER_POOLS_HIGH_WATER.\n",
         found.join("\n  ")
     );
 }
