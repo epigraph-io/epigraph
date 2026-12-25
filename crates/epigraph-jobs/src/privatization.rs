@@ -1292,13 +1292,23 @@ async fn run_batch(
     })
 }
 
-/// A revert batch's refold failed: the batch rolls back, like on any fault.
+/// A revert batch's refold failed: the batch rolls back, like on any fault. The
+/// reason can name a claim, so it goes to the server log and not to the job row.
 fn refold_failed(e: VisibilityActError) -> epigraph_db::DbError {
     match e {
         VisibilityActError::Db(e) => e,
-        VisibilityActError::Cache(reason) => epigraph_db::DbError::InvalidData {
-            reason: format!("privatization revert: cached belief: {reason}"),
-        },
+        VisibilityActError::Cache(reason) => {
+            tracing::error!(
+                target: "tenancy.privatization",
+                %reason,
+                "a revert batch could not bring a cached belief up to date"
+            );
+            epigraph_db::DbError::InvalidData {
+                reason: "privatization revert: a cached belief could not be brought up to date; \
+                         the detail is in the server log"
+                    .to_string(),
+            }
+        }
     }
 }
 
@@ -1850,6 +1860,17 @@ mod tests {
             correlation_id: String::new(),
         };
         assert_eq!(revert.job_type(), REVERT_JOB_TYPE);
+    }
+
+    #[test]
+    fn a_failed_refold_names_no_claim_in_the_job_error() {
+        let claim = Uuid::new_v4();
+        let e = refold_failed(VisibilityActError::Cache(format!(
+            "the cache of claim {claim}"
+        )));
+        let text = processing_failed(e).to_string();
+        assert!(!text.contains(&claim.to_string()), "{text}");
+        assert!(text.contains("the detail is in the server log"), "{text}");
     }
 
     #[test]
