@@ -583,6 +583,7 @@ async fn the_binary_writes_jsonl_and_refuses_without_a_maintenance_dsn(pool: PgP
     assert_eq!(snapshot(&pool).await, before, "the binary wrote nothing");
     let report: serde_json::Value = serde_json::from_slice(&ran.stdout).expect("summary JSON");
     assert_eq!(report["transaction_read_only"], true);
+    assert_eq!(report["statement_timeout"], "5min", "limited by default");
     assert_eq!(report["dry_run"]["variants"][0]["claims_changed"], 4);
     let mode = std::os::unix::fs::PermissionsExt::mode(
         &std::fs::metadata(&out)

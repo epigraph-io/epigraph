@@ -436,6 +436,8 @@ pub struct Report {
     /// transaction: `true` is the proof that nothing could be written.
     pub transaction_read_only: bool,
     pub transaction_isolation: String,
+    /// The limit on each statement, as the server prints it (`0` = none).
+    pub statement_timeout: String,
     /// The belief profile both folds read, and where it was loaded from.
     pub calibration_source: String,
     pub belief_profile_hash: String,
@@ -687,9 +689,10 @@ async fn census(
             .await
             .map_err(|e| format!("set the statement timeout: {e}"))?;
     }
-    let (read_only, isolation): (String, String) = sqlx::query_as(
+    let (read_only, isolation, statement_timeout): (String, String, String) = sqlx::query_as(
         "SELECT current_setting('transaction_read_only'), \
-                current_setting('transaction_isolation')",
+                current_setting('transaction_isolation'), \
+                current_setting('statement_timeout')",
     )
     .fetch_one(&mut *conn)
     .await
@@ -787,6 +790,7 @@ async fn census(
     Ok(Report {
         transaction_read_only: read_only == "on",
         transaction_isolation: isolation,
+        statement_timeout,
         calibration_source: CalibrationConfig::cached_source().to_string(),
         belief_profile_hash: BeliefProfile::served().profile_hash(),
         counts,
