@@ -598,7 +598,25 @@ mod env_gate_tests {
             base(&[INSECURE, (VAR, "https://explorer.example/")]).as_deref(),
             Some("https://explorer.example")
         );
-        for bad in ["", "explorer.example", "https://explorer.exämple"] {
+        for good in [
+            "http://localhost:3000",
+            "https://[::1]:8443/app",
+            "http://192.0.2.7",
+        ] {
+            assert_eq!(base(&[INSECURE, (VAR, good)]).as_deref(), Some(good));
+        }
+        for bad in [
+            "",
+            "explorer.example",
+            "https://explorer.exämple",
+            "http://:80",
+            "https://explorer.example:",
+            "https://explorer.example:/app",
+            "https://explorer.example:0",
+            "https://explorer.example:99999",
+            "https://explorer..example",
+            "https://.",
+        ] {
             let r = refusal(&[INSECURE, (VAR, bad)]);
             assert!(matches!(r, BootRefusal::ExplorerBaseUrl(_)), "{r:?}");
             assert!(r.to_string().contains(VAR), "{r}");
