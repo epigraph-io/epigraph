@@ -295,8 +295,8 @@ pub use repos::context::ContextRow;
 pub use repos::divergence::DivergenceRow;
 pub use repos::edge::{
     AttributedClaimRow, AuthoredWriteTelemetry, BbaCleanup, ClaimDependentRow, ClaimLinkRow,
-    EdgeEnd, EdgeRefusal, EdgeRow, EdgeWithdrawal, IncidentEdges, SymmetricEdgeUpsert,
-    WithdrawnEdgeBbas, EDGE_MOVES_BELIEF_SQL, EDGE_RETRACT_DEFERRAL_REASON,
+    EdgeEnd, EdgeRefusal, EdgeRow, EdgeWithdrawal, IncidentEdges, SourcedEdgeBba,
+    SymmetricEdgeUpsert, WithdrawnEdgeBbas, EDGE_MOVES_BELIEF_SQL, EDGE_RETRACT_DEFERRAL_REASON,
     EPISTEMIC_RELATIONSHIPS, MOVES_BELIEF_PROPERTY, PAIR_UNIQUE_RELATIONSHIPS,
     SHIFTED_TO_PAIR_INDEX, SHIFTED_TO_PAIR_REFUSAL,
 };

@@ -860,6 +860,10 @@ pub async fn corroborate(
     }
 
     let edge_key = server.edge_signing_key().await?;
+    // Before the first write, as `update_with_evidence` takes it.
+    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, existing_id)
+        .await
+        .map_err(internal_error)?;
     match EvidenceRepository::create_with_source_url(
         &mut *tx,
         ev.evidence,

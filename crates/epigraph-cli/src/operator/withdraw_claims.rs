@@ -616,7 +616,8 @@ pub struct HolderRepair {
     /// The cache was rewritten from the holder's live rows.
     pub recomputed: Vec<Uuid>,
     /// The fold wrote nothing (no row on the binary frame, or a write the
-    /// database declined): the cache is left as it was.
+    /// database declined), or the holder is a compound, whose cache a
+    /// withdrawal and its reversal both keep: the cache is left as it was.
     pub unchanged: Vec<Uuid>,
     /// The recompute failed (rolled back to its savepoint), with the error.
     pub failed: Vec<(Uuid, String)>,
@@ -663,7 +664,8 @@ impl ReverseReport {
 
 /// Re-derive each of `holders` from its live rows, each in its own
 /// savepoint on `tx`, as the withdrawal's sweep derived it (the binary
-/// frame's fold).
+/// frame's fold). A compound's cache is left alone, as the sweep leaves it
+/// (backlog 34ce3bac).
 async fn repair_holders(
     tx: &mut PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -672,7 +674,12 @@ async fn repair_holders(
     let mut repair = HolderRepair::default();
     for id in holders {
         let mut sp = Acquire::begin(&mut *tx).await?;
-        match recompute_claim_belief_binary(&mut sp, viewer, *id).await {
+        let wrote = match epigraph_engine::compound_write_guard::is_compound(&mut sp, *id).await {
+            Ok(true) => Ok(false),
+            Ok(false) => recompute_claim_belief_binary(&mut sp, viewer, *id).await,
+            Err(e) => Err(format!("compound check: {e}")),
+        };
+        match wrote {
             Ok(wrote) => {
                 sp.commit().await?;
                 if wrote {
