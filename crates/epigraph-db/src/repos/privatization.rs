@@ -4702,6 +4702,9 @@ impl PrivatizationRepository {
     ///    [`SEAL_DELETE_TABLES`], keeping the writer-owned rows of
     ///    [`SEAL_KEEPS_WRITER_OWNED`] (an outsider's challenge, ruling R-5).
     ///
+    /// Statements 1b and 7b clear the claim's stored cluster labels and its
+    /// graph-map membership rows ([`crate::repos::seal_map_rows`]).
+    ///
     /// # Signatures: stashed, then re-signed (backlog aa366aa6)
     ///
     /// A claim's and an evidence row's `signature` is over the PLAINTEXT
@@ -4894,6 +4897,13 @@ impl PrivatizationRepository {
         if sealed.is_empty() {
             return Ok(Vec::new());
         }
+
+        // 1b. The stored cluster labels (backlog 06cdffaa), while the claims'
+        //     content is still there to be matched against them.
+        crate::repos::seal_map_rows::SealMapRowsRepository::clear_labels_at_seal_conn(
+            conn, &sealed,
+        )
+        .await?;
 
         // 2. The claim itself. Its signature is REPLACED (backlog aa366aa6):
         //    the original is a signature over BLAKE3 of the plaintext, so
@@ -5255,6 +5265,13 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
         }
+
+        // 7b. The claims' places on the graph map (backlog 06cdffaa).
+        crate::repos::seal_map_rows::SealMapRowsRepository::delete_memberships_conn(
+            conn,
+            Some(&sealed),
+        )
+        .await?;
 
         Ok(sealed)
     }

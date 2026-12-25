@@ -4350,6 +4350,42 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          404's queued recompute and the read-back that refuses a write which queued nothing \
          share ONE transaction. No viewer filter to splice.",
     ),
+    (
+        "seal_map_rows.rs",
+        "clear_labels_at_seal_conn",
+        "WRITE: replaces `cluster_labels.label`, a table with no tenancy column and no policy, with \
+         a placeholder for the clusters of the claims a seal just sealed. Called only by \
+         `seal_claims_conn` inside its maintenance transaction. It returns `(run, cluster)` pairs, \
+         no text and no claim id; a viewer-filtered answer would leave the label of a cluster whose \
+         members the viewer cannot read.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_labels",
+        "WRITE, private: the one UPDATE of `cluster_labels` behind `clear_labels_at_seal_conn` and \
+         `clear_sealed_conn`; the reasons are theirs.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "delete_memberships_conn",
+        "WRITE: DELETEs sealed claims' `claim_cluster_membership` and \
+         `claim_neighborhood_membership` rows and returns counts. Called by `seal_claims_conn`, \
+         bounded to the claims it sealed, and by `clear_sealed_conn`, both on the maintenance \
+         connection. Which rows go depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "find_sealed_conn",
+        "READ, corpus-wide maintenance enumerator behind the operator's dry run: `(run, cluster)` \
+         pairs of `cluster_labels` rows and two row counts, no text, no claim id. It has no caller \
+         to scope by, and must report exactly what `clear_sealed_conn` would clear.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_sealed_conn",
+        "WRITE: the operator's one-off pass under `--apply` on the maintenance DSN, over every sealed \
+         claim. It clears what `find_sealed_conn` reports and returns the same shape.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
