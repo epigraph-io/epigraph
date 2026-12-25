@@ -121,10 +121,16 @@ impl World {
     }
 
     async fn submit(&self, content: &str, staged: bool) -> Result<Value, McpError> {
+        // Its own evidence, so a repeat is not refused for the evidence's sake.
+        let record = if staged {
+            "the draft's note"
+        } else {
+            "the log line"
+        };
         let params = SubmitClaimParams {
             content: content.into(),
             methodology: "direct_observation".into(),
-            evidence_data: format!("the log line for: {content}"),
+            evidence_data: format!("{record} for: {content}"),
             evidence_type: "empirical".into(),
             confidence: 0.8,
             source_url: None,

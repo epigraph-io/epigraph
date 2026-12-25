@@ -347,7 +347,8 @@ async fn a_rejected_link_keeps_its_reason_and_stays_out_of_belief(pool: PgPool) 
     assert_eq!(cache(&pool, target).await, (None, None, None));
 }
 
-/// One target's refold fails, so the whole batch is undone.
+/// The last target's refold fails, so the whole batch is undone, the ids
+/// before it included.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_batch_that_fails_midway_decides_nothing(pool: PgPool) {
     let w = world(&pool).await;
@@ -359,7 +360,7 @@ async fn a_batch_that_fails_midway_decides_nothing(pool: PgPool) {
         edges.push((w.link(source, target, true).await, target));
     }
     // The refold that writes this claim's belief is refused.
-    let poisoned = edges[0].1;
+    let poisoned = edges[1].1;
     sqlx::raw_sql(&format!(
         "CREATE FUNCTION refuse_belief() RETURNS trigger LANGUAGE plpgsql AS \
            $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \

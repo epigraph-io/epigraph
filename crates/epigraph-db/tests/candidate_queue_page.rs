@@ -93,10 +93,11 @@ async fn a_walk_returns_every_candidate_once_in_order(pool: PgPool) {
     for _ in 0..2 {
         early.push(claim(&pool, author, group, "candidate", EARLY).await);
     }
-    early.push(edge(&pool, live, early[0], "corroborates", "candidate", EARLY).await);
-    early.push(edge(&pool, live, early[1], "supports", "candidate", EARLY).await);
+    let (first, second) = (early[0], early[1]);
+    early.push(edge(&pool, live, first, "corroborates", "candidate", EARLY).await);
+    early.push(edge(&pool, live, second, "supports", "candidate", EARLY).await);
     early.sort();
-    let late_edge = edge(&pool, live, early[0], "refines", "candidate", LATE).await;
+    let late_edge = edge(&pool, live, first, "refines", "candidate", LATE).await;
     let late_claim = claim(&pool, author, group, "candidate", LATE).await;
     edge(&pool, live, late_claim, "supports", "committed", EARLY).await;
     let mut want = early;
@@ -179,6 +180,15 @@ async fn the_edge_arm_reads_492s_index_in_order_under_row_security(pool: PgPool)
     assert!(
         plan[at].contains("Index Scan using"),
         "an ordered index scan:\n{}",
+        plan.join("\n")
+    );
+    assert!(
+        !plan[..at]
+            .iter()
+            .rev()
+            .take_while(|l| !l.contains("Limit"))
+            .any(|l| l.contains("Sort")),
+        "the arm's limit reads the index's order, with no sort between:\n{}",
         plan.join("\n")
     );
     assert!(
