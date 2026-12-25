@@ -93,13 +93,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let state = AppState::new(config)?;
     let _housekeeping = app::spawn_housekeeping(state.clone());
     let base_path = state.config.base_path.clone();
-    let router = app::build_app(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, %base_path, "epigraph-explorer listening");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    app::serve(listener, state, shutdown_signal()).await?;
     tracing::info!("epigraph-explorer stopped");
     Ok(())
 }

@@ -402,7 +402,9 @@ Fixed limits, which are not configurable:
   is never replayed to another host);
 - `max_degree` is at most 80 (default 40), provenance depth 1–8, and a search
   page at most 50 results;
-- a session lasts at most 30 days, the lifetime of an upstream refresh token.
+- a session lasts at most 30 days, the lifetime of an upstream refresh token,
+  and one whose embed sign-in is never finished about a minute or two;
+- a sign-out waits at most 2 s for the API to revoke the session's tokens.
 
 Here is an example environment file for production (`/etc/epigraph/explorer.env`):
 
@@ -818,9 +820,13 @@ Then sign in through the browser and open a claim.
 - **Logout** is a `POST /auth/logout`, checked against Origin. The session
   stops working at once, its refresh token, read access token and write grant
   are revoked upstream, and only then is it forgotten; a revocation the API did
-  not answer is repeated once a minute for up to 24 hours. Every other way a
-  session ends (a refused refresh, a second 401, the 30-day limit, a sign-in
-  that replaces it) does the same. A restart forgets the tokens still waiting.
+  not answer is repeated once a minute for up to 24 hours. The browser is
+  answered after at most 2 s, and the revocation goes on without it. Every
+  other way a session ends (a refused refresh, a second 401, the 30-day limit,
+  a sign-in that replaces it, an embed session no browser took up) revokes
+  the same tokens. A stopping process tries those still waiting once more, for
+  up to 12 s after the signal (the unit's `TimeoutStopSec` is 15), and forgets
+  the rest.
 - **Headers.** Every response carries:
 
   ```
@@ -859,6 +865,9 @@ Then sign in through the browser and open a claim.
      lives in the iframe's partitioned jar. A session the iframe already had
      is ended, like the one a page-mode sign-in replaces. The popup leaves its
      own browser session alone, because another tab may be using it.
+  4. Housekeeping ends the session if no request presents its cookie within
+     90 s of the sign-in or of the redeem: the code was never redeemed, or the
+     browser did not keep the cookie.
 
   The embedding origins must be listed in `EPIGRAPH_EXPLORER_FRAME_ANCESTORS`,
   which defaults to Notion's.

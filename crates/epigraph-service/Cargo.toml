@@ -52,6 +52,8 @@ epigraph-db = { workspace = true, features = ["test-support"] }
 wiremock = "0.6"
 # `embed::tests`: what the best-effort embed logs (as epigraph-api and epigraph-mcp).
 tracing-test = { version = "0.2", features = ["no-env-filter"] }
+# `test-util`: `llm::tests::messages_api` pauses the clock to reach the timeout.
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 # `Ctx::seed_agent_id_for_tests`: lets a test fill the resolved-agent cell

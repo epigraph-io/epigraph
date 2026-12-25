@@ -1061,31 +1061,47 @@ mod tests {
             })
         }
 
-        /// A server that accepts the request and never answers fails the call
-        /// at the timeout. Kills: a client built without the total timeout (the
-        /// outer guard fires instead).
+        /// A server that takes the request and never answers fails the call at
+        /// [`REQUEST_TIMEOUT`], with the client each constructor builds. The
+        /// clock is paused only once the server holds the request, so the
+        /// connection is made in real time. Kills: either constructor building
+        /// a client without the total timeout (the outer guard fires instead).
         #[tokio::test]
         async fn a_server_that_never_answers_fails_the_call_at_the_timeout() {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(async move {
-                let mut held = Vec::new();
-                while let Ok((socket, _)) = listener.accept().await {
-                    held.push(socket);
-                }
-            });
-            let mut client = AnthropicClient::new("test-key".to_string(), Some("m".to_string()))
-                .unwrap()
-                .with_base_url(&base);
-            client.http_client = http_client(Duration::from_millis(200)).unwrap();
-            let err = tokio::time::timeout(Duration::from_secs(10), client.complete_json("prompt"))
-                .await
-                .expect("the call ends at its timeout")
-                .unwrap_err();
-            assert!(
-                matches!(err, LlmError::RequestFailed { .. }),
-                "expected RequestFailed, got {err:?}"
-            );
+            use tokio::io::AsyncReadExt;
+
+            let model = || Some("m".to_string());
+            for client in [
+                AnthropicClient::new("test-key".to_string(), model()),
+                AnthropicClient::with_oauth("test-token".to_string(), model()),
+            ] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let client = client.unwrap().with_base_url(&base);
+                let call = tokio::spawn(async move { client.complete_json("prompt").await });
+                let (mut held, _) = listener.accept().await.unwrap();
+                held.read_u8().await.unwrap();
+
+                tokio::time::pause();
+                let asked = tokio::time::Instant::now();
+                let err = tokio::time::timeout(2 * REQUEST_TIMEOUT, call)
+                    .await
+                    .expect("the call ends at its timeout")
+                    .unwrap()
+                    .unwrap_err();
+                let waited = asked.elapsed();
+                tokio::time::resume();
+                assert!(
+                    matches!(err, LlmError::RequestFailed { .. }),
+                    "expected RequestFailed, got {err:?}"
+                );
+                // It started its clock a little before the server had the request.
+                let slack = Duration::from_secs(10);
+                assert!(
+                    waited > REQUEST_TIMEOUT - slack && waited < REQUEST_TIMEOUT + slack,
+                    "waited {waited:?}"
+                );
+            }
         }
 
         /// Control: a normal `end_turn` answer whose text is JSON (fenced, as

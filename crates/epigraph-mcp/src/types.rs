@@ -920,9 +920,12 @@ pub struct QueryClaimsByEvidenceParams {
     pub evidence_type: String,
 
     #[schemars(
-        description = "Minimum evidence strength (0.0-1.0, default 0.0). Above 0.0, only \
-                       evidence of the type with a strength recorded on its link to the claim \
-                       counts."
+        description = "Minimum evidence strength (0.0-1.0, default 0.0: no filter). Above 0.0, \
+                       only evidence of the type counts whose edge to the claim has a numeric \
+                       `strength` property of at least this. No tool that files evidence \
+                       records one (update_with_evidence's strength moves belief and is not \
+                       stored there), so most evidence never matches: a caller has to have \
+                       set the property on the edge itself."
     )]
     pub min_strength: Option<f64>,
 
