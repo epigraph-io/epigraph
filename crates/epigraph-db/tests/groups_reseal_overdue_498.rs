@@ -4,11 +4,14 @@
 //! Pinned here:
 //!
 //! * the catalog shape: SECURITY DEFINER, STABLE, owned by
-//!   `epigraph_maintenance`, path `pg_catalog, pg_temp`, EXECUTE for the
-//!   application role and not PUBLIC, one `bigint` out and NO argument (a
-//!   caller-chosen window would date a single group's mark);
+//!   `epigraph_maintenance`, path `pg_catalog, pg_temp`, `TimeZone` UTC,
+//!   EXECUTE for the application role and not PUBLIC, one `bigint` out and NO
+//!   argument;
 //! * on the unstamped application role it counts the groups whose mark is
 //!   more than seven days old, on each side of that boundary;
+//! * the boundary is the same instant, to the microsecond, in every session
+//!   time zone;
+//! * the migration bounds its lock wait;
 //! * the undo runbook drops it and is idempotent, and a re-apply restores the
 //!   whole catalog contract.
 //!
@@ -46,8 +49,11 @@ async fn assert_catalog_shape(pool: &PgPool, when: &str) {
     assert_eq!(volatile, "s", "{when}: STABLE");
     assert_eq!(
         config.unwrap_or_default(),
-        vec!["search_path=pg_catalog, pg_temp".to_string()],
-        "{when}: pinned path"
+        vec![
+            "search_path=pg_catalog, pg_temp".to_string(),
+            "TimeZone=UTC".to_string()
+        ],
+        "{when}: pinned settings"
     );
     assert_eq!(
         (result.as_str(), arguments.as_str()),
@@ -113,6 +119,127 @@ async fn it_counts_the_marks_of_every_group_older_than_seven_days(pool: PgPool) 
         Some(2),
         "every group past the seven days is counted"
     );
+}
+
+/// The count, as the application role, with `zone` as the session's time zone.
+async fn count_in_zone(tx: &mut sqlx::PgConnection, zone: &str) -> Option<i64> {
+    sqlx::query("SELECT set_config('TimeZone', $1, true)")
+        .bind(zone)
+        .execute(&mut *tx)
+        .await
+        .unwrap_or_else(|e| panic!("set the time zone {zone}: {e}"));
+    sqlx::raw_sql("SET LOCAL ROLE epigraph_app")
+        .execute(&mut *tx)
+        .await
+        .expect("become the application role");
+    let n = sqlx::query_scalar("SELECT public.epigraph_groups_reseal_overdue()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count");
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut *tx)
+        .await
+        .expect("reset the role");
+    n
+}
+
+/// The window is 168 elapsed hours whatever the session's settings: a mark of
+/// exactly that age is not overdue and one a microsecond older is, in every
+/// time zone, a zone whose clock changed during the week included.
+///
+/// One transaction, so `now()` is one instant for the marks and the counts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_window_does_not_depend_on_session_settings(pool: PgPool) {
+    let (_, group) = fixture::seed_agent_with_group(&pool, "boundary").await;
+    let mut tx = pool.begin().await.expect("begin");
+
+    // Two zones whose offset changed by a day three days ago, one each way.
+    let changed: i32 = sqlx::query_scalar(
+        "SELECT LEAST(365, extract(doy FROM (now() AT TIME ZONE 'UTC') - interval '3 days'))::int",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("day of the change");
+    let back = (changed + 181) % 365 + 1;
+    let clock_changes = [
+        format!("AAA0BBB24,J{changed}/0,J{back}/0"),
+        format!("AAA0BBB-24,J{changed}/0,J{back}/0"),
+    ];
+    for zone in &clock_changes {
+        sqlx::query("SELECT set_config('TimeZone', $1, true)")
+            .bind(zone)
+            .execute(&mut *tx)
+            .await
+            .expect("set the time zone");
+        let differs: bool =
+            sqlx::query_scalar("SELECT now() - interval '7 days' <> now() - interval '168 hours'")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("compare");
+        assert!(
+            differs,
+            "CALIBRATION: the clock changed during the week in {zone}"
+        );
+    }
+
+    let zones: Vec<&str> = [
+        "UTC",
+        "America/Los_Angeles",
+        "Asia/Kathmandu",
+        "Pacific/Kiritimati",
+        "Etc/GMT+12",
+    ]
+    .into_iter()
+    .chain(clock_changes.iter().map(String::as_str))
+    .collect();
+    for (age, expected) in [("168 hours", 0), ("168 hours 1 microsecond", 1)] {
+        sqlx::query("UPDATE groups SET reseal_required_at = now() - $2::interval WHERE id = $1")
+            .bind(group)
+            .bind(age)
+            .execute(&mut *tx)
+            .await
+            .expect("mark the group");
+        for zone in &zones {
+            assert_eq!(
+                count_in_zone(&mut tx, zone).await,
+                Some(expected),
+                "a mark {age} old, session time zone {zone}"
+            );
+        }
+    }
+}
+
+/// Applying 498 waits at most three seconds for a lock, in its own
+/// transaction only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn applying_498_bounds_its_lock_wait(pool: PgPool) {
+    let setting = "SELECT current_setting('lock_timeout')";
+    let mut conn = pool.acquire().await.expect("connection");
+    let before: String = sqlx::query_scalar(setting)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("lock_timeout");
+    assert_ne!(before, "3s", "CALIBRATION: not the connection's own value");
+
+    let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/498_groups_reseal_overdue_count.sql"
+    ))
+    .execute(&mut *tx)
+    .await
+    .expect("498 re-applies over itself");
+    let during: String = sqlx::query_scalar(setting)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("lock_timeout");
+    assert_eq!(during, "3s", "the migration bounds its lock wait");
+    tx.commit().await.expect("commit");
+
+    let after: String = sqlx::query_scalar(setting)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("lock_timeout");
+    assert_eq!(after, before, "the bound ends with the migration");
 }
 
 #[sqlx::test(migrations = "../../migrations")]

@@ -231,7 +231,8 @@ impl GroupRepository {
     }
 
     /// How many groups of the whole instance have owed a re-key for more than
-    /// seven days, or `None` when the database could not count all of them.
+    /// seven days, or `None` when the definer's owner is not a member of
+    /// `epigraph_maintenance` and so cannot count all of them.
     ///
     /// Feeds the `epigraph_groups_reseal_required` gauge (FINAL-PLAN §6.7
     /// point 2). The age clause is the whole point of the instrument: a fresh
@@ -241,8 +242,8 @@ impl GroupRepository {
     /// The count, and the seven days, are migration 498's SECURITY DEFINER
     /// `public.epigraph_groups_reseal_overdue()`. `groups` is under FORCE ROW
     /// LEVEL SECURITY and the sampler has no viewer to stamp, so the definer
-    /// counts every group and returns that one number. It takes no window: a
-    /// caller-chosen one would let a caller date a single group's mark.
+    /// counts every group and returns that one number. The window is fixed in
+    /// its body and does not depend on session settings.
     ///
     /// Do not fall back to a direct `SELECT` on `groups` when the function is
     /// missing: that count would be of what the session reads, not of the
