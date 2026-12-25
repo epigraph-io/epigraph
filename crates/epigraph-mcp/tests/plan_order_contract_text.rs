@@ -173,6 +173,8 @@ fn a_reconstructed_order_is_described_as_no_frozen_plan() {
         "start_workflow_run on it starts a run with wfd1 null",
         "a report under that run is accepted",
         "set_workflow_portability refuses to mark it",
+        "It can differ from chain_order: an outcome report's step_index is the position in \
+         chain_order, not in reconstructed",
     ] {
         assert!(d.contains(needle), "missing {needle:?}; got: {d}");
     }

@@ -308,11 +308,28 @@ fn an_order_the_edges_do_not_fix_is_reported_and_nothing_is_listed() {
     }
 }
 
-/// A later phase's step after an earlier phase's is what `add_step` appends.
+/// A pair from an earlier phase's step to a later one's says nothing new. (It
+/// is not what `add_step` appends to a plan of several phases: that step goes
+/// under the FIRST phase, after the last step, and is not resolved.)
 #[test]
 fn a_step_pair_across_phases_that_agrees_with_them_is_accepted() {
     let r = read(edges(), with(&[pair(S3, S4, S)]));
     assert!(r.resolved, "{:?}", r.unresolved_reasons);
+}
+
+#[test]
+fn a_step_under_the_first_phase_after_the_last_step_is_not_resolved() {
+    const NEW: u128 = 0xd0;
+    let mut e = edges();
+    e.push(edge(NEW, 2));
+    let r = read(e, with(&[pair(P1, NEW, D), pair(S4, NEW, S)]));
+    assert_eq!(
+        unresolved(&r),
+        [
+            UnresolvedReason::StepOrderNotUnique,
+            UnresolvedReason::StepOrderContradictsPhases
+        ]
+    );
 }
 
 #[test]

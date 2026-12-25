@@ -32,11 +32,13 @@
 //! # A plan with no `plan_index` at all
 //!
 //! When no visible `executes` edge carries a `plan_index` (and at least one live
-//! target is readable), every live readable edge is counted unindexed and `items` is empty, as above. [`FrozenPlan::reconstructed`]
-//! then carries the order [`super::reconstructed_plan`] reads from the plan's
-//! structure edges. It is not a frozen plan: its entries have no `plan_index`,
-//! it never enters [`wfd1`], and `digest_echo` stays absent. A plan with even
-//! one indexed edge has no such field.
+//! target is readable), every live readable edge is counted unindexed and
+//! `items` is empty, as above. [`FrozenPlan::reconstructed`] then carries the
+//! order [`super::reconstructed_plan`] reads from the plan's structure edges.
+//! It is not a frozen plan: its entries have no `plan_index`, it never enters
+//! [`wfd1`], and `digest_echo` stays absent. It can differ from `chain_order`,
+//! which is what an outcome report's `step_index` counts. A plan with even one
+//! indexed edge has no such field.
 //!
 //! # `chain_order` is not digested
 //!
@@ -295,7 +297,8 @@ pub struct FrozenPlan {
     #[serde(default)]
     pub chain_order: Vec<Uuid>,
     /// Present only when no visible `executes` edge carries a `plan_index` and
-    /// at least one live target is readable: the order read from the plan's structure edges, or why there is none.
+    /// at least one live target is readable: the order read from the plan's
+    /// structure edges, or why there is none.
     /// Not a frozen plan, never digested, and never merged into `items` (see
     /// the module docs).
     #[serde(default, skip_serializing_if = "Option::is_none")]

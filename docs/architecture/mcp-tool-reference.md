@@ -2018,7 +2018,7 @@ order. A wrong pair that was retracted on purpose reads the same.
 |---|---|
 | `resolved` | the edges give the phases, and the steps of each phase, exactly one order |
 | `items` | when resolved, depth first: thesis, phase, its steps, each step's operations. The fields of a plan item, with `parent_claim_ids` and `order_established` and without `plan_index` |
-| `unordered_operations` | operations with `order_established: false`: no edge records the order of one step's operations, so siblings are listed in id order, which means nothing; an operation under several steps is listed once |
+| `unordered_operations` | operations with `order_established: false`: no edge records the order of one step's operations, so siblings are listed in id order, which means nothing; an operation under several steps is listed once. A sibling whose edge the caller cannot see is not counted, so `true` is not proof that the operation is alone |
 | `unresolved_reasons` | when not resolved, why; `items` is then empty |
 
 The reasons are `hidden_items` (a counted target the caller cannot read; given
@@ -2027,6 +2027,14 @@ alone), `repeated_claim`, `level_unknown`, `level_mismatch`, `several_theses`,
 `step_order_not_unique`, `step_order_contradicts_phases` and
 `retracted_order_contradicts`. They never name a claim. They describe the items
 the caller can read, so another reader of the same plan can get another answer.
+
+Two limits come from claims and edges being shared or incomplete:
+
+- `parent_claim_ids` can name a step that only another generation put the
+  operation under, when both generations execute both claims.
+- A step that `add_step` appends to a plan of several phases goes under the
+  oldest phase but is chained after the last step, so the reading usually gives
+  `step_order_not_unique` and `step_order_contradicts_phases`.
 
 A reconstructed order is not the frozen plan. It has no digest to pin, and it
 does not prove the plan complete: an item whose edge the caller cannot see is
@@ -2037,8 +2045,11 @@ treats the plan as one without a digest:
   generation, not a plan digest, and `report_hierarchical_outcome` accepts a
   report under it. A portability marker does not count for it.
 - `set_workflow_portability` refuses to mark it.
-- An outcome report's `step_index` is resolved as for any plan (see
-  `chain_order`), never through `reconstructed`.
+- An outcome report's `step_index` is the position in `chain_order`, as for any
+  plan, never the position in `reconstructed`. The two can differ: for example
+  `chain_order` has no edge that orders the steps of two phases, and falls back
+  to creation order there, which means nothing for steps written together. Count
+  steps in `chain_order` when you report.
 
 ## set_workflow_portability
 

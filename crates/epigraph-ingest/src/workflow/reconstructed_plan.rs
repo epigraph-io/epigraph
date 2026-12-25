@@ -31,7 +31,13 @@
 //!
 //! A resolved reading is not a proof that the plan is complete: an item whose
 //! edge the caller cannot see is not counted, and when what is left still has
-//! one order, nothing here shows that it is missing.
+//! one order, nothing here shows that it is missing. An operation's
+//! `order_established` has the same limit: a sibling whose edge the caller
+//! cannot see does not count.
+//!
+//! A plan of several phases is usually not resolved after `add_step` appends
+//! to it: the step goes under the oldest phase but is chained after the last
+//! step.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -118,10 +124,13 @@ pub struct ReconstructedItem {
     pub level: u32,
     pub claim_id: Uuid,
     /// The plan's items that decompose to this one, in id order. An operation
-    /// under several steps is listed once, under the first of them.
+    /// under several steps is listed once, under the first of them. Claims are
+    /// shared by the generations of one `canonical_name`, so a parent can be
+    /// one that only another generation gave this item.
     pub parent_claim_ids: Vec<Uuid>,
     /// False for an operation that shares its step with another operation or
-    /// sits under several steps: its place in the list is not the plan's.
+    /// sits under several steps: its place in the list is not the plan's. A
+    /// sibling whose edge the caller cannot see is not counted.
     pub order_established: bool,
     pub content: String,
     pub phase: Option<serde_json::Value>,
