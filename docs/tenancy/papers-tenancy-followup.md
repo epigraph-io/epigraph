@@ -201,6 +201,10 @@ paper only while no other group's claim or edge references it. Until that lands,
 claim's `asserts` edge from a group paper stays the group's, and an application session cannot
 privatize a public paper at all (246's visibility guard).
 
+Since migration 474 the number `narrow_claims` reports for a claim that leaves public
+(`epigraph_narrowing_readers_losing`, 396) counts the agents every reader can read: a group's
+author nodes read nothing and are not in it.
+
 ### Still open
 
 * Author nodes on widening: done by migration 476, section 8. The narrowing rule for a public
@@ -214,9 +218,6 @@ privatize a public paper at all (246's visibility guard).
   (`MET_ENDPOINTS`, `settle_world_edges_with_private_endpoints`) meet endpoint rows by type with
   no agent arm; they only narrow, so they make no edge public. (Migrations 368's and 406's edge
   followers did the same until migration 475, which has both read `epigraph_node_tenancy`.)
-* Migration 396's `epigraph_narrow_own_claims` audience estimate counts `public.agents` under
-  its definer, which now includes every group's author nodes: an instance-wide count, not a
-  per-group one.
 * Author nodes that earlier non-public ingests created stay public (405 re-scopes nothing) until
   `epigraph-operator scope-authors` gives them to their group: it takes the nodes that only one
   group's rows name, and lists and leaves the others (migration 475's guard holds the same rule).

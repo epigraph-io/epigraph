@@ -620,7 +620,8 @@ The roles:
     read T by the resolved viewer's rule (live memberships with their lapse and role-derived
     arms, and the operated-agent team arm), plus one per live role binding on S with no binding
     of the same role on T (role-derived readers are not enumerated). Leaving public counts the
-    guest audience and every agent that does not read T, so it is never 0.
+    guest audience and every agent that does not read T, a group's author nodes excepted
+    (migration 474), so it is never 0.
   * **Admitted** when `readers_losing = 0` (`admitted_by: no_reader_loses`, or
     `undo_no_reader_loses` when the claim had been shared), or when a
     `claim.publicized` (for `group`) or `claim.shared_with_team` (for `private`) audit row by the

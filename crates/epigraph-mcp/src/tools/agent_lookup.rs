@@ -93,19 +93,23 @@ pub async fn get_agent(
 }
 
 /// MCP `countersign_authorship`: the named person (or its live operator)
-/// confirms or declines a pending authorship (`epigraph_db::countersign`).
+/// confirms or declines a pending authorship (`epigraph_db::countersign`). The
+/// old id of a merged paper acts on the surviving one, as in the REST twin.
 pub async fn countersign_authorship(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,
     params: crate::types::CountersignAuthorshipParams,
 ) -> Result<CallToolResult, McpError> {
-    let paper = parse_uuid(&params.paper_id)?;
+    let asked = parse_uuid(&params.paper_id)?;
     let agent = params.agent_id.as_deref().map(parse_uuid).transpose()?;
     let ingested_by = params.ingested_by.as_deref().map(parse_uuid).transpose()?;
     let decision =
         epigraph_db::CountersignDecision::parse(&params.decision).map_err(db_param_error)?;
     let mut tx = scoped(server, "countersign_authorship")?
         .begin_as(viewer)
+        .await
+        .map_err(crate::errors::db_caller_error)?;
+    let paper = epigraph_db::PaperRepository::resolve_merged_conn(&mut tx, asked)
         .await
         .map_err(crate::errors::db_caller_error)?;
     let rows = match epigraph_db::CountersignRepository::countersign_conn(
@@ -124,7 +128,7 @@ pub async fn countersign_authorship(
         Err(e) => return Err(crate::errors::db_caller_error(e)),
     };
     tx.commit().await.map_err(internal_error)?;
-    let body = if rows.is_empty() {
+    let mut body = if rows.is_empty() {
         serde_json::json!({
             "paper_id": paper,
             "decision": decision.as_str(),
@@ -140,6 +144,9 @@ pub async fn countersign_authorship(
             "changed": rows,
         })
     };
+    if paper != asked {
+        body["resolved_from"] = serde_json::json!(asked);
+    }
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&body).map_err(internal_error)?,
     )]))

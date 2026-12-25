@@ -29,7 +29,9 @@
 //!   built on since the act is refused with SHR13 (ruling R8);
 //! * `readers_losing` counts every arm of the source audience, not only its
 //!   direct members: a teammate's operated agents (operator link and 149
-//!   client allowance) and a live role binding on the source team.
+//!   client allowance) and a live role binding on the source team;
+//! * leaving public is counted over the agents every reader can read: a
+//!   group's author node is not among them (migration 474).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -1199,4 +1201,265 @@ async fn a_live_role_binding_on_the_team_counts_as_a_reader_losing(pool: PgPool)
         tenancy(&pool, "claims", c).await,
         ("group".to_string(), home)
     );
+}
+
+// ---- the estimate counts the agents every reader can read (migration 474) ----
+
+/// (agents every reader can read, group author nodes), read past row security.
+async fn agent_counts(pool: &PgPool) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE scope_group_id IS NULL), \
+                count(*) FILTER (WHERE scope_group_id IS NOT NULL) FROM agents",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count agents")
+}
+
+/// The number the act shows `agent` for taking `claim` out of public: no act
+/// of theirs opens a window, so it is refused with SHR11, says how many
+/// readers would lose the claim, and changes nothing. The act has no dry run;
+/// this refusal is its preview.
+async fn previewed(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid) -> i64 {
+    let err = narrow(pool, s, agent, &[claim], "group")
+        .await
+        .expect_err("leaving public removes readers, and no act opens a window");
+    assert!(err.message.contains("SHR11"), "{err:?}");
+    let (before, _) = err
+        .message
+        .split_once(" reader(s) would lose it")
+        .unwrap_or_else(|| panic!("the refusal names the number: {err:?}"));
+    before
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("a number before 'reader(s)': {err:?}"))
+}
+
+/// Ingest a one-atom document by `authors` into `group` as `agent`.
+async fn ingest_into(pool: &PgPool, s: &AppRole, agent: Uuid, group: Uuid, authors: &[&str]) {
+    let extraction: epigraph_ingest::document::schema::DocumentExtraction =
+        serde_json::from_value(serde_json::json!({
+            "source": {
+                "title": "Narrowing estimate paper", "doi": "10.9999/narrowing-estimate",
+                "source_type": "Paper",
+                "authors": authors.iter().map(|n| serde_json::json!({"name": n}))
+                    .collect::<Vec<_>>(),
+            },
+            "thesis": "Narrowing estimate thesis", "thesis_derivation": "TopDown",
+            "sections": [{"title": "S", "paragraphs": [{
+                "text": "Narrowing estimate paragraph", "atoms": ["Narrowing estimate atom"],
+                "generality": [3], "confidence": 0.8
+            }]}],
+            "relationships": []
+        }))
+        .expect("extraction");
+    epigraph_mcp::tools::ingestion::do_ingest_document(
+        &s.server,
+        &viewer(pool, agent).await,
+        &extraction,
+        Some(&token(agent)),
+        epigraph_core::VisibilityChoice::Team(Some(group)),
+    )
+    .await
+    .expect("the team ingest");
+}
+
+/// Leaving public is counted over the agents every reader can read (migration
+/// 474): a team's ingest that adds two group author nodes leaves the number as
+/// it was, for a stranger to the team, for a member and for a member through a
+/// role. Control: one more registered agent raises each by exactly one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_group_author_node_is_not_a_reader_losing(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (writer, _) = fixture::seed_human_operator(&pool, "estimate-writer").await;
+    let (stranger, _) = fixture::seed_human_operator(&pool, "estimate-stranger").await;
+    let (member, _) = fixture::seed_human_operator(&pool, "estimate-member").await;
+    let (by_role, _) = fixture::seed_human_operator(&pool, "estimate-by-role").await;
+    let g = fixture::verb_team_group(&pool, "estimate team", writer).await;
+    fixture::verb_team_group_add(&pool, g, member, "reader").await;
+    let role = format!("role:estimate-{}", Uuid::new_v4().simple());
+    fixture::bind_new_role_to_group(&pool, &role, g, "reader", false).await;
+    fixture::grant_role_now(&pool, &role, by_role).await;
+
+    // PREMISE: who reads the team is what the three arms are named for.
+    let teams = write_as(&pool, &s, writer, submit("the team's own", "team", Some(g))).await;
+    assert!(!reads(&pool, &s, stranger, teams).await, "a stranger");
+    assert!(reads(&pool, &s, member, teams).await, "a member");
+    assert!(reads(&pool, &s, by_role, teams).await, "a member by role");
+
+    let mut arms = Vec::new();
+    for (who, agent) in [
+        ("stranger", stranger),
+        ("member", member),
+        ("member by role", by_role),
+    ] {
+        let c = write_as(&pool, &s, agent, submit(who, "public", None)).await;
+        assert_eq!(tenancy(&pool, "claims", c).await.0, "public", "{who}");
+        arms.push((who, agent, c, previewed(&pool, &s, agent, c).await));
+    }
+
+    let (open, scoped) = agent_counts(&pool).await;
+    ingest_into(
+        &pool,
+        &s,
+        writer,
+        g,
+        &["Ilse Marrowby-Quint", "Teodor Vance-Aldous"],
+    )
+    .await;
+    assert_eq!(
+        agent_counts(&pool).await,
+        (open, scoped + 2),
+        "CALIBRATION: the ingest added its two authors as the team's nodes, and no other agent"
+    );
+    for (who, agent, c, before) in &arms {
+        assert_eq!(
+            previewed(&pool, &s, *agent, *c).await,
+            *before,
+            "{who}: a group author node reads nothing"
+        );
+    }
+
+    // The control: a registered agent is a reader of what is public.
+    seed_agent(&pool).await;
+    for (who, agent, c, before) in &arms {
+        assert_eq!(
+            previewed(&pool, &s, *agent, *c).await,
+            *before + 1,
+            "{who}: one more registered agent"
+        );
+        assert_eq!(tenancy(&pool, "claims", *c).await.0, "public", "{who}");
+    }
+    assert!(narrowed_events(&pool).await.is_empty(), "nothing audited");
+}
+
+/// `epigraph_narrowing_readers_losing(true, target, target)`, as maintenance.
+async fn estimate_out_of_public(pool: &PgPool, target: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT public.epigraph_narrowing_readers_losing(true, $1, $1)")
+        .bind(target)
+        .fetch_one(pool)
+        .await
+        .expect("the estimate")
+}
+
+/// A group author node of `group`, as an ingest leaves one.
+async fn group_author_node(pool: &PgPool, group: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agents (id, public_key, display_name, key_kind, scope_group_id, \
+                             scoped_name_key) \
+         VALUES ($1, uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()), \
+                 'A Group Author', 'seed-derived', $2, \
+                 uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()))",
+    )
+    .bind(id)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("group author node");
+    id
+}
+
+/// The readers that stay are taken from the same agents as the total, so a
+/// group author node given a membership row of the target does not lower the
+/// number. Control: a registered agent given one lowers it by exactly one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_group_author_node_holding_a_membership_does_not_lower_the_estimate(pool: PgPool) {
+    let t = team(&pool, "estimate target").await;
+    let node = group_author_node(&pool, t).await;
+    let plain = seed_agent(&pool).await;
+    let before = estimate_out_of_public(&pool, t).await;
+    add_member(&pool, t, node, "reader").await;
+    assert_eq!(estimate_out_of_public(&pool, t).await, before);
+    add_member(&pool, t, plain, "reader").await;
+    assert_eq!(estimate_out_of_public(&pool, t).await, before - 1);
+}
+
+async fn estimate_body_md5(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT md5(prosrc) FROM pg_proc WHERE oid = \
+           'public.epigraph_narrowing_readers_losing(boolean, uuid, uuid)'::regprocedure",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("body")
+}
+
+/// `docs/runbooks/474-undo.sql` puts 396's body back, twice over, and 474
+/// applies on it again; neither file touches a body it does not know. Owner
+/// and grants stay as they were throughout.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_474_undo_restores_the_396_body_and_neither_file_reverts_another(pool: PgPool) {
+    const BODY_396: &str = "053ad8e5706be07d3d0444108a06dd9c";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).expect(p);
+    let migration = read("migrations/474_narrowing_estimate_skips_group_author_nodes.sql");
+    let undo = read("docs/runbooks/474-undo.sql");
+    let authority = || async {
+        sqlx::query_as::<_, (String, Option<String>, bool, Option<Vec<String>>)>(
+            "SELECT proowner::regrole::text, proacl::text, prosecdef, proconfig FROM pg_proc \
+              WHERE oid = \
+               'public.epigraph_narrowing_readers_losing(boolean, uuid, uuid)'::regprocedure",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("authority")
+    };
+
+    let t = team(&pool, "undo target").await;
+    let head = estimate_body_md5(&pool).await;
+    let held = authority().await;
+    assert_ne!(head, BODY_396, "474's body is live at head");
+    let estimate = estimate_out_of_public(&pool, t).await;
+    group_author_node(&pool, t).await;
+    assert_eq!(estimate_out_of_public(&pool, t).await, estimate);
+
+    for _ in 0..2 {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .expect("the undo applies, twice");
+        assert_eq!(estimate_body_md5(&pool).await, BODY_396);
+        assert_eq!(authority().await, held);
+    }
+    assert_eq!(
+        estimate_out_of_public(&pool, t).await,
+        estimate + 1,
+        "396's body counts every agent row"
+    );
+
+    sqlx::raw_sql(&migration)
+        .execute(&pool)
+        .await
+        .expect("474 applies on 396's body");
+    assert_eq!(estimate_body_md5(&pool).await, head);
+    assert_eq!(authority().await, held);
+
+    // A later re-statement is reverted by neither.
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION public.epigraph_narrowing_readers_losing( \
+             p_from_public boolean, p_from_group uuid, p_to_group uuid) RETURNS bigint \
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+         AS 'SELECT 7::bigint'",
+    )
+    .execute(&pool)
+    .await
+    .expect("a later body");
+    let later = estimate_body_md5(&pool).await;
+    for (file, sql) in [("474", &migration), ("474-undo", &undo)] {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let err = sqlx::raw_sql(sql)
+            .execute(&mut *conn)
+            .await
+            .expect_err("a body it does not know");
+        assert_eq!(
+            err.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("55000"),
+            "{file}: {err}"
+        );
+        // The undo's own BEGIN is left aborted.
+        sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.ok();
+        assert_eq!(estimate_body_md5(&pool).await, later, "{file}");
+    }
 }

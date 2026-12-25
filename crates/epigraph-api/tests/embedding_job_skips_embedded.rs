@@ -280,3 +280,65 @@ async fn an_opted_out_plan_claim_costs_no_provider_call_and_gets_no_vector(pool:
         result.output
     );
 }
+
+/// The job of a claim that left the embedded population after it was enqueued
+/// is finished, not failed: no provider call, no vector, and a skip that names
+/// neither the claim's text nor which rule applied. One arm per clause of
+/// `EMBEDDABLE_POPULATION`, plus a deleted row; every arm is run and reported
+/// before the test fails, so one arm cannot hide another. (The sealed arm is
+/// `claims_embedding_outbox_http.rs`'s
+/// `a_sealed_claims_job_is_skipped_without_writing_a_vector`.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_left_the_embedded_population_is_skipped(pool: PgPool) {
+    let mut wrong = Vec::new();
+    for (case, sql) in [
+        (
+            "retired",
+            "UPDATE claims SET is_current = false WHERE id = $1",
+        ),
+        (
+            "telemetry label",
+            "UPDATE claims SET labels = ARRAY['telemetry'] WHERE id = $1",
+        ),
+        (
+            "properties.event",
+            "UPDATE claims SET properties = '{\"event\": \"x\"}'::jsonb WHERE id = $1",
+        ),
+        ("deleted", "DELETE FROM claims WHERE id = $1"),
+    ] {
+        let claim = seed(
+            &pool,
+            &format!("a claim that is {case} before its job runs"),
+        )
+        .await;
+        let changed = sqlx::query(sql)
+            .bind(claim)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("CALIBRATION: {case}: {e}"))
+            .rows_affected();
+        assert_eq!(changed, 1, "CALIBRATION: {case}");
+
+        let provider = Arc::new(CountingProvider::new(None));
+        let result = run_job(&pool, claim, Arc::clone(&provider)).await;
+        let calls = provider.calls.load(Ordering::SeqCst);
+        let embedded: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM claims WHERE id = $1 AND embedding IS NOT NULL",
+        )
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("count the claim's vectors");
+        let skip = serde_json::json!({
+            "claim_id": claim,
+            "skipped": "not_in_embedded_population",
+        });
+        match result {
+            Ok(r) if r.output == skip && calls == 0 && embedded == 0 => {}
+            other => wrong.push(format!(
+                "{case}: {calls} provider calls, {embedded} vectors, {other:?}"
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
