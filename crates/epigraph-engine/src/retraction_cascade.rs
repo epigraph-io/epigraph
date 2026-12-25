@@ -113,8 +113,9 @@
 //! so there a BBA can be one step behind. An act keeps the cache of a compound
 //! that did not move itself, as this cascade does everywhere, and stops there.
 //! The replay judges it once the compound's edges have their new BBAs
-//! ([`settle_rederived`]): a cache that is no fold of the BBAs the compound
-//! holds is vacated, and the walk goes on from it.
+//! ([`settle_rederived`]), where it may have been written since the act or for
+//! another audience than the compound has now: a cache that is no fold of the
+//! BBAs the compound holds is vacated, and the walk goes on from it.
 //!
 //! **What the act's caller cannot repair.** A target it cannot write (or an
 //! edge it cannot re-derive) keeps its BBA and its cache together, and one it
@@ -2368,8 +2369,10 @@ async fn settle(
 /// also judges a compound's cache then, as an act does for a compound that
 /// moved: evidence added since the act can have folded in a BBA that is
 /// replaced now. One that is no fold of what the compound holds is vacated.
-/// Only a cache that may have been written since is judged: an older one holds
-/// nothing the act replaces, and stays, as it does in the other cascades.
+/// Only a cache that may have been written since, or for another audience than
+/// the compound has now, is judged
+/// (`DerivationScopeRepository::cache_may_be_written_since`): any other one
+/// holds nothing the act replaces, and stays, as it does in the other cascades.
 async fn settle_rederived(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -2388,7 +2391,9 @@ async fn settle_rederived(
             &mut *conn, viewer, claim_id, acted_at,
         )
         .await
-        .map_err(|e| downstream_failed("read a compound's fold time", &e.to_string()))?
+        .map_err(|e| {
+            downstream_failed("read when a compound's cache was written", &e.to_string())
+        })?
     {
         crate::edge_factor::settle_unrefolded_cache(&mut *conn, viewer, claim_id)
             .await

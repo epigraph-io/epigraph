@@ -398,13 +398,36 @@ impl DerivationScopeRepository {
     }
 
     /// Whether the cached belief of `claim_id` MAY HAVE BEEN WRITTEN SINCE
-    /// `since`, as far as the row shows: its fold time
-    /// (`claims.belief_folded_at`, migration 415) is `since` or later, or it is
-    /// unknown (NULL), or the interval is certain (Bel 1 or Pl 0). The fold
-    /// time moves only with a changed value, and further input leaves a certain
-    /// interval as it is while the mass on the empty set changes.
+    /// `since`, OR FOR ANOTHER AUDIENCE THAN THE CLAIM HAS NOW, as far as the
+    /// record shows. One of:
     ///
-    /// `true` for a claim the viewer cannot read.
+    /// * its fold time (`claims.belief_folded_at`, migration 415) is `since` or
+    ///   later, or unknown (NULL), or the interval is certain (Bel 1 or Pl 0):
+    ///   the fold time moves only with a changed value, and further input
+    ///   leaves a certain interval as it is while the mass on the empty set
+    ///   changes;
+    /// * a publicize or a share moved the claim, at any time
+    ///   (`security_events`, `details.claim_ids`: every claim the act moved,
+    ///   the revisions a share brought along included), so the value may have
+    ///   been folded for the audience of before;
+    /// * a privatization plan moved it from one group into another or back to
+    ///   where it was (`privatization_audit`), at any time.
+    ///
+    /// The fold time is the moment of the write (`clock_timestamp()`), and a
+    /// fold reads its input before it writes, so a value dated before `since`
+    /// was read before `since`. A move's record bears the time its transaction
+    /// BEGAN, and nothing stored says when it ended, so no comparison of that
+    /// time with `since` or with the fold time tells which came first: a
+    /// recorded move counts whenever it was. The answer errs towards `true`,
+    /// also for a claim that was folded again after its move.
+    ///
+    /// Not seen: a move whose record does not name its claims. The operator
+    /// commands that move claims between groups, or reverse a restriction, name
+    /// them in a manifest file only. A narrowing adds no reader and is left out.
+    ///
+    /// `true` for a claim the viewer cannot read. Maintenance connection only:
+    /// row security hides both audit tables from any other session, which
+    /// would be answered from the claim row alone.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
@@ -421,6 +444,13 @@ impl DerivationScopeRepository {
                    AND c.belief_folded_at < $2 \
                    AND COALESCE(c.belief, 0) < 1 - 1e-9 \
                    AND COALESCE(c.plausibility, 1) > 1e-9 \
+                   AND NOT EXISTS (SELECT 1 FROM security_events e \
+                         WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
+                           AND e.success \
+                           AND (e.details->'claim_ids') @> jsonb_build_array(c.id)) \
+                   AND NOT EXISTS (SELECT 1 FROM privatization_audit a \
+                         WHERE a.entity_id = c.id AND a.kind = 'claim' \
+                           AND a.action IN ('item.reassign', 'item.revert')) \
                    /* {VISIBILITY:c} */)",
             3,
         );

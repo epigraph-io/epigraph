@@ -517,11 +517,18 @@ async fn submit_frame(pool: &PgPool, claim: Uuid) -> (Uuid, i32) {
 /// A strongly refuting BBA on `claim`, by `agent`, citing `evidence`, on the
 /// frame of the claim's submit BBA (so it folds into the same cache).
 async fn refuting_bba(pool: &PgPool, claim: Uuid, agent: Uuid, evidence: Uuid) {
+    refuting_bba_of(pool, claim, agent, evidence, 0.9).await;
+}
+
+/// [`refuting_bba`] of mass `t`; 1 is a categorical one.
+async fn refuting_bba_of(pool: &PgPool, claim: Uuid, agent: Uuid, evidence: Uuid, t: f64) {
     let (frame, n) = submit_frame(pool, claim).await;
     let all = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
     let mut masses = serde_json::Map::new();
-    masses.insert("1".to_string(), serde_json::json!(0.9));
-    masses.insert(all, serde_json::json!(0.1));
+    masses.insert("1".to_string(), serde_json::json!(t));
+    if t < 1.0 {
+        masses.insert(all, serde_json::json!(1.0 - t));
+    }
     MassFunctionRepository::store_for_evidence(
         pool,
         claim,
@@ -1853,6 +1860,11 @@ async fn wire(pool: &PgPool, source: Uuid, agent: Uuid, claim: Uuid, relationshi
 /// `agent` adds supporting evidence through MCP `update_with_evidence`, which
 /// writes the claim's cache as a fold of all its BBAs.
 async fn support_through_mcp(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid) {
+    support_with(pool, s, agent, claim, "an observation").await;
+}
+
+/// [`support_through_mcp`] with evidence of its own words.
+async fn support_with(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid, what: &str) {
     let before = cache(pool, claim).await;
     update_with_evidence(
         &s.server,
@@ -1861,7 +1873,7 @@ async fn support_through_mcp(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uui
             claim_id: claim.to_string(),
             canonical_name: None,
             step_index: None,
-            evidence_data: format!("an observation for {claim}"),
+            evidence_data: format!("{what} for {claim}"),
             evidence_type: "empirical".to_string(),
             supports: true,
             strength: 0.8,
@@ -4501,8 +4513,15 @@ async fn the_share_lock_is_the_definers_and_an_operated_agents_is_its_operators(
     assert_eq!(share_locks_held(&pool).await, [human_home]);
 }
 
-/// `agent` adds `times` certain observations for `claim`.
-async fn certain_evidence(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid, times: usize) {
+/// `agent` adds `times` certain observations for `claim`, or against it.
+async fn certain_evidence(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    claim: Uuid,
+    supports: bool,
+    times: usize,
+) {
     for _ in 0..times {
         update_with_evidence(
             &s.server,
@@ -4513,7 +4532,7 @@ async fn certain_evidence(pool: &PgPool, s: &AppRole, agent: Uuid, claim: Uuid, 
                 step_index: None,
                 evidence_data: format!("a certain observation {}", Uuid::new_v4()),
                 evidence_type: "empirical".to_string(),
-                supports: true,
+                supports,
                 strength: 1.0,
                 source_url: None,
                 labels: vec![],
@@ -4567,28 +4586,41 @@ async fn the_replay_keeps_a_compounds_cache_written_before_the_act(pool: PgPool)
 
 /// Where the fold time does not show whether a compound's cache was written
 /// since the act, the replay judges it: a fold time that is unknown, and a
-/// certain interval, which further input leaves as it is while the mass on the
-/// empty set changes. Two worlds that differ in the input left behind read
-/// alike afterwards.
+/// certain interval (Bel 1, or Pl 0), which further input leaves as it is while
+/// the mass on the empty set changes. Two worlds that differ in the input left
+/// behind read alike afterwards.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_replay_judges_a_compounds_cache_whose_age_does_not_show(pool: PgPool) {
     let s = app_role(&pool).await;
     let (eve, _) = fixture::seed_human_operator(&pool, "age-author").await;
     let (dora, _) = fixture::seed_human_operator(&pool, "age-owner").await;
-    for unknown in [true, false] {
+    // `None`: the fold time is unknown. Else the side the value is certain on.
+    for certain in [None, Some(true), Some(false)] {
         let mut worlds = Vec::new();
         let mut window = Vec::new();
         for mass in [0.6, 0.3] {
-            let name = |n: &str| format!("{n} {mass} {unknown}");
+            let name = |n: &str| format!("{n} {mass} {certain:?}");
             let from = write(&pool, &s, eve, &name("moved"), "private", None).await;
             hide_input(&pool, &s, eve, from, mass).await;
             let compound = write(&pool, &s, dora, &name("compound"), "public", None).await;
-            if !unknown {
-                certain_evidence(&pool, &s, dora, compound, 40).await;
+            match certain {
+                Some(true) => certain_evidence(&pool, &s, dora, compound, true, 40).await,
+                Some(false) => {
+                    let evidence = fixture::seed_evidence(&pool, compound, "reference").await;
+                    refuting_bba_of(&pool, compound, dora, evidence, 1.0).await;
+                    refold(&pool, &s, dora, compound).await;
+                }
+                None => {}
             }
             let part = write(&pool, &s, dora, &name("part"), "public", None).await;
             decompose(&pool, compound, part).await;
-            wire_refutation(&pool, from, dora, compound).await;
+            // Against the certain side, so that it moves the empty set's mass.
+            let against = if certain == Some(false) {
+                "supports"
+            } else {
+                "refutes"
+            };
+            wire(&pool, from, dora, compound, against).await;
             publicize(&pool, &s, eve, &[from])
                 .await
                 .expect("publicized");
@@ -4602,7 +4634,16 @@ async fn the_replay_judges_a_compounds_cache_whose_age_does_not_show(pool: PgPoo
                 .expect("the fold time")
             };
             let before = folded_at().await;
-            if unknown {
+            if let Some(side) = certain {
+                certain_evidence(&pool, &s, dora, compound, side, 1).await;
+                assert_eq!(folded_at().await, before, "PREMISE: the time stays");
+                let (_, bel, pl) = cache(&pool, compound).await;
+                assert_eq!(
+                    (bel > Some(1.0 - 1e-9), pl < Some(1e-9)),
+                    (side, !side),
+                    "PREMISE: {bel:?} {pl:?}"
+                );
+            } else {
                 support_through_mcp(&pool, &s, dora, compound).await;
                 let mut conn = pool.acquire().await.expect("acquire");
                 for statement in [
@@ -4616,19 +4657,16 @@ async fn the_replay_judges_a_compounds_cache_whose_age_does_not_show(pool: PgPoo
                         .expect("forget the fold time");
                 }
                 assert_eq!(folded_at().await, None, "PREMISE");
-            } else {
-                certain_evidence(&pool, &s, dora, compound, 1).await;
-                assert_eq!(folded_at().await, before, "PREMISE: the time stays");
             }
             window.push(numbers(&pool, &s, eve, compound, false).await);
             worlds.push(compound);
         }
-        assert_ne!(window[0], window[1], "PREMISE: unknown={unknown}");
+        assert_ne!(window[0], window[1], "PREMISE: {certain:?}");
         replay(&pool).await;
         assert_eq!(
             numbers(&pool, &s, eve, worlds[0], false).await,
             numbers(&pool, &s, eve, worlds[1], false).await,
-            "unknown={unknown}"
+            "{certain:?}"
         );
     }
 }
@@ -4669,4 +4707,339 @@ async fn evidence_between_two_acts_is_judged_by_the_first_ones_replay(pool: PgPo
         }
         assert_eq!(read[0], read[1], "later_first={later_first}");
     }
+}
+
+/// How [`the_replay_judges_a_compound_a_later_act_moved`] moves the compound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaterMove {
+    Publicize,
+    Share,
+    PlanRevert,
+}
+
+/// Put `claim`, private to `group`, back to public as the revert of a
+/// privatization plan does: the plan's record, then the move.
+async fn revert_a_plan(tx: &mut sqlx::PgConnection, actor: Uuid, claim: Uuid, group: Uuid) {
+    use epigraph_db::repos::privatization::{
+        ItemAuditBatch, ItemAuditDirection, PrivatizationRepository,
+    };
+    // Who may plan what is not asked here: the plan is put in place as it is.
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("past the plan guards");
+    let plan_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO privatization_plans (state, mode, target_group_id, selector, created_by) \
+         VALUES ('applied', 'restrict', $1, '{}'::jsonb, $2) RETURNING id",
+    )
+    .bind(group)
+    .bind(actor)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("a plan");
+    sqlx::query(
+        "INSERT INTO privatization_plan_items (plan_id, kind, entity_id, depth, \
+                before_visibility, before_owner_group_id, before_had_embedding, state) \
+         VALUES ($1, 'claim', $2, 0, 'public', $3, false, 'applied')",
+    )
+    .bind(plan_id)
+    .bind(claim)
+    .bind(group)
+    .execute(&mut *tx)
+    .await
+    .expect("its item");
+    sqlx::query("SET LOCAL session_replication_role = origin")
+        .execute(&mut *tx)
+        .await
+        .expect("the guards again");
+    let recorded = PrivatizationRepository::record_item_audit_conn(
+        &mut *tx,
+        ItemAuditBatch {
+            plan_id,
+            actor_agent_id: actor,
+            action: "item.revert",
+            entity_ids: &[claim],
+            correlation_id: None,
+            direction: ItemAuditDirection::Revert,
+            target_group_id: group,
+        },
+    )
+    .await
+    .expect("the record");
+    let moved = PrivatizationRepository::restore_claims_conn(&mut *tx, plan_id, &[claim], group)
+        .await
+        .expect("the move");
+    assert_eq!((recorded, moved), (1, 1), "PREMISE");
+    PrivatizationRepository::recompute_boundary_meet_conn(&mut *tx, &[claim])
+        .await
+        .expect("the edges");
+}
+
+/// A claim of `author` with a hidden input of weight `mass`, and a compound it
+/// refutes that has folded what it gives. `targets` claims are refuted; the
+/// compound is the last of them in id order, the order an act takes them in.
+async fn compound_downstream(
+    pool: &PgPool,
+    s: &AppRole,
+    author: Uuid,
+    mass: f64,
+    targets: usize,
+    label: &str,
+) -> (Uuid, Uuid) {
+    let private =
+        |text: String| async move { write(pool, s, author, &text, "private", None).await };
+    let from = private(format!("moved {mass} {label}")).await;
+    hide_input(pool, s, author, from, mass).await;
+    let mut to = Vec::new();
+    for i in 0..targets {
+        to.push(private(format!("target {i} {mass} {label}")).await);
+    }
+    to.sort();
+    for target in &to {
+        wire_refutation(pool, from, author, *target).await;
+    }
+    let compound = *to.last().expect("a target");
+    let part = private(format!("part {mass} {label}")).await;
+    decompose(pool, compound, part).await;
+    support_through_mcp(pool, s, author, compound).await;
+    (from, compound)
+}
+
+/// Widen `claim` by the database function alone, and refold it: what a server
+/// does that leaves all claims downstream to the replay. The act's time.
+async fn widen_alone(
+    pool: &PgPool,
+    s: &AppRole,
+    actor: Uuid,
+    claim: Uuid,
+    into: Option<Uuid>,
+) -> chrono::DateTime<chrono::Utc> {
+    let v = viewer(pool, actor).await;
+    let mut conn = s.scoped.acquire_as(&v).await.expect("stamped");
+    sqlx::query(if into.is_some() {
+        "SELECT * FROM epigraph_share_claims_with_team(ARRAY[$1], $2, 'the act')"
+    } else {
+        "SELECT * FROM epigraph_publicize_claims(ARRAY[$1], 'the act') WHERE $2::uuid IS NULL"
+    })
+    .bind(claim)
+    .bind(into)
+    .fetch_all(&mut *conn)
+    .await
+    .expect("the act");
+    drop(conn);
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    epigraph_engine::edge_factor::recompute_widened_claim_cached_belief(
+        &mut pool.acquire().await.expect("acquire"),
+        &bypass,
+        claim,
+    )
+    .await
+    .expect("the moved claim's own value");
+    last_act(pool).await
+}
+
+/// The time the last recorded publicize or share bears.
+async fn last_act(pool: &PgPool) -> chrono::DateTime<chrono::Utc> {
+    sqlx::query_scalar(
+        "SELECT max(created_at) FROM security_events \
+          WHERE event_type IN ('claim.publicized', 'claim.shared_with_team')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("the act's time")
+}
+
+/// Whether a replay of an act at `since` judges the compound, asked as the
+/// replay's own login (`maintenance`) reads the records.
+async fn is_judged(
+    pool: &PgPool,
+    maintenance: &PgPool,
+    compound: Uuid,
+    since: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let (_scoped, bypass) = fixture::bypass(pool).await;
+    epigraph_db::repos::derivation_scope::DerivationScopeRepository::cache_may_be_written_since(
+        maintenance,
+        &bypass,
+        compound,
+        since,
+    )
+    .await
+    .expect("ask")
+}
+
+/// A compound that another act moved was folded for the audience of before, as
+/// far as the record shows: the replay judges its cache, however old. Two worlds
+/// that differ in the input left behind read alike afterwards, whichever act
+/// moved the compound, and whether the first act stopped at its limit or was
+/// recorded by a server that leaves all claims downstream to the replay.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_judges_a_compound_a_later_act_moved(pool: PgPool) {
+    use epigraph_engine::retraction_cascade::MAX_ACT_DOWNSTREAM;
+    let s = app_role(&pool).await;
+    let t = team(&pool, "later-team").await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "later-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "later-reader").await;
+    add_member(&pool, t, eve, "admin").await;
+    add_member(&pool, t, dora, "reader").await;
+    let maintenance = fixture::downgraded_pool(&pool, "epigraph_maintenance").await;
+    for (by, past_limit) in [
+        (LaterMove::Publicize, true),
+        (LaterMove::Publicize, false),
+        (LaterMove::Share, false),
+        (LaterMove::PlanRevert, false),
+    ] {
+        let shape = format!("{by:?} past_limit={past_limit}");
+        let (mut worlds, mut judged) = (Vec::new(), Vec::new());
+        for mass in [0.9, 0.1] {
+            let targets = if past_limit {
+                MAX_ACT_DOWNSTREAM + 1
+            } else {
+                1
+            };
+            let (from, compound) = compound_downstream(&pool, &s, eve, mass, targets, &shape).await;
+            let folded = cache(&pool, compound).await;
+            let since = if past_limit {
+                publicize(&pool, &s, eve, &[from]).await.expect("the act");
+                last_act(&pool).await
+            } else {
+                let into = (by == LaterMove::Share).then_some(t);
+                widen_alone(&pool, &s, eve, from, into).await
+            };
+            assert!(
+                !is_judged(&pool, &maintenance, compound, since).await,
+                "PREMISE: {shape}: nothing has moved it"
+            );
+            match by {
+                LaterMove::Publicize => {
+                    publicize(&pool, &s, eve, &[compound]).await.expect("moved");
+                }
+                LaterMove::Share => {
+                    share(&pool, &s, eve, &[compound], t).await.expect("moved");
+                }
+                LaterMove::PlanRevert => {
+                    let home = tenancy(&pool, "claims", compound).await.1;
+                    let mut tx = pool.begin().await.expect("begin");
+                    revert_a_plan(&mut tx, eve, compound, home).await;
+                    tx.commit().await.expect("commit");
+                }
+            }
+            assert_eq!(cache(&pool, compound).await, folded, "PREMISE: {shape}");
+            judged.push(is_judged(&pool, &maintenance, compound, since).await);
+            worlds.push(compound);
+        }
+        assert_replay_makes_alike(&pool, &s, dora, &worlds, &shape).await;
+        assert_eq!(judged, [true, true], "{shape}: as the replay's login asks");
+    }
+}
+
+/// `worlds` read differently to `reader` before the replay, and alike after it.
+async fn assert_replay_makes_alike(
+    pool: &PgPool,
+    s: &AppRole,
+    reader: Uuid,
+    worlds: &[Uuid],
+    shape: &str,
+) {
+    let first = numbers(pool, s, reader, worlds[0], false).await;
+    let second = numbers(pool, s, reader, worlds[1], false).await;
+    assert_ne!(first, second, "PREMISE: {shape}");
+    replay(pool).await;
+    let first = numbers(pool, s, reader, worlds[0], false).await;
+    let second = numbers(pool, s, reader, worlds[1], false).await;
+    assert_eq!(first, second, "{shape}");
+}
+
+/// A record bears the time its transaction began. The replay judges a moved
+/// compound in whatever order the two acts began and ended: here the move's
+/// transaction begins first and ends last, before or after the compound's own
+/// fold.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_replay_judges_a_moved_compound_whichever_act_began_first(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "overlap-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "overlap-reader").await;
+    let maintenance = fixture::downgraded_pool(&pool, "epigraph_maintenance").await;
+    for (by, fold_inside) in [
+        (LaterMove::Publicize, false),
+        (LaterMove::Publicize, true),
+        (LaterMove::PlanRevert, false),
+        (LaterMove::PlanRevert, true),
+    ] {
+        let shape = format!("{by:?} fold_inside={fold_inside}");
+        let (mut worlds, mut judged) = (Vec::new(), Vec::new());
+        for mass in [0.9, 0.1] {
+            let (from, compound) = compound_downstream(&pool, &s, eve, mass, 1, &shape).await;
+            let v = viewer(&pool, eve).await;
+            let (mut acting, mut plan) = if by == LaterMove::Publicize {
+                (Some(s.scoped.begin_as(&v).await.expect("begin")), None)
+            } else {
+                (None, Some(pool.begin().await.expect("begin")))
+            };
+            let tx: &mut sqlx::PgConnection = match (&mut acting, &mut plan) {
+                (Some(tx), _) => tx,
+                (None, Some(tx)) => tx,
+                (None, None) => unreachable!("one of them is open"),
+            };
+            let began: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("the move's time");
+            if fold_inside {
+                support_with(&pool, &s, eve, compound, "a second one").await;
+            }
+            let folded = cache(&pool, compound).await;
+            let since = widen_alone(&pool, &s, eve, from, None).await;
+            assert!(began < since, "PREMISE: {shape}: the move began first");
+            if by == LaterMove::Publicize {
+                sqlx::query("SELECT * FROM epigraph_publicize_claims(ARRAY[$1], 'the move')")
+                    .bind(compound)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .expect("moved");
+            } else {
+                let home = tenancy(&pool, "claims", compound).await.1;
+                revert_a_plan(tx, eve, compound, home).await;
+            }
+            if let Some(tx) = acting {
+                tx.commit().await.expect("the move ends last");
+            }
+            if let Some(tx) = plan {
+                tx.commit().await.expect("the move ends last");
+            }
+            assert_eq!(cache(&pool, compound).await, folded, "PREMISE: {shape}");
+            judged.push(is_judged(&pool, &maintenance, compound, since).await);
+            worlds.push(compound);
+        }
+        assert_replay_makes_alike(&pool, &s, dora, &worlds, &shape).await;
+        assert_eq!(judged, [true, true], "{shape}: as the replay's login asks");
+    }
+}
+
+/// The fold time is the moment of the write, not the start of its transaction:
+/// a value written after the act is judged, however early its transaction began.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_fold_is_dated_by_its_write_and_not_by_its_transaction(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "dated-author").await;
+    let maintenance = fixture::downgraded_pool(&pool, "epigraph_maintenance").await;
+    let (from, compound) = compound_downstream(&pool, &s, eve, 0.9, 1, "dated").await;
+    let mut tx = pool.begin().await.expect("begin");
+    let began: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the fold's transaction");
+    let since = widen_alone(&pool, &s, eve, from, None).await;
+    assert!(began < since, "PREMISE: the fold's transaction began first");
+    assert!(
+        !is_judged(&pool, &maintenance, compound, since).await,
+        "PREMISE: the cache is older than the act"
+    );
+    sqlx::query("UPDATE claims SET belief = belief * 0.99 WHERE id = $1")
+        .bind(compound)
+        .execute(&mut *tx)
+        .await
+        .expect("a new value");
+    tx.commit().await.expect("commit");
+    assert!(is_judged(&pool, &maintenance, compound, since).await);
 }
