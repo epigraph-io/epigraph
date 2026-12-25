@@ -515,10 +515,10 @@ async fn the_graph_tools_name_no_record_the_caller_cannot_read(pool: PgPool) {
         .await
         .expect("merge");
 
-    assert_eq!(card(&pool, &server, p.member, bare).await, Ok(bare));
-    assert!(card(&pool, &server, p.member, survivor).await.is_err());
     assert_names_nothing(&pool, &server, p.member, bare).await;
     assert_names_nothing(&pool, &server, p.stranger, bare).await;
+    assert_eq!(card(&pool, &server, p.member, bare).await, Ok(bare));
+    assert!(card(&pool, &server, p.member, survivor).await.is_err());
     let (near, _) = graph_of(&pool, &server, p.admin, bare).await;
     assert_eq!(
         near["node_id"],
