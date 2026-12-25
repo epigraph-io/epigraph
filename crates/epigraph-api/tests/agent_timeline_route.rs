@@ -6,6 +6,9 @@
 //! half is limited by the route's own check; `security_events` is limited by
 //! its policy, which admits nothing on an unstamped connection: the owner
 //! reading its OWN security event is what proves the read is stamped.
+//!
+//! What a reopened claim's audit row answers is checked here on both routes
+//! that serve it, this one and `GET /api/v1/audit/security`.
 #![cfg(feature = "db")]
 
 #[allow(dead_code)]
@@ -47,12 +50,27 @@ async fn timeline(
     scopes: &[&str],
     agent: Uuid,
 ) -> (StatusCode, serde_json::Value) {
+    get(
+        router,
+        caller,
+        scopes,
+        &format!("/api/v1/agents/{agent}/timeline"),
+    )
+    .await
+}
+
+async fn get(
+    router: &axum::Router,
+    caller: Uuid,
+    scopes: &[&str],
+    uri: &str,
+) -> (StatusCode, serde_json::Value) {
     let token = common::mint_token_with_agent(scopes, caller);
     let resp = router
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/v1/agents/{agent}/timeline"))
+                .uri(uri)
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .expect("request"),
@@ -146,4 +164,113 @@ async fn a_timeline_is_for_its_agent_and_for_administrators(pool: PgPool) {
     // The scope the audit route asks for these events holds here too.
     let (status, body) = timeline(&router, owner, &["claims:read"], owner).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "no audit:read: {body}");
+}
+
+/// A claim's reopen is audited under the agent that reopened it. That agent and
+/// an administrator read the row over HTTP from both routes, with the record
+/// that ended but not who had retired the claim, or for whom. The table keeps
+/// both.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reopen_does_not_answer_who_had_retired_the_claim_or_for_whom(pool: PgPool) {
+    const AUDIT: &[&str] = &["claims:read", "audit:read"];
+    let router = router(&pool).await;
+    let (operator, group) = viewer_fixture::seed_human_operator(&pool, "reopen-human").await;
+    let (retirer, _) = seed_agent_with_group(&pool, "reopen-retirer").await;
+    let (reopener, _) = seed_agent_with_group(&pool, "reopen-reopener").await;
+    let (custodian, _) = seed_agent_with_group(&pool, "reopen-custodian").await;
+    make_custodian(&pool, custodian).await;
+    sqlx::query(
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) VALUES ($1, $2, $3)",
+    )
+    .bind(retirer)
+    .bind(operator)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("link the retirer");
+    for agent in [retirer, reopener] {
+        sqlx::query(
+            "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+             VALUES ($1, $2, ''::bytea, 0, 'writer')",
+        )
+        .bind(group)
+        .bind(agent)
+        .execute(&pool)
+        .await
+        .expect("a writer of the group");
+    }
+    let claim = viewer_fixture::seed_group_claim(&pool, retirer, group, "reopen: x").await;
+    for (principal, set) in [
+        (
+            retirer,
+            "is_current = false, embedding = NULL, embedding_3072 = NULL, \
+             retired_kind = 'withdrawal', retired_cause = 'expired'",
+        ),
+        (reopener, "is_current = true"),
+    ] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::raw_sql(&format!(
+            "SET LOCAL SESSION AUTHORIZATION epigraph_app; \
+             SET LOCAL epigraph.principal_id = '{principal}'; \
+             SET LOCAL epigraph.group_ids = '{group}'; \
+             SET LOCAL epigraph.writable_group_ids = '{group}'; \
+             UPDATE claims SET {set} WHERE id = '{claim}'"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap_or_else(|e| panic!("{set}: {e}"));
+        tx.commit().await.expect("commit");
+    }
+    let (event, prior): (Uuid, serde_json::Value) = sqlx::query_as(
+        "SELECT id, details -> 'prior' FROM security_events \
+          WHERE event_type = 'claim.reopen.transitional' AND agent_id = $1",
+    )
+    .bind(reopener)
+    .fetch_one(&pool)
+    .await
+    .expect("the audit row");
+    assert_eq!(
+        (&prior["retired_by"], &prior["retired_on_behalf_of"]),
+        (&serde_json::json!(retirer), &serde_json::json!(operator)),
+        "the table keeps both"
+    );
+    let mut answered = prior;
+    let fields = answered.as_object_mut().expect("an object");
+    fields.remove("retired_by");
+    fields.remove("retired_on_behalf_of");
+    assert_eq!(answered["retired_cause"], "expired", "CALIBRATION");
+
+    for (reader, who) in [(reopener, "the reopener"), (custodian, "a custodian")] {
+        let (status, audit) = get(
+            &router,
+            reader,
+            AUDIT,
+            "/api/v1/audit/security?event_type=claim.reopen.transitional",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{who}: {audit}");
+        let (status, entries) = timeline(&router, reader, AUDIT, reopener).await;
+        assert_eq!(status, StatusCode::OK, "{who}: {entries}");
+        assert_eq!(ids(&entries, "security_event"), vec![event], "{who}");
+        assert_eq!(audit.as_array().map(Vec::len), Some(1), "{who}: {audit}");
+        assert_eq!(audit[0]["id"], serde_json::json!(event), "{who}");
+        for (route, details, body) in [
+            ("the audit read", &audit[0]["details"], &audit),
+            ("the timeline", &entries[0]["details"]["details"], &entries),
+        ] {
+            assert_eq!(
+                details["claim_id"],
+                serde_json::json!(claim),
+                "{who}, {route}"
+            );
+            assert_eq!(details["prior"], answered, "{who}, {route}");
+            let text = body.to_string();
+            for agent in [retirer, operator] {
+                assert!(
+                    !text.contains(&agent.to_string()),
+                    "{who}, {route} names {agent}: {text}"
+                );
+            }
+        }
+    }
 }

@@ -73,6 +73,9 @@ pub struct SecurityEventResponse {
 /// that `audit:read` is a member of `canonical_scopes::READ_SCOPES`, not of
 /// `ADMIN_ONLY_SCOPES`, so the scope gate alone does not make this an
 /// administrator's route.
+///
+/// `details` is as stored, except that the row of a reopened claim
+/// (`claim.reopen.transitional`) does not name who had retired it, or for whom.
 #[cfg(feature = "db")]
 pub async fn query_security_events(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,

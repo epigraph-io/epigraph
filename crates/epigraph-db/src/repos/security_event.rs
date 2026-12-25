@@ -61,6 +61,29 @@ pub struct SecurityEventFilter {
     pub limit: Option<i64>,
 }
 
+/// The audit row of a retired claim that was made current again
+/// (`epigraph_claims_reopen_audit`, migrations 446 and 489).
+const EVENT_CLAIM_REOPENED: &str = "claim.reopen.transitional";
+
+/// The two agents a [`EVENT_CLAIM_REOPENED`] row keeps of the retirement that
+/// ended, in `details.prior`. The table is their only copy once the claim is
+/// current, and a read of it does not answer them: the row belongs to the
+/// agent that reopened the claim, and `get_claim` does not say who retired a
+/// claim, or for whom, either.
+const UNANSWERED_OF_PRIOR: [&str; 2] = ["retired_by", "retired_on_behalf_of"];
+
+/// `details` as [`SecurityEventRepository::query`] answers it.
+fn answered_details(event_type: &str, mut details: JsonValue) -> JsonValue {
+    if event_type == EVENT_CLAIM_REOPENED {
+        if let Some(prior) = details.get_mut("prior").and_then(JsonValue::as_object_mut) {
+            for key in UNANSWERED_OF_PRIOR {
+                prior.remove(key);
+            }
+        }
+    }
+    details
+}
+
 /// Repository for `security_events` table operations.
 ///
 /// All methods are async and take a `&PgPool`, following the project pattern.
@@ -349,7 +372,10 @@ impl SecurityEventRepository {
 
     /// Query security events matching optional filter criteria.
     ///
-    /// Results are ordered by `created_at DESC` (most recent first).
+    /// Results are ordered by `created_at DESC` (most recent first). `details`
+    /// is as stored, except that the row of a reopened claim is answered
+    /// without the two agents of the retirement that ended
+    /// ([`UNANSWERED_OF_PRIOR`]), to every caller.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the SELECT fails.
@@ -400,11 +426,11 @@ impl SecurityEventRepository {
         Ok(rows
             .into_iter()
             .map(|r| SecurityEventRow {
+                details: answered_details(&r.event_type, r.details),
                 id: r.id,
                 event_type: r.event_type,
                 agent_id: r.agent_id,
                 success: r.success,
-                details: r.details,
                 ip_address: r.ip_address,
                 user_agent: r.user_agent,
                 correlation_id: r.correlation_id,
