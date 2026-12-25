@@ -76,7 +76,8 @@
 //! * [`the_491_bodies_do_not_depend_on_public`]: the same scan over the last 14
 //!   definers, below and at 491, and over the unpinned functions they call.
 //!   [`migration_491_changes_only_its_paths_and_four_bodies`],
-//!   [`migration_491_refuses_another_body_or_path`] and
+//!   [`migration_491_refuses_another_body_or_path`],
+//!   [`the_491_precheck_lists_five_functions_before_459`] and
 //!   [`the_491_undo_restores_the_bodies_and_paths_below_it`]: what 491 changed,
 //!   its precondition with its precheck runbook, and its undo runbook.
 //!   [`the_role_attach_counts_with_the_built_in_from_491`] is one resolution it
@@ -243,6 +244,7 @@ type DefinerRow = (
     Option<String>,
     String,
     String,
+    String,
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +256,9 @@ struct Definer {
     owner: String,
     acl: Option<String>,
     volatile: String,
+    /// Language, strictness, parallel safety, cost, rows and leakproofness: a
+    /// `CREATE OR REPLACE` resets each one it does not name.
+    attributes: String,
     src: String,
 }
 
@@ -283,7 +288,13 @@ async fn definers(pool: &PgPool) -> BTreeMap<String, Definer> {
                       WHERE c LIKE 'search_path=%' LIMIT 1), \
                     p.proconfig, \
                     pg_catalog.pg_get_userbyid(p.proowner)::text, \
-                    p.proacl::text, p.provolatile::text, p.prosrc \
+                    p.proacl::text, p.provolatile::text, \
+                    format('language %s strict %s parallel %s cost %s rows %s leakproof %s', \
+                           (SELECT l.lanname FROM pg_catalog.pg_language l \
+                             WHERE l.oid = p.prolang), \
+                           p.proisstrict, p.proparallel, p.procost, p.prorows, \
+                           p.proleakproof), \
+                    p.prosrc \
                FROM pg_catalog.pg_proc p \
                JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
               WHERE p.prosecdef \
@@ -297,19 +308,22 @@ async fn definers(pool: &PgPool) -> BTreeMap<String, Definer> {
     .await
     .expect("read the definers");
     rows.into_iter()
-        .map(|(sig, path, config, owner, acl, volatile, src)| {
-            (
-                sig,
-                Definer {
-                    path,
-                    config: config.unwrap_or_default(),
-                    owner,
-                    acl,
-                    volatile,
-                    src,
-                },
-            )
-        })
+        .map(
+            |(sig, path, config, owner, acl, volatile, attributes, src)| {
+                (
+                    sig,
+                    Definer {
+                        path,
+                        config: config.unwrap_or_default(),
+                        owner,
+                        acl,
+                        volatile,
+                        attributes,
+                        src,
+                    },
+                )
+            },
+        )
         .collect()
 }
 
@@ -2962,6 +2976,38 @@ async fn migration_491_refuses_another_body_or_path(pool: PgPool) {
     restate_writes_group(&pool, &original.src, &old_path).await;
     assert_eq!(precheck(&pool, PRECHECK).await, Vec::<String>::new());
 
+    // Each of the 14 is in both lists: on another path it is the one function
+    // the precheck lists and the one 491 names in its refusal.
+    for (sig, _) in MOVED_491 {
+        let set_path = |path: String| format!("ALTER FUNCTION {sig} SET search_path = {path}");
+        let own = definers(&pool).await[*sig]
+            .path
+            .clone()
+            .expect("a pinned path");
+        let other = if own == "public, pg_temp" {
+            "pg_catalog, public, pg_temp"
+        } else {
+            "public, pg_temp"
+        };
+        sqlx::raw_sql(&set_path(other.to_string()))
+            .execute(&pool)
+            .await
+            .expect("put it on another path");
+        assert_eq!(precheck(&pool, PRECHECK).await, vec![*sig]);
+        let err = migrate(&pool, &below(492))
+            .await
+            .expect_err("491 over another path");
+        assert!(
+            err.contains(&format!("491: {sig} is not the function 491 moves")),
+            "the refusal names the function: {err}"
+        );
+        sqlx::raw_sql(&set_path(own))
+            .execute(&pool)
+            .await
+            .expect("put its path back");
+    }
+    assert_eq!(precheck(&pool, PRECHECK).await, Vec::<String>::new());
+
     // A trigger function without a path of its own is listed, not refused.
     let ddl = |path: &str| {
         format!(
@@ -2984,6 +3030,41 @@ async fn migration_491_refuses_another_body_or_path(pool: PgPool) {
     migrate(&pool, &below(492))
         .await
         .expect("POSITIVE CONTROL: over the listed body and path, 491 applies");
+}
+
+/// `docs/runbooks/491-precheck.sql` on a database that does not have 459 yet
+/// lists the five functions 459 re-states and no other, and its header and the
+/// README entry name each of them; with 459 applied it lists none.
+#[sqlx::test(migrations = false)]
+async fn the_491_precheck_lists_five_functions_before_459(pool: PgPool) {
+    const PRECHECK: &str = "docs/runbooks/491-precheck.sql";
+    const FIVE: [&str; 5] = [
+        "public.epigraph_agent_prompt_history(uuid)",
+        "public.epigraph_record_legacy_succession(uuid, uuid, text, text)",
+        "public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)",
+        "public.epigraph_role_agents_follow_lineage()",
+        "public.epigraph_role_derived_memberships(uuid, timestamp with time zone)",
+    ];
+    let header = repo_text(PRECHECK);
+    let readme = repo_text("migrations/README.md");
+    let entry = readme
+        .split("- **491**:")
+        .nth(1)
+        .and_then(|t| t.split("\n\n").next())
+        .expect("the README entry");
+    for sig in FIVE {
+        assert!(header.contains(&format!("\n--   {sig}\n")), "header: {sig}");
+        let name = sig.trim_start_matches("public.").split('(').next().unwrap();
+        assert!(entry.contains(&format!("`{name}`")), "README: {name}");
+    }
+    for version in [440, 445, 458] {
+        migrate(&pool, &below(version + 1))
+            .await
+            .expect("migrate below 459");
+        assert_eq!(precheck(&pool, PRECHECK).await, FIVE, "at {version}");
+    }
+    migrate(&pool, &below(460)).await.expect("migrate to 459");
+    assert_eq!(precheck(&pool, PRECHECK).await, Vec::<String>::new());
 }
 
 /// `docs/runbooks/491-undo.sql` puts every definer back as it was below 491,
