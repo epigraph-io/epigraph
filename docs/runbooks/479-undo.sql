@@ -3,8 +3,10 @@
 -- four-argument `epigraph_share_claims_with_team` byte for byte, and drop the
 -- frame-assignment trigger and the three functions 479 added.
 --
--- ORDER: BEFORE docs/runbooks/469-undo.sql and docs/runbooks/456-undo.sql,
--- whose preconditions refuse 479's bodies. The binaries can stay as they are.
+-- ORDER: BEFORE docs/runbooks/476-undo.sql (the share calls 476's functions
+-- while 479 stands; then 475's), and BEFORE docs/runbooks/469-undo.sql and
+-- docs/runbooks/456-undo.sql, whose preconditions refuse 479's bodies. The
+-- binaries can stay as they are.
 --
 -- WHAT IT LEAVES: every row, and 479's `_sqlx_migrations` row (re-introducing
 -- the rule is a NEW migration).

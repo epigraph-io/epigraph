@@ -7932,12 +7932,14 @@ the commit that closes it. No block is open.
   `epigraph_lock_writable_claim_for_attach(uuid)` has locked (a public claim, or one of a group the
   session writes); NEW trigger `claim_frames_attach_lock` takes the same lock before a frame
   assignment. The share first locks what it moves and the claims at the other end of the edges it
-  recomputes (NEW `epigraph_share_lock_set`, not callable by the application). Publicize and narrow are
-  untouched, and so is what a share admits, moves and answers. No row is changed. Pinned by
+  recomputes, and the public claims that the authors 476 takes along are credited on (NEW
+  `epigraph_share_lock_set`, not callable by the application; it calls 476's functions, and 479
+  refuses (55000) without them). Publicize and narrow are untouched, and so is what a share admits,
+  moves and answers. No row is changed. Pinned by
   `epigraph-db/tests/claim_lock_order_479.rs`. **Deploy order:** with, or after, the binaries of
   #1495, in which re-assessment locks the claim first. Undo:
-  `docs/runbooks/479-undo.sql` (md5-guarded, idempotent), BEFORE `469-undo.sql` and
-  `456-undo.sql`. **Validated on throwaway databases only.**
+  `docs/runbooks/479-undo.sql` (md5-guarded, idempotent), BEFORE `476-undo.sql` (then 475's),
+  `469-undo.sql` and `456-undo.sql`. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

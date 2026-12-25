@@ -45,16 +45,20 @@
 -- id-ordered statement, the claims it moves AND the claims at the other end of
 -- those edges: of the claims themselves, of their evidence, and of the home
 -- group's papers that assert them (406 moves those along). An end that is
--- evidence counts as its claim. NEW `epigraph_share_lock_set` names them; it is
--- callable by its owner only.
+-- evidence counts as its claim. The act's last step (476) decides by the public
+-- claims that the authors of what moves are credited on and locks those too, so
+-- they are in the same statement: the authors by 476's
+-- `epigraph_author_widening_candidates`, the credits by its
+-- `epigraph_author_credit_names`. NEW `epigraph_share_lock_set` names them all;
+-- it is callable by its owner only.
 --
 -- The set is read again after the wait. What is new in it is locked with SKIP
 -- LOCKED, and VIS04 (40001, retry) is raised if another transaction holds one.
 --
 -- Unchanged: what a share admits, refuses, moves, answers and audits; the
 -- three-argument form; and publicize and narrow, which already take the lock.
--- A share can now wait for an act on a claim it is only joined to. Nothing
--- about that claim is answered.
+-- A share can now wait for an act on a claim it is only joined to, or that one
+-- of its authors is credited on. Nothing about that claim is answered.
 --
 -- ===================================================================
 -- 3. NOT CHANGED HERE
@@ -69,9 +73,11 @@
 --
 -- ORDER: deploy it with, or after, the binaries of #1495, in which
 -- re-assessment locks the claim first. The precondition refuses (55000) over
--- any body but 469's attach and 456's share. An attach that ran into a claim
--- lock another transaction holds now waits for it.
--- Undo: `docs/runbooks/479-undo.sql`, BEFORE `469-undo.sql` and
+-- any body but 469's attach and 456's share, and without 476's two functions
+-- that the share now calls. An attach that ran into a claim lock another
+-- transaction holds now waits for it.
+-- Undo: `docs/runbooks/479-undo.sql`, BEFORE `476-undo.sql` (whose functions the
+-- share calls while 479 stands; then 475's), `469-undo.sql` and
 -- `456-undo.sql`. **Applied to throwaway databases only.**
 SET LOCAL lock_timeout = '3s';
 
@@ -93,6 +99,12 @@ BEGIN
                         'bodies. Nothing was changed',
                         COALESCE(v_attach, '(absent)'), COALESCE(v_share, '(absent)')
               USING ERRCODE = '55000';
+    END IF;
+    IF to_regprocedure('public.epigraph_author_widening_candidates(uuid[], uuid[], uuid[])') IS NULL
+       OR to_regprocedure('public.epigraph_author_credit_names()') IS NULL
+       OR to_regclass('public.agent_merges') IS NULL THEN
+        RAISE EXCEPTION '479: migration 476 is not in place, whose functions the share calls. '
+                        'Nothing was changed' USING ERRCODE = '55000';
     END IF;
 END $$;
 
@@ -202,8 +214,9 @@ CREATE TRIGGER claim_frames_attach_lock BEFORE INSERT ON public.claim_frames
 -- ===================================================================
 
 -- The claims a share of `p_ids` out of `p_home` locks: those it moves (with
--- `p_hull` their saved revisions, by the walk's own rule) and those joined to
--- them by an edge the act recomputes.
+-- `p_hull` their saved revisions, by the walk's own rule), those joined to them
+-- by an edge the act recomputes, and the public ones that the authors of what
+-- moves are credited on (476's step locks these at the end of the act).
 CREATE FUNCTION public.epigraph_share_lock_set(p_ids uuid[], p_home uuid, p_hull boolean)
 RETURNS uuid[]
 LANGUAGE plpgsql STABLE SECURITY DEFINER
@@ -211,6 +224,7 @@ SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_moved uuid[];
     v_nodes uuid[];
+    v_authors uuid[];
     v_all uuid[];
 BEGIN
     WITH RECURSIVE m(id) AS (
@@ -251,6 +265,23 @@ BEGIN
            AND p.visibility::text = 'group' AND p.owner_group_id = p_home
     ) n;
 
+    -- The author nodes 476 takes along, with those they were merged into. A
+    -- document may be merged into the target's row of the same DOI (406), whose
+    -- authors then count; the target is not known here, so any such row does.
+    WITH RECURSIVE w(id) AS (
+        SELECT x.agent_id
+          FROM public.epigraph_author_widening_candidates(
+                   v_moved,
+                   v_nodes || ARRAY(SELECT t.id FROM public.papers p
+                                      JOIN public.papers t ON t.doi = p.doi
+                                     WHERE p.id = ANY(v_nodes)),
+                   ARRAY[p_home]) x
+        UNION
+        SELECT m.merged_into FROM w
+          JOIN public.agent_merges m ON m.merged_agent_id = w.id AND m.reverted_at IS NULL
+    )
+    SELECT array_agg(w.id) INTO v_authors FROM w;
+
     SELECT array_agg(a.id) INTO v_all FROM (
         SELECT unnest(v_moved) AS id
         UNION
@@ -265,6 +296,20 @@ BEGIN
           LEFT JOIN public.evidence ev ON o.kind = 'evidence' AND ev.id = o.id
           JOIN public.claims c
             ON c.id = CASE o.kind WHEN 'claim' THEN o.id WHEN 'evidence' THEN ev.claim_id END
+        UNION
+        SELECT c.id
+          FROM (
+            SELECT e.target_id AS id FROM public.edges e
+             WHERE e.source_type = 'agent' AND e.source_id = ANY(v_authors)
+               AND e.target_type = 'claim' AND e.visibility::text = 'group'
+               AND lower(e.relationship) = ANY(public.epigraph_author_credit_names())
+            UNION
+            SELECT e.source_id FROM public.edges e
+             WHERE e.target_type = 'agent' AND e.target_id = ANY(v_authors)
+               AND e.source_type = 'claim' AND e.visibility::text = 'group'
+               AND lower(e.relationship) = ANY(public.epigraph_author_credit_names())
+          ) k
+          JOIN public.claims c ON c.id = k.id AND c.visibility::text = 'public'
     ) a;
     RETURN COALESCE(v_all, ARRAY[]::uuid[]);
 END $$;

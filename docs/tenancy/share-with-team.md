@@ -378,8 +378,8 @@ everything in terms of that set.
     its size would tell the caller about revisions they may not read, and it takes no lock. 456's
     walk reads the source group's rows only and locks each round before it reads the next.
     Since 479 the act first locks, in one id-ordered statement, everything the walk will reach
-    and the claims at the other end of the edges it recomputes, as a narrowing or a publicize
-    locks its own claims.
+    and the claims at the other end of the edges it recomputes, and the public claims that the
+    authors 476 takes along are credited on, as a narrowing or a publicize locks its own claims.
   * No truncation: the call is refused (`VIS03`) past 500 rows in all. The undo works from the
     audit row's `claim_ids`, which names every moved revision, and never re-walks the hull.
 

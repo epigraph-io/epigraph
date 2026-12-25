@@ -6,6 +6,7 @@
 --
 -- ROLL THE BINARY BACK FIRST: `get_agent` and `GET /api/v1/agents/:id` call
 -- `epigraph_agent_merged_into`, and `find_agent` reads the merged rows' keys.
+-- Then docs/runbooks/479-undo.sql (479's share calls functions this one drops).
 -- Then this undo, then those of 475 (it refuses while 476 stands, whose acts ask
 -- 475's principal rule), 472, 470, 456, 455, 406 (whose undo drops the function
 -- this one re-states), 405 and 368.
