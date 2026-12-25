@@ -2868,8 +2868,10 @@ group; no more than one page is ever in that state.
   seal routes keep answering; an expired plan none of whose claims was sealed is
   still a `410`.
 - **The keys** come from `--old-base-key-file`, once for each retired epoch the plan's
-  claims are sealed under, and `--new-base-key-file`, each `EPOCH=PATH`, or the
-  `-hex` flags and their variables.
+  claims are sealed under, and `--new-base-key-file`, each `EPOCH=PATH`, with
+  `EPOCH=-` for one key from standard input, or from the variables of the `-hex`
+  flags. Those flags still work on the command line and print a deprecation warning.
+  A key file that its group or every local user may read is used, with a warning.
 
 #### What a seal-commit is checked against
 
