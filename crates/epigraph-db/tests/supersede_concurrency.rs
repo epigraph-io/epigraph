@@ -499,3 +499,105 @@ async fn supersede_act_conn_answers_not_found_for_a_claim_the_caller_cannot_read
         );
     }
 }
+
+/// Seal `claim` under `group`'s epoch 0, as the superuser: the ciphertext row
+/// alone, the content left as it is, so what the act answers is that row.
+async fn seal(conn: &mut sqlx::PgConnection, claim: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(&mut *conn)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(&mut *conn)
+    .await
+    .expect("seal");
+}
+
+/// A supersession that waited for a seal of the same claim is refused once the
+/// seal commits: the check reads after the claim's row lock is granted, so it
+/// cannot miss a seal it queued behind.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_supersession_that_waited_for_a_seal_is_refused(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "seal-race").await;
+    let old = fixture::seed_group_claim(&pool, agent, group, "about to be sealed").await;
+
+    // The seal, as `seal_claims_conn` orders it: the claim's lock, then its row.
+    let mut sealing = pool.begin().await.expect("begin the seal");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(old)
+        .execute(&mut *sealing)
+        .await
+        .expect("lock");
+    seal(&mut sealing, old, group).await;
+
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<i32>();
+    let racing = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.expect("begin");
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("pid");
+            pid_tx.send(pid).expect("send pid");
+            let out = ClaimRepository::supersede_act_conn(
+                &mut tx,
+                None,
+                ClaimId::from_uuid(old),
+                "a plaintext revision",
+                TruthValue::clamped(0.6),
+                "race",
+                epigraph_db::SupersedeActor::new(agent, epigraph_db::SupersedeTool::SupersedeClaim),
+            )
+            .await;
+            tx.commit().await.expect("commit");
+            out
+        }
+    });
+    let pid = pid_rx.await.expect("pid");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                            WHERE pid = $1 AND wait_event_type = 'Lock')",
+        )
+        .bind(pid)
+        .fetch_one(&pool)
+        .await
+        .expect("poll pg_stat_activity");
+        if waiting {
+            break;
+        }
+        assert!(
+            !racing.is_finished() && Instant::now() < deadline,
+            "the supersession never waited for the seal"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sealing.commit().await.expect("commit the seal");
+
+    let out = racing.await.expect("join");
+    assert!(
+        matches!(&out, Err(epigraph_db::DbError::Refused { message, .. })
+                 if message.starts_with("SEAL01: ")),
+        "{out:?}"
+    );
+    let (current, successors): (bool, i64) = sqlx::query_as(
+        "SELECT c.is_current, (SELECT count(*) FROM claims s WHERE s.supersedes = c.id) \
+           FROM claims c WHERE c.id = $1",
+    )
+    .bind(old)
+    .fetch_one(&pool)
+    .await
+    .expect("the claim");
+    assert_eq!((current, successors), (true, 0), "nothing was written");
+}

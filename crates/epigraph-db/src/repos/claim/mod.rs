@@ -9461,6 +9461,9 @@ impl ClaimRepository {
     ///   parent's locked read does not return (row security hides it).
     /// - `DbError::Conflict` for `supersedes` on a parent that is no longer
     ///   current.
+    /// - `DbError::Refused` of kind `State` (`SEAL01`) for `supersedes` on a
+    ///   sealed parent, as in [`Self::supersede_act_conn`]. `revises`
+    ///   supersedes nothing and is not refused.
     /// - `DbError::WriteRefused` for `supersedes` when the retire of a parent
     ///   the locked read returned changed no row (for example a trigger
     ///   skipped it), and for either edge type when the lineage back-fill of
@@ -9550,6 +9553,8 @@ impl ClaimRepository {
             });
         }
         if edge_type == "supersedes" {
+            // Under the parent's row lock, taken by the read above.
+            retire::refuse_sealed_predecessor(&mut *tx, parent_uuid).await?;
             // Retire the predecessor BEFORE any other write (the lineage
             // back-fill, the successor, its edge), and refuse when the retire
             // changed nothing (backlog d34f5096). An UPDATE that changes no
@@ -10689,8 +10694,10 @@ impl ClaimRepository {
     /// unsigned with `key = None`.
     ///
     /// # Errors
-    /// As [`Self::consolidate`], and `DbError::InvalidData` if a stored edge
-    /// cannot be attested.
+    /// As [`Self::consolidate`], `DbError::InvalidData` if a stored edge
+    /// cannot be attested, and `DbError::Refused` of kind `State` (`SEAL01`)
+    /// for a merge of a sealed source, as in [`Self::supersede_act_conn`]. An
+    /// abstraction retires no source and is not refused.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub async fn consolidate_act_conn(
         conn: &mut sqlx::PgConnection,
@@ -10803,6 +10810,14 @@ impl ClaimRepository {
                         r.id
                     ),
                 ));
+            }
+        }
+        // A merge retires its sources into `merged_content`, stored in
+        // plaintext. Asked under the sources' row locks, before the owner
+        // lookup and the "already exists" return below.
+        if mode.retires_sources() {
+            for source in source_ids {
+                retire::refuse_sealed_predecessor(&mut tx, *source).await?;
             }
         }
 

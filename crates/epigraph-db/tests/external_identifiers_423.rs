@@ -841,3 +841,96 @@ async fn the_423_undo_removes_the_crosswalk_and_keeps_the_declarations(pool: PgP
         .await
         .expect("with 423 undone, a write to properties.external is not validated");
 }
+
+/// Seal `claim` under `group`'s epoch 0, as the superuser: the ciphertext row
+/// alone, the content left as it is, so what the act answers is that row.
+async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seal");
+}
+
+/// A changed re-import supersedes the identity's holder with plaintext, so on
+/// a holder sealed by this file's own [`seal`] it is refused (`SEAL01`) and
+/// writes nothing, on the application role. That seal adds the ciphertext row
+/// only and leaves the claim's body and properties as they were, so this holds
+/// for that state and says nothing of any other. Once unsealed, the same
+/// import supersedes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_import_does_not_supersede_a_sealed_holder(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "k9sealed").await;
+    let doi = ext("doi", "10.5555/sealed");
+    let ExternalImport::Inserted { claim_id: held, .. } =
+        import_as(&pool, agent, group, &doi, "the source's first text").await
+    else {
+        panic!("a new identity inserts");
+    };
+    seal(&pool, held, group).await;
+
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role pool");
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let claim = Claim::new(
+        "the source's changed text".to_string(),
+        AgentId::from_uuid(agent),
+        [0u8; 32],
+        TruthValue::new(0.7).expect("truth"),
+    );
+    let import = || ClaimImport {
+        external: &doi,
+        claim: &claim,
+        decl: TenancyDecl::group(group),
+        signer_id: None,
+        actor: SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
+        reason: "re-import with changed content",
+    };
+
+    let mut tx = scoped.begin_as(&viewer).await.expect("stamped tx");
+    let out = ExternalIdentityRepository::import_claim_conn(&mut tx, &viewer, None, import()).await;
+    let Err(DbError::Refused { kind, message }) = &out else {
+        panic!("a sealed holder is not superseded in plaintext: {out:?}");
+    };
+    assert_eq!(*kind, epigraph_db::RefusalKind::State);
+    assert!(message.starts_with("SEAL01: "), "{message}");
+    // The refusal itself wrote nothing: even a commit leaves the holder as it was.
+    tx.commit().await.expect("commit");
+    let (current, successors): (bool, i64) = sqlx::query_as(
+        "SELECT c.is_current, (SELECT count(*) FROM claims s WHERE s.supersedes = c.id) \
+           FROM claims c WHERE c.id = $1",
+    )
+    .bind(held)
+    .fetch_one(&pool)
+    .await
+    .expect("the holder");
+    assert_eq!((current, successors), (true, 0));
+
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(held)
+        .execute(&pool)
+        .await
+        .expect("unseal");
+    let mut tx = scoped.begin_as(&viewer).await.expect("stamped tx");
+    let out = ExternalIdentityRepository::import_claim_conn(&mut tx, &viewer, None, import()).await;
+    assert!(
+        matches!(&out, Ok(ExternalImport::Superseded { old, .. }) if *old == held),
+        "control: unsealed: {out:?}"
+    );
+    tx.commit().await.expect("commit");
+}

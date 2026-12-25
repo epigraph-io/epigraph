@@ -2244,10 +2244,10 @@ pub struct EvolveStepResponse {
 /// Refusals write nothing: 400 for a `level` other than 2 or 3, blank
 /// `content` or an `edge_type` other than `supersedes` / `revises`; 404 for a
 /// parent that does not exist or that the caller cannot see; 409 for
-/// `supersedes` on a parent that is no longer current (`revises` may still
-/// branch from it), and for a call that gave way to another change of the same
-/// steps (the text says to retry); 403 for a `supersedes` whose retire of the
-/// parent changed no row.
+/// `supersedes` on a parent that is no longer current or is sealed (`SEAL01`)
+/// (`revises` may still branch from either), and for a call that gave way to
+/// another change of the same steps (the text says to retry); 403 for a
+/// `supersedes` whose retire of the parent changed no row.
 #[cfg(feature = "db")]
 #[utoipa::path(
     post,
@@ -2379,6 +2379,8 @@ pub async fn evolve_step(
         e @ (epigraph_db::DbError::InvalidData { .. } | epigraph_db::DbError::Conflict { .. }) => {
             ApiError::from(e)
         }
+        // `supersedes` on a sealed step (SEAL01): a 409 with its reason.
+        e @ epigraph_db::DbError::Refused { .. } => ApiError::from(e),
         // A `supersedes` parent whose retire changed no row (backlog
         // d34f5096): a denial, 403 as `From<DbError>` maps it, not a server
         // fault. Defensive: the claims tenancy policy refuses an unwritable
