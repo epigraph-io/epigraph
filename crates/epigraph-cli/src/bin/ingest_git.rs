@@ -3167,15 +3167,16 @@ enum Submission {
 }
 
 /// Whether an answer to `POST /api/v1/submit/packet` is worth sending the
-/// packet again: a 429, a 5xx, or the 409 that says the database stopped the
-/// submission over a lock and kept nothing of it
-/// (`epigraph_db::LOCK_CONFLICT_RETRY`, whose last words are matched because
-/// this binary is also built without the database crate). No other 409.
+/// packet again: a 429, a 5xx, or the 409 whose `details.code` says the
+/// database stopped the submission over a lock and kept nothing of it
+/// ([`epigraph_core::lock_conflict`]). No other 409, whatever its words.
 fn packet_answer_is_retryable(status: reqwest::StatusCode, body: &str) -> bool {
     status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
         || (status == reqwest::StatusCode::CONFLICT
-            && body.contains("nothing was changed: retry the call"))
+            && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|answer| {
+                answer["details"]["code"] == epigraph_core::lock_conflict::LOCK_CONFLICT_CODE
+            }))
 }
 
 /// Submit one packet. An answer worth another try
