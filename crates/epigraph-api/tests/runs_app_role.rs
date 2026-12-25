@@ -248,9 +248,9 @@ async fn a_run_without_a_hypothesis_names_its_owner_or_takes_its_parent_s(pool: 
 /// To a caller outside the group a run is a missing one on every route; a
 /// reader of the group reads it and writes nothing.
 ///
-/// Mutation: without the `writable_groups` check in `revise_run` the reader's
-/// revision gets past the gate to the row policy, and is not this refusal;
-/// `list_runs` without its parent check answers the stranger 200 with no runs.
+/// Mutation: `list_runs` without its parent check answers the stranger 200 with
+/// no runs. The reader is refused by the handlers and by the row policy, with
+/// the same 403, so either one alone keeps this test green.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stranger_meets_no_run_and_a_reader_changes_none(pool: PgPool) {
     let w = world(&pool).await;
@@ -384,8 +384,9 @@ async fn a_parent_the_caller_does_not_read_is_withheld(pool: PgPool) {
 /// The experiment loop serves a run without a hypothesis up to its results. No
 /// analysis can conclude on it, and a stranger meets no experiment.
 ///
-/// Mutation: the run's own gate in `require_experiment_hypothesis` dropped
-/// lets the reader start it.
+/// Mutation: `analyze_result` going on with a nil hypothesis instead of its 409
+/// fails the last answer. The reader's start is refused by the route's gate and
+/// by the row policy, with the same 403.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_run_without_a_hypothesis_is_started_and_measured_but_not_analyzed(pool: PgPool) {
     let w = world(&pool).await;
