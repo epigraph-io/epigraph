@@ -582,6 +582,11 @@ path = "tests/atlas_nightly.rs"
 required-features = ["db"]
 
 [[test]]
+name = "maintenance_units"
+path = "tests/maintenance_units.rs"
+required-features = ["db"]
+
+[[test]]
 name = "atlas_nightly_units"
 path = "tests/atlas_nightly_units.rs"
 required-features = ["db"]
