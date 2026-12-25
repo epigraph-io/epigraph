@@ -241,7 +241,11 @@ WALKERS = {
     # It also reads tools/, not declared: no other test reads the Python there,
     # so such a change runs no shard. A call there is caught by a full run.
     "crates/epigraph-db/tests/lineage_hull_callers_ratchet.rs": (
+        ".github/*",
         "crates/*/src/*",
+        "deploy/*",
+        "docs/runbooks/*",
+        "experiments/*",
         "migrations/*",
         "ops/*",
         "scripts/*",

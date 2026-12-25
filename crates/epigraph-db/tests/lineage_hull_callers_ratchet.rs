@@ -8,12 +8,16 @@
 //! `privatization_hull.rs` proves that the loop finds what one call does not.
 //! A second direct caller would get the one-call answer.
 //!
-//! This fails when a code line names the function anywhere in the Rust, SQL,
-//! Python or shell sources under [`ROOTS`], other than:
+//! This fails when code names the function, in any letter case, anywhere in the
+//! Rust, SQL, Python, shell, YAML or unit files under [`ROOTS`], other than:
 //!
-//! * the one line in [`CALLER`], counted, so a second call in that file fails;
+//! * the one mention in [`CALLER`], counted, so a second call in that file
+//!   fails, also on the same line;
 //! * migration 080's definition, grants and revoke, also counted;
 //! * test directories, whose tests compare one call with the loop.
+//!
+//! `hull_round` makes that one call, so it is counted the same way: its
+//! definition, and one use inside `select_content_lineage_hull`.
 //!
 //! Whole-line comments are skipped. A name split across lines or assembled at
 //! run time is not seen.
@@ -27,6 +31,9 @@ use std::path::{Path, PathBuf};
 
 const FUNCTION: &str = "epigraph_content_lineage_hull";
 
+/// The Rust function that makes one call of it.
+const ROUND: &str = "hull_round";
+
 /// The one file that calls the function.
 const CALLER: &str = "crates/epigraph-db/src/repos/privatization.rs";
 
@@ -38,9 +45,13 @@ const ROOTS: &[&str] = &[
     "ops",
     "services",
     "tools",
+    "experiments",
+    "deploy",
+    "docs/runbooks",
+    ".github",
 ];
 
-/// Every file that may name the function in code, and in how many lines.
+/// Every file that may name the function in code, and how many times.
 const EXPECTED: &[(&str, usize)] = &[
     (CALLER, 1),
     // CREATE, GRANT, REVOKE.
@@ -82,7 +93,7 @@ fn comment_marker(file: &str) -> Option<&'static str> {
     match Path::new(file).extension()?.to_str()? {
         "rs" => Some("//"),
         "sql" => Some("--"),
-        "py" | "sh" => Some("#"),
+        "py" | "sh" | "yml" | "service" | "timer" | "example" => Some("#"),
         _ => None,
     }
 }
@@ -108,18 +119,22 @@ fn sources() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Whether `line` names [`FUNCTION`] as a whole identifier.
-fn names_function(line: &str) -> bool {
+/// How many times `line` holds `name` as a whole identifier, in any letter case
+/// (SQL folds it).
+fn mentions(line: &str, name: &str) -> usize {
     let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    line.match_indices(FUNCTION).any(|(at, _)| {
-        let before = line[..at].chars().next_back();
-        let after = line[at + FUNCTION.len()..].chars().next();
-        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
-    })
+    let line = line.to_ascii_lowercase();
+    line.match_indices(name)
+        .filter(|(at, _)| {
+            let before = line[..*at].chars().next_back();
+            let after = line[at + name.len()..].chars().next();
+            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+        })
+        .count()
 }
 
-/// How many code lines of each non-test file name the function.
-fn code_mentions(files: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
+/// How many times the code of each non-test file holds `name`.
+fn code_mentions(files: &BTreeMap<String, String>, name: &str) -> BTreeMap<String, usize> {
     files
         .iter()
         .filter(|(rel, _)| !rel.contains("/tests/"))
@@ -127,11 +142,21 @@ fn code_mentions(files: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
             let marker = comment_marker(rel)?;
             let count = text
                 .lines()
-                .filter(|l| !l.trim_start().starts_with(marker) && names_function(l))
-                .count();
+                .filter(|l| !l.trim_start().starts_with(marker))
+                .map(|l| mentions(l, name))
+                .sum();
             (count > 0).then(|| (rel.clone(), count))
         })
         .collect()
+}
+
+/// The text of the method of [`CALLER`] that `signature` starts.
+fn method<'a>(caller: &'a str, signature: &str) -> &'a str {
+    let start = caller
+        .find(signature)
+        .unwrap_or_else(|| panic!("`{signature}` is in the caller file"));
+    let body = &caller[start..];
+    &body[..body.find("\n    }\n").expect("the method ends")]
 }
 
 #[test]
@@ -142,7 +167,7 @@ fn only_the_repeating_loop_calls_the_lineage_hull() {
         .map(|(file, count)| ((*file).to_string(), *count))
         .collect();
     assert_eq!(
-        code_mentions(&files),
+        code_mentions(&files, FUNCTION),
         expected,
         "the places that name {FUNCTION} in code (left) are not the registered ones (right). One \
          call of it does not return the whole lineage: call \
@@ -151,15 +176,28 @@ fn only_the_repeating_loop_calls_the_lineage_hull() {
     );
 
     // The registered call is the one inside `hull_round`.
-    let caller = &files[CALLER];
-    let start = caller
-        .find("async fn hull_round(")
-        .expect("hull_round is defined in the caller file");
-    let body = &caller[start..];
-    let body = &body[..body.find("\n    }\n").expect("hull_round ends")];
+    let round = method(&files[CALLER], "async fn hull_round(");
     assert!(
-        body.lines().any(names_function),
-        "the one registered call is no longer in hull_round"
+        round.lines().any(|l| mentions(l, FUNCTION) > 0),
+        "the one registered call is no longer in {ROUND}"
+    );
+}
+
+/// A caller of `hull_round` that does not repeat it gets the one-call answer
+/// too, so only the loop may use it.
+#[test]
+fn only_the_repeating_loop_uses_hull_round() {
+    let files = sources();
+    assert_eq!(
+        code_mentions(&files, ROUND),
+        BTreeMap::from([(CALLER.to_string(), 2)]),
+        "{ROUND} is one call of {FUNCTION}, which does not return the whole lineage. It has its \
+         definition and one use, in select_content_lineage_hull: call that instead"
+    );
+    let the_loop = method(&files[CALLER], "pub async fn select_content_lineage_hull(");
+    assert!(
+        the_loop.lines().any(|l| mentions(l, ROUND) > 0),
+        "the one registered use of {ROUND} is no longer in select_content_lineage_hull"
     );
 }
 
@@ -174,8 +212,9 @@ fn the_scan_reads_every_root() {
     }
 }
 
-/// The detector counts a call in each language, twice in one file when there
-/// are two, and skips comments, longer names and test directories.
+/// The detector counts a call in each language and letter case, twice when there
+/// are two in one file or on one line, and skips comments, longer names and
+/// test directories.
 #[test]
 fn the_detector_counts_a_direct_call() {
     let call = "SELECT claim_id FROM public.epigraph_content_lineage_hull($1)";
@@ -187,6 +226,19 @@ fn the_detector_counts_a_direct_call() {
         ("migrations/999_x.sql", format!("-- {call}\n{call};\n")),
         ("scripts/x.py", format!("# {call}\nq = \"{call}\"\n")),
         ("scripts/x.sh", format!("psql -c '{call}'\n")),
+        (
+            ".github/workflows/x.yml",
+            format!("# {call}\nrun: {call}\n"),
+        ),
+        ("deploy/x.service", format!("ExecStart=psql -c '{call}'\n")),
+        (
+            "migrations/998_x.sql",
+            format!("{};\n", call.to_uppercase()),
+        ),
+        (
+            "crates/x/src/c.rs",
+            format!("query(\"{call} UNION {call}\");\n"),
+        ),
         ("crates/x/tests/t.rs", format!("query(\"{call}\");\n")),
         (
             "crates/x/src/b.rs",
@@ -201,9 +253,13 @@ fn the_detector_counts_a_direct_call() {
         ("migrations/999_x.sql", 1),
         ("scripts/x.py", 1),
         ("scripts/x.sh", 1),
+        (".github/workflows/x.yml", 1),
+        ("deploy/x.service", 1),
+        ("migrations/998_x.sql", 1),
+        ("crates/x/src/c.rs", 2),
     ]
     .into_iter()
     .map(|(file, count)| (file.to_string(), count))
     .collect();
-    assert_eq!(code_mentions(&files), expected);
+    assert_eq!(code_mentions(&files, FUNCTION), expected);
 }
