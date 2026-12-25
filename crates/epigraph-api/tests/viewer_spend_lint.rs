@@ -833,16 +833,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "upsert_cluster",
         &["FrameRepository::assign_claim", "FrameRepository::create"],
     ),
-    // stamped: `edges` id projections for a claim already read through the
-    // viewer (see viewer_route_table_lint.rs's note on this handler).
-    (
-        "edges.rs",
-        "claim_provenance",
-        &[
-            "sqlx::query_as(SELECT).fetch_all",
-            "sqlx::query_as(SELECT).fetch_all",
-        ],
-    ),
     // write on a transaction stamped with the caller's viewer: the endpoint
     // existence checks run on it, and the edge trigger and WITH CHECK decide
     // the write. `AgentRepository::speaks_for` is an authority check, not a
@@ -894,14 +884,6 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::withdraw_edge_bbas_conn",
             "WriteRecord::edge_deleted",
         ],
-    ),
-    // stamped: the claim edge naming an evidence row already read through
-    // the viewer (F-edges-unfiltered owns its predicate). The agent is the
-    // row's own signer, read with the row, not from an edge.
-    (
-        "edges.rs",
-        "get_evidence",
-        &["sqlx::query_as(SELECT).fetch_optional"],
     ),
     // write: the `edge.updated` / `edge.retired` events and the
     // `provenance_log` row are appended on the patch's transaction (backlogs
