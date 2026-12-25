@@ -91,32 +91,6 @@ pub async fn create_pool_with_options(
     Ok(pool)
 }
 
-/// Create a PostgreSQL connection pool from parsed options
-///
-/// This allows for more fine-grained control over connection parameters.
-///
-/// # Errors
-/// Returns `DbError::ConnectionFailed` if the connection cannot be established.
-#[instrument]
-pub async fn create_pool_from_options(
-    options: PgConnectOptions,
-    max_connections: u32,
-) -> Result<PgPool, DbError> {
-    info!(
-        max_connections = max_connections,
-        "Creating PostgreSQL connection pool from options"
-    );
-
-    let pool = PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect_with(options)
-        .await
-        .map_err(|source| DbError::ConnectionFailed { source })?;
-
-    info!("PostgreSQL connection pool created successfully");
-    Ok(pool)
-}
-
 // =============================================================================
 // The maintenance DSN — plan PR-15
 // =============================================================================

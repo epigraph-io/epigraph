@@ -53,7 +53,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// The client half of the D4 seal ceremony.
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(name = "epigraph-privatize", version, about, long_about = None)]
 struct Cli {
     /// Base URL of the EpiGraph API, e.g. `https://epigraph.example/`.
@@ -67,7 +67,7 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand)]
 enum Command {
     /// Seal an applied `mode='seal'` plan: manifest, encrypt, commit.
     Seal {

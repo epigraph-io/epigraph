@@ -257,7 +257,7 @@ impl AdminActRepository {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the query fails.
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, act))]
     pub async fn get(
         conn: &mut sqlx::PgConnection,
         act: Uuid,

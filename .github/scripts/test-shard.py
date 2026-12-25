@@ -227,6 +227,12 @@ WALKERS = {
         "crates/*/src/*",
         "tests/engine-integration/*",
     ),
+    # No type with a secret field derives `Debug`: every crate's and service's
+    # src.
+    "crates/epigraph-core/tests/secret_fields_have_no_derived_debug.rs": (
+        "crates/*/src/*",
+        "services/*/src/*",
+    ),
     # Every member's manifest: crates/ and tests/engine-integration.
     "crates/epigraph-core/tests/workspace_layout.rs": ("crates/*/Cargo.toml", "tests/*/Cargo.toml"),
     "crates/epigraph-crypto/tests/entity_signing_sites.rs": ("crates/*/src/*",),

@@ -85,12 +85,21 @@ pub const MIGRATION_DSN_FALLBACK_WARNING: &str =
      privilege, which the application role must not have -- see docs/deploy.md.";
 
 /// The DSN a migration runs on, and which variable supplied it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MigrationDsn {
     /// The connection string. Never log it: it carries the password.
     pub url: String,
     /// [`MIGRATION_DATABASE_URL_ENV`], or [`DATABASE_URL_ENV`] on the fallback.
     pub var: &'static str,
+}
+
+impl std::fmt::Debug for MigrationDsn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MigrationDsn")
+            .field("url", &"<redacted>")
+            .field("var", &self.var)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MigrationDsn {
@@ -741,6 +750,19 @@ pub async fn check_pgvector_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_leaves_out_the_url_of_a_migration_dsn() {
+        let shown = format!(
+            "{:?}",
+            MigrationDsn {
+                url: "postgres://role:marker-value@db.example/x".into(),
+                var: MIGRATION_DATABASE_URL_ENV
+            }
+        );
+        assert!(shown.contains("MIGRATION_DATABASE_URL"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     #[test]
     fn the_migration_dsn_is_preferred_and_the_fallback_is_flagged() {

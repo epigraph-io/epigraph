@@ -21,7 +21,7 @@ use serde::Deserialize;
 use crate::errors::ApiError;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct AuthorizeQuery {
     pub response_type: String,
     pub client_id: String,
@@ -36,6 +36,31 @@ pub struct AuthorizeQuery {
     pub state: Option<String>,
     #[serde(default)]
     pub resource: Option<String>,
+}
+
+impl std::fmt::Debug for AuthorizeQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            response_type,
+            client_id,
+            redirect_uri,
+            code_challenge,
+            code_challenge_method,
+            scope,
+            state,
+            resource,
+        } = self;
+        f.debug_struct("AuthorizeQuery")
+            .field("response_type", response_type)
+            .field("client_id", client_id)
+            .field("redirect_uri", redirect_uri)
+            .field("code_challenge", code_challenge)
+            .field("code_challenge_method", code_challenge_method)
+            .field("scope", scope)
+            .field("state", &state.as_ref().map(|_| "<redacted>"))
+            .field("resource", resource)
+            .finish()
+    }
 }
 
 const GOOGLE_PROVIDER: &str = "google";
@@ -174,10 +199,19 @@ pub async fn authorize_endpoint(
     Ok(Redirect::to(&auth_url).into_response())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct CallbackQuery {
     pub code: String,
     pub state: String,
+}
+
+impl std::fmt::Debug for CallbackQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackQuery")
+            .field("code", &"<redacted>")
+            .field("state", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Google redirects here (`GET /oauth/callback`). Recover the pending authorize session by
@@ -386,10 +420,19 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct ConsentForm {
     pub ticket: String,
     pub decision: String,
+}
+
+impl std::fmt::Debug for ConsentForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsentForm")
+            .field("ticket", &"<redacted>")
+            .field("decision", &self.decision)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `POST /oauth/authorize/consent`. Consumes the consent ticket (single-use), and on Allow
@@ -537,5 +580,55 @@ mod consent_scope_tests {
                 "{asked:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::{AuthorizeQuery, CallbackQuery, ConsentForm};
+
+    #[test]
+    fn debug_leaves_out_the_state_of_an_authorize_query() {
+        let shown = format!(
+            "{:?}",
+            AuthorizeQuery {
+                response_type: "code".into(),
+                client_id: "client-1".into(),
+                redirect_uri: "https://client.example/cb".into(),
+                code_challenge: None,
+                code_challenge_method: None,
+                scope: None,
+                state: Some("marker-value".into()),
+                resource: None,
+            }
+        );
+        assert!(shown.contains("client-1"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_callback_code_and_state() {
+        let shown = format!(
+            "{:?}",
+            CallbackQuery {
+                code: "marker-value".into(),
+                state: "marker-value".into()
+            }
+        );
+        assert!(shown.contains("CallbackQuery"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_consent_ticket() {
+        let shown = format!(
+            "{:?}",
+            ConsentForm {
+                ticket: "marker-value".into(),
+                decision: "allow".into()
+            }
+        );
+        assert!(shown.contains("allow"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
     }
 }
