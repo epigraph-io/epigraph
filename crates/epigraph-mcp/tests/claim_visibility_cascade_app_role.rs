@@ -3311,6 +3311,10 @@ async fn a_replay_past_its_limit_goes_on_in_passes_until_all_is_repaired(pool: P
 
         let first = replay_pass(&pool, acts[0], 2).await;
         assert_eq!(first.status, CascadeState::Continued, "{first:?}");
+        let next = epigraph_db::repos::admin_cascade::unwalked_widening_acts(&pool, 1, &[])
+            .await
+            .expect("the acts of a run");
+        assert_eq!(next[0].0, acts[1], "a begun repair goes behind the others");
         let open = epigraph_db::repos::admin_cascade::pending_summary(&pool, 5)
             .await
             .expect("summary");
@@ -4250,6 +4254,16 @@ async fn a_share_takes_its_group_lock_before_any_claim_lock(
     }
 }
 
+/// [`replay_pass`] on a task of its own.
+fn replaying(
+    pool: &PgPool,
+    act: Uuid,
+    limit: usize,
+) -> tokio::task::JoinHandle<epigraph_engine::admin_cascade::CascadeStatus> {
+    let pool = pool.clone();
+    tokio::spawn(async move { replay_pass(&pool, act, limit).await })
+}
+
 /// A lock wait that runs out makes the act wait, whichever row is held: an
 /// edge or a BBA held by a transaction that touches no claim, as well as a
 /// claim. The run names the holder's server process, and the repair is done
@@ -4297,6 +4311,97 @@ async fn a_held_edge_or_bba_makes_the_act_wait_and_not_fail(
     }
 }
 
+/// A round is followed by another when any of its passes changed a value, not
+/// only its last: a wire reads a claim while the first pass changes it, the
+/// last pass changes nothing, and the act waits for that wire and replaces its
+/// BBA. (The audit table, locked, stops the first pass before it commits.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_change_in_an_early_pass_calls_for_another_round(
+    options: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    use epigraph_engine::admin_cascade::CascadeState;
+    let pool = options
+        .max_connections(12)
+        .connect_with(connect)
+        .await
+        .expect("pool");
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "early-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "early-owner").await;
+    let mut read = Vec::new();
+    for mass in [0.9, 0.1] {
+        let ids = publicize_onto(&pool, &s, (eve, dora), mass, 1, &[(0, 1)]).await;
+        let onto = write(&pool, &s, dora, &format!("onto {mass}"), "public", None).await;
+        let act = publicized(&pool).await.pop().expect("the act");
+        let mut stop = pool.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE security_events IN SHARE MODE")
+            .execute(&mut *stop)
+            .await
+            .expect("stop the audit rows");
+        let first = replaying(&pool, act, 0);
+        until_waiting(&pool, 1, &first).await;
+        let mut open = pool.begin().await.expect("begin");
+        wire_on(&mut open, &pool, ids[1], dora, onto).await;
+        stop.rollback().await.expect("go on");
+        let first = first.await.expect("the first pass's task");
+        assert_eq!(first.status, CascadeState::Continued, "PREMISE: {first:?}");
+
+        let last = replay_pass(&pool, act, 0).await;
+        assert_eq!(last.status, CascadeState::Continued, "{mass}: {last:?}");
+        open.commit().await.expect("commit the wire");
+        replay_in_passes(&pool, act, 0).await;
+        read.push(numbers(&pool, &s, eve, onto, true).await);
+    }
+    assert_eq!(read[0], read[1]);
+}
+
+/// An edge wired onto a claim the pass has not locked, after the pass chose its
+/// claims: its source is where the next pass starts. (The transaction that
+/// wires it holds the source, which stops the pass at its locks.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_next_pass_starts_from_the_source_of_an_edge_wired_meanwhile(
+    options: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    use epigraph_engine::admin_cascade::CascadeState;
+    let pool = options
+        .max_connections(12)
+        .connect_with(connect)
+        .await
+        .expect("pool");
+    let s = app_role(&pool).await;
+    let (eve, _) = fixture::seed_human_operator(&pool, "meanwhile-author").await;
+    let (dora, _) = fixture::seed_human_operator(&pool, "meanwhile-owner").await;
+    let mut read = Vec::new();
+    for mass in [0.9, 0.1] {
+        let ids = publicize_onto(&pool, &s, (eve, dora), mass, 1, &[(0, 1)]).await;
+        let onto = write(&pool, &s, dora, &format!("onto {mass}"), "public", None).await;
+        let act = publicized(&pool).await.pop().expect("the act");
+        let mut open = pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+            .bind(ids[1])
+            .execute(&mut *open)
+            .await
+            .expect("hold the source");
+        let pass = replaying(&pool, act, 1_000);
+        until_waiting(&pool, 1, &pass).await;
+        wire_on(&mut open, &pool, ids[1], dora, onto).await;
+        open.commit().await.expect("commit the wire");
+        let pass = pass.await.expect("the pass's task");
+        assert_eq!(pass.status, CascadeState::Continued, "{pass:?}");
+        let progress = epigraph_db::repos::admin_cascade::widening_progress(&pool, act)
+            .await
+            .expect("read the progress")
+            .expect("a progress row");
+        assert_eq!(progress.next, [ids[1]], "{progress:?}");
+
+        replay_in_passes(&pool, act, 1_000).await;
+        read.push(numbers(&pool, &s, eve, onto, true).await);
+    }
+    assert_eq!(read[0], read[1]);
+}
+
 /// A compound whose cache was vacated and which takes evidence again keeps the
 /// label of the vacated cache beside the new numbers. A later act that reaches
 /// it judges the numbers, and the value stays.
@@ -4340,4 +4445,58 @@ async fn a_vacated_compound_that_takes_evidence_again_keeps_its_value(pool: PgPo
     let again = replay(&pool).await;
     assert_eq!((again.pending, again.applied), (1, 1), "PREMISE: {again:?}");
     assert_eq!(cache(&pool, compound).await, folded);
+}
+
+/// The lock a share takes first is the one its definer takes: the definer adds
+/// no second one. And it is the lock of the group the session's claims go home
+/// to, which for an operated agent is its operator's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_share_lock_is_the_definers_and_an_operated_agents_is_its_operators(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "team").await;
+    let (human, human_home, crew) = operated(&pool, "share-lock").await;
+    add_member(&pool, t, human, "writer").await;
+    let draft = write(&pool, &s, human, "a draft", "private", None).await;
+    let own =
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()";
+
+    let mut conn = s
+        .scoped
+        .acquire_as(&viewer(&pool, human).await)
+        .await
+        .expect("stamped");
+    let mut tx = sqlx::Acquire::begin(&mut *conn).await.expect("begin");
+    epigraph_db::ClaimRepository::lock_share_home_group_conn(&mut tx)
+        .await
+        .expect("lock");
+    let first: i64 = sqlx::query_scalar(own)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count");
+    assert_eq!(share_locks_held(&pool).await, [human_home]);
+    let moved = sqlx::query("SELECT * FROM epigraph_share_claims_with_team($1, $2, 'r', true)")
+        .bind(vec![draft])
+        .bind(t)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("share")
+        .len();
+    let then: i64 = sqlx::query_scalar(own)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count");
+    assert_eq!((first, then, moved), (1, 1, 1));
+    tx.rollback().await.expect("release");
+    drop(conn);
+
+    let mut conn = s
+        .scoped
+        .acquire_as(&viewer(&pool, crew).await)
+        .await
+        .expect("stamped");
+    let mut tx = sqlx::Acquire::begin(&mut *conn).await.expect("begin");
+    epigraph_db::ClaimRepository::lock_share_home_group_conn(&mut tx)
+        .await
+        .expect("lock");
+    assert_eq!(share_locks_held(&pool).await, [human_home]);
 }

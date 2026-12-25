@@ -2533,4 +2533,16 @@ mod tests {
             );
         }
     }
+
+    /// A cycle whose claims have the lowest ids still comes after the cycle
+    /// that leads into it, and starts with its claim of `first`.
+    #[test]
+    fn a_cycle_comes_after_the_one_that_leads_into_it() {
+        let [a, b, c, d] = [3, 4, 1, 2].map(Uuid::from_u128);
+        let arcs = BTreeSet::from([(a, b), (b, a), (b, c), (c, d), (d, c)]);
+        let claims = BTreeSet::from([a, b, c, d]);
+        assert_eq!(sources_first(&claims, &HashSet::new(), &arcs), [a, b, c, d]);
+        let first = HashSet::from([b, d]);
+        assert_eq!(sources_first(&claims, &first, &arcs), [b, a, d, c]);
+    }
 }
