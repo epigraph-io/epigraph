@@ -67,8 +67,9 @@
 //! # The gate, in order
 //!
 //! `claims:write` (401/403, the `RequireScopeWrite` extractor, before the
-//! body is read), the body (400), the item readable through the
-//! caller's viewer (404), then the item itself (400):
+//! body is read); for a RULING, the person themselves (below, 403); the body
+//! (400), the item readable through the caller's viewer (404), then the item
+//! itself (400):
 //!
 //! * for a RULING, the item must be a docket item by the docket read's own
 //!   predicate (`epigraph_db::repos::rulings_docket::item_predicate`; see
@@ -94,6 +95,17 @@
 //! group the caller can see; another agent's personal group stays invisible
 //! and is answered 403 like any group the caller does not write, which does not
 //! disclose whether it exists.
+//!
+//! # A ruling is the operator's own act
+//!
+//! A ruling records what a person decided, so only that person records it: the
+//! token must be a person's own (`AuthContext::is_persons_own_token`: a human
+//! client's, not delegated to a run), refused before the body is judged, and
+//! its principal a registered human operator (`core::require_human_operator`,
+//! asked by the core's gate and again on the write transaction). An agent
+//! client's token is refused even when it names that person. This is the rule
+//! the MCP tool `docket_record_ruling` applies. A DOSSIER asks for neither:
+//! agents prepare questions, people answer them.
 //!
 //! # One transaction
 //!
@@ -168,9 +180,9 @@ fn caller_of(auth: &AuthContext) -> Result<Uuid, ApiError> {
     })
 }
 
-/// The read-only gate on the caller's stamped read: the item (for `write`),
-/// then the team. Returns the D-V3 grant when the caller writes the team
-/// through its live human.
+/// The read-only gate on the caller's stamped read: a registered person (for a
+/// ruling), the item (for `write`), then the team. Returns the D-V3 grant when
+/// the caller writes the team through its live human.
 async fn gate(
     state: &AppState,
     viewer: &epigraph_db::Viewer,
@@ -188,6 +200,9 @@ async fn gate(
 /// `POST /api/v1/rulings/docket/:item_id/ruling`: record an operator ruling on
 /// a docket item; see the module doc.
 ///
+/// 403, with nothing written, unless a registered human operator calls it on
+/// their own token.
+///
 /// 201 `{ruling, was_created: true}`, or 200 `{ruling, was_created: false}`
 /// for an identical re-submit by the same caller.
 pub async fn record_ruling(
@@ -197,6 +212,11 @@ pub async fn record_ruling(
     Path(item_id): Path<Uuid>,
     Json(request): Json<RecordRulingRequest>,
 ) -> Result<(StatusCode, Json<RecordRulingResponse>), ApiError> {
+    // The database reads the principal only, so an agent client's token naming
+    // the person is stopped here; the core's gate then asks who they are.
+    if !auth.is_persons_own_token() {
+        return Err(from_docket(core::not_the_operator(core::RULING_ACT)));
+    }
     let caller = caller_of(&auth)?;
     core::validate_ruling(&request).map_err(from_docket)?;
     core::validate_legacy_claim_ids(item_id, &request.legacy_claim_ids).map_err(from_docket)?;

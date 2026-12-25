@@ -126,7 +126,7 @@ pub trait RerankClient: Send + Sync {
 /// (advisor item #6). All three speak "POST a JSON body with query+documents,
 /// get back scored indices"; differences are base URL, model, and the JSON
 /// field names, captured here.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RerankProviderConfig {
     /// Full endpoint URL, e.g. `https://api.cohere.com/v2/rerank`.
     pub endpoint: String,
@@ -134,6 +134,16 @@ pub struct RerankProviderConfig {
     pub model: String,
     /// `Authorization: Bearer <api_key>`.
     pub api_key: String,
+}
+
+impl std::fmt::Debug for RerankProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RerankProviderConfig")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl RerankProviderConfig {
@@ -508,6 +518,20 @@ pub fn apply_groundedness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_leaves_out_the_rerank_api_key() {
+        let shown = format!(
+            "{:?}",
+            RerankProviderConfig {
+                endpoint: "https://rerank.example/v1".into(),
+                model: "model-1".into(),
+                api_key: "marker-value".into()
+            }
+        );
+        assert!(shown.contains("model-1"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     #[test]
     fn merge_reorders_by_relevance_not_similarity_and_keeps_belief() {

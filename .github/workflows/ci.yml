@@ -50,14 +50,14 @@ jobs:
   # in `workspace-rest`, which is selected by exclusion.
   #
   # `test` (below) is the single required check. It fails unless every shard
-  # and every feature-gated check the plan asked for succeeded, and the commit
-  # message lint passed, so branch protection keeps one stable name however
-  # the shards are re-cut.
+  # and every feature-gated check the plan asked for succeeded, and the lint,
+  # kanban, python, secret scan and commit message lint jobs passed, so branch
+  # protection keeps one stable name however the shards are re-cut.
   #
   # ON A PULL REQUEST ONLY THE AFFECTED SHARDS RUN. The org's GitHub-hosted
   # runners are capped at 20 concurrent jobs for every PR together, and the
-  # full plan is 13 shards plus the other jobs, so one PR running everything
-  # holds nearly the whole cap. `plan` diffs the PR against its base and keeps
+  # full plan is 17 shards plus the other jobs, so one PR running everything
+  # fills the whole cap and queues its last few jobs. `plan` diffs the PR against its base and keeps
   # the shards of the packages the change can affect: packages with changed
   # files, everything that depends on them, and the test targets whose source
   # scans read a changed file (run together in one `source-scans` shard). A
@@ -85,14 +85,15 @@ jobs:
   #     no-db check, SQLite graph), ONE source-scans shard over
   #     test-shard.py LIGHT_TARGETS (the cross-crate ratchets and registers
   #     parallel PRs break, on a database migrated from empty, so a broken
-  #     migration still fails), the `test` gate, secrets and
+  #     migration still fails), the gate job, secrets and
   #     commit-message-lint;
   #   * skipped: every other shard, test-extra, lint-features, kanban,
   #     python, audit and layout-digest-arm64 (and the MSRV and cargo-deny
   #     workflows, msrv.yml and deny.yml).
-  # The `ci:full` label still runs everything on such a head. A skipped job
-  # reports `skipped`, which no branch rule requires and the staging
-  # selector reads as passing.
+  # The gate job of a light run reports as `test (light plan)`, never as
+  # `test`, so a light run cannot satisfy the required check: such a PR
+  # reaches main through a staging PR, or on its own full run. The `ci:full`
+  # label gives it one (add the label, then "Re-run all jobs").
   #
   # SELF-HOSTED SHARD RUNNERS (off unless the operator turns them on). Self-
   # hosted runners do not count against the 20-job cap. Set the repository
@@ -206,9 +207,10 @@ jobs:
     # cannot route a fork's PR to a self-hosted runner (still defence in depth:
     # a fork can edit this line too).
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON(needs.plan.outputs.runs_on) }}
-    # A shard takes 25-40 minutes (setup and build ~10, tests 10-25). 90 bounds
-    # a hang with a named cause and leaves room for a slow runner; if a shard
-    # approaches it, add a shard in test-shard.py instead of raising this.
+    # A package shard is planned at 40-65 minutes on a typical runner (setup
+    # and build ~17, tests 25-45). 90 bounds a hang with a named cause and
+    # leaves room for a slow runner; if a shard approaches it, add a shard in
+    # test-shard.py instead of raising this.
     timeout-minutes: 90
     strategy:
       # Every shard reports. One red shard must not hide a second failure in
@@ -560,7 +562,7 @@ jobs:
         # tests/boot_tls_served.rs boots the server's TLS serve path (rate
         # limiter keyed on the peer, SIGTERM drain and its grace bound). It
         # needs the `tls` feature AND a migrated database; `lint-features`,
-        # which runs the other `tls` tests, has no database (backlog a65cc870).
+        # which runs the other `tls` tests, migrates none (backlog a65cc870).
         run: >-
           cargo test -p epigraph-api --features tls --locked --no-fail-fast
           --test boot_tls_served
@@ -605,10 +607,24 @@ jobs:
   # `python` is in `needs` too (backlog 4ea6edba): a red Python suite blocks
   # the merge through this check. Its run flag (test-shard.py NON_LIGHT_JOBS)
   # is on for every plan but a light one, where the job is skipped.
+  #
+  # `lint`, `secrets` and `kanban` are in `needs` too (backlog 360374dc): a
+  # clippy, format or no-db failure, a finding of the secret scan or a red
+  # kanban suite blocks the merge through this check. `lint` and `secrets` run
+  # on every event and have no run flag; `kanban` has one, as `python` does.
+  # The advisory jobs (`audit`, `layout-digest-arm64`) stay out.
+  #
+  # THE NAME DEPENDS ON THE PLAN. The branch rule on main requires the check
+  # named `test`. A light plan (fix/triage-* heads, see LIGHT PLAN above) runs
+  # a fraction of the suite, so its gate reports under another name and the
+  # required check stays absent. The name does not look at the PR's base: a
+  # check belongs to the head commit, and retargeting a PR to main starts no
+  # new run, so a light `test` earned against another base would count there.
+  # If `plan` fails, `mode` is empty, the name is `test` and the gate is red.
   test:
-    name: test
+    name: ${{ needs.plan.outputs.mode == 'light' && 'test (light plan)' || 'test' }}
     if: ${{ !cancelled() }}
-    needs: [plan, test-shard, test-extra, lint-features, commit-message-lint, python]
+    needs: [plan, test-shard, test-extra, lint-features, lint, kanban, secrets, commit-message-lint, python]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -788,6 +804,22 @@ jobs:
     # required `test` gate with nothing wrong in the code. CARGO_BUILD_JOBS
     # stays 2 here: unlike `lint`, this job links test binaries.
     timeout-minutes: 90
+    # For the `#[sqlx::test]` suites among the genai tests below, which create
+    # their own databases from DATABASE_URL: this job runs no migration.
+    services:
+      postgres:
+        # Pinned to pgvector 0.8.7 (the last green digest): 1.0.0 changes transaction-scoped settings under savepoint rollback; unpin once the HNSW tests are digest-independent.
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
+        env:
+          POSTGRES_USER: epigraph
+          POSTGRES_PASSWORD: epigraph
+          POSTGRES_DB: epigraph
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       DATABASE_URL: postgres://epigraph:epigraph@localhost:5432/epigraph
       MIGRATION_DATABASE_URL: postgres://epigraph:epigraph@localhost:5432/epigraph
@@ -852,7 +884,25 @@ jobs:
         # ["genai"], so no other step runs it; the Genai step above only lints
         # it. It needs no database and no API key: it runs the built
         # `cross_source_sweep` binary's argument handling.
-        run: cargo test -p epigraph-cli --features genai --locked --test cross_source_sweep_smoke
+        #
+        # tests/rerank_scope.rs and tests/bridge_programs_run.rs are
+        # `#![cfg(feature = "genai")]`, so they are empty in the test shards.
+        # They are `#[sqlx::test]`: which claims the reranker shows its model,
+        # and what the bridge programs report. No API key and no model call: a
+        # provider registered by the test, or the mock.
+        #
+        # The unit tests of the `cross_source_sweep` binary and the last four
+        # suites need the feature too: the verifier's reads under the
+        # maintenance login, and the reranker and bridge pipelines over the
+        # mock.
+        run: >-
+          cargo test -p epigraph-cli --features genai --locked --no-fail-fast
+          --bin cross_source_sweep
+          --test cross_source_sweep_smoke --test rerank_scope
+          --test bridge_programs_run
+          --test cross_source_verifier_maintenance_login
+          --test rerank_candidates_table
+          --test bridge_component_pipeline --test bridge_sweep_pipeline
       - name: Genai API handler tests
         # routes::analyze::genai_handler_tests is `#[cfg(all(test, feature =
         # "genai"))]`, so no other step runs it: the analyze handler must ask
@@ -866,8 +916,12 @@ jobs:
         # against tests/cross_source/prompts_v1.md; without this step an edit
         # to build_validation_prompt stays green and the pre-registered
         # protocol silently stops describing the deployed verifier (backlog
-        # ba25c292). Pure string tests: no database, no API key.
-        run: cargo test -p epigraph-cli --features genai --locked --lib rerank::prompt
+        # ba25c292). The rest of `rerank` and `matching_client` (how a model
+        # answer is read, and how it reaches the matcher) is gated the same way.
+        # Unit tests: no database, no API key.
+        run: >-
+          cargo test -p epigraph-cli --features genai --locked --lib
+          -- rerank:: matching_client::
       - name: No-db lib-test build check
         # The "No-db build check" in `lint` is `cargo check` over lib+bins, so
         # it never compiles the `#[cfg(test)]` modules. Those are where the
@@ -935,12 +989,14 @@ jobs:
   # reaches GitHub, the EpiGraph API or a real `claude`, so it needs no secrets,
   # no service container and no toolchain beyond the runner's own python3 --
   # hence no extra (unpinned-by-SHA) setup action either.
+  #
+  # A GATE (backlog 360374dc): the `test` check needs this job.
   kanban:
     name: Kanban board tests
     needs: plan
-    # Off in a light plan (fix/triage-* heads, see LIGHT PLAN above). Not
-    # `success()`: if `plan` fails, `mode` is empty and the job still runs.
-    if: ${{ !cancelled() && needs.plan.outputs.mode != 'light' }}
+    # Its run flag (test-shard.py NON_LIGHT_JOBS), as for `python` below: off
+    # only in a light plan, and the `test` gate reads the same flag.
+    if: ${{ fromJSON(needs.plan.outputs.run)['kanban'] }}
     runs-on: ubuntu-latest
     # The suite takes well under a minute; 15 cuts off a hung stub or agent.
     timeout-minutes: 15
@@ -1253,7 +1309,8 @@ jobs:
             atlas_layout::force::tests::the_layout_output_is_pinned_to_the_algorithm_tag \
             -- --exact --nocapture
 
-  # Secret scan, a HARD gate (no continue-on-error). epigraph is a public repo,
+  # Secret scan, a HARD gate (no continue-on-error, and the `test` check needs
+  # it). epigraph is a public repo,
   # so a credential committed on a PR branch is published the moment it is
   # pushed; this job catches it before it reaches main. It scans ONLY the
   # commits the PR (or the push to main) adds — .github/scripts/gitleaks-scan.sh

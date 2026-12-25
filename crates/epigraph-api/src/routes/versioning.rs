@@ -156,6 +156,11 @@ pub struct SupersedeRequest {
     pub truth_value: f64,
     /// Why the claim is being superseded
     pub reason: String,
+    /// `correction` (the default: the old claim was wrong), `update` (it was
+    /// right, and what it describes changed) or `restatement` (the same,
+    /// reworded). Recorded only; any other value is refused.
+    #[serde(default)]
+    pub cause: Option<String>,
 }
 
 /// Response for a successful supersession
@@ -239,6 +244,7 @@ pub struct VersionHistoryResponse {
 /// - truth_value must be in [0.0, 1.0]
 /// - content must be non-empty
 /// - reason must be non-empty
+/// - cause, when given, must be `correction`, `update` or `restatement`
 /// - The target claim must exist
 /// - The target claim must be current (cannot supersede an already-superseded claim)
 ///
@@ -250,7 +256,9 @@ pub struct VersionHistoryResponse {
 ///   owning group (authorship alone is not enough) and lacks `claims:admin`
 /// - 404 Not Found: Claim does not exist, or the caller cannot read it (the two
 ///   are indistinguishable)
-/// - 409 Conflict: the claim is already superseded (operator ruling R-55)
+/// - 409 Conflict: the claim is already superseded (operator ruling R-55), or
+///   it is sealed (`SEAL01`): a sealed claim is superseded only by an encrypted
+///   successor, and this route stores its replacement in plaintext
 /// - 201 Created: New claim created successfully
 #[cfg(feature = "db")]
 #[utoipa::path(
@@ -328,6 +336,15 @@ pub async fn supersede_claim(
         TruthValue::new(request.truth_value).map_err(|_| ApiError::ValidationError {
             field: "truth_value".to_string(),
             reason: "Truth value must be between 0.0 and 1.0".to_string(),
+        })?;
+
+    // 5b. Validate the cause
+    let cause =
+        epigraph_db::SupersedeCause::from_request(request.cause.as_deref()).map_err(|reason| {
+            ApiError::ValidationError {
+                field: "cause".to_string(),
+                reason,
+            }
         })?;
 
     // 6. The claim's author and owning group, which the authority gate below
@@ -432,7 +449,8 @@ pub async fn supersede_claim(
         &request.content,
         truth_value,
         &request.reason,
-        epigraph_db::SupersedeActor::new(acting_agent, epigraph_db::SupersedeTool::SupersedeClaim),
+        epigraph_db::SupersedeActor::new(acting_agent, epigraph_db::SupersedeTool::SupersedeClaim)
+            .with_cause(cause),
     )
     .await
     .map_err(|e| supersede_refusal(claim_id, e))?;
@@ -934,6 +952,7 @@ pub async fn mark_duplicate(
         Some(req.canonical_id),
     );
     let (mut session, deferred) = admin_session_or_deferral(&state, &mut tx, &trigger).await?;
+    record_mark_duplicate(&mut tx, &auth, principal, dup_id, &req).await;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the dedup: {e}"),
     })?;
@@ -959,33 +978,6 @@ pub async fn mark_duplicate(
         (None, status) => (status, Default::default()),
     };
 
-    // Provenance: best-effort (.ok() swallow). content_hash is zero-bytes for mark_duplicate.
-    // On the caller's stamped transaction: since migration 421 the row takes
-    // the claim's pair, and an unstamped session may record only a public one.
-    if let Ok(mut tx) = state.write_as(&viewer, "mark_duplicate_provenance").await {
-        let _ = epigraph_db::ProvenanceRepository::append_conn(
-            &mut tx,
-            "claim",
-            dup_id,
-            "mark_duplicate",
-            auth.client_id,
-            principal,
-            &[epigraph_db::repos::provenance::AUTO_POLICY_AUTHORIZER_ID],
-            "auto_policy",
-            &[0u8; 32],
-            &[],
-            auth.jti,
-            &auth.scopes,
-            Some(&serde_json::json!({
-                "canonical_id": req.canonical_id,
-                "mode": "mark_duplicate",
-                "reason": req.reason.clone().unwrap_or_default(),
-            })),
-        )
-        .await;
-        let _ = tx.commit().await;
-    }
-
     Ok(Json(DedupResponse {
         duplicate_id: dup_id,
         canonical_id: req.canonical_id,
@@ -993,6 +985,61 @@ pub async fn mark_duplicate(
         cascade,
         belief_cascade,
     }))
+}
+
+/// The `provenance_log` row of a dedup, on the act's own transaction: the two
+/// commit together, so the row takes the tenancy the claim has when it is
+/// marked. `content_hash` is 32 zero bytes, as this action always records.
+///
+/// Best-effort under a SAVEPOINT, as `WriteRecord` writes an edge's row: a
+/// refused INSERT is logged and leaves the act to commit.
+#[cfg(feature = "db")]
+async fn record_mark_duplicate(
+    conn: &mut sqlx::PgConnection,
+    auth: &crate::middleware::bearer::AuthContext,
+    principal: Uuid,
+    dup_id: Uuid,
+    req: &DedupRequest,
+) {
+    use sqlx::Acquire as _;
+
+    let mut sp = match conn.begin().await {
+        Ok(sp) => sp,
+        Err(e) => {
+            tracing::warn!(claim = %dup_id, error = %e, "dedup provenance: no savepoint");
+            return;
+        }
+    };
+    let appended = epigraph_db::ProvenanceRepository::append_conn(
+        &mut sp,
+        "claim",
+        dup_id,
+        "mark_duplicate",
+        auth.client_id,
+        principal,
+        &[epigraph_db::repos::provenance::AUTO_POLICY_AUTHORIZER_ID],
+        "auto_policy",
+        &[0u8; 32],
+        &[],
+        auth.jti,
+        &auth.scopes,
+        Some(&serde_json::json!({
+            "canonical_id": req.canonical_id,
+            "mode": "mark_duplicate",
+            "reason": req.reason.clone().unwrap_or_default(),
+        })),
+    )
+    .await;
+    let closed = match &appended {
+        Ok(_) => sp.commit().await,
+        Err(_) => sp.rollback().await,
+    };
+    if let Err(e) = appended {
+        tracing::warn!(claim = %dup_id, error = %e, "Failed to record dedup provenance");
+    }
+    if let Err(e) = closed {
+        tracing::warn!(claim = %dup_id, error = %e, "dedup provenance: savepoint not closed");
+    }
 }
 
 /// Retire a claim as RETRACTED by a named current claim, without new content

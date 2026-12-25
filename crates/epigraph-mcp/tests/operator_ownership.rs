@@ -182,6 +182,7 @@ async fn submit_claim_from_an_operated_agent_is_owned_by_the_operator(pool: PgPo
             content: format!("replacement for {claim_id}"),
             truth_value: 0.7,
             reason: "operator-ownership test".to_string(),
+            cause: None,
         },
         Some(&http_auth(Some(operator))),
     )

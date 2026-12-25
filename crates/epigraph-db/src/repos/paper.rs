@@ -242,6 +242,25 @@ impl PaperRepository {
         decl: epigraph_core::TenancyDecl,
         group_copy_id: Option<Uuid>,
     ) -> Result<StoredPaper, DbError> {
+        Self::get_or_create_declaring(conn, doi, title, journal, decl, group_copy_id, None).await
+    }
+
+    /// [`Self::get_or_create_stored`], a NEW row carrying `properties` (an
+    /// external import's `{external: [...]}`; none is `{}`). A hit never
+    /// touches the stored properties: the application role may set them only
+    /// at INSERT.
+    ///
+    /// # Errors
+    /// As [`Self::get_or_create_stored`].
+    pub(crate) async fn get_or_create_declaring(
+        conn: &mut sqlx::PgConnection,
+        doi: &str,
+        title: Option<&str>,
+        journal: Option<&str>,
+        decl: epigraph_core::TenancyDecl,
+        group_copy_id: Option<Uuid>,
+        properties: Option<&serde_json::Value>,
+    ) -> Result<StoredPaper, DbError> {
         let (visibility, owner) = declared(decl)?;
         let canonical = canonical_document_key(doi);
         let spellings = document_key_spellings(doi);
@@ -273,8 +292,9 @@ impl PaperRepository {
                 RETURNING p.id, p.title
             ),
             inserted AS (
-                INSERT INTO papers (id, doi, title, journal, visibility, owner_group_id)
-                SELECT $7::uuid, $2::text, $3::text, $4::text, $5::text, $6::uuid
+                INSERT INTO papers (id, doi, title, journal, visibility, owner_group_id, properties)
+                SELECT $7::uuid, $2::text, $3::text, $4::text, $5::text, $6::uuid,
+                       COALESCE($8::jsonb, '{{}}'::jsonb)
                 WHERE NOT EXISTS (SELECT 1 FROM found)
                 ON CONFLICT DO NOTHING
                 RETURNING id, title
@@ -302,6 +322,7 @@ impl PaperRepository {
                     .bind(visibility)
                     .bind(owner)
                     .bind(id)
+                    .bind(properties)
                     .fetch_optional(&mut *conn)
                     .await?;
                 if let Some((id, title)) = row {
@@ -322,6 +343,42 @@ impl PaperRepository {
                  in the declared scope"
             ),
         })
+    }
+
+    /// `e` is the database refusing a NEW `papers` row that has no title.
+    ///
+    /// Migration 001 lets `title` be NULL (the title is not known yet, and a
+    /// later registration fills it), but a `papers` table older than 001 can
+    /// require one. An existing row is found and returned with or without a
+    /// title, so only a first registration meets this. The caller's fix is to
+    /// give the title; storing a stand-in for it would keep the real one out,
+    /// since a stored title is never overwritten.
+    #[must_use]
+    pub fn is_missing_title(e: &DbError) -> bool {
+        let DbError::QueryFailed { source } = e else {
+            return false;
+        };
+        source
+            .as_database_error()
+            .and_then(|d| d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+            .is_some_and(|d| {
+                d.code() == "23502" && d.table() == Some("papers") && d.column() == Some("title")
+            })
+    }
+
+    /// This database's `papers` requires a title, so that registering a new
+    /// paper without one meets [`Self::is_missing_title`].
+    ///
+    /// # Errors
+    /// The query failing.
+    pub async fn requires_title(conn: &mut sqlx::PgConnection) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute \
+                             WHERE attrelid = 'public.papers'::regclass \
+                               AND attname = 'title' AND attnotnull AND NOT attisdropped)",
+        )
+        .fetch_one(conn)
+        .await?)
     }
 
     /// What [`Self::get_or_create_stored`] in the scope `decl` names WOULD
@@ -475,6 +532,31 @@ impl PaperRepository {
         .fetch_one(&mut *conn)
         .await?;
         Ok((rows, total))
+    }
+
+    /// The registered paper `id` as `viewer` reads it, by the predicate of
+    /// [`Self::list_visible`]; `None` when no paper has this id and when the
+    /// viewer cannot read the one that does. A row merged into another copy of
+    /// its document is still returned ([`Self::resolve_merged_conn`] names the
+    /// survivor).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the query fails.
+    pub async fn get_visible(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<Option<RegisteredPaper>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT id, doi, title, journal, created_at FROM papers \
+             WHERE id = $1 \
+               AND ($2::bool OR visibility = 'public' OR owner_group_id = ANY($3::uuid[]))",
+        )
+        .bind(id)
+        .bind(viewer.bypass_bind())
+        .bind(viewer.group_bind().unwrap_or(&[]))
+        .fetch_optional(conn)
+        .await?)
     }
 
     /// [`Self::list_visible`], only the rows of the document `raw` names under
@@ -2448,8 +2530,11 @@ pub fn is_bare_doi(s: &str) -> bool {
 
 /// The canonical spelling of a document identity key: trimmed, with a DOI
 /// resolver prefix (`https://doi.org/`, `dx.doi.org`, `doi:`, ...) removed
-/// when what follows is a bare DOI. Anything else is returned trimmed and
-/// otherwise unchanged. This is the spelling every writer stores.
+/// when what follows is a bare DOI. A publisher's page that names the DOI in
+/// its path (`https://<host>/doi/pdf/10.x/y`, see [`publisher_path_doi`]) is
+/// that DOI too. Of a link, the query, the fragment and a trailing `/` are no
+/// part of the DOI, and its `%2F` is a `/`. Anything else is returned trimmed and otherwise
+/// unchanged. This is the spelling every writer stores.
 ///
 /// An arXiv identifier (an `arxiv.org` abs or pdf link, `arXiv:<id>`, or a
 /// bare `<id>`, see [`arxiv_id`]) is the arXiv DOI `10.48550/arXiv.<id>`,
@@ -2467,7 +2552,90 @@ pub fn canonical_document_key(raw: &str) -> String {
     if let Some(id) = arxiv_id(t) {
         return format!("{ARXIV_DOI_PREFIX}{id}");
     }
+    if is_link(t) {
+        let link = link_tail_stripped(t);
+        let decoded = slashes_decoded(link);
+        if decoded != link {
+            // The same link with its `/` written out; there is none to decode
+            // the second time. A link that names no DOI stays as given.
+            let key = canonical_document_key(&decoded);
+            return if is_bare_doi(&key) {
+                key
+            } else {
+                t.to_string()
+            };
+        }
+        let key = doi_prefix_stripped(link);
+        if is_bare_doi(&key) {
+            return key;
+        }
+        if let Some(doi) = publisher_path_doi(link) {
+            return doi.to_string();
+        }
+    }
     doi_prefix_stripped(t)
+}
+
+/// `link` with each percent-encoded `/` (`%2F`) written out. A `%2F` that
+/// belongs to a DOI is `%252F` in a link, which holds none.
+fn slashes_decoded(link: &str) -> String {
+    link.replace("%2F", "/").replace("%2f", "/")
+}
+
+/// Whether `t` is a link: a URL, or a scheme-less DOI resolver address. Not
+/// `doi:<doi>` or a bare DOI, whose suffix may hold any character.
+fn is_link(t: &str) -> bool {
+    let starts = |p: &str| {
+        t.get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    };
+    starts("https://")
+        || starts("http://")
+        || DOI_KEY_PREFIXES
+            .iter()
+            .any(|p| p.ends_with('/') && starts(p))
+}
+
+/// `t` without its `?query`, `#fragment` and trailing `/`. A `#` with nothing
+/// behind it is kept: an old publisher DOI may end in one.
+fn link_tail_stripped(t: &str) -> &str {
+    let t = match t.find(['?', '#']) {
+        Some(at) if at + 1 < t.len() => &t[..at],
+        _ => t.strip_suffix('?').unwrap_or(t),
+    };
+    t.trim_end_matches('/')
+}
+
+/// The DOI in the path of a publisher's page: `/doi/<doi>`, with at most one
+/// segment between that names a view of the same article (`/doi/pdf/<doi>`),
+/// or with `/full` behind it. A supplement (`/doi/suppl/<doi>`) is a document
+/// of its own, not the article: it keeps its own key.
+fn publisher_path_doi(link: &str) -> Option<&str> {
+    const VIEWS: [&str; 9] = [
+        "abs",
+        "abstract",
+        "epdf",
+        "epub",
+        "full",
+        "pdf",
+        "pdfdirect",
+        "pdfplus",
+        "reader",
+    ];
+    // ASCII case folding keeps every byte offset.
+    let at = link.to_ascii_lowercase().find("/doi/")?;
+    let path = &link[at + "/doi/".len()..];
+    let doi = match path.split_once('/') {
+        Some((view, rest)) if VIEWS.iter().any(|v| v.eq_ignore_ascii_case(view)) => rest,
+        _ => path,
+    };
+    let doi = match doi.rsplit_once('/') {
+        Some((article, view)) if view.eq_ignore_ascii_case("full") && is_bare_doi(article) => {
+            article
+        }
+        _ => doi,
+    };
+    is_bare_doi(doi).then_some(doi)
 }
 
 /// `t` trimmed, with one [`DOI_KEY_PREFIXES`] entry (case-insensitively)
@@ -2495,16 +2663,16 @@ fn doi_prefix_stripped(t: &str) -> String {
 /// spells it: `10.48550/arXiv.<id>`.
 pub const ARXIV_DOI_PREFIX: &str = "10.48550/arXiv.";
 
-/// The new-style arXiv id (`YYMM.NNNN` or `YYMM.NNNNN`, version dropped) that
-/// `t`, as a WHOLE, names: an `arxiv.org` abs or pdf link (scheme, `www.` /
-/// `export.`, a `vN` version, a `.pdf` suffix and one trailing `/`
-/// optional), `arXiv:<id>`, a bare `<id>`, each with an optional `vN`, or the
-/// arXiv DOI itself under any [`DOI_KEY_PREFIXES`] spelling. Anchored, never
-/// a substring scan: a date-shaped digit run inside another key is not an
-/// arXiv id. Old-style ids (`hep-th/9901001`) are not recognised and keep
-/// their verbatim spelling.
+/// The arXiv id (`YYMM.NNNN` or `YYMM.NNNNN`, or the old style
+/// `hep-th/9901001`; version dropped) that `t`, as a WHOLE, names: an
+/// `arxiv.org` abs or pdf link (scheme, `www.` / `export.`, a `vN` version, a
+/// `.pdf` suffix optional), `arXiv:<id>`, a bare `<id>`, each with an optional
+/// `vN`, or the arXiv DOI itself under any [`DOI_KEY_PREFIXES`] spelling. A
+/// query, a fragment and a trailing `/` behind any of them are dropped: no id
+/// holds one. Anchored, never a substring scan: a date-shaped digit run inside
+/// another key is not an arXiv id.
 fn arxiv_id(t: &str) -> Option<String> {
-    let t = t.trim();
+    let t = link_tail_stripped(t.trim());
     let lower = t.to_ascii_lowercase();
     // The arXiv DOI, bare or behind a resolver prefix.
     let doi = strip_document_key_prefix(&lower)
@@ -2525,7 +2693,6 @@ fn arxiv_id(t: &str) -> Option<String> {
         .or_else(|| link.strip_prefix("export."))
         .unwrap_or(link);
     if let Some(path) = link.strip_prefix("arxiv.org/") {
-        let path = path.strip_suffix('/').unwrap_or(path);
         if let Some(id) = path.strip_prefix("abs/") {
             return versioned_arxiv_id(id, false);
         }
@@ -2537,23 +2704,45 @@ fn arxiv_id(t: &str) -> Option<String> {
     versioned_arxiv_id(&lower, false)
 }
 
-/// `s` is exactly `YYMM.NNNN[N]` (`MM` a month, 01-12), then an optional
-/// `vN` (and, for a pdf link, an optional `.pdf`): the id without its
-/// version.
+/// The archives of the old-style arXiv ids (`<archive>/YYMMNNN`, up to March
+/// 2007). Named, so that no other `word/1234567` is read as an arXiv id.
+const OLD_ARXIV_ARCHIVES: [&str; 34] = [
+    "acc-phys", "adap-org", "alg-geom", "ao-sci", "astro-ph", "atom-ph", "bayes-an", "chao-dyn",
+    "chem-ph", "cmp-lg", "comp-gas", "cond-mat", "cs", "dg-ga", "funct-an", "gr-qc", "hep-ex",
+    "hep-lat", "hep-ph", "hep-th", "math", "math-ph", "mtrl-th", "nlin", "nucl-ex", "nucl-th",
+    "patt-sol", "physics", "plasm-ph", "q-alg", "q-bio", "quant-ph", "solv-int", "supr-con",
+];
+
+/// `s` (lower case) is exactly an arXiv id, then an optional `vN` (and, for a
+/// pdf link, an optional `.pdf`): the id without its version. New style
+/// `YYMM.NNNN[N]`, old style `<archive>[.<subject class>]/YYMMNNN`, the
+/// subject class dropped as arXiv's own DOI does; `MM` is a month, 01-12.
 fn versioned_arxiv_id(s: &str, pdf: bool) -> Option<String> {
     let s = if pdf {
         s.strip_suffix(".pdf").unwrap_or(s)
     } else {
         s
     };
+    if let Some((archive, number)) = s.split_once('/') {
+        let name = archive.split_once('.').map_or(archive, |(name, _)| name);
+        let b = number.as_bytes();
+        if !OLD_ARXIV_ARCHIVES.contains(&name)
+            || b.len() < 7
+            || !b[..7].iter().all(u8::is_ascii_digit)
+            || !names_a_month(b)
+            || !is_version_or_empty(&number[7..])
+        {
+            return None;
+        }
+        return Some(format!("{name}/{}", &number[..7]));
+    }
     let b = s.as_bytes();
     if b.len() < 9 || !b[..4].iter().all(u8::is_ascii_digit) || b[4] != b'.' {
         return None;
     }
     // YYMM: the month half is 01..=12, so a date-shaped `YYYY.MMDD` run is
     // not an arXiv id.
-    let month = (b[2] - b'0') * 10 + (b[3] - b'0');
-    if !(1..=12).contains(&month) {
+    if !names_a_month(b) {
         return None;
     }
     let seq = b[5..].iter().take_while(|c| c.is_ascii_digit()).count();
@@ -2561,14 +2750,40 @@ fn versioned_arxiv_id(s: &str, pdf: bool) -> Option<String> {
         return None;
     }
     let end = 5 + seq;
-    let version = &s[end..];
-    if !version.is_empty() {
-        let digits = version.strip_prefix('v')?;
-        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+    is_version_or_empty(&s[end..]).then(|| s[..end].to_string())
+}
+
+/// Whether the third and fourth of the leading digits of `b` (`YYMM`) are a
+/// month, 01-12.
+fn names_a_month(b: &[u8]) -> bool {
+    (1..=12).contains(&((b[2] - b'0') * 10 + (b[3] - b'0')))
+}
+
+/// Nothing, or `vN`.
+fn is_version_or_empty(s: &str) -> bool {
+    s.is_empty()
+        || s.strip_prefix('v')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// The first new-style arXiv id inside `s`, as `YYMM.NNNN[N]`: a whole digit
+/// run on both sides of the dot, its month 01-12. For a key that names arXiv
+/// but is no spelling [`canonical_document_key`] knows
+/// (`https://<host>/arXiv:<id>`); a caller must check that it does.
+#[must_use]
+pub fn arxiv_id_within(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    b.iter().enumerate().find_map(|(dot, c)| {
+        if *c != b'.' {
             return None;
         }
-    }
-    Some(s[..end].to_string())
+        let head = b[..dot].iter().rev().take_while(|c| c.is_ascii_digit());
+        let tail = b[dot + 1..].iter().take_while(|c| c.is_ascii_digit());
+        let end = dot + 1 + tail.count();
+        (head.count() == 4)
+            .then(|| versioned_arxiv_id(&s[dot - 4..end], false))
+            .flatten()
+    })
 }
 
 /// The raw arXiv spellings an older writer may have stored for the arXiv id
@@ -2591,7 +2806,8 @@ fn legacy_arxiv_spellings(id: &str) -> [String; 9] {
 
 /// Every stored spelling a lookup for `raw` must match, most preferred first:
 /// the [`canonical_document_key`], then the key as given (trimmed), then, for
-/// a bare DOI, each [`DOI_KEY_PREFIXES`] spelling of it, and, for an arXiv
+/// a bare DOI, each [`DOI_KEY_PREFIXES`] spelling of it and the DOI with a
+/// trailing `/`, and, for an arXiv
 /// DOI, every key a writer stored for it before arXiv keys were canonicalized
 /// (backlog 82ae05b3), so such a row stays findable until it is merged
 /// (`epigraph-operator merge-papers`): the key as given with only its
@@ -2628,6 +2844,11 @@ pub fn document_key_spellings(raw: &str) -> Vec<String> {
             if !out.contains(&legacy) {
                 out.push(legacy);
             }
+        }
+        // A link's trailing `/` was once kept in the stored key.
+        let slashed = format!("{canonical}/");
+        if !out.contains(&slashed) {
+            out.push(slashed);
         }
         if let Some(id) = arxiv_id(&canonical) {
             let mut legacy = vec![doi_prefix_stripped(raw)];
@@ -2705,8 +2926,8 @@ pub fn peel_document_key_prefixes(t: &str) -> Option<&str> {
 /// a DOI). Percent-encoded DOIs are not decoded, so one DOI written both ways
 /// stays two identities.
 ///
-/// Every DOI-resolver spelling [`canonical_document_key`] folds together has
-/// one identity here, so two such values the stored key treats as one
+/// Every other DOI-resolver spelling [`canonical_document_key`] folds together
+/// has one identity here, so two such values the stored key treats as one
 /// document are never two sources to the belief engine. The arXiv spellings
 /// it folds onto the arXiv DOI (an abs or pdf link, `arXiv:<id>`, a bare id;
 /// backlog 82ae05b3) are NOT folded here yet: an arXiv link is still a web
@@ -2959,7 +3180,8 @@ mod document_key_tests {
                 "{legacy} exactly once in {s:?}"
             );
         }
-        assert_eq!(s.len(), 1 + DOI_KEY_PREFIXES.len(), "{s:?}");
+        assert!(s.contains(&format!("{BARE}/")), "{s:?}");
+        assert_eq!(s.len(), 2 + DOI_KEY_PREFIXES.len(), "{s:?}");
         // Named, not only through the array: a lookup by the bare DOI must
         // reach a row an older writer stored scheme-less.
         for legacy in ["doi.org/", "dx.doi.org/", "www.doi.org/"] {
@@ -3074,6 +3296,8 @@ mod document_key_tests {
             "HTTPS://ARXIV.ORG/ABS/2601.01234",
             "https://www.arxiv.org/abs/2601.01234v3",
             "https://export.arxiv.org/abs/2601.01234/",
+            "https://arxiv.org/abs/2601.01234?context=cs",
+            "https://arxiv.org/abs/2601.01234v2#comments",
             "arxiv.org/abs/2601.01234",
             "https://arxiv.org/pdf/2601.01234",
             "https://arxiv.org/pdf/2601.01234v2.pdf",
@@ -3101,14 +3325,15 @@ mod document_key_tests {
             "https://example.org/2601.01234",
             "https://example.org/arxiv.org/abs/2601.01234",
             "https://arxiv.org/list/2601.01234",
-            "https://arxiv.org/abs/2601.01234?context=cs",
             "urn:epigraph:doc:2601.01234",
             "2601.123",
             "2601.123456",
             "20261.01234",
             "2601.01234v",
             "2601.01234vx",
-            "arXiv:hep-th/9901001",
+            "arXiv:hep-th/9913001",
+            "arXiv:hep-th/990100",
+            "reports/9901001",
             "report-2026.1102",
             // Date-shaped: the YYMM half names no month.
             "2026.1102",
@@ -3116,6 +3341,128 @@ mod document_key_tests {
             "https://arxiv.org/abs/2613.01234",
         ] {
             assert_eq!(canonical_document_key(raw), raw, "{raw:?}");
+        }
+    }
+
+    /// An old-style arXiv paper has one key, whatever names it, and a lookup
+    /// by that key reaches a row stored under the paper's plain link.
+    #[test]
+    fn every_old_style_arxiv_spelling_is_one_key() {
+        for raw in [
+            "https://arxiv.org/abs/hep-th/9901001",
+            "https://arxiv.org/abs/hep-th/9901001v2",
+            "https://arxiv.org/pdf/hep-th/9901001v2.pdf",
+            "arXiv:hep-th/9901001",
+            "hep-th/9901001v1",
+            "10.48550/arXiv.hep-th/9901001",
+            "https://doi.org/10.48550/arXiv.hep-th/9901001v2",
+            "https://doi.org/10.48550/ARXIV.HEP-TH/9901001/",
+        ] {
+            let s = document_key_spellings(raw);
+            assert_eq!(s[0], "10.48550/arXiv.hep-th/9901001", "{raw:?}");
+            assert!(
+                s.contains(&"https://arxiv.org/abs/hep-th/9901001".to_string()),
+                "{raw:?}: {s:?}"
+            );
+        }
+        assert_eq!(
+            canonical_document_key("https://arxiv.org/abs/math.GT/0309136"),
+            canonical_document_key("https://arxiv.org/abs/math/0309136v1"),
+        );
+    }
+
+    /// What a link carries behind its DOI is no part of the DOI; what a DOI
+    /// itself holds is.
+    #[test]
+    fn a_doi_links_query_fragment_and_slash_are_not_the_key() {
+        for tail in ["", "/", "?download=1", "#sec1", "/?a=1#b"] {
+            for link in ["https://doi.org/", "doi.org/", "https://pubs.example/doi/"] {
+                let raw = format!("{link}{BARE}{tail}");
+                assert_eq!(canonical_document_key(&raw), BARE, "{raw:?}");
+            }
+        }
+        // No link: the DOI as given.
+        let sici = "10.1002/(SICI)1097-0000(199901)1:1<1::AID-X1>3.0.CO;2-#";
+        for raw in [sici.to_string(), format!("https://doi.org/{sici}")] {
+            assert_eq!(canonical_document_key(&raw), sici);
+        }
+        assert_eq!(canonical_document_key("10.5555/a?b"), "10.5555/a?b");
+        // A page that is no DOI keeps its whole address.
+        let page = "https://example.org/report/?id=7#top";
+        assert_eq!(canonical_document_key(page), page);
+    }
+
+    #[test]
+    fn a_publishers_doi_path_names_the_doi() {
+        for (raw, key) in [
+            ("https://pubs.example/doi/10.5555/a.1", "10.5555/a.1"),
+            ("https://pubs.example/doi/pdf/10.5555/a.1", "10.5555/a.1"),
+            ("HTTPS://PUBS.EXAMPLE/DOI/FULL/10.5555/a.B", "10.5555/a.B"),
+            ("https://pubs.example/doi/10.5555/a.1/full", "10.5555/a.1"),
+            ("https://pubs.example/doi/10.5555/a/b/FULL/", "10.5555/a/b"),
+            (
+                "https://pubs.example/doi/10.5555/a.1/full?x=1",
+                "10.5555/a.1",
+            ),
+            // `full` is the DOI's own here: the whole suffix, part of a
+            // segment, not the last segment, or no publisher's page.
+            ("https://pubs.example/doi/10.5555/full", "10.5555/full"),
+            ("https://pubs.example/doi/10.5555/a.full", "10.5555/a.full"),
+            ("https://pubs.example/doi/10.5555/full/a", "10.5555/full/a"),
+            ("https://doi.org/10.5555/a.1/full", "10.5555/a.1/full"),
+            ("10.5555/a.1/full", "10.5555/a.1/full"),
+        ] {
+            assert_eq!(canonical_document_key(raw), key, "{raw:?}");
+        }
+        for raw in [
+            "https://pubs.example/doi/suppl/10.5555/a.1",
+            "https://pubs.example/doi/suppl/10.5555/a.1/file.zip",
+            "https://pubs.example/doi/about",
+            "https://pubs.example/articles/10.5555/a.1",
+        ] {
+            assert_eq!(canonical_document_key(raw), raw, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn an_encoded_slash_in_a_link_is_a_slash() {
+        for (raw, key) in [
+            ("https://doi.org/10.5555%2Fa.1", "10.5555/a.1"),
+            ("https://doi.org/10.5555%2fa%2Fb?x=1", "10.5555/a/b"),
+            ("doi.org/10.5555%2Fa.1", "10.5555/a.1"),
+            ("https://pubs.example/doi/pdf/10.5555%2Fa.1", "10.5555/a.1"),
+            (
+                "https://doi.org/10.48550%2FarXiv.2601.01234v2",
+                "10.48550/arXiv.2601.01234",
+            ),
+            // The DOI's own `%2F`, as a link has to write it.
+            ("https://doi.org/10.5555/a%252Fb", "10.5555/a%252Fb"),
+            // No link, or no DOI: as given.
+            ("10.5555/a%2Fb", "10.5555/a%2Fb"),
+            (
+                "https://example.org/get?file=x%2Fy",
+                "https://example.org/get?file=x%2Fy",
+            ),
+            (
+                "https://example.org/x%2Fy#top",
+                "https://example.org/x%2Fy#top",
+            ),
+        ] {
+            assert_eq!(canonical_document_key(raw), key, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn an_arxiv_id_within_a_key_is_a_whole_run_and_a_possible_month() {
+        for (s, id) in [
+            ("https://x.example/arXiv:2606.04990v2", Some("2606.04990")),
+            ("https://x.example/1.2/2606.0499", Some("2606.0499")),
+            ("https://x.example/2613.04990", None),
+            ("https://x.example/3292500.3330701", None),
+            ("https://x.example/2606.049901", None),
+            ("2606.", None),
+        ] {
+            assert_eq!(arxiv_id_within(s).as_deref(), id, "{s:?}");
         }
     }
 

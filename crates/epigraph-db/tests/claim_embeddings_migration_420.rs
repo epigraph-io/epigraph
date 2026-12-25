@@ -725,6 +725,17 @@ async fn the_undo_runbook_takes_420_back_out(pool: PgPool) {
         .await
         .expect("the 449 undo applies at head");
 
+    // 491 re-states 420's propagation, whose body 420's undo checks, so its
+    // undo runs first.
+    let undo_491 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/491-undo.sql"),
+    )
+    .expect("491-undo.sql");
+    sqlx::raw_sql(&undo_491)
+        .execute(&pool)
+        .await
+        .expect("the 491 undo applies at head");
+
     for run in 1..=2 {
         sqlx::raw_sql(&undo)
             .execute(&pool)

@@ -499,9 +499,52 @@ impl From<sqlx::Error> for DbError {
     }
 }
 
-/// What a caller is told of [`DbError::is_deadlock`].
-pub const DEADLOCK_RETRY: &str = "another change to the same claims was in progress and this one \
-                                  gave way; nothing was written; retry";
+// What a caller is told of [`DbError::is_deadlock`] and by
+// [`lock_conflict_refusal`]. Defined with the code both answers carry, in the
+// crate that also builds without a database.
+pub use epigraph_core::lock_conflict::{DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
+
+/// The refusal that says [`LOCK_CONFLICT_RETRY`]: the state refusal the
+/// publish and share acts answer a lost lock conflict with.
+#[must_use]
+pub fn lock_conflict_refusal() -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::State,
+        message: LOCK_CONFLICT_RETRY.to_string(),
+    }
+}
+
+/// A detail that [`names_lock_conflict`] recognises, for a front end that
+/// classified a typed error and keeps only text of it.
+pub const LOCK_CONFLICT_DETAIL: &str = "error returned from database: deadlock detected";
+
+/// How sqlx words the error of a statement that lost a lock conflict: a
+/// deadlock (`40P01`), a wait that passed `lock_timeout` and a `NOWAIT` lock
+/// that was taken (both `55P03`).
+const LOCK_CONFLICT_TEXTS: [&str; 3] = [
+    LOCK_CONFLICT_DETAIL,
+    "error returned from database: canceling statement due to lock timeout",
+    "error returned from database: could not obtain lock on",
+];
+
+/// Whether `text`, an error rendered with its cause, reports a lost lock
+/// conflict. For an error that reaches its front end as text only
+/// (`"<step>: <cause>"`); one still typed is asked by its SQLSTATE
+/// ([`DbError::is_lock_conflict`]).
+#[must_use]
+pub fn names_lock_conflict(text: &str) -> bool {
+    LOCK_CONFLICT_TEXTS.iter().any(|t| text.contains(t))
+}
+
+/// Whether PostgreSQL stopped the statement over a lock: `40P01`
+/// (deadlock_detected) or `55P03` (lock_not_available, which a session with a
+/// `lock_timeout` gets).
+#[must_use]
+pub fn is_lock_conflict(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|c| matches!(c.as_ref(), "40P01" | "55P03"))
+}
 
 impl DbError {
     /// The answer to an error from a definer of `family`, whose coded
@@ -560,6 +603,12 @@ impl DbError {
             == Some("40P01")
     }
 
+    /// `true` when the statement lost a lock conflict ([`is_lock_conflict`]).
+    #[must_use]
+    pub fn is_lock_conflict(&self) -> bool {
+        matches!(self, Self::QueryFailed { source } if is_lock_conflict(source))
+    }
+
     /// `true` for migration 105's two refusals of a personal-group provisioning
     /// call ([`Self::MembershipRevoked`], [`Self::PersonalGroupNotOwned`]): a
     /// denial the caller cannot fix, never a server fault. Every surface that
@@ -615,6 +664,21 @@ impl DbError {
         matches!(self, Self::Refused { message, .. }
             if refusal_codes::lookup_message(message)
                 .is_some_and(|c| c.code == refusal_codes::DECOMPOSES_TO_ROOT_ATTACH_REFUSED))
+    }
+
+    /// `true` for migration 482's refusal of a link between two public claims
+    /// whose source claim belongs to a group the session does not write
+    /// (`LNK01`). A batch writer that wires many edges (a document ingest,
+    /// `decompose_claims`) leaves out and reports that one edge instead of
+    /// failing the whole batch.
+    #[must_use]
+    pub fn is_source_claim_link_refusal(&self) -> bool {
+        // Not `lookup_message`: it answers only for a code any SQLSTATE may
+        // carry, and this one is registered for 42501 alone, which the
+        // conversion from the driver error has already checked.
+        matches!(self, Self::Refused { message, .. }
+            if refusal_codes::message_code(message)
+                == Some(refusal_codes::SOURCE_CLAIM_LINK_REFUSED))
     }
 }
 
@@ -841,6 +905,14 @@ mod tests {
             // Not at the start, or without ": ", it is not DCR01.
             ("42501", "x DCR01: y", "QueryFailed".to_string()),
             ("42501", "DCR01 y", "QueryFailed".to_string()),
+            // 482's LNK01, an edges trigger's refusal, likewise and only as
+            // 42501.
+            (
+                "42501",
+                "LNK01: a link from another's claim",
+                "Refused(Authority): LNK01: a link from another's claim".to_string(),
+            ),
+            ("P0001", "LNK01: x", "QueryFailed".to_string()),
         ] {
             assert_eq!(
                 shape(&DbError::from(error(code, message))),
@@ -868,5 +940,21 @@ mod tests {
             message: "a refusal of another kind".to_string(),
         }
         .is_decomposes_to_root_attach_refusal());
+    }
+
+    #[test]
+    fn only_the_source_claim_link_refusal_is_one() {
+        assert!(DbError::from(error("42501", "LNK01: x")).is_source_claim_link_refusal());
+        for (code, message) in [
+            ("42501", "DCR01: x"),
+            ("42501", "x LNK01: y"),
+            ("P0001", "LNK01: x"),
+        ] {
+            assert!(
+                !DbError::from(error(code, message)).is_source_claim_link_refusal(),
+                "{code} {message:?}"
+            );
+        }
+        assert!(!DbError::from(error("42501", "LNK01: x")).is_decomposes_to_root_attach_refusal());
     }
 }

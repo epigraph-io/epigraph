@@ -324,29 +324,84 @@ pub(super) fn hex(bytes: &[u8]) -> String {
         })
 }
 
+/// The counts that say a step list read through a plan's `executes` edges may
+/// lack an item: three of [`FrozenPlan`]'s integrity counts, under the same
+/// names and the same rule ([`assemble`] takes them from here), for the
+/// readers that list a plan's steps without its `plan_index` values.
+///
+/// They are counts over the edges the caller sees, never ids or positions, and
+/// they say no more than the plan read does. Like there, all zero does not
+/// prove the list complete: an item whose edge the caller cannot see moves no
+/// count when it is unindexed or at the end of the plan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanGaps {
+    /// [`FrozenPlan::hidden_count`].
+    pub hidden_count: u64,
+    /// [`FrozenPlan::plan_index_gaps`]. An index is counted whatever the level
+    /// of the item that held it, and a retracted edge's index counts too.
+    pub plan_index_gaps: u64,
+    /// [`FrozenPlan::retracted_edges`]: what tells a removed step's gap from
+    /// an item the caller cannot see.
+    pub retracted_edges: u64,
+}
+
+impl PlanGaps {
+    /// Count over a plan's visible `executes` edges, each given as
+    /// `(properties, retracted, target readable)`.
+    pub fn count<'a>(edges: impl IntoIterator<Item = (&'a serde_json::Value, bool, bool)>) -> Self {
+        let mut gaps = Self::default();
+        let mut indices = BTreeSet::new();
+        for (properties, retracted, readable) in edges {
+            if retracted {
+                gaps.retracted_edges += 1;
+            } else if !readable {
+                gaps.hidden_count += 1;
+            } else if let Some((plan_index, _)) = indexed(properties) {
+                indices.insert(plan_index);
+            }
+        }
+        gaps.plan_index_gaps = indices
+            .last()
+            .map_or(0, |max| u64::from(*max) + 1 - indices.len() as u64);
+        gaps
+    }
+}
+
+/// An edge's `(plan_index, level)`, when both are usable; `None` is an
+/// unindexed edge.
+fn indexed(properties: &serde_json::Value) -> Option<(u32, u32)> {
+    Some((
+        json_u32(properties.get("plan_index"))?,
+        json_u32(properties.get("level"))?,
+    ))
+}
+
 /// Build the [`FrozenPlan`] from the row and the caller's visible edges.
 #[must_use]
 pub fn assemble(input: FrozenPlanInput) -> FrozenPlan {
-    let mut hidden_count = 0_u64;
+    let PlanGaps {
+        hidden_count,
+        plan_index_gaps,
+        retracted_edges,
+    } = PlanGaps::count(
+        input
+            .edges
+            .iter()
+            .map(|e| (&e.properties, e.retracted, e.target.is_some())),
+    );
     let mut unindexed_edges = 0_u64;
-    let mut retracted_edges = 0_u64;
     let mut items = Vec::with_capacity(input.edges.len());
     let reconstructed = is_wholly_unindexed(&input.edges)
         .then(|| reconstruct(&input.canonical_name, &input.edges, &input.structure));
 
     for edge in input.edges {
         if edge.retracted {
-            retracted_edges += 1;
             continue;
         }
         let Some(claim) = edge.target else {
-            hidden_count += 1;
             continue;
         };
-        let (Some(plan_index), Some(level)) = (
-            json_u32(edge.properties.get("plan_index")),
-            json_u32(edge.properties.get("level")),
-        ) else {
+        let Some((plan_index, level)) = indexed(&edge.properties) else {
             unindexed_edges += 1;
             continue;
         };
@@ -374,11 +429,7 @@ pub fn assemble(input: FrozenPlanInput) -> FrozenPlan {
     // The stored order; the claim id only makes ties deterministic.
     items.sort_by_key(|i| (i.plan_index, i.claim_id));
     let distinct: BTreeSet<u32> = items.iter().map(|i| i.plan_index).collect();
-    let distinct_len = distinct.len() as u64;
-    let duplicate_plan_indices = items.len() as u64 - distinct_len;
-    let plan_index_gaps = distinct
-        .last()
-        .map_or(0, |max| u64::from(*max) + 1 - distinct_len);
+    let duplicate_plan_indices = (items.len() - distinct.len()) as u64;
 
     let well_formed = !items.is_empty()
         && hidden_count == 0

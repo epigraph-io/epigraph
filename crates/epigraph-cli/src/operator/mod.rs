@@ -147,6 +147,8 @@
 //!   class, HAND rows left for a person), batched, with a manifest and an
 //!   audit row (`operator.retirements_typed`); `reverse-retirement-types`
 //!   clears exactly what a manifest's run wrote.
+//! * `retirement-drift`: a read-only check that each typed record agrees with
+//!   the pointers and edges its act wrote (see [`retirement_drift`]).
 //!
 //! And a frame's belief tier (backlog 8773a687; see [`frame_belief_profile`]):
 //!
@@ -226,6 +228,8 @@
 //!   table owner with `--apply`, delete and audit) the cluster centroids of
 //!   clusters whose members are all sealed, left by a seal before the seal
 //!   cleared them.
+//! * `privatization clear-sealed-map-rows --reason TEXT` — the same for the
+//!   stored labels of sealed claims' clusters and their graph membership rows.
 //!
 //! And an edge repair (backlog 9f9c96a2; see [`reciprocal_edges`]):
 //!
@@ -251,6 +255,17 @@
 //!   ingest provenance), re-pointing each work's `asserts` edges and ingest
 //!   records with their markers kept; `reverse-split-paper` undoes it.
 //!
+//! And the belief factors older document ingests left out (see
+//! [`document_factors`]):
+//!
+//! * `wire-document-factors --out <file>`: every claim-to-claim belief edge of
+//!   an ingested paper that has no factor, what storing it would do to each
+//!   claim's belief, and the edges left alone with the reason; read-only.
+//!   `--apply` with the dry run's two counts stores them in the ingest's own
+//!   order, signed by each document's ingesting agent
+//!   ([`document_factors_apply`]); `reverse-document-factors` retracts what a
+//!   manifest's run stored.
+//!
 //! And report-only data-quality screens (backlog a784836c; see
 //! [`hallucination_screen`]):
 //!
@@ -269,6 +284,11 @@
 //!   re-pointed, its ingest records copied, the duplicate re-keyed to a
 //!   retired key through 376's audited definer, with a manifest and an audit
 //!   row; `reverse-merge-papers` undoes it.
+//!
+//! And two records of one author (backlog 34864fb5; see [`merge_authors`]):
+//!
+//! * `merge-authors --canonical <id> --duplicate <id> --reason R` — merge a
+//!   group's author record into another through 476's audited definer.
 //!
 //! And the older public author nodes of a group's own documents (backlog
 //! 34864fb5; see [`scope_authors`]):
@@ -344,6 +364,8 @@ pub mod dcr_sweep;
 mod declared;
 pub mod default_group;
 pub mod delete_frames;
+pub mod document_factors;
+pub mod document_factors_apply;
 pub mod elevation;
 pub mod evidence_edges;
 pub mod evidence_strip;
@@ -360,6 +382,7 @@ pub mod legacy_dedup_residue;
 pub mod licence_text;
 pub mod link;
 pub mod manifest;
+pub mod merge_authors;
 pub mod merge_papers;
 pub mod paper_correct;
 pub mod passkey;
@@ -375,6 +398,7 @@ pub mod repeated_edges;
 pub mod resolutions;
 pub mod restrict;
 pub mod retire_link;
+pub mod retirement_drift;
 pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;

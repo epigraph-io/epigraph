@@ -867,6 +867,18 @@ pub enum EpiGraphJob {
         claim_id: Uuid,
     },
 
+    /// Give one evidence row its search vector back, after the unseal that put
+    /// its text back.
+    ///
+    /// A job type of its own rather than another shape of
+    /// `embedding_generation`: a drain that does not know the type leaves the
+    /// job pending instead of failing it, and every reader of the claim jobs
+    /// keeps counting claims.
+    EvidenceEmbeddingGeneration {
+        /// The evidence row to embed
+        evidence_id: Uuid,
+    },
+
     /// RETIRED (see the enum doc): recompute an agent's reputation score.
     ReputationUpdate {
         /// ID of the agent to update
@@ -963,6 +975,7 @@ impl EpiGraphJob {
         match self {
             Self::TruthPropagation { .. } => "truth_propagation",
             Self::EmbeddingGeneration { .. } => "embedding_generation",
+            Self::EvidenceEmbeddingGeneration { .. } => "evidence_embedding_generation",
             Self::ReputationUpdate { .. } => "reputation_update",
             Self::WebhookNotification { .. } => "webhook_notification",
             Self::DataCleanup { .. } => "data_cleanup",
@@ -1342,6 +1355,100 @@ impl<S: EmbeddingJobService + 'static> JobHandler for ConfigurableEmbeddingHandl
         // Exponential backoff: 2^attempt seconds, capped at 1 hour
         let secs = 2u64.saturating_pow(attempt).min(3600);
         Duration::from_secs(secs)
+    }
+}
+
+/// How an `evidence_embedding_generation` job ended when nothing went wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvidenceEmbeddingOutcome {
+    /// The row carries a new vector of this many dimensions.
+    Stored {
+        /// The vector's dimension
+        dimension: usize,
+    },
+    /// The row is owed no vector, for this reason; nothing was stored.
+    Skipped(&'static str),
+}
+
+/// What [`EvidenceEmbeddingHandler`] runs: the whole restore of one evidence
+/// row's vector.
+#[allow(clippy::double_must_use)] // async_trait's generated #[must_use] on an already-must-use boxed future
+#[async_trait]
+pub trait EvidenceEmbeddingJobService: Send + Sync {
+    /// Embed the text of the evidence row and store the vector, only if the row
+    /// is still what was read when the vector is written.
+    ///
+    /// # Errors
+    /// An `EmbeddingJobError`. `ApiError` is retried (the read or the write
+    /// could not run, or the row changed during the provider call);
+    /// `RateLimitExceeded` and `ProviderUnavailable` wait without using an
+    /// attempt.
+    async fn restore_evidence_embedding(
+        &self,
+        evidence_id: Uuid,
+    ) -> Result<EvidenceEmbeddingOutcome, EmbeddingJobError>;
+}
+
+/// The handler of `evidence_embedding_generation`, the evidence half of what an
+/// unseal queues.
+pub struct EvidenceEmbeddingHandler<S: EvidenceEmbeddingJobService> {
+    service: Arc<S>,
+}
+
+impl<S: EvidenceEmbeddingJobService> EvidenceEmbeddingHandler<S> {
+    /// Create a new handler over the given service.
+    pub const fn new(service: Arc<S>) -> Self {
+        Self { service }
+    }
+}
+
+#[async_trait]
+impl<S: EvidenceEmbeddingJobService + 'static> JobHandler for EvidenceEmbeddingHandler<S> {
+    async fn handle(&self, job: &Job) -> Result<JobResult, JobError> {
+        let epigraph_job: EpiGraphJob =
+            serde_json::from_value(job.payload.clone()).map_err(|e| JobError::PayloadError {
+                message: format!("Failed to deserialize job payload: {e}"),
+            })?;
+        let EpiGraphJob::EvidenceEmbeddingGeneration { evidence_id } = epigraph_job else {
+            return Err(JobError::PermanentFailure {
+                message: "Expected EvidenceEmbeddingGeneration job".to_string(),
+            });
+        };
+
+        let start = std::time::Instant::now();
+        let outcome = self
+            .service
+            .restore_evidence_embedding(evidence_id)
+            .await
+            .map_err(embedding_job_error)?;
+        let (items, key, value) = match outcome {
+            EvidenceEmbeddingOutcome::Stored { dimension } => {
+                (1, "embedding_dimension", serde_json::json!(dimension))
+            }
+            EvidenceEmbeddingOutcome::Skipped(why) => (0, "skipped", serde_json::json!(why)),
+        };
+        Ok(JobResult {
+            output: serde_json::json!({ "evidence_id": evidence_id, key: value }),
+            execution_duration: start.elapsed(),
+            metadata: JobResultMetadata {
+                worker_id: Some("embedding-worker".to_string()),
+                items_processed: Some(items),
+                extra: std::collections::HashMap::from([(key.to_string(), value)]),
+            },
+        })
+    }
+
+    fn job_type(&self) -> &'static str {
+        "evidence_embedding_generation"
+    }
+
+    fn max_retries(&self) -> u32 {
+        3
+    }
+
+    fn backoff(&self, attempt: u32) -> Duration {
+        // As the claim job's: 2^attempt seconds, capped at 1 hour.
+        Duration::from_secs(2u64.saturating_pow(attempt).min(3600))
     }
 }
 

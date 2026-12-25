@@ -6,10 +6,13 @@
 //! - POST /api/v1/experiments/:eid/results/:rid/measurements — Add more measurements
 //! - POST /api/v1/experiments/:eid/results/:rid/analyze — Trigger analysis
 //! - GET  /api/v1/experiments?hypothesis_id= — List experiments for a hypothesis
+//! - GET  /api/v1/experiments/:id — One experiment
 //!
 //! Every route gates on the HYPOTHESIS claim through the caller's viewer
 //! (operator ruling R-51): reads need it readable, writes need it writable,
 //! and a hypothesis the caller cannot read is the same 404 as a missing one.
+//! A run without a hypothesis (migration 494, `runs.rs`) is gated on its own
+//! group and visibility the same way; it has nothing to analyze onto.
 //!
 //! Every WRITE route also requires the `claims:write` scope (R-52, extended to
 //! all of them by R-52a), checked before the hypothesis is read so a token
@@ -208,7 +211,8 @@ pub(crate) async fn require_hypothesis(
 }
 
 /// Read the hypothesis of experiment `experiment_id` through `viewer` and admit
-/// `access`; returns the hypothesis id. With `result_id`, the result must
+/// `access`; returns the hypothesis id. A run without one (migration 494) is
+/// read and admitted on its own group, and returns `None`. With `result_id`, the result must
 /// belong to that experiment.
 ///
 /// A missing experiment, an experiment on an unreadable hypothesis and (with
@@ -223,7 +227,7 @@ async fn require_experiment_hypothesis(
     result_id: Option<Uuid>,
     access: HypothesisAccess,
     action: &str,
-) -> Result<Uuid, ApiError> {
+) -> Result<Option<Uuid>, ApiError> {
     let target = {
         let mut read = state.read_as(viewer).await?;
         epigraph_db::ExperimentRepository::hypothesis_target_of(
@@ -246,13 +250,15 @@ async fn require_experiment_hypothesis(
             },
         });
     };
-    admit(
-        viewer.writable_groups(),
-        hypothesis_id,
-        owner_group,
-        access,
-        action,
-    )?;
+    match hypothesis_id {
+        Some(h) => admit(viewer.writable_groups(), h, owner_group, access, action)?,
+        None if access == HypothesisAccess::Write
+            && !viewer.writable_groups().contains(&owner_group) =>
+        {
+            return Err(crate::errors::write_refused("run"));
+        }
+        None => {}
+    }
     Ok(hypothesis_id)
 }
 
@@ -272,7 +278,7 @@ async fn require_experiment_hypothesis(
 /// Every arm logs the database's error: `From<DbError>` and
 /// [`row_security_refused`] as a warning, the `500` when it is rendered.
 #[cfg(feature = "db")]
-fn stamped_write_failed(what: &str, e: epigraph_db::DbError) -> ApiError {
+pub(crate) fn stamped_write_failed(what: &str, e: epigraph_db::DbError) -> ApiError {
     if row_security_refused(what, &e) {
         return crate::errors::write_refused("hypothesis");
     }
@@ -353,7 +359,7 @@ pub(crate) fn loop_failed(e: LoopError) -> ApiError {
 
 /// The error a failed COMMIT of `handler`'s stamped transaction answers.
 #[cfg(feature = "db")]
-fn commit_failed(handler: &'static str, e: epigraph_db::DbError) -> ApiError {
+pub(crate) fn commit_failed(handler: &'static str, e: epigraph_db::DbError) -> ApiError {
     tracing::error!(
         target: "tenancy.scoped_write",
         error = %e,
@@ -564,7 +570,13 @@ pub async fn analyze_result(
         HypothesisAccess::Write,
         "analyze a result onto this hypothesis",
     )
-    .await?;
+    .await?
+    .ok_or_else(|| ApiError::Conflict {
+        reason: format!(
+            "run {experiment_id} has no hypothesis, so an analysis has nothing to conclude on; \
+             nothing was written"
+        ),
+    })?;
 
     let mut tx = state.write_as(&viewer, "analyze_result").await?;
     let (analysis_id, mass) = hypothesis_loop::analyze(
@@ -639,6 +651,48 @@ pub async fn list_experiments(
         .collect();
 
     Ok(Json(serde_json::json!({ "experiments": results })))
+}
+
+/// GET /api/v1/experiments/:id — One experiment, with its protocol.
+///
+/// # Errors
+/// 404 when no experiment has this id or the caller cannot read its
+/// hypothesis, the same answer for both.
+#[cfg(feature = "db")]
+pub async fn get_experiment(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    Path(experiment_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use epigraph_db::ExperimentRepository;
+    let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_experiment").await?;
+    // The hypothesis decides, read through the viewer; then the row itself.
+    let readable =
+        ExperimentRepository::hypothesis_target_of(&mut *read, &viewer, experiment_id, None)
+            .await?
+            .is_some();
+    let row = if readable {
+        ExperimentRepository::get(&mut *read, experiment_id).await?
+    } else {
+        None
+    };
+    crate::routes::finish_scoped_read(read, "get_experiment").await?;
+    let exp = row.ok_or_else(|| ApiError::NotFound {
+        entity: "experiment".to_string(),
+        id: experiment_id.to_string(),
+    })?;
+    Ok(Json(serde_json::json!({
+        "id": exp.id,
+        "hypothesis_id": exp.hypothesis_id,
+        "created_by": exp.created_by,
+        "status": exp.status,
+        "method_ids": exp.method_ids,
+        "protocol": exp.protocol,
+        "protocol_source": exp.protocol_source,
+        "started_at": exp.started_at,
+        "completed_at": exp.completed_at,
+        "created_at": exp.created_at,
+    })))
 }
 
 #[cfg(feature = "db")]

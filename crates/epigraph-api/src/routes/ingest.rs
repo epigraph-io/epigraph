@@ -351,9 +351,13 @@ async fn run_enrichment_pipeline(
         })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The script calls a model, and what it prints can quote the paper.
         return Err(ApiError::InternalError {
-            message: format!("Enrichment pipeline failed: {stderr}"),
+            message: format!(
+                "Enrichment pipeline failed: {}; {} bytes of stderr not shown",
+                output.status,
+                output.stderr.len()
+            ),
         });
     }
 
@@ -369,6 +373,24 @@ mod tests {
             arxiv_id_from_source(source),
             Err(ApiError::ValidationError { ref field, .. }) if field == "source"
         )
+    }
+
+    /// What the script prints is counted, not repeated: `InternalError`'s
+    /// message is what the server log holds.
+    #[tokio::test]
+    async fn a_failed_enrichment_does_not_quote_the_script() {
+        let script = std::env::temp_dir().join(format!("enrich-{}.py", uuid::Uuid::new_v4()));
+        let body = "import sys\nsys.stderr.write('quokka text')\nsys.exit(3)\n";
+        std::fs::write(&script, body).unwrap();
+        let err = run_enrichment_pipeline(&script, Path::new("structure.json"))
+            .await
+            .unwrap_err();
+        let _ = std::fs::remove_file(&script);
+        let ApiError::InternalError { message } = err else {
+            panic!("{err:?}");
+        };
+        assert!(message.contains("exit status: 3; 11 bytes"), "{message}");
+        assert!(!message.contains("quokka"), "{message}");
     }
 
     #[test]

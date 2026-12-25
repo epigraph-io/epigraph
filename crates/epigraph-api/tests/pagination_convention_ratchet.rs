@@ -44,7 +44,12 @@ use std::path::{Path, PathBuf};
 /// * `events.rs`: `EventFilter`
 /// * `papers.rs`: `PaperListParams`
 /// * `perspective.rs`: `ListPerspectivesQuery`
-const BASELINE: usize = 14;
+///
+/// 14 -> 15 (staging 2026-12-25): `runs.rs`: `ListRunsParams` (#1568's
+/// `GET /api/v1/runs?parent_run_id=`, the child runs of one parent), written on a
+/// branch this ratchet had not reached; staged with its offset so the run
+/// revisions land as reviewed. Converting it to `PageParams` lowers this again.
+const BASELINE: usize = 15;
 
 const NAMES: &[&str] = &["offset", "page"];
 

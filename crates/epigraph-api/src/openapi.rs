@@ -48,7 +48,7 @@ use crate::routes::versioning::{
 #[cfg(feature = "db")]
 use crate::routes::workflows::{
     EvolveStepRequest, EvolveStepResponse, HierarchicalSearchResponse, HierarchicalWorkflowResult,
-    LineageHeadResult, ReportOutcomeRequest, ResolvedStepResult, StepExecution,
+    LineageHeadResult, PlanGapsResult, ReportOutcomeRequest, ResolvedStepResult, StepExecution,
 };
 // Without `db` the `routes::workflows` module is compiled out, but the
 // `#[derive(OpenApi)]` schema list below cannot itself carry a cfg. Empty
@@ -66,6 +66,8 @@ mod workflow_schema_stubs {
     #[derive(utoipa::ToSchema)]
     pub struct LineageHeadResult {}
     #[derive(utoipa::ToSchema)]
+    pub struct PlanGapsResult {}
+    #[derive(utoipa::ToSchema)]
     pub struct ReportOutcomeRequest {}
     #[derive(utoipa::ToSchema)]
     pub struct ResolvedStepResult {}
@@ -77,7 +79,7 @@ use epigraph_ingest::workflow::schema::{Phase, Step, WorkflowExtraction, Workflo
 #[cfg(not(feature = "db"))]
 use workflow_schema_stubs::{
     EvolveStepRequest, EvolveStepResponse, HierarchicalSearchResponse, HierarchicalWorkflowResult,
-    LineageHeadResult, ReportOutcomeRequest, ResolvedStepResult, StepExecution,
+    LineageHeadResult, PlanGapsResult, ReportOutcomeRequest, ResolvedStepResult, StepExecution,
 };
 
 /// EpiGraph API OpenAPI specification
@@ -120,6 +122,7 @@ use workflow_schema_stubs::{
         ingest_workflow_doc,
         create_hierarchical_edge_doc,
         search_agents_doc,
+        author_naming_doc,
         countersign_authorship_doc,
         list_own_recall_events_doc,
     ),
@@ -182,6 +185,7 @@ use workflow_schema_stubs::{
             HierarchicalWorkflowResult,
             ResolvedStepResult,
             LineageHeadResult,
+            PlanGapsResult,
             LinkHierarchicalRequest,
             LinkHierarchicalResponse,
             CountersignAuthorshipRequest,
@@ -247,7 +251,10 @@ pub struct ErrorResponse {
     pub error: String,
     /// Human-readable error description
     pub message: String,
-    /// Optional structured error details
+    /// Optional structured error details. A 409 whose `details.code` is
+    /// `lock_conflict` (with `details.retryable` true) lost a lock conflict:
+    /// nothing was changed, and the same request can be sent again. No other
+    /// 409 carries that code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
 }
@@ -552,6 +559,31 @@ async fn get_claim_doc() {}
     security(("ed25519_signature" = []))
 )]
 async fn search_agents_doc() {}
+
+/// May the caller name this agent as a packet's author (doc stub)
+///
+/// The author check of `POST /api/v1/submit/packet`, without a packet and
+/// without writing: `{agent_id, verdict, caller_bound}`, where `verdict` is
+/// `admitted`, `unbound` or `other_human`. A public key no agent holds has a
+/// null `agent_id` and is answered as an agent bound to no human. Scope
+/// `claims:write`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/agents/author-naming",
+    tag = "agents",
+    params(
+        ("agent_id" = Option<uuid::Uuid>, Query, description = "The author's agent id; give this or public_key"),
+        ("public_key" = Option<String>, Query, description = "The author's Ed25519 public key (64 hex characters), registered or not"),
+    ),
+    responses(
+        (status = 200, description = "The verdict"),
+        (status = 400),
+        (status = 401),
+        (status = 403),
+    ),
+    security(("ed25519_signature" = []))
+)]
+async fn author_naming_doc() {}
 
 /// Partial update of a claim (doc stub)
 #[utoipa::path(

@@ -64,8 +64,8 @@ The rules a new store has to keep:
   evidence row whose content is sealed.
 - **Online recall is pinned to 1536** (`epigraph_engine::recall::ONLINE_RECALL_DIM`): online recall
   and search refuse every other dimension, because `embedding_3072` has no online writer.
-- **The outbox** (375): a claim that commits without a vector enqueues one `embedding_generation`
-  job, whose payload is `{"EmbeddingGeneration": {"claim_id": …}}`
+- **The outbox** (375, 480): a claim that commits without a vector, or that an UPDATE makes
+  embeddable again without one, enqueues one `embedding_generation` job, whose payload is `{"EmbeddingGeneration": {"claim_id": …}}`
   (`epigraph-jobs`, `embedding_generation_payload_shape_is_pinned`).
 - **Audits** (CLAUDE.md, "Auditing the gap"): `live_missing`, `stale_present` and
   `sealed_with_embedding` read `claims.embedding` and `claims.embedding_3072` by name.
@@ -135,6 +135,10 @@ tenancy, not the claim's, because the two can differ (pinned evidence, writer-ow
 evidence has no retired state of its own, so readers exclude a retired claim's evidence through
 `is_current`, as they do for `evidence.embedding`. Caption vectors stay in `evidence.embedding`. No
 route or tool uses the table yet.
+
+A seal nulls `evidence.embedding` and deletes these rows. An unseal for good queues one
+`evidence_embedding_generation` job per figure, which fills `evidence.embedding` from the caption
+again; the rows of this table are not rebuilt.
 
 The rows carry the claim's tenancy the same way every tier-A table does (a declared row, or the
 inherited arm from the claim); the migration that adds the table declares it in the tenancy

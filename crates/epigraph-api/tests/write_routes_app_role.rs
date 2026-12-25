@@ -27,8 +27,8 @@ use axum::extract::{Extension, Path, State};
 use axum::Json;
 use epigraph_api::errors::ApiError;
 use epigraph_api::middleware::bearer::{
-    AuthContext, RequireScopeGroupsAdmin, RequireScopeGroupsWrite, RequireScopeWrite,
-    ViewerExtractor,
+    AuthContext, RequireScopeAdmin, RequireScopeGroupsAdmin, RequireScopeGroupsWrite,
+    RequireScopeWrite, ViewerExtractor,
 };
 use epigraph_api::middleware::ClientType;
 use epigraph_api::routes::agents::{create_agent, update_agent};
@@ -301,6 +301,58 @@ async fn a_claims_frame_is_bound_by_its_groups_writer_only(pool: PgPool) {
         .await
         .expect("the cluster's frame");
     assert!(bindings(&pool, claim).await.contains(&(made, Some(0))));
+}
+
+/// An assignment that names no index leaves the stored one alone, for the
+/// claim's own writer and for a non-owner of a public claim; the answer carries
+/// the index that is stored, not the one that was sent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_omitted_hypothesis_index_keeps_the_stored_one(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (owner, group) = seed_agent_with_group(&pool, "index-owner").await;
+    let (other, _) = seed_agent_with_group(&pool, "index-other").await;
+    let owned = seed_group_claim(&pool, owner, group, "a claim with an index").await;
+    let public = seed_public_claim(&pool, owner, "a public claim with an index").await;
+    let frame = seed_frame(&pool, "index frame").await;
+    epigraph_db::FrameRepository::assign_claim(&pool, public, frame, Some(1))
+        .await
+        .expect("the public claim's assignment");
+
+    let omitted = |claim: Uuid| serde_json::json!({"claim_id": claim});
+    let null = |claim: Uuid| serde_json::json!({"claim_id": claim, "hypothesis_index": null});
+    let at = |claim: Uuid, i: i32| serde_json::json!({"claim_id": claim, "hypothesis_index": i});
+    // (caller, claim, request, the index stored and answered after it)
+    let steps = [
+        (owner, owned, omitted(owned), None),
+        (owner, owned, at(owned, 1), Some(1)),
+        (owner, owned, omitted(owned), Some(1)),
+        (owner, owned, null(owned), Some(1)),
+        (owner, owned, at(owned, 0), Some(0)),
+        (owner, owned, omitted(owned), Some(0)),
+        (other, public, omitted(public), Some(1)),
+        (other, public, at(public, 0), Some(1)),
+    ];
+    for (n, (caller, claim, request, want)) in steps.into_iter().enumerate() {
+        let (_, Json(answer)) = assign_claim_to_frame(
+            viewer(&pool, caller).await,
+            State(state.clone()),
+            Some(Extension(auth(caller, &["claims:admin"]))),
+            Path(frame),
+            body(request.clone()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("step {n} {request}: {e:?}"));
+        assert_eq!(
+            bindings(&pool, claim).await,
+            vec![(frame, want)],
+            "step {n}: stored after {request}"
+        );
+        assert_eq!(
+            answer["hypothesis_index"],
+            serde_json::json!(want),
+            "step {n}: answered to {request}"
+        );
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -578,8 +630,10 @@ async fn frames_and_contexts_are_created_on_the_callers_stamp(pool: PgPool) {
     )
     .await
     .unwrap_or_else(|e| panic!("refine a frame: {e:?}"));
+    // Creating a context is a `claims:admin` act (`routes/context.rs`); it is
+    // still written on the caller's own stamp.
     let (_, Json(context)) = create_context(
-        scope(),
+        RequireScopeAdmin(auth(caller, &["claims:admin"])),
         State(state),
         viewer(&pool, caller).await,
         body(serde_json::json!({

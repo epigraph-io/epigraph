@@ -54,11 +54,12 @@ PR #784, decisions D-V1..D-V5), [papers-tenancy-followup.md](papers-tenancy-foll
 * **Phases:** seven implementable PRs (section 7.1). **Open
   questions:** numbered in section 8. Each one still open is ruled with the phase that needs it.
 
-### 0.1 Operator rulings (2026-11-12, 2026-11-30 and 2026-12-22)
+### 0.1 Operator rulings (2026-11-12, 2026-11-30, 2026-12-09 and 2026-12-22)
 
 R1–R8 were ruled on 2026-11-12; the operator's words are quoted. R9 and R10 were ruled on
 2026-11-30 (backlog d622d4af), which adopted this spec's recommended answer for each. R11 and R12
-were ruled on 2026-12-22. Each ruling is followed by how this spec applies it, and the sections that implement it.
+were ruled on 2026-12-22. The ruling of 2026-12-09, on sharing a live view, amends R1 and R2 and
+says how R8 is honoured there; it stands after R12. Each ruling is followed by how this spec applies it, and the sections that implement it.
 
 * **R1 (question 1): "Yes, requires me."**
   * Every share, move and publicize needs the **human**. The session principal must satisfy
@@ -165,6 +166,23 @@ were ruled on 2026-12-22. Each ruling is followed by how this spec applies it, a
   * For claims the person who acted holds the undo, not the authority that could have acted: R3
     and R7's "who may run it" describe the plan acts of 4.8.
   * Section 4.5.
+* **2026-12-09: sharing a live view. Decided, not built.** A *share* here is a view that another
+  group reads through and that keeps following its source. It is not the act of sections 3 to 5,
+  which changes who owns a row. Nothing in this repository implements it yet, and R1, R2 and R8
+  stand unchanged for the acts that exist.
+  * **Amends R1, for requests.** When a team engages to do requested work, the scope of what the
+    requester may read is created as the engagement is committed, by a **human** live admin of the
+    engaging team. That one act is standing authority: rows later written under the engagement
+    join the scope as a live stream, with no human act for each. It covers engagements taken up
+    from an open request as well as from an addressed one.
+  * **Extends the delivery of request results in the same way.** The standing delivery that a
+    human of the addressed team approves may be a live stream, and covers engagements from open
+    requests.
+  * **Amends R2, for the live view.** An admin of the owning group may always freeze, shrink or
+    revoke it, although that removes a reader. A narrowing of the rows themselves is still R2's.
+  * **How R8 is honoured.** What a reader has built on stays readable to them as a **copy**, which
+    only the owner issues and which the reader keeps after the live view ends.
+  * Which principals read a share, and how, belongs in `AUTHORITY.md` when the share is built.
 
 ## 1. Where we are
 
@@ -302,8 +320,9 @@ at the 12 rows pinned by `tenancy_coverage.rs::REGISTRY`.
 
 These rows have no tenancy columns and no RLS, and they reference tenancy-bearing rows. A share
 neither moves them nor needs to. Each one is either a leak that already exists whatever a share
-does, or a stale aggregate. `experiment_entities` has since gained row security without tenancy
-columns: migration 442 makes it maintenance-only, so no application session reads it. Four other
+does, or a stale aggregate. `experiment_entities` and `tasks` have since gained row security
+without tenancy columns: migrations 442 and 485 make them maintenance-only, so no application
+session reads them. Four other
 exceptions have since gained tenancy columns and row security:
 `provenance_log` (migration 421; it follows a shared record, see its row below),
 `experiment_results` (migration 426; it follows its experiment, section 2.4),
@@ -316,7 +335,7 @@ with the last of its claims, see its row below) and `harvester_enriched_concepts
 | `papers` | `asserts` / `authored` / `processed_by` edges | Since migration 246 a private ingest's paper row carries the ingest's tenancy and its edges take the meet with it. Since migration 406 a share or publicize that leaves nothing the paper references narrower than the target moves the paper with its claims: in place when the target scope has no row of its document key, else merged into that row (edges re-pointed, ingest records kept, an audited and revertible `paper_merges` record). A paper with a claim still private stays its group's, and so do its edges. |
 | `entities`, `experiment_entities`, `entity_merge_candidates` | `entity_mentions`, `experiment_entity_mentions` | the entity registry is instance-wide; mentions carry the tenancy. `experiment_entities` is maintenance-only since migration 442 |
 | `graph_cluster_runs`, `graph_clusters`, `cluster_centroids`, `cluster_edges`, `cluster_labels`, `graph_neighborhoods`, `neighborhood_edges` | `claim_cluster_membership`, `claim_neighborhood_membership` | aggregates; section 6.2 |
-| `workflow_executions`, `tasks` | `workflows` (by `workflow_id`, no FK) | execution telemetry; section 3.2 |
+| `workflow_executions`, `tasks` | `workflows` (by `workflow_id`, no FK) | execution telemetry; section 3.2. `tasks` is maintenance-only since migration 485 |
 | `events`, `webhook_subscriptions` | event payloads name claim ids | `webhook_subscriptions` is agent-keyed: `routes/webhooks.rs::deliver_event` drops events naming a claim the subscriber cannot read (`ClaimRepository::hidden_claim_ids`); section 6.4 |
 | `provenance_log` | the claim, evidence or edge a row is about | tenanted since migration 421, and it moves with a share: a row takes its record's tenancy. A share therefore also lets the team read the EARLIER values that patches replaced, for every record that moves: the claim, its saved revisions (taken along by default), their evidence, and each edge whose two ends both move in the share. When one end stays behind or moves later, the edge's earlier patches stay with the readers of both groups. Taking the share back returns those rows with the records (migration 457; `claim-visibility-controls.md` §4.2) |
 | `factors`, `bp_messages`, `trace_parents`, `source_artifacts`, `analyses`, `gap_analyses` | various | not reached by any share unit; listed so that the ratchet's "no columns" set is explicit |
@@ -377,6 +396,10 @@ everything in terms of that set.
   * Not 080's `epigraph_content_lineage_hull`: that reads every group's rows, so its answer and
     its size would tell the caller about revisions they may not read, and it takes no lock. 456's
     walk reads the source group's rows only and locks each round before it reads the next.
+    Since 479 the act first locks, in one id-ordered statement, everything the walk will reach
+    and the claims at the other end of the edges it recomputes, and the public claims that the
+    authors 476 takes along are credited on, as a narrowing or a publicize locks its own claims.
+    The claims downstream of the share (section 4.6) are locked in that same statement.
   * No truncation: the call is refused (`VIS03`) past 500 rows in all. The undo works from the
     audit row's `claim_ids`, which names every moved revision, and never re-walks the hull.
 
@@ -400,7 +423,7 @@ everything in terms of that set.
   * Any other atom is held as `shared-atom`. This is reown-workflows' "claims shared with other
     plans" hold, kept as is.
 * **Executions.** `behavioral_executions`, `workflow_executions` and `tasks` carry no tenancy, so
-  there is nothing to move.
+  there is nothing to move. Since migration 485 no application session reads or writes `tasks`.
   * `behavioral_executions.goal_text` was readable before the share and still is (its 069
     residual).
   * Outcome counters live in `workflows.metadata` and move with the row.
@@ -680,6 +703,7 @@ The roles:
 | `harvester_sources` | **moved by the act's body (new)** when all its fragments now agree, using 173's derivation rule; otherwise held (`source-mixed`) and reported | same | otherwise a harvested source stays private while all its claims are public |
 | cached belief on the moved claim (`claims.belief` / `plausibility` / `pignistic_prob`, `ds_combined_beliefs`, `ds_bayesian_divergence`) | **recomputed by the act (new)** | **recomputed by the act (new)** | see "The DS cache" below |
 | `papers`, structural `authored` / `processed_by` edges | widened with the claims (406): in place, or merged into the public row of its key, once nothing the paper references stays private; otherwise untouched | likewise, into the team (or merged into the team's row of its key) | 2.5; migration 406 |
+| group author nodes (`agents.scope_group_id`) of the moved claims and documents | widened, or merged into the public node with the same recorded ORCID; a name match is kept and reported (476) | likewise into the team, and only when everything the node touches is readable by the team | [papers-tenancy-followup.md](papers-tenancy-followup.md), section 8 |
 | `experiments`, `experiment_results` | follow the hypothesis claim (426) | follow | 2.4; the database does it, the act adds nothing |
 | `counterfactual_scenarios`, `learning_events`, `match_candidates` | untouched | untouched | exempt (2.4) |
 
@@ -769,6 +793,10 @@ The roles:
       stored scoped folds of the claims downstream. It finds the act by its audit row, however
       old, from `admin_cascade.rs::WIDENING_ACTS_FROM` (2026-12-17) on; an earlier act is
       historical and is not followed up. Until then `--report-only` counts the act in `unwalked`.
+    * The replay takes up to 2,000 claims of an act per run and goes on in the next run. It
+      answers the act once a whole walk, begun after every client transaction that could still
+      commit a BBA derived from an earlier value had ended, changed nothing. An act that waits for
+      such a transaction is counted in `waiting` too (`docs/tenancy.md`, the replay).
     * The act's answer does not mention claims downstream.
 * **Residual: raw BBA rows.** A `mass_functions` row keyed on a pinned evidence row follows the
   claim, so the team reads its masses but not the hidden evidence text. Hiding is per evidence

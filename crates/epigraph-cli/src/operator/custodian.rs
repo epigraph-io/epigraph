@@ -461,7 +461,7 @@ pub async fn custodial_supersede(
     // Unsigned (`None`): an operator CLI on the maintenance DSN holds no entity
     // signer to attest the act's `supersedes` and `AUTHORED` edges with
     // (backlog dae795f8; whether operator CLIs get one is an open ruling).
-    let (new, old_id) = ClaimRepository::supersede_act_conn(
+    let act = ClaimRepository::supersede_act_conn(
         &mut tx,
         None,
         ClaimId::from_uuid(req.claim),
@@ -470,7 +470,19 @@ pub async fn custodial_supersede(
         &req.reason,
         epigraph_db::SupersedeActor::new(req.actor, epigraph_db::SupersedeTool::CustodialSupersede),
     )
-    .await?;
+    .await;
+    let (new, old_id) = match act {
+        Ok(ids) => ids,
+        // The act's own refusal (the claim is sealed, or another writer
+        // superseded it since the read above), not a fault of this run.
+        Err(epigraph_db::DbError::Refused { message, .. }) => {
+            tx.rollback().await?;
+            return Ok(SupersedeOutcome::Refused(format!(
+                "{message}. Nothing was changed."
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
     let successor: (Uuid, Uuid, Option<Uuid>, bool, bool, Vec<u8>) = sqlx::query_as(
         "SELECT n.agent_id, n.owner_group_id, n.supersedes, COALESCE(n.is_current, true), \
                 COALESCE(o.is_current, true), n.content_hash \

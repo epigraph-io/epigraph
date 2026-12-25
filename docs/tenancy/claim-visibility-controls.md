@@ -85,9 +85,9 @@ Added to:
     is itself confidential;
   * the `doi:<doi>` label a non-public ingest adds to a converged public claim it may write.
 
-  Publicizing or sharing the claims does not yet widen or merge the paper row: a publicized
-  claim's `asserts` edge from a group paper stays the group's. The design and what remains are
-  in [papers-tenancy-followup.md](papers-tenancy-followup.md).
+  Publicizing or sharing the claims takes the paper row along once none of its claims stays behind
+  (migration 406), and the author records of what moved (migration 476). The rules and what
+  remains are in [papers-tenancy-followup.md](papers-tenancy-followup.md).
 
   **A non-public ingest's claim ids are scope-derived** (backlog 8f56a641; the scheme is the
   module doc of `crates/epigraph-ingest/src/common/ids.rs`, "Scope-derived ids"). A `public`
@@ -134,8 +134,9 @@ Added to:
   agent writes. The stamp grants and refuses no row. It decides two things: whether the document's
   `labels` merge onto a claim it converges onto (that claim's owner group, as for `update_labels`;
   withheld ones are counted in `converged_claims_caller_labels_withheld`), and the edges' recorded
-  writer, so an edge between two public claims belongs to the agent's home group, not the world
-  (docs/tenancy.md, "Edges between public claims are their writer's (120)"). An agent whose groups
+  writer, so an edge from a public evidence row or a world-owned claim to a public claim belongs to
+  the agent's home group, not the world
+  (docs/tenancy.md, "Who owns an edge between public nodes (120, 413, 482)"). An agent whose groups
   cannot be read is not stamped: labels are withheld and stderr says so (a `tenancy` warning, which
   the default log filter shows).
   `do_ingest_document` / `do_ingest_document_spine`, the core the tools and the CLI share, take the
@@ -304,7 +305,7 @@ No other record type has a default of its own to align:
 | Record | Owner and visibility |
 |---|---|
 | evidence, reasoning traces, embeddings and other claim-derived rows | the claim's |
-| edges | the endpoint meet; when public, the source's group for an edge with a workflow end, and the writer's group for a claim-to-claim edge |
+| edges | the endpoint meet; when public, the source's group for a claim-to-claim edge or one with a workflow end, and the writer's group for one with an evidence end |
 | papers written by a document ingest | the ingest's, resolved by section 3.2 |
 | workflow executions and their outcomes | the workflow's |
 | experiments and their results | the hypothesis's |
@@ -548,7 +549,9 @@ Share and publicize **preview by default** (MCP and REST alike): the act runs on
 * REST `POST /api/v1/claims/publicize`, `POST /api/v1/claims/share-with-team`,
   `PUT /api/v1/agents/me/default-group` and (209) `PUT /api/v1/agents/:id/default-group`, with
   the same bodies and the `claims:write` scope, on
-  `AppState::write_as`. Refusals map by kind: 400 input, 403 authority, 409 state. A claim the
+  `AppState::write_as`. Refusals map by kind: 400 input, 403 authority, 409 state. An act that
+  lost a deadlock, or a share that met a late claim another change holds, is a 409 with the code `lock_conflict`
+  (`docs/conventions/lock-conflict-retry.md`): nothing moved, send it again. A claim the
   caller cannot read is 404, exactly as a missing one.
 
 Repo wrappers: `ClaimRepository::publicize_conn`, `share_with_team_conn` and

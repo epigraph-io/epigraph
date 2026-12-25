@@ -29,6 +29,7 @@
 
 pub mod authorship;
 pub mod error;
+mod goal_tokens;
 pub mod owner;
 pub mod system_agent;
 pub mod workflow;
@@ -49,7 +50,7 @@ pub use workflow::{
     WorkflowIngestExecutionResult,
 };
 pub use workflow_match::{
-    lineage_name_taken_conn, matching_workflow_conn, WorkflowGoalMatch,
+    lineage_name_taken_conn, matching_workflow_conn, WorkflowGoalMatch, WorkflowGoalQuery,
     STORE_WORKFLOW_MATCH_THRESHOLD,
 };
 pub use workflow_steps::{

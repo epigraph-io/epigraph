@@ -690,6 +690,19 @@ async fn a_compound_seen_as_a_leaf_is_never_read_from_its_cache(pool: PgPool) {
     let (member, group) = fixture::seed_agent_with_group(&pool, "bv-owner").await;
     let public = fixture::public_viewer(&pool).await;
     let author = agent(&pool).await;
+    // `author` is a writer of `group`, so `mid`'s decomposition into the
+    // group-private `hidden` (the edge is owned by `group`) is its own side's
+    // and keeps `mid` a compound by structure: migration 497's
+    // author-membership arm. An outsider's would not count.
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(group)
+    .bind(author)
+    .execute(&pool)
+    .await
+    .expect("author joins the decomposing group");
     let root = claim(&pool, author, "root").await;
     let mid = claim(&pool, author, "mid with a hidden decomposition").await;
     let hidden = group_claim(&pool, member, group, "hidden child").await;

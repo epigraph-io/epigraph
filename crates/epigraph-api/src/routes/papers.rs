@@ -5,6 +5,7 @@
 //!
 //! - `POST /api/v1/papers` — Create or upsert a paper by DOI
 //! - `GET  /api/v1/papers` — List papers with optional `?doi=` filter
+//! - `GET  /api/v1/papers/:id` — One paper
 //!
 //! # Tenancy
 //!
@@ -60,8 +61,9 @@ pub struct PaperResponse {
     pub journal: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Who wrote the paper and how much of it is in the graph, as the caller
-    /// may read it. Present on `GET /api/v1/papers`; absent from the upsert's
-    /// response, which reads nothing but the registry row.
+    /// may read it. Present on `GET /api/v1/papers` and
+    /// `GET /api/v1/papers/:id`; absent from the upsert's response, which reads
+    /// nothing but the registry row.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub listing: Option<PaperListing>,
 }
@@ -297,7 +299,9 @@ pub struct PaginatedPaperResponse {
 /// also behind a resolver prefix or with a trailing `/` (`doi:unknown`,
 /// `https://doi.org/unknown`, `unknown/`;
 /// [`epigraph_db::repos::paper::is_placeholder_document_key`]), is refused
-/// with 400 and writes nothing.
+/// with 400 and writes nothing. `title` may be left out for a document that is
+/// registered; for a new one it is refused with 400 where the `papers` table
+/// requires a title (`epigraph_db::PaperRepository::is_missing_title`).
 ///
 /// The row is owned by the caller's home group, and written on a transaction
 /// stamped from the caller (`AppState::begin_claim_write`): since migration
@@ -376,6 +380,12 @@ pub async fn create_paper(
     .map_err(|e| {
         if e.is_write_authority_refusal() {
             ApiError::from(e)
+        } else if epigraph_db::PaperRepository::is_missing_title(&e) {
+            ApiError::ValidationError {
+                field: "title".to_string(),
+                reason: "this document is not registered yet, and a new paper needs a title"
+                    .to_string(),
+            }
         } else {
             ApiError::DatabaseError {
                 message: format!("Failed to register paper: {e}"),
@@ -485,6 +495,57 @@ pub async fn list_papers(
         total,
         limit,
         offset,
+    }))
+}
+
+/// A paper read by id: a row of `GET /api/v1/papers`, and where it went.
+#[cfg(feature = "db")]
+#[derive(Serialize, Debug)]
+pub struct PaperDetail {
+    #[serde(flatten)]
+    pub paper: PaperResponse,
+    /// The copy of the document this paper was merged into, for a caller who
+    /// may read both; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<Uuid>,
+}
+
+/// One paper by id.
+///
+/// `GET /api/v1/papers/:id`
+///
+/// # Errors
+/// 404 when no paper has this id or the caller cannot read it, the same answer
+/// for both.
+#[cfg(feature = "db")]
+pub async fn get_paper(
+    crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    axum::extract::Path(paper_id): axum::extract::Path<Uuid>,
+) -> Result<Json<PaperDetail>, ApiError> {
+    use epigraph_db::PaperRepository;
+    let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_paper").await?;
+    let row = PaperRepository::get_visible(&mut read, &viewer, paper_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound {
+            entity: "paper".to_string(),
+            id: paper_id.to_string(),
+        })?;
+    let survivor = PaperRepository::resolve_merged_conn(&mut read, paper_id).await?;
+    let listing = paper_listings(&mut read, &viewer, &[(row.id, row.doi.clone())])
+        .await?
+        .pop();
+    crate::routes::finish_scoped_read(read, "get_paper").await?;
+    Ok(Json(PaperDetail {
+        paper: PaperResponse {
+            id: row.id,
+            doi: row.doi,
+            title: row.title,
+            journal: row.journal,
+            created_at: row.created_at,
+            listing,
+        },
+        merged_into: (survivor != paper_id).then_some(survivor),
     }))
 }
 

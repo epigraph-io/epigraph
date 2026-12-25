@@ -20,6 +20,12 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.endpoint, "http://127.0.0.1:8080")  # default
         self.assertGreater(cfg.window_minutes, 0)
 
+    def test_the_default_state_dir_is_the_one_the_template_and_readme_use(self):
+        template = gir.load_config(str(REPO / "scripts/git_ingest_reconciler.config.example.toml"))
+        self.assertEqual(gir.load_config_str("").state_dir, template.state_dir)
+        readme = (REPO / "scripts/README.md").read_text()
+        self.assertIn(f"--config {gir.DEFAULT_STATE_DIR}/config.toml", readme)
+
 class RangeTests(unittest.TestCase):
     def _git(self, d, *a): subprocess.run(["git","-C",d,*a], check=True, capture_output=True)
     def test_merge_commit_two_parents(self):
@@ -454,6 +460,20 @@ class MainLoopTests(unittest.TestCase):
             n_ok, n_fail = gir.run_once(cfg, dry_run=False)
         self.assertEqual(calls, [1,2])          # both attempted (failure isolated)
         self.assertEqual((n_ok,n_fail),(1,1))
+
+    def test_a_failed_ingest_logs_the_error_after_its_warnings(self):
+        """ingest_git prints warnings before the error that lists the authors."""
+        pr = gir.PullRequest(7, "fix(x): y", "body", "s7", "b", "u", "2026-06-03T11:59:00Z")
+        authors = [f"  - git author A{i} <a{i}@example.com>: not registered" for i in range(20)]
+        stderr = "warning: " + "w" * 9000 + "\npr-ingest failed: refused:\n" + "\n".join(authors)
+        failed = subprocess.CompletedProcess([], 1, "", stderr)
+        with mock.patch.object(gir, "compute_rev_range", return_value="s7^1..s7^2"), \
+             mock.patch.object(gir.subprocess, "run", return_value=failed), \
+             self.assertLogs(gir.LOG, level="ERROR") as logs:
+            self.assertEqual(gir.ingest_pr(pr, "/m", "http://x", "o/r"), 1)
+        for author in authors:
+            self.assertIn(author, logs.output[0])
+        self.assertLess(len(logs.output[0]), 9000)
 
 ORCH = "7b3a0c1e-0000-4000-8000-000000000001"
 SECRET = "tok-very-secret-value"

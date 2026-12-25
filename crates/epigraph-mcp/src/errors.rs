@@ -7,7 +7,9 @@ use rmcp::model::*;
 pub type McpError = ErrorData;
 
 /// What kind of failure a tool error reports (backlog 63e7fa8d), carried in
-/// its `data` as `{"kind": "<kind>", "code": <refusal code or null>}`.
+/// its `data` as `{"kind": "<kind>", "code": <refusal code or null>}`. A lost
+/// lock conflict has the code `lock_conflict` and `"retryable": true` beside it
+/// ([`error_data`]).
 ///
 /// The JSON-RPC code alone cannot say it: this crate answers a denial of
 /// authority and a routing failure both as `INVALID_REQUEST`, and a missing
@@ -124,10 +126,17 @@ pub fn refusal_code(message: &str) -> Option<&str> {
 }
 
 /// The `data` an error of `kind` with `message` carries:
-/// `{"kind": "<kind>", "code": <refusal code or null>}`.
+/// `{"kind": "<kind>", "code": <refusal code or null>}`. For a write that lost
+/// a lock conflict and changed nothing, the code is `lock_conflict` and
+/// `"retryable": true` is beside it, as in the REST answer's `details`
+/// ([`epigraph_core::lock_conflict::mark`]).
 #[must_use]
 pub fn error_data(kind: McpErrorKind, message: &str) -> serde_json::Value {
-    serde_json::json!({ "kind": kind.as_str(), "code": refusal_code(message) })
+    let mut data = serde_json::Map::new();
+    data.insert("kind".into(), kind.as_str().into());
+    data.insert("code".into(), refusal_code(message).into());
+    epigraph_core::lock_conflict::mark(message, &mut data);
+    data.into()
 }
 
 /// An error with JSON-RPC `code`, caller-facing `message`, and `data` naming
@@ -203,7 +212,7 @@ pub fn deadlock_retry() -> McpError {
 ///
 /// * no `data`: [`error_data`] of the [`McpErrorKind::classify`] kind;
 /// * an object without `kind`: `kind` added, and `code` when it has none
-///   (a body's own `code`, `label_dedup`'s `RESOURCE_CAP`, is kept);
+///   (a body's own `code` is kept);
 /// * an object that names its kind, or a non-object `data`: unchanged.
 #[must_use]
 pub fn with_kind(mut e: McpError) -> McpError {
@@ -353,11 +362,90 @@ pub fn internal_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
         return mcp_error(ErrorCode::INTERNAL_ERROR, designed_refusal_kind(&e), text);
     }
     tracing::error!(target: "mcp.internal_error", detail = %e, "internal error");
-    mcp_error(
+    let lost_a_lock = lock_conflict(&e);
+    let error = mcp_error(
         ErrorCode::INTERNAL_ERROR,
         McpErrorKind::Internal,
         INTERNAL_ERROR_MESSAGE,
-    )
+    );
+    if lost_a_lock {
+        note_lock_conflict(error)
+    } else {
+        error
+    }
+}
+
+/// The key [`internal_error`] and [`internal_error_logged`] leave in `data`
+/// when the cause they redact is a lost lock conflict. It is for
+/// [`lock_conflict_answer`] only, which takes it off again: no caller sees it.
+const LOCK_CONFLICT_NOTE: &str = "lock_conflict";
+
+/// Whether the cause of a fault is a lost lock conflict: by SQLSTATE while the
+/// error is still typed, by its text once a step has formatted it.
+fn lock_conflict<E: std::fmt::Display + 'static>(e: &E) -> bool {
+    let any = e as &dyn std::any::Any;
+    if let Some(db) = any.downcast_ref::<epigraph_db::DbError>() {
+        return db.is_lock_conflict();
+    }
+    if let Some(db) = any.downcast_ref::<sqlx::Error>() {
+        return epigraph_db::is_lock_conflict(db);
+    }
+    epigraph_db::names_lock_conflict(&e.to_string())
+}
+
+fn note_lock_conflict(mut e: McpError) -> McpError {
+    if let Some(serde_json::Value::Object(map)) = e.data.as_mut() {
+        map.insert(LOCK_CONFLICT_NOTE.into(), true.into());
+    }
+    e
+}
+
+/// The tools that attach a row to a claim (evidence, a reasoning trace, a
+/// challenge, a frame membership or a BBA) and answer a failed attach as their
+/// own failure. Each writes everything it answers a failure for on ONE
+/// transaction, so a lock conflict that ends the call left nothing behind.
+/// (`ingest_document` and `ingest_document_inline` wire belief best-effort
+/// after that commit: a failure there never ends the call, and the atoms left
+/// without a BBA are counted in the answer's `claims_missing_bba`.)
+/// `batch_submit_claims` does so per entry, and answers per entry: a refused
+/// entry left nothing, and the entries that landed are reported beside it.
+///
+/// Not here: a tool whose wiring is best-effort and answers success without it
+/// (`link_epistemic`, `batch_link_epistemic`, `decide_match_candidate`,
+/// `ingest_workflow`), and one that attaches no row on the caller's behalf
+/// (`supersede_claim`, `mark_duplicate`).
+pub const ATTACH_TOOLS: &[&str] = &[
+    "batch_submit_claims",
+    "challenge_claim",
+    "ingest_document",
+    "ingest_document_inline",
+    "ingest_document_spine",
+    "memorize",
+    "report_workflow_outcome",
+    "resolve_backlog_item",
+    "resolve_challenge",
+    "submit_claim",
+    "submit_ds_evidence",
+    "update_with_evidence",
+];
+
+/// `e` as `tool` answers it when its cause was a lost lock conflict: the
+/// retryable refusal the publish and share tools answer
+/// ([`epigraph_db::LOCK_CONFLICT_RETRY`], kind `conflict`, code
+/// `lock_conflict`) for one of [`ATTACH_TOOLS`], and the fault it is, without
+/// the private note, for any other tool. Every other error is returned as it came.
+pub fn lock_conflict_answer(tool: &str, mut e: McpError) -> McpError {
+    let noted = match e.data.as_mut() {
+        Some(serde_json::Value::Object(map)) => map.remove(LOCK_CONFLICT_NOTE).is_some(),
+        _ => false,
+    };
+    if noted && ATTACH_TOOLS.contains(&tool) {
+        return refused(
+            epigraph_db::errors::RefusalKind::State,
+            epigraph_db::LOCK_CONFLICT_RETRY,
+        );
+    }
+    e
 }
 
 /// Run `fut` under an `error`-level tracing span carrying a fresh correlation
@@ -422,7 +510,8 @@ where
 ///   (the reference extension's `internal_error` formats `e` into the
 ///   message), and this server keeps that text from every caller
 ///   ([`internal_error`]). The caller is told which extension failed; the
-///   downstream's message goes to the server log ([`internal_error_logged`]).
+///   server log has the downstream's code and the message's length
+///   ([`internal_error_logged`]), and the message is in the extension's log.
 ///   The operator ruled redaction over pass-through on 2026-11-16.
 /// - The extension could not be reached, or did not answer in time: a designed
 ///   message naming the extension and what happened, so "the tool is down"
@@ -444,12 +533,11 @@ pub fn federated_call_error(
             return internal_error_logged(
                 format!(
                     "`{tool}` failed with an internal error in extension `{extension}`; the \
-                     detail is in the server log"
+                     detail is in the extension's log"
                 ),
                 format_args!(
-                    "federated extension `{extension}` answered `{tool}` with an internal \
-                     error: {}",
-                    downstream.message
+                    "`{extension}`, called for `{tool}`: {}",
+                    crate::federation::client::described_answer(&downstream)
                 ),
             );
         }
@@ -588,7 +676,12 @@ pub fn internal_error_logged(
         detail = %cause,
         "internal error"
     );
-    internal_error_text(message)
+    let error = internal_error_text(message);
+    if epigraph_db::names_lock_conflict(&cause.to_string()) {
+        note_lock_conflict(error)
+    } else {
+        error
+    }
 }
 
 /// The explicit refusal for a patch, retract or delete of an edge the caller
@@ -753,6 +846,13 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
         {
             denied(db.message().to_string())
         }
+        // Migration 482's LNK01 (a link from a public claim whose owning group
+        // the session does not write for): a denial, in the database's own
+        // coded words, which name no group.
+        e if e.is_source_claim_link_refusal() => match e {
+            epigraph_db::DbError::Refused { kind, message } => refused(kind, message),
+            other => internal_error(other),
+        },
         other => internal_error(other),
     }
 }
@@ -760,7 +860,8 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
 /// Map an ingest-executor error for the caller: migration 105's two
 /// personal-group refusals (`DbError::is_personal_group_refusal`), carried as
 /// `IngestExecutorError::Repository`, take [`db_caller_error`]'s
-/// `INVALID_REQUEST`, as they do on every other tool. Everything else stays
+/// `INVALID_REQUEST`, as they do on every other tool, and so do 370's `AGS01`
+/// and 482's `LNK01`. Everything else stays
 /// `INTERNAL_ERROR`, prefixed with `context`.
 ///
 /// The executor reaches the definer through `default_decl_for_author` (the
@@ -773,7 +874,9 @@ pub fn executor_caller_error(
 ) -> McpError {
     match e {
         epigraph_ingest_executor::IngestExecutorError::Repository(db)
-            if db.is_write_authority_refusal() || db.is_agent_scope_refusal() =>
+            if db.is_write_authority_refusal()
+                || db.is_agent_scope_refusal()
+                || db.is_source_claim_link_refusal() =>
         {
             db_caller_error(db)
         }
@@ -790,6 +893,11 @@ pub fn executor_caller_error(
         // A step confidence outside [0.0, 1.0], refused by the pre-flight:
         // the caller's payload error, naming the field.
         e @ epigraph_ingest_executor::IngestExecutorError::ConfidenceOutOfRange(_) => {
+            invalid_params(format!("{context}: {e}"))
+        }
+        // Two items with the same text where an edge would join them: the
+        // caller's payload error, naming the items.
+        e @ epigraph_ingest_executor::IngestExecutorError::RepeatedItem { .. } => {
             invalid_params(format!("{context}: {e}"))
         }
         // A generation-0 payload naming a parent it could never link
@@ -902,6 +1010,30 @@ pub fn http_class(e: &McpError) -> HttpClass {
 mod tests {
     use super::*;
     use epigraph_service::errors::OPERATOR_SCOPE_REFUSED_TEXT;
+
+    /// The refusal of a lost lock conflict carries a code and `retryable`; any
+    /// other conflict carries neither.
+    #[test]
+    fn only_a_lost_lock_conflict_carries_the_retry_code() {
+        let state = |message: &str| {
+            with_kind(refused(epigraph_db::errors::RefusalKind::State, message)).data
+        };
+        for message in [
+            epigraph_db::LOCK_CONFLICT_RETRY,
+            epigraph_db::DEADLOCK_RETRY,
+        ] {
+            assert_eq!(
+                state(message),
+                Some(serde_json::json!({
+                    "kind": "conflict", "code": "lock_conflict", "retryable": true
+                }))
+            );
+        }
+        assert_eq!(
+            state("the claim is not current"),
+            Some(serde_json::json!({ "kind": "conflict", "code": null }))
+        );
+    }
 
     /// `epigraph_service::errors::caller_text`, what the operator CLI prints
     /// for a failed ingest, is the message [`from_service`] answers, for every

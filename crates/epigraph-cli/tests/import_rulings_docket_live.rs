@@ -102,15 +102,16 @@ async fn docket_item(pool: &PgPool, agent: Uuid, content: &str) -> Uuid {
     item
 }
 
-/// An agent token for `agent` that reads and writes claims.
-fn token_file(jwt: &epigraph_auth::JwtConfig, agent: Uuid) -> PathBuf {
+/// `person`'s own token (a human client's), which reads and writes claims: the
+/// ruling route takes no other kind.
+fn token_file(jwt: &epigraph_auth::JwtConfig, person: Uuid) -> PathBuf {
     let (token, _) = jwt
         .issue_access_token(
             Uuid::new_v4(),
             vec!["claims:read".into(), "claims:write".into()],
-            "agent",
+            "human",
             None,
-            Some(agent),
+            Some(person),
             chrono::Duration::minutes(30),
             epigraph_auth::AccessTokenBinding::NONE,
         )
@@ -199,8 +200,8 @@ async fn an_import_then_check_items_finds_every_row_present_and_another_author_f
 ) {
     let (addr, jwt) = spawn(&pool).await;
     let t = team(&pool, "rul-live-team").await;
-    let (alice, _) = fixture::seed_agent_with_group(&pool, "rul-live-alice").await;
-    let (carol, _) = fixture::seed_agent_with_group(&pool, "rul-live-carol").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "rul-live-alice").await;
+    let (carol, _) = fixture::seed_human_operator(&pool, "rul-live-carol").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, carol, "writer").await;
     let items = [

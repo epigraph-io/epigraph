@@ -1,5 +1,5 @@
-//! Operator binary: un-mark a duplicate (or every mark of one label-dedup
-//! apply) on the maintenance connection (backlog e8113079).
+//! Operator binary: un-mark one duplicate on the maintenance connection
+//! (backlog e8113079).
 //!
 //! # Why a CLI
 //!
@@ -11,41 +11,35 @@
 //! whose reversal failed would leave a current claim with its edges still on
 //! the canonical, so an un-mark has no deferred form for the replay timer to
 //! complete. Operator decision D9 keeps that connection out of every
-//! request-serving process, so MCP `unmark_duplicate`, HTTP
-//! `POST /api/v1/claims/:id/undedup` and `revert_label_dedup` with marks all
-//! refuse there with nothing written. This binary is where an operator runs
-//! the un-mark instead, as `sweep_semantic_duplicates` is where the sweep
-//! runs.
+//! request-serving process, so MCP `unmark_duplicate` and HTTP
+//! `POST /api/v1/claims/:id/undedup` both refuse there with nothing written.
+//! This binary is where an operator runs the un-mark instead, as
+//! `sweep_semantic_duplicates` is where the sweep runs.
 //!
 //! # What it does
 //!
 //! `--claim-id <dup>` names one marked duplicate; `--canonical` and
 //! `--identity-edge` optionally pin WHICH mark is meant (a claim marked since
-//! onto another claim, or marked again, is refused). `--applied-marks <file>`
-//! instead takes an `apply_label_dedup` response (or its `applied_marks` array)
-//! and un-marks each of its marks newest first, with the canonical and the
-//! identity edge the apply recorded, as `revert_label_dedup` does. Its label
-//! half needs no maintenance connection: run `revert_label_dedup` with
-//! `applied_units` only.
+//! onto another claim, or marked again, is refused). One run un-marks one
+//! duplicate; a chain of marks takes one run each, from the canonical end.
 //!
-//! Every target is checked first, read-only, before anything is written: the
+//! The target is checked first, read-only, before anything is written: the
 //! claim is a marked duplicate, of the expected canonical, still carrying the
 //! expected identity edge (and, named or not, an in-force identity edge to
 //! its canonical), has a current canonical to be restored against
 //! (`ClaimRepository::unmark_chain_conn`; a canonical superseded or
 //! consolidated since is followed to its current replacement, operator ruling
-//! R-11), and has something the act can reverse the mark from: a revert
-//! record, an open cascade, or a backfilled legacy identity edge
-//! (`admin_cascade::predict_no_record`, the act's `NoRecord` refusal). A
-//! canonical that is itself still a marked duplicate is admissible only when
-//! the same run un-marks it first. If any target is refused, the
-//! report lists why and nothing is written. The act reads the chain again
-//! when it commits (it must, for a canonical this run un-marks first), so the
-//! `--apply` report's `current_canonical_id` is the canonical it was restored
-//! against, which a write between the check and the act can have moved.
+//! R-11, and one that is itself still a marked duplicate is refused), and has
+//! something the act can reverse the mark from: a revert record, an open
+//! cascade, or a backfilled legacy identity edge
+//! (`admin_cascade::predict_no_record`, the act's `NoRecord` refusal). If it
+//! is refused, the report says why and nothing is written. The act reads the
+//! chain again when it commits, so the `--apply` report's
+//! `current_canonical_id` is the canonical it was restored against, which a
+//! write between the check and the act can have moved.
 //!
 //! DRY RUN BY DEFAULT: without `--apply` it prints that check and writes
-//! nothing. With `--apply`, each un-mark is
+//! nothing. With `--apply`, the un-mark is
 //! `admin_cascade::apply_unmark` (act, reversal and an applied `undedup` audit
 //! row naming `--acting-agent`, atomically, then the belief re-derivation),
 //! followed by a best-effort re-embedding of the restored claim (CLAUDE.md's
@@ -58,13 +52,11 @@
 //!
 //! `MAINTENANCE_DATABASE_URL` must be SET (the fallback to `DATABASE_URL` is
 //! refused) and its login must bypass row security. `--acting-agent` is
-//! REQUIRED and must name an existing agent: it is the operator the audit rows
-//! attribute each un-mark to (D1).
+//! REQUIRED and must name an existing agent: it is the operator the audit row
+//! attributes the un-mark to (D1).
 //!
-//! Exit 0: checked (dry run) or every un-mark applied. Exit 1: a refusal, a
-//! read failure, or any un-mark that failed (listed in `steps`).
-
-use std::path::PathBuf;
+//! Exit 0: checked (dry run) or un-marked. Exit 1: a refusal, a read failure,
+//! or an un-mark that failed (its error is in `steps`).
 
 use anyhow::{anyhow, bail, Context};
 use clap::Parser;
@@ -72,14 +64,12 @@ use epigraph_core::ClaimId;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::ClaimRepository;
 use epigraph_engine::admin_cascade::{self, CascadeCause, CascadeTrigger};
-use epigraph_engine::label_dedup::{revert_marks, AppliedMark};
 use uuid::Uuid;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "unmark_duplicate",
-    about = "Un-mark a duplicate (or every mark of a label-dedup apply), audited, on the \
-             maintenance connection"
+    about = "Un-mark a duplicate, audited, on the maintenance connection"
 )]
 struct Cli {
     /// PostgreSQL connection URL of the application database (names the
@@ -87,45 +77,27 @@ struct Cli {
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     database_url: String,
 
-    /// The operator agent every un-mark is attributed to in its audit row.
+    /// The operator agent the un-mark is attributed to in its audit row.
     /// Required.
     #[arg(long, value_name = "AGENT_ID")]
     acting_agent: Uuid,
 
     /// The marked duplicate to un-mark.
-    #[arg(
-        long,
-        value_name = "CLAIM_ID",
-        required_unless_present = "applied_marks",
-        conflicts_with = "applied_marks"
-    )]
-    claim_id: Option<Uuid>,
+    #[arg(long, value_name = "CLAIM_ID")]
+    claim_id: Uuid,
 
     /// Refuse unless the claim is marked a duplicate of this canonical.
-    #[arg(long, value_name = "CLAIM_ID", requires = "claim_id")]
+    #[arg(long, value_name = "CLAIM_ID")]
     canonical: Option<Uuid>,
 
     /// Refuse unless the claim still carries this dedup identity edge (the
     /// mark meant, not a later one).
-    #[arg(long, value_name = "EDGE_ID", requires = "claim_id")]
+    #[arg(long, value_name = "EDGE_ID")]
     identity_edge: Option<Uuid>,
-
-    /// An `apply_label_dedup` response (or its `applied_marks` array) whose
-    /// marks to un-mark, newest first.
-    #[arg(long, value_name = "FILE")]
-    applied_marks: Option<PathBuf>,
 
     /// Un-mark. Without it, nothing is written.
     #[arg(long)]
     apply: bool,
-}
-
-/// One un-mark to make, and which mark it must find.
-struct Target {
-    unit: Option<String>,
-    dup: Uuid,
-    canonical: Option<Uuid>,
-    identity_edge: Option<Uuid>,
 }
 
 /// What the read-only check found for one target.
@@ -136,61 +108,18 @@ struct Checked {
     admissible: bool,
 }
 
-fn targets(cli: &Cli) -> anyhow::Result<Vec<Target>> {
-    if let Some(dup) = cli.claim_id {
-        return Ok(vec![Target {
-            unit: None,
-            dup,
-            canonical: cli.canonical,
-            identity_edge: cli.identity_edge,
-        }]);
-    }
-    let path = cli
-        .applied_marks
-        .as_ref()
-        .ok_or_else(|| anyhow!("name --claim-id or --applied-marks"))?;
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("read --applied-marks {}", path.display()))?;
-    let v: serde_json::Value = serde_json::from_str(&raw).context("--applied-marks is not JSON")?;
-    let marks = match v {
-        serde_json::Value::Object(mut o) => o
-            .remove("applied_marks")
-            .ok_or_else(|| anyhow!("--applied-marks has no `applied_marks` field"))?,
-        other => other,
-    };
-    let marks: Vec<AppliedMark> = serde_json::from_value(marks)
-        .context("`applied_marks` is not the list an apply_label_dedup response returns")?;
-    if marks.is_empty() {
-        bail!("--applied-marks lists no marks; nothing to un-mark");
-    }
-    Ok(revert_marks(&marks)
-        .into_iter()
-        .map(|m| Target {
-            unit: Some(m.unit),
-            dup: m.dup,
-            canonical: Some(m.canonical),
-            identity_edge: m.identity_edge,
-        })
-        .collect())
-}
-
-/// The read-only check of one target, in `unmark_gate`'s order (the MCP
-/// tool's): the claim, the expected canonical, the expected identity edge,
-/// the in-force identity edge the act retracts, then a current canonical to
-/// restore it against (which a canonical this run un-marks earlier does not
-/// need yet), then a record to reverse the mark from (the act's `NoRecord`
-/// refusal, `admin_cascade::predict_no_record`).
+/// The read-only check of the un-mark `cli` asks for: the claim, the expected
+/// canonical, the expected identity edge, the in-force identity edge the act
+/// retracts, then a current canonical to restore it against, then a record to
+/// reverse the mark from (the act's `NoRecord` refusal,
+/// `admin_cascade::predict_no_record`).
 async fn check(
     conn: &mut sqlx::PgConnection,
     viewer: &Viewer,
-    t: &Target,
-    undone_first: &std::collections::BTreeSet<Uuid>,
+    cli: &Cli,
 ) -> anyhow::Result<Checked> {
-    let dup = t.dup;
+    let dup = cli.claim_id;
     let mut report = serde_json::json!({ "claim_id": dup });
-    if let Some(unit) = &t.unit {
-        report["unit"] = serde_json::json!(unit);
-    }
     let refuse = |mut report: serde_json::Value,
                   canonical: Option<Uuid>,
                   content: String,
@@ -226,7 +155,7 @@ async fn check(
         );
     };
     report["canonical_id"] = serde_json::json!(canonical);
-    if let Some(expected) = t.canonical.filter(|e| *e != canonical) {
+    if let Some(expected) = cli.canonical.filter(|e| *e != canonical) {
         return refuse(
             report,
             Some(canonical),
@@ -234,7 +163,7 @@ async fn check(
             format!("claim {dup} is a duplicate of {canonical}, not of {expected}"),
         );
     }
-    if let Some(edge) = t.identity_edge {
+    if let Some(edge) = cli.identity_edge {
         let live = ClaimRepository::dedup_identity_edge_of(&mut *conn, viewer, dup)
             .await
             .with_context(|| format!("read claim {dup}'s identity edge"))?;
@@ -250,9 +179,7 @@ async fn check(
             );
         }
     }
-    // The identity edge the act retracts, in EVERY arm: a canonical this run
-    // un-marks first changes nothing about whether the duplicate's own mark
-    // is still there to un-mark.
+    // The identity edge the act retracts.
     let (identity_edge, legacy_backfill) =
         match ClaimRepository::unmark_identity_edge_conn(&mut *conn, viewer, dup, canonical)
             .await
@@ -272,29 +199,23 @@ async fn check(
     if legacy_backfill {
         report["legacy_mark"] = serde_json::json!(true);
     }
-    if undone_first.contains(&canonical) {
-        // Its canonical is un-marked earlier in this run: the chain is read
-        // again by the act, once that canonical is current.
-        report["chain"] = serde_json::Value::Null;
-    } else {
-        match ClaimRepository::unmark_chain_conn(&mut *conn, viewer, dup, canonical)
-            .await
-            .with_context(|| format!("read claim {dup}'s canonical chain"))?
-        {
-            Ok(chain) => report["chain"] = serde_json::json!(chain),
-            Err(why) => {
-                return refuse(
-                    report,
-                    Some(canonical),
-                    content,
-                    format!("claim {dup} {why}"),
-                )
-            }
+    match ClaimRepository::unmark_chain_conn(&mut *conn, viewer, dup, canonical)
+        .await
+        .with_context(|| format!("read claim {dup}'s canonical chain"))?
+    {
+        Ok(chain) => report["chain"] = serde_json::json!(chain),
+        Err(why) => {
+            return refuse(
+                report,
+                Some(canonical),
+                content,
+                format!("claim {dup} {why}"),
+            )
         }
     }
     // What the act reverses the mark from: refused at apply when there is
     // nothing (no revert record, no open cascade, not a backfilled legacy
-    // mark), so refused here, before any target of the run is written.
+    // mark), so refused here, before anything is written.
     if let Some(refusal) =
         admin_cascade::predict_no_record(&mut *conn, dup, identity_edge, legacy_backfill)
             .await
@@ -355,7 +276,6 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let targets = targets(&cli)?;
 
     let maint = epigraph_cli::MaintenancePool::connect_to(&cli.database_url, "unmark_duplicate")
         .await
@@ -385,16 +305,14 @@ async fn main() -> anyhow::Result<()> {
     .context("look up --acting-agent")?;
     if agent.is_none() {
         bail!(
-            "--acting-agent {} is not an agent; every un-mark is attributed to it in its audit \
+            "--acting-agent {} is not an agent; the un-mark is attributed to it in its audit \
              row, so it must exist",
             cli.acting_agent
         );
     }
 
-    // Every target checked, in a READ ONLY transaction, before anything is
-    // written.
-    let mut checked = Vec::with_capacity(targets.len());
-    {
+    // Checked in a READ ONLY transaction, before anything is written.
+    let checked = {
         let mut tx = sqlx::Acquire::begin(&mut *conn)
             .await
             .context("begin the check transaction")?;
@@ -402,36 +320,28 @@ async fn main() -> anyhow::Result<()> {
             .execute(&mut *tx)
             .await
             .context("make the check transaction read-only")?;
-        let mut undone_first = std::collections::BTreeSet::new();
-        for t in &targets {
-            checked.push(check(&mut tx, viewer, t, &undone_first).await?);
-            undone_first.insert(t.dup);
-        }
+        let checked = check(&mut tx, viewer, &cli).await?;
         tx.rollback().await.context("end the check transaction")?;
-    }
-    let admissible = checked.iter().all(|c| c.admissible);
-    let plan = serde_json::json!({
-        "dry_run": !cli.apply,
-        "admissible": admissible,
-        "unmarks": checked.iter().map(|c| c.report.clone()).collect::<Vec<_>>(),
-    });
-    if !admissible || !cli.apply {
+        checked
+    };
+    if !checked.admissible || !cli.apply {
         println!(
             "{}",
-            serde_json::to_string_pretty(&plan).context("serialize the check")?
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dry_run": !cli.apply,
+                "admissible": checked.admissible,
+                "unmarks": [checked.report],
+            }))
+            .context("serialize the check")?
         );
-        if !admissible {
-            bail!(
-                "{} of {} un-mark(s) would be refused (see `unmarks`); nothing was written",
-                checked.iter().filter(|c| !c.admissible).count(),
-                checked.len()
-            );
+        if !checked.admissible {
+            bail!("the un-mark would be refused (see `unmarks`); nothing was written");
         }
         return Ok(());
     }
 
-    // Held for the whole run: a replay cannot apply a mark's pending cascade
-    // while that mark is being un-marked (the un-mark retires it instead).
+    // Held for the whole run: a replay cannot apply the mark's pending cascade
+    // while it is being un-marked (the un-mark retires it instead).
     use epigraph_db::repos::maintenance_lock;
     if !maintenance_lock::try_take(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY)
         .await
@@ -443,65 +353,63 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let embedder = epigraph_cli::embedding_service();
-    let mut steps = Vec::with_capacity(targets.len());
-    for (t, c) in targets.iter().zip(&checked) {
-        let canonical = c
-            .canonical
-            .ok_or_else(|| anyhow!("claim {} was admitted without a canonical", t.dup))?;
-        let trigger = CascadeTrigger::new(
-            CascadeCause::Undedup,
-            Some(cli.acting_agent),
-            None,
-            t.dup,
-            Some(canonical),
-        );
-        // The admin viewer is also the "caller" whose view the report is
-        // filtered to: the operator's run reads every row.
-        let done =
-            admin_cascade::apply_unmark(&mut *conn, viewer, viewer, &trigger, t.dup, canonical)
-                .await;
-        let mut step = serde_json::json!({
-            "step": "unmark",
-            "claim_id": t.dup,
-            "canonical": canonical,
-            "ok": done.is_ok(),
-        });
-        if let Some(unit) = &t.unit {
-            step["unit"] = serde_json::json!(unit);
+    let dup = cli.claim_id;
+    let canonical = checked
+        .canonical
+        .ok_or_else(|| anyhow!("claim {dup} was admitted without a canonical"))?;
+    let trigger = CascadeTrigger::new(
+        CascadeCause::Undedup,
+        Some(cli.acting_agent),
+        None,
+        dup,
+        Some(canonical),
+    );
+    // The admin viewer is also the "caller" whose view the report is filtered
+    // to: the operator's run reads every row.
+    let done =
+        admin_cascade::apply_unmark(&mut *conn, viewer, viewer, &trigger, dup, canonical).await;
+    let failed = done.is_err();
+    let mut step = serde_json::json!({
+        "step": "unmark",
+        "claim_id": dup,
+        "canonical": canonical,
+        "ok": !failed,
+    });
+    match done {
+        Ok((outcome, belief_cascade)) => {
+            let embedded = embed_restored(
+                &mut *conn,
+                viewer,
+                embedder.as_deref(),
+                dup,
+                &checked.content,
+            )
+            .await;
+            step["result"] = serde_json::json!({
+                "canonical_id": outcome.canonical_id,
+                "current_canonical_id": outcome.current_canonical_id,
+                "embedded": embedded,
+                "cascade": outcome.cascade,
+                "belief_cascade": belief_cascade,
+            });
         }
-        match done {
-            Ok((outcome, belief_cascade)) => {
-                let embedded =
-                    embed_restored(&mut *conn, viewer, embedder.as_deref(), t.dup, &c.content)
-                        .await;
-                step["result"] = serde_json::json!({
-                    "canonical_id": outcome.canonical_id,
-                    "current_canonical_id": outcome.current_canonical_id,
-                    "embedded": embedded,
-                    "cascade": outcome.cascade,
-                    "belief_cascade": belief_cascade,
-                });
-            }
-            Err(e) => step["error"] = serde_json::json!(e.to_string()),
-        }
-        steps.push(step);
+        Err(e) => step["error"] = serde_json::json!(e.to_string()),
     }
     if let Err(e) = maintenance_lock::release(&mut *conn, maintenance_lock::REPLAY_LOCK_KEY).await {
         // Session-level: released when the connection closes, at the latest.
         tracing::warn!(error = %e, "unmark: the replay lock was not released");
     }
-    let failed = steps.iter().filter(|s| s["ok"] != true).count();
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "dry_run": false,
-            "status": if failed == 0 { "reverted" } else { "partial" },
-            "steps": steps,
+            "status": if failed { "failed" } else { "reverted" },
+            "steps": [step],
         }))
         .context("serialize the report")?
     );
-    if failed > 0 {
-        bail!("{failed} un-mark(s) failed; see `steps`");
+    if failed {
+        bail!("the un-mark failed; see `steps`");
     }
     Ok(())
 }

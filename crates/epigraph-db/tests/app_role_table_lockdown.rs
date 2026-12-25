@@ -105,7 +105,6 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("match_candidates", MATCH),
     ("method_capabilities", REGISTRY),
     ("methods", REGISTRY),
-    ("tasks", OPERATIONAL),
     ("webhook_subscriptions", OPERATIONAL),
     ("workflow_executions", OPERATIONAL),
 ];
@@ -147,6 +146,10 @@ const CLOSED: &[&str] = &[
     // where the row returns; written only by the `provenance_log` AFTER INSERT
     // definer, and the application role holds no privilege on it.
     "provenance_log_written_tenancy",
+    // Migration 486: the restatement links written between a public claim and a
+    // group's claim; written only by the `edges` AFTER triggers' definer, and
+    // the application role holds no privilege on it.
+    "public_restatement_log",
     "refresh_tokens",
     // Migration 141: written only through `epigraph_access_token_revoke`.
     "revoked_access_tokens",
@@ -206,6 +209,9 @@ const NO_WRITE: &[&str] = &[
     // only by migration; the application role holds SELECT only.
     "relation_registry",
     "source_artifacts",
+    // Migration 485: its routes are deleted and nothing else writes it; the
+    // application role holds SELECT only (and row security shows it nothing).
+    "tasks",
 ];
 
 /// A pool whose connections are `SET SESSION AUTHORIZATION <role>` (a

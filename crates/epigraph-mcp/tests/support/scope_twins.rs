@@ -119,6 +119,7 @@ pub const TWINS: &[Twin] = &[
     same("get_theme", "GET /api/v1/graph/themes/:theme_id/expand", Http::SignedIn),
     same("get_workflow_plan", "GET /api/v1/workflows/:id/plan", READ),
     same("list_challenges", "GET /api/v1/claims/:id/challenges", Http::SignedIn),
+    same("list_claim_bbas", "GET /api/v1/claims/:id/bbas", READ),
     same("list_events", "GET /api/v1/events", Http::SignedIn),
     same("list_frames", "GET /api/v1/frames", Http::SignedIn),
     same("list_match_candidates", "GET /api/v1/match_candidates", READ),
@@ -241,11 +242,6 @@ pub const MCP_ONLY: &[(&str, &str, &str)] = &[
         "reads behavioral executions; the route only records one",
     ),
     (
-        "label_dedup_index_view",
-        "claims:read",
-        "reads the dedup index, writes nothing",
-    ),
-    (
         "lint_claim_id_citations",
         "claims:read",
         "reads claims by id, writes nothing",
@@ -259,16 +255,6 @@ pub const MCP_ONLY: &[(&str, &str, &str)] = &[
         "memory_health_stats",
         "claims:read",
         "reads write-path telemetry, writes nothing",
-    ),
-    (
-        "plan_label_dedup",
-        "claims:read",
-        "plans a label dedup, writes nothing",
-    ),
-    (
-        "probe_label_dedup",
-        "claims:read",
-        "probes for near duplicates, writes nothing",
     ),
     (
         "query_claims_by_evidence",
@@ -309,16 +295,6 @@ pub const MCP_ONLY: &[(&str, &str, &str)] = &[
         "batch_link_epistemic",
         "edges:write",
         "the batch form of link_epistemic: the same edges, the same scope",
-    ),
-    (
-        "apply_label_dedup",
-        "claims:write",
-        "retires duplicates as mark_duplicate does, each with its same_as edge, and writes labels",
-    ),
-    (
-        "revert_label_dedup",
-        "claims:write",
-        "undoes apply_label_dedup through unmark_duplicate and update_labels",
     ),
     (
         "batch_submit_claims",

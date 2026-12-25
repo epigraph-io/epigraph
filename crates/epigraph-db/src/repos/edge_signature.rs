@@ -241,6 +241,7 @@ pub(crate) async fn insert_attested_conn(
     on_conflict_do_nothing: bool,
 ) -> Result<Option<crate::repos::edge::EdgeRow>, DbError> {
     use sqlx::Acquire;
+    crate::relation_types::check(&a.relationship, &a.source_type, &a.target_type)?;
     let guard_sql = match guard {
         SymmetricGuard::None => String::new(),
         SymmetricGuard::InForce => format!(
@@ -322,11 +323,11 @@ pub(crate) async fn insert_attested_conn(
 }
 
 /// The audited admin act a caller admitted through the workflow gate's
-/// `claims:admin` arm passes to migration 414's plan membership definer: the
-/// token's client record and the token's id. The definer re-checks the client
-/// record's live grant (migration 111's predicate, as 237's admin definer
-/// does); the token's scope is checked by the request path, which the
-/// database cannot see.
+/// `claims:admin` arm passes to migration 414's plan membership definer and to
+/// 482's plan link definer: the token's client record and the token's id. Each
+/// re-checks the client record's live grant (migration 111's predicate, as
+/// 237's admin definer does); the token's scope is checked by the request
+/// path, which the database cannot see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanMemberAdminAct {
     pub client_id: Uuid,
@@ -461,6 +462,89 @@ pub(crate) async fn insert_plan_members_by_definer_conn(
     })
 }
 
+/// INSERT one link between two of plan `workflow_id`'s own claims (`link`: a
+/// `claim -> claim` attestation from [`new_attestation`]) through migration
+/// 482's SECURITY DEFINER `epigraph_add_plan_claim_link`, ATTESTED AT INSERT
+/// (ruling R-50) as [`insert_plan_members_by_definer_conn`] attests: the digest
+/// and the v1 edge signature over it by `key` are computed here and bound, the
+/// stored row is recomputed, and a row the database rewrote is rolled back to
+/// its savepoint and made once more over the stored values.
+///
+/// Returns the row and whether this call wrote it; `false` is the public link
+/// already there (in force, or in any state with `any_state`).
+///
+/// # Errors
+/// `DbError::QueryFailed` carrying the definer's refusal (`WFO01` / `WFO07` /
+/// `WFO09` / `LNK01` / `AGS01`, 42501; `WFO08`, 22023); `DbError::InvalidData`
+/// if a stored row twice failed to recompute to the signed digest.
+pub(crate) async fn insert_plan_claim_link_by_definer_conn(
+    conn: &mut sqlx::PgConnection,
+    key: Option<EdgeSigningKey<'_>>,
+    workflow_id: Uuid,
+    mut link: EdgeAttestation,
+    admin: Option<PlanMemberAdminAct>,
+    any_state: bool,
+) -> Result<(crate::repos::edge::EdgeRow, bool), DbError> {
+    use sqlx::Acquire;
+    for _attempt in 0..2 {
+        let digest = edge_attestation_digest(&link)?;
+        let mut sp = conn.begin().await?;
+        let row = sqlx::query(
+            "SELECT out_id, out_properties, out_valid_from, out_valid_to, out_created_at, \
+                    out_created \
+               FROM public.epigraph_add_plan_claim_link($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+                                                        $10, $11, $12, $13)",
+        )
+        .bind(workflow_id)
+        .bind(link.source_id)
+        .bind(link.target_id)
+        .bind(&link.relationship)
+        .bind(&link.properties)
+        .bind(link.id)
+        .bind(link.created_at)
+        .bind(key.map(|_| digest.to_vec()))
+        .bind(key.map(|k| k.signer.sign_entity(SignedEntity::Edge, &digest).to_vec()))
+        .bind(key.map(|k| k.signer_id))
+        .bind(admin.map(|x| x.client_id))
+        .bind(admin.map(|x| x.token_jti))
+        .bind(any_state)
+        .fetch_one(&mut *sp)
+        .await?;
+        let created: bool = row.get("out_created");
+        let stored = EdgeAttestation {
+            id: row.get("out_id"),
+            properties: row.get("out_properties"),
+            valid_from: row.get("out_valid_from"),
+            created_at: row.get("out_created_at"),
+            ..link
+        };
+        if !created || key.is_none() || edge_attestation_digest(&stored)? == digest {
+            sp.commit().await?;
+            return Ok((
+                crate::repos::edge::EdgeRow {
+                    id: stored.id,
+                    source_id: stored.source_id,
+                    source_type: stored.source_type,
+                    target_id: stored.target_id,
+                    target_type: stored.target_type,
+                    relationship: stored.relationship,
+                    properties: stored.properties,
+                    valid_from: stored.valid_from,
+                    valid_to: row.get("out_valid_to"),
+                },
+                created,
+            ));
+        }
+        sp.rollback().await?;
+        link = stored;
+    }
+    Err(DbError::InvalidData {
+        reason: "a plan link the database stores does not recompute to the digest signed over \
+                 it; nothing was written"
+            .to_string(),
+    })
+}
+
 /// What [`EdgeSignatureRepository::sign_created_edge_conn`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeSignOutcome {
@@ -574,6 +658,78 @@ fn admitted_keys(
         .collect()
 }
 
+/// What a signature by one agent, on a row dated some instant, is checked
+/// against.
+pub(crate) struct SignerKeys {
+    /// The keys whose signature counts, each with its kind.
+    pub(crate) admitted: Vec<([u8; 32], &'static str)>,
+    /// Every key ever registered for the agent, admitted or not.
+    pub(crate) all: Vec<[u8; 32]>,
+}
+
+/// The keys of agent `signer` for a signature on a row dated `at`. Shared by
+/// the edge verifier and the run-revision verifier (`repos::run`).
+pub(crate) async fn signer_keys_conn(
+    conn: &mut sqlx::PgConnection,
+    signer: Uuid,
+    at: DateTime<Utc>,
+) -> Result<SignerKeys, DbError> {
+    // `agents` and `agent_keys` carry no tenancy columns: a key is
+    // public verification material, read unfiltered.
+    let rows: Vec<KeyRow> = sqlx::query_as(
+        "SELECT public_key, lower(btrim(key_type)), lower(btrim(status)), \
+                valid_from, valid_until \
+           FROM agent_keys WHERE agent_id = $1 ORDER BY created_at, id",
+    )
+    .bind(signer)
+    .fetch_all(&mut *conn)
+    .await?;
+    let agent: Option<(Vec<u8>, String)> =
+        sqlx::query_as("SELECT public_key, key_kind::text FROM agents WHERE id = $1")
+            .bind(signer)
+            .fetch_optional(&mut *conn)
+            .await?;
+    // The bare agent key is ADMITTED only when it is a signature
+    // verifier (`key_kind = 'ed25519'`, as
+    // `AgentRepository::public_key_if_signer` decides). A
+    // `seed-derived` key's private half is computable from its
+    // public seed, and a `derived` placeholder has none, so a
+    // signature under either attests nothing (backlog 57943a39).
+    // The raw key still is one of `all`: a v1 signature
+    // under it is a real attestation by an unadmitted key, not a
+    // pre-attestation one.
+    let (agent_key, agent_kind) = match agent {
+        Some((key, kind)) => (Some(key), Some(kind)),
+        None => (None, None),
+    };
+    // Nor is a `seed-derived` agent's `identity-legacy` row
+    // admitted: it carries that same publicly computable key
+    // (migration 161's backfill wrote one for every agent that
+    // predates 230), so re-marking the row `seed-derived` must be
+    // enough to refuse it. Filtered for ADMISSION only; every row
+    // is still one of `all`. Mirrors
+    // `AgentKeyRepository::attested_keys_for_claim`.
+    let agent_is_seed_derived =
+        agent_kind.as_deref() == Some(crate::repos::agent::KEY_KIND_SEED_DERIVED);
+    let admissible: Vec<KeyRow> = rows
+        .iter()
+        .filter(|(_, key_type, ..)| !(agent_is_seed_derived && key_type == "identity-legacy"))
+        .cloned()
+        .collect();
+    let admitted_agent_key = agent_key
+        .clone()
+        .filter(|_| agent_kind.as_deref() == Some("ed25519"));
+    Ok(SignerKeys {
+        admitted: admitted_keys(&admissible, admitted_agent_key, at),
+        all: rows
+            .iter()
+            .map(|(key, ..)| key)
+            .chain(agent_key.iter())
+            .filter_map(|k| <[u8; 32]>::try_from(k.as_slice()).ok())
+            .collect(),
+    })
+}
+
 impl EdgeSignatureRepository {
     /// Sign an edge THIS session just created: compute the attestation digest
     /// from the stored row and write `content_hash`, the v1 edge signature and
@@ -684,68 +840,18 @@ impl EdgeSignatureRepository {
         let mut attests = false;
         if let (Some(sig), Some(h), Some(signer)) = (signature.as_deref(), stored_hash, signer_id) {
             if let Ok(sig) = <[u8; 64]>::try_from(sig) {
-                // `agents` and `agent_keys` carry no tenancy columns: a key is
-                // public verification material, read unfiltered.
-                let rows: Vec<KeyRow> = sqlx::query_as(
-                    "SELECT public_key, lower(btrim(key_type)), lower(btrim(status)), \
-                            valid_from, valid_until \
-                       FROM agent_keys WHERE agent_id = $1 ORDER BY created_at, id",
-                )
-                .bind(signer)
-                .fetch_all(&mut *conn)
-                .await?;
-                let agent: Option<(Vec<u8>, String)> =
-                    sqlx::query_as("SELECT public_key, key_kind::text FROM agents WHERE id = $1")
-                        .bind(signer)
-                        .fetch_optional(&mut *conn)
-                        .await?;
-                // The bare agent key is ADMITTED only when it is a signature
-                // verifier (`key_kind = 'ed25519'`, as
-                // `AgentRepository::public_key_if_signer` decides). A
-                // `seed-derived` key's private half is computable from its
-                // public seed, and a `derived` placeholder has none, so a
-                // signature under either attests nothing (backlog 57943a39).
-                // The raw key still feeds `attests` below: a v1 signature
-                // under it is a real attestation by an unadmitted key, not a
-                // pre-attestation one.
-                let (agent_key, agent_kind) = match agent {
-                    Some((key, kind)) => (Some(key), Some(kind)),
-                    None => (None, None),
-                };
-                let agent_key_is_verifier = agent_kind.as_deref() == Some("ed25519");
-                // Nor is a `seed-derived` agent's `identity-legacy` row
-                // admitted: it carries that same publicly computable key
-                // (migration 161's backfill wrote one for every agent that
-                // predates 230), so re-marking the row `seed-derived` must be
-                // enough to refuse it. Filtered for ADMISSION only; every row
-                // still feeds `attests`. Mirrors
-                // `AgentKeyRepository::attested_keys_for_claim`.
-                let agent_is_seed_derived =
-                    agent_kind.as_deref() == Some(crate::repos::agent::KEY_KIND_SEED_DERIVED);
-                let admissible: Vec<KeyRow> = rows
-                    .iter()
-                    .filter(|(_, key_type, ..)| {
-                        !(agent_is_seed_derived && key_type == "identity-legacy")
-                    })
-                    .cloned()
-                    .collect();
+                let keys = signer_keys_conn(&mut *conn, signer, created_at).await?;
                 // v1 ONLY: the edge-tagged message, never the bare digest.
                 let message = signing_message(SignedEntity::Edge, &h);
                 let v1 = |key: &[u8; 32]| {
                     SignatureVerifier::verify(key, &message, &sig).unwrap_or(false)
                 };
-                let admitted_agent_key = agent_key.clone().filter(|_| agent_key_is_verifier);
-                verified = admitted_keys(&admissible, admitted_agent_key, created_at)
+                verified = keys
+                    .admitted
                     .iter()
                     .find(|(key, _)| v1(key))
                     .map(|(_, kind)| *kind);
-                attests = verified.is_some()
-                    || rows
-                        .iter()
-                        .map(|(key, ..)| key)
-                        .chain(agent_key.iter())
-                        .filter_map(|k| <[u8; 32]>::try_from(k.as_slice()).ok())
-                        .any(|k| v1(&k));
+                attests = verified.is_some() || keys.all.iter().any(v1);
             }
         }
         let pre_attestation = signature.is_some() && !attests;

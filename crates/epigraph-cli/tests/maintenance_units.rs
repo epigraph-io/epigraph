@@ -443,6 +443,11 @@ fn the_units_keep_the_binaries_contracts() {
                 assert!(has_flag(&args, "--recent"), "{sname}");
                 assert!(has_flag(&args, "--apply"), "{sname}");
                 assert_eq!(flag_value(&args, "--limit"), Some("25"), "{sname}");
+                assert_eq!(
+                    flag_value(&args, "--max-model-calls"),
+                    Some("50"),
+                    "{sname}"
+                );
                 // The same thresholds as every other sweep, from the
                 // environment file. `${}` passes one argument even when the
                 // variable is unset, which the binary refuses.

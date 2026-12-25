@@ -479,7 +479,27 @@ fn symmetric_edge_row(r: SymmetricRow) -> EdgeRow {
 /// Repository for Edge operations
 pub struct EdgeRepository;
 
-/// One claim-to-claim link of [`EdgeRepository::links_among_claims`].
+/// One page of a `(created_at, id)` walk over a set of claims, for
+/// [`EdgeRepository::links_onto_page`].
+#[derive(Debug, Clone, Copy)]
+pub struct PageLinkScope<'a> {
+    /// The page's claims.
+    pub page: &'a [Uuid],
+    /// Every claim the walk is over; a claim outside it is never an end.
+    pub among: &'a [Uuid],
+    /// The page's last row.
+    pub last: crate::repos::claim::LabelCursor,
+    /// The walk's direction.
+    pub order: crate::ClaimSortOrder,
+    /// Where the walk began, when it began at an instant: the lower bound of
+    /// an ascending walk, the upper bound of a descending one.
+    pub start: Option<chrono::DateTime<chrono::Utc>>,
+    /// The walk's current / superseded filter.
+    pub is_current: Option<bool>,
+}
+
+/// One claim-to-claim link of [`EdgeRepository::links_among_claims`] or
+/// [`EdgeRepository::links_onto_page`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimLinkRow {
     /// The edge's id.
@@ -670,6 +690,7 @@ impl EdgeRepository {
         valid_from: Option<chrono::DateTime<chrono::Utc>>,
         valid_to: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Uuid, DbError> {
+        crate::relation_types::check(relationship, source_type, target_type)?;
         let properties = properties.unwrap_or(serde_json::json!({}));
         let relationship = canonical_relationship(relationship);
 
@@ -1100,6 +1121,126 @@ impl EdgeRepository {
         Ok(result)
     }
 
+    /// Remove the `step_follows` link(s) `source_id -> target_id` of plan
+    /// `workflow_id` that the source claim's group owns, through migration
+    /// 482's SECURITY DEFINER `epigraph_remove_plan_step_link`: the twin of
+    /// [`Self::create_plan_claim_link_signed_conn`], on the same live workflow
+    /// authority and the same rule for the source. It withdraws the edge-keyed
+    /// BBAs as [`Self::withdraw_edge_bbas_conn`] does and records the act.
+    /// Returns how many it removed; a link another group owns is not counted.
+    ///
+    /// For `add_step`'s rewire only, after the workflow gate and after the
+    /// links the session itself may delete are gone.
+    ///
+    /// # Errors
+    /// The definer's refusal (`WFO01` / `WFO07` / `LNK01` / `AGS01`, 42501;
+    /// `WFO08`, 22023: a claim outside the plan, a source with no team, or a
+    /// pair another workflow row executes), nothing removed.
+    pub async fn remove_plan_step_link_conn(
+        conn: &mut sqlx::PgConnection,
+        workflow_id: Uuid,
+        source_id: Uuid,
+        target_id: Uuid,
+        admin: Option<crate::repos::edge_signature::PlanMemberAdminAct>,
+    ) -> Result<u64, DbError> {
+        let removed: i64 =
+            sqlx::query_scalar("SELECT public.epigraph_remove_plan_step_link($1, $2, $3, $4, $5)")
+                .bind(workflow_id)
+                .bind(source_id)
+                .bind(target_id)
+                .bind(admin.map(|a| a.client_id))
+                .bind(admin.map(|a| a.token_jti))
+                .fetch_one(&mut *conn)
+                .await?;
+        Ok(u64::try_from(removed).unwrap_or(0))
+    }
+
+    /// One link a workflow edit writes between two claims of plan `workflow_id`
+    /// (`decomposes_to`, `step_follows`, `phase_follows`, or a cross-reference
+    /// of a workflow extraction): the ordinary INSERT on the caller's stamp
+    /// wherever row security admits it. Where it would refuse with `LNK01`
+    /// (both claims public, the source owned by a team or person this session
+    /// does not write for, migration 482), the link goes through 482's SECURITY
+    /// DEFINER `epigraph_add_plan_claim_link`, which re-checks the session
+    /// principal's live workflow authority (a writer of the plan's owner
+    /// group, or, with `admin`, the audited `claims:admin` arm) and that the
+    /// source is the plan's own claim, and stamps the source claim's group.
+    ///
+    /// For the workflow tools' own plan edits only, after the workflow gate and
+    /// after both ends' `executes` edges are written. Never for a link tool,
+    /// whose `LNK01` stands.
+    ///
+    /// The dedup is [`Self::create_if_not_exists_signed_conn`]'s, or with
+    /// `any_state` [`Self::create_if_absent_including_retracted_signed_conn`]'s.
+    /// Returns the row and whether it was written.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` carrying the definer's refusal (`WFO07`: no live
+    /// workflow authority; `LNK01`: the source is not the plan's own claim;
+    /// `WFO08`: an end outside the plan; `WFO01` / `WFO09` / `AGS01`), nothing
+    /// written; otherwise as [`Self::create_signed_conn`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_plan_claim_link_signed_conn(
+        conn: &mut sqlx::PgConnection,
+        key: Option<EdgeSigningKey<'_>>,
+        workflow_id: Uuid,
+        source_id: Uuid,
+        target_id: Uuid,
+        relationship: &str,
+        properties: serde_json::Value,
+        admin: Option<crate::repos::edge_signature::PlanMemberAdminAct>,
+        any_state: bool,
+    ) -> Result<(EdgeRow, bool), DbError> {
+        let refused = !Self::link_sources_not_written(&mut *conn, &[source_id])
+            .await?
+            .is_empty()
+            // VISIBILITY-EXEMPT: the write path's own test of the target's
+            // visibility; a link to a private claim is that claim's group's.
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND visibility = 'public')",
+            )
+            .bind(target_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        if refused {
+            return crate::repos::edge_signature::insert_plan_claim_link_by_definer_conn(
+                conn,
+                key,
+                workflow_id,
+                new_attestation(
+                    source_id,
+                    "claim",
+                    target_id,
+                    "claim",
+                    relationship,
+                    properties,
+                    None,
+                ),
+                admin,
+                any_state,
+            )
+            .await;
+        }
+        Self::create_if_absent_conn(
+            conn,
+            key,
+            if any_state {
+                DedupProbe::AnyState
+            } else {
+                DedupProbe::InForce
+            },
+            source_id,
+            "claim",
+            target_id,
+            "claim",
+            relationship,
+            Some(properties),
+            None,
+            None,
+        )
+        .await
+    }
+
     /// [`Self::create_if_absent_including_retracted_conn`] on a pool.
     ///
     /// # Errors
@@ -1365,6 +1506,41 @@ impl EdgeRepository {
         Ok(rows.into_iter().collect())
     }
 
+    /// The members of `claims` from which this session cannot write a link to
+    /// another public claim: public, owned by a real group, and that group not
+    /// one the session, or its live human operator (migration 392), writes
+    /// (migration 482, `LNK01`). For a batch writer that
+    /// would otherwise pay for work the database then refuses. Empty on a
+    /// privileged session. Run it on a connection stamped for the session that
+    /// will write.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the query fails.
+    pub async fn link_sources_not_written<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        claims: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        if claims.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        // VISIBILITY-EXEMPT: keyed on the caller's own ids and public rows
+        // only; it answers which of them the session's writable groups own.
+        let rows: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT c.id FROM claims c \
+              WHERE c.id = ANY($1) AND c.visibility = 'public' \
+                AND c.owner_group_id NOT IN ('00000000-0000-0000-0000-000000000000'::uuid, \
+                                             '00000000-0000-0000-0000-00000000dead'::uuid) \
+                AND (c.owner_group_id = ANY (public.epigraph_writable_groups())) IS NOT TRUE \
+                AND (c.owner_group_id = \
+                     ANY (public.epigraph_session_operator_teams(NULL::text[]))) IS NOT TRUE \
+                AND NOT public.epigraph_bypass()",
+        )
+        .bind(claims)
+        .fetch_all(executor)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// The one dedup probe + INSERT behind [`Self::create_if_not_exists_conn`]
     /// and [`Self::create_if_absent_including_retracted_conn`].
     #[allow(clippy::too_many_arguments)]
@@ -1495,6 +1671,7 @@ impl EdgeRepository {
             tx.commit().await?;
             return Ok((row, true));
         }
+        crate::relation_types::check(relationship, source_type, target_type)?;
         let row = sqlx::query!(
             r#"
             INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties, valid_from, valid_to)
@@ -1710,7 +1887,7 @@ impl EdgeRepository {
 
     /// [`Self::create_symmetric_if_absent`] on a connection the caller owns,
     /// so a matcher promotion can write its edge on the SAME transaction as
-    /// the candidate's status flip (`MatchCandidateRepo::promote_if_pending`).
+    /// the candidate's status flip (`MatchCandidateRepo::promote_if_pending_conn`).
     /// The pool-taking function above delegates here, so there is one INSERT.
     ///
     /// Same any-state dedup as the pool form (no `EDGE_IN_FORCE` clause): a
@@ -1759,6 +1936,7 @@ impl EdgeRepository {
                     .is_some(),
             );
         }
+        crate::relation_types::check(relationship, "claim", "claim")?;
         let result = sqlx::query(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties)
@@ -1901,6 +2079,7 @@ impl EdgeRepository {
             }
             return Self::symmetric_in_force_id(conn, a, b, relationship).await;
         }
+        crate::relation_types::check(relationship, endpoint_type, endpoint_type)?;
         // In force only (migration 120): a retracted link asserted again is a
         // new edge, never a silent `false` onto the retracted row. 091's
         // `edges_alternative_of_symmetric_uniq` covers `valid_to IS NULL` rows
@@ -2057,6 +2236,7 @@ impl EdgeRepository {
             }
             return Self::symmetric_in_force_oriented(conn, a, b, relationship).await;
         }
+        crate::relation_types::check(relationship, "claim", "claim")?;
         // In force only (migration 120), as `create_symmetric_if_absent_returning_conn`:
         // a retracted link asserted again is a new edge (and the belief wiring
         // keyed on it attaches to a row in force), never a silent
@@ -2223,6 +2403,7 @@ impl EdgeRepository {
             }
             return Self::symmetric_in_force_row(conn, a, b, relationship).await;
         }
+        crate::relation_types::check(relationship, "claim", "claim")?;
 
         // In force only (migration 120), as the other link-tool forms: a
         // retracted edge asserted again is a new edge.
@@ -2938,6 +3119,53 @@ impl EdgeRepository {
         Ok(q.fetch_one(executor).await?)
     }
 
+    /// The edge `id` as `viewer` reads it, retired or in force; `None` when no
+    /// edge has this id and when the viewer cannot read the one that does. The
+    /// predicate is [`Self::visible_to`]'s.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn get_visible<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<Option<EdgeRow>, DbError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: Uuid,
+            source_id: Uuid,
+            source_type: String,
+            target_id: Uuid,
+            target_type: String,
+            relationship: String,
+            properties: serde_json::Value,
+            valid_from: Option<chrono::DateTime<chrono::Utc>>,
+            valid_to: Option<chrono::DateTime<chrono::Utc>>,
+        }
+        let sql = viewer.splice(
+            "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
+                    e.relationship, e.properties, e.valid_from, e.valid_to \
+             FROM edges e WHERE e.id = $1 /* {EDGE_VISIBILITY:e} */",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, Row>(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?.map(|row| EdgeRow {
+            id: row.id,
+            source_id: row.source_id,
+            source_type: row.source_type,
+            target_id: row.target_id,
+            target_type: row.target_type,
+            relationship: row.relationship,
+            properties: row.properties,
+            valid_from: row.valid_from,
+            valid_to: row.valid_to,
+        }))
+    }
+
     /// The claim-to-claim edges `viewer` can read, as
     /// `(source_id, target_id, relationship, properties)`: the edge set
     /// `POST /api/v1/reasoning/analyze` reasons over when its caller supplies
@@ -3583,6 +3811,92 @@ impl EdgeRepository {
                 properties: row.properties,
                 valid_from: row.valid_from,
                 valid_to: row.valid_to,
+            })
+            .collect())
+    }
+
+    /// The in-force epistemic edges between a claim of one page of a walk and
+    /// a claim of that page or of an EARLIER one, as `viewer` may read them:
+    /// [`Self::links_among_claims`] with the links that cross a page boundary.
+    /// Each link is found once in a whole walk, on the page that holds its
+    /// later end, so a view that keeps the pages it has loaded can draw it as
+    /// soon as both ends are there.
+    ///
+    /// Earlier is read from the walk itself ([`PageLinkScope`]): the scope's
+    /// claims the viewer may read, on the page's side of the walk's start and
+    /// at or before the page's last row. Relationships, retraction and the
+    /// edge predicate are those of [`Self::links_among_claims`]. Links with
+    /// both ends on the page come first, then the crossing ones, each oldest
+    /// first, so a cap cuts crossing links before it cuts the page's own.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, scope), fields(page = scope.page.len()))]
+    pub async fn links_onto_page<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        scope: &PageLinkScope<'_>,
+        limit: i64,
+    ) -> Result<Vec<ClaimLinkRow>, DbError> {
+        if scope.page.is_empty() {
+            return Ok(Vec::new());
+        }
+        let relationships: Vec<String> = crate::CONTEXT_EPISTEMIC_RELATIONSHIPS
+            .iter()
+            .map(|r| (*r).to_string())
+            .collect();
+        let (served, start) = match scope.order {
+            crate::ClaimSortOrder::Asc => ("<=", ">="),
+            crate::ClaimSortOrder::Desc => (">=", "<="),
+        };
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            WITH walked AS (
+                SELECT c.id
+                FROM claims c
+                WHERE c.id = ANY($2)
+                  AND (c.created_at, c.id) {served} ($3::timestamptz, $4::uuid)
+                  AND ($5::timestamptz IS NULL OR c.created_at {start} $5)
+                  AND ($6::bool IS NULL OR COALESCE(c.is_current, true) = $6)
+                  /* {{VISIBILITY:c}} */
+            )
+            SELECT e.id, e.source_id, e.target_id, lower(e.relationship) AS relationship
+            FROM edges e
+            WHERE e.source_type = 'claim' AND e.target_type = 'claim'
+              AND (   (e.source_id = ANY($1)
+                       AND (e.target_id = ANY($1) OR e.target_id IN (SELECT id FROM walked)))
+                   OR (e.target_id = ANY($1) AND e.source_id IN (SELECT id FROM walked)))
+              AND lower(e.relationship) = ANY($7)
+              AND (e.valid_to IS NULL OR e.valid_to > now())
+              /* {{EDGE_VISIBILITY:e}} */
+            ORDER BY (e.source_id = ANY($1) AND e.target_id = ANY($1)) DESC,
+                     e.created_at, e.id
+            LIMIT $8
+            "#
+            ),
+            9,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String)>(&sql)
+            .bind(scope.page)
+            .bind(scope.among)
+            .bind(scope.last.created_at)
+            .bind(scope.last.id)
+            .bind(scope.start)
+            .bind(scope.is_current)
+            .bind(&relationships)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let rows = q.fetch_all(executor).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, source_id, target_id, relationship)| ClaimLinkRow {
+                id,
+                source_id,
+                target_id,
+                relationship,
             })
             .collect())
     }

@@ -2066,6 +2066,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // CLOSED — its UPDATE of the FORCEd `claims` is RLS-filtered and it raises
     // "not found" — so the stake is the admin path silently OFF.
     ("epigraph_admin_patch_claim", 111),
+    // 498, the scope-gated signature revocation. Deferred for 111's reason and
+    // fails CLOSED the same way: under a non-bypassing owner its writes are
+    // refused by the tenancy policies, so the stake is revocation silently OFF.
+    ("epigraph_revoke_claim_signature", 498),
     // 112, the admin audit row for a write that needs no definer of its own
     // (batch H-b review, the workflow admin arm). Under a non-bypassing owner it
     // fails CLOSED: `security_events_append` refuses the row and the admin
@@ -2352,6 +2356,16 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // exists for, and its audit row is attributed to the principal (admitted
     // either way). The owner is load-bearing.
     ("epigraph_add_plan_member", 414),
+    // 482, a workflow edit's link out of a plan claim another group owns.
+    // Fails CLOSED under a non-member owner as 414's does: its INSERT of an
+    // edge owned by the source claim's group is refused by `edges_tenancy`'s
+    // WITH CHECK for exactly the callers it exists for. The owner is
+    // load-bearing.
+    ("epigraph_add_plan_claim_link", 482),
+    // 482, its twin for the `step_follows` link a mid-chain `add_step` takes
+    // out. Under a non-member owner its DELETE matches nothing and it answers
+    // `WFO09`, so every such edit is refused. The owner is load-bearing.
+    ("epigraph_remove_plan_step_link", 482),
     // 268 (backlog bedd59b7 / 24a9f4fa), the content-free, paged prompt-history
     // read behind 161's gate, for the GET /api/v1/agents/:id/prompt-history
     // listing. It reads the FORCEd `agent_prompt_snapshots` and
@@ -2445,6 +2459,10 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // EXECUTE-grant reason as 120's scope: the tenancy trigger and the
     // publicize definer (maintenance-owned) call it.
     ("epigraph_edge_source_owned", 413),
+    // 482, a claim-to-claim edge owned by its source claim's group: an
+    // IMMUTABLE SQL function, registered for 413's reason (the same two
+    // maintenance-owned callers, and the privatization re-meet).
+    ("epigraph_edge_claim_source_owner", 482),
     // 122, operator binding. The four reads fail OPEN in the dangerous
     // direction under a non-member owner, which is why they are registered:
     // `operator_links` is FORCEd and admits only a definer frame, so an
@@ -3282,6 +3300,20 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // and `edges` are RLS-filtered: it refuses (PTM05) or leaves edges
     // unmoved, counted in its report (loud).
     ("epigraph_revert_paper_merge", 406),
+    // 476: the widening acts' author step. Under a non-member owner its reads
+    // of `agents` and `edges` are RLS-filtered: it misses a candidate (fail
+    // CLOSED: the author node stays private) or refuses the act (42501, loud).
+    ("epigraph_widen_act_authors", 476),
+    // 476: the merged-author redirect. Under a non-maintenance owner it holds
+    // no privilege on `agent_merges` (42501, loud); under one that does and
+    // is not a member it reads only the session's agents (fail CLOSED: an old
+    // id resolves to nothing).
+    ("epigraph_agent_merged_into", 476),
+    // 476: the operator's named merge and the merge revert. Under a
+    // non-member owner their writes of `agents` and `edges` are RLS-filtered:
+    // they refuse, or leave edges unmoved, counted in their report (loud).
+    ("epigraph_merge_authors", 476),
+    ("epigraph_revert_agent_merge", 476),
     // 417 (backlog d24e7189), the factor mint 217's edge trigger now calls
     // and the trigger that mints a factor when a candidate edge or endpoint is
     // committed. Both write `factors`, on which the application role holds no
@@ -3329,6 +3361,14 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // provenance row with a payload is refused 42501 (loud). 421's follow,
     // re-stated by 457, reads the table under the same owner.
     ("epigraph_provenance_log_record_written_tenancy", 457),
+    // 486 (backlog 8c1cd095), the restatement log's recorder on `edges`. It
+    // reads both ends in the FORCEd `claims` through
+    // `epigraph_definer_bypass()` (the owner) and INSERTs into
+    // `public_restatement_log`, whose only grants are `epigraph_maintenance`'s.
+    // Under any other owner a link is written as before and has no row, with
+    // at most a server-log line (quiet, by design: it refuses nothing). Only
+    // this entry reports it.
+    ("epigraph_edges_record_public_restatement", 486),
     // 423 (backlog 16f30831), the external-identity crosswalk's sync trigger
     // on `claims`, `edges` and `papers`. It DELETEs and INSERTs rows of the
     // FORCEd `external_identifiers`, whose only write policy admits
@@ -3387,6 +3427,19 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_analysis_conclusion_tenancy", 472),
     ("epigraph_analysis_inherit_tenancy", 472),
     ("epigraph_claim_analyses_follow", 472),
+    // 479, the claim lock an attach on a claim of the session's own groups
+    // takes, the claims a share locks, and their lock. All read the FORCEd `claims`
+    // through `epigraph_definer_bypass()` (the owner). Under a non-member owner
+    // the first still finds and locks what the session may read and write; the
+    // others do not name, and so do not lock, the claims of other groups at the
+    // far end of an edge: fail OPEN (quiet).
+    ("epigraph_lock_writable_claim_for_attach", 479),
+    ("epigraph_share_lock_set", 479),
+    ("epigraph_lock_claims_for_share", 479),
+    // 484, the same lock for an attach on a claim of a team the session's
+    // operator writes (392). Under a non-member owner it still finds and locks
+    // what the session may read and update.
+    ("epigraph_lock_operator_claim_for_attach", 484),
     // 449 (backlog 770e32e0), the per-space evidence vector store's row guard,
     // its commit-time seal check, its stamp and its follow. Each reads or
     // writes the FORCEd `evidence`, `evidence_encryption` and
@@ -3498,6 +3551,26 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // 475: an author node's edges re-met on its re-tenant (406's rule); it
     // refuses (42501, loud) rather than run RLS-filtered.
     ("epigraph_agent_edges_follow", 475),
+    // 477 (backlog a4bfb534), the guard on evidence under a sealed claim. Like
+    // 212's pair it reads the FORCEd `claim_encryption` and
+    // `evidence_encryption`: under a non-member owner a claim whose ciphertext
+    // the owner cannot see reads as unsealed and the row is admitted with no
+    // error (fails OPEN, silently). The owner is the control here.
+    ("epigraph_evidence_under_seal_guard", 477),
+    // Its pair on `claims` also reads the FORCEd `evidence`: under a non-member
+    // owner the row it looks for reads as absent and the move is admitted with
+    // no error (fails OPEN, silently).
+    ("epigraph_sealed_claim_owner_guard", 477),
+    // 480: 375's outbox for a claim an UPDATE makes embeddable again. Under a
+    // non-superuser non-member owner the job insert is refused 42501 at COMMIT,
+    // so the write that brought the claim back fails (loud).
+    ("epigraph_enqueue_claim_embedding_on_return", 480),
+    // 488: when a community membership ends, deletes the community's stored
+    // scoped beliefs that counted the perspective. It reads the FORCEd
+    // `mass_functions` and deletes from the FORCEd `ds_combined_beliefs`: under
+    // a non-member owner it sees no other group's rows, deletes nothing and
+    // raises nothing (fails OPEN, silently: the stale community belief stays).
+    ("epigraph_community_member_clear_folds", 488),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -4197,12 +4270,25 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_admin_borrow_caller(uuid)",
         true,
     ),
+    // 498: called by the request path on the caller's own stamp; it re-checks
+    // the grant on the token's client record itself.
+    (
+        "epigraph_revoke_claim_signature",
+        "public.epigraph_revoke_claim_signature(uuid, uuid, uuid, text, uuid, bytea)",
+        true,
+    ),
     // 413: the source-end ownership predicate. Read by the tenancy trigger and
     // the publicize definer as their (maintenance) owner; the application
     // role never calls it.
     (
         "epigraph_edge_source_owned",
         "public.epigraph_edge_source_owned(text, text)",
+        false,
+    ),
+    // 482: the source claim's owner of a claim-to-claim edge, read as 413's is.
+    (
+        "epigraph_edge_claim_source_owner",
+        "public.epigraph_edge_claim_source_owner(text, text, uuid)",
         false,
     ),
     (
@@ -4610,6 +4696,31 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_share_claims_with_team",
         "public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)",
+        true,
+    ),
+    // 479: the attach trigger runs as the writing session, so without the grant
+    // every attach a member makes is 42501. The share's lock set names claims
+    // of any group, so only 479's own lock calls it; the binary calls that lock
+    // before a share, so without the grant every share is 42501.
+    (
+        "epigraph_lock_writable_claim_for_attach",
+        "public.epigraph_lock_writable_claim_for_attach(uuid)",
+        true,
+    ),
+    // 484: called by the same triggers, so the same grant.
+    (
+        "epigraph_lock_operator_claim_for_attach",
+        "public.epigraph_lock_operator_claim_for_attach(uuid)",
+        true,
+    ),
+    (
+        "epigraph_share_lock_set",
+        "public.epigraph_share_lock_set(uuid[], uuid, boolean)",
+        false,
+    ),
+    (
+        "epigraph_lock_claims_for_share",
+        "public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])",
         true,
     ),
     // 209: the private-default read runs on every claim write that names
@@ -5038,6 +5149,20 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
          timestamp with time zone[], bytea[], bytea[], uuid, uuid, uuid, boolean)",
         true,
     ),
+    // 482: the same callers, for a link out of a plan claim they do not write
+    // for; without the grant every such workflow edit is 42501.
+    (
+        "epigraph_add_plan_claim_link",
+        "public.epigraph_add_plan_claim_link(uuid, uuid, uuid, text, jsonb, uuid, \
+         timestamp with time zone, bytea, bytea, uuid, uuid, uuid, boolean)",
+        true,
+    ),
+    // 482: and for the link such an edit takes out.
+    (
+        "epigraph_remove_plan_step_link",
+        "public.epigraph_remove_plan_step_link(uuid, uuid, uuid, uuid, uuid)",
+        true,
+    ),
     // 255: setting a paper's licence is a maintenance act; an app grant
     // would let the request DSN mark any source open-licensed, and so make
     // ingest retain its publisher text.
@@ -5334,6 +5459,13 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_enqueue_claim_embedding()",
         false,
     ),
+    // 480: the same, for a claim an UPDATE makes embeddable again. Fired by its
+    // trigger only.
+    (
+        "epigraph_enqueue_claim_embedding_on_return",
+        "public.epigraph_enqueue_claim_embedding_on_return()",
+        false,
+    ),
     // 376: correcting a paper's document key, or marking it unresolved, is a
     // maintenance act; an app grant would let the request DSN move any
     // paper's key (the lookup ingest finds a paper and its licence by).
@@ -5492,6 +5624,33 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_revert_paper_merge(uuid, text)",
         false,
     ),
+    // 476: called only from the paper step's maintenance-owned frame; an app
+    // grant would let the request DSN widen any group's author record.
+    (
+        "epigraph_widen_act_authors",
+        "public.epigraph_widen_act_authors(uuid[], uuid[], uuid[], uuid, text, text)",
+        false,
+    ),
+    // 476: a merged author's old id resolves through it on the request DSN,
+    // for a caller who may read both rows.
+    (
+        "epigraph_agent_merged_into",
+        "public.epigraph_agent_merged_into(uuid)",
+        true,
+    ),
+    // 476: merging two author records by name and reverting a merge are
+    // maintenance acts; an app grant would let the request DSN re-point the
+    // edges of any author record.
+    (
+        "epigraph_merge_authors",
+        "public.epigraph_merge_authors(uuid, uuid, text)",
+        false,
+    ),
+    (
+        "epigraph_revert_agent_merge",
+        "public.epigraph_revert_agent_merge(uuid, text)",
+        false,
+    ),
     // 410: the custodial frame delete. A maintenance verb (`delete-frames`);
     // the request DSN must never delete frames for a custodian.
     (
@@ -5606,6 +5765,9 @@ fn grant_signature_version(signature: &str) -> Option<i64> {
         .map(|(_, version)| *version)
 }
 
+/// The role the servers' request path connects as.
+const APP_ROLE: &str = "epigraph_app";
+
 /// The EXECUTE grants to `epigraph_app` of the definers in
 /// [`OPERATOR_FUNCTION_GRANTS`] (those of 077, 106, 107 and 118, then every deferred
 /// definer from 161 on that is not a trigger), which the ownership check above
@@ -5639,17 +5801,30 @@ fn grant_signature_version(signature: &str) -> Option<i64> {
 /// Each function is checked only when it exists. An absent one FAILS when
 /// `_sqlx_migrations` records the migration that installs its signature
 /// ([`grant_signature_version`]) and is announced by a NOTE when it does not
-/// (the same deferral as [`DEFERRED_DEFINER_FUNCTIONS`]). The whole check runs
-/// only when the app role exists — with no `epigraph_app` there is no grant to be wrong.
+/// (the same deferral as [`DEFERRED_DEFINER_FUNCTIONS`]). With no
+/// `epigraph_app` on the cluster the whole check is one failure: none of the grants
+/// could be read, and the role's migrations granted it nothing.
 async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize> {
-    const APP_ROLE: &str = "epigraph_app";
+    verify_function_grants_to(pool, APP_ROLE).await
+}
+
+/// [`verify_operator_function_grants`] for a named role, so a test can ask about
+/// one that does not exist (roles are cluster-wide).
+async fn verify_function_grants_to(pool: &PgPool, app_role: &str) -> anyhow::Result<usize> {
     let app_exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
-            .bind(APP_ROLE)
+            .bind(app_role)
             .fetch_one(pool)
             .await?;
     if !app_exists {
-        return Ok(0);
+        eprintln!(
+            "FAIL: role '{app_role}' does not exist, so none of the {} EXECUTE checks on the \
+             request path's definers ran, nor migration 166's role-holder write check. Each \
+             migration grants to the role only when it exists. Provision the role (docs/deploy.md) \
+             and re-run verify, which then names each grant to re-issue.",
+            OPERATOR_FUNCTION_GRANTS.len()
+        );
+        return Ok(1);
     }
     let mut conn = pool.acquire().await?;
     let mut failures = 0usize;
@@ -5696,7 +5871,7 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
             continue;
         }
         let app_can: bool = sqlx::query_scalar("SELECT has_function_privilege($1, $2, 'EXECUTE')")
-            .bind(APP_ROLE)
+            .bind(app_role)
             .bind(signature)
             .fetch_one(&mut *conn)
             .await?;
@@ -5704,20 +5879,20 @@ async fn verify_operator_function_grants(pool: &PgPool) -> anyhow::Result<usize>
             failures += 1;
             if *app_must_execute {
                 eprintln!(
-                    "FAIL: {APP_ROLE} cannot EXECUTE {signature}. Its migration grants it only \
-                     when the role exists, so a cluster where {APP_ROLE} was provisioned after \
+                    "FAIL: {app_role} cannot EXECUTE {signature}. Its migration grants it only \
+                     when the role exists, so a cluster where {app_role} was provisioned after \
                      that migration ran carries no grant, and the request-DSN path that calls \
                      it fails with 42501 (for 107's actor read, every claim write; the entry's \
                      note in OPERATOR_FUNCTION_GRANTS names the caller). Re-issue: GRANT \
-                     EXECUTE ON FUNCTION {signature} TO {APP_ROLE};"
+                     EXECUTE ON FUNCTION {signature} TO {app_role};"
                 );
             } else {
                 eprintln!(
-                    "FAIL: {APP_ROLE} CAN EXECUTE {signature}, a definer only maintenance may \
+                    "FAIL: {app_role} CAN EXECUTE {signature}, a definer only maintenance may \
                      call. The request DSN could then perform its act itself (for 107's link \
                      functions, record operator links, the whole of 107's trust basis; the \
                      entry's note in OPERATOR_FUNCTION_GRANTS says what it allows). Re-issue: \
-                     REVOKE EXECUTE ON FUNCTION {signature} FROM PUBLIC, {APP_ROLE};"
+                     REVOKE EXECUTE ON FUNCTION {signature} FROM PUBLIC, {app_role};"
                 );
             }
         }
@@ -5899,8 +6074,9 @@ async fn verify_bba_guard_owner(pool: &PgPool) -> anyhow::Result<usize> {
 /// installs it on the set it measures when it runs; a table handed to the
 /// application role AFTER that (a later grant, a default privilege, a table
 /// created by hand) carries none, and an attached agent writes it freely in
-/// its role's gap. Skipped on a database without the check (before 166) or
-/// without the application role.
+/// its role's gap. Skipped on a database without the check (before 166), and
+/// without the application role, whose absence [`verify_operator_function_grants`]
+/// has already failed.
 async fn verify_role_holder_write_check_coverage(pool: &PgPool) -> anyhow::Result<usize> {
     let applies: bool = sqlx::query_scalar(
         "SELECT to_regprocedure('public.epigraph_role_agent_write_check()') IS NOT NULL \
@@ -6347,15 +6523,19 @@ mod definer_register_tests {
     /// reason: a later redefinition as `SECURITY DEFINER` fails it, and the
     /// function must then be registered with its stake.
     ///
-    /// (`epigraph_edge_writer_scope`, 120, and `epigraph_edge_source_owned`,
-    /// 413, are also invoker bodies but ARE registered, for the EXECUTE-grant
-    /// reason their register entries give.)
+    /// (`epigraph_edge_writer_scope`, 120, `epigraph_edge_source_owned`, 413,
+    /// and `epigraph_edge_claim_source_owner`, 482, are also invoker bodies but
+    /// ARE registered, for the EXECUTE-grant reason their register entries
+    /// give.)
     const INVOKER_EXEMPT: &[&str] = &[
         // 114: the privileged-session predicate, read as the caller (or the
         // maintenance owner of a calling definer), which is its purpose.
         "epigraph_session_is_privileged_writer",
         // 114: the writer-owned attach trigger and the writer-owner guard.
         "epigraph_attach_writer_owner",
+        // 479: the frame assignment's lock trigger. It calls the attach lock as
+        // the writing session and returns the row unchanged.
+        "epigraph_claim_frame_attach_lock",
         "epigraph_writer_owner_guard",
         // 115: the owner-immutability guard.
         "epigraph_owner_immutable_guard",
@@ -6400,6 +6580,10 @@ mod definer_register_tests {
         // `pg_catalog.lower(p_key)`, that `papers_doi_fold_idx` indexes. It
         // reads no table at all; its owner changes no answer.
         "epigraph_document_key_fold",
+        // 480: the LEAKPROOF accessor of an embedding job's claim id that
+        // `jobs_pending_claim_embedding_idx` indexes. It reads no table at
+        // all; its owner changes no answer.
+        "epigraph_embedding_job_claim_id",
         // 392 (backlog bc68d4f8): the operator-team column guard on `claims`
         // and the BBA source guard on `mass_functions`, AFTER UPDATE triggers
         // that must see the role the statement runs as (370's row-door
@@ -6412,6 +6596,33 @@ mod definer_register_tests {
         // no other role holds EXECUTE.
         "epigraph_visibility_act_block",
         "epigraph_share_readers_losing",
+        // 476: the steps of the author widening, the author merge and its
+        // revert. Each runs as the maintenance owner of the act that calls it
+        // (`epigraph_widen_act_authors`, `epigraph_merge_authors` and
+        // `epigraph_revert_agent_merge`, all registered above); no other role
+        // holds EXECUTE.
+        "epigraph_author_widening_candidates",
+        "epigraph_author_edge_read",
+        "epigraph_author_credit_names",
+        "epigraph_author_narrower_reference",
+        "epigraph_author_name_key",
+        "epigraph_author_name_matches",
+        "epigraph_author_recorded_orcids",
+        "epigraph_author_orcid_nodes",
+        "epigraph_author_hold",
+        "epigraph_author_is_replaced",
+        "epigraph_agent_absorbed",
+        "epigraph_agents_kept_distinct",
+        "epigraph_author_edges_was",
+        "epigraph_author_edge_opens",
+        "epigraph_author_edge_ends_exist",
+        "epigraph_author_edges_settle",
+        "epigraph_author_declared_without_room",
+        "epigraph_author_set_scope",
+        "epigraph_author_move_edges",
+        "epigraph_merge_author_node",
+        "epigraph_author_follow_merge",
+        "epigraph_author_record_replay",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.
@@ -7375,6 +7586,24 @@ mod definer_register_tests {
         }
     }
 
+    /// Without the application role no EXECUTE check can run: one failure, not a
+    /// silent pass. CONTROL: at head, with the role, it passes.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_grant_check_fails_without_the_application_role(pool: sqlx::PgPool) {
+        assert_eq!(
+            super::verify_function_grants_to(&pool, super::APP_ROLE)
+                .await
+                .expect("check at head"),
+            0
+        );
+        assert_eq!(
+            super::verify_function_grants_to(&pool, "no_such_application_role")
+                .await
+                .expect("check"),
+            1
+        );
+    }
+
     /// `verify`'s app-grant check covers the seven definers of 077 and 106 that the
     /// request path calls: each one the application role cannot EXECUTE is
     /// reported. CONTROL: at head all pass.
@@ -7548,6 +7777,8 @@ mod definer_register_tests {
         "epigraph_provenance_log_follow",
         // 457: the pair a payload row was written under.
         "epigraph_provenance_log_record_written_tenancy",
+        // 486: the restatement log's recorder.
+        "epigraph_edges_record_public_restatement",
         // 423: the external-identity crosswalk's sync trigger.
         "epigraph_sync_external_identifiers",
         // 426: the experiment and result tenancy stamps and their follows.
@@ -7578,6 +7809,11 @@ mod definer_register_tests {
         "epigraph_readable_set_shifted_row",
         // 459: the deferred check that a prompt snapshot has its parts.
         "epigraph_agent_prompt_snapshot_has_its_parts",
+        // 477: the guards on evidence under a sealed claim.
+        "epigraph_evidence_under_seal_guard",
+        "epigraph_sealed_claim_owner_guard",
+        // 488: the community-membership trigger that clears stale folds.
+        "epigraph_community_member_clear_folds",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

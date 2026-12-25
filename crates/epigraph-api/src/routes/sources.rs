@@ -6,7 +6,7 @@
 //! of a theme at all. This answers it in one cursor-paged read:
 //!
 //! ```text
-//! GET /api/v1/sources/overview?theme_id=&kind=&after=&limit=
+//! GET /api/v1/sources/overview?theme_id=&kind=&after=&limit=&include_people=
 //! {
 //!   "sources": [
 //!     {"kind": "paper", "id": "…", "doi": "10.…", "title": "…",
@@ -38,6 +38,14 @@
 //! * `limit`: 1..=200, default 50.
 //! * `after`: the previous page's `next_cursor`, with the same `theme_id` and
 //!   `kind`.
+//! * `include_people`: `true` adds to each `agent` source the people it filed
+//!   those claims for, `"people": [{"id": "…", "display_name": "…"}]`, and
+//!   `"people_truncated"`. Only with `theme_id`: the look-up is one call per
+//!   claim, so it is not offered over the whole corpus.
+//!
+//! `GET /api/v1/atlas/maps/:map/themes/:theme_id/sources`
+//! (`routes::atlas_maps`) answers the same body for the claims an Atlas map
+//! draws, always with the people.
 //!
 //! An empty value (`?theme_id=&kind=`) is the parameter left out. A value that
 //! does not parse is a 400.
@@ -61,8 +69,8 @@ use crate::middleware::bearer::ViewerExtractor;
 use axum::extract::Query;
 #[cfg(feature = "db")]
 use epigraph_db::{
-    SourceCursor, SourceDetail, SourceKind, SourceOverviewRepository,
-    SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX,
+    SourceCursor, SourceDetail, SourceKind, SourceOverviewRepository, SourcePage, SourceQuery,
+    SourceScope, SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX,
 };
 #[cfg(feature = "db")]
 use serde::{Deserialize, Serialize};
@@ -82,6 +90,17 @@ pub struct SourcesOverviewQuery {
     pub after: Option<String>,
     #[serde(default)]
     pub limit: Option<String>,
+    #[serde(default)]
+    pub include_people: Option<String>,
+}
+
+/// The part of the query the page itself is asked with, parsed.
+#[cfg(feature = "db")]
+#[derive(Debug)]
+pub(crate) struct SourcesPageParams {
+    pub kind: Option<SourceKind>,
+    pub after: Option<SourceCursor>,
+    pub limit: i64,
 }
 
 /// One listed author of a paper source.
@@ -110,12 +129,27 @@ pub enum SourceOut {
     Agent {
         id: Uuid,
         display_name: Option<String>,
+        /// The people the agent filed the counted claims for, most claims
+        /// first. Absent unless asked for.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        people: Option<Vec<SourcePersonOut>>,
+        /// The people listed may not be all of them. Present with `people`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        people_truncated: Option<bool>,
         claim_count: i64,
     },
     Web {
         domain: String,
         claim_count: i64,
     },
+}
+
+/// One person an agent filed for.
+#[cfg(feature = "db")]
+#[derive(Debug, Serialize)]
+pub struct SourcePersonOut {
+    pub id: Uuid,
+    pub display_name: Option<String>,
 }
 
 /// Response body.
@@ -176,25 +210,9 @@ pub fn overview_read_failed(e: &epigraph_db::DbError) -> ApiError {
     }
 }
 
-/// `GET /api/v1/sources/overview`
-///
-/// The sources of the current claims the caller may read, grouped by kind,
-/// each with the caller's own claim count, one page at a time.
-///
-/// # Errors
-/// 400 for a malformed parameter; 503 when the page ran past its time bound;
-/// 500 when a read fails.
+/// `kind`, `after` and `limit` of a sources page, or the 400 naming the bad one.
 #[cfg(feature = "db")]
-pub async fn sources_overview(
-    ViewerExtractor(viewer): ViewerExtractor,
-    State(state): State<AppState>,
-    Query(q): Query<SourcesOverviewQuery>,
-) -> Result<Json<SourcesOverviewResponse>, ApiError> {
-    // Validate everything before touching the database.
-    let theme_id = match present(q.theme_id.as_deref()) {
-        None => None,
-        Some(s) => Some(Uuid::parse_str(s).map_err(|_| bad_param("theme_id", "not a UUID"))?),
-    };
+pub(crate) fn sources_page_params(q: &SourcesOverviewQuery) -> Result<SourcesPageParams, ApiError> {
     let kind = match present(q.kind.as_deref()) {
         None => None,
         Some(s) => Some(
@@ -223,35 +241,12 @@ pub async fn sources_overview(
             .map_err(|_| bad_param("limit", "not an integer"))?
             .clamp(1, SOURCES_PAGE_MAX),
     };
+    Ok(SourcesPageParams { kind, after, limit })
+}
 
-    // The caller's stamped connection: every statement of the page runs under
-    // the session GUCs migration 077's policies read.
-    let mut read = state.read_as(&viewer).await.map_err(|e| {
-        tracing::error!(
-            target: "tenancy.scoped_read",
-            error = %e,
-            handler = "sources_overview",
-            "could not acquire a viewer-stamped connection"
-        );
-        ApiError::InternalError {
-            message: "Failed to acquire a scoped connection".to_string(),
-        }
-    })?;
-
-    let page = SourceOverviewRepository::page_bounded(
-        &mut read,
-        &viewer,
-        theme_id,
-        kind,
-        after.as_ref(),
-        limit,
-        SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
-    )
-    .await
-    .map_err(|e| overview_read_failed(&e))?;
-
-    crate::routes::finish_scoped_read(read, "sources_overview").await?;
-
+/// A page as the wire carries it.
+#[cfg(feature = "db")]
+pub(crate) fn sources_response(page: SourcePage) -> SourcesOverviewResponse {
     let sources = page
         .sources
         .into_iter()
@@ -279,9 +274,23 @@ pub async fn sources_overview(
                     authors_truncated,
                     claim_count,
                 },
-                SourceDetail::Agent { id, display_name } => SourceOut::Agent {
+                SourceDetail::Agent {
                     id,
                     display_name,
+                    people,
+                } => SourceOut::Agent {
+                    id,
+                    display_name,
+                    people_truncated: people.as_ref().map(|p| p.truncated),
+                    people: people.map(|p| {
+                        p.people
+                            .into_iter()
+                            .map(|h| SourcePersonOut {
+                                id: h.agent_id,
+                                display_name: h.display_name,
+                            })
+                            .collect()
+                    }),
                     claim_count,
                 },
                 SourceDetail::Web { domain } => SourceOut::Web {
@@ -291,11 +300,73 @@ pub async fn sources_overview(
             }
         })
         .collect();
-
-    Ok(Json(SourcesOverviewResponse {
+    SourcesOverviewResponse {
         sources,
         next_cursor: page.next.map(|c| c.encode()),
-    }))
+    }
+}
+
+/// `GET /api/v1/sources/overview`
+///
+/// The sources of the current claims the caller may read, grouped by kind,
+/// each with the caller's own claim count, one page at a time.
+///
+/// # Errors
+/// 400 for a malformed parameter; 503 when the page ran past its time bound;
+/// 500 when a read fails.
+#[cfg(feature = "db")]
+pub async fn sources_overview(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    Query(q): Query<SourcesOverviewQuery>,
+) -> Result<Json<SourcesOverviewResponse>, ApiError> {
+    // Validate everything before touching the database.
+    let theme_id = match present(q.theme_id.as_deref()) {
+        None => None,
+        Some(s) => Some(Uuid::parse_str(s).map_err(|_| bad_param("theme_id", "not a UUID"))?),
+    };
+    let people = match present(q.include_people.as_deref()) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(bad_param("include_people", "expected `true` or `false`")),
+    };
+    if people && theme_id.is_none() {
+        return Err(bad_param("include_people", "needs `theme_id`"));
+    }
+    let params = sources_page_params(&q)?;
+
+    // The caller's stamped connection: every statement of the page runs under
+    // the session GUCs migration 077's policies read.
+    let mut read = state.read_as(&viewer).await.map_err(|e| {
+        tracing::error!(
+            target: "tenancy.scoped_read",
+            error = %e,
+            handler = "sources_overview",
+            "could not acquire a viewer-stamped connection"
+        );
+        ApiError::InternalError {
+            message: "Failed to acquire a scoped connection".to_string(),
+        }
+    })?;
+
+    let page = SourceOverviewRepository::page_bounded(
+        &mut read,
+        &viewer,
+        &SourceQuery {
+            scope: theme_id.map_or(SourceScope::All, SourceScope::Theme),
+            kind: params.kind,
+            after: params.after.as_ref(),
+            limit: params.limit,
+            people,
+        },
+        SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
+    )
+    .await
+    .map_err(|e| overview_read_failed(&e))?;
+
+    crate::routes::finish_scoped_read(read, "sources_overview").await?;
+
+    Ok(Json(sources_response(page)))
 }
 
 /// Sources overview (placeholder - no database)

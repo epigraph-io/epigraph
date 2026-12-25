@@ -25,6 +25,17 @@ descriptions to tighter caps (1,500 per tool and 100,000 in total on
 descriptions; where a description still leaves out part of its pre-trim
 text, the tool's section keeps that text verbatim.
 
+## The `data` of an error
+
+Every tool error carries `data` with `kind` (`forbidden`, `not_found`,
+`conflict`, `invalid`, `unavailable` or `internal`) and `code` (a refusal code,
+or null). One code is an instruction to the client: `lock_conflict`, with
+`retryable: true` beside it, says that the database stopped the call over a
+lock another change held, that nothing was changed, and that the same call can
+be sent again. Recognise it by the code, not by the words or the kind. The
+exact answers, and which tools give them, are in
+[`docs/conventions/lock-conflict-retry.md`](../conventions/lock-conflict-retry.md).
+
 ## ingest_document_inline
 
 Ingests a hierarchical `DocumentExtraction` (thesis -> sections -> paragraphs
@@ -47,10 +58,40 @@ function: `atom_bbas_backfilled` counts them, and the retry still reports
 `already_ingested: true`. No ingest repairs another agent's atom. A private or
 team ingest repairs only the agent's non-public atoms in the ingest's own
 group, never a public atom (its mass function would be public). A retracted
-mass function is never re-added. The
-repair covers atom mass functions only. An epistemic edge (`supports`,
-`contradicts`, ...) whose source atom had no belief when it was written stays
-unwired after the retry, and `claims_missing_bba` does not count it.
+mass function is never re-added.
+
+**Edge factors.** A relationship that carries belief (`supports`,
+`contradicts`, ...) moves its target's belief through a mass function of its
+own, the edge factor: a snapshot of the source's belief when it is wired. The
+factors are wired after the atoms' mass functions, each claim's incoming
+relationships before its outgoing ones, so a first ingest and a re-ingest
+store the same masses. Atoms and factors are wired after the document is
+committed, in short transactions of at most ten, so another writer of a claim
+waits for one of those, not for the whole wiring. (The walk before them is one
+transaction: a claim it labels stays locked until it commits.) When the wiring
+stops part way, what it committed stays and a re-ingest wires the rest in the
+same order.
+`edges_missing_factor` counts the relationships that still wait for a factor.
+One whose source can hold no belief (a thesis, section or paragraph that
+nothing supports) is not counted.
+
+**Which claim an atom resolves to.** A public ingest resolves an atom only to
+an existing PUBLIC claim with the same text: a current one before a retired
+one, then the one this document already asserts, then the one under the id
+derived from the text, then the oldest. When there is none it writes a public
+atom of its own. That atom's id is usually, not always, the one derived from
+the text: read it from the graph, do not compute it. When only a retired claim
+holds the text it is still used, and `converged_atoms_retired` counts it.
+
+**The document key.** `source.doi`, else a `source.uri` that names an
+identifier. A resolver link, a publisher's page with the DOI in its path
+(`https://<host>/doi/10.x/y`, `/doi/pdf/...`, `/doi/10.x/y/full`) and the bare
+DOI are one key; a link's query, fragment and trailing `/` are not part of it,
+and its `%2F` is a `/`. A supplement's page (`/doi/suppl/...`) keeps its own
+key. Every spelling of
+an arXiv paper, old-style ids (`hep-th/9901001`) included, is the key
+`10.48550/arXiv.<id>` without a version. A uri on another site is searched for
+an arXiv id only when it names arXiv.
 
 **Relationship paths.** Every `relationships[].source_path` and
 `target_path` must name a node of THIS extraction (zero-based indices, slash
@@ -436,6 +477,15 @@ used to be clamped. Re-ingesting the same
 `canonical_name` + `generation` is a no-op: it writes nothing at all, not
 even the goal embedding.
 
+**Step claim ids.** The answer carries `step_claim_ids`, the stored plan's step
+claims in plan order: entry `i` is the claim the outcome tools attach
+`step_index` `i` to. After a re-ingest they are the existing workflow's steps,
+even if the submitted text differs. The list ends before the first step you
+cannot read, as step resolution in the outcome tools does. Two steps with the
+same text are one claim. The field is absent when `matched_existing` is true:
+nothing was stored, and the matched workflow's plan is read with
+`get_workflow_plan`.
+
 **Metadata.** `source.metadata` is stored on the workflow row, except the keys
 the server owns, which are dropped without an error: the submitter, and
 `portability` / `portability_wfd1`, which only `set_workflow_portability`
@@ -530,10 +580,12 @@ their `executes` edges take one tenancy.
   lineage is refused.
 - Claims the plan reuses keep their own tenancy and are listed in the
   response's `reused_items` (`{claim_id, visibility, owner_group_id}`), on a
-  re-ingest too; `reused_items` is present only when `tenancy` is given. A
-  plan that reuses an existing claim private to a group you do not yourself
-  write is refused and writes nothing; on a re-ingest (nothing is written)
-  such a claim is listed with a null tenancy.
+  re-ingest too, where they are the steps of the stored workflow;
+  `reused_items` is present only when `tenancy` is given. A plan that reuses a
+  claim you can read but that is private to a group you do not yourself write
+  is refused and writes nothing. A step has the id derived from its text
+  usually, not always: read step ids with `get_workflow_plan`, do not compute
+  them.
 
 **Embedding.** `embed=false` (default true) embeds nothing: no claim or goal
 text is sent to the embedding provider.
@@ -871,6 +923,28 @@ undo_no_reader_loses}], revisions_left_behind}`: the last
 names saved revisions of these claims the wider audience still reads. To take a
 share back whole, pass every id in its `undo.claim_ids`.
 
+## publicize_claims
+
+**Authors, here and in `share_claims_with_team`.** Both acts take the ingest author records of what they move along (migration 476), and both list
+them, also on a dry run, as `authors: [{agent_id, outcome, why?, other_agent_id?,
+display_name?, edges_opened?, identity_link_moved?}]`:
+
+- `widened`: the new audience can now read this author record, name included.
+  `display_name` is that name.
+- `merged`: the audience's own record with the same ORCID, `other_agent_id`, took over its edges.
+  `get_agent` with the old id answers that record, to a caller who may read both.
+- `kept`: nothing changed, and `why` says what stopped it. `name_match`: the audience has a record
+  of the same name and no ORCID says they are one person, so readers outside your group see no
+  author on the claim. The other values are listed in
+  [papers-tenancy-followup.md](../tenancy/papers-tenancy-followup.md), section 8.
+
+`edges_opened` lists the edges at that record which somebody can read after the act and could not
+before: authorships, and an affiliation once everything the organization's authors are credited on
+may be read there. Every other relation keeps its readers. `identity_link_moved: true`: the merge
+moved the record's link to a person along. `other_agent_id`, the edges and the link are given only
+when you can read them, and work you cannot read never changes an outcome. Taking the act back with
+`narrow_claims` does not take a widened or merged author back.
+
 ## find_agent
 
 The mechanics behind the card fields `find_agent` describes. The description
@@ -944,7 +1018,8 @@ readers that human is named to (else its placeholder); null once retired or
 revoked; model and prompt are not on the card), linked_identities (on a
 person, shown to readers it is named to: ingest author records an admin linked
 to it, each folded into its result; get_agent still returns a record's own
-card), created_at, and counts (authored_papers: papers it authored, not
+card, except that the id of a record merged into another one answers that
+other record), created_at, and counts (authored_papers: papers it authored, not
 awaiting its countersignature; pending_authored_papers: papers an ingester
 named it on that await its countersignature, with no other authorship;
 asserted_claims: claims it filed plus those an ingest naming it as an author
@@ -1014,7 +1089,7 @@ replay timer applies it.
 
 **Reading it back.** `get_claim` on a retracted claim returns
 `is_current = false` and a `retirement` object: `kind` (`"retraction"`),
-`retired_at`, and `retired_into` (the retracting claim) only when the caller
+`retired_at`, `provenance` when recorded, and `retired_into` (the retracting claim) only when the caller
 may read that claim; a public retracted claim may point at a claim private to
 a group, and its id is not disclosed outside it. The typed record is the
 authority. The `retracted_by` edge is its traversable copy, and a later
@@ -1204,6 +1279,18 @@ write and recomputable, and truth_value is never moved by a non-owner.
 
 ## submit_ds_evidence
 
+**The replaced BBA.** `list_claim_bbas` (HTTP: `GET /api/v1/claims/:id/bbas`)
+lists the BBAs you may read on a claim and frame with the key each one holds,
+so read it before you choose a `perspective_id`. When `write_outcome` is
+`replaced`, `replaced_bba` is the BBA this call overwrote, as it was stored:
+key, masses, combination_method, evidence_type, locality_tag and the rest of
+the row `list_claim_bbas` shows. Its `mass_function_id` is the row's id, which
+now holds the new BBA. The field is omitted for any other outcome, and when
+you may not read that BBA: over HTTP your token needs `claims:read`, and you
+must be able to read every source the BBA was derived from. The masses are the
+stored ones: where the writer applied a reliability discount, it is already in
+them.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -1306,9 +1393,8 @@ USE IT when one claim restates another and only one should stay current; the
 canonical must be CURRENT (a mark onto a retired claim is refused with nothing
 written). For two claims that should BOTH stay current, link them instead
 (link_epistemic with SAME_MEANING_AS for a belief-neutral identity link, or
-link_epistemic corroborates when one should support the other's belief); for
-an operational index family (a lead list, a tracker), use plan_label_dedup /
-apply_label_dedup (docs/conventions/duplicates-and-index-hygiene.md).
+link_epistemic corroborates when one should support the other's belief). See
+docs/conventions/duplicates-and-index-hygiene.md.
 
 WHO MAY: scope claims:write, and the caller must WRITE the group that owns the
 DUPLICATE (admin or writer membership; being its author is not enough), or
@@ -1740,6 +1826,12 @@ independent source, so many submissions from ONE writer weigh as many sources;
 the cache is attributed per write and recomputable, and truth_value is never
 moved by a non-owner.
 
+**Repeated evidence.** An `evidence_data` the claim already holds is refused
+with INVALID_PARAMS, `data.error = "duplicate_evidence"`,
+`data.rule = "evidence_data_already_on_claim"`, `data.claim_id` and
+`retryable = false`; nothing is written. `report_workflow_outcome` answers the
+same for a flat workflow claim whose identical outcome is already recorded.
+
 ## consolidate_claims
 
 **Before the 2026-12-05 trim.** The served description now carries the
@@ -1788,6 +1880,13 @@ returned with already_existed=true and nothing changes.
 
 When one existing claim already says it all, use mode=identity
 (docs/conventions/duplicates-and-index-hygiene.md).
+
+**Refused sources.** For merge and abstract, a source that is not current
+answers `INVALID_REQUEST` with `data.kind="conflict"`, as does a merge of a
+source that already supersedes a claim. A merge of a sealed source answers the
+same with `data.code="SEAL01"`: a sealed claim is superseded only by an
+encrypted successor, and the merged claim is stored in plaintext. Nothing is
+written. `mode=abstract` retires no source and accepts a sealed one.
 
 ## recall
 
@@ -2022,6 +2121,18 @@ item the way the outcome reports' step_index resolution is.
 Not found when no such workflow exists or when you can see none of its
 executes edges (e.g. a plan whose items are all private to a group you are not
 in; a mixed public/private plan reads with gaps).
+
+**The same counts beside a step list.** `find_workflow` (hierarchical results)
+and `find_workflow_hierarchical` with `resolve_to_latest=true` (and its REST
+twin) list the level-2 steps the caller can read, numbered as listed. Each such
+list comes with `plan_gaps`: `hidden_count`, `plan_index_gaps` and
+`retracted_edges`, equal to this read's for the same caller. They count plan
+items at every level, so a gap may be a phase or an operation, and a removed
+step's index is a gap that `retracted_edges` explains. They give no position
+and no id. All zero does not prove the list complete, for the reason
+`digest_echo` does not: an item missing from the end of the plan, or an
+unindexed one whose edge the caller cannot see, raises no count. `plan_gaps` is
+absent where this read answers not found.
 
 **A plan with no `plan_index` at all.** When no `executes` edge the caller sees
 carries a `plan_index` (a workflow stored without them) and at least one live
@@ -2345,8 +2456,15 @@ so nothing has to be fetched to read it. `claim:<uuid>`, `evidence:<uuid>` and
 `trace:<uuid>` expand to `<EPIGRAPH_PUBLIC_BASE_URL>/r/<kind>/<uuid>`; on a
 server with no public base URL they expand to `urn:uuid:<uuid>`. The HTTP API
 answers `GET /r/<kind>/<uuid>` (authenticated) with a redirect to the record's
-read route for `claim`, `agent` and `evidence`. An `edge` or `trace` address
-is an identifier only: no route reads one by id, so it is 404.
+read route for `claim`, `agent`, `evidence`, `edge`, `paper`, `run` (an
+experiment) and `analysis`. A `trace` address is an identifier only: no route
+reads one by id, so it is 404. `?v=<content_hash>` pins a claim's address to
+one content: it keeps resolving after the claim is superseded, and its answer
+then names the successor in a `Link` header (`rel="successor-version"`); a pin
+that does not match is 404, like an unknown id. A request for `text/html` goes
+to the record's Explorer page where the server is configured with one
+(`EPIGRAPH_EXPLORER_BASE_URL`); one that accepts neither JSON nor that page,
+JSON-LD included, is 406.
 
 The chain shape is the derivation walk the `get_provenance_chain` tool served,
 with the same output. Cycles are reported in `cycles`, not raised as errors,
@@ -2480,6 +2598,28 @@ truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
 repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
 
+**`cause`** says why in one word: `correction` (the default: the old claim was
+wrong), `update` (it was right, and what it describes changed) or
+`restatement` (the same, reworded). Any other value is refused with nothing
+written. It is recorded only: the act, its edges, its cascade and every belief
+are the same whichever is given. The HTTP twin,
+`POST /api/v1/claims/{id}/supersede`, takes the same optional field.
+
+**What it records.** On the old claim: `retired_kind = 'revision'`,
+`retired_into` = the new claim, `retired_by`, `retired_at`, `retired_cause`,
+and, stamped by the database, `retired_provenance = 'live'` and
+`retired_on_behalf_of` = the operator the caller acts for by a live operator
+link, if any. On the `supersedes` edge, new claim -> old claim: `reason` as
+written, and the cause as `kind`. An edge is answered only to a reader of both
+its ends, so neither the reason nor the new claim's id reaches a reader of the
+old claim alone.
+
+**Reading it back.** `get_claim` on the old claim returns `is_current = false`
+and a `retirement` object: `kind`, `retired_at`, `retired_into` only when the
+caller may read that claim, and, when recorded, `cause` and `provenance`
+(`live`, or `backfilled` for a record typed after the act). It does not answer
+who retired the claim or for whom.
+
 **A borrow this server's agent cannot use.** A `claims:admin` caller that does
 not write the claim's group acts as this server's agent. When the database
 refuses that agent's write to the group too, the call answers
@@ -2487,6 +2627,12 @@ refuses that agent's write to the group too, the call answers
 `claim_id`, `owner_group_id` and `retryable: false`, and nothing is written.
 Supersede the claim as an agent that writes the group, or through the
 operator's audited `custodial-supersede` on the maintenance connection.
+
+**A sealed claim.** A sealed claim is superseded only by an encrypted
+successor, and this tool stores its replacement in plaintext, so it answers
+`INVALID_REQUEST` with `data.kind="conflict"` and `data.code="SEAL01"`, and
+nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
+and `consolidate_claims` with `mode=merge` answer a sealed claim the same way.
 
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`
@@ -2513,8 +2659,10 @@ was wired, and the deduplicated block when the entry matched an existing
 claim, as submit_claim documents), or {index, status: 'error', error, kind,
 code}, error_details carrying the same {index, error, kind, code} (error the
 message, kind one of forbidden, not_found, conflict, invalid, unavailable,
-internal, code the refusal code or null). An entry that repeats an earlier
-entry of the same batch, or an existing claim, is reported with deduplicated
+internal, code the refusal code or null). An entry the database stopped over a
+lock has code 'lock_conflict' and also carries retryable: true: nothing of it
+was written, and that entry alone can be sent again. An entry that repeats an
+earlier entry of the same batch, or an existing claim, is reported with deduplicated
 rather than as a new insert; its inputs_applied / inputs_discarded name only
 fields the entry supplied, so an omitted (defaulted) methodology or
 confidence appears in neither. A refused entry (an unknown methodology or

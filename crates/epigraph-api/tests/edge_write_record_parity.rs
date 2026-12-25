@@ -752,3 +752,98 @@ async fn a_refused_or_absent_provenance_row_keeps_the_write(pool: PgPool) {
     assert_eq!(record["events"][0]["actor"], json!(own));
     assert_eq!(record["provenance_log"], json!([]));
 }
+
+impl World {
+    /// `PATCH /edges/:id` setting `properties.note`, as `auth`.
+    async fn http_patch_note(&self, edge: Uuid, auth: &AuthContext) -> Result<(), String> {
+        let request = PatchEdgeRequest {
+            valid_to: None,
+            properties: Some(json!({"note": "n"})),
+        };
+        patch_edge(
+            self.viewer().await,
+            self.state(),
+            Some(Extension(auth.clone())),
+            Path(edge),
+            Json(request),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
+    }
+
+    /// The edge's `properties.note`, and its `patch` rows in `provenance_log`.
+    async fn patched(&self, edge: Uuid) -> (Option<String>, i64) {
+        sqlx::query_as(
+            "SELECT e.properties->>'note', \
+                    (SELECT count(*) FROM provenance_log p \
+                      WHERE p.record_id = e.id AND p.action = 'patch') \
+               FROM edges e WHERE e.id = $1",
+        )
+        .bind(edge)
+        .fetch_one(&self.pool)
+        .await
+        .expect("the edge")
+    }
+}
+
+/// A patch does not depend on its `provenance_log` row: one the database
+/// refuses costs neither channel the patch or its event.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_provenance_row_keeps_the_patch(pool: PgPool) {
+    let w = world(&pool).await;
+    let http = w.http_create().await;
+    let mcp = w.mcp_create(Some(&w.auth)).await;
+    // `submitted_by` references `oauth_clients`, where this client is not.
+    let mut ghost = w.auth.clone();
+    ghost.client_id = Uuid::new_v4();
+
+    w.http_patch_note(http, &ghost)
+        .await
+        .expect("PATCH /edges/:id");
+    let params = PatchEdgeParams {
+        edge_id: mcp.to_string(),
+        valid_to: None,
+        properties: Some(json!({"note": "n"})),
+    };
+    do_patch_edge(&w.mcp, &w.viewer, params, Some(&ghost))
+        .await
+        .expect("patch_edge");
+    for (edge, ends) in [(http, w.http), (mcp, w.over_mcp)] {
+        assert_eq!(w.patched(edge).await, (Some("n".to_string()), 0));
+        let record = w.record(edge, ends).await;
+        assert_eq!(types(&record), ["edge.added", "edge.updated"], "{record}");
+    }
+}
+
+/// The patch's `provenance_log` row is written on the patch's transaction: a
+/// patch whose COMMIT fails leaves no row for it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_patch_that_does_not_commit_leaves_no_provenance_row(pool: PgPool) {
+    let w = world(&pool).await;
+    let edge = w.http_create().await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'test: the commit fails'; END $$; \
+         CREATE CONSTRAINT TRIGGER test_fail_commit AFTER UPDATE ON edges \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_fail_commit();",
+    )
+    .execute(&pool)
+    .await
+    .expect("install the failing commit");
+    let failed = w
+        .http_patch_note(edge, &w.auth)
+        .await
+        .expect_err("the commit fails");
+    assert!(failed.contains("Failed to commit the patch"), "{failed}");
+    assert_eq!(w.patched(edge).await, (None, 0));
+
+    sqlx::raw_sql("DROP TRIGGER test_fail_commit ON edges")
+        .execute(&pool)
+        .await
+        .expect("drop the failing commit");
+    w.http_patch_note(edge, &w.auth)
+        .await
+        .expect("control: the same patch commits");
+    assert_eq!(w.patched(edge).await, (Some("n".to_string()), 1));
+}

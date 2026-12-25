@@ -4,12 +4,14 @@
 //! HTTP routes and MCP tools used to record the same write differently: every
 //! MCP call left a `tool.invoked` event naming its caller and an HTTP write
 //! left none, while an HTTP write appended a `provenance_log` row and an MCP
-//! write did not. Both now call this module, so an edge write leaves
+//! write did not. Both now call this module, so a covered write leaves
 //!
 //! 1. the caller's `tool.invoked` event ([`WriteRecord::record_call`]), before the
 //!    write and whatever becomes of it;
 //! 2. the domain events (`edge.added`; `edge.updated` and `edge.retired`;
-//!    `edge.deleted`), on the write's own transaction;
+//!    `edge.deleted`; a claim's `claim.created`, which `ClaimRepository`
+//!    publishes itself), on the write's own transaction. A claim patch has
+//!    none, on either front end;
 //! 3. one `provenance_log` row, on that transaction too.
 //!
 //! # Best-effort, and it shares the write's fate
@@ -20,6 +22,10 @@
 //! is migration 421's: a co-owned edge's row is admitted only to a session in
 //! BOTH of its groups.
 //!
+//! One exception: [`WriteRecord::claim_patched`] hands a refused row back,
+//! because `PATCH /api/v1/claims/:id` commits a patch and its row together or
+//! not at all. MCP `patch_claim` logs it and keeps the patch.
+//!
 //! # A write with no token leaves no `provenance_log` row
 //!
 //! `submitted_by` and `principal_id` reference `oauth_clients`, so a stdio MCP
@@ -28,14 +34,24 @@
 //!
 //! # Coverage
 //!
-//! The edge family only: create, patch and delete. The claim writers of both
-//! front ends still record as they did.
+//! - Edges: create, patch and delete.
+//! - Claim create: `POST /api/v1/claims` and `POST /api/v1/submit/packet`; MCP
+//!   `submit_claim`, `batch_submit_claims`, `memorize` and the resolution claim
+//!   of `resolve_backlog_item`.
+//! - Claim patch: `PATCH /api/v1/claims/:id`; MCP `patch_claim`.
+//!
+//! A write of labels alone (`PATCH /api/v1/claims/:id/labels`, MCP
+//! `update_labels`) leaves no `provenance_log` row on either front end. The
+//! other claim creators (conventions, the docket, resolutions, workflows,
+//! document ingest) do not use this module.
 
 use uuid::Uuid;
 
+use super::claim::PatchClaimDiff;
 use super::edge::EdgeRow;
 use super::event::EventRepository;
 use super::provenance::{ProvenanceRepository, AUTO_POLICY_AUTHORIZER_ID};
+use crate::errors::DbError;
 
 /// The token a write was made with, as `provenance_log` records it.
 ///
@@ -124,7 +140,16 @@ impl WriteRecord {
             "{}:{}:{}",
             edge.source_id, edge.relationship, edge.target_id
         );
-        append(conn, actor, edge.id, "create", hashed.as_bytes(), None).await;
+        append_or_log(
+            conn,
+            actor,
+            "edge",
+            edge.id,
+            "create",
+            blake3::hash(hashed.as_bytes()).as_bytes(),
+            None,
+        )
+        .await;
     }
 
     /// An edge this transaction patched. `edge` is the row as it now stands,
@@ -160,7 +185,16 @@ impl WriteRecord {
             "properties": requested_properties,
         });
         let hashed = serde_json::to_vec(&diff).unwrap_or_default();
-        append(conn, actor, edge.id, "patch", &hashed, Some(&diff)).await;
+        append_or_log(
+            conn,
+            actor,
+            "edge",
+            edge.id,
+            "patch",
+            blake3::hash(&hashed).as_bytes(),
+            Some(&diff),
+        )
+        .await;
     }
 
     /// An edge this transaction retracted.
@@ -176,7 +210,66 @@ impl WriteRecord {
             &serde_json::json!({ "edge_id": edge_id }),
         )
         .await;
-        append(conn, actor, edge_id, "delete", edge_id.as_bytes(), None).await;
+        append_or_log(
+            conn,
+            actor,
+            "edge",
+            edge_id,
+            "delete",
+            blake3::hash(edge_id.as_bytes()).as_bytes(),
+            None,
+        )
+        .await;
+    }
+
+    /// A claim this transaction INSERTED. Never for a dedup hit: that call
+    /// created nothing. `content_digest` is BLAKE3 of the stored content.
+    ///
+    /// The row only: `ClaimRepository` publishes `claim.created` itself, where
+    /// it inserts the claim.
+    pub async fn claim_created(
+        conn: &mut sqlx::PgConnection,
+        actor: &WriteActor<'_>,
+        claim_id: Uuid,
+        content_digest: &[u8; 32],
+    ) {
+        append_or_log(
+            conn,
+            actor,
+            "claim",
+            claim_id,
+            "create",
+            content_digest,
+            None,
+        )
+        .await;
+    }
+
+    /// A claim this transaction patched. The row's `patch_payload` lists the
+    /// fields the patch changed, each with its value before and after (`[]`
+    /// when it changed none), and its `content_hash` is that list's.
+    ///
+    /// # Errors
+    /// The refusal of the row. It is rolled back alone, so the transaction is
+    /// still good, and the caller decides whether the patch stands without it.
+    pub async fn claim_patched(
+        conn: &mut sqlx::PgConnection,
+        actor: &WriteActor<'_>,
+        claim_id: Uuid,
+        diff: &PatchClaimDiff,
+    ) -> Result<(), DbError> {
+        let payload = claim_patch_payload(diff);
+        let hashed = serde_json::to_vec(&payload).unwrap_or_default();
+        append(
+            conn,
+            actor,
+            "claim",
+            claim_id,
+            "patch",
+            blake3::hash(&hashed).as_bytes(),
+            Some(&payload),
+        )
+        .await
     }
 }
 
@@ -191,51 +284,112 @@ fn edge_payload(edge: &EdgeRow) -> serde_json::Value {
     })
 }
 
-/// Append an edge's `provenance_log` row under a SAVEPOINT, or log why not.
+fn claim_patch_payload(diff: &PatchClaimDiff) -> serde_json::Value {
+    let mut changed = Vec::new();
+    if diff.before_trace != diff.after_trace {
+        changed.push(serde_json::json!({
+            "field": "trace_id",
+            "before": diff.before_trace,
+            "after": diff.after_trace,
+        }));
+    }
+    if diff.before_props != diff.after_props {
+        changed.push(serde_json::json!({
+            "field": "properties",
+            "before": diff.before_props,
+            "after": diff.after_props,
+        }));
+    }
+    // Labels are a set: a new order alone is no change.
+    let sorted = |labels: &[String]| {
+        let mut labels = labels.to_vec();
+        labels.sort();
+        labels
+    };
+    let (before, after) = (sorted(&diff.before_labels), sorted(&diff.after_labels));
+    if before != after {
+        changed.push(serde_json::json!({
+            "field": "labels",
+            "before": before,
+            "after": after,
+        }));
+    }
+    serde_json::Value::Array(changed)
+}
+
+/// [`append`], or a log line saying why not.
+async fn append_or_log(
+    conn: &mut sqlx::PgConnection,
+    actor: &WriteActor<'_>,
+    record_type: &str,
+    record_id: Uuid,
+    action: &str,
+    content_hash: &[u8; 32],
+    patch_payload: Option<&serde_json::Value>,
+) {
+    if let Err(e) = append(
+        conn,
+        actor,
+        record_type,
+        record_id,
+        action,
+        content_hash,
+        patch_payload,
+    )
+    .await
+    {
+        tracing::warn!(record_type, %record_id, action, error = %e, "Failed to record provenance");
+    }
+}
+
+/// Append a record's `provenance_log` row under a SAVEPOINT, so that a refused
+/// row leaves the transaction good. `content_hash` is the row's, 32 bytes.
+/// Nothing to do for a write with no token.
 async fn append(
     conn: &mut sqlx::PgConnection,
     actor: &WriteActor<'_>,
-    edge_id: Uuid,
+    record_type: &str,
+    record_id: Uuid,
     action: &str,
-    hashed: &[u8],
+    content_hash: &[u8; 32],
     patch_payload: Option<&serde_json::Value>,
-) {
+) -> Result<(), DbError> {
     use sqlx::Acquire as _;
 
     let Some(credential) = actor.credential else {
-        return;
+        return Ok(());
     };
-    let mut sp = match conn.begin().await {
-        Ok(sp) => sp,
-        Err(e) => {
-            tracing::warn!(%edge_id, action, error = %e, "edge provenance: no savepoint");
-            return;
-        }
-    };
+    let mut sp = conn.begin().await?;
     let appended = ProvenanceRepository::append_conn(
         &mut sp,
-        "edge",
-        edge_id,
+        record_type,
+        record_id,
         action,
         credential.client_id,
         credential.principal_id,
         &[AUTO_POLICY_AUTHORIZER_ID],
         "auto_policy",
-        blake3::hash(hashed).as_bytes(),
+        content_hash,
         &[],
         credential.token_jti,
         credential.scopes,
         patch_payload,
     )
     .await;
-    let closed = match &appended {
-        Ok(_) => sp.commit().await,
-        Err(_) => sp.rollback().await,
-    };
-    if let Err(e) = appended {
-        tracing::warn!(%edge_id, action, error = %e, "Failed to record edge provenance");
+    match appended {
+        Ok(_) => sp.commit().await?,
+        Err(e) => {
+            if let Err(rollback) = sp.rollback().await {
+                tracing::warn!(
+                    record_type,
+                    %record_id,
+                    action,
+                    error = %rollback,
+                    "provenance: savepoint not rolled back"
+                );
+            }
+            return Err(e);
+        }
     }
-    if let Err(e) = closed {
-        tracing::warn!(%edge_id, action, error = %e, "edge provenance: savepoint not closed");
-    }
+    Ok(())
 }

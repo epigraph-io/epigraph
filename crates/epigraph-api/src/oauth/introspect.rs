@@ -6,9 +6,17 @@ use serde::{Deserialize, Serialize};
 use crate::errors::ApiError;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct IntrospectRequest {
     pub token: String,
+}
+
+impl std::fmt::Debug for IntrospectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntrospectRequest")
+            .field("token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -108,4 +116,21 @@ pub async fn introspect_endpoint(
         token_type: Some("Bearer".to_string()),
         fam: claims.fam.map(|f| f.to_string()),
     }))
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::IntrospectRequest;
+
+    #[test]
+    fn debug_leaves_out_the_introspected_token() {
+        let shown = format!(
+            "{:?}",
+            IntrospectRequest {
+                token: "marker-value".into()
+            }
+        );
+        assert!(shown.contains("IntrospectRequest"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 }

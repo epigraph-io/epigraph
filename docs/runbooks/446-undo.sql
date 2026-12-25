@@ -5,7 +5,8 @@
 -- (superuser) DSN.
 --
 -- ORDER: any order with the binary. Run it BEFORE `398-undo.sql`, whose DROP
--- COLUMN is refused (2BP01) while 446's update trigger names the columns.
+-- COLUMN is refused (2BP01) while 446's update trigger names the columns, and
+-- AFTER `489-undo.sql` when 489 is applied: 489 re-stated both functions.
 --
 -- WHAT GOES: SR02 and SR04, the clearing of the record on a reopen that
 -- leaves it, the audit row of a reopen, and the refusal to delete a claim

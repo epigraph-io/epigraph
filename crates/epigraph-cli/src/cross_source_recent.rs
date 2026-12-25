@@ -39,6 +39,7 @@
 //! a test can drive exactly what the binary runs with a mock verifier.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,8 +55,12 @@ use uuid::Uuid;
 /// The `--window` default: one day.
 pub const DEFAULT_WINDOW: &str = "1d";
 
-/// The structural marker for a status claim. Like `telemetry`, it is now one
-/// of [`STATUS_CLAIM_LABELS`]' generic entries (backlog 093a17b1); kept here
+/// The `--max-model-calls` default. A run that would need more stops there and
+/// leaves the seeds it did not finish due, so the next run goes on with them.
+pub const DEFAULT_MAX_MODEL_CALLS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
+
+/// The structural marker for a status claim. Like `telemetry`, it is one of
+/// the [`STATUS_CLAIM_LABELS`] entries (backlog 093a17b1); kept here
 /// so the drain excludes it whatever that list holds.
 pub const STATUS_MARKER_LABEL: &str = "status";
 
@@ -187,23 +192,32 @@ pub struct SweepInputs {
     pub auto_promote: bool,
     pub probe_embedder: Option<Arc<dyn EmbeddingService>>,
     /// Stamp `last_match_scan_at` on the seeds after a successful run, except
-    /// the seeds of a pair the verifier left unanswered. False
+    /// the seeds [`sweep_seeds`] names as unfinished. False
     /// only for `--count-only`, an analysis run that must not hide the seeds
     /// from the next real sweep.
     pub stamp: bool,
+    /// [`RunInputs::max_model_calls`].
+    pub max_model_calls: usize,
 }
 
 /// Run the matcher over `seeds`, then (when `inputs.stamp`) stamp them so the
-/// next sweep moves forward. A pipeline error returns before the stamp, so a
-/// failed run leaves its seeds due. So is a seed of a pair the verifier was
-/// asked about and did not answer (`RunReport::unanswered_pairs`): stamping it
-/// would drop that pair from `--recent` for good and from the default sweep
-/// for 7 days. The blockers and the pair scorer both read
-/// on `scorer`, the sweep's maintenance session (its connection and bypass
-/// viewer together).
+/// next sweep moves forward. An error returns before the stamp, so a run that
+/// failed, or in which the model gave no usable verdict at all
+/// (`NoUsableVerdict`), leaves every seed due. A stamp drops a claim from
+/// `--recent` for good and from the default sweep for 7 days, so these seeds of
+/// a run that succeeds stay due as well:
+///
+/// - a seed of a pair whose model call failed or that the run did not reach;
+/// - a seed with a pair the model declined in this run
+///   (`RunReport::given_up_pairs`) and no verdict on any other pair. The next
+///   run does not ask about that pair again and finishes the seed.
+///
+/// The blockers and the pair scorer both read on `scorer`, the sweep's
+/// maintenance session (its connection and bypass viewer together).
 ///
 /// # Errors
-/// `run_pipeline` failing, or the stamp update failing.
+/// `run_pipeline` failing (`NoUsableVerdict` included), or the stamp update
+/// failing.
 pub async fn sweep_seeds(
     pool: &PgPool,
     scorer: &mut epigraph_db::MaintenanceSession<'_>,
@@ -219,18 +233,24 @@ pub async fn sweep_seeds(
             verifier: inputs.verifier,
             auto_promote: inputs.auto_promote,
             probe_embedder: inputs.probe_embedder,
+            max_model_calls: inputs.max_model_calls,
         },
     )
     .await?;
-    let unanswered: HashSet<Uuid> = report
-        .unanswered_pairs
-        .iter()
-        .flat_map(|&(a, b)| [a, b])
-        .collect();
+    let given_up: HashSet<(Uuid, Uuid)> = report.given_up_pairs.iter().copied().collect();
+    let mut unfinished: HashSet<Uuid> = HashSet::new();
+    for &(a, b) in report.unanswered_pairs.iter().chain(&report.unasked_pairs) {
+        let settled = given_up.contains(&(a, b));
+        unfinished.extend(
+            [a, b]
+                .into_iter()
+                .filter(|claim| !(settled && report.claims_with_verdict.contains(claim))),
+        );
+    }
     let scanned: Vec<Uuid> = seeds
         .iter()
         .copied()
-        .filter(|id| !unanswered.contains(id))
+        .filter(|id| !unfinished.contains(id))
         .collect();
     if inputs.stamp && !scanned.is_empty() {
         sqlx::query("UPDATE claims SET last_match_scan_at = now() WHERE id = ANY($1)")

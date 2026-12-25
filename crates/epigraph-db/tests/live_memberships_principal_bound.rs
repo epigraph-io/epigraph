@@ -430,17 +430,24 @@ async fn the_unbound_twin_is_maintenance_only_and_every_caller_is_listed(pool: P
     assert_eq!(
         callers("%epigraph\\_live\\_memberships(%").await,
         vec![
+            // 482: the plan link definer's owner-group-writer arm, as 414's.
+            "epigraph_add_plan_claim_link(uuid,uuid,uuid,text,jsonb,uuid,timestamp with time zone,bytea,bytea,uuid,uuid,uuid,boolean)".to_string(),
             // 414 (re-bodied by 435): the plan membership definer's
             // owner-group-writer arm, read for epigraph_principal_id().
             "epigraph_add_plan_member(uuid,uuid[],jsonb[],uuid[],timestamp with time zone[],bytea[],bytea[],uuid,uuid,uuid,boolean)".to_string(),
             // 346: the principal's live admin rows.
             "epigraph_is_group_admin(uuid)".to_string(),
+            // 479: the share's own conditions, asked before it locks anything,
+            // read for epigraph_principal_id().
+            "epigraph_lock_claims_for_share(uuid[],uuid,boolean,uuid[])".to_string(),
             // 263: the caller's own groups, read for epigraph_principal_id().
             "epigraph_my_groups()".to_string(),
             // 396: the narrowing act's own-group check, read for
             // epigraph_principal_id().
             "epigraph_narrow_claims(uuid[],text,text)".to_string(),
             "epigraph_publicize_claims(uuid[],text)".to_string(),
+            // 482: the removal twin of the plan link definer above.
+            "epigraph_remove_plan_step_link(uuid,uuid,uuid,uuid,uuid)".to_string(),
             // 435: the plan-membership retirement's owner-group admin arm,
             // read for epigraph_principal_id().
             "epigraph_retire_plan_members(uuid,uuid[])".to_string(),

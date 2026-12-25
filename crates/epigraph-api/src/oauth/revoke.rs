@@ -7,19 +7,28 @@
 use axum::{
     body::Bytes,
     extract::State,
-    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
 };
 use serde::Deserialize;
 
 use crate::errors::ApiError;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RevokeRequest {
     pub token: String,
     /// "access_token" or "refresh_token". Advisory only (RFC 7009 section
     /// 2.1): the endpoint tries every token type whatever this says.
     pub token_type_hint: Option<String>,
+}
+
+impl std::fmt::Debug for RevokeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevokeRequest")
+            .field("token", &"<redacted>")
+            .field("token_type_hint", &self.token_type_hint)
+            .finish_non_exhaustive()
+    }
 }
 
 /// RFC 7009 section 2.1 sends the request as
@@ -32,11 +41,7 @@ pub struct RevokeRequest {
 /// 6749 section 5.2's `{"error":"invalid_request","error_description":..}`
 /// (400), the code a standards-following client keys on.
 fn parse_revoke_request(headers: &HeaderMap, body: &[u8]) -> Result<RevokeRequest, ApiError> {
-    let ct = headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if ct.starts_with("application/json") {
+    if crate::middleware::nul_body::is_json(headers) {
         serde_json::from_slice(body).map_err(|e| invalid_request(format!("invalid JSON: {e}")))
     } else {
         serde_urlencoded::from_bytes(body)
@@ -133,4 +138,22 @@ pub async fn revoke_endpoint(
 
     // RFC 7009: always return 200 OK regardless of whether the token existed
     Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::RevokeRequest;
+
+    #[test]
+    fn debug_leaves_out_the_revoked_token() {
+        let shown = format!(
+            "{:?}",
+            RevokeRequest {
+                token: "marker-value".into(),
+                token_type_hint: Some("refresh_token".into())
+            }
+        );
+        assert!(shown.contains("refresh_token"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 }

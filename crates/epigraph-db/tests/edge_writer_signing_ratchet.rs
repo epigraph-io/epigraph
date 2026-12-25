@@ -112,6 +112,8 @@ const CALLS: &[&str] = &[
     // twin taking the transport's key.
     "EdgeRepository::create_plan_member_by_definer_signed_conn(",
     "EdgeRepository::create_plan_members_by_definer_signed_conn(",
+    // A plan's own chain link (482): the ordinary signed twin, or its definer.
+    "EdgeRepository::create_plan_claim_link_signed_conn(",
 ];
 
 /// SQL entry points that INSERT an edge with an attestation the CALLER binds
@@ -119,7 +121,10 @@ const CALLS: &[&str] = &[
 /// one is an edge-emitting site, like a raw `INSERT INTO edges`.
 /// Matched as a CALL with bound arguments (`name($1`), so a register or
 /// a grant naming the function's signature is not a site.
-const DEFINER_EDGE_WRITERS: &[&str] = &["epigraph_add_plan_member($1"];
+const DEFINER_EDGE_WRITERS: &[&str] = &[
+    "epigraph_add_plan_member($1",
+    "epigraph_add_plan_claim_link($1",
+];
 
 /// The after-the-fact signing call: one way a [`Signed`] writer attests.
 const SIGN_CALL: &str = "sign_created_edge_conn";
@@ -384,6 +389,14 @@ const DB_REGISTER: &[DbSite] = &[
         count: 1,
         status: CallerAttested,
     },
+    // A workflow edit's link between two of a plan's own claims, attested by
+    // its caller (`edge_signature::insert_plan_claim_link_by_definer_conn`).
+    DbSite {
+        migration: "482_public_claim_links_source_owned.sql",
+        function: "epigraph_add_plan_claim_link",
+        count: 1,
+        status: CallerAttested,
+    },
 ];
 
 /// The inventory (backlog `dae795f8` step 1), measured.
@@ -400,6 +413,13 @@ const REGISTER: &[Site] = &[
     ),
     // 2 -> 1 (backlog 97ae5b9c): one signed call in the loop over the structural
     // edges, whatever the claim's visibility.
+    // A run's `tests_hypothesis` edge (backlog 4e639884).
+    site(
+        "crates/epigraph-api/src/routes/runs.rs",
+        "create_run",
+        1,
+        Signed,
+    ),
     site(
         "crates/epigraph-api/src/routes/claims.rs",
         "create_claim_core",
@@ -518,6 +538,14 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // An external import's edge, symmetric or directed (backlog 16f30831),
+    // signed with the key its caller passes.
+    site(
+        "crates/epigraph-db/src/repos/external_identity.rs",
+        "import_edge_conn",
+        2,
+        Signed,
+    ),
     site(
         "crates/epigraph-db/src/repos/claim_ingest.rs",
         "record_signed_conn",
@@ -631,6 +659,13 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // The same for a plan's own chain link (482's definer).
+    site(
+        "crates/epigraph-db/src/repos/edge_signature.rs",
+        "insert_plan_claim_link_by_definer_conn",
+        1,
+        Signed,
+    ),
     // The document ingest's writer of the edges a provenance read trusts
     // (`authored`, paper and agent `asserts`): the walks call it with their
     // `edge_signing_key()`, so their counts above are the edges they write
@@ -651,9 +686,8 @@ const REGISTER: &[Site] = &[
         Signed,
     ),
     // Was `promote_if_pending`; the body moved into its connection form in the
-    // raw-pool residual review (the pool form now acquires and delegates), so
-    // the MCP promote can write the matcher edge on its author-stamped
-    // transaction. Same INSERT, same count. Signs with the deciding
+    // raw-pool residual review, so a promote writes the matcher edge on the
+    // decider's stamped transaction (the pool form is gone since migration 482). Same INSERT, same count. Signs with the deciding
     // transport's key (the MCP server's, the API's), passed in.
     site(
         "crates/epigraph-db/src/repos/match_candidate.rs",
@@ -677,21 +711,23 @@ const REGISTER: &[Site] = &[
         "crates/epigraph-ingest-executor/src/workflow.rs",
         "execute_plan",
         // 3 + the plan's `executes` edges through migration 414's definer
-        // (an existing public row in a group the caller does not write).
-        4,
+        // (an existing public row in a group the caller does not write), and
+        // its links out of a reused claim of another group (482's definer).
+        5,
         Signed,
     ),
     site(
         "crates/epigraph-ingest-executor/src/workflow_steps.rs",
         "add_step_as",
-        7,
+        2,
         Signed,
     ),
-    // The `step_follows` bridge between a deleted step's neighbours (backlog
-    // 99f6dd92), signed with the entry point's key like add_step's edges.
+    // Every chain link of `add_step` and the `step_follows` bridge between a
+    // deleted step's neighbours (backlog 99f6dd92), signed with the entry
+    // point's key like add_step's `executes` edge.
     site(
         "crates/epigraph-ingest-executor/src/workflow_steps.rs",
-        "delete_step",
+        "write_plan_link",
         1,
         Signed,
     ),
@@ -725,7 +761,7 @@ const REGISTER: &[Site] = &[
     // with the walk's key at INSERT.
     site(
         "crates/epigraph-service/src/ingest_walk.rs",
-        "write_decomposition_edge",
+        "write_claim_link",
         1,
         Signed,
     ),

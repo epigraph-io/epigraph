@@ -921,6 +921,18 @@ fn calculate_truth_from_evidence(
 // TYPE CONVERSIONS (Database Feature)
 // =============================================================================
 
+/// The `evidence.evidence_type` a submission is stored under.
+#[cfg(feature = "db")]
+const fn stored_evidence_type(submission: &EvidenceTypeSubmission) -> &'static str {
+    match submission {
+        EvidenceTypeSubmission::Document { .. } => "document",
+        EvidenceTypeSubmission::Observation { .. } => "observation",
+        EvidenceTypeSubmission::Testimony { .. } => "testimony",
+        EvidenceTypeSubmission::Literature { .. } => "reference",
+        EvidenceTypeSubmission::Figure { .. } => "figure",
+    }
+}
+
 /// Convert evidence type submission to domain evidence type
 #[cfg(feature = "db")]
 fn convert_evidence_type(submission: &EvidenceTypeSubmission) -> EvidenceType {
@@ -1198,6 +1210,7 @@ fn author_tenancy_error(e: epigraph_db::DbError) -> ApiError {
 async fn persist_packet(
     state: &AppState,
     viewer: &epigraph_db::visibility::Viewer,
+    auth: &crate::middleware::bearer::AuthContext,
     packet: &EpistemicPacket,
     claim_id: ClaimId,
     trace_id: TraceId,
@@ -1611,13 +1624,7 @@ async fn persist_packet(
                 })?;
 
             // Determine evidence type string
-            let evidence_type_str = match &evidence_submission.evidence_type {
-                EvidenceTypeSubmission::Document { .. } => "document",
-                EvidenceTypeSubmission::Observation { .. } => "observation",
-                EvidenceTypeSubmission::Testimony { .. } => "testimony",
-                EvidenceTypeSubmission::Literature { .. } => "reference",
-                EvidenceTypeSubmission::Figure { .. } => "figure",
-            };
+            let evidence_type_str = stored_evidence_type(&evidence_submission.evidence_type);
 
             // Convert evidence type to JSONB
             let evidence_type_domain = convert_evidence_type(&evidence_submission.evidence_type);
@@ -1704,9 +1711,9 @@ async fn persist_packet(
 
     // On a duplicate, resolve the canonical ids the caller will echo and reject
     // tombstones (B3). `find_by_content_hash_and_agent` (used by
-    // `create_or_get`) has no `is_current` predicate, so a superseded /
-    // marked-duplicate row collides on `(content_hash, agent_id)` just like a
-    // live one. `get_by_id` returns the *real* `is_current`; attaching new
+    // `create_or_get`) returns a current row first, but has no `is_current`
+    // predicate: with no current row left, a superseded / marked-duplicate one
+    // collides on `(content_hash, agent_id)`. `get_by_id` returns the *real* `is_current`; attaching new
     // ingestion data to a tombstone (or returning it as if live) is forbidden.
     //
     // Invariant: structural ingestion nodes (repo/PR/commit) are never
@@ -1791,6 +1798,13 @@ async fn persist_packet(
         }
     }
 
+    // 6b. The chain-of-custody row, as `POST /api/v1/claims` leaves it: only for
+    // a claim this submit created, on its transaction, best-effort.
+    if was_created {
+        let actor = crate::middleware::provenance::write_actor(auth);
+        epigraph_db::WriteRecord::claim_created(&mut tx, &actor, claim_uuid, &content_hash).await;
+    }
+
     // 7. Commit transaction
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("submit/packet: Failed to commit transaction: {}", e),
@@ -1817,7 +1831,8 @@ async fn persist_packet(
 /// - 201 Created: Success
 pub async fn submit_packet(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
-    _scope: crate::middleware::bearer::RequireScopeWrite,
+    #[cfg_attr(not(feature = "db"), allow(unused_variables))]
+    crate::middleware::bearer::RequireScopeWrite(auth): crate::middleware::bearer::RequireScopeWrite,
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     payload: Result<Json<EpistemicPacket>, JsonRejection>,
@@ -1836,6 +1851,9 @@ pub async fn submit_packet(
             .into_response();
         }
     };
+
+    #[cfg(feature = "db")]
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "submit_packet").await;
 
     // 1. Validate the packet
     if let Err(e) = validate_packet(&packet, &state).await {
@@ -1912,6 +1930,7 @@ pub async fn submit_packet(
         match persist_packet(
             &state,
             &viewer,
+            &auth,
             &packet,
             domain_claim_id,
             domain_trace_id,
@@ -2062,7 +2081,9 @@ pub async fn submit_packet(
     //
     // When the embedding service supports multimodal (e.g., Jina v4), figure
     // evidence gets image embeddings via generate_from_image(). When multimodal
-    // is unavailable, falls back to embedding the figure caption text.
+    // is unavailable, falls back to embedding the figure caption text. Which
+    // evidence has a text to embed is `evidence_embedding_text`'s answer, which
+    // the job an unseal queues follows too.
     // This is non-blocking: failures don't affect claim submission.
     //
     // Skip on a duplicate submit (§5): the create path's evidence rows already
@@ -2074,26 +2095,26 @@ pub async fn submit_packet(
     if !was_duplicate {
         if let Some(embedding_service) = state.storing_embedding_service() {
             for (i, evidence_submission) in packet.evidence.iter().enumerate() {
-                if let EvidenceTypeSubmission::Figure { ref caption, .. } =
-                    evidence_submission.evidence_type
+                let submitted = &evidence_submission.evidence_type;
+                let caption = match submitted {
+                    EvidenceTypeSubmission::Figure { caption, .. } => caption.as_deref(),
+                    _ => None,
+                };
+                if let Some(text) =
+                    epigraph_db::evidence_embedding_text(stored_evidence_type(submitted), caption)
                 {
                     let evidence_id = evidence_ids[i];
 
-                    let embedding_result =
-                        if let Some(ref raw_content) = evidence_submission.raw_content {
-                            // Try multimodal image embedding first
-                            if let Some(multimodal) = embedding_service.as_multimodal() {
-                                multimodal.generate_from_image(raw_content).await
-                            } else {
-                                // Fall back to caption text embedding
-                                let text = caption.as_deref().unwrap_or("scientific figure");
-                                embedding_service.generate(text).await
-                            }
-                        } else {
-                            // No image data — embed caption text
-                            let text = caption.as_deref().unwrap_or("scientific figure");
-                            embedding_service.generate(text).await
-                        };
+                    let embedding_result = match (
+                        &evidence_submission.raw_content,
+                        embedding_service.as_multimodal(),
+                    ) {
+                        // The image itself, where the provider takes one.
+                        (Some(image), Some(multimodal)) => {
+                            multimodal.generate_from_image(image).await
+                        }
+                        _ => embedding_service.generate(text).await,
+                    };
 
                     match embedding_result {
                         Ok(embedding) => {

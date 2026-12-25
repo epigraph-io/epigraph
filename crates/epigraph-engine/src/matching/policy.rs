@@ -10,8 +10,9 @@ use crate::matching::scorer::MatchFeatures;
 use crate::matching::verifier::{
     map_relationship, Verdict, CONTRADICTS_RELATIONSHIP, CORROBORATES_RELATIONSHIP,
 };
-use epigraph_db::repos::match_candidate::{MatchCandidateRepo, UpsertOutcome};
+use epigraph_db::repos::match_candidate::{MatchCandidateRepo, UpsertOutcome, VERDICT_BASIS_KEY};
 use epigraph_db::EdgeRepository;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
@@ -31,6 +32,22 @@ pub enum ActOutcome {
     /// The candidate had already been decided (`decided_at` set): its status
     /// and verdict stand, and no edge was written.
     AlreadyDecided,
+}
+
+/// What a stored verdict was given on, and the model's own words for it, kept
+/// with the candidate so that a later run can act on the verdict again without
+/// asking again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerdictBasis {
+    /// Digest of the verifier ([`VerifierClient::verifier_id`]) and of the text
+    /// of both claims.
+    ///
+    /// [`VerifierClient::verifier_id`]: crate::matching::verifier::VerifierClient::verifier_id
+    pub digest: String,
+    /// [`Verdict::relationship`].
+    pub relationship: String,
+    /// [`Verdict::strength`].
+    pub strength: f32,
 }
 
 pub struct Policy {
@@ -67,6 +84,7 @@ impl Policy {
     }
 
     /// Upsert the candidate row, recording a suppressed verdict write.
+    #[allow(clippy::too_many_arguments)]
     async fn upsert_candidate(
         &self,
         conn: &mut PgConnection,
@@ -75,18 +93,23 @@ impl Policy {
         f: &MatchFeatures,
         status: &str,
         verdict: Option<&Verdict>,
+        basis: Option<&VerdictBasis>,
     ) -> anyhow::Result<UpsertOutcome> {
         // Persist the matcher-level vocabulary (`same|paraphrase|overlapping|
         // contradicts|distinct`) per spec §5, NOT the raw reranker relationship
         // string. The raw string is preserved in edge properties for debug.
         let column_verdict =
             verdict.map(|v| map_relationship(&v.relationship, v.strength).as_column_str());
+        let mut features = serde_json::to_value(f)?;
+        if let Some(basis) = basis {
+            features[VERDICT_BASIS_KEY] = serde_json::to_value(basis)?;
+        }
         let outcome = MatchCandidateRepo::upsert_conn(
             conn,
             lo,
             hi,
             f.score,
-            serde_json::to_value(f)?,
+            features,
             status,
             Some(self.run_id),
             column_verdict,
@@ -126,6 +149,22 @@ impl Policy {
         f: &MatchFeatures,
         verdict: Option<Verdict>,
     ) -> anyhow::Result<ActOutcome> {
+        self.act_on(action, a, b, f, verdict, None).await
+    }
+
+    /// [`Self::act`], keeping `basis` with the verdict.
+    ///
+    /// # Errors
+    /// Those of [`Self::act`].
+    pub async fn act_on(
+        &self,
+        action: PolicyAction,
+        a: Uuid,
+        b: Uuid,
+        f: &MatchFeatures,
+        verdict: Option<Verdict>,
+        basis: Option<&VerdictBasis>,
+    ) -> anyhow::Result<ActOutcome> {
         // Canonicalize: match_candidates has a CHECK (claim_a < claim_b).
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
 
@@ -163,7 +202,7 @@ impl Policy {
         };
         let mut tx = self.pool.begin().await?;
         let candidate = self
-            .upsert_candidate(&mut tx, lo, hi, f, status, verdict.as_ref())
+            .upsert_candidate(&mut tx, lo, hi, f, status, verdict.as_ref(), basis)
             .await?;
         if let (false, true, Some(relationship)) =
             (candidate.decided, self.auto_promote, relationship)

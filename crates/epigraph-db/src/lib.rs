@@ -65,6 +65,7 @@ pub mod label_validation;
 pub mod operator_binding;
 pub mod pool;
 pub mod refusal_codes;
+pub(crate) mod relation_types;
 pub mod repos;
 pub mod signer_admission;
 pub mod vector_literal;
@@ -86,9 +87,10 @@ pub use corroborated_act::{
     CORROBORATED_ACT_ONLY_REFUSAL, CORROBORATED_RELATIONSHIP,
 };
 pub use errors::{
-    DbError, RefusalKind, DEADLOCK_RETRY, OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED,
-    OPERATOR_SCOPE_REFUSED, PERSONAL_GROUP_NOT_OWNED, PERSONAL_MEMBERSHIP_REVOKED,
-    ROLE_HOLDER_REQUIRED,
+    is_lock_conflict, lock_conflict_refusal, names_lock_conflict, DbError, RefusalKind,
+    DEADLOCK_RETRY, LOCK_CONFLICT_DETAIL, LOCK_CONFLICT_RETRY, OPERATOR_LINK_FIX,
+    OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED, PERSONAL_GROUP_NOT_OWNED,
+    PERSONAL_MEMBERSHIP_REVOKED, ROLE_HOLDER_REQUIRED,
 };
 pub use label_validation::{
     check_label_bounds, reject_unexpanded_labels, MAX_LABELS_PER_CLAIM, MAX_LABEL_CHARS,
@@ -155,38 +157,38 @@ pub use repos::{
     DerivationEvidence, DeviationReasonSummary, DivergenceRepository, DuplicateProvenance,
     EdgeEncryptionRepository, EdgeEncryptionRow, EdgeRepository, EdgeTenancy, EmbeddingPage,
     EmbeddingSeedScope, EmbeddingSpace, EntityRepository, EntityRow, EntityTypeEntry,
-    EntityTypeRepository, EpistemicEdgePairRow, EventCursor, EventQuery, EventRepository, EventRow,
-    EvidenceAtTimeRow, EvidenceClaimLink, EvidenceDetailRow, EvidenceDirection, EvidenceEdge,
-    EvidenceEdgeRow, EvidenceEncryptionRepository, EvidenceEncryptionRow, EvidenceListFilter,
-    EvidenceListRow, EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, EvolveStepResult,
-    ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
-    FactorRepository, FigureClaimSearchResult, FlatPage, FlatRanking, FlatWorkflowClaim,
-    FrameClaimBeliefHit, FrameRepository, GapChallengeRow, GraphExpansionHit, GraphViewRepository,
-    GroundedNeighbor, GroupKeyEpochRepository, GroupMembershipRepository, GroupRepository,
-    GroupRow, HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
+    EntityTypeRepository, EpistemicEdgePairRow, EventAfter, EventCursor, EventLogCursor, EventPage,
+    EventQuery, EventRepository, EventRow, EvidenceAtTimeRow, EvidenceClaimLink, EvidenceDetailRow,
+    EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceEncryptionRepository,
+    EvidenceEncryptionRow, EvidenceListFilter, EvidenceListRow, EvidenceRepository,
+    EvidenceSearchResult, EvidenceTenancy, EvidenceToEmbed, EvolveStepResult, ExperimentRepository,
+    ExperimentResultRepository, ExperimentResultRow, ExperimentRow, FactorRepository,
+    FigureClaimSearchResult, FlatPage, FlatRanking, FlatWorkflowClaim, FrameClaimBeliefHit,
+    FrameRepository, GapChallengeRow, GraphExpansionHit, GraphViewRepository, GroundedNeighbor,
+    GroupKeyEpochRepository, GroupMembershipRepository, GroupRepository, GroupRow,
+    HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
     HierarchicalWorkflowRow, HybridCandidates, HybridHit, HybridPage, IncidentEdgeTenancy,
-    IndexCounts, InstanceAdminRepository, InstanceAdminRow, KeyEpochRow, LabelFamilyRow,
-    LabelQuery, LearningEventRepository, LearningEventRow, LevelAndSourceType, LineageHead,
-    LineageRepository, MarkedDuplicateRow, MarkedDuplicates, MassFunctionRepository,
-    MatchCandidateRepo, MatchCandidateRow, MembershipRow, MentionRow, MethodCapability,
-    MethodEvidenceStrength, MethodFailureModes, MethodForCapability, MethodRecord,
-    MethodRepository, MethodSearchResult, MethodSourcePaper, MethodUsageExample, MissingClaim,
-    MovedBba, NearestClaimHit, NeighbourhoodThemeCoverage, NewAnalysis,
-    NewHierarchicalOutcomeReport, NewRecallEvent, NonceConsumption, OAuthClientRepository,
-    OAuthClientRow, OperatorLink, OperatorLinkOutcome, OwnRecallFilter, PaperRepository, PaperRow,
-    PatchClaimDiff, PatchClaimInput, PerspectiveRepository, ProfileVisibility,
-    ProfileVisibilitySet, PromotionStanding, ProvenanceChain, ProvenanceChainRepository,
-    ProvenanceEdge, ProvenanceLogRow, ProvenanceNode, ProvenanceRepository,
-    ReasoningTraceRepository, RecallEventRepository, RecallEventRow, RefreshCheck,
-    RefreshRevokeReason, RefreshRotateOutcome, RefreshTokenRepository, RefreshTokenRow,
-    RegisteredSpace, ReporterStanding, ResolutionPlan, ResolutionRepository, ResolutionSubject,
-    ResolutionView, ResolvedStep, RetiredLinkOutcome, Retraction, RevokeOutcome,
+    IndexCounts, InstanceAdminRepository, InstanceAdminRow, KeyEpochRow, LabelQuery,
+    LearningEventRepository, LearningEventRow, LevelAndSourceType, LineageHead, LineageRepository,
+    MarkedDuplicateRow, MarkedDuplicates, MassFunctionRepository, MatchCandidateRepo,
+    MatchCandidateRow, MembershipRow, MentionRow, MethodCapability, MethodEvidenceStrength,
+    MethodFailureModes, MethodForCapability, MethodRecord, MethodRepository, MethodSearchResult,
+    MethodSourcePaper, MethodUsageExample, MissingClaim, MovedBba, NearestClaimHit,
+    NeighbourhoodThemeCoverage, NewAnalysis, NewHierarchicalOutcomeReport, NewRecallEvent,
+    NonceConsumption, OAuthClientRepository, OAuthClientRow, OperatorLink, OperatorLinkOutcome,
+    OwnRecallFilter, PaperRepository, PaperRow, PatchClaimDiff, PatchClaimInput,
+    PerspectiveRepository, ProfileVisibility, ProfileVisibilitySet, PromotionStanding,
+    ProvenanceChain, ProvenanceChainRepository, ProvenanceEdge, ProvenanceLogRow, ProvenanceNode,
+    ProvenanceRepository, ReasoningTraceRepository, RecallEventRepository, RecallEventRow,
+    RefreshCheck, RefreshRevokeReason, RefreshRotateOutcome, RefreshTokenRepository,
+    RefreshTokenRow, RegisteredSpace, ReporterStanding, ResolutionPlan, ResolutionRepository,
+    ResolutionSubject, ResolutionView, ResolvedStep, RetiredLinkOutcome, Retraction, RevokeOutcome,
     RevokedAccessTokenRepository, RoleAgentRunGate, RotateOutcome, ScopedBeliefRepository,
     ScoredHierarchicalWorkflowRow, SecurityEventRepository, SecurityEventRow, SemanticFlatPage,
-    SemanticSelectedClaim, SheafRepository, SortDirection, SupersedeActor, SupersedeEdgeMigration,
-    SupersedeTool, SweepCandidate, TeamAuthority, TeamAuthorityOutcome, TenancyPrecondition,
-    ThemeMemberRow, ThemeSummaryRow, TraceProvenanceStep, TripleRepository, TripleRow,
-    UnmarkedDuplicate, WebhookSubscriptionRepository, WebhookSubscriptionRow,
+    SemanticSelectedClaim, SheafRepository, SortDirection, SupersedeActor, SupersedeCause,
+    SupersedeEdgeMigration, SupersedeTool, SweepCandidate, TeamAuthority, TeamAuthorityOutcome,
+    TenancyPrecondition, ThemeMemberRow, ThemeSummaryRow, TraceProvenanceStep, TripleRepository,
+    TripleRow, UnmarkedDuplicate, WebhookSubscriptionRepository, WebhookSubscriptionRow,
     WorkflowExecutionRepository, WorkflowExecutionRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
     WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository, WorkflowRunRepository,
     WorkflowRunRow, DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING,
@@ -194,6 +196,7 @@ pub use repos::{
     NOT_EMBED_OPTED_OUT_PLAN_CLAIM, PRUNABLE_EVENT_TYPES, RESERVED_EDGE_PROPERTIES,
     RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
     SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
+    TEXT_LOCK_HOLDER,
 };
 pub use repos::{
     create_ingest_author_edge_if_absent_conn, AuthorRecord, IngestAuthorRepository,
@@ -210,9 +213,10 @@ pub use repos::{
     INGEST_WRITTEN_KEY_RESERVED, INGEST_WRITTEN_PROPERTY, INGEST_WRITTEN_SETTING,
     INGEST_WRITTEN_SHAPES, OPERATED_BY_REFUSAL, OPERATED_BY_RELATIONSHIP,
 };
+pub use repos::{evidence_embedding_text, EMBEDDED_EVIDENCE_TYPE};
 pub use repos::{
-    preview_refusal, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo, PrivateReason,
-    ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
+    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
+    PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
 };
 pub use repos::{
     record_standing_refusal, AssertedCredential, CeremonyTicket, Confirmation, ElevationCeremony,
@@ -231,6 +235,10 @@ pub use repos::{
 pub use repos::{ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND};
 pub use repos::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use repos::{CountersignDecision, CountersignRepository, CountersignedRow};
+pub use repos::{
+    CreatedRun, NewRun, RevisedRun, RunFields, RunRecording, RunRepository, RunRevision, RunRow,
+    RUN_KINDS,
+};
 pub use repos::{
     DelegationLive, RunTokens, SignerAgentType, KEY_KIND_SEED_DERIVED, RUN_TOKENS_ENV,
 };
@@ -255,8 +263,9 @@ pub use repos::AtlasMapRepository;
 pub use repos::AtlasServeRepository;
 pub use repos::{id_prefix_bounds, ID_PREFIX_CONTENT_CHARS, MIN_ID_PREFIX_HEX};
 pub use repos::{
-    ClaimImport, ExternalIdMatch, ExternalIdentityRepository, ExternalImport, ExternalRef,
-    IdPrefixKind, IdPrefixRepository,
+    ClaimImport, EdgeImport, ExternalEdgeImport, ExternalIdMatch, ExternalIdentityRepository,
+    ExternalImport, ExternalPaperImport, ExternalRef, IdPrefixKind, IdPrefixRepository,
+    PaperImport, IMPORTABLE_EDGE_RELATIONSHIPS,
 };
 // The Atlas leaf node sets (Atlas W3).
 pub use repos::AtlasLeafRepository;
@@ -269,8 +278,9 @@ pub use repos::AtlasNamingRepository;
 // The sources overview (`GET /api/v1/sources/overview`).
 pub use repos::{
     SourceAuthor, SourceCursor, SourceDetail, SourceEntry, SourceKind, SourceOverviewRepository,
-    SourcePage, SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX,
-    SOURCE_AUTHORS_MAX,
+    SourcePage, SourcePeople, SourcePerson, SourceQuery, SourceScope,
+    SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX, SOURCE_AUTHORS_MAX,
+    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX,
 };
 // The ego/placement reads the Explorer's claim page and graph canvas call.
 pub use repos::{
@@ -295,7 +305,7 @@ pub use repos::context::ContextRow;
 pub use repos::divergence::DivergenceRow;
 pub use repos::edge::{
     AttributedClaimRow, AuthoredWriteTelemetry, BbaCleanup, ClaimDependentRow, ClaimLinkRow,
-    EdgeEnd, EdgeRefusal, EdgeRow, EdgeWithdrawal, IncidentEdges, SourcedEdgeBba,
+    EdgeEnd, EdgeRefusal, EdgeRow, EdgeWithdrawal, IncidentEdges, PageLinkScope, SourcedEdgeBba,
     SymmetricEdgeUpsert, WithdrawnEdgeBbas, EDGE_MOVES_BELIEF_SQL, EDGE_RETRACT_DEFERRAL_REASON,
     EPISTEMIC_RELATIONSHIPS, MOVES_BELIEF_PROPERTY, PAIR_UNIQUE_RELATIONSHIPS,
     SHIFTED_TO_PAIR_INDEX, SHIFTED_TO_PAIR_REFUSAL,
@@ -316,7 +326,7 @@ pub use repos::mass_function::{
 // `ownership` table on this line. The export came in from main, which still
 // carries the module, and is dropped rather than resurrected.
 pub use repos::perspective::PerspectiveRow;
-pub use repos::scoped_belief::{CommunityFoldsCleared, ScopedBeliefRow};
+pub use repos::scoped_belief::ScopedBeliefRow;
 
 // Re-export the agent epistemic-profile reads
 pub use repos::agent_profile::{AgentClaimProfileRow, AgentProfileRepository, EvidenceTypeCount};

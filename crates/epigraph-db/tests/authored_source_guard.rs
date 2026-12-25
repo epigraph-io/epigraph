@@ -1208,10 +1208,16 @@ const MIGRATION_432: &str =
     include_str!("../../../migrations/432_supersede_act_source_is_the_retirer.sql");
 const UNDO_432: &str = include_str!("../../../docs/runbooks/432-undo.sql");
 const UNDO_440: &str = include_str!("../../../docs/runbooks/440-undo.sql");
+const UNDO_489: &str = include_str!("../../../docs/runbooks/489-undo.sql");
 
 /// Take the migrated head back below 440, which re-bodied the guard over
-/// 432's: 440's undo runs before 432's.
+/// 432's: 440's undo runs before 432's, and 489's, which re-stated another of
+/// 440's three bodies, before 440's.
 async fn undo_440(pool: &PgPool) {
+    sqlx::raw_sql(UNDO_489)
+        .execute(pool)
+        .await
+        .expect("489's undo");
     sqlx::raw_sql(UNDO_440)
         .execute(pool)
         .await
@@ -1281,15 +1287,17 @@ async fn the_432_undo_restores_391s_body_and_is_idempotent(pool: PgPool) {
     assert_aut02(&forged, "PREMISE: the head refuses the third agent's edge");
     undo_440(&pool).await;
     // The current binary's supersede act calls 440's reader, which its undo
-    // drops (the binary goes back first in a real rollback). This stands in
-    // for it: nobody borrows in this test.
+    // drops, and names the cause 489's undo drops (the binary goes back first
+    // in a real rollback). These stand in for both: nobody borrows in this
+    // test, and it reads no cause.
     sqlx::raw_sql(
         "CREATE FUNCTION public.epigraph_admin_borrow_caller(p_claim uuid) RETURNS uuid \
-         LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$",
+         LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$; \
+         ALTER TABLE public.claims ADD COLUMN retired_cause text",
     )
     .execute(&pool)
     .await
-    .expect("stand in for 440's reader");
+    .expect("stand in for 440's reader and 489's column");
     let (forged, _) = third_agent_act_edge(&pool, "undo440").await;
     assert_aut02(&forged, "PREMISE: 432's own body refuses it");
 

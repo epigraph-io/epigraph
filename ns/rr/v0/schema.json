@@ -1,0 +1,556 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://w3id.org/epigraph/ns/rr/v0/schema.json",
+  "title": "EpiGraph research record, v0",
+  "description": "One research record in its compact JSON-LD form (context.jsonld). A property is a column of the table `x-epigraph-table` names, under the column's name, or an edge relation; a NULL column is an absent property.",
+  "type": "object",
+  "required": [
+    "@type"
+  ],
+  "oneOf": [
+    {
+      "allOf": [
+        {
+          "properties": {
+            "@type": {
+              "const": "Claim"
+            }
+          }
+        },
+        {
+          "$ref": "#/$defs/Claim"
+        }
+      ]
+    },
+    {
+      "$ref": "#/$defs/Request"
+    },
+    {
+      "$ref": "#/$defs/Run"
+    },
+    {
+      "$ref": "#/$defs/Protocol"
+    },
+    {
+      "$ref": "#/$defs/Artifact"
+    },
+    {
+      "$ref": "#/$defs/Source"
+    },
+    {
+      "$ref": "#/$defs/Instrument"
+    }
+  ],
+  "x-epigraph-relations": {
+    "$comment": "The entity types each relation may start and end at, from the relation registry; null is any type. JSON Schema cannot check them, shapes.ttl does.",
+    "associated_with": {
+      "from": [
+        "activity",
+        "experiment"
+      ],
+      "to": [
+        "agent"
+      ]
+    },
+    "based_on": {
+      "from": [
+        "source_artifact"
+      ],
+      "to": [
+        "source_artifact"
+      ]
+    },
+    "contradicts": {
+      "from": null,
+      "to": null
+    },
+    "corroborates": {
+      "from": null,
+      "to": null
+    },
+    "elaborates": {
+      "from": null,
+      "to": null
+    },
+    "generalizes": {
+      "from": null,
+      "to": null
+    },
+    "generated": {
+      "from": [
+        "activity",
+        "agent",
+        "claim",
+        "experiment",
+        "span"
+      ],
+      "to": null
+    },
+    "refutes": {
+      "from": null,
+      "to": null
+    },
+    "specializes": {
+      "from": null,
+      "to": null
+    },
+    "supports": {
+      "from": null,
+      "to": null
+    },
+    "tests_hypothesis": {
+      "from": [
+        "experiment"
+      ],
+      "to": [
+        "claim"
+      ]
+    },
+    "used": {
+      "from": [
+        "activity",
+        "experiment"
+      ],
+      "to": [
+        "agent",
+        "source_artifact"
+      ]
+    }
+  },
+  "$defs": {
+    "Claim": {
+      "$comment": "A noun claim, the only kind that carries belief.",
+      "x-epigraph-entity-type": "claim",
+      "x-epigraph-table": "claims",
+      "type": "object",
+      "required": [
+        "@id",
+        "@type",
+        "content",
+        "content_hash",
+        "truth_value",
+        "agent_id",
+        "labels",
+        "is_current",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "@context": {
+          "$ref": "#/$defs/context"
+        },
+        "@id": {
+          "$ref": "#/$defs/reference"
+        },
+        "@type": {
+          "anyOf": [
+            {
+              "const": "Claim"
+            },
+            {
+              "$ref": "#/$defs/requestTypes"
+            }
+          ]
+        },
+        "content": {
+          "type": "string",
+          "pattern": "[^ ]"
+        },
+        "content_hash": {
+          "$ref": "#/$defs/digest"
+        },
+        "truth_value": {
+          "$ref": "#/$defs/probability"
+        },
+        "belief": {
+          "$ref": "#/$defs/probability"
+        },
+        "plausibility": {
+          "$ref": "#/$defs/probability"
+        },
+        "pignistic_prob": {
+          "type": "number"
+        },
+        "agent_id": {
+          "$ref": "#/$defs/reference"
+        },
+        "labels": {
+          "$ref": "#/$defs/labels"
+        },
+        "supersedes": {
+          "$ref": "#/$defs/reference"
+        },
+        "is_current": {
+          "type": "boolean"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "contradicts": {
+          "$ref": "#/$defs/references"
+        },
+        "corroborates": {
+          "$ref": "#/$defs/references"
+        },
+        "elaborates": {
+          "$ref": "#/$defs/references"
+        },
+        "generalizes": {
+          "$ref": "#/$defs/references"
+        },
+        "refutes": {
+          "$ref": "#/$defs/references"
+        },
+        "specializes": {
+          "$ref": "#/$defs/references"
+        },
+        "supports": {
+          "$ref": "#/$defs/references"
+        }
+      }
+    },
+    "Request": {
+      "$comment": "A research request: a claim labelled `request`, typed as both. It has no fields of its own in v0.",
+      "x-epigraph-entity-type": "claim",
+      "x-epigraph-table": "claims",
+      "allOf": [
+        {
+          "$ref": "#/$defs/Claim"
+        }
+      ],
+      "properties": {
+        "@type": {
+          "$ref": "#/$defs/requestTypes"
+        },
+        "labels": {
+          "contains": {
+            "const": "request"
+          }
+        }
+      }
+    },
+    "Run": {
+      "$comment": "An executed activity.",
+      "x-epigraph-entity-type": "experiment",
+      "x-epigraph-table": "experiments",
+      "allOf": [
+        {
+          "$ref": "#/$defs/carriesNoBelief"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "@id",
+        "@type",
+        "created_by",
+        "status",
+        "created_at"
+      ],
+      "properties": {
+        "@context": {
+          "$ref": "#/$defs/context"
+        },
+        "@id": {
+          "$ref": "#/$defs/reference"
+        },
+        "@type": {
+          "const": "Run"
+        },
+        "hypothesis_id": {
+          "$ref": "#/$defs/reference"
+        },
+        "created_by": {
+          "$ref": "#/$defs/reference"
+        },
+        "status": {
+          "enum": [
+            "designed",
+            "running",
+            "collecting",
+            "analyzing",
+            "complete",
+            "failed"
+          ]
+        },
+        "started_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "completed_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "associated_with": {
+          "$ref": "#/$defs/references"
+        },
+        "generated": {
+          "$ref": "#/$defs/references"
+        },
+        "tests_hypothesis": {
+          "$ref": "#/$defs/references"
+        },
+        "used": {
+          "$ref": "#/$defs/references"
+        }
+      }
+    },
+    "Protocol": {
+      "$comment": "One generation of a workflow.",
+      "x-epigraph-entity-type": "workflow",
+      "x-epigraph-table": "workflows",
+      "allOf": [
+        {
+          "$ref": "#/$defs/carriesNoBelief"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "@id",
+        "@type",
+        "canonical_name",
+        "generation",
+        "goal",
+        "created_at"
+      ],
+      "properties": {
+        "@context": {
+          "$ref": "#/$defs/context"
+        },
+        "@id": {
+          "$ref": "#/$defs/reference"
+        },
+        "@type": {
+          "const": "Protocol"
+        },
+        "canonical_name": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "integer"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "parent_id": {
+          "$ref": "#/$defs/reference"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "retired_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "Artifact": {
+      "$comment": "The identity of a data artifact, never its bytes.",
+      "x-epigraph-entity-type": "source_artifact",
+      "x-epigraph-table": "source_artifacts",
+      "allOf": [
+        {
+          "$ref": "#/$defs/carriesNoBelief"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "@id",
+        "@type",
+        "name",
+        "artifact_type",
+        "agent_id",
+        "created_at"
+      ],
+      "properties": {
+        "@context": {
+          "$ref": "#/$defs/context"
+        },
+        "@id": {
+          "$ref": "#/$defs/reference"
+        },
+        "@type": {
+          "const": "Artifact"
+        },
+        "name": {
+          "type": "string"
+        },
+        "artifact_type": {
+          "type": "string"
+        },
+        "source_url": {
+          "type": "string"
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{2})*$"
+        },
+        "agent_id": {
+          "$ref": "#/$defs/reference"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "based_on": {
+          "$ref": "#/$defs/references"
+        }
+      }
+    },
+    "Source": {
+      "$comment": "A published or ingested source document. `doi` holds the document key, which is not always a DOI.",
+      "x-epigraph-entity-type": "paper",
+      "x-epigraph-table": "papers",
+      "allOf": [
+        {
+          "$ref": "#/$defs/carriesNoBelief"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "@id",
+        "@type",
+        "doi"
+      ],
+      "properties": {
+        "@context": {
+          "$ref": "#/$defs/context"
+        },
+        "@id": {
+          "$ref": "#/$defs/reference"
+        },
+        "@type": {
+          "const": "Source"
+        },
+        "doi": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "journal": {
+          "type": "string"
+        },
+        "licence": {
+          "type": "string",
+          "pattern": "^[^ ]([\\s\\S]*[^ ])?$"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "Instrument": {
+      "$comment": "An agent labelled `instrument`.",
+      "x-epigraph-entity-type": "agent",
+      "x-epigraph-table": "agents",
+      "allOf": [
+        {
+          "$ref": "#/$defs/carriesNoBelief"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "@id",
+        "@type",
+        "labels",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "@context": {
+          "$ref": "#/$defs/context"
+        },
+        "@id": {
+          "$ref": "#/$defs/reference"
+        },
+        "@type": {
+          "const": "Instrument"
+        },
+        "display_name": {
+          "type": "string",
+          "pattern": "[^ ]"
+        },
+        "labels": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/labels"
+            }
+          ],
+          "contains": {
+            "const": "instrument"
+          }
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "context": {
+      "type": [
+        "string",
+        "object",
+        "array"
+      ]
+    },
+    "requestTypes": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "Claim",
+          "Request"
+        ]
+      },
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true
+    },
+    "reference": {
+      "$comment": "An absolute or compact IRI of a record.",
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:[^\\s<>\"{}|\\\\^`]+$"
+    },
+    "references": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/reference"
+      },
+      "uniqueItems": true
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "digest": {
+      "$comment": "32 bytes, lowercase hex.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "$comment": "RFC 3339 with an offset.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "probability": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "carriesNoBelief": {
+      "$comment": "Only claims carry belief.",
+      "properties": {
+        "truth_value": false,
+        "belief": false,
+        "plausibility": false,
+        "pignistic_prob": false
+      }
+    }
+  }
+}

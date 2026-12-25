@@ -88,6 +88,11 @@ Following the convention (`after`, `next_cursor`):
 - `routes/recall_events.rs::list_own_recall_events` (`GET /api/v1/recall-events`).
   This is the first endpoint on `Page<T>`. Its `limit` defaults to 20 and is
   clamped to `[1, 200]`.
+- `routes/mcp_twins.rs::list_claim_bbas` (`GET /api/v1/claims/:id/bbas`), the
+  twin of MCP `list_claim_bbas`, which takes the same `after` and `limit`. It
+  reads in ASCENDING `(created_at, id)` order, the order the belief fold lists
+  its rows in, and its `limit` defaults to its maximum, 100: a caller looking
+  for a free key needs every row.
 - `routes/claims_query.rs::list_claims_query` (`GET /api/v1/claims`).
 - `routes/graph.rs::themes_overview`, `routes/guest.rs::themes_overview`.
 - `routes/sources.rs::sources_overview`.
@@ -101,8 +106,9 @@ Following the convention (`after`, `next_cursor`):
 Different by design (see [The cursor](#the-cursor)):
 
 - `routes/search.rs::semantic_search`: `cursor`, signed.
-- `routes/privatization.rs::get_plan_items`: `cursor`, a position.
-  `seal_manifest` and `unseal_manifest` use `cursor`, a claim-id keyset.
+- `routes/privatization.rs`: every list here takes `cursor`, not `after`.
+  `list_plans` pages by the default keyset position. `get_plan_items` pages by
+  a position. `seal_manifest` and `unseal_manifest` use a claim-id keyset.
 
 ## Legacy
 
@@ -110,16 +116,24 @@ These page by `limit` + `offset`. They keep working, and none of them is a
 model for new code:
 
 - `routes/crud.rs::list_evidence` (`GET /api/v1/evidence`).
-- `routes/events.rs::list_events`: `offset` beside its `since` + `after_id`
-  keyset, which is the correct way to poll that endpoint. The response's
-  `next_cursor` is that keyset at the last event served, and MCP
-  `list_events` takes and returns the same cursor. That `next_cursor`
-  differs from the convention's in type and termination: it is an object,
-  `{since, after_id}`, not an opaque string, and under `since` it is never
-  `null` (an empty page returns the request's own cursor, since a poller
-  keeps polling a live feed). Without `since` it is `null`. A client drains it
-  until a page comes back shorter than `limit`, not until `next_cursor` is
-  `null`.
+- `routes/events.rs::list_events`, a live feed, takes three positions:
+  - `after`, the way to poll it. `next_cursor` is an opaque string, as in the
+    convention, with these differences: the first `after` is the word `start`
+    or `now` (without `after` the endpoint serves its newest events);
+    `next_cursor` is never `null`, and `caught_up` says when to wait: while it
+    is `false`, page again at once, even after a short or empty page (each page
+    examines a bounded number of events). `limit` is 100, max 1000. An event
+    hidden from the caller when the cursor passes it, and a database restore,
+    both call for a new pass from `start`: see the `after` rules in
+    [`docs/deploy.md`](../deploy.md).
+  - `since` + `after_id`, an older keyset. Its `next_cursor` is an object,
+    `{since, after_id}`, at the last event served (an empty page returns the
+    request's own cursor), and never `null`. A client drains it until a page
+    comes back shorter than `limit`. It can miss an event that commits late.
+  - `offset`, which `after` refuses.
+
+  Without `after` or `since`, `next_cursor` is `null`. MCP `list_events` takes
+  and returns the same two cursors.
 - `routes/claims.rs::list_by_labels`: `offset`, kept for compatibility. Prefer
   `after`; the two cannot be combined.
 - `routes/claims_query.rs::list_claims_query`: `offset`, beside `after`.

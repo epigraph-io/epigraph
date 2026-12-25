@@ -178,6 +178,7 @@ async fn supersede_via_http(
             content: format!("a correction of {old}"),
             truth_value: 0.6,
             reason: "retired-edges http".to_string(),
+            cause: None,
         }),
     )
     .await

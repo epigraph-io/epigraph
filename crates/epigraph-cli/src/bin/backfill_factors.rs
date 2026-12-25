@@ -145,7 +145,7 @@ struct Cli {
     max_passes: Option<usize>,
     /// rewire-edges, targeted: a target moved when bel or pl changed by more
     /// (default 1e-9).
-    #[arg(long)]
+    #[arg(long, value_parser = epigraph_cli::float_args::non_negative)]
     epsilon: Option<f64>,
     /// rewire-edges, targeted: leave a row alone when a fresh wire equals it.
     /// The default; accepted as its explicit spelling.

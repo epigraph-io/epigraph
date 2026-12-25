@@ -27,9 +27,9 @@ mod fixture;
 use epigraph_core::{AgentId, Claim, TenancyDecl, TruthValue};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    id_prefix_bounds, ClaimImport, DbError, ExternalIdentityRepository, ExternalImport,
-    ExternalRef, IdPrefixKind, IdPrefixRepository, ScopedPool, SessionGucMode, SupersedeActor,
-    SupersedeTool,
+    id_prefix_bounds, ClaimImport, ClaimRepository, DbError, ExternalIdentityRepository,
+    ExternalImport, ExternalRef, IdPrefixKind, IdPrefixRepository, ScopedPool, SessionGucMode,
+    SupersedeActor, SupersedeTool,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -123,7 +123,7 @@ async fn the_crosswalk_follows_properties_external_for_every_kind(pool: PgPool) 
             (
                 "claim".into(),
                 "doi".into(),
-                "10.1000/A1".into(),
+                "10.1000/a1".into(),
                 Some("2".into()),
                 group,
                 true
@@ -137,7 +137,8 @@ async fn the_crosswalk_follows_properties_external_for_every_kind(pool: PgPool) 
                 true
             ),
         ],
-        "the scheme is lower-cased, the id and version trimmed, a repeated entry kept once"
+        "the scheme and a DOI are lower-cased (493), the id and version trimmed, a repeated \
+         entry kept once"
     );
 
     // A rewrite replaces the record's rows; removing the key removes them.
@@ -387,7 +388,33 @@ async fn a_hidden_record_resolves_exactly_like_an_unknown_one(pool: PgPool) {
     );
 
     // Prefix resolution, generalised: the same rule for each kind.
-    for (kind, record) in [(IdPrefixKind::Edge, edge), (IdPrefixKind::Paper, paper)] {
+    let evidence = fixture::seed_evidence(&pool, claim, "document").await;
+    let run: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'cool, then scan') RETURNING id",
+    )
+    .bind(claim)
+    .bind(member)
+    .fetch_one(&pool)
+    .await
+    .expect("run");
+    let analysis: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, agent_id, owner_group_id, \
+         visibility) VALUES ('statistical', 'a t-test', $1, $2, 'group') RETURNING id",
+    )
+    .bind(member)
+    .bind(group)
+    .fetch_one(&pool)
+    .await
+    .expect("analysis");
+    for (kind, record) in [
+        (IdPrefixKind::Claim, claim),
+        (IdPrefixKind::Edge, edge),
+        (IdPrefixKind::Paper, paper),
+        (IdPrefixKind::Evidence, evidence),
+        (IdPrefixKind::Run, run),
+        (IdPrefixKind::Analysis, analysis),
+    ] {
         let (lo, hi) = id_prefix_bounds(&record.to_string()).expect("full id");
         let mut conn = pool.acquire().await.expect("conn");
         let seen = IdPrefixRepository::matches(&mut *conn, &member_v, kind, lo, hi, 5)
@@ -515,6 +542,16 @@ async fn try_import_as(
     doi: &ExternalRef,
     content: &str,
 ) -> Result<ExternalImport, DbError> {
+    try_import_with(pool, agent, TenancyDecl::group(group), doi, content).await
+}
+
+async fn try_import_with(
+    pool: &PgPool,
+    agent: Uuid,
+    decl: TenancyDecl,
+    doi: &ExternalRef,
+    content: &str,
+) -> Result<ExternalImport, DbError> {
     let claim = Claim::new(
         content.to_string(),
         AgentId::from_uuid(agent),
@@ -530,7 +567,7 @@ async fn try_import_as(
         ClaimImport {
             external: doi,
             claim: &claim,
-            decl: TenancyDecl::group(group),
+            decl,
             signer_id: None,
             actor: SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
             reason: "re-import with changed content",
@@ -698,6 +735,42 @@ async fn a_re_import_by_another_writer_is_credited_to_the_importer(pool: PgPool)
     assert_eq!(act_sources, vec![b], "the act edge names the importer");
 }
 
+/// A public import whose content two public claims hold takes the one of its
+/// own owner group, whichever is older: the identity belongs to that group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_import_takes_its_own_groups_claim_first(pool: PgPool) {
+    let (other, other_group) = fixture::seed_agent_with_group(&pool, "k9other").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "k9own").await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let mut ids = Vec::new();
+    for (author, owner) in [(other, other_group), (agent, group)] {
+        let claim = Claim::new(
+            "the source says O".to_string(),
+            AgentId::from_uuid(author),
+            [0u8; 32],
+            TruthValue::new(0.7).expect("truth"),
+        );
+        ClaimRepository::create_strict(&mut conn, &claim, TenancyDecl::public(owner))
+            .await
+            .expect("a public claim");
+        ids.push(claim.id.as_uuid());
+    }
+
+    let doi = ext("doi", "10.5555/own-first");
+    let out = try_import_with(
+        &pool,
+        agent,
+        TenancyDecl::public(group),
+        &doi,
+        "the source says O",
+    )
+    .await;
+    assert!(
+        matches!(&out, Ok(ExternalImport::Inserted { claim_id, created: false }) if *claim_id == ids[1]),
+        "{out:?}, of {ids:?}"
+    );
+}
+
 /// A source re-imported after its claim was retired (withdrawn, retracted)
 /// with the identity gone: the content dedup finds the retired row, and
 /// declaring the identity there would leave it with no current holder, so
@@ -794,4 +867,97 @@ async fn the_423_undo_removes_the_crosswalk_and_keeps_the_declarations(pool: PgP
     declare(&pool, "claims", claim, json!("no longer validated"))
         .await
         .expect("with 423 undone, a write to properties.external is not validated");
+}
+
+/// Seal `claim` under `group`'s epoch 0, as the superuser: the ciphertext row
+/// alone, the content left as it is, so what the act answers is that row.
+async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seal");
+}
+
+/// A changed re-import supersedes the identity's holder with plaintext, so on
+/// a holder sealed by this file's own [`seal`] it is refused (`SEAL01`) and
+/// writes nothing, on the application role. That seal adds the ciphertext row
+/// only and leaves the claim's body and properties as they were, so this holds
+/// for that state and says nothing of any other. Once unsealed, the same
+/// import supersedes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_import_does_not_supersede_a_sealed_holder(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "k9sealed").await;
+    let doi = ext("doi", "10.5555/sealed");
+    let ExternalImport::Inserted { claim_id: held, .. } =
+        import_as(&pool, agent, group, &doi, "the source's first text").await
+    else {
+        panic!("a new identity inserts");
+    };
+    seal(&pool, held, group).await;
+
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role pool");
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let claim = Claim::new(
+        "the source's changed text".to_string(),
+        AgentId::from_uuid(agent),
+        [0u8; 32],
+        TruthValue::new(0.7).expect("truth"),
+    );
+    let import = || ClaimImport {
+        external: &doi,
+        claim: &claim,
+        decl: TenancyDecl::group(group),
+        signer_id: None,
+        actor: SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
+        reason: "re-import with changed content",
+    };
+
+    let mut tx = scoped.begin_as(&viewer).await.expect("stamped tx");
+    let out = ExternalIdentityRepository::import_claim_conn(&mut tx, &viewer, None, import()).await;
+    let Err(DbError::Refused { kind, message }) = &out else {
+        panic!("a sealed holder is not superseded in plaintext: {out:?}");
+    };
+    assert_eq!(*kind, epigraph_db::RefusalKind::State);
+    assert!(message.starts_with("SEAL01: "), "{message}");
+    // The refusal itself wrote nothing: even a commit leaves the holder as it was.
+    tx.commit().await.expect("commit");
+    let (current, successors): (bool, i64) = sqlx::query_as(
+        "SELECT c.is_current, (SELECT count(*) FROM claims s WHERE s.supersedes = c.id) \
+           FROM claims c WHERE c.id = $1",
+    )
+    .bind(held)
+    .fetch_one(&pool)
+    .await
+    .expect("the holder");
+    assert_eq!((current, successors), (true, 0));
+
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(held)
+        .execute(&pool)
+        .await
+        .expect("unseal");
+    let mut tx = scoped.begin_as(&viewer).await.expect("stamped tx");
+    let out = ExternalIdentityRepository::import_claim_conn(&mut tx, &viewer, None, import()).await;
+    assert!(
+        matches!(&out, Ok(ExternalImport::Superseded { old, .. }) if *old == held),
+        "control: unsealed: {out:?}"
+    );
+    tx.commit().await.expect("commit");
 }

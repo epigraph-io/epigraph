@@ -568,7 +568,8 @@ type Followers = BTreeMap<(String, Uuid), Uuid>;
 /// edge onto it is reached through it, and the reversal restores it with its
 /// claim. Every experiment of `claims` and every result of one, plus the
 /// experiment or result `ids` name, each mapped to its hypothesis. Empty
-/// below 426 (neither type is in `nodes`).
+/// below 426 (neither type is in `nodes`). A run without a hypothesis
+/// (migration 494), and a result of one, follows no claim and is left out.
 ///
 /// Migration 472: an analysis carries the pair its concluded claims decide, so
 /// it is a follower too, mapped to the lowest id among its group-visible
@@ -592,13 +593,15 @@ async fn claim_followers(
         (
             "experiment",
             "SELECT x.id, x.hypothesis_id FROM public.experiments x \
-              WHERE x.hypothesis_id = ANY($1) OR x.id = ANY($2)",
+              WHERE x.hypothesis_id = ANY($1) \
+                 OR (x.id = ANY($2) AND x.hypothesis_id IS NOT NULL)",
         ),
         (
             "experiment_result",
             "SELECT r.id, x.hypothesis_id FROM public.experiment_results r \
                JOIN public.experiments x ON x.id = r.experiment_id \
-              WHERE x.hypothesis_id = ANY($1) OR r.id = ANY($2)",
+              WHERE x.hypothesis_id = ANY($1) \
+                 OR (r.id = ANY($2) AND x.hypothesis_id IS NOT NULL)",
         ),
         (
             "analysis",

@@ -16,13 +16,23 @@ use serde::{Deserialize, Serialize};
 use crate::errors::ApiError;
 use crate::state::AppState;
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct AuthUrlResponse {
     pub auth_url: String,
     pub code_verifier: String,
     /// CSRF binding token. The caller must verify this matches the `state` returned
     /// on the redirect callback before calling `/oauth/{provider}/exchange`.
     pub state: String,
+}
+
+impl std::fmt::Debug for AuthUrlResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthUrlResponse")
+            .field("auth_url", &"<redacted>")
+            .field("code_verifier", &"<redacted>")
+            .field("state", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -32,11 +42,21 @@ pub struct AuthUrlRequest {
     pub redirect_uri: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct ExchangeRequest {
     pub code: String,
     pub code_verifier: String,
     pub redirect_uri: Option<String>,
+}
+
+impl std::fmt::Debug for ExchangeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeRequest")
+            .field("code", &"<redacted>")
+            .field("code_verifier", &"<redacted>")
+            .field("redirect_uri", &self.redirect_uri)
+            .finish_non_exhaustive()
+    }
 }
 
 fn generate_pkce() -> (String, String) {
@@ -298,5 +318,38 @@ mod tests {
             PLACEHOLDER_REDIRECT_URI
         );
         assert_eq!(PLACEHOLDER_REDIRECT_URI, "http://127.0.0.1:1");
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::{AuthUrlResponse, ExchangeRequest};
+
+    #[test]
+    fn debug_leaves_out_the_verifier_and_state_of_an_auth_url() {
+        let shown = format!(
+            "{:?}",
+            AuthUrlResponse {
+                auth_url: "https://idp.example/auth?state=marker-value".into(),
+                code_verifier: "marker-value".into(),
+                state: "marker-value".into()
+            }
+        );
+        assert!(shown.contains("AuthUrlResponse"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_exchanged_code_and_verifier() {
+        let shown = format!(
+            "{:?}",
+            ExchangeRequest {
+                code: "marker-value".into(),
+                code_verifier: "marker-value".into(),
+                redirect_uri: Some("https://app.example/cb".into())
+            }
+        );
+        assert!(shown.contains("https://app.example/cb"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
     }
 }

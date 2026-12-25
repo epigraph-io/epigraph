@@ -464,7 +464,8 @@ async fn hierarchical_and_relate_are_the_callers_and_a_mixed_edge_is_decided_by_
 /// in-scope edge on a transaction stamped with the caller's viewer.
 /// `share_skill` (claim -> claim SHARED_BY) and `forget_convention`
 /// (evidence -> claim REFUTES) write everything on one `AppState::write_as`
-/// transaction. The edge is the caller's, and the caller (not a
+/// transaction. The edge is the caller's team's (its copy is the source) or the
+/// caller's, and the caller (not a
 /// bystander) can retract it on the application role.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_viewer_holding_handlers_edge_is_the_callers(pool: PgPool) {
@@ -481,7 +482,8 @@ async fn a_viewer_holding_handlers_edge_is_the_callers(pool: PgPool) {
         .expect("label the workflow");
     let convention = seed_public_claim(&pool, author, "w12b http convention").await;
 
-    // share_skill: the copy is the team's, its SHARED_BY edge is W's.
+    // share_skill: the copy is the team's, and so is its SHARED_BY edge, which
+    // starts at the copy (migration 482).
     let team: Uuid = sqlx::query_scalar(
         "WITH g AS (INSERT INTO groups (display_name, did_key, public_key, kind) \
                     VALUES ('w12b sharers', 'did:epigraph:test-team:' || $1::text, \
@@ -508,8 +510,8 @@ async fn a_viewer_holding_handlers_edge_is_the_callers(pool: PgPool) {
     let r = row(&pool, shared.edge_id).await;
     assert_eq!(
         (r.0, r.1.as_str(), r.2, r.3, r.4),
-        (w_g, "public", None, Some(w_g), true),
-        "the caller's SHARED_BY edge, not an administrative one"
+        (team, "public", None, Some(w_g), true),
+        "the team's SHARED_BY edge, written by the caller, not an administrative one"
     );
     let refused = delete_edge(
         ViewerExtractor(viewer(&pool, z).await),

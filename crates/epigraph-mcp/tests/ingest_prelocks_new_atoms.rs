@@ -1,5 +1,5 @@
-//! `ingest_document` takes every new atom's `(content_hash, agent)` dedup lock
-//! FIRST, in lock-key order, before it writes any claim (backlog 5b587ae8).
+//! `ingest_document` takes every new atom's dedup lock (a public one: the lock
+//! on the text alone) FIRST, in lock-key order, before it writes any claim (backlog 5b587ae8).
 //!
 //! It used to take them one atom at a time, in document order, inside the
 //! walk: an ingest then waited on a pair while holding the locks (and rows) of
@@ -21,7 +21,7 @@ mod fixture;
 mod common;
 
 use epigraph_crypto::ContentHasher;
-use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode};
+use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode, TEXT_LOCK_HOLDER};
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::server::EpiGraphMcpFull;
 use epigraph_mcp::tools::ingestion::do_ingest_document;
@@ -62,10 +62,10 @@ fn extraction(doi: &str, atoms: &[String]) -> DocumentExtraction {
     .expect("extraction")
 }
 
-async fn key_of(pool: &PgPool, content: &str, agent: Uuid) -> i32 {
+async fn key_of(pool: &PgPool, content: &str) -> i32 {
     sqlx::query_scalar("SELECT hashtext(encode($1, 'hex') || $2::text)")
         .bind(ContentHasher::hash(content.as_bytes()).to_vec())
-        .bind(agent)
+        .bind(TEXT_LOCK_HOLDER)
         .fetch_one(pool)
         .await
         .expect("key")
@@ -115,7 +115,7 @@ async fn ingest_waits_on_its_lowest_new_atom_holding_no_other_dedup_lock(pool: P
     let mut atoms: Vec<(i32, String)> = Vec::new();
     for i in 0..3 {
         let text = format!("Prelock atom {i} {}", Uuid::new_v4());
-        atoms.push((key_of(&pool, &text, agent).await, text));
+        atoms.push((key_of(&pool, &text).await, text));
     }
     atoms.sort();
     let lowest = atoms[0].clone();
@@ -129,10 +129,10 @@ async fn ingest_waits_on_its_lowest_new_atom_holding_no_other_dedup_lock(pool: P
     ClaimRepository::lock_content_hash_agent(
         &mut blocker,
         &ContentHasher::hash(lowest.1.as_bytes()),
-        agent,
+        TEXT_LOCK_HOLDER,
     )
     .await
-    .expect("hold the lowest atom's pair");
+    .expect("hold the lowest atom's text");
 
     let doc = extraction("10.9999/prelock-ordered", &in_doc_order);
     let task = tokio::spawn(async move {
@@ -164,7 +164,7 @@ async fn ingest_waits_on_its_lowest_new_atom_holding_no_other_dedup_lock(pool: P
     assert_eq!(
         waited_on,
         i64::from(lowest.0) & 0xffff_ffff,
-        "the ingest waits on the blocked (lowest) atom's pair"
+        "the ingest waits on the blocked (lowest) atom's text"
     );
     let held: Vec<i64> = dedup_locks(&pool)
         .await

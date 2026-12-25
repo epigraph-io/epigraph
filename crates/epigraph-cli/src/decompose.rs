@@ -182,6 +182,10 @@ pub enum Ineligible {
     /// Not skipped under `--redecompose --include-decomposed`, which adds
     /// atoms beside existing children on purpose.
     DecomposedOutOfView,
+    /// The parent is a public claim owned by a group this session does not
+    /// write, so the database would refuse its `decomposes_to` edges
+    /// (migration 482, `LNK01`). Only on the `--as-agent` path.
+    ParentNotWritten,
 }
 
 impl std::fmt::Display for Ineligible {
@@ -222,6 +226,11 @@ impl std::fmt::Display for Ineligible {
                 "already has an in-force decomposes_to child this session cannot see (it \
                  writes the parent, so the database answered that a decomposition exists; \
                  decomposing it again would add a second set of atoms)"
+            ),
+            Self::ParentNotWritten => write!(
+                f,
+                "owned by a group this session does not write (LNK01); a link from it is \
+                 written by its owning team"
             ),
         }
     }
@@ -737,8 +746,8 @@ mod db_writes {
     ///   in a transaction stamped for it ([`epigraph_db::ScopedPool::begin_as`]),
     ///   so the in-query predicate and row security agree, and a
     ///   `decomposes_to` edge records the acting agent's group as its writer
-    ///   (migration 120) instead of landing ownerless through the world arm an
-    ///   unstamped insert would take. Both refuse a bypass viewer. The edge
+    ///   (migration 120) and is admitted only from a parent that agent writes
+    ///   (migration 482). Both refuse a bypass viewer. The edge
     ///   dedup probe inside `persist_decomposition`
     ///   (`EdgeRepository::create_if_absent_including_retracted_conn`, marked
     ///   VISIBILITY-EXEMPT) is NOT exempt here: on this login row security
@@ -786,6 +795,21 @@ mod db_writes {
             out.extend(EdgeRepository::decomposed_parents_by_definer(&mut *conn, chunk).await?);
         }
         Ok(out)
+    }
+
+    /// Of `parents`, those the session may not write a `decomposes_to` edge
+    /// from ([`EdgeRepository::link_sources_not_written`], migration 482),
+    /// asked before any model call is spent on them. Empty when not `filtered`
+    /// (the maintenance path writes from any claim).
+    async fn parents_not_written(
+        conn: &mut PgConnection,
+        filtered: bool,
+        parents: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, DbError> {
+        if !filtered {
+            return Ok(std::collections::HashSet::new());
+        }
+        EdgeRepository::link_sources_not_written(conn, parents).await
     }
 
     /// A read connection from a [`DecomposeDb`]; derefs to the connection.
@@ -1548,6 +1572,10 @@ mod db_writes {
         /// POSTed under the line's `agent_id`, so a stale or edited value
         /// would attribute them to someone else.
         AgentChanged,
+        /// The parent is a public claim of a group this session does not
+        /// write, so its `decomposes_to` edges would be refused (migration
+        /// 482, `LNK01`). `--as-agent` only.
+        ParentNotWritten,
     }
 
     /// Split a plan into the lines that still describe the graph and the
@@ -1614,8 +1642,10 @@ mod db_writes {
         let ids: Vec<Uuid> = lines_per_parent.keys().copied().collect();
         let filtered = db.rls_filtered();
         let mut live = std::collections::HashMap::new();
+        let mut foreign = std::collections::HashSet::new();
         for chunk in ids.chunks(1000) {
             let mut read = db.read(viewer).await?;
+            foreign.extend(parents_not_written(&mut read, filtered, chunk).await?);
             // A parent whose decomposition is hidden from the session (known
             // for a parent it writes, see [`DecomposeDb`]) is as decomposed
             // as one whose edges it sees: the line is `NoLongerUndecomposed`.
@@ -1670,6 +1700,9 @@ mod db_writes {
                 }
                 Some((_, agent)) if *agent != p.agent_id => {
                     drifted.push((p, PlanDrift::AgentChanged))
+                }
+                Some(_) if foreign.contains(&p.claim_id) => {
+                    drifted.push((p, PlanDrift::ParentNotWritten))
                 }
                 Some(_) => ok.push(p),
             }
@@ -1770,6 +1803,9 @@ mod db_writes {
             let hidden =
                 hidden_decomposed(&mut *db.read(viewer).await?, db.rls_filtered(), &read_ids)
                     .await?;
+            let foreign =
+                parents_not_written(&mut *db.read(viewer).await?, db.rls_filtered(), &read_ids)
+                    .await?;
             // A repeated id in the file must not be decomposed twice.
             let mut taken = std::collections::HashSet::new();
             for r in rows {
@@ -1782,6 +1818,9 @@ mod db_writes {
                     continue;
                 }
                 match verdict(&r) {
+                    Ok(()) if foreign.contains(&r.id) => sel
+                        .skipped
+                        .push((r.id, super::Ineligible::ParentNotWritten)),
                     // Past `--limit`: named, eligible, and NOT silently dropped.
                     Ok(()) if sel.chosen.len() >= limit => sel.over_limit.push(r.id),
                     Ok(()) => sel.chosen.push(r),
@@ -1836,6 +1875,7 @@ mod db_writes {
             // One definer statement per page, on the scan's own connection.
             let page_ids: Vec<Uuid> = page.iter().map(|r| r.id).collect();
             let hidden = hidden_decomposed(&mut conn, filtered, &page_ids).await?;
+            let foreign = parents_not_written(&mut conn, filtered, &page_ids).await?;
             for r in page {
                 if sel.chosen.len() >= limit {
                     break;
@@ -1846,6 +1886,9 @@ mod db_writes {
                     continue;
                 }
                 match verdict(&r) {
+                    Ok(()) if foreign.contains(&r.id) => sel
+                        .skipped
+                        .push((r.id, super::Ineligible::ParentNotWritten)),
                     Ok(()) => sel.chosen.push(r),
                     Err(why) => sel.skipped.push((r.id, why)),
                 }
@@ -1896,6 +1939,7 @@ mod db_writes {
         // one (a parent the session writes; see [`DecomposeDb`]). Not asked
         // under `include_decomposed`, which adds atoms beside children anyway.
         let mut hidden = std::collections::HashSet::new();
+        let mut foreign = std::collections::HashSet::new();
         let filtered = db.rls_filtered() && !include_decomposed;
         for chunk in ids.chunks(1000) {
             let mut read = db.read(viewer).await?;
@@ -1912,6 +1956,7 @@ mod db_writes {
                 .filter(|id| !split.contains(id))
                 .collect();
             hidden.extend(hidden_decomposed(&mut read, filtered, &unsplit).await?);
+            foreign.extend(parents_not_written(&mut read, db.rls_filtered(), chunk).await?);
             rows.extend(chunk_rows);
             children.extend(chunk_children);
         }
@@ -1957,6 +2002,9 @@ mod db_writes {
                 continue;
             }
             match verdict(&r) {
+                Ok(()) if foreign.contains(&r.id) => sel
+                    .skipped
+                    .push((r.id, super::Ineligible::ParentNotWritten)),
                 Ok(()) if sel.chosen.len() >= limit => sel.over_limit.push(r.id),
                 Ok(()) => sel.chosen.push(r),
                 Err(why) => sel.skipped.push((r.id, why)),

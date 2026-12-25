@@ -3,7 +3,8 @@
 -- agent's evidence and BBAs on a public claim of its operator's team are owned
 -- by the agent's own group again.
 --
--- ORDER: BEFORE docs/runbooks/392-undo.sql. Roll the binaries built with 469
+-- ORDER: AFTER docs/runbooks/479-undo.sql (479 re-states this body), and
+-- BEFORE docs/runbooks/392-undo.sql. Roll the binaries built with 469
 -- back before 392-undo.sql as well: their write path calls the function that
 -- runbook drops. Undoing 469 alone needs no rollback: attaches keep landing,
 -- owned by the writer's group.

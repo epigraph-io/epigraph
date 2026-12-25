@@ -103,7 +103,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["sqlx::query_scalar(SELECT).fetch_all"],
     ),
     // The ingest walk on the author-stamped transaction:
-    // * write: `create_seed_derived_conn`, `create_with_id_if_absent_conn`,
+    // * write: `create_seed_derived_conn`, `create_with_id_or_readable_twin_conn`,
+    //   `lock_new_content_hash_agents` (advisory locks, before the claims),
     //   the three edge inserts, `insert_root`, `revive_deprecation_retired`,
     //   the `UPDATE claims` of the step properties;
     // * authority: `name_has_hidden_rows_conn`, `caller_writes_group_now`
@@ -120,21 +121,28 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     //   boolean), viewed `ClaimRepository::tenancy_of_conn` (handed the
     //   caller's viewer through the `Some(viewer)` binding of `caller`), and
     //   write `create_plan_members_by_definer_signed_conn` (the definer
-    //   re-checks the caller's authority).
+    //   re-checks the caller's authority);
+    // * a link out of a reused claim (migration 482): authority
+    //   `link_sources_not_written` (which of the plan's claims the stamp does
+    //   not write for, ids only), and write `create_plan_claim_link_signed_conn`
+    //   (its definer re-checks the caller's authority).
     (
         "workflow.rs",
         "execute_plan",
         &[
             "AgentRepository::create_seed_derived_conn",
             "AgentRepository::get_by_public_key",
-            "ClaimRepository::create_with_id_if_absent_conn",
+            "ClaimRepository::create_with_id_or_readable_twin_conn",
             "ClaimRepository::default_decl_for_author",
+            "ClaimRepository::lock_new_content_hash_agents",
             "ClaimRepository::tenancy_of_conn",
             "ClaimRepository::tenancy_on_session_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
+            "EdgeRepository::create_plan_claim_link_signed_conn",
             "EdgeRepository::create_plan_members_by_definer_signed_conn",
+            "EdgeRepository::link_sources_not_written",
             "GroupMembershipRepository::session_admits_group_write_conn",
             "SystemAgentRepository::registered_agent_ids",
             "WorkflowRepository::find_root_by_canonical",
@@ -305,6 +313,8 @@ fn the_per_call_scanner_sees_the_whole_executor_viewer_surface() {
             ("workflow.rs", "reused_with_another_tenancy"),
             ("workflow_match.rs", "matching_workflow_conn"),
             ("workflow_plan.rs", "frozen_plan"),
+            // One call, viewed (`plan_gap_edges(conn, viewer, ..)`).
+            ("workflow_plan.rs", "plan_gaps"),
         ],
         "the executor's viewer-holding fns changed: review the new fn's calls"
     );

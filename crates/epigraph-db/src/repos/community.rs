@@ -140,7 +140,7 @@
 use crate::errors::DbError;
 use crate::repos::perspective::PerspectiveRow;
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -547,31 +547,68 @@ impl CommunityRepository {
         Ok(rows)
     }
 
-    /// Get all community IDs that a perspective belongs to
+    /// The communities `perspective_id` is a member of, each with all its
+    /// member perspectives, their membership LOCKED until the caller's
+    /// transaction ends: a stored community belief folded from these members
+    /// is written before any of them can leave.
+    ///
+    /// Two locks per community, in this order, communities in id order: its
+    /// `groups` row (`FOR KEY SHARE`), then its `community_members` rows
+    /// (`FOR SHARE`). It is the order the removal takes them in
+    /// (`epigraph_community_remove_member`, both `FOR UPDATE`), and the
+    /// `groups` row comes first because a scoped-belief INSERT takes the same
+    /// lock through its foreign key when the claim belongs to the community's
+    /// own group. Row security hides a `groups` row from a session outside the
+    /// group; that session's writes name no such group, and the
+    /// `community_members` rows, which have no row security, still hold a
+    /// removal off. A removal that committed during the wait is seen: a
+    /// community `perspective_id` has left is not returned.
+    ///
+    /// Call it after [`crate::MassFunctionRepository::lock_claim_for_refold`]
+    /// and before writing any scoped belief. Outside a transaction the locks
+    /// end with each statement and protect nothing.
     ///
     /// # Errors
-    /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool))]
-    pub async fn communities_for_perspective(
-        pool: &PgPool,
+    /// Returns `DbError::QueryFailed` if a query fails (a `lock_timeout`
+    /// included).
+    #[instrument(skip(conn))]
+    pub async fn lock_communities_of_perspective(
+        conn: &mut sqlx::PgConnection,
         perspective_id: Uuid,
-    ) -> Result<Vec<Uuid>, DbError> {
-        let rows: Vec<(Uuid,)> = sqlx::query_as(
-            r#"
-            SELECT community_id FROM community_members
-            WHERE perspective_id = $1
-            "#,
+    ) -> Result<Vec<(Uuid, Vec<Uuid>)>, DbError> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT community_id FROM community_members WHERE perspective_id = $1",
         )
         .bind(perspective_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
-
-        Ok(rows.into_iter().map(|(id,)| id).collect())
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query("SELECT g.id FROM groups g WHERE g.id = ANY($1) ORDER BY g.id FOR KEY SHARE")
+            .bind(&ids)
+            .execute(&mut *conn)
+            .await?;
+        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT community_id, perspective_id FROM community_members \
+              WHERE community_id = ANY($1) \
+              ORDER BY community_id, perspective_id FOR SHARE",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut communities: std::collections::BTreeMap<Uuid, Vec<Uuid>> =
+            std::collections::BTreeMap::new();
+        for (community, member) in rows {
+            communities.entry(community).or_default().push(member);
+        }
+        communities.retain(|_, members| members.contains(&perspective_id));
+        Ok(communities.into_iter().collect())
     }
 
-    /// Get all member perspective IDs for a community, on any executor: the
-    /// REST evidence route reads them on the pool, a widening act
-    /// (`epigraph_engine::visibility_act`) on its own stamped transaction.
+    /// Get all member perspective IDs for a community, on any executor: a
+    /// widening act (`epigraph_engine::visibility_act`) reads them on its own
+    /// stamped transaction.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.

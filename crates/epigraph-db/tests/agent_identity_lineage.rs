@@ -1266,17 +1266,31 @@ async fn aid09_refuses_any_foreign_key_binding_not_only_listed_ones(pool: PgPool
     .await
     .expect("seed a membership in the forged group");
 
-    for (what, id) in [
-        ("an instance admin", &admin),
-        ("a perspective owner", &owner),
-        ("an agent with capabilities", &capable),
-        ("a member of a forged personal group", &forged),
+    for (what, id, binding) in [
+        ("an instance admin", &admin, "instance_admins.agent_id"),
+        ("a perspective owner", &owner, "perspectives.owner_agent_id"),
+        (
+            "an agent with capabilities",
+            &capable,
+            "agent_capabilities.agent_id",
+        ),
+        (
+            "a member of a forged personal group",
+            &forged,
+            "group_memberships.agent_id",
+        ),
     ] {
         let before = footprint(&pool).await;
         let err = try_register(&pool, id, None, "g-aid09-generic", snapshot("g", "l"))
             .await
             .expect_err(what);
         assert_eq!(sqlstate(&err).as_deref(), Some("AID09"), "{what}: {err}");
+        // The binding table by its bare name, without `public.`.
+        assert!(
+            err.to_string()
+                .contains(&format!("(bound through {binding})")),
+            "{what}: {err}"
+        );
         assert_eq!(
             footprint(&pool).await,
             before,

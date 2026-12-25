@@ -39,8 +39,10 @@ use std::collections::BTreeSet;
 use axum::{extract::State, Json};
 use chrono::{DateTime, Utc};
 use epigraph_api::middleware::bearer::ViewerExtractor;
+use epigraph_api::routes::edges::FullGraphResponse;
 use epigraph_api::routes::graph_query::{execute_graph_query, GraphQueryRequest};
 use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_api::ApiError;
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{public_viewer, seed_agent_with_group, seed_edge, world_group};
@@ -104,12 +106,17 @@ async fn assert_created_at(pool: &PgPool, id: Uuid, expected: DateTime<Utc>) {
 }
 
 async fn run(pool: &PgPool, query: String) -> BTreeSet<Uuid> {
+    let out = try_run(pool, query).await.expect("graph query succeeds");
+    out.nodes.into_iter().map(|n| n.id).collect()
+}
+
+async fn try_run(pool: &PgPool, query: String) -> Result<FullGraphResponse, ApiError> {
     let state = AppState::with_scoped_pool(
         viewer_fixture::scoped_pool(pool).await,
         ApiConfig::default(),
     );
     let viewer = public_viewer(pool).await;
-    let Json(out) = execute_graph_query(
+    execute_graph_query(
         ViewerExtractor(viewer),
         State(state),
         Json(GraphQueryRequest {
@@ -118,8 +125,7 @@ async fn run(pool: &PgPool, query: String) -> BTreeSet<Uuid> {
         }),
     )
     .await
-    .expect("graph query succeeds");
-    out.nodes.into_iter().map(|n| n.id).collect()
+    .map(|Json(out)| out)
 }
 
 struct Probes {
@@ -362,4 +368,31 @@ async fn graph_query_walk_plans_for_every_node_table(pool: PgPool) {
             }
         }
     }
+}
+
+/// A comparison the query language does not define is the caller's error (400),
+/// with and without an edge in the MATCH. One it defines answers.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_undefined_comparison_is_a_validation_error(pool: PgPool) {
+    seed_three(&pool).await;
+    for query in [
+        "MATCH (n:claim) WHERE n.truth_value > 'high' RETURN *",
+        "MATCH (n:claim)-[:supports]->(m:claim) WHERE n.truth_value > 'high' RETURN *",
+        "MATCH (n:agent) WHERE n.truth_value > 0.5 RETURN *",
+    ] {
+        match try_run(&pool, query.to_string()).await {
+            Err(ApiError::ValidationError { reason, .. }) => {
+                assert!(reason.contains("truth_value"), "{query}: {reason}");
+            }
+            Err(other) => panic!("{query}: {other:?}"),
+            Ok(_) => panic!("{query}: answered"),
+        }
+    }
+    // `probe` holds a UUID: text, so no row has a number, and nothing fails.
+    let got = run(
+        &pool,
+        "MATCH (n:claim) WHERE n.probe >= 0 RETURN *".to_string(),
+    )
+    .await;
+    assert_eq!(got, BTreeSet::new());
 }

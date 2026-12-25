@@ -588,7 +588,8 @@ async fn a_dropped_request_does_not_cut_the_walk_short(pool: PgPool) {
     let limit = s.state.ingest_walks.available_permits();
     let (caller, _) = fixture::seed_agent_with_group(&pool, "wt-dropped").await;
     for (path, doi, held, claims, bbas) in [
-        (INLINE, "10.9999/wt-dropped-inline", "mass_functions", 5, 2),
+        // Two atoms and the factor of the relationship between them.
+        (INLINE, "10.9999/wt-dropped-inline", "mass_functions", 5, 3),
         (SPINE, "10.9999/wt-dropped-spine", "papers", 3, 0),
     ] {
         let mut args = body(path, doi, json!({ "visibility": "private" }));

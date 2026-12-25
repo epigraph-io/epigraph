@@ -273,19 +273,15 @@ instead. Recurring reports are templated (only numbers and dates move), so
 each run used to collapse into the prior run's claim and the time series was
 lost (backlog `a3e63a12`, `0a97ba24`).
 
-A claim carrying any label in `novelty_gate::STATUS_CLAIM_LABELS` (the generic
-`status` and `telemetry`, then the legacy product labels kept until their
-reporters relabel to `status`: the scheduled writers' `norcal-rfp-*-status` /
-`grant-*-status` labels, `journal-status` for the daily journal's dated
-summary, and the older bare `gen-status`, `generator-summary`,
-`review-status`, `revise-status`, `research-scan`) is exempt: `novelty_gate::decide` pins its
-effective threshold to 0.0. Suppression only; the fixed 0.15 `near-duplicate`
-soft-flag still applies.
+A claim carrying any label in `novelty_gate::STATUS_CLAIM_LABELS` (`status` or
+`telemetry`) is exempt: `novelty_gate::decide` pins its effective threshold to
+0.0. Suppression only; the fixed 0.15 `near-duplicate` soft-flag still applies.
 
 - Writing a recurring reporter? **Label its per-run summary claim** `status`
-  (or `telemetry` for per-run observations); do not add a product label to
-  `STATUS_CLAIM_LABELS` (exact match).
-  Do not rely on passing `novelty_threshold=0` on every call.
+  (or `telemetry` for per-run observations). The match is exact and the list is
+  product-neutral: a reporter's own label exempts nothing, and never goes into
+  `STATUS_CLAIM_LABELS`. Do not rely on passing `novelty_threshold=0` on every
+  call.
 - Keep the list to *shape* labels. Topic labels (`graph-integrity`,
   `maintenance`, `rfp`, `daily-journal`) stay out: exempting a topic disables dedup for genuine
   content on that topic.
@@ -335,7 +331,8 @@ read of `DATABASE_URL` in test code.
   session does the same on `staging/<YYYYMMDD>-<tag>`. Use one of those two
   prefixes: CI runs only the affected shards on other PR heads, only lint and
   a fixed set of cross-crate ratchets on the burndown's `fix/triage-*` heads
-  (the light plan, `.github/scripts/test-shard.py` `LIGHT_TARGETS`; the
+  (the light plan, `.github/scripts/test-shard.py` `LIGHT_TARGETS`; it
+  reports as `test (light plan)`, never as the required check `test`, and the
   `ci:full` label overrides it), and the full plan on `integration/**` and
   `staging/**`, which is what makes the staging PR the full-suite gate on the
   combined tree:
@@ -459,9 +456,12 @@ an `embed_opt_out` skip; see "Declared opt-out" above). A job whose claim left
 the embedded population before it ran (retired, sealed, telemetry, deleted),
 or was retired, sealed or deleted during the provider call, completes as a
 `not_in_embedded_population` skip; a text read that could not
-run is an error, retried and then `failed`. A skipped job does not come back,
-so a claim that re-enters the population is owed its vector by the path that
-put it back (first bullet below). A new write path that
+run is an error, retried and then `failed`. A skipped job does not come back;
+a claim that re-enters the population gets a new one from migration 480's
+trigger `claims_enqueue_embedding_on_return` (AFTER UPDATE OF `is_current`,
+`labels`, `properties`; the same predicate, re-stated clause for clause too),
+in the transaction that put it back and unless one is already pending. A new
+write path that
 inserts a claim in its final shape therefore needs nothing extra to be owed
 its vector, and there is no list of sites to keep.
 
@@ -473,23 +473,20 @@ connection that may write the row, and stores through a seal-checking store
 
 What the trigger does not cover, so the path itself must:
 
-- **Making an existing row current is not an INSERT.** A path that does it
-  re-embeds the row itself, post-commit: `unmark_duplicate` over MCP, HTTP and
+- **A vector nulled on a claim that stays embeddable** (an edit of its text)
+  is no re-entry and queues nothing: that path re-embeds the row itself.
+- **A claim that comes back is recallable only after a drain.** The job is
+  durable (480), so a path need not embed the row; the ones a caller waits on
+  do so post-commit, as an optimisation: `unmark_duplicate` over MCP, HTTP and
   the CLI (through `store_embedding_if_unsealed`), and the callers of
   `revive_workflow_deprecation_retired` (a later generation or `add_step`
   reusing a claim a workflow deprecation retired, which the executor reports
-  in `claims_to_embed()`). A path that inserts a
-  current successor (supersede, `evolve_step`, custodial supersede) is an
-  INSERT and is covered.
-- **The trigger's WHEN is evaluated at the INSERT, not at COMMIT** (a
-  PostgreSQL rule for constraint triggers; 375's header). A row INSERTed
-  non-current, `telemetry`-labelled, with a `properties.event` marker or with
-  a vector queues no job at all, even if the same transaction then makes it
-  current, unlabels it or nulls its vector. A path that inserts in one shape
-  and changes it to the embeddable shape before commit must embed the row
-  itself, or insert it in its final shape. (The reverse is covered: the body
-  re-checks the committed row, so a row made non-embeddable after an
-  embeddable INSERT gets no job.)
+  in `claims_to_embed()`).
+- **A trigger's WHEN is evaluated at its statement, not at COMMIT** (a
+  PostgreSQL rule for constraint triggers; 375's header). A row INSERTed or
+  brought back WITH a vector queues no job, even if the same transaction then
+  nulls the vector. (The reverse is covered: both bodies re-check the committed
+  row, so a row made non-embeddable after an embeddable INSERT gets no job.)
 - **A caller that cannot update its row after commit** stores the vector in
   the inserting transaction. `submit_bug_report` computes it best-effort
   BEFORE the transaction and migration 207's definer stores it with the row,
@@ -506,7 +503,9 @@ What the trigger does not cover, so the path itself must:
   `embedding_generation` handler, and since 375 every new claim adds a job it
   will never claim: its drain must run with
   `drain_jobs --cancel-pending embedding_generation` on every run, or every run
-  exits 4 (`docs/deploy.md`, the `drain_jobs` row).
+  exits 4 (`docs/deploy.md`, the `drain_jobs` row). The evidence job an unseal
+  queues, `evidence_embedding_generation`, is gated the same way and is a type
+  of its own to cancel there.
 
 CLI claim writers go through `ClaimRepository`, never their own `INSERT INTO claims`. Exemption: maintenance-DSN operator bins classified `one-shot` or `admin` (the README's ceremony class) in `crates/epigraph-cli/README.md` may use reviewed SQL. `crates/epigraph-cli/tests/readme_bin_classification.rs` enforces the class half: it fails on a claim INSERT in the production code of `crates/epigraph-cli/src` (`tests/` and `#[cfg(test)]` module bodies are not scanned) unless the file is the root source of a `[[bin]]` classified `one-shot` or `admin`. That such a bin runs on the maintenance DSN is checked in review, not by the scan.
 The canonical CLI claim writer is `crates/epigraph-cli/src/bin/hypothesis.rs::create`,

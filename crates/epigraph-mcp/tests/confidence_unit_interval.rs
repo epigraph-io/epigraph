@@ -644,6 +644,7 @@ async fn supersede_claim_refuses_a_truth_value_outside_the_unit_interval(pool: P
                 content: replacement.clone(),
                 truth_value: v,
                 reason: "unit interval".into(),
+                cause: None,
             },
             Some(&auth),
         )

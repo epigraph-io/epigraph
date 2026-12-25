@@ -9,7 +9,7 @@
 //! * a typed setting with a pure `parse(Option<&str>)` and a `from_env()` that
 //!   feeds it the variable (`serving.rs`, `oauth/redirect.rs`,
 //!   `oauth/run_token.rs`);
-//! * `bin/server.rs` calls `from_env()` (or reads the variable) ONCE at
+//! * `boot::boot`, which `bin/server.rs` calls, calls `from_env()` (or reads the variable) ONCE at
 //!   startup and passes the value in: an `AppState` builder
 //!   (`with_oauth_redirect_origins`, ...) or a function argument
 //!   (`edge_signer::boot(pool, key_file, expected, borrowed)`).
@@ -112,6 +112,36 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     // settings pattern's `from_env` for the boot gates, one lookup closure
     // feeding `check_env_gates_from`, called once by bin/server.rs.
     ("boot.rs", "check_env_gates", "settings pattern (b2017136)"),
+    // The library startup (backlog 70a92fc5): the reads `bin/server.rs::main`
+    // made itself, once per process, in the functions it moved to.
+    ("boot/start.rs", "boot", "the startup's one read"),
+    (
+        "boot/start.rs",
+        "connect_request_pool",
+        "the startup's one read",
+    ),
+    (
+        "boot/start.rs",
+        "migrate_if_asked",
+        "the startup's one read",
+    ),
+    (
+        "boot/start.rs",
+        "spawn_tenancy_sampler",
+        "the startup's one read",
+    ),
+    (
+        "boot/start.rs",
+        "spawn_metrics_listener",
+        "the startup's one read",
+    ),
+    (
+        "boot/start.rs",
+        "bp_max_concurrent_from_env",
+        "settings pattern",
+    ),
+    ("boot/start.rs", "guest_reads_from_env", "settings pattern"),
+    ("boot/start.rs", "run_tokens_from_env", "settings pattern"),
 ];
 
 const NEEDLES: &[&str] = &["env::var(", "env::var_os("];
@@ -329,10 +359,10 @@ fn library_code_reads_no_environment_outside_the_allowlist() {
     assert!(
         offending.is_empty(),
         "epigraph-api library code reads the process environment outside the \
-         allowlist:\n{}\n\nRead the variable ONCE in bin/server.rs and pass the value in \
+         allowlist:\n{}\n\nRead the variable ONCE in boot/start.rs and pass the value in \
          (an AppState builder or a function argument). For a setting with rules, add a \
          typed setting with a pure `parse(Option<&str>)` and a `from_env()`, as \
-         serving.rs and oauth/redirect.rs do, and call `from_env()` from the binary. A \
+         serving.rs and oauth/redirect.rs do, and call `from_env()` from `boot::boot`. A \
          deliberate exception needs an ALLOWED entry in this file with its reason.",
         offending.join("\n")
     );
@@ -443,13 +473,13 @@ pub fn after_inline() -> String {
     );
 }
 
-/// `bin/server.rs` serves with what the boot gates built (backlog 70a92fc5).
+/// `boot::boot` serves with what the boot gates built (backlog 70a92fc5).
 /// Dropping either call still compiles and still boots: the state would keep
 /// its constructor's own JWT default, or a random cursor key that makes every
 /// search cursor a 400 on any other process and after each restart.
 #[test]
-fn the_server_installs_the_gates_jwt_config_and_cursor_key() {
-    let src = std::fs::read_to_string(src_root().join("bin/server.rs")).expect("read server.rs");
+fn the_boot_installs_the_gates_jwt_config_and_cursor_key() {
+    let src = std::fs::read_to_string(src_root().join("boot/start.rs")).expect("read start.rs");
     let code: String = src
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -462,7 +492,7 @@ fn the_server_installs_the_gates_jwt_config_and_cursor_key() {
         assert_eq!(
             code.matches(call).count(),
             1,
-            "bin/server.rs must call `{call}` once"
+            "boot/start.rs must call `{call}` once"
         );
     }
 }

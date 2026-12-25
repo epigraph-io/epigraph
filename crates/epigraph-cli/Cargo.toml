@@ -51,6 +51,19 @@ name = "hypothesis_fold_census"
 path = "tests/hypothesis_fold_census.rs"
 required-features = ["db"]
 
+# Backlog c308b118: the read-only census of agent assessments by model, and
+# the dry-run refold under a model-family grouping. One READ ONLY transaction
+# on the maintenance connection; writes its findings to --out only.
+[[bin]]
+name = "model_dependence_census"
+path = "src/bin/model_dependence_census.rs"
+required-features = ["db"]
+
+[[test]]
+name = "model_dependence_census"
+path = "tests/model_dependence_census.rs"
+required-features = ["db"]
+
 # Backlog fe1cdcdf: `analyze_graph`'s role-aware claim load.
 [[test]]
 name = "analyze_graph_roles"
@@ -316,6 +329,11 @@ path = "tests/recompute_betp_cohort.rs"
 required-features = ["db"]
 
 [[test]]
+name = "operator_document_factors"
+path = "tests/operator_document_factors.rs"
+required-features = ["db"]
+
+[[test]]
 name = "operator_reown"
 path = "tests/operator_reown.rs"
 required-features = ["db"]
@@ -456,9 +474,8 @@ name = "sweep_semantic_duplicates"
 path = "src/bin/sweep_semantic_duplicates.rs"
 required-features = ["db"]
 
-# Backlog e8113079: the un-mark of a duplicate (and the marks of a label-dedup
-# revert) on the maintenance connection. A request-serving server holds no
-# maintenance connection (D9) and an un-mark has no deferred form, so this CLI
+# Backlog e8113079: the un-mark of a duplicate on the maintenance connection. A
+# request-serving server holds no maintenance connection (D9) and an un-mark has no deferred form, so this CLI
 # is the only shipped process that can complete one.
 [[bin]]
 name = "unmark_duplicate"

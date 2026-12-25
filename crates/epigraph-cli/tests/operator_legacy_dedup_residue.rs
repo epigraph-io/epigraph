@@ -507,3 +507,103 @@ async fn the_conversion_marks_p1_and_an_unmark_sticks(pool: PgPool) {
         r.show()
     );
 }
+
+/// Two pairs of claims, `[survivor, duplicate]`, all public and in `group`.
+/// When one pair's duplicate is retired, the other pair's claim at
+/// `narrowed` (0: survivor, 1: duplicate) becomes a group claim, whichever
+/// pair is taken first: a change between the census and the second act.
+async fn seed_narrowed_pairs(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    narrowed: usize,
+) -> [[Uuid; 2]; 2] {
+    let mut pairs = [[Uuid::nil(); 2]; 2];
+    for (i, pair) in pairs.iter_mut().enumerate() {
+        for id in pair.iter_mut() {
+            let text = format!("narrowed {narrowed} pair {i}");
+            *id = fixture::seed_public_claim(pool, agent, &text).await;
+            sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+                .bind(*id)
+                .bind(group)
+                .execute(pool)
+                .await
+                .expect("one owner group");
+        }
+    }
+    sqlx::raw_sql(&format!(
+        "CREATE OR REPLACE FUNCTION public.test_narrow() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+         BEGIN \
+           UPDATE public.claims SET visibility = 'group' \
+            WHERE id = CASE NEW.id WHEN '{d0}' THEN '{n1}'::uuid WHEN '{d1}' THEN '{n0}'::uuid END; \
+           RETURN NULL; \
+         END $f$; \
+         CREATE OR REPLACE TRIGGER test_narrow AFTER UPDATE OF is_current ON public.claims \
+         FOR EACH ROW WHEN (OLD.is_current AND NOT NEW.is_current) \
+         EXECUTE FUNCTION public.test_narrow();",
+        d0 = pairs[0][1],
+        d1 = pairs[1][1],
+        n0 = pairs[0][narrowed],
+        n1 = pairs[1][narrowed],
+    ))
+    .execute(pool)
+    .await
+    .expect("install the narrowing trigger");
+    pairs
+}
+
+/// The verb's own act refuses a pair of one owner group whose visibilities
+/// came to differ after the census listed it: once for the duplicate and once
+/// for the survivor. The pair is counted as changed and left as it is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_narrowed_after_the_census_is_not_collapsed(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "narrowed-pairs").await;
+    let agent_arg = agent.to_string();
+    for narrowed in [1, 0] {
+        let pairs = seed_narrowed_pairs(&pool, agent, group, narrowed).await;
+        for [survivor, dup] in pairs {
+            mark_legacy(&pool, dup, Some(survivor.to_string())).await;
+        }
+        let manifest = scratch(&format!("narrowed-{narrowed}.jsonl"));
+        let r = run_op(
+            &pool,
+            &[
+                "legacy-dedup-residue",
+                "--convert-exact",
+                "--acting-agent",
+                &agent_arg,
+                "--apply",
+                "--confirm-count",
+                "2",
+                "--manifest-out",
+                p(&manifest),
+                "--reason",
+                "test narrowed",
+            ],
+        )
+        .await;
+        // `--confirm-count 2` was accepted, so the census listed both pairs.
+        assert!(
+            r.stdout.contains("APPLIED: converted 1 pair(s)")
+                && r.stdout
+                    .contains("1 changed since the census, 0 failure(s)"),
+            "narrowed={narrowed}: {}",
+            r.show()
+        );
+        let manifest = std::fs::read_to_string(&manifest).expect("manifest");
+        assert!(
+            manifest.contains("different owner groups or visibilities"),
+            "narrowed={narrowed}: {manifest}"
+        );
+        let s = snapshot(&pool).await;
+        let mut left = 0;
+        for [survivor, dup] in pairs {
+            assert_eq!((s[&survivor].2, s[&survivor].3), (true, None), "{survivor}");
+            match (s[&dup].2, s[&dup].3) {
+                (true, None) => left += 1,
+                collapsed => assert_eq!(collapsed, (false, Some(survivor)), "{dup}"),
+            }
+        }
+        assert_eq!(left, 1, "narrowed={narrowed}: {}", r.show());
+    }
+}

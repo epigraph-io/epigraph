@@ -1,0 +1,68 @@
+{
+  "@context": {
+    "@version": 1.1,
+    "@vocab": "https://w3id.org/epigraph/ns/rr#",
+    "rr": "https://w3id.org/epigraph/ns/rr#",
+    "prov": "http://www.w3.org/ns/prov#",
+    "xsd": "http://www.w3.org/2001/XMLSchema#",
+
+    "Claim": "rr:Claim",
+    "Request": "rr:Request",
+    "Run": "rr:Run",
+    "Protocol": "rr:Protocol",
+    "Artifact": "rr:Artifact",
+    "Source": "rr:Source",
+    "Instrument": "rr:Instrument",
+
+    "content": { "@id": "rr:content" },
+    "content_hash": { "@id": "rr:content_hash" },
+    "labels": { "@id": "rr:labels", "@container": "@set" },
+    "agent_id": { "@id": "rr:agent_id", "@type": "@id" },
+    "supersedes": { "@id": "rr:supersedes", "@type": "@id" },
+    "is_current": { "@id": "rr:is_current", "@type": "xsd:boolean" },
+    "created_at": { "@id": "rr:created_at", "@type": "xsd:dateTime" },
+    "updated_at": { "@id": "rr:updated_at", "@type": "xsd:dateTime" },
+
+    "truth_value": { "@id": "rr:truth_value", "@type": "xsd:double" },
+    "belief": { "@id": "rr:belief", "@type": "xsd:double" },
+    "plausibility": { "@id": "rr:plausibility", "@type": "xsd:double" },
+    "pignistic_prob": { "@id": "rr:pignistic_prob", "@type": "xsd:double" },
+
+    "hypothesis_id": { "@id": "rr:hypothesis_id", "@type": "@id" },
+    "created_by": { "@id": "rr:created_by", "@type": "@id" },
+    "status": { "@id": "rr:status" },
+    "started_at": { "@id": "rr:started_at", "@type": "xsd:dateTime" },
+    "completed_at": { "@id": "rr:completed_at", "@type": "xsd:dateTime" },
+
+    "canonical_name": { "@id": "rr:canonical_name" },
+    "generation": { "@id": "rr:generation", "@type": "xsd:integer" },
+    "goal": { "@id": "rr:goal" },
+    "parent_id": { "@id": "rr:parent_id", "@type": "@id" },
+    "retired_at": { "@id": "rr:retired_at", "@type": "xsd:dateTime" },
+
+    "name": { "@id": "rr:name" },
+    "artifact_type": { "@id": "rr:artifact_type" },
+    "source_url": { "@id": "rr:source_url" },
+
+    "doi": { "@id": "rr:doi" },
+    "title": { "@id": "rr:title" },
+    "journal": { "@id": "rr:journal" },
+    "licence": { "@id": "rr:licence" },
+
+    "display_name": { "@id": "rr:display_name" },
+
+    "contradicts": { "@id": "rr:contradicts", "@type": "@id", "@container": "@set" },
+    "corroborates": { "@id": "rr:corroborates", "@type": "@id", "@container": "@set" },
+    "elaborates": { "@id": "rr:elaborates", "@type": "@id", "@container": "@set" },
+    "generalizes": { "@id": "rr:generalizes", "@type": "@id", "@container": "@set" },
+    "refutes": { "@id": "rr:refutes", "@type": "@id", "@container": "@set" },
+    "specializes": { "@id": "rr:specializes", "@type": "@id", "@container": "@set" },
+    "supports": { "@id": "rr:supports", "@type": "@id", "@container": "@set" },
+
+    "associated_with": { "@id": "rr:associated_with", "@type": "@id", "@container": "@set" },
+    "based_on": { "@id": "rr:based_on", "@type": "@id", "@container": "@set" },
+    "generated": { "@id": "rr:generated", "@type": "@id", "@container": "@set" },
+    "tests_hypothesis": { "@id": "rr:tests_hypothesis", "@type": "@id", "@container": "@set" },
+    "used": { "@id": "rr:used", "@type": "@id", "@container": "@set" }
+  }
+}
