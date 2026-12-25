@@ -463,6 +463,10 @@ def discover_new_clusters(conn, run_id, percentile=95, min_cluster_size=20):
             FROM claim_clusters WHERE cluster_run_id = %s
         """, (percentile, run_id))
         threshold = cur.fetchone()[0]
+        if threshold is None:
+            print(f"ERROR: run {run_id} has no claim_clusters rows (seed-only run?); "
+                  f"assign it first: --assign-only --run-id {run_id}", file=sys.stderr)
+            sys.exit(1)
 
         cur.execute("""
             SELECT count(*) FROM claim_clusters

@@ -1,10 +1,11 @@
-"""refine_clusters' interactive path and default run, on the
+"""refine_clusters' interactive path and cluster_claims' discovery step, on the
 inputs an operator can give them. No database: a recording connection."""
 import json
 
 import numpy as np
 import pytest
 
+from scripts import cluster_claims as C
 from scripts import refine_clusters as R
 
 NEWEST_SEEDED = "aaaaaaaa-0000-0000-0000-000000000002"
@@ -93,3 +94,22 @@ def test_refine_defaults_to_the_newest_run(monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", [*argv, "--run-id", OLDER_ASSIGNED])
     R.main()
     assert json.loads(capsys.readouterr().out) == {"run_id": OLDER_ASSIGNED}
+
+
+def test_discovery_on_a_run_with_no_assignment_names_the_missing_step(capsys):
+    """A --seed-only run is the newest run and has no claim_clusters rows."""
+    conn = _Conn(lambda sql: [(None,)] if "percentile_cont" in sql else
+                 [(0,)] if "SELECT count(*)" in sql else [])
+    with pytest.raises(SystemExit) as exit_:
+        C.discover_new_clusters(conn, NEWEST_SEEDED)
+    assert exit_.value.code == 1
+    err = capsys.readouterr().err
+    assert NEWEST_SEEDED in err and "--assign-only" in err
+
+
+def test_discovery_reports_the_outliers_of_an_assigned_run():
+    conn = _Conn(lambda sql: [(0.5,)] if "percentile_cont" in sql else
+                 [(3, 7, 0.75)] if "GROUP BY" in sql else [(7,)])
+    assert C.discover_new_clusters(conn, NEWEST_SEEDED) == {
+        "threshold": 0.5, "outlier_count": 7,
+        "outlier_distribution": [{"cluster_id": 3, "count": 7, "avg_distance": 0.75}]}
