@@ -2822,9 +2822,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "edge.rs",
         "lock_link_endpoints",
-        "WRITE-PATH LOCK (backlog 54ae8f50), private to the create-or-get claim links: the shared \
-         half of the per-claim advisory link lock on both endpoints, on the writer's own \
-         transaction. Names no table, reads nothing back and returns nothing.",
+        "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the create-or-get claim links and \
+         the edge import: the shared half of the per-claim advisory link lock on both \
+         endpoints, on the writer's own transaction. Names no table, reads nothing back and returns nothing.",
     ),
     (
         "edge.rs",
