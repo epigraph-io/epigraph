@@ -76,6 +76,8 @@ const DERIVED_CLUSTER: &str = "derived clustering / theme / neighbourhood state,
     jobs and the clusters routes; no credential or authority content";
 const OPERATIONAL: &str = "an operational record the request path writes on the application \
     role through its repository; owner-scoped RLS is a follow-up";
+const EXECUTION: &str = "INSERT and UPDATE kept for WorkflowExecutionRepository; DELETE is \
+    revoked by 485, because no code deletes an execution";
 const REGISTRY: &str = "a shared registry the request path extends on the application role \
     (entity/method/paper/type upserts)";
 const SCRIPT_UPSERT: &str = "upserted by the clustering scripts (cluster_claims.py, \
@@ -105,9 +107,8 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("match_candidates", MATCH),
     ("method_capabilities", REGISTRY),
     ("methods", REGISTRY),
-    ("tasks", OPERATIONAL),
     ("webhook_subscriptions", OPERATIONAL),
-    ("workflow_executions", OPERATIONAL),
+    ("workflow_executions", EXECUTION),
 ];
 
 /// Credential, authority and ledger tables: never allowlisted, and the
@@ -206,6 +207,9 @@ const NO_WRITE: &[&str] = &[
     // only by migration; the application role holds SELECT only.
     "relation_registry",
     "source_artifacts",
+    // Migration 485: its routes are deleted and nothing else writes it; the
+    // application role holds SELECT only (and row security shows it nothing).
+    "tasks",
 ];
 
 /// A pool whose connections are `SET SESSION AUTHORIZATION <role>` (a

@@ -2525,6 +2525,8 @@ const FORCE_PROTECTED_SET: &[&str] = &[
     // migration; no tenancy columns (maintenance-only, no row has an owner), so
     // reached through MAINTENANCE_ONLY_TABLES below.
     "experiment_entities",
+    // Tasks (485, backlog f4d3d65f): the same posture and the same term.
+    "tasks",
 ];
 
 /// The ten non-`tier_a` members 079 FORCEs, named so the arithmetic below is
@@ -2669,11 +2671,11 @@ const ADMIN_BORROW_TABLES: &[&str] = &["admin_borrow_acts"];
 /// `record_group_id` is the unique key's scope), so it does not join `tier_a`.
 const EXTERNAL_IDENTIFIER_TABLES: &[&str] = &["external_identifiers"];
 
-/// The experiment entity registry (001), which migration 442 makes
-/// maintenance-only and FORCEs: no application reader or writer, one
-/// bypass-only policy, and no `visibility` / `owner_group_id` columns (no
-/// owner can be derived for a row), so it does not join `tier_a`.
-const MAINTENANCE_ONLY_TABLES: &[&str] = &["experiment_entities"];
+/// The experiment entity registry and `tasks` (both 001), which migrations 442
+/// and 485 make maintenance-only and FORCE: no application reader or writer,
+/// one bypass-only policy, and no `visibility` / `owner_group_id` columns (no
+/// owner can be derived for a row), so they do not join `tier_a`.
+const MAINTENANCE_ONLY_TABLES: &[&str] = &["experiment_entities", "tasks"];
 
 /// **D4, locked.** The FORCEd set is exactly 062's `tier_a` ∪ the control
 /// tables ∪ the privatization tables, and it is exactly what the catalog

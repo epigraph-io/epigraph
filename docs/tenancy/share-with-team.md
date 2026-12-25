@@ -302,8 +302,9 @@ at the 12 rows pinned by `tenancy_coverage.rs::REGISTRY`.
 
 These rows have no tenancy columns and no RLS, and they reference tenancy-bearing rows. A share
 neither moves them nor needs to. Each one is either a leak that already exists whatever a share
-does, or a stale aggregate. `experiment_entities` has since gained row security without tenancy
-columns: migration 442 makes it maintenance-only, so no application session reads it. Four other
+does, or a stale aggregate. `experiment_entities` and `tasks` have since gained row security
+without tenancy columns: migrations 442 and 485 make them maintenance-only, so no application
+session reads them. Four other
 exceptions have since gained tenancy columns and row security:
 `provenance_log` (migration 421; it follows a shared record, see its row below),
 `experiment_results` (migration 426; it follows its experiment, section 2.4),
@@ -316,7 +317,7 @@ with the last of its claims, see its row below) and `harvester_enriched_concepts
 | `papers` | `asserts` / `authored` / `processed_by` edges | Since migration 246 a private ingest's paper row carries the ingest's tenancy and its edges take the meet with it. Since migration 406 a share or publicize that leaves nothing the paper references narrower than the target moves the paper with its claims: in place when the target scope has no row of its document key, else merged into that row (edges re-pointed, ingest records kept, an audited and revertible `paper_merges` record). A paper with a claim still private stays its group's, and so do its edges. |
 | `entities`, `experiment_entities`, `entity_merge_candidates` | `entity_mentions`, `experiment_entity_mentions` | the entity registry is instance-wide; mentions carry the tenancy. `experiment_entities` is maintenance-only since migration 442 |
 | `graph_cluster_runs`, `graph_clusters`, `cluster_centroids`, `cluster_edges`, `cluster_labels`, `graph_neighborhoods`, `neighborhood_edges` | `claim_cluster_membership`, `claim_neighborhood_membership` | aggregates; section 6.2 |
-| `workflow_executions`, `tasks` | `workflows` (by `workflow_id`, no FK) | execution telemetry; section 3.2 |
+| `workflow_executions`, `tasks` | `workflows` (by `workflow_id`, no FK) | execution telemetry; section 3.2. `tasks` is maintenance-only since migration 485 |
 | `events`, `webhook_subscriptions` | event payloads name claim ids | `webhook_subscriptions` is agent-keyed: `routes/webhooks.rs::deliver_event` drops events naming a claim the subscriber cannot read (`ClaimRepository::hidden_claim_ids`); section 6.4 |
 | `provenance_log` | the claim, evidence or edge a row is about | tenanted since migration 421, and it moves with a share: a row takes its record's tenancy. A share therefore also lets the team read the EARLIER values that patches replaced, for every record that moves: the claim, its saved revisions (taken along by default), their evidence, and each edge whose two ends both move in the share. When one end stays behind or moves later, the edge's earlier patches stay with the readers of both groups. Taking the share back returns those rows with the records (migration 457; `claim-visibility-controls.md` §4.2) |
 | `factors`, `bp_messages`, `trace_parents`, `source_artifacts`, `analyses`, `gap_analyses` | various | not reached by any share unit; listed so that the ratchet's "no columns" set is explicit |
@@ -400,7 +401,7 @@ everything in terms of that set.
   * Any other atom is held as `shared-atom`. This is reown-workflows' "claims shared with other
     plans" hold, kept as is.
 * **Executions.** `behavioral_executions`, `workflow_executions` and `tasks` carry no tenancy, so
-  there is nothing to move.
+  there is nothing to move. Since migration 485 no application session reads or writes `tasks`.
   * `behavioral_executions.goal_text` was readable before the share and still is (its 069
     residual).
   * Outcome counters live in `workflows.metadata` and move with the row.

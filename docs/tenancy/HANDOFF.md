@@ -214,7 +214,8 @@ anything added in 0.8.1–0.8.6 without confirming prod's patch version.
   itself; a restriction, publicize or share does not). The family's third
   table, `experiment_entities`, is MAINTENANCE-ONLY since migration 442
   (backlog 15fc940e): no application reader or writer, so FORCEd row security
-  with one bypass-only policy; revisit the class if a writer appears. The
+  with one bypass-only policy; revisit the class if a writer appears. `tasks`
+  has the same class since migration 485 (backlog f4d3d65f). The
   `entities` registry is still unclassified. The `analyses` of a result were
   the next slice, closed by migration 472: an analysis carries what the claims
   it concludes on decide, with the same open edge residual), `counterfactual_scenarios.scenario_a` / `scenario_b`,
