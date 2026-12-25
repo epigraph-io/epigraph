@@ -1806,12 +1806,15 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// runbook goes first of all.
 /// 482 re-states 413's edge tenancy and 455's publicize, so its runbook goes
 /// before both.
+/// 491 re-states 420's propagation (`public.` written out), so its runbook goes
+/// before 420's.
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
 /// a literal path to the file it names, and a bare directory literal would
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/491-undo.sql",
         "../../docs/runbooks/484-undo.sql",
         "../../docs/runbooks/482-undo.sql",
         "../../docs/runbooks/479-undo.sql",

@@ -163,6 +163,9 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 449 undo applies at head");
+    // 491 re-states 420's propagation, whose body 420's undo checks, so its
+    // undo runs first.
+    undo(&pool, "../../docs/runbooks/491-undo.sql").await;
     // 420 re-states 405's propagation (the vector store in its derived
     // list), whose body 405's undo checks, so its undo runs first.
     let undo_420 = std::fs::read_to_string(
@@ -500,6 +503,8 @@ async fn a_dropped_420_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_420_undone_still_boots(pool: PgPool) {
+    // 491 re-states 420's `epigraph_propagate_tenancy`, so its undo runs first.
+    undo(&pool, "../../docs/runbooks/491-undo.sql").await;
     let undo = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/420-undo.sql"),
     )

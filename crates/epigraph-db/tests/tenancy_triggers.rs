@@ -599,12 +599,15 @@ async fn propagation_is_one_pass_per_statement_not_one_per_row(pool: PgPool) {
     // without this the counter write fails with `permission denied for table
     // prop_counter`. That error is itself confirmation that arm (d) really does
     // run as the maintenance role rather than as the test's superuser.
+    // The trigger function pins its path, as every trigger function here does:
+    // without one it runs on the propagation's, which does not list `public`.
     sqlx::query("GRANT SELECT, INSERT, UPDATE ON prop_counter TO epigraph_maintenance")
         .execute(&pool)
         .await
         .expect("grant on counter");
     sqlx::query(
-        "CREATE FUNCTION count_evidence_updates() RETURNS trigger LANGUAGE plpgsql AS $$ \
+        "CREATE FUNCTION count_evidence_updates() RETURNS trigger LANGUAGE plpgsql \
+         SET search_path = public, pg_temp AS $$ \
          BEGIN UPDATE prop_counter SET n = n + 1; RETURN NULL; END $$",
     )
     .execute(&pool)
@@ -681,12 +684,15 @@ async fn a_non_tenancy_update_does_not_trigger_the_propagation_walk(pool: PgPool
     // without this the counter write fails with `permission denied for table
     // prop_counter`. That error is itself confirmation that arm (d) really does
     // run as the maintenance role rather than as the test's superuser.
+    // The trigger function pins its path, as every trigger function here does:
+    // without one it runs on the propagation's, which does not list `public`.
     sqlx::query("GRANT SELECT, INSERT, UPDATE ON prop_counter TO epigraph_maintenance")
         .execute(&pool)
         .await
         .expect("grant on counter");
     sqlx::query(
-        "CREATE FUNCTION count_evidence_updates() RETURNS trigger LANGUAGE plpgsql AS $$ \
+        "CREATE FUNCTION count_evidence_updates() RETURNS trigger LANGUAGE plpgsql \
+         SET search_path = public, pg_temp AS $$ \
          BEGIN UPDATE prop_counter SET n = n + 1; RETURN NULL; END $$",
     )
     .execute(&pool)
