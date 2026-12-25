@@ -43,6 +43,12 @@
 //! again. The refold is taken from the rows left, so a cache that was empty or
 //! out of date before the run does not return to that value: such a claim is
 //! counted, and its earlier values are in the manifest.
+//!
+//! A run that dies while it writes to the manifest leaves an incomplete last
+//! line. Its batch had not been committed, so the reversal goes on without the
+//! line, names it, and asks the database what it may have described: the
+//! header lists the planned edges, and a live factor on one of them that no
+//! line records is reported and left (exit 3).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
@@ -237,6 +243,7 @@ async fn apply_locked(
             "plan_digest": found,
             "calibration": o.calibration,
             "counts": counts(&plan),
+            "edges": plan.wires.iter().map(|w| w.edge.id).collect::<Vec<_>>(),
         }),
     )?;
     let applied = store(&mut *conn, viewer, o, &plan, session_user, &mut manifest).await?;
@@ -637,12 +644,15 @@ pub struct Reversed {
     pub claims_not_as_before: u64,
     /// Rows that could not be retracted, with the reason.
     pub failed: Vec<(Uuid, String)>,
+    /// Where the manifest's last line is incomplete: live factors on the run's
+    /// edges that no line records, as (row, edge). They are left.
+    pub unrecorded: Vec<(Uuid, Uuid)>,
 }
 
 impl Reversed {
     #[must_use]
     pub fn exit_code(&self) -> i32 {
-        if self.failed.is_empty() {
+        if self.failed.is_empty() && self.unrecorded.is_empty() {
             0
         } else {
             3
@@ -650,8 +660,19 @@ impl Reversed {
     }
 }
 
-/// The factors a manifest records, in the order they were stored.
-fn read_manifest(path: &Path) -> anyhow::Result<Vec<Stored>> {
+/// What a manifest records.
+struct Recorded {
+    /// The factors, in the order they were stored.
+    stored: Vec<Stored>,
+    /// The edges the run set out to give a factor.
+    planned: Vec<Uuid>,
+    /// The number and text of an incomplete last line.
+    torn: Option<(usize, String)>,
+}
+
+/// Read a manifest. A last line that ends without a line break and is no JSON
+/// is a write that was cut off; any other line that cannot be read is an error.
+fn read_manifest(path: &Path) -> anyhow::Result<Recorded> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut lines = text.lines();
@@ -663,10 +684,22 @@ fn read_manifest(path: &Path) -> anyhow::Result<Vec<Stored>> {
             path.display()
         );
     }
+    let planned = serde_json::from_value(header["edges"].clone())
+        .with_context(|| format!("{}: its header's edges", path.display()))?;
     let mut stored = Vec::new();
-    for (n, line) in lines.enumerate() {
-        let value: Value =
-            serde_json::from_str(line).with_context(|| format!("{}:{}", path.display(), n + 2))?;
+    let mut torn = None;
+    let mut lines = lines.enumerate().peekable();
+    while let Some((n, line)) = lines.next() {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) if lines.peek().is_none() && !text.ends_with('\n') => {
+                torn = Some((n + 2, line.to_string()));
+                break;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("{}:{}", path.display(), n + 2));
+            }
+        };
         if value.get("committed_batch").is_none() {
             stored.push(
                 serde_json::from_str(line)
@@ -674,7 +707,29 @@ fn read_manifest(path: &Path) -> anyhow::Result<Vec<Stored>> {
             );
         }
     }
-    Ok(stored)
+    Ok(Recorded {
+        stored,
+        planned,
+        torn,
+    })
+}
+
+/// The live factors on `edges` that `stored` does not record, as (row, edge).
+async fn unrecorded(
+    conn: &mut PgConnection,
+    edges: &[Uuid],
+    stored: &[Stored],
+) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+    let recorded: Vec<Uuid> = stored.iter().map(|s| s.mass_function).collect();
+    Ok(sqlx::query_as(
+        "SELECT mf.id, mf.slot_id FROM public.mass_functions mf \
+          WHERE mf.slot_kind = 'edge' AND mf.slot_id = ANY($1) AND mf.id <> ALL($2) \
+            AND mf.retracted_at IS NULL ORDER BY mf.slot_id, mf.id",
+    )
+    .bind(edges)
+    .bind(&recorded)
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 /// Retract the factors `manifest`'s run stored, newest first, each in its own
@@ -695,7 +750,11 @@ pub async fn reverse(
     if apply && reason.trim().is_empty() {
         bail!("--apply needs --reason <text>");
     }
-    let stored = read_manifest(manifest)?;
+    let Recorded {
+        stored,
+        planned,
+        torn,
+    } = read_manifest(manifest)?;
     let mut done = Reversed::default();
     if apply {
         try_lock(&mut *conn).await?;
@@ -716,6 +775,19 @@ pub async fn reverse(
         done.retracted = u64::try_from(live)?;
         done.already_retracted = u64::try_from(retracted)?;
         done.absent = (ids.len() as u64).saturating_sub(done.retracted + done.already_retracted);
+    }
+    if let Some((n, line)) = &torn {
+        done.unrecorded = unrecorded(&mut *conn, &planned, &stored).await?;
+        writeln!(
+            out,
+            "{}:{n} is incomplete, cut off while it was written, and was not used: {line}\n\
+             live factors on the run's edges that no line records: {} (left as they are)",
+            manifest.display(),
+            done.unrecorded.len()
+        )?;
+        for (row, edge) in &done.unrecorded {
+            writeln!(out, "  {row} on edge {edge}")?;
+        }
     }
     // The first line of a claim holds its belief before the run.
     let mut original: BTreeMap<Uuid, &CacheColumns> = BTreeMap::new();

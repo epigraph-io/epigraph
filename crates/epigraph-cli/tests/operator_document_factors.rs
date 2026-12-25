@@ -1138,6 +1138,80 @@ async fn a_cross_group_factor_belongs_to_the_target_and_a_run_is_reversed(pool: 
     login.drop(&pool).await;
 }
 
+/// A manifest whose last line was cut off still reverses its run. The line is
+/// named, and a factor it may have described is looked for in the database: one
+/// that stands is reported and left. A line that is broken elsewhere is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_incomplete_last_manifest_line_does_not_stop_the_reversal(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "torn", &[('A', '+', 'B'), ('C', '+', 'D')]).await;
+    strip_factors(&pool).await;
+    let old = beliefs(&pool).await;
+    let login = login(&pool).await;
+    let (run, manifest) = login.apply(&login.plan(), &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    let whole = std::fs::read_to_string(&manifest).expect("manifest");
+    let lines: Vec<&str> = whole.lines().collect();
+    assert_eq!(lines.len(), 4, "PREMISE: header, two factors, their batch");
+    let second: Value = serde_json::from_str(lines[2]).expect("JSON");
+    let reverse = |text: &str, apply: bool| {
+        std::fs::write(&manifest, text).expect("write");
+        let mut args = vec!["reverse-document-factors", "--manifest", p(&manifest)];
+        if apply {
+            args.extend([
+                "--apply",
+                "--reason",
+                "undo",
+                "--allow-mode-skew",
+                "--confirm-calibration",
+                &CALIBRATION,
+            ]);
+            login.run(None, &args)
+        } else {
+            login.run(Some(READ_ONLY), &args)
+        }
+    };
+
+    let broken = format!("{}\n{{\"batch\n{}\n", lines[0], lines[1]);
+    let refused = reverse(&broken, false);
+    assert_eq!(refused.code, 1, "{}", refused.show());
+
+    // The second factor's line cut off, although its batch stands.
+    let cut = &lines[2][..60];
+    let standing = reverse(&format!("{}\n{}\n{cut}", lines[0], lines[1]), false);
+    assert_eq!(standing.code, 3, "{}", standing.show());
+    for line in [
+        format!(":3 is incomplete, cut off while it was written, and was not used: {cut}"),
+        "that no line records: 1 (left".to_string(),
+        format!(
+            "  {} on edge {}",
+            id(&second["mass_function"]),
+            id(&second["edge"])
+        ),
+        "Factors --apply would retract: 1;".to_string(),
+    ] {
+        assert!(
+            standing.stdout.contains(&line),
+            "{line}\n{}",
+            standing.show()
+        );
+    }
+
+    // A next batch's line cut off: nothing of it stands.
+    let undone = reverse(&format!("{whole}{{\"batch\":2,\"mass_func"), true);
+    assert_eq!(undone.code, 0, "{}", undone.show());
+    for line in [
+        ":5 is incomplete",
+        "that no line records: 0",
+        "factors retracted: 2;",
+    ] {
+        assert!(undone.stdout.contains(line), "{line}\n{}", undone.show());
+    }
+    let now = beliefs(&pool).await;
+    assert!(close(&now["caches"], &old["caches"]), "the old beliefs");
+    login.drop(&pool).await;
+}
+
 /// An agent signs only an edge that its own session is recorded to have
 /// written while its ingest was open, or that shares an exact instant with a
 /// trace of it. Any other edge of the same moments is left, under what is
