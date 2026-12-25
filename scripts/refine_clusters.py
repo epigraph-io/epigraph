@@ -38,6 +38,7 @@ import umap
 
 from lib.claude_cli import claude_cli_text
 from maintenance_dsn import maintenance_dsn, require_maintenance_session
+import project_to_themes
 import theme_lib
 
 psycopg2.extras.register_uuid()
@@ -415,13 +416,9 @@ def main():
     require_maintenance_session(conn)  # every mode writes
 
     if not args.run_id:
-        with conn.cursor() as cur:
-            cur.execute("SELECT cluster_run_id FROM claim_clusters LIMIT 1")
-            row = cur.fetchone()
-            if not row:
-                print("No clusters found", file=sys.stderr)
-                sys.exit(1)
-            args.run_id = str(row[0])
+        # Not claim_clusters: it keeps one row per claim, so a claim no later
+        # run assigned still names an older run.
+        args.run_id = project_to_themes.latest_run_id(conn)
 
     if not args.auto and args.cluster_id is None:
         parser.error("--cluster-id is required without --auto")
