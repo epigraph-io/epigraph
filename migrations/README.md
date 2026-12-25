@@ -7894,6 +7894,30 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and
   368's, which refuse (55000) while 475 stands. **Validated on throwaway databases only.**
 
+- **491**: `last_definers_pg_catalog_path` (backlog 368ce622, after 447). The last 14 SECURITY
+  DEFINER functions whose path listed `public` run on `search_path = pg_catalog, pg_temp`, so the
+  ratchet's `PUBLIC_PATH_REGISTER` is empty (`HIGH_WATER` 14 -> 0). Ten move by `ALTER FUNCTION`
+  alone. Four are re-stated from their latest body with a name written out:
+  `epigraph_foreign_belief_cache` (267's) names `public.evidence`, `public.edges` and
+  `public.claims`; `epigraph_inherit_tenancy_stmt` (168's) and `epigraph_propagate_tenancy` (420's)
+  build `public.%I`; `epigraph_register_agent_identity` (459's) drops the `public.` a rendered
+  `regclass` gains, so AID09 reads as before. No owner, grant, signature or behaviour changes. A
+  precondition checks the md5 of every body and the path it has (55000, nothing changed, over
+  anything else). **A later migration that re-states one of the 14 writes `SET search_path =
+  pg_catalog, pg_temp`.** Pinned by `epigraph-db/tests/definer_search_path_ratchet.rs`
+  (`the_491_bodies_do_not_depend_on_public`, `migration_491_changes_only_its_paths_and_four_bodies`,
+  `migration_491_refuses_another_body_or_path`, `the_491_precheck_lists_five_functions_before_459`,
+  `the_491_undo_restores_the_bodies_and_paths_below_it`,
+  `the_role_attach_counts_with_the_built_in_from_491`). **Measure first:**
+  `docs/runbooks/491-precheck.sql` (read-only) returns one row per function 491 would refuse, and
+  one per trigger function that pins no path. With 459 applied, expect none. Before 459 (a database
+  at 440 to 458), expect exactly the five 459 re-states: `epigraph_agent_prompt_history`,
+  `epigraph_record_legacy_succession`, `epigraph_register_agent_identity`,
+  `epigraph_role_agents_follow_lineage` and `epigraph_role_derived_memberships`. Any other name is
+  drift and stops the deploy. Undo: `docs/runbooks/491-undo.sql` (md5-guarded, idempotent), BEFORE 459-undo, 420-undo,
+  271-undo, 267-undo and the older undos its header lists. **Deploy order:** after 459; no binary
+  depends on it. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

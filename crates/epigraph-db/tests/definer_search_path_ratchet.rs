@@ -73,6 +73,15 @@
 //!   path precondition with its precheck runbook, and its undo runbook.
 //!   [`the_human_operator_audit_ignores_a_public_overload_from_447`] is the
 //!   resolution it closes, below and at 447.
+//! * [`the_491_bodies_do_not_depend_on_public`]: the same scan over the last 14
+//!   definers, below and at 491, and over the unpinned functions they call.
+//!   [`migration_491_changes_only_its_paths_and_four_bodies`],
+//!   [`migration_491_refuses_another_body_or_path`],
+//!   [`the_491_precheck_lists_five_functions_before_459`] and
+//!   [`the_491_undo_restores_the_bodies_and_paths_below_it`]: what 491 changed,
+//!   its precondition with its precheck runbook, and its undo runbook.
+//!   [`the_role_attach_counts_with_the_built_in_from_491`] is one resolution it
+//!   settles, below and at 491.
 //! * [`every_sql_definer_off_public_validates_on_its_pinned_path`][]: PostgreSQL
 //!   itself resolves every SQL-language body on the path it is pinned to.
 //!
@@ -113,22 +122,7 @@ static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
 /// Definers whose pinned path names `public` (every other schema too), by
 /// `schema.name(argument types)`. May only shrink: see the module docs.
-const PUBLIC_PATH_REGISTER: &[&str] = &[
-    "public.epigraph_agent_prompt_history(uuid)",
-    "public.epigraph_attach_agent_to_role(text, uuid, timestamp with time zone, timestamp with time zone, text)",
-    "public.epigraph_claims_require_operator_binding()",
-    "public.epigraph_foreign_belief_cache(uuid, double precision, double precision, double precision, double precision, double precision, uuid)",
-    "public.epigraph_inherit_tenancy_stmt()",
-    "public.epigraph_operator_writes_group(uuid, uuid)",
-    "public.epigraph_propagate_tenancy()",
-    "public.epigraph_record_cascade_deferral(text, uuid, uuid, uuid, uuid[], jsonb, text)",
-    "public.epigraph_record_legacy_succession(uuid, uuid, text, text)",
-    "public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)",
-    "public.epigraph_require_writer_scope(uuid, uuid)",
-    "public.epigraph_role_agent_may_run(uuid)",
-    "public.epigraph_role_agents_follow_lineage()",
-    "public.epigraph_role_derived_memberships(uuid, timestamp with time zone)",
-];
+const PUBLIC_PATH_REGISTER: &[&str] = &[];
 
 /// [`PUBLIC_PATH_REGISTER`]'s length, which must equal it. Raising it is a
 /// visible decision to add a definer that resolves through `public`; it falls
@@ -152,7 +146,8 @@ const PUBLIC_PATH_REGISTER: &[&str] = &[
 // public name (path only, no body re-stated). What is left either needs its
 // body changed first or is re-stated by other work: 447's header lists each.
 // 471 re-states `epigraph_resolve_challenge` on the path 447 gave it: 14 unchanged.
-const HIGH_WATER: usize = 14;
+// 14 -> 0: 491 moves the last 14, four of them with a name written out.
+const HIGH_WATER: usize = 0;
 
 /// The family 190 re-states on 172's form, plus 172's own rotate definer.
 /// `(signature, the application role executes it)`.
@@ -249,6 +244,7 @@ type DefinerRow = (
     Option<String>,
     String,
     String,
+    String,
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +256,9 @@ struct Definer {
     owner: String,
     acl: Option<String>,
     volatile: String,
+    /// Language, strictness, parallel safety, cost, rows and leakproofness: a
+    /// `CREATE OR REPLACE` resets each one it does not name.
+    attributes: String,
     src: String,
 }
 
@@ -289,7 +288,13 @@ async fn definers(pool: &PgPool) -> BTreeMap<String, Definer> {
                       WHERE c LIKE 'search_path=%' LIMIT 1), \
                     p.proconfig, \
                     pg_catalog.pg_get_userbyid(p.proowner)::text, \
-                    p.proacl::text, p.provolatile::text, p.prosrc \
+                    p.proacl::text, p.provolatile::text, \
+                    format('language %s strict %s parallel %s cost %s rows %s leakproof %s', \
+                           (SELECT l.lanname FROM pg_catalog.pg_language l \
+                             WHERE l.oid = p.prolang), \
+                           p.proisstrict, p.proparallel, p.procost, p.prorows, \
+                           p.proleakproof), \
+                    p.prosrc \
                FROM pg_catalog.pg_proc p \
                JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
               WHERE p.prosecdef \
@@ -303,19 +308,22 @@ async fn definers(pool: &PgPool) -> BTreeMap<String, Definer> {
     .await
     .expect("read the definers");
     rows.into_iter()
-        .map(|(sig, path, config, owner, acl, volatile, src)| {
-            (
-                sig,
-                Definer {
-                    path,
-                    config: config.unwrap_or_default(),
-                    owner,
-                    acl,
-                    volatile,
-                    src,
-                },
-            )
-        })
+        .map(
+            |(sig, path, config, owner, acl, volatile, attributes, src)| {
+                (
+                    sig,
+                    Definer {
+                        path,
+                        config: config.unwrap_or_default(),
+                        owner,
+                        acl,
+                        volatile,
+                        attributes,
+                        src,
+                    },
+                )
+            },
+        )
         .collect()
 }
 
@@ -2401,8 +2409,13 @@ async fn restate_has_live_passkey(pool: &PgPool, src: &str, path: &str) {
 
 /// The precheck runbook's rows: the signatures 447 would refuse.
 async fn precheck_447(pool: &PgPool) -> Vec<String> {
+    precheck(pool, "docs/runbooks/447-precheck.sql").await
+}
+
+/// The `sig` column of a precheck runbook's rows.
+async fn precheck(pool: &PgPool, runbook: &str) -> Vec<String> {
     use sqlx::Row;
-    sqlx::raw_sql(&repo_text("docs/runbooks/447-precheck.sql"))
+    sqlx::raw_sql(&repo_text(runbook))
         .fetch_all(pool)
         .await
         .expect("the precheck runs")
@@ -2661,4 +2674,493 @@ async fn the_human_operator_audit_ignores_a_public_overload_from_447(pool: PgPoo
     );
     migrate(&pool, &below(448)).await.expect("migrate to 447");
     assert_eq!(audited_reason(&pool).await.as_deref(), Some("why"));
+}
+
+/// The 14 definers 491 moves, by signature, each with the text it changes in
+/// the body: `(below, at 491, how often)`. An empty list is a path-only move.
+#[allow(clippy::type_complexity)]
+const MOVED_491: &[(&str, &[(&str, &str, usize)])] = &[
+    ("public.epigraph_agent_prompt_history(uuid)", &[]),
+    (ATTACH, &[]),
+    ("public.epigraph_claims_require_operator_binding()", &[]),
+    (
+        "public.epigraph_foreign_belief_cache(uuid, double precision, double precision, double precision, double precision, double precision, uuid)",
+        &[
+            ("FROM evidence e", "FROM public.evidence e", 3),
+            ("FROM edges ed", "FROM public.edges ed", 3),
+            ("FROM claims s", "FROM public.claims s", 3),
+        ],
+    ),
+    (
+        "public.epigraph_inherit_tenancy_stmt()",
+        &[("UPDATE %I t", "UPDATE public.%I t", 1)],
+    ),
+    (WRITES_GROUP, &[]),
+    (
+        "public.epigraph_propagate_tenancy()",
+        &[
+            ("FROM %I d", "FROM public.%I d", 2),
+            ("UPDATE %I d", "UPDATE public.%I d", 2),
+        ],
+    ),
+    (
+        "public.epigraph_record_cascade_deferral(text, uuid, uuid, uuid, uuid[], jsonb, text)",
+        &[],
+    ),
+    (
+        "public.epigraph_record_legacy_succession(uuid, uuid, text, text)",
+        &[],
+    ),
+    (
+        REGISTER,
+        &[
+            (
+                "ORDER BY c.conrelid::regclass::text, a.attname",
+                "ORDER BY regexp_replace(c.conrelid::regclass::text, '^public\\.', ''), a.attname",
+                1,
+            ),
+            (
+                "v_binding := v_fk.rel::regclass::text || '.' || v_fk.col;",
+                "v_binding := regexp_replace(v_fk.rel::regclass::text, '^public\\.', '') || '.' || v_fk.col;",
+                1,
+            ),
+        ],
+    ),
+    ("public.epigraph_require_writer_scope(uuid, uuid)", &[]),
+    ("public.epigraph_role_agent_may_run(uuid)", &[]),
+    ("public.epigraph_role_agents_follow_lineage()", &[]),
+    (
+        "public.epigraph_role_derived_memberships(uuid, timestamp with time zone)",
+        &[],
+    ),
+];
+const ATTACH: &str = "public.epigraph_attach_agent_to_role(text, uuid, timestamp with time zone, timestamp with time zone, text)";
+const REGISTER: &str =
+    "public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)";
+const WRITES_GROUP: &str = "public.epigraph_operator_writes_group(uuid, uuid)";
+
+/// `src` with every run of white space as one space.
+fn squeezed(src: &str) -> String {
+    src.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Every non-extension function of `public` that pins no path, by name: the
+/// body it runs is read on its caller's path.
+async fn unpinned_bodies(pool: &PgPool) -> BTreeMap<String, Vec<String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT p.proname::text, p.prosrc FROM pg_catalog.pg_proc p \
+          WHERE p.pronamespace = 'public'::regnamespace AND p.prokind = 'f' \
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(p.proconfig) c \
+                             WHERE c LIKE 'search_path=%') \
+            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+                             WHERE d.classid = 'pg_catalog.pg_proc'::regclass \
+                               AND d.objid = p.oid AND d.deptype = 'e')",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("the unpinned functions");
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, src) in rows {
+        out.entry(name).or_default().push(src);
+    }
+    out
+}
+
+/// Which of the 14 bodies hold a form that depends on `public` being on the
+/// path: five below 491, and at 491 only the two that render a `regclass`,
+/// where the prefix it gains is dropped (the registration) or never leaves the
+/// function (the attachment). A function without a path of its own runs on its
+/// caller's, so the ones the 14 reach by name are scanned too, and so are the
+/// ones a constraint, default, policy, index or view calls, which run inside
+/// whatever statement writes or reads the table. (A trigger function always
+/// pins one: `function_search_path_pg_temp_ratchet.rs`.)
+#[sqlx::test(migrations = false)]
+async fn the_491_bodies_do_not_depend_on_public(pool: PgPool) {
+    async fn dependent(pool: &PgPool) -> BTreeMap<String, BTreeSet<String>> {
+        let (rels, types, fns) = public_names(pool).await;
+        let defs = definers(pool).await;
+        MOVED_491
+            .iter()
+            .map(|(sig, _)| {
+                // The one quoted name is pg_catalog's collation.
+                let src = defs[*sig].src.replace("COLLATE \"C\"", "");
+                let forms = public_path_dependent_forms(&src, &rels, &types, &fns);
+                (sig.to_string(), forms)
+            })
+            .filter(|(_, forms)| !forms.is_empty())
+            .collect()
+    }
+    let regclass = BTreeSet::from([
+        "dynamic from %s".to_string(),
+        "reg* rendered as text".to_string(),
+    ]);
+
+    migrate(&pool, &below(491))
+        .await
+        .expect("migrate below 491");
+    let names: BTreeSet<String> = MOVED_491.iter().map(|(s, _)| s.to_string()).collect();
+    assert_eq!(
+        through_public(&definers(&pool).await),
+        names,
+        "491 moves every definer that is on a public path below it"
+    );
+    assert_eq!(
+        dependent(&pool).await.into_keys().collect::<BTreeSet<_>>(),
+        MOVED_491
+            .iter()
+            .filter(|(sig, changes)| !changes.is_empty() || *sig == ATTACH)
+            .map(|(sig, _)| sig.to_string())
+            .collect(),
+        "the bodies with a path-dependent form below 491"
+    );
+
+    migrate(&pool, &below(492)).await.expect("migrate to 491");
+    assert_eq!(
+        dependent(&pool).await,
+        BTreeMap::from([
+            (ATTACH.to_string(), regclass.clone()),
+            (REGISTER.to_string(), regclass),
+        ]),
+        "the bodies with a path-dependent form at 491"
+    );
+    let defs = definers(&pool).await;
+    let register = squeezed(&defs[REGISTER].src);
+    assert_eq!(
+        register.matches("::regclass::text").count(),
+        register
+            .matches("::regclass::text, '^public\\.', '')")
+            .count(),
+        "the registration drops the prefix wherever it renders a table name"
+    );
+    // `FROM %s` takes a `regclass`, which renders qualified as the path needs.
+    for sig in [ATTACH, REGISTER] {
+        let src = squeezed(&defs[sig].src);
+        assert_eq!(src.matches("FROM %s").count(), 1, "{sig}");
+        assert!(
+            src.contains("FROM %s WHERE %I = $1%s)', v_fk.rel::regclass, v_fk.col,"),
+            "{sig}: the scanned table is spliced as a regclass"
+        );
+    }
+    let attach = squeezed(&code_only(&defs[ATTACH].src));
+    let uses: Vec<&str> = attach.split("v_binding").skip(1).collect();
+    assert!(uses.len() > 3, "CALIBRATION: the attachment's v_binding");
+    for after in uses {
+        assert!(
+            [" text;", " := ", " is null"]
+                .iter()
+                .any(|u| after.starts_with(u)),
+            "the attachment only declares, sets and tests v_binding for NULL: v_binding{after}"
+        );
+    }
+
+    // The unpinned functions the 14 reach, followed until no new one appears.
+    let (rels, types, fns) = public_names(&pool).await;
+    let unpinned = unpinned_bodies(&pool).await;
+    let mut todo: Vec<String> = names.iter().map(|s| defs[s].src.clone()).collect();
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT p.proname::text FROM pg_catalog.pg_depend d \
+           JOIN pg_catalog.pg_proc p ON p.oid = d.refobjid \
+          WHERE d.refclassid = 'pg_catalog.pg_proc'::regclass \
+            AND d.classid IN ('pg_catalog.pg_constraint'::regclass, \
+                              'pg_catalog.pg_attrdef'::regclass, \
+                              'pg_catalog.pg_policy'::regclass, \
+                              'pg_catalog.pg_class'::regclass, \
+                              'pg_catalog.pg_rewrite'::regclass) \
+            AND p.pronamespace = 'public'::regnamespace",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the functions a stored expression calls");
+    assert!(
+        stored.iter().any(|f| unpinned.contains_key(f)),
+        "CALIBRATION: a policy calls an unpinned function: {stored:?}"
+    );
+    // As a call, so the walk below picks each up like any other.
+    todo.extend(stored.iter().map(|f| format!("{f}(")));
+    let mut reached: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    while let Some(src) = todo.pop() {
+        for w in words(&code_only(&src)) {
+            if w.after != Some('(') || reached.contains_key(w.word) {
+                continue;
+            }
+            for body in unpinned.get(w.word).into_iter().flatten() {
+                reached
+                    .entry(w.word.to_string())
+                    .or_default()
+                    .extend(public_path_dependent_forms(body, &rels, &types, &fns));
+                todo.push(body.clone());
+            }
+        }
+    }
+    assert!(
+        reached.contains_key("epigraph_definer_bypass"),
+        "CALIBRATION: an unpinned function the propagation calls is reached: {reached:?}"
+    );
+    reached.retain(|_, forms| !forms.is_empty());
+    assert_eq!(reached, BTreeMap::new(), "an unpinned callee needs public");
+}
+
+/// 491 changes, on exactly the 14, the path and the listed text; no other
+/// definer, and no owner, ACL, volatility or other setting. It leaves no
+/// definer on a path that lists `public`.
+#[sqlx::test(migrations = false)]
+async fn migration_491_changes_only_its_paths_and_four_bodies(pool: PgPool) {
+    migrate(&pool, &below(491))
+        .await
+        .expect("migrate below 491");
+    let mut expected = definers(&pool).await;
+    migrate(&pool, &below(492)).await.expect("migrate to 491");
+    let mut after = definers(&pool).await;
+    for (sig, changes) in MOVED_491 {
+        let d = expected.get_mut(*sig).expect("a definer below 491");
+        d.path = Some("pg_catalog, pg_temp".to_string());
+        d.config = vec!["search_path=pg_catalog, pg_temp".to_string()];
+        if changes.is_empty() {
+            continue;
+        }
+        // One of the changed lines is wrapped, so these compare squeezed.
+        let mut src = squeezed(&d.src);
+        for (old, new, n) in *changes {
+            assert_eq!(src.matches(old).count(), *n, "{sig}: {old} below 491");
+            src = src.replace(old, new);
+        }
+        d.src = src;
+        let a = after.get_mut(*sig).expect("a definer at 491");
+        a.src = squeezed(&a.src);
+    }
+    assert_eq!(after, expected);
+    assert_eq!(through_public(&after), BTreeSet::new());
+}
+
+/// Re-state `epigraph_operator_writes_group` with the body `src` on `path`.
+async fn restate_writes_group(pool: &PgPool, src: &str, path: &str) {
+    sqlx::raw_sql(&format!(
+        "CREATE OR REPLACE FUNCTION {} RETURNS boolean \
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = {path} AS $body${src}$body$",
+        "public.epigraph_operator_writes_group(p_operator uuid, p_group uuid)"
+    ))
+    .execute(pool)
+    .await
+    .expect("re-state the definer");
+}
+
+/// Over another body, or from another path, 491 refuses and changes nothing,
+/// and the precheck names that function alone. POSITIVE CONTROL: with both
+/// back, the precheck is empty and 491 applies.
+#[sqlx::test(migrations = false)]
+async fn migration_491_refuses_another_body_or_path(pool: PgPool) {
+    const PRECHECK: &str = "docs/runbooks/491-precheck.sql";
+    migrate(&pool, &below(491))
+        .await
+        .expect("migrate below 491");
+    assert_eq!(precheck(&pool, PRECHECK).await, Vec::<String>::new());
+    let original = definers(&pool).await[WRITES_GROUP].clone();
+    let old_path = original.path.clone().expect("a pinned path");
+    let delta = format!("{}-- a later delta\n", original.src);
+    for (src, path) in [
+        (delta.as_str(), old_path.as_str()),
+        (original.src.as_str(), "pg_catalog, public, pg_temp"),
+    ] {
+        restate_writes_group(&pool, src, path).await;
+        let before = definers(&pool).await;
+        assert_eq!(precheck(&pool, PRECHECK).await, vec![WRITES_GROUP]);
+        let err = migrate(&pool, &below(492))
+            .await
+            .expect_err("491 over another body or path");
+        assert!(
+            err.contains("is not the function 491 moves") && err.contains(WRITES_GROUP),
+            "the refusal names the function: {err}"
+        );
+        assert_eq!(definers(&pool).await, before, "a refused 491");
+    }
+    restate_writes_group(&pool, &original.src, &old_path).await;
+    assert_eq!(precheck(&pool, PRECHECK).await, Vec::<String>::new());
+
+    // Each of the 14 is in both lists: on another path it is the one function
+    // the precheck lists and the one 491 names in its refusal.
+    for (sig, _) in MOVED_491 {
+        let set_path = |path: String| format!("ALTER FUNCTION {sig} SET search_path = {path}");
+        let own = definers(&pool).await[*sig]
+            .path
+            .clone()
+            .expect("a pinned path");
+        let other = if own == "public, pg_temp" {
+            "pg_catalog, public, pg_temp"
+        } else {
+            "public, pg_temp"
+        };
+        sqlx::raw_sql(&set_path(other.to_string()))
+            .execute(&pool)
+            .await
+            .expect("put it on another path");
+        assert_eq!(precheck(&pool, PRECHECK).await, vec![*sig]);
+        let err = migrate(&pool, &below(492))
+            .await
+            .expect_err("491 over another path");
+        assert!(
+            err.contains(&format!("491: {sig} is not the function 491 moves")),
+            "the refusal names the function: {err}"
+        );
+        sqlx::raw_sql(&set_path(own))
+            .execute(&pool)
+            .await
+            .expect("put its path back");
+    }
+    assert_eq!(precheck(&pool, PRECHECK).await, Vec::<String>::new());
+
+    // A trigger function without a path of its own is listed, not refused.
+    let ddl = |path: &str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION public.probe_491() RETURNS trigger LANGUAGE plpgsql \
+             {path} AS $$ BEGIN RETURN NULL; END $$; \
+             CREATE OR REPLACE TRIGGER probe_491 AFTER UPDATE ON public.evidence \
+             FOR EACH STATEMENT EXECUTE FUNCTION public.probe_491();"
+        )
+    };
+    for (path, listed) in [
+        ("", vec!["probe_491()".to_string()]),
+        ("SET search_path = public, pg_temp", vec![]),
+    ] {
+        sqlx::raw_sql(&ddl(path))
+            .execute(&pool)
+            .await
+            .expect("plant a trigger function");
+        assert_eq!(precheck(&pool, PRECHECK).await, listed, "path {path:?}");
+    }
+    migrate(&pool, &below(492))
+        .await
+        .expect("POSITIVE CONTROL: over the listed body and path, 491 applies");
+}
+
+/// `docs/runbooks/491-precheck.sql` on a database that does not have 459 yet
+/// lists the five functions 459 re-states and no other, and its header and the
+/// README entry name each of them; with 459 applied it lists none.
+#[sqlx::test(migrations = false)]
+async fn the_491_precheck_lists_five_functions_before_459(pool: PgPool) {
+    const PRECHECK: &str = "docs/runbooks/491-precheck.sql";
+    const FIVE: [&str; 5] = [
+        "public.epigraph_agent_prompt_history(uuid)",
+        "public.epigraph_record_legacy_succession(uuid, uuid, text, text)",
+        "public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)",
+        "public.epigraph_role_agents_follow_lineage()",
+        "public.epigraph_role_derived_memberships(uuid, timestamp with time zone)",
+    ];
+    let header = repo_text(PRECHECK);
+    let readme = repo_text("migrations/README.md");
+    let entry = readme
+        .split("- **491**:")
+        .nth(1)
+        .and_then(|t| t.split("\n\n").next())
+        .expect("the README entry");
+    for sig in FIVE {
+        assert!(header.contains(&format!("\n--   {sig}\n")), "header: {sig}");
+        let name = sig.trim_start_matches("public.").split('(').next().unwrap();
+        assert!(entry.contains(&format!("`{name}`")), "README: {name}");
+    }
+    for version in [440, 445, 458] {
+        migrate(&pool, &below(version + 1))
+            .await
+            .expect("migrate below 459");
+        assert_eq!(precheck(&pool, PRECHECK).await, FIVE, "at {version}");
+    }
+    migrate(&pool, &below(460)).await.expect("migrate to 459");
+    assert_eq!(precheck(&pool, PRECHECK).await, Vec::<String>::new());
+}
+
+/// `docs/runbooks/491-undo.sql` puts every definer back as it was below 491,
+/// twice over. A path-only function a later migration re-stated keeps its
+/// path; over another body of one of the four it refuses and changes nothing.
+#[sqlx::test(migrations = false)]
+async fn the_491_undo_restores_the_bodies_and_paths_below_it(pool: PgPool) {
+    let undo = repo_text("docs/runbooks/491-undo.sql");
+    migrate(&pool, &below(491))
+        .await
+        .expect("migrate below 491");
+    let before = definers(&pool).await;
+    migrate(&pool, &below(492)).await.expect("migrate to 491");
+    let moved = definers(&pool).await;
+    assert_ne!(moved, before, "CALIBRATION: 491 changed the definers");
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&undo)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} undo applies: {e}"));
+        assert_eq!(definers(&pool).await, before, "after the {run} undo");
+    }
+
+    let delta = format!("{}-- a later delta\n", moved[WRITES_GROUP].src);
+    restate_writes_group(&pool, &delta, "pg_catalog, pg_temp").await;
+    let restated = definers(&pool).await;
+    sqlx::raw_sql(&undo)
+        .execute(&pool)
+        .await
+        .expect("the undo over a re-stated path-only function");
+    assert_eq!(definers(&pool).await, restated);
+
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION public.epigraph_inherit_tenancy_stmt() RETURNS trigger \
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp \
+         AS $$ BEGIN RETURN NULL; END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("another body");
+    let foreign = definers(&pool).await;
+    // The undo opens its own transaction; dropping the connection ends it.
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    let r = sqlx::raw_sql(&undo).execute(&mut conn).await;
+    assert_eq!(sqlstate(&r).as_deref(), Some("55000"), "{r:?}");
+    drop(conn);
+    assert_eq!(definers(&pool).await, foreign, "a refused undo");
+}
+
+/// One resolution 491 settles: attaching an agent to a role counts a key's
+/// columns with `array_length`. Below 491 a `public.array_length` for the
+/// column's exact type answers instead, so a bound agent reads as unbound and
+/// is refused (ROL03); at 491 the built-in answers and the agent is attached.
+#[sqlx::test(migrations = false)]
+async fn the_role_attach_counts_with_the_built_in_from_491(pool: PgPool) {
+    async fn attach_bound_agent(pool: &PgPool) -> Option<String> {
+        let agent = seed_plain_agent(pool).await;
+        sqlx::query("INSERT INTO public.agent_capabilities (agent_id) VALUES ($1)")
+            .bind(agent)
+            .execute(pool)
+            .await
+            .expect("a row that binds the agent");
+        let r = sqlx::query(
+            "SELECT public.epigraph_attach_agent_to_role('role:t491', $1, NULL, NULL, 'why')",
+        )
+        .bind(agent)
+        .execute(pool)
+        .await;
+        sqlstate(&r)
+    }
+    migrate(&pool, &below(491))
+        .await
+        .expect("migrate below 491");
+    let node = seed_plain_agent(&pool).await;
+    sqlx::query(
+        "INSERT INTO public.platform_roles \
+             (key, elevates, reads_audit, role_node_id, description) \
+         VALUES ('role:t491', false, false, $1, 'test role')",
+    )
+    .bind(node)
+    .execute(&pool)
+    .await
+    .expect("seed the role");
+    // Planted before the first call: a session keeps the plans it has made.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.array_length(smallint[], integer) RETURNS integer \
+         LANGUAGE sql IMMUTABLE AS $$ SELECT 0 $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("the public overload");
+    assert_eq!(
+        attach_bound_agent(&pool).await.as_deref(),
+        Some("ROL03"),
+        "CALIBRATION: below 491 the overload answers"
+    );
+    migrate(&pool, &below(492)).await.expect("migrate to 491");
+    assert_eq!(attach_bound_agent(&pool).await, None, "at 491");
 }
