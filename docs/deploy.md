@@ -550,6 +550,34 @@ rely on the binary's default, so that the schedule states how much one run may
 do. A run that reaches the cap exits 0, reports `model_call_cap_reached` and
 `unasked`, and leaves the seeds it did not finish due for the next run.
 
+What a sweep does when the model gives no usable verdict on a pair:
+
+- **On no pair of the run** (one pair or many): the run exits 1, reports
+  `no_usable_verdict: true`, and leaves every seed due. The run also asks the
+  model a control question about two fixed pairs (`control_answered`).
+  - Answered: the model works, so the declined pairs are noted on their
+    `match_candidates` rows. The next run does not ask about them again and
+    finishes their seeds. A claim the model always declines therefore fails one
+    run, or a few under a cap below about 10, and not every run.
+  - Not answered: nothing is noted, no further pair is asked about, and every run
+    exits 1 until the model or the prompt works again.
+- **On some pairs:** the run exits 0 and notes them (`given_up`). A seed is
+  finished when another of its pairs has a verdict; otherwise the next run
+  finishes it.
+- **A run with stored verdicts to use and nothing usable for the rest** exits 0
+  if no call failed and the control question was answered.
+
+A noted pair is `pending`, never rejected. It shows in the review queue with
+`verifier_declined: true`, and cannot be promoted without a verdict (422,
+`VERIFIER_DECLINED`); it can be rejected. It is asked about again when either
+claim's text, the model or the prompt changes.
+
+After three declined pairs of a claim that has no verdict in the run, the model is
+asked about that claim beside a fixed text. If it declines that too, the claim's
+other pairs are noted without asking, so such a claim costs about 10 calls however
+many candidates it has. Otherwise its other pairs are asked about as usual: what
+the model does with one claim settles nothing for its matches.
+
 ### Step 11 — Bind writers and arm, when you are ready
 
 A fresh database starts **unarmed**: claims by agents that are not bound to a
