@@ -237,6 +237,15 @@ WALKERS = {
     "crates/epigraph-db/tests/custodian_role.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/edge_writer_signing_ratchet.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/elevated_access.rs": ("migrations/*",),
+    # Every production source that could call the content-lineage hull.
+    "crates/epigraph-db/tests/lineage_hull_callers_ratchet.rs": (
+        "crates/*/src/*",
+        "migrations/*",
+        "ops/*",
+        "scripts/*",
+        "services/*",
+        "tools/*",
+    ),
     # Every Cargo.toml in the repository.
     "crates/epigraph-db/tests/locked_decisions.rs": ("*Cargo.toml",),
     "crates/epigraph-db/tests/maintenance_surface_register.rs": (),
