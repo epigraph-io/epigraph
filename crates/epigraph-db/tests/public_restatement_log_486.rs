@@ -10,7 +10,7 @@
 //! * a recorded row takes one subtransaction, any other link none;
 //! * the application role reaches neither the table nor the function;
 //! * the triggers' types are `RESTATEMENT_EDGE_TYPES`;
-//! * `docs/runbooks/486-undo.sql`.
+//! * `docs/runbooks/486-undo.sql`, and the migration run again after it.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -735,7 +735,8 @@ async fn the_triggers_name_the_rescans_types(pool: PgPool) {
     }
 }
 
-/// The undo runs twice, stops the recording and keeps the rows.
+/// The undo runs twice, stops the recording and keeps the rows. The migration
+/// file run again after it goes on with the same table, as closed as before.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_486_undo_stops_the_record_and_keeps_the_rows(pool: PgPool) {
     let w = world(&pool).await;
@@ -759,4 +760,25 @@ async fn the_486_undo_stops_the_record_and_keeps_the_rows(pool: PgPool) {
     }
     insert(&pool, w.public2, "derived_from", w.private).await;
     assert_eq!(log(&pool).await.len(), 1, "the old row, and no new one");
+
+    let again = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../migrations/486_public_restatement_log.sql"),
+    )
+    .expect("486");
+    let acl = "SELECT relacl::text FROM pg_class WHERE relname = 'public_restatement_log'";
+    let before: String = sqlx::query_scalar(acl).fetch_one(&pool).await.expect("acl");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::raw_sql(&again)
+        .execute(&mut *tx)
+        .await
+        .expect("486 after its undo");
+    tx.commit().await.expect("commit");
+    let after: String = sqlx::query_scalar(acl).fetch_one(&pool).await.expect("acl");
+    assert_eq!(after, before);
+    assert!(!after.contains("epigraph_app"), "{after}");
+    let edge = link(&pool, w.a, w.public, "derived_from", w.private2).await;
+    let rows = log(&pool).await;
+    assert_eq!(rows.len(), 2, "the old row and the new one");
+    assert_eq!(rows[1].edge_id, edge);
 }

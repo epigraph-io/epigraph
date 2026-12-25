@@ -7907,7 +7907,8 @@ the commit that closes it. No block is open.
   is re-stated and no row changed. Pinned by `epigraph-db/tests/public_restatement_log_486.rs`.
   **Deploy order:** none against the binaries or the other open migrations; `CREATE TRIGGER` waits
   for open writers of `edges` (`lock_timeout` 3s; re-run on a timeout). Undo:
-  `docs/runbooks/486-undo.sql`, in any order; it keeps the table. **Validated on throwaway databases only.**
+  `docs/runbooks/486-undo.sql`, in any order; it keeps the table, and the file can be run again after
+  it. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

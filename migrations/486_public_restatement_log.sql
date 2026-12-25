@@ -71,11 +71,12 @@
 -- DEPLOY ORDER: none; no binary reads or needs it. It re-states no function and
 -- depends on no migration after 450.
 --
--- Undo: `docs/runbooks/486-undo.sql`.
+-- Undo: `docs/runbooks/486-undo.sql`. It keeps the table; this file can then be
+-- run again, and goes on with the table and rows it finds.
 
 SET LOCAL lock_timeout = '3s';
 
-CREATE TABLE public.public_restatement_log (
+CREATE TABLE IF NOT EXISTS public.public_restatement_log (
     id                     uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     recorded_at            timestamptz NOT NULL DEFAULT now(),
     operation              text NOT NULL CHECK (operation IN ('insert', 'repoint')),
