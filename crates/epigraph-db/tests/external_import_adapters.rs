@@ -26,9 +26,9 @@ use epigraph_crypto::AgentSigner;
 use epigraph_db::repos::edge_signature::{EdgeSignatureRepository, EdgeSigningKey};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    ClaimImport, DbError, EdgeImport, ExternalEdgeImport, ExternalIdentityRepository,
-    ExternalImport, ExternalPaperImport, ExternalRef, PaperImport, ScopedPool, SessionGucMode,
-    SupersedeActor, SupersedeTool,
+    ClaimImport, ClaimRepository, DbError, EdgeImport, ExternalEdgeImport,
+    ExternalIdentityRepository, ExternalImport, ExternalPaperImport, ExternalRef, PaperImport,
+    ScopedPool, SessionGucMode, SupersedeActor, SupersedeTool,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -386,6 +386,75 @@ async fn a_statement_graph_re_imports_as_a_no_op(pool: PgPool) {
     );
     let again = import_statements(&to, &graph).await;
     assert!(again.iter().all(Outcome::is_unchanged), "{again:?}");
+}
+
+/// A changed statement that links name: the links follow it, whether the
+/// administrative cascade that re-points a superseded claim's edges has run
+/// before the links are imported or not, and the graph is then stable.
+#[sqlx::test(migrations = "../../migrations")]
+async fn links_follow_a_changed_statement_and_the_graph_settles(pool: PgPool) {
+    for cascaded in [false, true] {
+        let to = Importer::new(&pool, &format!("k9follow-{cascaded}")).await;
+        let mut graph: Value = serde_json::from_str(STATEMENTS).expect("fixture");
+        let first = import_statements(&to, &graph).await;
+        assert!(first.iter().all(Outcome::is_inserted), "{first:?}");
+
+        // RAaaa is an end of both links, a directed and a symmetric one.
+        graph["statements"]["RAaaa"]["assertion"] = json!("Method A reaches 85 percent.");
+        graph["statements"]["RAaaa"]["revision"] = json!("2");
+        let mut statements = graph.clone();
+        statements["links"] = json!([]);
+        let changed = import_statements(&to, &statements).await;
+        let Outcome::Claim(ExternalImport::Superseded { old, new }) = changed[0] else {
+            panic!("a changed statement supersedes: {changed:?}");
+        };
+        assert!(changed[1..].iter().all(Outcome::is_unchanged));
+        if cascaded {
+            let mut conn = pool.acquire().await.expect("maintenance connection");
+            ClaimRepository::migrate_superseded_edges_conn(&mut conn, old, new)
+                .await
+                .expect("cascade");
+        }
+
+        let links = import_statements(&to, &graph).await.split_off(3);
+        // The cascade moves a supporting link itself, so the import finds it
+        // in place. It leaves a contradiction on the claim it was made of; the
+        // source states it of the new version, so the import writes that.
+        assert_eq!(links[0].is_unchanged(), cascaded, "{links:?}");
+        if !cascaded {
+            assert!(
+                matches!(
+                    links[0],
+                    Outcome::Edge(ExternalEdgeImport::Superseded { .. })
+                ),
+                "{links:?}"
+            );
+        }
+        assert!(
+            matches!(
+                links[1],
+                Outcome::Edge(ExternalEdgeImport::Superseded { .. })
+            ),
+            "{links:?}"
+        );
+        for (end, in_force) in [(old, 0), (new, 2)] {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM edges \
+                  WHERE (source_id = $1 OR target_id = $1) AND valid_to IS NULL \
+                    AND properties ? 'external'",
+            )
+            .bind(end)
+            .fetch_one(&pool)
+            .await
+            .expect("links in force");
+            assert_eq!(n, in_force, "cascaded {cascaded}: links on {end}");
+        }
+
+        let before = to.footprint().await;
+        let again = import_statements(&to, &graph).await;
+        assert!(again.iter().all(Outcome::is_unchanged), "{again:?}");
+        assert_eq!(to.footprint().await, before, "a re-import writes nothing");
+    }
 }
 
 fn refused_as_retired<T: std::fmt::Debug>(r: Result<T, DbError>) {
