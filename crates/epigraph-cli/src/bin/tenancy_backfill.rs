@@ -2737,7 +2737,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // principal stamped yet (`Viewer::resolve` runs before the stamp exists):
     // under a non-member owner both reads are filtered to nothing, and every
     // viewer resolves to public-only (loud, fail-closed).
-    ("epigraph_live_memberships", 164),
+    ("epigraph_live_memberships", 77),
     // 165, role-derived group membership. The four table triggers of
     // `group_role_bindings` read `platform_roles` and `groups` and write
     // `security_events` (`platform.` family): under a non-member owner the
@@ -3060,7 +3060,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // owner without UPDATE on `mass_functions` every promotion is refused
     // 42501 (loud).
     ("epigraph_promote_hypothesis_bbas", 422),
-    // 346, 077's group-admin predicate re-bodied over 236's bound
+    // 077's group-admin predicate, re-bodied by 346 over 236's bound
     // `epigraph_live_memberships(principal)`. It is the WITH CHECK of 077's
     // `group_memberships_tenancy` and an arm of the privatization plan
     // policies, and 181's re-key mark asks it. Its body reads no table
@@ -3069,7 +3069,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // owner that may not EXECUTE the bound read every call raises 42501 (every
     // roster write refused: loud, fail-closed). Registered so the pre-flight
     // sees an owner the guarded `OWNER TO` failed to set.
-    ("epigraph_is_group_admin", 346),
+    ("epigraph_is_group_admin", 77),
     // 356 (backlog d7ee64a6), the declared agent scopes record: the audit
     // trigger and the two maintenance verbs. All three write through row
     // security and 123's reserved-prefix policy, whose arms a maintenance or
@@ -7375,7 +7375,7 @@ mod definer_register_tests {
         }
     }
 
-    /// `verify`'s app-grant check covers the definers of 077 and 106 that the
+    /// `verify`'s app-grant check covers the seven definers of 077 and 106 that the
     /// request path calls: each one the application role cannot EXECUTE is
     /// reported. CONTROL: at head all pass.
     #[sqlx::test(migrations = "../../migrations")]
@@ -7388,6 +7388,8 @@ mod definer_register_tests {
             "a database migrated to head passes"
         );
         for (n, signature) in [
+            "public.epigraph_is_group_admin(uuid)",
+            "public.epigraph_live_memberships(uuid)",
             "public.epigraph_is_group_creator(uuid)",
             "public.epigraph_ensure_personal_group(uuid)",
             "public.epigraph_provision_oauth_agent(bytea, text, text)",
