@@ -25,6 +25,8 @@
 //!   report the share did not list;
 //! * an application session cannot write either audit event itself;
 //! * a narrowing without the person's own sign-in lists the rows that stay;
+//! * a generation or a plan claim the caller cannot read stays, is named
+//!   nowhere, and the answer says only that something was left out;
 //! * operation atoms stay, and a teammate's generation that repeats one needs it
 //!   shared too;
 //! * the share locks the row before any claim, as a plan edit does;
@@ -443,6 +445,57 @@ async fn return_rows(pool: &PgPool, s: &AppRole, agent: Uuid, wf: Uuid) -> Vec<(
         .collect()
 }
 
+/// Evolve the "gather" step of `workflow`, generation `generation` of `name`.
+/// The `executes` edge stays on the old version; the new one, returned, belongs
+/// to the plan by its step lineage alone.
+async fn evolve_the_gather_step(
+    pool: &PgPool,
+    c: &Cast,
+    name: &str,
+    workflow: Uuid,
+    generation: u32,
+) -> Uuid {
+    let old: Uuid = sqlx::query_scalar(
+        "SELECT c.id FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_id = $1 AND e.relationship = 'executes' AND c.content LIKE $2 \
+            AND c.properties ->> 'level' = '2'",
+    )
+    .bind(workflow)
+    .bind(format!("%gather {generation}"))
+    .fetch_one(pool)
+    .await
+    .expect("step");
+    tools::evolve_step::evolve_step(
+        &c.s.server,
+        &viewer(pool, c.alice).await,
+        EvolveStepParams {
+            parent_id: old.to_string(),
+            canonical_name: None,
+            step_index: None,
+            step_lineage_id: String::new(),
+            content: format!("{name}: gather {generation}, and check it"),
+            edge_type: "supersedes".to_string(),
+            rationale: Some("refined".to_string()),
+            level: Some(2),
+        },
+        Some(&token(c.alice)),
+    )
+    .await
+    .expect("evolve_step");
+    let new: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT n.id FROM claims o JOIN claims n ON n.step_lineage_id = o.step_lineage_id \
+          WHERE o.id = $1 AND n.id <> o.id \
+            AND NOT EXISTS (SELECT 1 FROM edges e \
+                             WHERE e.target_id = n.id AND e.relationship = 'executes')",
+    )
+    .bind(old)
+    .fetch_all(pool)
+    .await
+    .expect("the new version");
+    assert_eq!(new.len(), 1, "PRECONDITION: {new:?}");
+    new[0]
+}
+
 /// Alice (a person), her home group, a team she writes, and a teammate.
 struct Cast {
     s: AppRole,
@@ -475,39 +528,13 @@ async fn a_shared_workflow_moves_whole_and_comes_back_whole(pool: PgPool) {
     let name = "wfs-whole-plan";
     let gen0 = ingest(&pool, &c.s, c.alice, c.home, name, 0).await;
     let gen1 = ingest(&pool, &c.s, c.alice, c.home, name, 1).await;
-    // A superseded version of a step: executed by no row any more.
-    let old: Uuid = sqlx::query_scalar(
-        "SELECT c.id FROM edges e JOIN claims c ON c.id = e.target_id \
-          WHERE e.source_id = $1 AND e.relationship = 'executes' AND c.content LIKE '%gather 1' \
-            AND c.properties ->> 'level' = '2'",
-    )
-    .bind(gen1)
-    .fetch_one(&pool)
-    .await
-    .expect("step");
-    tools::evolve_step::evolve_step(
-        &c.s.server,
-        &viewer(&pool, c.alice).await,
-        EvolveStepParams {
-            parent_id: old.to_string(),
-            canonical_name: None,
-            step_index: None,
-            step_lineage_id: String::new(),
-            content: format!("{name}: gather 1, and check it"),
-            edge_type: "supersedes".to_string(),
-            rationale: Some("refined".to_string()),
-            level: Some(2),
-        },
-        Some(&token(c.alice)),
-    )
-    .await
-    .expect("evolve_step");
+    let evolved = evolve_the_gather_step(&pool, &c, name, gen1, 1).await;
 
     let rows = [gen0, gen1];
     let plan = plan_claims(&pool, &rows, false).await;
     let atoms = plan_claims(&pool, &rows, true).await;
     assert!(
-        plan.contains(&old) && plan.len() >= 7,
+        plan.contains(&evolved) && plan.len() >= 7,
         "PRECONDITION: {plan:?}"
     );
     assert!(!atoms.is_empty(), "PRECONDITION");
@@ -541,6 +568,9 @@ async fn a_shared_workflow_moves_whole_and_comes_back_whole(pool: PgPool) {
         assert_eq!(outcome_of(&done, row), "shared", "{done}");
     }
     assert_eq!(done["undo"], effects["undo"], "the dry run told the undo");
+    for said in [effects, &done] {
+        assert_eq!(said["unreadable_parts_left_out"], false, "{said}");
+    }
     assert_eq!(uuids(&done["undo"]["workflow_ids"]), BTreeSet::from(rows));
     assert_eq!(
         pairs(&pool, &rows, &plan).await,
@@ -576,6 +606,7 @@ async fn a_shared_workflow_moves_whole_and_comes_back_whole(pool: PgPool) {
     for row in rows {
         assert_eq!(outcome_of(&back, row), "returned", "{back}");
     }
+    assert_eq!(back["unreadable_parts_left_out"], false, "{back}");
     assert_eq!(pairs(&pool, &rows, &plan).await, only(c.home));
     assert_eq!(finds(&pool, &c.s, c.bob, name).await, 0);
     assert_eq!(audits(&pool, "workflow.returned_from_team").await.len(), 1);
@@ -1591,4 +1622,286 @@ async fn a_narrowing_without_a_sign_in_lists_the_rows_that_stay(pool: PgPool) {
             "{apart:?}"
         );
     }
+}
+
+/// The share's rows, by their own definer, without the claims.
+async fn share_row_outcomes(
+    pool: &PgPool,
+    c: &Cast,
+    agent: Uuid,
+    wf: Uuid,
+) -> Vec<epigraph_db::WorkflowRowOutcome> {
+    let v = viewer(pool, agent).await;
+    let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+    WorkflowRepository::share_rows_conn(&mut conn, &[wf], c.team, "rows only")
+        .await
+        .expect("an outcome")
+}
+
+/// A generation, or a plan claim, that alice cannot read stays where it is and
+/// is named nowhere: the answers say only that something was left out.
+#[sqlx::test(migrations = "../../migrations")]
+async fn parts_the_caller_cannot_read_stay_and_are_not_named(pool: PgPool) {
+    let c = cast(&pool, "wfu").await;
+    for hide_generation in [true, false] {
+        let name = format!("wfu-hidden-{hide_generation}");
+        let wf = ingest(&pool, &c.s, c.alice, c.home, &name, 0).await;
+        let hidden = if hide_generation {
+            ingest(&pool, &c.s, c.alice, c.home, &name, 1).await
+        } else {
+            plan_claims(&pool, &[wf], false).await[0]
+        };
+        let (_, other) = fixture::seed_agent_with_group(&pool, &format!("{name}-other")).await;
+        let table = if hide_generation {
+            "workflows"
+        } else {
+            "claims"
+        };
+        for hide in [
+            format!("UPDATE {table} SET owner_group_id = $1 WHERE id = $2"),
+            "UPDATE edges SET owner_group_id = $1 WHERE $2 IN (source_id, target_id)".to_string(),
+        ] {
+            past_the_triggers(&pool, &hide, other, hidden).await;
+        }
+        let silent = |said: &str| {
+            for id in [hidden, other] {
+                assert!(!said.contains(&id.to_string()), "{id} is named: {said}");
+            }
+        };
+        let left_out = |body: &Value| {
+            assert_eq!(body["unreadable_parts_left_out"], true, "{body}");
+            assert_eq!(body["workflows"].as_array().map(Vec::len), Some(1));
+            silent(&body.to_string());
+        };
+
+        // A refusal lists the readable claims behind, and only them.
+        let behind = share_row_outcomes(&pool, &c, c.alice, wf).await;
+        assert_eq!(behind.len(), 1, "{behind:?}");
+        assert_eq!(behind[0].outcome, "refused_plan_behind", "{behind:?}");
+        assert!(!behind[0].claims_behind.is_empty(), "{behind:?}");
+        silent(&format!("{behind:?}"));
+
+        let dry = share_workflow(&pool, &c.s, c.alice, wf, c.team, true)
+            .await
+            .expect("dry run");
+        left_out(&dry["plan"]["effects"]);
+        silent(&dry.to_string());
+        let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+            .await
+            .expect("share");
+        left_out(&done);
+        assert_eq!(outcome_of(&done, wf), "shared", "{done}");
+        // While its claims are the team's, the row's return lists those behind.
+        let behind = return_outcomes(&pool, &c.s, c.alice, wf).await;
+        assert_eq!(behind.len(), 1, "{behind:?}");
+        assert_eq!(behind[0].outcome, "refused_plan_behind", "{behind:?}");
+        silent(&format!("{behind:?}"));
+        let back = take_back(
+            &pool,
+            &c.s,
+            c.alice,
+            strings(&done["undo"]["claim_ids"]),
+            strings(&done["undo"]["workflow_ids"]),
+        )
+        .await
+        .expect("undo");
+        left_out(&back);
+        assert_eq!(outcome_of(&back, wf), "returned", "{back}");
+        let stayed: Uuid =
+            sqlx::query_scalar(&format!("SELECT owner_group_id FROM {table} WHERE id = $1"))
+                .bind(hidden)
+                .fetch_one(&pool)
+                .await
+                .expect("hidden");
+        assert_eq!(stayed, other, "it stays where it was");
+    }
+}
+
+/// The share: the home group must be one the caller still writes, and every
+/// version of a step must be with the team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_needs_a_writer_of_home_and_every_step_version(pool: PgPool) {
+    let c = cast(&pool, "wfw").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfw-versions", 0).await;
+    let evolved = evolve_the_gather_step(&pool, &c, "wfw-versions", wf, 0).await;
+    let role = "UPDATE group_memberships SET role = $3 WHERE group_id = $1 AND agent_id = $2";
+    for (as_role, want) in [
+        ("reader", "refused_not_writer"),
+        ("admin", "refused_plan_behind"),
+    ] {
+        sqlx::query(role)
+            .bind(c.home)
+            .bind(c.alice)
+            .bind(as_role)
+            .execute(&pool)
+            .await
+            .expect("role");
+        let out = share_row_outcomes(&pool, &c, c.alice, wf).await;
+        assert_eq!(out[0].outcome, want, "{as_role}: {out:?}");
+    }
+
+    let rest: Vec<Uuid> = plan_claims(&pool, &[wf], false)
+        .await
+        .into_iter()
+        .filter(|id| *id != evolved)
+        .collect();
+    let v = viewer(&pool, c.alice).await;
+    let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+    sqlx::query("SELECT * FROM epigraph_share_claims_with_team($1, $2, 'one version less', false)")
+        .bind(&rest)
+        .bind(c.team)
+        .execute(&mut *conn)
+        .await
+        .expect("all but the evolved version");
+    assert_eq!(pairs(&pool, &[], &rest).await, only(c.team), "PRECONDITION");
+    drop(conn);
+    let out = share_row_outcomes(&pool, &c, c.alice, wf).await;
+    assert_eq!(out[0].outcome, "refused_plan_behind", "{out:?}");
+    assert_eq!(out[0].claims_behind, vec![evolved], "{out:?}");
+}
+
+/// Each refusal of the return, one condition at a time, and nothing changed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_goes_home_only_as_the_persons_own_undo(pool: PgPool) {
+    let c = cast(&pool, "wfh").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfh-return", 0).await;
+    share_workflow(&pool, &c.s, c.alice, gen0, c.team, false)
+        .await
+        .expect("share");
+    let says = |agent: Uuid, want: &'static str| {
+        let (pool, c) = (&pool, &c);
+        async move {
+            assert_eq!(
+                return_rows(pool, &c.s, agent, gen0).await,
+                vec![(gen0, want.to_string())]
+            );
+        }
+    };
+    // CONTROL: nothing but its claims keeps it.
+    says(c.alice, "refused_plan_behind").await;
+
+    // An agent of alice's, and another person who acts from her home group.
+    for (label, person, want) in [
+        ("wfh-crew", false, "refused_undo_not_human"),
+        ("wfh-carol", true, "refused_not_own"),
+    ] {
+        let (other, _) = fixture::seed_agent_with_group(&pool, label).await;
+        {
+            let mut conn = pool.acquire().await.expect("conn");
+            epigraph_db::AgentRepository::link_operator(&mut conn, other, c.alice)
+                .await
+                .expect("link");
+        }
+        if person {
+            fixture::make_human_operator(&pool, other).await;
+        }
+        add_member(&pool, c.team, other, "writer").await;
+        let before = image(&pool).await;
+        says(other, want).await;
+        assert_eq!(image(&pool).await, before, "nothing was changed");
+    }
+    let before = image(&pool).await;
+
+    // A record its reporter owns stays the reporter's, so it is not one the
+    // row would take home: it says somebody works with the plan.
+    let bob = viewer(&pool, c.bob).await;
+    for report in [false, true] {
+        let id = {
+            let mut conn = c.s.scoped.acquire_as(&bob).await.expect("conn");
+            if report {
+                outcome_report(&mut conn, gen0, Some(c.bob), true).await
+            } else {
+                run_record(&mut conn, gen0, true).await
+            }
+        };
+        says(c.alice, "refused_built_on").await;
+        delete_records(&pool, &[id]).await;
+    }
+
+    // An edge sealed for the team.
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(c.team)
+    .execute(&pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO edge_encryption (edge_id, group_id, epoch, privacy_tier, encrypted_labels) \
+         SELECT id, $2, 0, 'fully_private', ''::bytea FROM edges \
+          WHERE source_id = $1 AND relationship = 'executes' LIMIT 1",
+    )
+    .bind(gen0)
+    .bind(c.team)
+    .execute(&pool)
+    .await
+    .expect("seal");
+    says(c.alice, "refused_sealed_edge").await;
+    sqlx::query("DELETE FROM edge_encryption")
+        .execute(&pool)
+        .await
+        .expect("unseal");
+
+    // Alice has no home group.
+    let key: String = sqlx::query_scalar("SELECT did_key FROM groups WHERE id = $1")
+        .bind(c.home)
+        .fetch_one(&pool)
+        .await
+        .expect("home");
+    past_the_triggers(
+        &pool,
+        "UPDATE groups SET did_key = 'did:epigraph:test:' || $2::text WHERE id = $1",
+        c.home,
+        Uuid::new_v4(),
+    )
+    .await;
+    says(c.alice, "refused_no_home").await;
+    let err = take_back(&pool, &c.s, c.alice, vec![], vec![gen0.to_string()])
+        .await
+        .expect_err("nowhere to take it");
+    assert!(err.message.contains("no home group"), "{err:?}");
+    sqlx::query("UPDATE groups SET did_key = $1 WHERE id = $2")
+        .bind(key)
+        .bind(c.home)
+        .execute(&pool)
+        .await
+        .expect("home again");
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+}
+
+/// A generation whose claims are home waits for the one whose claims are not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lineage_comes_back_whole_or_not_at_all(pool: PgPool) {
+    let c = cast(&pool, "wfz").await;
+    let gen0 = ingest(&pool, &c.s, c.alice, c.home, "wfz-return", 0).await;
+    let gen1 = ingest(&pool, &c.s, c.alice, c.home, "wfz-return", 1).await;
+    share_workflow(&pool, &c.s, c.alice, gen0, c.team, false)
+        .await
+        .expect("share");
+    let first = plan_claims(&pool, &[gen0], false).await;
+    let v = viewer(&pool, c.alice).await;
+    {
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        epigraph_db::ClaimRepository::narrow_conn(
+            &mut conn,
+            &first,
+            epigraph_db::NarrowTo::Private,
+            "one generation",
+        )
+        .await
+        .expect("claims home");
+    }
+    let mut want = vec![
+        (gen0, "refused_generation_behind".to_string()),
+        (gen1, "refused_plan_behind".to_string()),
+    ];
+    want.sort();
+    let mut said = return_rows(&pool, &c.s, c.alice, gen0).await;
+    said.sort();
+    assert_eq!(said, want);
+    assert_eq!(
+        generation_owners(&pool, "wfz-return").await,
+        vec![c.team; 2]
+    );
 }
