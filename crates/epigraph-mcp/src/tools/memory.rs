@@ -602,7 +602,7 @@ pub async fn recall(
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                query = %params.query,
+                query_bytes = params.query.len(),
                 "recall: embedder failed; degrading to lexical-only claims leg, no workflows leg"
             );
             None
