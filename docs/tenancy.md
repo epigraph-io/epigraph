@@ -2864,7 +2864,8 @@ group; no more than one page is ever in that state.
   it was reached from another seed: a lower `closure.max_depth` drops one reached over
   an edge, but a claim of the same revision lineage is always included. The other way out
   is the group whose key holds the claim: a plain `unseal` with its own plan opens it, and
-  this plan can then seal it.
+  this plan can then seal it if its preview is less than four hours old. After that,
+  preview and apply a new seal plan with the claim in it.
 - **A claim left open is reported.** The client exits non-zero and lists the claims,
   the unseal manifest names them in `left_open` until they are sealed, the plan is
   reverted or the claim changes owner, and the re-seal check does not clear
@@ -2954,17 +2955,62 @@ the two do not amount to:
 - **No backfill fills `evidence.embedding`.** A figure unsealed before this job
   existed, or whose job was cancelled, skipped or gave up, keeps a NULL vector until a
   job is queued for it. The `drain_jobs` run in which a job gives up exits 1 and lists
-  it in `failures` with `terminal: true`; the row stays `failed`. To list the figures
-  concerned, on the maintenance login:
+  it in `failures` with `terminal: true`; the row stays `failed`. A job that skipped
+  its figure ends as `completed`. To list the figures that had a job, have no vector
+  and may be sent now, on the maintenance login:
 
   ```sql
-  SELECT DISTINCT e.id
-    FROM jobs j
-    JOIN evidence e
-      ON e.id::text = j.payload #>> '{EvidenceEmbeddingGeneration,evidence_id}'
-   WHERE j.job_type = 'evidence_embedding_generation'
-     AND j.state IN ('failed', 'cancelled') AND e.embedding IS NULL;
+  SELECT e.id
+    FROM evidence e
+    JOIN claims c ON c.id = e.claim_id
+   WHERE e.evidence_type = 'figure' AND e.embedding IS NULL
+     AND COALESCE(e.properties->>'caption', 'none') ~ '\S'
+     -- its jobs have ended
+     AND e.id::text IN (
+           SELECT j.payload #>> '{EvidenceEmbeddingGeneration,evidence_id}' FROM jobs j
+            WHERE j.job_type = 'evidence_embedding_generation'
+            GROUP BY 1
+           HAVING bool_and(j.state IN ('completed', 'failed', 'cancelled')))
+     -- the claim is one whose text is embedded
+     AND COALESCE(c.is_current, true)
+     AND NOT ('telemetry' = ANY(c.labels)) AND c.properties->>'event' IS NULL
+     AND NOT EXISTS (
+           SELECT 1 FROM claims m
+             JOIN edges x ON x.target_id = m.id AND x.target_type = 'claim'
+                         AND x.source_type = 'workflow' AND x.relationship = 'executes'
+             JOIN workflows w ON w.id = x.source_id AND w.embed_opt_out
+            WHERE m.id = c.id OR m.step_lineage_id = c.step_lineage_id)
+     -- it is not sealed
+     AND NOT EXISTS (SELECT 1 FROM claim_encryption s WHERE s.claim_id = c.id)
+     AND NOT EXISTS (SELECT 1 FROM evidence_encryption s WHERE s.evidence_id = e.id)
+     -- a re-seal does not have it open
+     AND COALESCE((
+           SELECT a.action <> 'item.reseal_open' OR p.state = 'reverted'
+             FROM privatization_audit a
+             JOIN privatization_plans p ON p.id = a.plan_id
+            WHERE a.entity_id = c.id AND p.target_group_id = c.owner_group_id
+              AND a.action IN ('item.seal', 'item.unseal', 'item.reseal_open')
+            ORDER BY a.id DESC LIMIT 1), true)
+     -- no applied seal plan may still seal it for the first time
+     AND NOT EXISTS (
+           SELECT 1 FROM privatization_plans p
+             JOIN privatization_plan_items i
+               ON i.plan_id = p.id AND i.kind = 'claim' AND i.entity_id = c.id
+            WHERE p.mode = 'seal' AND p.state IN ('applied', 'applied_with_drift')
+              AND p.created_at > now() - interval '4 hours'
+              AND p.target_group_id = c.owner_group_id
+              AND NOT EXISTS (
+                    SELECT 1 FROM privatization_audit a
+                      JOIN privatization_plans q ON q.id = a.plan_id
+                     WHERE a.entity_id = c.id AND q.target_group_id = p.target_group_id
+                       AND a.action IN ('item.seal', 'item.unseal', 'item.reseal_open')
+                       AND a.created_at >= p.created_at))
+   ORDER BY e.id;
   ```
+
+  The conditions are the job's own (`privatization_seal.rs` runs this query and the job
+  over the same figures). A figure left out because its claim is sealed or due to be is
+  listed once that is over. A figure that never had a job is not listed.
 
   Then queue each again, without `--unique`, which would stop at the first:
   `enqueue_job --job '{"EvidenceEmbeddingGeneration":{"evidence_id":"<id>"}}'`.

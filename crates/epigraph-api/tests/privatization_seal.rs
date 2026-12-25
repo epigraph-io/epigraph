@@ -846,7 +846,9 @@ async fn a_seal_beside_an_uncommitted_vector_leaves_none(pool: PgPool) {
     }
     assert!(waited, "the seal never reached a lock");
     writer.commit().await.expect("the vector commits first");
-    let sealed = seal.await.expect("the seal then succeeds");
+    let sealed = in_time("the seal, once the vector committed", seal)
+        .await
+        .expect("the seal then succeeds");
     assert_eq!(sealed.committed, 1);
 
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM evidence_embeddings")
@@ -2568,6 +2570,14 @@ async fn a_sealed_claim_is_refused_a_vector_by_both_halves_of_the_restore(pool: 
     );
 }
 
+/// `wait`, for at most a minute: a step that never comes fails the test, and says
+/// which it was, instead of hanging it.
+async fn in_time<F: std::future::Future>(what: &str, wait: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(60), wait)
+        .await
+        .unwrap_or_else(|_| panic!("waited a minute for {what}, which never came"))
+}
+
 /// An embedder that records what it is sent and, when it has no permit, waits
 /// inside the call so a test can change the row meanwhile.
 struct WatchedEmbedder {
@@ -2599,7 +2609,10 @@ impl epigraph_embeddings::EmbeddingService for WatchedEmbedder {
     async fn generate(&self, text: &str) -> Result<Vec<f32>, epigraph_embeddings::EmbeddingError> {
         self.seen.lock().expect("lock").push(text.to_string());
         self.called.notify_one();
-        self.permits.acquire().await.expect("open").forget();
+        in_time("the test's permit to answer", self.permits.acquire())
+            .await
+            .expect("open")
+            .forget();
         self.inner.generate(text).await
     }
 
@@ -2934,6 +2947,15 @@ async fn a_claim_of_a_reverted_plan_is_not_held_for_sealing(pool: PgPool) {
         .expect("open for a re-seal");
     rig.assert_held("open for a re-seal").await;
 
+    // Only the owning group's re-seal counts: to another it is an ordinary claim.
+    let (_, other_group) = viewer_fixture::seed_agent_with_group(&pool, "new-owner").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    re_own(&mut conn, &[rig.claim], other_group).await;
+    assert!(rig.claim_is_readable().await, "another group's claim");
+    re_own(&mut conn, &[rig.claim], world.target_group).await;
+    drop(conn);
+    rig.assert_held("back with the plan's group").await;
+
     let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
     let job = fx::revert_job(plan, world.actor, &correlation);
     fx::run_revert(&fx::scoped(&pool).await, &job, 50)
@@ -2957,6 +2979,20 @@ async fn a_claim_due_its_first_seal_is_not_sent_to_the_provider(pool: PgPool) {
     make_keyed(&pool, world.target_group).await;
     let rig = HeldRig::new(&pool, &world, "about to be sealed").await;
     assert!(rig.claim_is_readable().await, "CALIBRATION: no plan yet");
+    let (restrict, _) = fx::create_plan(&pool, &world, &[rig.claim]).await;
+    fx::run_plan(
+        &pool,
+        &world,
+        &fx::scoped(&pool).await,
+        restrict,
+        "applying",
+    )
+    .await;
+    assert_eq!(fx::plan_state(&pool, restrict).await, "applied", "PREMISE");
+    assert!(
+        rig.claim_is_readable().await,
+        "a restrict plan seals nothing"
+    );
 
     let first = applied_seal_plan(&pool, &world, &[rig.claim]).await;
     rig.assert_held("applied, not sealed").await;
@@ -2991,6 +3027,239 @@ async fn a_claim_due_its_first_seal_is_not_sent_to_the_provider(pool: PgPool) {
     // A plan made after that is a new decision to seal it.
     applied_seal_plan(&pool, &world, &[rig.claim]).await;
     rig.assert_held("a later plan").await;
+}
+
+/// A seal plan whose apply found drift may still seal its claims, so it holds them
+/// as an `applied` one does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_plan_applied_with_drift_holds_its_claims_text(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let rig = HeldRig::new(&pool, &world, "restated meanwhile").await;
+    let (plan, _) = fx::create_plan_with_mode(&pool, &world, &[rig.claim], "seal").await;
+    let correlation = fx::dispatch(&pool, &world, plan, "applying").await;
+    let child = viewer_fixture::seed_public_claim(&pool, world.actor, "a restatement").await;
+    fx::derived_from(&pool, child, rig.claim).await;
+    fx::run_apply(
+        &fx::scoped(&pool).await,
+        &fx::apply_job(plan, world.actor, &correlation),
+        50,
+    )
+    .await
+    .expect("apply");
+    assert_eq!(
+        fx::plan_state(&pool, plan).await,
+        "applied_with_drift",
+        "PREMISE"
+    );
+    rig.assert_held("applied with drift").await;
+
+    seal_through_routes(&pool, &world, plan, 1).await;
+    unseal_through_routes(&pool, &world, plan, 1).await;
+    assert!(rig.claim_is_readable().await, "unsealed for good");
+}
+
+/// The query `docs/tenancy.md` gives for the figures to queue again.
+async fn figures_to_queue_again(pool: &PgPool) -> Vec<Uuid> {
+    let docs = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/tenancy.md"),
+    )
+    .expect("docs/tenancy.md is readable");
+    let (_, after) = docs
+        .split_once("- **No backfill fills `evidence.embedding`.**")
+        .expect("the entry");
+    let (_, after) = after.split_once("```sql\n").expect("its query");
+    let (query, _) = after.split_once("```").expect("the query's end");
+    sqlx::query_scalar(query)
+        .fetch_all(pool)
+        .await
+        .expect("run the documented query")
+}
+
+/// The documented query lists the figures a new job would give a vector, and no
+/// other: the job itself, run on every figure afterwards, agrees on each.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_documented_query_lists_the_figures_to_queue_again(pool: PgPool) {
+    use epigraph_jobs::EvidenceEmbeddingOutcome as Outcome;
+
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let embedder = WatchedEmbedder::new(100);
+    let run = |sql: &'static str, id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let done = sqlx::query(sql).bind(id).execute(&pool).await.expect(sql);
+            assert_eq!(done.rows_affected(), 1, "PREMISE: {sql}");
+        }
+    };
+    const END: &str = "UPDATE jobs SET state = 'failed' \
+          WHERE payload #>> '{EvidenceEmbeddingGeneration,evidence_id}' = $1::text";
+
+    const AGE: &str = "UPDATE privatization_plans \
+            SET created_at = created_at - interval '5 hours' WHERE id = $1";
+
+    // Two jobs the drain ends as `completed`: one stores a vector, one skips its
+    // figure because a new seal plan holds the claim.
+    let mut figures = Vec::new();
+    let mut claims = Vec::new();
+    for case in ["embedded", "skipped"] {
+        let claim = seed_subject(&pool, &world, case).await;
+        figures.push(seed_figure(&pool, claim, Some(case)).await);
+        claims.push(claim);
+    }
+    let [embedded, skipped] = figures[..] else {
+        unreachable!()
+    };
+    let used = applied_seal_plan(&pool, &world, &claims).await;
+    seal_through_routes(&pool, &world, used, 2).await;
+    unseal_through_routes(&pool, &world, used, 2).await;
+    let unused = applied_seal_plan(&pool, &world, &claims[1..]).await;
+    drain_with(&pool, &embedder).await;
+    let ended: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT e.id, j.state::text, e.embedding IS NOT NULL FROM jobs j \
+           JOIN evidence e ON e.id::text = \
+                j.payload #>> '{EvidenceEmbeddingGeneration,evidence_id}'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the ended jobs");
+    assert_eq!(ended.len(), 2, "PREMISE: {ended:?}");
+    for (figure, has_vector) in [(embedded, true), (skipped, false)] {
+        assert!(
+            ended.contains(&(figure, "completed".to_string(), has_vector)),
+            "PREMISE: {ended:?}"
+        );
+    }
+    assert_eq!(
+        figures_to_queue_again(&pool).await,
+        Vec::<Uuid>::new(),
+        "the plan may still seal the skipped one"
+    );
+    run(AGE, unused).await;
+    assert_eq!(figures_to_queue_again(&pool).await, [skipped]);
+
+    // Jobs that gave up, each on a figure whose state decides.
+    let mut cases = vec![("embedded", embedded, false), ("skipped", skipped, true)];
+    for (case, listed) in [
+        ("failed", true),
+        ("failed, no caption", true),
+        ("blank caption", false),
+        ("another kind", false),
+        ("retired", false),
+        ("telemetry label", false),
+        ("telemetry event", false),
+        ("opted out", false),
+        ("sealed", false),
+        ("open for a re-seal", false),
+        ("due its first seal", false),
+        ("reverted plan", true),
+    ] {
+        let claim = seed_subject(&pool, &world, case).await;
+        let caption = match case {
+            "failed, no caption" => None,
+            "blank caption" => Some("  "),
+            _ => Some(case),
+        };
+        let figure = seed_figure(&pool, claim, caption).await;
+        if case == "reverted plan" {
+            run(
+                "UPDATE claims SET owner_group_id = \
+                        (SELECT target_group_id FROM privatization_plans LIMIT 1) WHERE id = $1",
+                claim,
+            )
+            .await;
+        }
+        let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+        seal_through_routes(&pool, &world, plan, 1).await;
+        unseal_through_routes(&pool, &world, plan, 1).await;
+        run(END, figure).await;
+        match case {
+            "another kind" => {
+                run(
+                    "UPDATE evidence SET evidence_type = 'testimony' WHERE id = $1",
+                    figure,
+                )
+                .await;
+            }
+            "retired" => run("UPDATE claims SET is_current = false WHERE id = $1", claim).await,
+            "telemetry label" => {
+                run(
+                    "UPDATE claims SET labels = '{telemetry}' WHERE id = $1",
+                    claim,
+                )
+                .await;
+            }
+            "telemetry event" => {
+                run(
+                    "UPDATE claims SET properties = '{\"event\":\"x\"}' WHERE id = $1",
+                    claim,
+                )
+                .await;
+            }
+            "opted out" => opt_out_of_embedding(&pool, claim).await,
+            "sealed" => seal_through_routes(&pool, &world, plan, 1).await,
+            "open for a re-seal" | "reverted plan" => {
+                seal_through_routes(&pool, &world, plan, 1).await;
+                let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
+                post_unseal_commit(&pool, &world, plan, unseal_body(&manifest, true))
+                    .await
+                    .expect("open for a re-seal");
+                if case == "reverted plan" {
+                    let scoped = fx::scoped(&pool).await;
+                    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+                    assert_eq!(fx::plan_state(&pool, plan).await, "reverted", "PREMISE");
+                }
+            }
+            "due its first seal" => {
+                applied_seal_plan(&pool, &world, &[claim]).await;
+            }
+            _ => {}
+        }
+        cases.push((case, figure, listed));
+    }
+    // Two whose claims were never sealed: a plan that expired unused, and a job that
+    // waits beside one that gave up.
+    let claim = seed_subject(&pool, &world, "expired plan").await;
+    let expired = seed_figure(&pool, claim, Some("expired plan")).await;
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    run(AGE, plan).await;
+    cases.push(("expired plan", expired, true));
+    let queued = seed_subject(&pool, &world, "queued already").await;
+    let queued = seed_figure(&pool, queued, Some("queued already")).await;
+    for (figure, state) in [(expired, "failed"), (queued, "failed"), (queued, "pending")] {
+        sqlx::query(
+            "INSERT INTO jobs (id, job_type, payload, state) \
+             VALUES (gen_random_uuid(), 'evidence_embedding_generation', \
+                     jsonb_build_object('EvidenceEmbeddingGeneration', \
+                                        jsonb_build_object('evidence_id', $1::text)), $2)",
+        )
+        .bind(figure)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .expect("a job of the figure");
+    }
+
+    let listed = figures_to_queue_again(&pool).await;
+    assert!(!listed.contains(&queued), "queued already");
+    for (case, figure, want) in &cases {
+        assert_eq!(listed.contains(figure), *want, "{case}");
+    }
+    assert_eq!(
+        listed.len(),
+        cases.iter().filter(|c| c.2).count(),
+        "nothing else"
+    );
+
+    let service = epigraph_api::embedding_restore::EvidenceEmbeddingRestoreService::new(
+        fx::scoped(&pool).await,
+        embedder.clone(),
+    );
+    for (case, figure, want) in cases {
+        let outcome = restore_evidence(&service, figure).await;
+        let stored = matches!(outcome, Ok(Outcome::Stored { .. }));
+        assert_eq!(stored, want, "{case}: {outcome:?}");
+    }
 }
 
 /// What changes while the provider is answering decides whether the vector is
@@ -3029,7 +3298,7 @@ async fn an_evidence_vector_is_stored_only_on_the_row_it_was_computed_from(pool:
             EvidenceEmbeddingRestoreService::new(std::sync::Arc::clone(&scoped), embedder.clone());
         let run = restore_evidence(&service, evidence);
         let meanwhile = async {
-            embedder.called.notified().await;
+            in_time("the provider call", embedder.called.notified()).await;
             match change {
                 "sealed again" => seal_through_routes(&pool, &world, plan, 1).await,
                 "claim retired" => {
@@ -3238,7 +3507,7 @@ async fn an_evidence_vector_waits_for_a_change_of_its_claim(pool: PgPool) {
     assert!(early.is_err(), "the store did not wait: {early:?}");
     change.commit().await.expect("the change commits first");
     assert_eq!(
-        run.await,
+        in_time("the store, once the change committed", run).await,
         Ok(Outcome::Skipped("not_in_embedded_population"))
     );
     let after = evidence_vectors(&pool, claim).await;
@@ -4323,7 +4592,9 @@ async fn a_commit_made_under_a_retired_epoch_is_refused_and_seals_nothing(pool: 
     rotate_to(&mut rotation, world.target_group, 1).await;
     let commit = until_it_waits(&pool, post_seal_commit(&pool, &world, plan, body)).await;
     rotation.commit().await.expect("the rotation commits first");
-    let err = commit.await.expect_err("epoch 0 is no longer active");
+    let err = in_time("the commit, once the other writer was done", commit)
+        .await
+        .expect_err("epoch 0 is no longer active");
     assert!(
         matches!(&err, ApiError::Conflict { reason } if reason.contains("epoch 0")),
         "expected a 409 naming the epoch, got {err:?}"
@@ -4437,7 +4708,9 @@ async fn an_evidence_row_in_flight_at_the_commit_makes_it_stale(pool: PgPool) {
     let commit = until_it_waits(&pool, post_seal_commit(&pool, &world, plan, body)).await;
     writer.commit().await.expect("the evidence commits first");
 
-    let err = commit.await.expect_err("the set grew");
+    let err = in_time("the commit, once the other writer was done", commit)
+        .await
+        .expect_err("the set grew");
     assert!(
         matches!(&err, ApiError::Conflict { .. }),
         "expected a 409, got {err:?}"
@@ -4808,7 +5081,7 @@ async fn an_owner_change_in_flight_at_the_reseals_unseal_refuses_it(pool: PgPool
         .commit()
         .await
         .expect("the owner change commits first");
-    let err = commit
+    let err = in_time("the commit, once the other writer was done", commit)
         .await
         .map(|r| r.committed)
         .expect_err("the claim has another owner now");
@@ -5072,12 +5345,12 @@ async fn a_commit_sees_another_groups_seal_that_lands_while_it_waits(pool: PgPoo
             let commit = post_unseal_commit(&pool, &world, plan, unseal_body(&to_open, false));
             let commit = until_it_waits(&pool, commit).await;
             other.commit().await.expect("the other seal commits first");
-            commit.await
+            in_time("the commit, once the other writer was done", commit).await
         } else {
             let commit = post_seal_commit(&pool, &world, plan, seal_body(&to_seal).await);
             let commit = until_it_waits(&pool, commit).await;
             other.commit().await.expect("the other seal commits first");
-            commit.await
+            in_time("the commit, once the other writer was done", commit).await
         };
         let err = answer
             .map(|r| (r.committed, r.already_done))
@@ -5521,7 +5794,10 @@ async fn a_seal_that_lands_while_an_unseal_waits_is_seen(pool: PgPool) {
     let early = tokio::time::timeout(std::time::Duration::from_millis(1500), &mut unseal).await;
     assert!(early.is_err(), "PREMISE: the unseal waits for the seal");
     drop(blocker);
-    let (sealed, unsealed) = tokio::join!(seal, unseal);
+    let (sealed, unsealed) = in_time("the seal and the unseal", async {
+        tokio::join!(seal, unseal)
+    })
+    .await;
     assert_eq!(sealed.expect("the seal").committed, 1);
     let err = unsealed
         .map(|r| r.committed)
