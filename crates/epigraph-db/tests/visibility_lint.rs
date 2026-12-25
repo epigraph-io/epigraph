@@ -5974,10 +5974,11 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          parent's tenancy under FORCEd row security, so the session stamp's policy filters it. \
          `routes/experiment_loop.rs` reads the RESULT row (`ExperimentResultRepository::get`) on \
          the caller's stamped transaction after `require_experiment_hypothesis` has read the \
-         hypothesis through the viewer and tied the result to the experiment. No API route reads \
-         the experiment row through `ExperimentRepository::get` any more (the gate reads it); \
-         that function shares this row because the lint keys on file and name, and its only \
-         caller is the CLI on `&PgPool`. SCOPE: executor only; the SQL is unchanged.",
+         hypothesis through the viewer and tied the result to the experiment. \
+         `ExperimentRepository::get` shares this row because the lint keys on file and name: \
+         `routes/experiment_loop.rs::get_experiment` runs it on the caller's stamped connection \
+         after `hypothesis_target_of` has read the hypothesis through the viewer, and the CLI on \
+         `&PgPool`. SCOPE: executor only; the SQL is unchanged.",
     ),
     (
         "experiment.rs",
