@@ -253,9 +253,14 @@ pub enum ExternalEdgeImport {
     /// This link is already in force as `edge_id`, which does not declare the
     /// identity. No edge is written: a second one would state one fact twice.
     /// When the identity's own edge stated something else, that edge is
-    /// `retracted`; the identity (with any other that edge declared) then has
-    /// no current record, and the next import writes nothing (`retracted` is
-    /// `None`) for as long as `edge_id` is in force.
+    /// `retracted`; the identity then has no current record, and the next
+    /// import writes nothing (`retracted` is `None`) for as long as `edge_id`
+    /// is in force.
+    ///
+    /// Any other identity that edge declared loses its current record too. The
+    /// answer names only the edge: `properties.external` on `retracted` lists
+    /// them. An unchanged import under one of them is refused as retired
+    /// content until its source changes.
     Undeclared {
         edge_id: Uuid,
         retracted: Option<Uuid>,
@@ -791,6 +796,10 @@ impl ExternalIdentityRepository {
     /// A document key that is a DOI finds the scope's paper whatever letter
     /// case either is written in
     /// ([`PaperRepository::find_in_scope_ignoring_case`]).
+    ///
+    /// Two simultaneous first imports of one paper under different identities
+    /// are not serialised here, and in different DOI letter case they can store
+    /// two papers: a caller imports a source's papers one at a time.
     ///
     /// # Errors
     /// * [`DbError::InvalidData`] when `decl` is not declared, when the
