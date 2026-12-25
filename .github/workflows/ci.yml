@@ -56,8 +56,8 @@ jobs:
   #
   # ON A PULL REQUEST ONLY THE AFFECTED SHARDS RUN. The org's GitHub-hosted
   # runners are capped at 20 concurrent jobs for every PR together, and the
-  # full plan is 13 shards plus the other jobs, so one PR running everything
-  # holds nearly the whole cap. `plan` diffs the PR against its base and keeps
+  # full plan is 17 shards plus the other jobs, so one PR running everything
+  # fills the whole cap and queues its last few jobs. `plan` diffs the PR against its base and keeps
   # the shards of the packages the change can affect: packages with changed
   # files, everything that depends on them, and the test targets whose source
   # scans read a changed file (run together in one `source-scans` shard). A
@@ -207,9 +207,10 @@ jobs:
     # cannot route a fork's PR to a self-hosted runner (still defence in depth:
     # a fork can edit this line too).
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON(needs.plan.outputs.runs_on) }}
-    # A shard takes 25-40 minutes (setup and build ~10, tests 10-25). 90 bounds
-    # a hang with a named cause and leaves room for a slow runner; if a shard
-    # approaches it, add a shard in test-shard.py instead of raising this.
+    # A package shard is planned at 40-65 minutes on a typical runner (setup
+    # and build ~17, tests 25-45). 90 bounds a hang with a named cause and
+    # leaves room for a slow runner; if a shard approaches it, add a shard in
+    # test-shard.py instead of raising this.
     timeout-minutes: 90
     strategy:
       # Every shard reports. One red shard must not hide a second failure in

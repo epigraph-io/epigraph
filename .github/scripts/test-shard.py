@@ -97,12 +97,18 @@ import sys
 # Packages whose tests need the shared, migrated DATABASE_URL database or are
 # simply too long for one job. `threads` is passed as `--test-threads`; see the
 # comments in ci.yml for why each package has the value it has.
+#
+# `shards` keeps a shard's expected time near an hour on a typical runner,
+# because runners up to 1.49 times slower than typical have been measured and
+# the job is cancelled at 90 minutes. Setup and build take about 17 minutes in
+# every shard whatever its size, so each added shard costs that much runner
+# time: add one for margin under the limit, not to save runner time.
 SHARDED = [
     # (package, shards, test threads)
-    ("epigraph-cli", 2, 1),
-    ("epigraph-db", 2, 4),
-    ("epigraph-api", 4, 1),
-    ("epigraph-mcp", 3, 1),
+    ("epigraph-cli", 3, 1),
+    ("epigraph-db", 3, 4),
+    ("epigraph-api", 5, 1),
+    ("epigraph-mcp", 4, 1),
 ]
 # Packages small enough to share one job, run by one `cargo test` invocation.
 GROUPED = [
