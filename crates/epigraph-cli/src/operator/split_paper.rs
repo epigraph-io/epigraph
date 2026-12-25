@@ -1233,7 +1233,19 @@ async fn apply(
             decl,
             Some(planned.id),
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            if PaperRepository::is_missing_title(&e) {
+                anyhow!(
+                    "refusing --apply: work {:?} has no title, and this database's `papers` \
+                     requires one; give every work its title in the works file and re-run the \
+                     dry run. Rolled back, nothing was written",
+                    w.label
+                )
+            } else {
+                e.into()
+            }
+        })?;
         if stored.id != planned.id {
             bail!(
                 "work {:?}: the new paper row was not the one planned (a concurrent writer \

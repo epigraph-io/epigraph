@@ -345,6 +345,27 @@ impl PaperRepository {
         })
     }
 
+    /// `e` is the database refusing a NEW `papers` row that has no title.
+    ///
+    /// Migration 001 lets `title` be NULL (the title is not known yet, and a
+    /// later registration fills it), but a `papers` table older than 001 can
+    /// require one. An existing row is found and returned with or without a
+    /// title, so only a first registration meets this. The caller's fix is to
+    /// give the title; storing a stand-in for it would keep the real one out,
+    /// since a stored title is never overwritten.
+    #[must_use]
+    pub fn is_missing_title(e: &DbError) -> bool {
+        let DbError::QueryFailed { source } = e else {
+            return false;
+        };
+        source
+            .as_database_error()
+            .and_then(|d| d.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+            .is_some_and(|d| {
+                d.code() == "23502" && d.table() == Some("papers") && d.column() == Some("title")
+            })
+    }
+
     /// What [`Self::get_or_create_stored`] in the scope `decl` names WOULD
     /// return, read without writing: the existing row's id and its title
     /// filled the way the upsert fills it; or, when that scope has no row of
