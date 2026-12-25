@@ -757,6 +757,19 @@ The roles:
     definer. It is not part of the definer body: 114 records why a definer takes cache values
     from the caller rather than computing them.
   * The act is not reported done until the recompute has committed, in the same transaction.
+  * **The claims downstream.** The BBAs a moved claim's outgoing edges give other claims are
+    derived from its cache, so the act derives them anew from the recomputed value and refolds
+    the claims that hold them, down the chain
+    (`retraction_cascade.rs::cascade_after_widening`):
+    * Each edge is emptied and re-derived at most once, over claims found and locked before the
+      act writes. That is how a cycle ends.
+    * A claim downstream that the caller cannot write or read, another member's public claim
+      included, or one past the first 100, keeps its BBA and its cache as they were. The
+      maintenance replay (`replay_deferred_cascades`) finishes it, and deletes or rewrites the
+      stored scoped folds of the claims downstream. It finds the act by its audit row, however
+      old, from `admin_cascade.rs::WIDENING_ACTS_FROM` (2026-12-17) on; an earlier act is
+      historical and is not followed up. Until then `--report-only` counts the act in `unwalked`.
+    * The act's answer does not mention claims downstream.
 * **Residual: raw BBA rows.** A `mass_functions` row keyed on a pinned evidence row follows the
   claim, so the team reads its masses but not the hidden evidence text. Hiding is per evidence
   row, so this residual already exists for every pin. The preview counts these rows

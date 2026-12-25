@@ -9,7 +9,6 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-#[macro_use]
 mod common;
 
 use epigraph_mcp::tools;
@@ -61,9 +60,8 @@ async fn seed_evidence(pool: &PgPool, claim_id: Uuid) -> Uuid {
     evidence_id
 }
 
-#[tokio::test]
-async fn auto_wire_ds_update_stores_weight_as_source_strength() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn auto_wire_ds_update_stores_weight_as_source_strength(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let (agent_id, claim_id) = seed_agent_and_claim(&pool).await;
 
@@ -140,9 +138,8 @@ async fn auto_wire_ds_update_stores_weight_as_source_strength() {
 ///   5. Changes the override and triggers another combine; asserts BetP
 ///      shifts again, proving the helper reads the current factor on
 ///      every combine call.
-#[tokio::test]
-async fn auto_wire_ds_update_recalibration_flows_through_combine() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn auto_wire_ds_update_recalibration_flows_through_combine(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let (agent_id, claim_id) = seed_agent_and_claim(&pool).await;
 

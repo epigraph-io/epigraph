@@ -253,3 +253,41 @@ async fn an_event_actor_is_the_caller_unless_it_speaks_for_another(pool: PgPool)
     .unwrap_or_else(|e| panic!("naming itself: {e:?}"));
     assert_eq!(event.actor_id, Some(caller));
 }
+
+/// `belief.updated` is the evidence route's record of a moved cache, so a
+/// caller may not publish one, in any padding or case; a type that only
+/// contains the name still publishes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_caller_may_not_publish_belief_updated(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (caller, _) = seed_agent_with_group(&pool, "event-reserved").await;
+    let post = |event_type: &'static str| {
+        let (pool, state) = (pool.clone(), state.clone());
+        async move {
+            create_event(
+                write_scope(caller),
+                viewer(&pool, caller).await,
+                State(state),
+                event_request(event_type, None),
+            )
+            .await
+        }
+    };
+    for spelling in ["belief.updated", "  Belief.Updated\t"] {
+        let res = post(spelling).await;
+        assert!(
+            matches!(&res, Err(ApiError::ValidationError { field, reason })
+                if field == "event_type" && reason.contains("is reserved")),
+            "{spelling:?}: {res:?}"
+        );
+    }
+    let filed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type ILIKE '%belief.updated%'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(filed, 0, "nothing written");
+    let Json(_) = post("belief.updated.note")
+        .await
+        .unwrap_or_else(|e| panic!("another type still publishes: {e:?}"));
+}

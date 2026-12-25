@@ -317,9 +317,21 @@ impl MatchCandidateRepo {
     }
 
     pub async fn get(&self, id: Uuid) -> sqlx::Result<MatchCandidateRow> {
+        let mut conn = self.pool.acquire().await?;
+        Self::get_conn(&mut conn, id).await
+    }
+
+    /// [`Self::get`] on a connection the caller owns.
+    ///
+    /// # Errors
+    /// As [`Self::get`]: a candidate that does not exist is `RowNotFound`.
+    pub async fn get_conn(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+    ) -> sqlx::Result<MatchCandidateRow> {
         sqlx::query_as("SELECT * FROM match_candidates WHERE id = $1")
             .bind(id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *conn)
             .await
     }
 
@@ -390,6 +402,19 @@ impl MatchCandidateRepo {
         by: Option<Uuid>,
     ) -> Result<DecideOutcome, DbError> {
         let mut conn = self.pool.acquire().await?;
+        Self::reject_if_pending_conn(&mut conn, id, by).await
+    }
+
+    /// [`Self::reject_if_pending`] on a connection the caller owns, which may
+    /// already be inside a transaction.
+    ///
+    /// # Errors
+    /// As [`Self::reject_if_pending`].
+    pub async fn reject_if_pending_conn(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        by: Option<Uuid>,
+    ) -> Result<DecideOutcome, DbError> {
         let rejected = sqlx::query(
             "UPDATE match_candidates
              SET status = 'rejected', decided_at = now(), decided_by = $2
@@ -403,7 +428,7 @@ impl MatchCandidateRepo {
         if rejected == 1 {
             return Ok(DecideOutcome::Decided);
         }
-        let (status, _) = current_decision(&mut conn, id).await?;
+        let (status, _) = current_decision(&mut *conn, id).await?;
         Ok(DecideOutcome::AlreadyDecided { status })
     }
 

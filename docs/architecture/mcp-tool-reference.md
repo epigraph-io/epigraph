@@ -1354,6 +1354,36 @@ Use REST endpoint POST /api/v1/claims/:id/dedup for audit-trail provenance.
 readers accept today", which also covers `recall`, `list_themes`, `get_theme`
 and `find_workflow`. Omitting it changes nothing.
 
+**Candidate coverage.** `n_total_candidates` counts the well-matched
+candidates before the cut to `limit`: embedded claims you can read, inside
+`paper_doi_filter` and `since`, with similarity >= 0.40. `coverage_rate` is the
+share of them this response returns (0.0-1.0; 1.0 when there are none), and
+`candidate_pool_saturated=true` means the true total may be higher.
+
+- The count is dense only. `recall` also counts lexical matches; this tool has
+  no lexical leg, so a text-only match can never be returned and is not
+  counted. The two tools' numbers for one query are not comparable.
+- The pool is the 50 nearest claims, or the `rerank` pool when that is larger.
+  It is saturated when it is full and every row clears 0.40, or when the
+  search's exact retry timed out. Rows past the retrieved set are only
+  counted: they do not change the hits, `below_confidence_floor` or
+  `insufficient_confidence`.
+- When `candidate_pool_saturated=true`, `coverage_rate` is only an upper bound:
+  the total is a lower bound, so the true share may be smaller, and 1.0 does
+  not mean everything was returned; `recall`'s rate reads the same way. A
+  search that found nothing because its exact retry timed out reports 0
+  candidates, a rate of 1.0 and `candidate_pool_saturated=true`: it is
+  unfinished, not proof that nothing matches. An empty search that did finish
+  reports `false`.
+- A low `coverage_rate` means well-matched candidates were left out: by
+  `limit` (raise it, up to 50), or by `min_truth`, `exclude_contested` or
+  `diversity_radius` (raising `limit` does not bring those back). A hit that
+  `graph_expansion_depth` brought in from outside the pool does not count
+  toward it.
+- All three fields are absent with `diverse=true`, whose candidates come from
+  themes, including when it falls back to the flat search. `claim_context`
+  does not return them.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -1992,6 +2022,64 @@ item the way the outcome reports' step_index resolution is.
 Not found when no such workflow exists or when you can see none of its
 executes edges (e.g. a plan whose items are all private to a group you are not
 in; a mixed public/private plan reads with gaps).
+
+**A plan with no `plan_index` at all.** When no `executes` edge the caller sees
+carries a `plan_index` (a workflow stored without them) and at least one live
+target is readable, `items` is empty, every live readable edge is counted in
+`unindexed_edges` and `digest_echo` is null. The
+body then has one more field, `reconstructed`: an order read from the plan's
+own structure edges. `phase_follows` orders the phases, `step_follows` the
+steps of a phase, and `decomposes_to` puts steps under phases and operations
+under steps. `evolve_step` moves a step's `decomposes_to` edges onto its new
+version; they are read as the frozen step's when the caller can read every
+version up to that one, and the item keeps the frozen text with
+`heads_diverged` set. `delete_step` retires a step but not its operations'
+`executes` edges: an operation whose only steps are retired is left out of the
+reading (it still counts in `unindexed_edges`). Candidate and rejected edges
+are not read. A plan with even one indexed edge has no such field.
+
+A retracted `phase_follows` or `step_follows` pair never orders anything, but
+one that says the opposite of the derived order makes the plan unresolved
+(`retracted_order_contradicts`): the generations of one `canonical_name` share
+their steps, so what is left after a retraction can be another generation's
+order. A wrong pair that was retracted on purpose reads the same.
+
+| Field | Meaning |
+|---|---|
+| `resolved` | the edges give the phases, and the steps of each phase, exactly one order |
+| `items` | when resolved, depth first: thesis, phase, its steps, each step's operations. The fields of a plan item, with `parent_claim_ids` and `order_established` and without `plan_index` |
+| `unordered_operations` | operations with `order_established: false`: no edge records the order of one step's operations, so siblings are listed in id order, which means nothing; an operation under several steps is listed once. A sibling whose edge the caller cannot see is not counted, so `true` is not proof that the operation is alone |
+| `unresolved_reasons` | when not resolved, why; `items` is then empty |
+
+The reasons are `hidden_items` (a counted target the caller cannot read; given
+alone), `repeated_claim`, `level_unknown`, `level_mismatch`, `several_theses`,
+`no_phase`, `missing_parent`, `several_parents`, `phase_order_not_unique`,
+`step_order_not_unique`, `step_order_contradicts_phases` and
+`retracted_order_contradicts`. They never name a claim. They describe the items
+the caller can read, so another reader of the same plan can get another answer.
+
+Two limits come from claims and edges being shared or incomplete:
+
+- `parent_claim_ids` can name a step that only another generation put the
+  operation under, when both generations execute both claims.
+- A step that `add_step` appends to a plan of several phases goes under the
+  oldest phase but is chained after the last step, so the reading usually gives
+  `step_order_not_unique` and `step_order_contradicts_phases`.
+
+A reconstructed order is not the frozen plan. It has no digest to pin, and it
+does not prove the plan complete: an item whose edge the caller cannot see is
+not counted, and can be missing from a resolved order. What reads a digest
+treats the plan as one without a digest:
+
+- `start_workflow_run` starts a run with `wfd1` null. The run locks the
+  generation, not a plan digest, and `report_hierarchical_outcome` accepts a
+  report under it. A portability marker does not count for it.
+- `set_workflow_portability` refuses to mark it.
+- An outcome report's `step_index` is the position in `chain_order`, as for any
+  plan, never the position in `reconstructed`. The two can differ: for example
+  `chain_order` has no edge that orders the steps of two phases, and falls back
+  to creation order there, which means nothing for steps written together. Count
+  steps in `chain_order` when you report.
 
 ## set_workflow_portability
 

@@ -6,7 +6,7 @@
 //! - `GET /api/v1/contexts/active` — list currently active contexts
 //! - `GET /api/v1/frames/:id/contexts` — list contexts applicable to a frame
 //!
-//! # Tenancy: 4 of this file's 5 raw-pool sites are converted
+//! # Tenancy: every handler runs on a viewer-stamped connection
 //!
 //! Conversion shard 5. `list_contexts`, `get_context`, `list_active_contexts`
 //! and `frame_contexts` each read through one viewer-stamped connection taken
@@ -14,17 +14,14 @@
 //! into every one of those statements, so what changed is which connection
 //! carries the session GUCs the RLS policy on `contexts` reads.
 //!
-//! `create_context` is NOT converted: it WRITES, `read_as` is documented
-//! read-only, and `ContextRepository::create` takes no `Viewer`. Its owner is
-//! `ScopedPool::begin_as` plus `Viewer::splice_write`.
+//! `create_context` writes on one [`AppState::write_as`] transaction (never
+//! `read_as`, which is documented read-only).
 //!
-//! These four sites carry no new behavioural assertion of their own.
-//! `crates/epigraph-db/tests/viewer_fixture.rs` has no `contexts` seeder, and
-//! authoring one was outside this shard's shape; the shard's mutation proof is
-//! carried by the then `routes/structural.rs` (since deleted), over relations the fixture can already
-//! reach. Recorded rather than glossed.
+//! The four read sites carry no behavioural assertion of their own:
+//! `crates/epigraph-db/tests/viewer_fixture.rs` has no `contexts` seeder.
 //!
 //! [`AppState::read_as`]: crate::AppState::read_as
+//! [`AppState::write_as`]: crate::AppState::write_as
 //!
 //! Protected (POST):
 //! - `POST /api/v1/contexts` — create a context
@@ -127,6 +124,7 @@ pub async fn create_context(
     // `claims:write`, checked before the body is parsed (backlog f00d75ab).
     _scope: crate::middleware::bearer::RequireScopeWrite,
     State(state): State<AppState>,
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     Json(request): Json<CreateContextRequest>,
 ) -> Result<(StatusCode, Json<ContextResponse>), ApiError> {
     if request.name.is_empty() || request.name.len() > 200 {
@@ -177,9 +175,9 @@ pub async fn create_context(
         })
         .transpose()?;
 
-    let pool = &state.db_pool;
+    let mut tx = state.write_as(&viewer, "create_context").await?;
     let row = epigraph_db::ContextRepository::create(
-        pool,
+        &mut *tx,
         &request.name,
         &request.context_type,
         request.description.as_deref(),
@@ -190,6 +188,7 @@ pub async fn create_context(
         Some(&request.modifier_type),
     )
     .await?;
+    tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(context_to_response(row))))
 }

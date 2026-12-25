@@ -1,0 +1,75 @@
+#!/bin/sh
+# Exit 0 only when the root-written backup status file says the last check was
+# recent and healthy; anything else is a refusal (exit 1, reason on stderr).
+# Needs no privilege. It is the --disk-check-cmd of
+# epigraph-recompute-belief.service.
+#
+# A TEMPLATE: install it by hand, mode 0755, as
+# /usr/local/bin/epigraph-backup-check (docs/deploy.md, step 10).
+#
+#   epigraph-backup-check [--status-file PATH] [--max-age SECONDS] [--owner-uid UID]
+#
+# --max-age (default 2700, 45 minutes) must exceed the interval of
+# epigraph-backup-status.timer plus the time its check may take. --owner-uid
+# (default 0, root) is the only user whose file is believed.
+set -eu
+
+file=/var/lib/epigraph-backup-status/status
+max_age=2700
+owner=0
+
+refuse() {
+    echo "epigraph-backup-check: REFUSED: $*" >&2
+    exit 1
+}
+# Digits only, and short enough for the shell's arithmetic.
+number() {
+    case $1 in
+    '' | *[!0-9]* | ????????????*) return 1 ;;
+    0 | [1-9]*) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || refuse "$1 needs a value"
+    case $1 in
+    --status-file) file=$2 ;;
+    --max-age) max_age=$2 ;;
+    --owner-uid) owner=$2 ;;
+    *) refuse "unknown argument $1" ;;
+    esac
+    shift 2
+done
+number "$max_age" || refuse "--max-age is not a number of seconds"
+number "$owner" || refuse "--owner-uid is not a user id"
+
+if [ -L "$file" ] || [ ! -f "$file" ]; then
+    refuse "the backup status file is missing"
+fi
+[ -r "$file" ] || refuse "the backup status file is not readable"
+[ "$(stat -c %u -- "$file")" = "$owner" ] ||
+    refuse "the backup status file is not owned by uid $owner"
+case $(stat -c %A -- "$file") in
+?????w* | ????????w*) refuse "the backup status file is writable by group or others" ;;
+esac
+
+# Exactly three lines, parsed as text and never sourced.
+{
+    IFS= read -r header && IFS= read -r state && IFS= read -r checked
+} <"$file" || refuse "the backup status file is malformed"
+[ "$(wc -l <"$file")" -eq 3 ] || refuse "the backup status file is malformed"
+[ "$header" = "epigraph-backup-status 1" ] || refuse "the backup status file is malformed"
+at=${checked#checked_at=}
+[ "$checked" = "checked_at=$at" ] || refuse "the backup status file is malformed"
+number "$at" || refuse "the backup status file is malformed"
+
+age=$(($(date +%s) - at))
+[ "$age" -ge -60 ] || refuse "the backup status is dated in the future"
+[ "$age" -le "$max_age" ] ||
+    refuse "the backup status is stale (${age}s old, limit ${max_age}s)"
+case $state in
+state=healthy) ;;
+state=unhealthy) refuse "the last backup check was unhealthy" ;;
+*) refuse "the backup status file is malformed" ;;
+esac

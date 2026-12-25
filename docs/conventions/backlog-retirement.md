@@ -116,10 +116,23 @@ backlog — not the historical "everything ever filed" view.
 
 A daily reconciler (`scripts/reconcile_backlog_labels.py`) scans for cases
 where someone filed a free-text "Resolves <UUID>" claim without using
-`resolve_backlog_item`, and back-fills the label patch. Ambiguous matches
-(multiple resolution claims referencing the same backlog UUID, or 8-char
-prefix collisions among open backlog UUIDs) are logged for human triage at
-`docs/superpowers/reports/reconciler-needs-review.log`.
+`resolve_backlog_item`, and back-fills the label patch. It patches only an item
+that one current claim plainly states it resolves: "Resolves <UUID>" (or Closes,
+Fixes, Supersedes) is the whole text of the claim. After the id it accepts only
+the change ("(PR #12)", "in PR 12", "in commit <sha>"), a word for done
+(": done", ": fixed") and a full stop. Any further sentence, before or after,
+sends the item to review, because it may qualify the statement ("Awaiting
+merge."). It is a wording check, not a proof: write one claim per item,
+"Resolves <UUID>.", only when all of it is done.
+
+Everything else is logged for human triage at
+`docs/superpowers/reports/reconciler-needs-review.log`: an item named near such
+a word in any other claim, including every id of a list; several resolution claims for one
+item; 8-char prefix collisions among open backlog UUIDs; an item that is no
+longer current (with the open item it leads to); and an item that changed after
+the resolution claim was written, which may have been reopened. The API keeps no
+history of label edits, so any later change to the item counts, and an item
+reopened by hand is not closed again on the same claim.
 
 It is a dry run unless passed `--apply`. A dry run prints one
 `WOULD-PATCH <backlog_id> via <resolved_claim_id>` line per unambiguous match

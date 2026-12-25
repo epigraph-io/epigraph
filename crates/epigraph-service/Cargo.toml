@@ -37,9 +37,8 @@ async-trait = { workspace = true }  # embed: the EmbeddingService impl; llm: the
 # providers (`src/llm.rs`). `reqwest` is optional so a build without `llm`
 # (every build of the MCP server, which depends on this crate unconditionally)
 # keeps the feature graph it had.
-# Literal, not `workspace = true`: rustls only. The workspace entry turns
-# reqwest's default features (native-tls) on, and a member cannot turn them off.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+# rustls only: no "default" feature, which is native-tls.
+reqwest = { workspace = true, features = ["json", "rustls-tls"], optional = true }
 
 [dev-dependencies]
 # This crate's own `test-support` (`Ctx::seed_agent_id_for_tests`) for its

@@ -56,8 +56,10 @@
 //! session advisory lock first; a run that finds it held prints
 //! `{"locked": true}` and exits 0 without touching anything.
 //! `--report-only` prints `{"pending", "stuck", "oldest_age_s"}` from the same
-//! pending set in a READ ONLY transaction and takes no lock, so the staleness
-//! check can run beside a replay.
+//! pending set, and `{"unwalked", "oldest_unwalked_age_s"}` for the publicize
+//! and share acts not followed up yet, in one object, in a READ ONLY
+//! transaction. It takes no lock, so the staleness check can run beside a
+//! replay.
 //!
 //! # `edge_retract` (migration 120) and the one-shot legacy sweep
 //!
@@ -126,8 +128,8 @@ struct Cli {
     #[arg(long, default_value = "replay_deferred_cascades")]
     replayed_by: String,
 
-    /// Print the backlog as JSON `{"pending", "stuck", "oldest_age_s"}` and
-    /// exit, in a READ ONLY transaction: nothing is replayed, retired or
+    /// Print the backlog as JSON `{"pending", "stuck", "oldest_age_s",
+    /// "unwalked", "oldest_unwalked_age_s"}` and exit, in a READ ONLY transaction: nothing is replayed, retired or
     /// written. Takes no lock, so the staleness check can run beside a replay.
     #[arg(long, conflicts_with = "retire")]
     report_only: bool,

@@ -605,12 +605,13 @@ pub async fn expand(
         .collect();
     let filtered_edge_count = i64::try_from(hidden_by_type.len()).unwrap_or(i64::MAX);
 
-    // PR-07: `truncated` means "the budget cut this response short", so it is
-    // derived from the budget. Both it and `total_size` are viewer-scoped, so
-    // neither tells the caller about a member it cannot read.
+    // PR-07: `truncated` means "the budget cut this response short": there are
+    // members the caller can read beyond the returned `nodes`. A cluster that
+    // exactly fills the budget is complete. Both it and `total_size` are
+    // viewer-scoped, so neither tells the caller about a member it cannot read.
     Ok(Json(ExpandResponse {
         cluster_id,
-        truncated: nodes.len() as i64 >= budget,
+        truncated: total_size > nodes.len() as i64,
         total_size,
         nodes,
         edges,

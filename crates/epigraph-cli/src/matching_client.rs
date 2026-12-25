@@ -19,7 +19,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::rerank::{
-    find_candidates_from_table, rerank_candidates, PerPairVerdict, RerankConfig, RerankSummary,
+    find_candidates_from_table, rerank_candidates, ClaimScope, PerPairVerdict, RerankConfig,
+    RerankSummary,
 };
 
 /// Wraps the Phase 7 reranker as a [`VerifierClient`].
@@ -45,10 +46,13 @@ pub struct RerankBridgesClient {
 }
 
 impl RerankBridgesClient {
-    /// New client with default rerank config (dry-run forced, batch=10).
+    /// New client with default rerank config (dry-run forced, batch=10) and
+    /// [`ClaimScope::Corpus`]: `cross_source_sweep` matches over the whole
+    /// corpus and verifies every pair it scored.
     pub fn new(pool: PgPool) -> Self {
         let config = RerankConfig {
             dry_run: true,
+            scope: ClaimScope::Corpus,
             ..RerankConfig::default()
         };
         Self { pool, config }
@@ -56,6 +60,7 @@ impl RerankBridgesClient {
 
     /// Override the rerank config; `dry_run` is forced to `true` regardless of
     /// what the caller passes, since edge-writing is the matcher policy's job.
+    /// The caller's `scope` is kept.
     pub fn with_config(pool: PgPool, mut config: RerankConfig) -> Self {
         config.dry_run = true;
         Self { pool, config }
@@ -324,6 +329,16 @@ mod tests {
             strength: Some(0.9),
             rationale: "model spoke".to_string(),
         }
+    }
+
+    /// `cross_source_sweep` builds its verifier with `new` and matches over the
+    /// whole corpus.
+    #[tokio::test]
+    async fn the_sweeps_verifier_reads_the_whole_corpus_and_writes_no_edge() {
+        let pool = PgPool::connect_lazy("postgres://unused.invalid/unused").unwrap();
+        let config = RerankBridgesClient::new(pool).config;
+        assert_eq!(config.scope, ClaimScope::Corpus);
+        assert!(config.dry_run);
     }
 
     /// THE regression guard for defect B: a pair the reranker produced no row

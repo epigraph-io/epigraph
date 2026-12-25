@@ -516,10 +516,10 @@ async fn acquire_as_refuses_a_bypass_viewer(pool_opts: PgPoolOptions, conn_opts:
         .unscoped_for_maintenance(SystemReason::SchemaContractTest)
         .await
         .expect("unscoped_for_maintenance");
-    let bypass = Viewer::system(&lease, SystemReason::SchemaContractTest);
+    let bypass = Viewer::system(&lease);
 
     let err = scoped
-        .acquire_as(&bypass)
+        .acquire_as(bypass)
         .await
         .expect_err("a Bypass viewer must not be servable by acquire_as");
 
@@ -594,9 +594,9 @@ async fn stamp_transaction_as_refuses_a_bypass_viewer(
         .unscoped_for_maintenance(SystemReason::SchemaContractTest)
         .await
         .expect("unscoped_for_maintenance");
-    let bypass = Viewer::system(&lease, SystemReason::SchemaContractTest);
+    let bypass = Viewer::system(&lease);
     let mut tx = pool.begin().await.expect("begin");
-    let err = epigraph_db::stamp_transaction_as(&mut tx, &bypass)
+    let err = epigraph_db::stamp_transaction_as(&mut tx, bypass)
         .await
         .expect_err("a bypass viewer names no principal");
     assert!(matches!(err, DbError::InvalidData { .. }), "{err:?}");
@@ -624,7 +624,7 @@ async fn unscoped_for_maintenance_mints_a_lease_and_a_bypass_viewer(
         "a maintenance connection is UNSTAMPED, not stamped with everything"
     );
 
-    let v = Viewer::system(&lease, SystemReason::EmbeddingBackfill);
+    let v = Viewer::system(&lease);
     assert!(v.is_bypass());
     assert_eq!(v.group_bind(), None, "a bypass viewer supplies no $V bind");
     assert_eq!(v.principal(), None);
@@ -1201,12 +1201,12 @@ async fn read_as_refuses_a_bypass_viewer_in_both_modes(
             .unscoped_for_maintenance(SystemReason::SchemaContractTest)
             .await
             .expect("maintenance lease");
-        let bypass = Viewer::system(&lease, SystemReason::SchemaContractTest);
+        let bypass = Viewer::system(&lease);
 
         // `expect_err` takes a `&str` and does not interpolate, so the mode has
         // to be formatted explicitly — otherwise the one message that says
         // WHICH arm of this loop failed prints the braces literally.
-        let err = match scoped.read_as(&bypass).await {
+        let err = match scoped.read_as(bypass).await {
             Ok(_) => panic!("read_as must refuse a bypass viewer in {mode:?}"),
             Err(e) => e,
         };

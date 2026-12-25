@@ -118,7 +118,9 @@ def public_label_source(alias="c"):
         edges, from the judge's `refined_anchor_label` or the candidate's
         label): stored only when the paper claim and a review L2 candidate
         both pass it, else NO_PUBLIC_SOURCE_ANCHOR_LABEL. Its judge still
-        reads the text, as its verdict decides membership only.
+        reads the text, as its verdict decides membership only;
+      * compute_semantic_dedup (the exported snapshot file: its labels, and also
+        its ids, counts and the links between claims).
     Checked and NOT routed through it, each for its stated reason:
       * project_to_themes copies cluster_labels (filtered above);
         split_theme, maintain_themes.auto_split_theme and the

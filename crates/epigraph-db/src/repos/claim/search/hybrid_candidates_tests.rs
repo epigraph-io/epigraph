@@ -1,4 +1,4 @@
-use super::{HybridCandidates, HybridPageRow};
+use super::{ClaimEmbeddingHit, EmbeddingPage, HybridCandidates, HybridPageRow};
 
 fn row(matched_count: i64, pool_saturated: bool) -> HybridPageRow {
     HybridPageRow {
@@ -61,4 +61,42 @@ fn a_completed_statement_reports_its_own_counts() {
             pool_saturated: false
         }
     );
+}
+
+fn page(similarities: &[f64], exact_retry_timed_out: bool) -> EmbeddingPage {
+    EmbeddingPage {
+        hits: similarities
+            .iter()
+            .map(|&similarity| ClaimEmbeddingHit {
+                claim_id: uuid::Uuid::new_v4(),
+                similarity,
+            })
+            .collect(),
+        exact_retry_timed_out,
+    }
+}
+
+/// The dense-only page counts by the dense-leg rule: the floor is inclusive,
+/// NaN is below it, and a full page saturates only when its farthest row still
+/// clears the floor.
+#[test]
+fn an_embedding_page_counts_by_the_dense_leg_rule() {
+    let count = |p: EmbeddingPage, pool: i64| {
+        let c = p.candidates(pool, 0.40);
+        (c.matched, c.pool_saturated)
+    };
+    assert_eq!(count(page(&[0.9, 0.40, 0.39], false), 10), (2, false));
+    assert_eq!(count(page(&[0.9, 0.40, 0.39], false), 3), (2, false));
+    assert_eq!(count(page(&[0.9, 0.40], false), 2), (2, true));
+    assert_eq!(count(page(&[0.9, f64::NAN], false), 2), (1, false));
+    assert_eq!(count(page(&[], false), 10), (0, false));
+}
+
+/// As for the hybrid dense leg: a timed-out exact retry leaves a page that may
+/// be missing rows, so the count is a lower bound whatever the page holds.
+#[test]
+fn a_timed_out_retry_marks_the_embedding_page_saturated() {
+    for sims in [&[0.9, 0.2][..], &[][..]] {
+        assert!(page(sims, true).candidates(10, 0.40).pool_saturated);
+    }
 }

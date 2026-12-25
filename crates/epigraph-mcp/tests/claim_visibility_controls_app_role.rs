@@ -2025,3 +2025,91 @@ async fn a_share_that_lost_a_deadlock_asks_for_a_retry(pool: PgPool) {
     }
     share().await.expect("the retry shares both");
 }
+
+/// The stored VOI score of `claim`, if it has one.
+async fn voi_score(pool: &PgPool, claim: Uuid) -> Option<f64> {
+    sqlx::query_scalar("SELECT (properties->>'voi_score')::float8 FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("read the score")
+}
+
+/// A hypothesis's VOI score is computed for the readers it was created for, so
+/// both widening acts remove it from a claim they move, and leave the claim's
+/// other properties. A preview, a refused act and a claim that is already
+/// public leave it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_widening_act_removes_the_voi_score_of_a_claim_it_moves(pool: PgPool) {
+    let s = app_role(&pool).await;
+    let t = team(&pool, "voi-team").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "voi-alice").await;
+    add_member(&pool, t, alice, "admin").await;
+    let mut ids = Vec::new();
+    for (content, visibility) in [
+        ("a hypothesis to publish", "private"),
+        ("a hypothesis to share", "private"),
+        ("a hypothesis created public", "public"),
+    ] {
+        let c = claim_of(
+            &write_as(&pool, &s, alice, submit(content, Some(visibility), None))
+                .await
+                .expect("the hypothesis"),
+        );
+        sqlx::query(
+            "UPDATE claims SET properties = properties || \
+               '{\"voi_score\": 0.25, \"hypothesis_status\": \"active\"}' WHERE id = $1",
+        )
+        .bind(c)
+        .execute(&pool)
+        .await
+        .expect("store a score");
+        ids.push(c);
+    }
+    let (published, shared, public) = (ids[0], ids[1], ids[2]);
+    let av = viewer(&pool, alice).await;
+    let share = |g: Uuid, dry_run: bool| ShareClaimsWithTeamParams {
+        claim_ids: vec![shared.to_string()],
+        group_id: g.to_string(),
+        reason: "share the hypothesis".to_string(),
+        dry_run: Some(dry_run),
+        ..Default::default()
+    };
+
+    let not_mine = team(&pool, "voi-not-mine").await;
+    share_claims_with_team(&s.server, &av, share(not_mine, false), Some(&token(alice)))
+        .await
+        .expect_err("not a team alice writes");
+    share_claims_with_team(&s.server, &av, share(t, true), Some(&token(alice)))
+        .await
+        .expect("the preview");
+    assert_eq!(voi_score(&pool, shared).await, Some(0.25), "nothing moved");
+
+    share_claims_with_team(&s.server, &av, share(t, false), Some(&token(alice)))
+        .await
+        .expect("shared");
+    assert_eq!(tenancy(&pool, "claims", shared).await.1, t);
+    assert_eq!(voi_score(&pool, shared).await, None, "shared");
+
+    publicize(&pool, &s, alice, &[published, public])
+        .await
+        .expect("published");
+    assert_eq!(tenancy(&pool, "claims", published).await.0, "public");
+    assert_eq!(voi_score(&pool, published).await, None, "published");
+    assert_eq!(
+        voi_score(&pool, public).await,
+        Some(0.25),
+        "a claim that was public keeps the score its readers were given"
+    );
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT properties->>'hypothesis_status' FROM claims WHERE id = $1")
+            .bind(published)
+            .fetch_one(&pool)
+            .await
+            .expect("status");
+    assert_eq!(
+        status.as_deref(),
+        Some("active"),
+        "only the score is removed"
+    );
+}

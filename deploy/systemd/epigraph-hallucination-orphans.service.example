@@ -1,0 +1,53 @@
+# EpiGraph weekly screen for confident claims nothing corroborates
+# (epigraph-operator hallucination-screen orphans, epigraph-cli).
+#
+# A TEMPLATE: nothing in this repository installs it. Copy it, replace the
+# placeholders (the script path, the service user, the environment file, the
+# output folder) and install it by hand, without the `.example` suffix, as
+# /etc/systemd/system/epigraph-hallucination-orphans.service, together with the
+# script epigraph-hallucination-orphans and epigraph-maintenance-alert@.service
+# (docs/deploy.md, step 10).
+#
+# Report-only: the screen reads in one READ ONLY transaction. Each run writes
+# orphans-<date>.json; two runs on an unchanged corpus write identical bytes,
+# so `cmp` on two reports shows whether anything moved.
+#
+# The environment file (0600, owned by root) holds
+# EPIGRAPH_OPERATOR_MAINTENANCE_DSN (the maintenance login) and
+# EPIGRAPH_SCREEN_VIEWER, the agent whose read scope the screen applies.
+#
+# To write to another folder, set EPIGRAPH_SCREEN_OUTPUT_DIR in the environment
+# file (it wins over the value below). The folder must exist, belong to the
+# service user and be closed to group and others (0700). ProtectHome= hides
+# every home folder from the service: for one there, set ProtectHome=no.
+# Nothing prunes the reports.
+
+[Unit]
+Description=EpiGraph weekly corroboration-orphan screen
+After=network-online.target
+Wants=network-online.target
+OnFailure=epigraph-maintenance-alert@%n.service
+
+[Service]
+Type=oneshot
+User=epigraph-maintenance
+Group=epigraph-maintenance
+Environment=RUST_LOG=info
+Environment=EPIGRAPH_SCREEN_OUTPUT_DIR=/var/lib/epigraph-hallucination-screen
+EnvironmentFile=/etc/epigraph/operator.env
+StateDirectory=epigraph-hallucination-screen
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/epigraph-hallucination-orphans
+TimeoutStartSec=30min
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077

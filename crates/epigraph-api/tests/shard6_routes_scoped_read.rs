@@ -158,6 +158,7 @@
 //! principal-set, groups-deliberately-empty condition the acceptance asks for,
 //! observed rather than deferred.
 
+mod split_state;
 mod viewer_fixture;
 
 use axum::extract::{Path, Query, State};
@@ -169,96 +170,15 @@ use epigraph_api::routes::edges::{
     EdgeQueryParams, EvidenceAccessParams, GraphAccessParams, NeighborhoodParams,
 };
 use epigraph_api::routes::rag::{rag_context, RagQueryParams};
-use epigraph_api::state::{ApiConfig, AppState};
+use split_state::split_state;
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
-    downgraded_pool, scoped_pool, seed_agent_with_group, seed_evidence, seed_group_claim,
-    seed_public_claim, seed_reasoning_trace, set_claim_embedding, world_group,
+    seed_agent_with_group, seed_evidence, seed_group_claim, seed_public_claim,
+    seed_reasoning_trace, set_claim_embedding, world_group,
 };
 
 // ── The instrument ──
-
-/// An `AppState` whose `scoped` pool is stamped-but-superuser and whose raw
-/// `db_pool` is filtered-but-unstamped.
-///
-/// The asymmetry IS the instrument: a converted site reads through `scoped` and
-/// works; the same site reverted to `&state.db_pool` reads through a session the
-/// RLS policies filter, with no `epigraph.group_ids` to admit the viewer's own
-/// group, and loses the rows.
-///
-/// This is the eighth hand-copy of this body in `crates/epigraph-api/tests/`.
-///
-/// **It is registered as `F-SHARD6-A2`, and the id it used to be cited under was
-/// the wrong one.** `F-PR28-viewer-fixture-duplication` — carried by
-/// `search_voids_methods_scoped_read.rs` and `privatization_fixture.rs`, and the
-/// citation this file inherited — is CLOSED, its subject is the
-/// `viewer_fixture.rs` BODIES rather than this one, and its ratchet
-/// (`epigraph-db/tests/viewer_fixture_single_source.rs`) asserts only that one
-/// path carries a fixture body: it cannot see a `split_state` copy at all. The
-/// open entry `F-viewer-fixture-collapse-widens-helper-reach` has a different
-/// subject again (`downgraded_pool`'s reach from three extra crates). So this
-/// duplication had no register entry while two files said it did;
-/// `F-SHARD6-A2` is that entry, filed at shard 6's land phase, and the two
-/// pre-existing copies are named in it as the inherited source rather than
-/// edited from here.
-///
-/// Still copied rather than canonicalised in this shard: promoting it is a
-/// change to the shared fixture whose reach IS the subject of an open entry, and
-/// bundling that into a conversion shard would put two unrelated decisions in one
-/// diff.
-async fn split_state(pool: &PgPool) -> AppState {
-    let raw = downgraded_pool(pool, "epigraph_app").await;
-    let scoped = scoped_pool(pool).await;
-
-    let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(scoped);
-
-    assert!(
-        state.scoped.is_some(),
-        "CALIBRATION: AppState.scoped must be populated, or read_as refuses and \
-         the handler cannot serve at all"
-    );
-    let raw_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(&state.db_pool)
-        .await
-        .expect("current_user on the raw pool");
-    assert_eq!(
-        raw_user, "epigraph_app",
-        "CALIBRATION: AppState.db_pool must be DOWNGRADED, or reverting a converted \
-         site to it is invisible and the mutation proof is vacuous"
-    );
-    // Role IDENTITY is not role PRIVILEGE, and only the second is what makes
-    // this instrument work. If `epigraph_app` were ever granted BYPASSRLS or
-    // superuser, the raw arm would stop being filtered, every mutation proof in
-    // this file -- and in the five predecessor files it copies this body from --
-    // would pass while proving nothing, and no assertion above would notice.
-    // Runtime `query_scalar`, deliberately not the macro, so `.sqlx/` is
-    // unaffected.
-    let raw_is_privileged: bool = sqlx::query_scalar(
-        "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
-    )
-    .fetch_one(&state.db_pool)
-    .await
-    .expect("role privileges on the raw pool");
-    assert!(
-        !raw_is_privileged,
-        "CALIBRATION: the raw pool's role must be subject to RLS -- neither superuser \
-         nor BYPASSRLS. A privileged role here makes every negative arm in this file \
-         vacuous while leaving them all green"
-    );
-    let scoped_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(state.scoped.as_ref().expect("scoped").inner())
-        .await
-        .expect("current_user on the scoped pool");
-    assert_ne!(
-        scoped_user, raw_user,
-        "CALIBRATION: the scoped and raw arms must not be the same session — that \
-         sameness is exactly what makes with_scoped_pool useless as a conversion fixture"
-    );
-
-    state
-}
 
 /// Resolved on the SUPERUSER pool. `Viewer::resolve` reads live memberships
 /// through a `SECURITY DEFINER` helper, so the downgraded pool would resolve the
