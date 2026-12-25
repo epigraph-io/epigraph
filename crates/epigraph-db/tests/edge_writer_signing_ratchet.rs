@@ -694,21 +694,23 @@ const REGISTER: &[Site] = &[
         "crates/epigraph-ingest-executor/src/workflow.rs",
         "execute_plan",
         // 3 + the plan's `executes` edges through migration 414's definer
-        // (an existing public row in a group the caller does not write).
-        4,
+        // (an existing public row in a group the caller does not write), and
+        // its links out of a reused claim of another group (482's definer).
+        5,
         Signed,
     ),
     site(
         "crates/epigraph-ingest-executor/src/workflow_steps.rs",
         "add_step_as",
-        7,
+        2,
         Signed,
     ),
-    // The `step_follows` bridge between a deleted step's neighbours (backlog
-    // 99f6dd92), signed with the entry point's key like add_step's edges.
+    // Every chain link of `add_step` and the `step_follows` bridge between a
+    // deleted step's neighbours (backlog 99f6dd92), signed with the entry
+    // point's key like add_step's `executes` edge.
     site(
         "crates/epigraph-ingest-executor/src/workflow_steps.rs",
-        "delete_step",
+        "write_plan_link",
         1,
         Signed,
     ),

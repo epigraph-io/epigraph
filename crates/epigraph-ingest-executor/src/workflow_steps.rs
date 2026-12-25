@@ -537,6 +537,43 @@ async fn remove_follows_pair(
     Ok(())
 }
 
+/// A plan definer's own 42501 (414's or 482's: `WFO07`, `WFO01`, `WFO09`): the
+/// database found no live workflow authority. Any other refusal (an armed
+/// agent scope's `AGS01`, a source claim that is not the plan's own, `LNK01`)
+/// keeps its own code.
+pub(crate) fn is_plan_authority_refusal(e: &epigraph_db::DbError) -> bool {
+    matches!(e, epigraph_db::DbError::QueryFailed { source }
+    if source.as_database_error().is_some_and(|d| {
+        d.code().as_deref() == Some("42501") && d.message().starts_with("WFO")
+    }))
+}
+
+/// One chain link (no properties) between two claims of `plan`, a workflow and
+/// the caller's audited admin act on it
+/// ([`epigraph_db::EdgeRepository::create_plan_claim_link_signed_conn`]).
+async fn write_plan_link(
+    conn: &mut sqlx::PgConnection,
+    key: Option<epigraph_db::repos::EdgeSigningKey<'_>>,
+    (workflow_id, admin): (Uuid, Option<epigraph_db::repos::PlanMemberAdminAct>),
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+) -> Result<(), epigraph_db::DbError> {
+    epigraph_db::EdgeRepository::create_plan_claim_link_signed_conn(
+        conn,
+        key,
+        workflow_id,
+        source,
+        target,
+        relationship,
+        serde_json::json!({}),
+        admin,
+        false,
+    )
+    .await
+    .map(|_| ())
+}
+
 // ── add_step ────────────────────────────────────────────────────────────────
 
 /// Append (`position` `None` or past the end) or insert a step at slot
@@ -589,10 +626,19 @@ async fn remove_follows_pair(
 /// which re-checks the caller's live workflow authority in the database and
 /// stamps the plan's group; a refusal there is
 /// [`StepOpError::PlanMemberRefused`]. Every other add writes it on the
-/// caller's own stamp, unchanged. The step claim and the chain edges are
-/// always the caller's own writes, so an edge out of a public plan claim that
-/// another group owns is refused with `LNK01` (migration 482), and the add
-/// with it.
+/// caller's own stamp, unchanged. The step claim is always the caller's
+/// own write.
+///
+/// # The chain edges
+///
+/// Since migration 482 a link out of a public claim is owned by the group that
+/// owns that claim, so a `decomposes_to` / `step_follows` edge out of a plan
+/// claim the caller does not write for goes through 482's SECURITY DEFINER,
+/// which re-checks the same live workflow authority, takes only the plan's own
+/// claims, and stamps the source claim's group
+/// (`EdgeRepository::create_plan_claim_link_signed_conn`). Every other one is
+/// the caller's own write. A chain that runs through another team's claim which
+/// is no step of this workflow is refused there with `LNK01`.
 ///
 /// # Signed at INSERT
 ///
@@ -613,8 +659,8 @@ pub async fn add_step(
 
 /// [`add_step`] for a caller the workflow gate admitted through its audited
 /// `claims:admin` arm: `admin` is that act (the token's client record and
-/// id), which migration 414's definer re-checks when the plan's `executes`
-/// edge goes through it (see [`add_step`], "The membership edge"). `None`
+/// id), which migration 414's and 482's definers re-check when an edge
+/// goes through them (see [`add_step`], "The membership edge"). `None`
 /// for every other arm.
 pub async fn add_step_as(
     conn: &mut sqlx::PgConnection,
@@ -808,6 +854,16 @@ pub async fn add_step_as(
         Some(k) => serde_json::json!({"level": 2, "plan_index": k}),
         None => serde_json::json!({"level": 2}),
     };
+    let plan_refusal = |e: epigraph_db::DbError| {
+        if is_plan_authority_refusal(&e) {
+            StepOpError::PlanMemberRefused {
+                canonical_name: canonical_name.to_string(),
+                caller,
+            }
+        } else {
+            StepOpError::Repo(e)
+        }
+    };
     // The membership edge of a public plan in a group the caller does not
     // write goes through migration 414's definer ("The membership edge").
     let definer_owner = match plan_public_owner {
@@ -834,20 +890,7 @@ pub async fn add_step_as(
             admin,
         )
         .await
-        .map_err(|e| match &e {
-            // An armed agent scope's AGS01 keeps its own coded refusal.
-            epigraph_db::DbError::QueryFailed { source }
-                if !e.is_agent_scope_refusal()
-                    && source.as_database_error().and_then(|d| d.code()).as_deref()
-                        == Some("42501") =>
-            {
-                StepOpError::PlanMemberRefused {
-                    canonical_name: canonical_name.to_string(),
-                    caller,
-                }
-            }
-            _ => StepOpError::Repo(e),
-        })?;
+        .map_err(plan_refusal)?;
     } else {
         epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
             &mut *conn,
@@ -863,78 +906,63 @@ pub async fn add_step_as(
         )
         .await?;
     }
-    epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+    write_plan_link(
         &mut *conn,
         key,
+        (workflow_id, admin),
         phase_id,
-        "claim",
         step_claim_id,
-        "claim",
         "decomposes_to",
-        Some(serde_json::json!({})),
-        None,
-        None,
     )
-    .await?;
+    .await
+    .map_err(plan_refusal)?;
 
     if !chain.is_empty() {
         if position == 0 {
-            epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+            write_plan_link(
                 &mut *conn,
                 key,
+                (workflow_id, admin),
                 step_claim_id,
-                "claim",
                 chain[0],
-                "claim",
                 "step_follows",
-                Some(serde_json::json!({})),
-                None,
-                None,
             )
-            .await?;
+            .await
+            .map_err(plan_refusal)?;
         } else if position == chain.len() {
-            epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+            write_plan_link(
                 &mut *conn,
                 key,
+                (workflow_id, admin),
                 chain[chain.len() - 1],
-                "claim",
                 step_claim_id,
-                "claim",
                 "step_follows",
-                Some(serde_json::json!({})),
-                None,
-                None,
             )
-            .await?;
+            .await
+            .map_err(plan_refusal)?;
         } else if let Some((prev, next)) = rewire {
             // `prev -> next` was removed (and verified) above, or kept for
             // another generation that still executes both.
-            epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+            write_plan_link(
                 &mut *conn,
                 key,
+                (workflow_id, admin),
                 prev,
-                "claim",
                 step_claim_id,
-                "claim",
                 "step_follows",
-                Some(serde_json::json!({})),
-                None,
-                None,
             )
-            .await?;
-            epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+            .await
+            .map_err(plan_refusal)?;
+            write_plan_link(
                 &mut *conn,
                 key,
+                (workflow_id, admin),
                 step_claim_id,
-                "claim",
                 next,
-                "claim",
                 "step_follows",
-                Some(serde_json::json!({})),
-                None,
-                None,
             )
-            .await?;
+            .await
+            .map_err(plan_refusal)?;
         }
     }
 
@@ -1057,19 +1085,22 @@ pub async fn delete_step(
     // out of the plan, and `add_step` removes them if it is put back.
     let removed: std::collections::HashSet<Uuid> = members.iter().map(|(_, c)| *c).collect();
     for (prev, next) in bridges_around(&chain, &removed, &follows) {
-        epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+        write_plan_link(
             &mut *conn,
             key,
+            (workflow_id, None),
             prev,
-            "claim",
             next,
-            "claim",
             "step_follows",
-            Some(serde_json::json!({})),
-            None,
-            None,
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            if is_plan_authority_refusal(&e) {
+                not_writable()
+            } else {
+                StepOpError::Repo(e)
+            }
+        })?;
     }
 
     Ok(DeleteStepResult {

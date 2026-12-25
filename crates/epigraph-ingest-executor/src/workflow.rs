@@ -625,6 +625,15 @@ pub async fn execute_workflow_ingest_plan(
 /// refusal there is [`IngestExecutorError::PlanMemberRefused`]. No other edge
 /// goes through it: a `variant_of` from such a row stays an ordinary INSERT.
 ///
+/// # A reused claim in a group the caller does not write
+///
+/// A link out of a public claim is owned by that claim's group (migration
+/// 482), so a plan edge whose source is a reused claim of such a group goes
+/// through 482's definer: same authority, only the plan's own claims, the
+/// source claim's group stamped. A source that is not the plan's own (an
+/// operation atom another team owns, named by a cross-reference) is refused
+/// with `LNK01`, and the ingest with it.
+///
 /// # Errors
 /// As [`execute_workflow_ingest_plan`], plus
 /// [`IngestExecutorError::CallerUnidentified`] for a viewer with no principal,
@@ -1586,11 +1595,7 @@ async fn execute_plan(
         )
         .await
         .map_err(|e| {
-            let refused = matches!(&e, epigraph_db::DbError::QueryFailed { source }
-                if source.as_database_error().and_then(|d| d.code()).as_deref()
-                    == Some("42501"))
-                && !e.is_agent_scope_refusal();
-            if refused {
+            if crate::workflow_steps::is_plan_authority_refusal(&e) {
                 IngestExecutorError::PlanMemberRefused {
                     canonical_name: canonical_name.to_string(),
                     generation,
@@ -1629,6 +1634,12 @@ async fn execute_plan(
     // ── 7. Intra-claim plan edges (decomposes_to / step_follows / phase_follows / cross-refs) ──
     let mut relationships_created = 0_usize;
     let mut inserted_edges: Vec<InsertedPlanEdge> = Vec::new();
+    // A plan claim reused from another group (an earlier generation's step, say)
+    // is a link source this session does not write for: its links go through
+    // migration 482's definer, on the caller's workflow authority.
+    let link_sources: Vec<Uuid> = plan.claims.iter().map(|c| c.id).collect();
+    let foreign_sources =
+        EdgeRepository::link_sources_not_written(&mut *conn, &link_sources).await?;
     for edge in &plan.edges {
         let (src, src_type) = if edge.source_type == "author_placeholder" {
             let idx = edge.properties["author_index"].as_u64().unwrap_or(0) as usize;
@@ -1651,19 +1662,47 @@ async fn execute_plan(
             .copied()
             .unwrap_or(edge.target_id);
 
-        let (row, was_created) = EdgeRepository::create_if_absent_including_retracted_signed_conn(
-            &mut *conn,
-            key,
-            src,
-            &src_type,
-            tgt,
-            &edge.target_type,
-            &edge.relationship,
-            Some(edge.properties.clone()),
-            None,
-            None,
-        )
-        .await?;
+        let (row, was_created) =
+            if src_type == "claim" && edge.target_type == "claim" && foreign_sources.contains(&src)
+            {
+                EdgeRepository::create_plan_claim_link_signed_conn(
+                    &mut *conn,
+                    key,
+                    workflow_id,
+                    src,
+                    tgt,
+                    &edge.relationship,
+                    edge.properties.clone(),
+                    admin,
+                    true,
+                )
+                .await
+                .map_err(|e| {
+                    if crate::workflow_steps::is_plan_authority_refusal(&e) {
+                        IngestExecutorError::PlanMemberRefused {
+                            canonical_name: canonical_name.to_string(),
+                            generation,
+                            caller: author_id,
+                        }
+                    } else {
+                        IngestExecutorError::Repository(e)
+                    }
+                })?
+            } else {
+                EdgeRepository::create_if_absent_including_retracted_signed_conn(
+                    &mut *conn,
+                    key,
+                    src,
+                    &src_type,
+                    tgt,
+                    &edge.target_type,
+                    &edge.relationship,
+                    Some(edge.properties.clone()),
+                    None,
+                    None,
+                )
+                .await?
+            };
         relationships_created += 1;
         if was_created {
             inserted_edges.push(InsertedPlanEdge {
