@@ -1635,6 +1635,41 @@ async fn another_generations_order_is_not_read_after_a_retraction(pool: PgPool) 
     assert_eq!(r["items"], json!([]));
 }
 
+/// The real `delete_step` on a step with operations: it retires the step's
+/// `executes` edge alone, and the operations it leaves are not read as holes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_without_plan_index_is_read_after_a_step_is_deleted(pool: PgPool) {
+    let (curator, own) = fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
+    let api = Api::prod_shaped(&pool).await;
+    let t = token(curator, WRITE_SCOPES);
+    let body = public_in(extraction(), own);
+    let workflow_id = api.ingest(&t, &body).await;
+    strip_plan_index(&pool, workflow_id).await;
+    let lineage: Uuid = sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE id = $1")
+        .bind(vector_id(2))
+        .fetch_one(&pool)
+        .await
+        .expect("step 1.1's lineage");
+    let mut tx = pool.begin().await.expect("begin");
+    epigraph_ingest_executor::workflow_steps::delete_step(
+        &mut tx,
+        None,
+        body["source"]["canonical_name"].as_str().expect("name"),
+        lineage,
+    )
+    .await
+    .expect("delete_step");
+    tx.commit().await.expect("commit");
+
+    let p = api.plan(&t, workflow_id).await;
+    assert_eq!(p["retracted_edges"], json!(1), "{p}");
+    assert_eq!(p["unindexed_edges"], json!(8), "the operations are live");
+    let r = reconstructed(&p);
+    assert_eq!(r["unresolved_reasons"], json!([]), "{r}");
+    let want: Vec<Uuid> = [0, 1, 5, 6, 7, 8].map(vector_id).into();
+    assert_eq!(item_ids(r), want, "without step 1.1 and its two operations");
+}
+
 /// One indexed edge is a mixed plan: the body it has always had.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_partly_indexed_plan_is_not_reconstructed(pool: PgPool) {

@@ -19,6 +19,9 @@
 //!   unresolved. Steps are shared by the generations of one `canonical_name`,
 //!   so what is left after a retraction can be another generation's order. The
 //!   price is that a wrong pair, retracted on purpose, reads the same;
+//! * an operation whose only steps are retired members of the plan
+//!   (`delete_step` retires a step's `executes` edge and leaves its
+//!   operations') is left out;
 //! * the operations of one step have no order edges among them. They are
 //!   listed under their step in claim-id order and marked
 //!   [`ReconstructedItem::order_established`]` = false`;
@@ -62,9 +65,10 @@ impl StructureKind {
     }
 }
 
-/// One structure edge between two readable members of the plan. The
-/// repository read names the member for a `decomposes_to` edge that an
-/// `evolve_step` moved onto a later version of it.
+/// One structure edge between two readable members of the plan (a retired
+/// member can be the source of a `decomposes_to` edge). The repository read
+/// names the member for a `decomposes_to` edge that an `evolve_step` moved
+/// onto a later version of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StructureEdge {
     pub source: Uuid,
@@ -208,7 +212,7 @@ fn only_order(members: &BTreeSet<Uuid>, follows: &[(Uuid, Uuid)]) -> Option<Vec<
 
 /// Read the order of a wholly unindexed plan. `edges` are the caller's visible
 /// `executes` edges, `structure` the structure edges among their readable
-/// targets.
+/// targets, retired ones included.
 #[must_use]
 pub fn reconstruct(
     canonical_name: &str,
@@ -247,7 +251,17 @@ fn resolve(
     let mut claims: HashMap<Uuid, &PlanClaim> = HashMap::new();
     let mut levels: HashMap<Uuid, u32> = HashMap::new();
     let mut by_level: [BTreeSet<Uuid>; 4] = Default::default();
+    let mut retired_steps: HashSet<Uuid> = edges
+        .iter()
+        .filter(|e| e.retracted)
+        .filter(|e| {
+            let claim = e.target.as_ref();
+            claim.and_then(|c| level_of(&e.properties, &c.properties)) == Some(STEP)
+        })
+        .map(|e| e.target_id)
+        .collect();
     for edge in live() {
+        retired_steps.remove(&edge.target_id);
         let Some(claim) = &edge.target else { continue };
         if claims.insert(edge.target_id, claim).is_some() {
             reasons.insert(UnresolvedReason::RepeatedClaim);
@@ -272,7 +286,12 @@ fn resolve(
     let mut phase_pairs = Vec::new();
     let mut step_pairs = Vec::new();
     let mut retracted_pairs = Vec::new();
+    let mut under_retired: BTreeSet<Uuid> = BTreeSet::new();
     for e in structure {
+        if e.kind == StructureKind::DecomposesTo && retired_steps.contains(&e.source) {
+            under_retired.insert(e.target);
+            continue;
+        }
         let (Some(from), Some(to)) = (levels.get(&e.source), levels.get(&e.target)) else {
             continue; // not between two members
         };
@@ -294,6 +313,8 @@ fn resolve(
     }
 
     let parent_count = |id: &Uuid| parents.get(id).map_or(0, BTreeSet::len);
+    // What `delete_step` leaves of a step: its operations, still members.
+    by_level[OPERATION as usize].retain(|o| parent_count(o) > 0 || !under_retired.contains(o));
     let [theses, phases, steps, operations] = &by_level;
     if theses.len() > 1 {
         reasons.insert(UnresolvedReason::SeveralTheses);

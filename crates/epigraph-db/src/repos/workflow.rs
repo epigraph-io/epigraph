@@ -3,7 +3,7 @@
 //! Workflows are claims labeled with 'workflow' that represent
 //! reusable research procedures with variant lineages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -4215,9 +4215,12 @@ impl WorkflowRepository {
         Ok(Self::order_by_step_follows(&steps, &follows))
     }
 
-    /// The `decomposes_to`, `step_follows` and `phase_follows` edges between
-    /// two of `members` that `viewer` can see. `members` are the plan's targets
-    /// the viewer can read, so no unreadable claim's id goes in or comes out.
+    /// The `step_follows` and `phase_follows` edges between two of `members`
+    /// and the `decomposes_to` edges between two of `members` and `retired`
+    /// that `viewer` can see. `members` are the live targets of the plan's
+    /// `executes` edges and `retired` those of its retracted ones (a claim in
+    /// both is live), all readable by the viewer, so no unreadable claim's id
+    /// goes in or comes out.
     ///
     /// This read ESTABLISHES an order for a plan with no stored one, so:
     /// * a `decomposes_to` edge counts only in force;
@@ -4236,7 +4239,8 @@ impl WorkflowRepository {
     /// lineage is returned as that member; the viewer must be able to read
     /// every version up to that claim. A `revises` variant is not followed,
     /// since it took no edge over, and neither is a claim that follows two
-    /// members: which one the edge belonged to is not recorded. The chain
+    /// members: which one the edge belonged to is not recorded. A claim that
+    /// follows a live and a retired member is the live one's. The chain
     /// relationships are read on members only.
     ///
     /// # Errors
@@ -4245,7 +4249,9 @@ impl WorkflowRepository {
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         members: &[Uuid],
+        retired: &[Uuid],
     ) -> Result<Vec<PlanStructureEdgeRow>, DbError> {
+        let all = [members, retired].concat();
         let sql = viewer.splice(
             "WITH RECURSIVE later(id, member) AS ( \
                SELECT c.id, c.id FROM claims c \
@@ -4259,20 +4265,29 @@ impl WorkflowRepository {
              SELECT id, member FROM later WHERE id <> member",
             2,
         );
-        let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql).bind(members);
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql).bind(&all);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
         let versions: Vec<(Uuid, Uuid)> = q.fetch_all(&mut *conn).await?;
 
-        let mut member_of: HashMap<Uuid, Option<Uuid>> = HashMap::new();
-        for (version, member) in versions {
-            member_of
-                .entry(version)
-                .and_modify(|m| *m = None)
-                .or_insert(Some(member));
+        // The retired members and their versions, then the live members'
+        // versions over them, then the live members, each always itself.
+        let live: HashSet<Uuid> = members.iter().copied().collect();
+        let mut member_of: HashMap<Uuid, Option<Uuid>> =
+            retired.iter().map(|m| (*m, Some(*m))).collect();
+        for of_live in [false, true] {
+            let mut found: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+            for (version, member) in &versions {
+                if live.contains(member) == of_live {
+                    found
+                        .entry(*version)
+                        .and_modify(|m| *m = None)
+                        .or_insert(Some(*member));
+                }
+            }
+            member_of.extend(found);
         }
-        // Last, so a member is always itself.
         member_of.extend(members.iter().map(|m| (*m, Some(*m))));
         let ends: Vec<Uuid> = member_of
             .iter()

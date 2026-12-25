@@ -39,7 +39,7 @@ use uuid::Uuid;
 /// but "not found" is not a general sign of hiding.
 ///
 /// A plan none of whose visible edges carries a `plan_index` gets one more
-/// read, the structure edges among its live readable targets, from which
+/// read, the structure edges among its readable targets, from which
 /// [`FrozenPlan::reconstructed`] is derived; any other plan is read as before.
 ///
 /// # Errors
@@ -59,12 +59,14 @@ pub async fn frozen_plan(
     let edges: Vec<ExecutesEdge> = read.edges.into_iter().map(executes_edge).collect();
     let structure = if is_wholly_unindexed(&edges) {
         // Readable targets only: an unreadable one is not named to the query.
-        let members: Vec<Uuid> = edges
-            .iter()
-            .filter(|e| !e.retracted && e.target.is_some())
-            .map(|e| e.target_id)
-            .collect();
-        WorkflowRepository::plan_structure_edges(conn, viewer, &members)
+        let targets = |retracted: bool| -> Vec<Uuid> {
+            edges
+                .iter()
+                .filter(|e| e.retracted == retracted && e.target.is_some())
+                .map(|e| e.target_id)
+                .collect()
+        };
+        WorkflowRepository::plan_structure_edges(conn, viewer, &targets(false), &targets(true))
             .await?
             .into_iter()
             .filter_map(|e| {

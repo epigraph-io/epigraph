@@ -413,6 +413,32 @@ fn a_retracted_edge_is_counted_and_not_listed() {
     assert!(!ids(&r).contains(&id(S3)));
 }
 
+/// `delete_step` leaves a step's operations live. Those of a retired step are
+/// left out; one that also sits under a live step stays, and an operation no
+/// step ever held is still a hole.
+#[test]
+fn the_operations_of_a_retired_step_are_left_out() {
+    let mut e = edges();
+    e[7].retracted = true; // S1, with A and B
+    let p = plan(e.clone(), structure());
+    assert_eq!((p.retracted_edges, p.unindexed_edges), (1, 9));
+    let r = p.reconstructed.expect("read");
+    assert!(r.resolved, "{:?}", r.unresolved_reasons);
+    assert_eq!(ids(&r), [THESIS, P1, S2, S3, P2, S4, OP_C].map(id));
+    assert_eq!(r.unordered_operations, 0);
+
+    let r = read(e.clone(), with(&[pair(S3, OP_A, D)]));
+    assert_eq!(ids(&r), [THESIS, P1, S2, S3, OP_A, P2, S4, OP_C].map(id));
+    assert_eq!(r.items[4].parent_claim_ids, [id(S3)], "live parents only");
+
+    let r = read(e.clone(), without(&[pair(S1, OP_A, D)]));
+    assert_eq!(unresolved(&r), [UnresolvedReason::MissingParent]);
+
+    // Put back by a second edge to the same claim: an ordinary live step.
+    e.push(edge(S1, 2));
+    assert_eq!(read(e, structure()), read(edges(), structure()));
+}
+
 /// The count is the indexed read's, and nothing says where the item sits:
 /// hiding any item of the plan gives the same body.
 #[test]
