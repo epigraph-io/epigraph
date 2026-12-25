@@ -13,33 +13,34 @@
 //!
 //! * Only a BBA that is an agent's own number
 //!   ([`crate::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE`]) is grouped. Any
-//!   other BBA (measurement, edge factor, dataset, check) folds as it does
-//!   today, except inside a same-human group, below.
-//! * Assessments of one model family are dependent: each unit's own fold is
-//!   one input of Denoeux's cautious rule, and only the reductions of
-//!   different families meet under Dempster's rule.
+//!   other BBA (measurement, edge factor, dataset, check) counts exactly as
+//!   it does today.
+//! * Assessments of one model family are dependent: they are combined by
+//!   Denoeux's cautious rule, and only different families meet under
+//!   Dempster's rule.
 //! * An assessment whose family is unknown is dependent on every other
 //!   assessment on the claim, so one such BBA puts all of them in one group.
 //!
-//! A unit is one agent's assessments, or one same-human sibling group already
-//! reduced by the served rule. Such a group can also hold BBAs that are not
-//! assessments. They cannot be taken out again without losing the same-human
-//! rule, so the whole reduction joins the model group, which can only count
-//! that evidence for less. [`ModelFold::mixed_owner_units`] counts these.
+//! What is grouped is a SPEAKER: a human with every agent acting for it, or
+//! an agent that acts for none. The served rules fold a speaker's BBAs to one,
+//! and that fold can hold evidence that is not an assessment. So a group
+//! combines cautiously only what each speaker's assessments add beyond its
+//! other evidence, which itself counts in full
+//! ([`epigraph_ds::combination::cautious_beyond`]). A speaker alone in its
+//! family keeps its served fold.
 //!
 //! [`AssessmentScope`] says what happens WITHIN one agent, where the served
 //! fold lets distinct sources reinforce.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use uuid::Uuid;
 
-use epigraph_ds::{DsError, FocalElement, MassFunction};
+use epigraph_ds::{combination, DsError, MassFunction};
 
 use crate::source_dependence::{
-    cautious_reduce, combine_with_owner_dependence, combine_with_source_dependence,
-    dempster_across_items, owner_dependence_inputs, same_source_slots, simple_support_focus,
-    BbaSource, SourceKey,
+    cautious_reduce, combine_with_owner_dependence, dempster_across_items, regularized,
+    simple_support_focus, BbaSource, MAX_CAUTIOUS_HYPOTHESES,
 };
 
 /// Whether a BBA is an agent's own number, and whose model gave it.
@@ -66,16 +67,21 @@ pub enum AssessmentScope {
 #[derive(Debug, Clone)]
 pub struct ModelFold {
     pub combined: MassFunction,
-    /// Dependent groups reduced by the model rule: groups of units, and under
-    /// [`AssessmentScope::EveryAssessment`] each agent whose own assessments
-    /// were reduced. 0 means `combined` IS the served fold.
-    pub reduced_groups: usize,
-    /// Groups the cautious rule is not defined on (total conflict, or a frame
-    /// above its size limit), folded as independent as the served rule does.
+    /// Groups of two or more speakers reduced by the model rule.
+    pub model_groups: usize,
+    /// Agents whose own assessments were reduced
+    /// ([`AssessmentScope::EveryAssessment`] only). With no reduction of
+    /// either kind `combined` IS the served fold.
+    pub agent_groups: usize,
+    /// Reductions the cautious rule is not defined on (total conflict, or a
+    /// frame above its size limit), folded as independent as the served rule
+    /// does.
     pub undefined_groups: usize,
-    /// Same-human units that joined a model group while also holding a BBA
-    /// that is not an assessment.
-    pub mixed_owner_units: usize,
+    /// A reduced group holds an assessment of unknown family.
+    pub linked_by_unknown: bool,
+    /// A reduced group holds a human whose agents run on several families,
+    /// so all of those families are in one group.
+    pub linked_by_human: bool,
 }
 
 type Item = (BbaSource, Testimony, MassFunction);
@@ -83,17 +89,16 @@ type Item = (BbaSource, Testimony, MassFunction);
 /// The families of one unit's assessments (`None` = an unknown one).
 type Families = BTreeSet<Option<String>>;
 
-/// One input of the model partition.
+/// One input of a cautious reduction.
 struct Unit {
     families: Families,
-    members: Vec<MassFunction>,
-    mixed_owner: bool,
-    /// Positions of its BBAs in the list outside the same-human groups
-    /// (empty for a same-human unit).
-    rest: Vec<usize>,
+    /// Everything this unit says.
+    whole: MassFunction,
+    /// The part that is not an assessment, if any.
+    other_evidence: Option<MassFunction>,
 }
 
-/// Fold already-discounted BBAs under the candidate rule. With no group to
+/// Fold already-discounted BBAs under the candidate rule. With nothing to
 /// reduce it returns the served fold itself.
 ///
 /// It reports no conflict value: how the served conflict would count a model
@@ -107,79 +112,72 @@ pub fn fold_with_model_dependence(
     scope: AssessmentScope,
     conflict_threshold: f64,
 ) -> Result<ModelFold, DsError> {
-    let served: Vec<(BbaSource, MassFunction)> = items
-        .iter()
-        .map(|(s, _, m)| (s.clone(), m.clone()))
-        .collect();
-    let mut reduced_groups = 0;
-    let mut undefined_groups = 0;
-    let items = match scope {
-        AssessmentScope::AcrossAgents => items,
-        AssessmentScope::EveryAssessment => {
-            reduce_within_agents(items, &mut reduced_groups, &mut undefined_groups)?
-        }
+    let mut fold = ModelFold {
+        combined: served_fold(&items, conflict_threshold)?,
+        model_groups: 0,
+        agent_groups: 0,
+        undefined_groups: 0,
+        linked_by_unknown: false,
+        linked_by_human: false,
     };
-
-    let (rest, owner_groups) = split_owner_groups(items);
-    let mut inputs_after_rest: Vec<MassFunction> = Vec::new();
-    let mut units = agent_units(&rest, conflict_threshold)?;
-    for group in owner_groups {
-        let families = families_of(&group);
-        let mixed = group.iter().any(|(_, t, _)| *t == Testimony::NotAssessment);
-        let rows = group.into_iter().map(|(s, _, m)| (s, m)).collect();
-        let reduced = owner_dependence_inputs(rows, conflict_threshold)?.inputs;
+    let mut inputs: Vec<MassFunction> = Vec::new();
+    let mut units: Vec<Unit> = Vec::new();
+    for rows in split_by(&items, |s| s.owner_id.or(s.agent_id)) {
+        let families = families_of(&rows);
         if families.is_empty() {
-            inputs_after_rest.extend(reduced);
-        } else {
-            units.push(Unit {
-                families,
-                members: reduced,
-                mixed_owner: mixed,
-                rest: Vec::new(),
-            });
+            inputs.push(served_fold(&rows, conflict_threshold)?);
+            continue;
         }
+        let whole = match scope {
+            AssessmentScope::AcrossAgents => served_fold(&rows, conflict_threshold)?,
+            AssessmentScope::EveryAssessment => {
+                speaker_reduced_within_agents(&rows, conflict_threshold, &mut fold)?
+            }
+        };
+        units.push(Unit {
+            families,
+            whole,
+            other_evidence: other_evidence(&rows, conflict_threshold)?,
+        });
     }
 
-    let mut absorbed: HashSet<usize> = HashSet::new();
-    let mut mixed_owner_units = 0;
     for group in dependent_groups(units) {
         if group.len() > 1 {
-            let members: Vec<MassFunction> = group.iter().flat_map(|u| u.members.clone()).collect();
-            if let Some((reduced, _)) = cautious_reduce(&members)? {
-                reduced_groups += 1;
-                mixed_owner_units += group.iter().filter(|u| u.mixed_owner).count();
-                absorbed.extend(group.iter().flat_map(|u| u.rest.iter().copied()));
-                inputs_after_rest.push(reduced);
+            if let Some(reduced) = reduce_units(&group)? {
+                fold.model_groups += 1;
+                fold.linked_by_unknown |= group.iter().any(|u| u.families.contains(&None));
+                fold.linked_by_human |= group.iter().any(|u| u.families.len() > 1);
+                inputs.push(reduced);
                 continue;
             }
-            undefined_groups += 1;
+            fold.undefined_groups += 1;
         }
-        // Not reduced: an agent's BBAs stay in `rest`, a same-human unit is
-        // the served rule's own input.
-        for unit in group.into_iter().filter(|u| u.rest.is_empty()) {
-            inputs_after_rest.extend(unit.members);
-        }
+        inputs.extend(group.into_iter().map(|u| u.whole));
     }
 
-    let combined = if reduced_groups == 0 {
-        combine_with_owner_dependence(served, conflict_threshold)?.0
-    } else {
-        let left: Vec<(Option<SourceKey>, MassFunction)> = rest
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| !absorbed.contains(i))
-            .map(|(_, (s, _, m))| (s.source, m))
-            .collect();
-        let mut inputs = same_source_slots(left)?;
-        inputs.extend(inputs_after_rest);
-        dempster_across_items(inputs, conflict_threshold)?.0
-    };
-    Ok(ModelFold {
-        combined,
-        reduced_groups,
-        undefined_groups,
-        mixed_owner_units,
-    })
+    if fold.model_groups + fold.agent_groups > 0 {
+        fold.combined = dempster_across_items(inputs, conflict_threshold)?.0;
+    }
+    Ok(fold)
+}
+
+/// The served fold of `rows`.
+fn served_fold(rows: &[Item], conflict_threshold: f64) -> Result<MassFunction, DsError> {
+    let rows = rows.iter().map(|(s, _, m)| (s.clone(), m.clone()));
+    Ok(combine_with_owner_dependence(rows.collect(), conflict_threshold)?.0)
+}
+
+/// The served fold of those `rows` that are not assessments, if there are any.
+fn other_evidence(rows: &[Item], conflict_threshold: f64) -> Result<Option<MassFunction>, DsError> {
+    let rows: Vec<Item> = rows
+        .iter()
+        .filter(|(_, t, _)| *t == Testimony::NotAssessment)
+        .cloned()
+        .collect();
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    served_fold(&rows, conflict_threshold).map(Some)
 }
 
 fn families_of(items: &[Item]) -> Families {
@@ -192,138 +190,110 @@ fn families_of(items: &[Item]) -> Families {
         .collect()
 }
 
-/// The same-source slot of a BBA ([`same_source_slots`]), if it has one.
-fn slot_of(source: &BbaSource, m: &MassFunction) -> Option<(SourceKey, FocalElement)> {
-    Some((source.source.clone()?, simple_support_focus(m)?))
-}
-
-/// The positions in `items` of each agent's assessments, in first-appearance
-/// order. A BBA that is not an assessment but repeats the source of one (the
-/// served rule folds the two as one) goes with it. An assessment that names no
-/// agent stands alone.
-fn assessments_by_agent(items: &[Item]) -> Vec<Vec<usize>> {
-    let slots: HashSet<(SourceKey, FocalElement)> = items
-        .iter()
-        .filter(|(_, t, _)| *t != Testimony::NotAssessment)
-        .filter_map(|(s, _, m)| slot_of(s, m))
-        .collect();
-    let mut out: Vec<Vec<usize>> = Vec::new();
+/// `items` split by `key`, in first-appearance order. One without a key
+/// stands alone.
+fn split_by(items: &[Item], key: impl Fn(&BbaSource) -> Option<Uuid>) -> Vec<Vec<Item>> {
+    let mut out: Vec<Vec<Item>> = Vec::new();
     let mut place: HashMap<Uuid, usize> = HashMap::new();
-    for (i, (source, testimony, m)) in items.iter().enumerate() {
-        let joins = *testimony != Testimony::NotAssessment
-            || slot_of(source, m).is_some_and(|k| slots.contains(&k));
-        if !joins {
-            continue;
+    for item in items {
+        let at = match key(&item.0) {
+            Some(key) => *place.entry(key).or_insert(out.len()),
+            None => out.len(),
+        };
+        if at == out.len() {
+            out.push(Vec::new());
         }
-        match source.agent_id {
-            Some(agent) => {
-                let at = *place.entry(agent).or_insert_with(|| {
-                    out.push(Vec::new());
-                    out.len() - 1
-                });
-                out[at].push(i);
-            }
-            None => out.push(vec![i]),
-        }
+        out[at].push(item.clone());
     }
     out
 }
 
-/// Replace each agent's assessments by their one cautious reduction
-/// ([`AssessmentScope::EveryAssessment`]): an agent is one model, so they are
-/// one family. An agent with a single assessment slot is left as it is.
-fn reduce_within_agents(
-    items: Vec<Item>,
-    reduced_groups: &mut usize,
-    undefined_groups: &mut usize,
-) -> Result<Vec<Item>, DsError> {
-    let mut replaced: HashMap<usize, Item> = HashMap::new();
-    let mut absorbed: HashSet<usize> = HashSet::new();
-    for at in assessments_by_agent(&items) {
-        let rows: Vec<Item> = at.iter().map(|&i| items[i].clone()).collect();
-        let slots = same_source_slots(
-            rows.iter()
-                .map(|(s, _, m)| (s.source.clone(), m.clone()))
-                .collect(),
-        )?;
-        if slots.len() <= 1 {
-            continue;
-        }
-        let Some((reduced, _)) = cautious_reduce(&slots)? else {
-            *undefined_groups += 1;
-            continue;
-        };
-        *reduced_groups += 1;
-        // One agent's assessments carry one family: its own.
-        let family = families_of(&rows).into_iter().next().flatten();
-        let source = BbaSource {
-            source: None,
-            ..rows[0].0.clone()
-        };
-        absorbed.extend(at.iter().copied());
-        replaced.insert(at[0], (source, Testimony::Assessment(family), reduced));
+/// One speaker's fold under [`AssessmentScope::EveryAssessment`]: the served
+/// same-human rule over each agent's [`agent_reduced`].
+fn speaker_reduced_within_agents(
+    rows: &[Item],
+    conflict_threshold: f64,
+    fold: &mut ModelFold,
+) -> Result<MassFunction, DsError> {
+    let mut agents = Vec::new();
+    for rows in split_by(rows, |s| s.agent_id) {
+        agents.push(agent_reduced(&rows, conflict_threshold, fold)?);
     }
-    Ok(items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, item)| match replaced.remove(&i) {
-            Some(reduced) => Some(reduced),
-            None => (!absorbed.contains(&i)).then_some(item),
-        })
-        .collect())
+    if agents.len() > 1 {
+        if let Some((reduced, _)) = cautious_reduce(&agents)? {
+            return Ok(reduced);
+        }
+    }
+    Ok(dempster_across_items(agents, conflict_threshold)?.0)
 }
 
-/// Split off each owner that at least two distinct agents speak for, as the
-/// served same-human rule does; everything else keeps its order.
-fn split_owner_groups(items: Vec<Item>) -> (Vec<Item>, Vec<Vec<Item>>) {
-    let mut agents: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
-    for (s, _, _) in &items {
-        if let (Some(owner), Some(agent)) = (s.owner_id, s.agent_id) {
-            agents.entry(owner).or_default().insert(agent);
+/// One agent's BBAs with its assessments from distinct sources folded as
+/// dependent. The BBAs the served rule folds as one source stay one input.
+fn agent_reduced(
+    rows: &[Item],
+    conflict_threshold: f64,
+    fold: &mut ModelFold,
+) -> Result<MassFunction, DsError> {
+    let mut slots: Vec<(Option<_>, Vec<Item>)> = Vec::new();
+    for item in rows {
+        // The same-source key of the served rule.
+        let slot = item.0.source.clone().zip(simple_support_focus(&item.2));
+        match slots.iter_mut().find(|(s, _)| s.is_some() && *s == slot) {
+            Some((_, rows)) => rows.push(item.clone()),
+            None => slots.push((slot, vec![item.clone()])),
         }
     }
-    let mut rest = Vec::new();
-    let mut groups: Vec<Vec<Item>> = Vec::new();
-    let mut place: HashMap<Uuid, usize> = HashMap::new();
-    for item in items {
-        let owner = item
-            .0
-            .owner_id
-            .filter(|o| item.0.agent_id.is_some() && agents.get(o).is_some_and(|a| a.len() > 1));
-        match owner {
-            Some(owner) => {
-                let at = *place.entry(owner).or_insert_with(|| {
-                    groups.push(Vec::new());
-                    groups.len() - 1
-                });
-                groups[at].push(item);
-            }
-            None => rest.push(item),
-        }
-    }
-    (rest, groups)
-}
-
-/// One unit per agent with an assessment outside the same-human groups: the
-/// agent's own fold of its assessments, under the served rules.
-fn agent_units(rest: &[Item], conflict_threshold: f64) -> Result<Vec<Unit>, DsError> {
-    assessments_by_agent(rest)
-        .into_iter()
-        .map(|at| {
-            let rows: Vec<Item> = at.iter().map(|&i| rest[i].clone()).collect();
-            let families = families_of(&rows);
-            let (fold, _) = combine_with_source_dependence(
-                rows.into_iter().map(|(s, _, m)| (s.source, m)).collect(),
-                conflict_threshold,
-            )?;
-            Ok(Unit {
+    let mut inputs = Vec::new();
+    let mut units = Vec::new();
+    for (_, rows) in slots {
+        let families = families_of(&rows);
+        let whole = served_fold(&rows, conflict_threshold)?;
+        if families.is_empty() {
+            inputs.push(whole);
+        } else {
+            units.push(Unit {
                 families,
-                members: vec![fold],
-                mixed_owner: false,
-                rest: at,
-            })
-        })
-        .collect()
+                whole,
+                other_evidence: other_evidence(&rows, conflict_threshold)?,
+            });
+        }
+    }
+    if units.len() > 1 {
+        if let Some(reduced) = reduce_units(&units)? {
+            fold.agent_groups += 1;
+            inputs.push(reduced);
+            return Ok(dempster_across_items(inputs, conflict_threshold)?.0);
+        }
+        fold.undefined_groups += 1;
+    }
+    served_fold(rows, conflict_threshold)
+}
+
+/// The units' other evidence in full, and the cautious combination of what
+/// their assessments add to it. `None` where the served cautious rule is not
+/// defined either; dogmatic inputs are regularised as it regularises them.
+fn reduce_units(units: &[Unit]) -> Result<Option<MassFunction>, DsError> {
+    let mut parts: Vec<(MassFunction, Option<MassFunction>)> = units
+        .iter()
+        .map(|u| (u.whole.clone(), u.other_evidence.clone()))
+        .collect();
+    let masses = || {
+        units
+            .iter()
+            .flat_map(|u| std::iter::once(&u.whole).chain(&u.other_evidence))
+    };
+    if masses().any(|m| m.frame().hypothesis_count() > MAX_CAUTIOUS_HYPOTHESES) {
+        return Ok(None);
+    }
+    if let Some(reduced) = combination::cautious_beyond(&parts)? {
+        return Ok(Some(reduced));
+    }
+    let open = !masses().all(MassFunction::is_classical);
+    for (whole, other) in &mut parts {
+        *whole = regularized(whole, open);
+        *other = other.as_ref().map(|m| regularized(m, open));
+    }
+    combination::cautious_beyond(&parts)
 }
 
 /// Group units that share a family. One unknown family links them all.
@@ -354,7 +324,8 @@ fn dependent_groups(units: Vec<Unit>) -> Vec<Vec<Unit>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use epigraph_ds::{combination, measures, FrameOfDiscernment};
+    use crate::source_dependence::SourceKey;
+    use epigraph_ds::{measures, FocalElement, FrameOfDiscernment};
 
     const K: f64 = 0.9;
     use AssessmentScope::{AcrossAgents, EveryAssessment};
@@ -406,7 +377,7 @@ mod tests {
         for scope in [AcrossAgents, EveryAssessment] {
             let (b, fold) = bel(&items, scope);
             near(b, 0.8);
-            assert_eq!(fold.reduced_groups, 1);
+            assert_eq!(fold.model_groups, 1);
         }
     }
 
@@ -418,7 +389,7 @@ mod tests {
         ];
         let (b, fold) = bel(&items, AcrossAgents);
         near(b, 0.96);
-        assert_eq!(fold.reduced_groups, 0);
+        assert_eq!(fold.model_groups, 0);
         // A second claude agent adds nothing to that.
         let mut three = items;
         three.push((by(3, 3, None), says("claude"), support(0, 0.5)));
@@ -433,7 +404,9 @@ mod tests {
             (by(2, 2, None), says("gpt"), support(0, 0.8)),
             (by(3, 3, None), Testimony::Assessment(None), support(0, 0.3)),
         ];
-        near(bel(&items, AcrossAgents).0, 0.8);
+        let (b, fold) = bel(&items, AcrossAgents);
+        near(b, 0.8);
+        assert!(fold.linked_by_unknown && !fold.linked_by_human);
     }
 
     #[test]
@@ -448,7 +421,7 @@ mod tests {
         near(bel(&items, AcrossAgents).0, 1.0 - 0.2 * 0.5 * 0.5);
         // With no two assessments left, nothing is grouped.
         items.remove(1);
-        assert_eq!(bel(&items, AcrossAgents).1.reduced_groups, 0);
+        assert_eq!(bel(&items, AcrossAgents).1.model_groups, 0);
     }
 
     #[test]
@@ -458,7 +431,7 @@ mod tests {
             (by(1, 1, Some("https://b")), says("claude"), support(0, 0.5)),
         ];
         near(bel(&items, AcrossAgents).0, 0.9);
-        assert_eq!(bel(&items, AcrossAgents).1.reduced_groups, 0);
+        assert_eq!(bel(&items, AcrossAgents).1.model_groups, 0);
         near(bel(&items, EveryAssessment).0, 0.8);
         // Beside a second agent of the family: the first agent's fold is one
         // input, and the stronger input wins.
@@ -470,8 +443,9 @@ mod tests {
 
     #[test]
     fn a_repeat_of_an_assessed_source_is_not_split_from_it() {
-        // Served, the two rows on https://a are one slot of 0.8. Taking only
-        // the assessment into the group would count the source twice.
+        // Served, the two rows on https://a are one slot of 0.8. The row that
+        // is not an assessment counts in full (0.7), and the assessment only
+        // for what it adds to it: 1 - 0.2 / 0.3, less than agent 2's 0.6.
         let items = vec![
             (by(1, 1, Some("https://a")), says("claude"), support(0, 0.8)),
             (
@@ -481,11 +455,45 @@ mod tests {
             ),
             (by(2, 2, None), says("claude"), support(0, 0.6)),
         ];
-        near(bel(&items, AcrossAgents).0, 0.8);
+        near(served_bel(&items), 0.92);
+        for scope in [AcrossAgents, EveryAssessment] {
+            near(bel(&items, scope).0, 1.0 - 0.3 * 0.4);
+        }
     }
 
     #[test]
-    fn a_same_human_group_joins_its_family_whole() {
+    fn a_humans_other_evidence_counts_in_full() {
+        // Per human: one agent's assessment, another agent's measurement.
+        let humans = |assessed: f64, measured: f64| -> Vec<Item> {
+            (1..=3)
+                .flat_map(|h| {
+                    [
+                        (by(h, 10 * h, None), says("claude"), support(0, assessed)),
+                        (
+                            by(h + 5, 10 * h, None),
+                            Testimony::NotAssessment,
+                            support(0, measured),
+                        ),
+                    ]
+                })
+                .collect()
+        };
+        // An assessment weaker than its human's measurement adds nothing
+        // today, so grouping it changes nothing.
+        let weak = humans(0.06, 0.48);
+        near(served_bel(&weak), 1.0 - 0.52_f64.powi(3));
+        near(bel(&weak, AcrossAgents).0, served_bel(&weak));
+        // A stronger one adds 0.2 / 0.5 to it: once, not three times.
+        let strong = humans(0.8, 0.5);
+        near(served_bel(&strong), 1.0 - 0.2_f64.powi(3));
+        let (b, fold) = bel(&strong, AcrossAgents);
+        near(b, 1.0 - 0.5_f64.powi(3) * 0.4);
+        assert_eq!(fold.model_groups, 1);
+        assert!(!fold.linked_by_unknown && !fold.linked_by_human);
+    }
+
+    #[test]
+    fn a_same_human_group_joins_its_family() {
         // Agents 1 and 2 act for one human; agent 3 for another.
         let items = vec![
             (by(1, 9, None), says("claude"), support(0, 0.8)),
@@ -493,15 +501,16 @@ mod tests {
             (by(2, 9, None), says("claude"), support(0, 0.6)),
             (by(3, 3, None), says("claude"), support(0, 0.7)),
         ];
-        // The human's unit is max(1 - 0.2 * 0.5, 0.6) = 0.9.
+        // The human's fold is max(1 - 0.2 * 0.5, 0.6) = 0.9, of which its
+        // assessments add 0.8 to the other evidence: more than agent 3's 0.7.
         near(served_bel(&items), 1.0 - 0.1 * 0.3);
         let (b, fold) = bel(&items, AcrossAgents);
         near(b, 0.9);
-        assert_eq!((fold.reduced_groups, fold.mixed_owner_units), (1, 1));
+        assert_eq!(fold.model_groups, 1);
         // Alone, the unit is the served rule's own.
         let (alone, fold) = bel(&items[..3], AcrossAgents);
         near(alone, served_bel(&items[..3]));
-        assert_eq!(fold.reduced_groups, 0);
+        assert_eq!(fold.model_groups, 0);
     }
 
     #[test]
@@ -512,28 +521,41 @@ mod tests {
             (by(3, 9, None), says("claude"), support(0, 0.7)),
             (by(4, 9, None), says("gpt"), support(0, 0.8)),
         ];
-        near(bel(&items, AcrossAgents).0, 0.8);
+        let (b, fold) = bel(&items, AcrossAgents);
+        near(b, 0.8);
+        assert!(fold.linked_by_human && !fold.linked_by_unknown);
         // Without that human, the two families are apart.
         near(bel(&items[..2], AcrossAgents).0, 0.76);
-        assert_eq!(bel(&items[..2], AcrossAgents).1.reduced_groups, 0);
+        assert_eq!(bel(&items[..2], AcrossAgents).1.model_groups, 0);
+    }
+
+    #[test]
+    fn a_chain_of_humans_links_every_family_along_it() {
+        // One human on claude and gpt, one on gpt and gemini, and an agent on
+        // claude: the last joins the group through the first's family.
+        let items = vec![
+            (by(1, 8, None), says("claude"), support(0, 0.4)),
+            (by(2, 8, None), says("gpt"), support(0, 0.4)),
+            (by(3, 9, None), says("gpt"), support(0, 0.5)),
+            (by(4, 9, None), says("gemini"), support(0, 0.5)),
+            (by(5, 5, None), says("claude"), support(0, 0.6)),
+        ];
+        let (b, fold) = bel(&items, AcrossAgents);
+        near(b, 0.6);
+        assert_eq!(fold.model_groups, 1);
     }
 
     #[test]
     fn a_disagreement_within_a_family_stays_a_conflict() {
         // On a support and a refutation the cautious rule is the conjunctive
-        // rule, so the group is worth exactly Dempster's fold of the two.
+        // rule, so the group is worth exactly the served fold of the two.
         let items = vec![
             (by(1, 1, None), says("claude"), support(0, 0.8)),
             (by(2, 2, None), says("claude"), support(1, 0.5)),
         ];
-        let (dempster, _) =
-            combination::combine_multiple(&[support(0, 0.8), support(1, 0.5)], K).unwrap();
         let (b, fold) = bel(&items, AcrossAgents);
-        near(
-            b,
-            measures::belief(&dempster, &FocalElement::positive(BTreeSet::from([0]))),
-        );
-        assert_eq!(fold.reduced_groups, 1);
+        near(b, served_bel(&items));
+        assert_eq!(fold.model_groups, 1);
     }
 
     #[test]
@@ -549,6 +571,157 @@ mod tests {
         let (b, fold) = bel(&items, AcrossAgents);
         near(b, served_bel(&items));
         near(b, 0.96);
-        assert_eq!((fold.reduced_groups, fold.undefined_groups), (0, 1));
+        assert_eq!((fold.model_groups, fold.undefined_groups), (0, 1));
+    }
+
+    /// A small deterministic generator.
+    fn below(state: &mut u64, n: u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*state >> 33) % n
+    }
+
+    /// A random BBA: who says it, what about, how strongly.
+    #[derive(Clone, PartialEq)]
+    struct Row {
+        agent: u64,
+        human: u64,
+        family: Option<u64>,
+        assessment: bool,
+        source: u64,
+        hypothesis: usize,
+        weight: f64,
+    }
+
+    fn split<'a, K: PartialEq>(rows: &[&'a Row], key: impl Fn(&Row) -> K) -> Vec<Vec<&'a Row>> {
+        let mut out: Vec<(K, Vec<&Row>)> = Vec::new();
+        for &row in rows {
+            let k = key(row);
+            match out.iter_mut().find(|(have, _)| *have == k) {
+                Some((_, rows)) => rows.push(row),
+                None => out.push((k, vec![row])),
+            }
+        }
+        out.into_iter().map(|(_, rows)| rows).collect()
+    }
+
+    /// The rule on simple supports, written apart from the code under test in
+    /// canonical weights per hypothesis: `min` is the cautious rule and the
+    /// product Dempster's. Returns Bel on hypothesis 0.
+    fn reference(rows: &[Row], scope: AssessmentScope) -> f64 {
+        let min = |v: &mut dyn Iterator<Item = f64>| v.fold(1.0, f64::min);
+        let weight = |h: usize| -> f64 {
+            // One source's weight, then one agent's, then one human's.
+            let slot = |rows: &[&Row]| {
+                min(&mut rows.iter().filter(|r| r.hypothesis == h).map(|r| r.weight))
+            };
+            let others = |rows: &[&'_ Row]| -> Vec<Row> {
+                rows.iter()
+                    .filter(|r| !r.assessment)
+                    .map(|&r| r.clone())
+                    .collect()
+            };
+            let served = |rows: &[&Row]| -> f64 {
+                split(rows, |r| r.source).iter().map(|s| slot(s)).product()
+            };
+            let agent = |rows: &[&Row]| -> f64 {
+                if scope == AcrossAgents {
+                    return served(rows);
+                }
+                let slots = split(rows, |r| r.source);
+                let distinct = |s: &Vec<&Row>| slot(&others(s).iter().collect::<Vec<_>>());
+                let apart: f64 = slots.iter().map(distinct).product();
+                apart * min(&mut slots.iter().map(|s| slot(s) / distinct(s)))
+            };
+            let mut groups: Vec<(BTreeSet<Option<u64>>, f64)> = Vec::new();
+            let mut total = 1.0;
+            let all: Vec<&Row> = rows.iter().collect();
+            for speaker in split(&all, |r| r.human) {
+                let whole = min(&mut split(&speaker, |r| r.agent).iter().map(|a| agent(a)));
+                let other = others(&speaker);
+                let other: Vec<&Row> = other.iter().collect();
+                let other = min(&mut split(&other, |r| r.agent).iter().map(|a| served(a)));
+                total *= other;
+                let mut families: BTreeSet<Option<u64>> = speaker
+                    .iter()
+                    .filter(|r| r.assessment)
+                    .map(|r| r.family)
+                    .collect();
+                if families.is_empty() {
+                    continue;
+                }
+                let mut added = whole / other;
+                groups.retain(|(have, w)| {
+                    let apart = have.is_disjoint(&families)
+                        && !have.contains(&None)
+                        && !families.contains(&None);
+                    if !apart {
+                        families.extend(have.iter().copied());
+                        added = added.min(*w);
+                    }
+                    apart
+                });
+                groups.push((families, added));
+            }
+            total * groups.iter().map(|(_, w)| w).product::<f64>()
+        };
+        let (t, f) = (weight(0), weight(1));
+        (1.0 - t) * f / (1.0 - (1.0 - t) * (1.0 - f))
+    }
+
+    #[test]
+    fn random_claims_match_the_rule_written_in_weights() {
+        let mut state = 20_261_225;
+        let mut grouped = 0;
+        for case in 0..2000 {
+            let rows: Vec<Row> = (0..2 + below(&mut state, 7))
+                .map(|n| {
+                    let agent = 1 + below(&mut state, 6);
+                    Row {
+                        agent,
+                        // Agents 1 to 3 act for one human, the rest for none.
+                        human: if agent <= 3 { 100 } else { agent },
+                        // Agent 6's model is unknown, in half of the claims.
+                        family: (agent != 6 || case % 2 == 0).then_some(agent % 3),
+                        assessment: below(&mut state, 3) > 0,
+                        // Some rows of an agent share a source; it is on one
+                        // hypothesis, so that a slot is one focal set.
+                        source: match below(&mut state, 3) {
+                            shared @ (0 | 1) => 1000 * agent + shared,
+                            _ => 1_000_000 + n,
+                        },
+                        hypothesis: 0,
+                        weight: (5 + below(&mut state, 90)) as f64 / 100.0,
+                    }
+                })
+                .map(|r| Row {
+                    hypothesis: usize::from(r.source % 2 == 1),
+                    ..r
+                })
+                .collect();
+            let items: Vec<Item> = rows
+                .iter()
+                .map(|r| {
+                    let url = format!("https://{}", r.source);
+                    let testimony = if r.assessment {
+                        Testimony::Assessment(r.family.map(|f| f.to_string()))
+                    } else {
+                        Testimony::NotAssessment
+                    };
+                    (
+                        by(r.agent.into(), r.human.into(), Some(&url)),
+                        testimony,
+                        support(r.hypothesis, 1.0 - r.weight),
+                    )
+                })
+                .collect();
+            for scope in [AcrossAgents, EveryAssessment] {
+                let (b, fold) = bel(&items, scope);
+                near(b, reference(&rows, scope));
+                grouped += usize::from(fold.model_groups > 0);
+            }
+        }
+        assert!(grouped > 1000, "only {grouped} folds grouped anything");
     }
 }

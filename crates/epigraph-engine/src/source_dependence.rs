@@ -78,7 +78,7 @@ use epigraph_ds::{combination, DsError, FocalElement, MassFunction};
 /// A computational guard, not a belief parameter: below it the result is the
 /// cautious fold, above it the cost bound applies.
 // belief-profile: allow-literal (O(4^n) complexity guard, never binds on keyed BBAs today)
-const MAX_CAUTIOUS_HYPOTHESES: usize = 8;
+pub(crate) const MAX_CAUTIOUS_HYPOTHESES: usize = 8;
 
 /// Identity of an evidence source for the dependence test: the agent that
 /// wrote the BBA and the normalized `source_url` of the evidence it came from.
@@ -195,7 +195,7 @@ pub fn combine_with_source_dependence(
 /// The same-source reduction of [`combine_with_source_dependence`], before
 /// its Dempster fold: one BBA per (source, focal element) slot plus every
 /// unkeyed or non-simple-support BBA on its own, in first-appearance order.
-pub(crate) fn same_source_slots(
+fn same_source_slots(
     items: Vec<(Option<SourceKey>, MassFunction)>,
 ) -> Result<Vec<MassFunction>, DsError> {
     // One slot per (source, focal element), in first-appearance order so the
@@ -282,7 +282,7 @@ const CAUTIOUS_REGULARIZATION: f64 = 1e-9;
 
 /// `m` with `CAUTIOUS_REGULARIZATION` of its mass moved to total ignorance:
 /// open-world `(∅, true)` when `open`, else Θ.
-fn regularized(m: &MassFunction, open: bool) -> MassFunction {
+pub(crate) fn regularized(m: &MassFunction, open: bool) -> MassFunction {
     let frame = m.frame();
     let ignorance = if open {
         FocalElement::vacuous()

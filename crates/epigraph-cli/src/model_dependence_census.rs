@@ -214,9 +214,6 @@ pub struct VariantReport {
     /// Claims whose BetP crosses the `confirmed` gate, down and up.
     pub leaves_confirmed: u64,
     pub enters_confirmed: u64,
-    /// Claims where a same-human group that also holds other evidence joined
-    /// a model group whole.
-    pub claims_with_mixed_owner_group: u64,
     /// Claims with a group the cautious rule cannot reduce, folded as served.
     pub claims_with_undefined_group: u64,
 }
@@ -277,7 +274,6 @@ pub struct Candidate {
     pub value: Value,
     pub delta_betp: f64,
     pub reduced_groups: usize,
-    pub mixed_owner_units: usize,
     pub undefined_groups: usize,
 }
 
@@ -612,7 +608,6 @@ struct VariantTally {
     max_bel_drop: f64,
     leaves_confirmed: u64,
     enters_confirmed: u64,
-    mixed: u64,
     undefined: u64,
 }
 
@@ -620,7 +615,6 @@ impl VariantTally {
     /// Count one claim; whether the candidate changes it.
     fn add(&mut self, served: Value, c: &Candidate, gate: f64) -> bool {
         self.grouped += u64::from(c.reduced_groups > 0);
-        self.mixed += u64::from(c.mixed_owner_units > 0);
         self.undefined += u64::from(c.undefined_groups > 0);
         let bel_drop = served.bel - c.value.bel;
         let changed = c.delta_betp.abs() > BELIEF_EPS || bel_drop.abs() > BELIEF_EPS;
@@ -653,7 +647,6 @@ impl VariantTally {
             max_bel_drop: self.max_bel_drop,
             leaves_confirmed: self.leaves_confirmed,
             enters_confirmed: self.enters_confirmed,
-            claims_with_mixed_owner_group: self.mixed,
             claims_with_undefined_group: self.undefined,
         }
     }
@@ -789,8 +782,7 @@ async fn refold(
             scope,
             value,
             delta_betp: value.betp - served.betp,
-            reduced_groups: fold.reduced_groups,
-            mixed_owner_units: fold.mixed_owner_units,
+            reduced_groups: fold.model_groups + fold.agent_groups,
             undefined_groups: fold.undefined_groups,
         });
     }
