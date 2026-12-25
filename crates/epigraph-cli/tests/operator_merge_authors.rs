@@ -87,8 +87,8 @@ async fn state(pool: &PgPool, dup: Uuid, canon: Uuid) -> (i64, i64, i64, i64) {
 }
 
 /// The dry run says what would happen and writes nothing; `--apply` merges;
-/// a second run is refused, and so are a blank reason, one id twice and a
-/// public duplicate. Mutation: commit in the dry run, or drop the commit
+/// a second run is refused, and so are a reason that is no code, one id twice
+/// and a public duplicate. Mutation: commit in the dry run, or drop the commit
 /// under `--apply`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn merge_authors_previews_applies_and_refuses(pool: PgPool) {
@@ -120,7 +120,7 @@ async fn merge_authors_previews_applies_and_refuses(pool: PgPool) {
         "--duplicate",
         &d,
         "--reason",
-        "one person",
+        "author_confirmed",
     ];
 
     let (code, text) = run(&dsn, &pair);
@@ -136,9 +136,35 @@ async fn merge_authors_previews_applies_and_refuses(pool: PgPool) {
         &["--canonical", &c, "--duplicate", &d, "--reason", " "],
     );
     assert!(code != 0 && text.contains("needs --reason"), "{text}");
+    // A text is refused with the codes, and is not repeated.
     let (code, text) = run(
         &dsn,
-        &["--canonical", &c, "--duplicate", &c, "--reason", "r"],
+        &[
+            "--canonical",
+            &c,
+            "--duplicate",
+            &d,
+            "--reason",
+            "as Bo Farrant wrote",
+            "--apply",
+        ],
+    );
+    assert!(
+        code != 0
+            && text.contains("one of: same_orcid, author_confirmed,")
+            && !text.contains("Farrant"),
+        "{text}"
+    );
+    let (code, text) = run(
+        &dsn,
+        &[
+            "--canonical",
+            &c,
+            "--duplicate",
+            &c,
+            "--reason",
+            "same_orcid",
+        ],
     );
     assert!(code != 0 && text.contains("two different"), "{text}");
     let (code, text) = run(
@@ -149,7 +175,7 @@ async fn merge_authors_previews_applies_and_refuses(pool: PgPool) {
             "--duplicate",
             &c,
             "--reason",
-            "r",
+            "same_orcid",
             "--apply",
         ],
     );
@@ -160,6 +186,10 @@ async fn merge_authors_previews_applies_and_refuses(pool: PgPool) {
     apply.push("--apply");
     let (code, text) = run(&dsn, &apply);
     assert!(code == 0 && text.contains("APPLIED"), "{text}");
+    assert!(
+        text.contains("the reason is one of: different_people, "),
+        "{text}"
+    );
     assert_eq!(state(&pool, dup, canon).await, (1, 0, 1, 1), "{text}");
 
     let (code, text) = run(&dsn, &apply);

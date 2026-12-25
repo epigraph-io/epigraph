@@ -265,7 +265,7 @@
 //!
 //! And two records of one author (backlog 34864fb5; see [`merge_authors`]):
 //!
-//! * `merge-authors --canonical <id> --duplicate <id> --reason R` — merge a
+//! * `merge-authors --canonical <id> --duplicate <id> --reason CODE` — merge a
 //!   group's author record into another through 476's audited definer.
 //!
 //! And the older public author nodes of a group's own documents (backlog
