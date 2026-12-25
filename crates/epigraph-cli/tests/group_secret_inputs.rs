@@ -277,6 +277,7 @@ fn a_secret_is_given_exactly_once_and_a_bad_file_is_named_without_its_content() 
 #[test]
 fn a_key_given_as_the_file_name_is_not_echoed() {
     let key = hex::encode([0xabu8; 32]);
+    let by_byte = ["ab"; 32];
     let public = public_of([1; 32]);
     let binding = [
         "--group-id",
@@ -339,6 +340,8 @@ fn a_key_given_as_the_file_name_is_not_echoed() {
             format!("3={key}"),
             format!("./{key}"),
             key[..62].to_string(),
+            by_byte.join(":"),
+            by_byte.join(" "),
         ] {
             let mut args = args.clone();
             args.extend([option, given.as_str()]);
@@ -350,7 +353,9 @@ fn a_key_given_as_the_file_name_is_not_echoed() {
                 "{option}: {}",
                 out.stderr
             );
-            let said = format!("{}{}", out.stdout, out.stderr).to_lowercase();
+            let said = format!("{}{}", out.stdout, out.stderr)
+                .to_lowercase()
+                .replace([':', ' '], "");
             assert!(!said.contains("abababab"), "{option} {given:?}: {said}");
         }
     }
@@ -381,4 +386,18 @@ fn a_key_file_others_can_read_is_warned_about_and_still_read() {
             assert_eq!(out.stderr, "", "mode {mode:o}");
         }
     }
+
+    // A file whose name looks like a key is warned about without its name.
+    let name = hex::encode([0xcdu8; 32]);
+    let file = key_file(dir.path(), &name, &key);
+    set_mode(&file, 0o644);
+    let path = file.to_str().expect("UTF-8 path");
+    let out = run(&["epoch-key", "--epoch", "3", "--base-key-file", path], "");
+    assert!(
+        out.ok
+            && out.stderr.contains("warning: the --base-key-file")
+            && !out.stderr.contains(&name),
+        "{}",
+        out.stderr
+    );
 }
