@@ -171,8 +171,8 @@ impl CollapseSpec<'static> {
 /// What a caller that chose a pair from an EARLIER read re-checks inside the
 /// act's transaction, before the act ([`collapse_pair_act_guarded`]).
 ///
-/// The guard first takes the `(content_hash, agent_id)` dedup lock of both
-/// claims (`ClaimRepository::lock_content_hash_agents`, one statement in key
+/// The guard first takes the dedup locks of both claims' `(content_hash,
+/// agent_id)` pairs and texts (`ClaimRepository::lock_content_hash_agents`, one statement in key
 /// order, before any row lock, as every multi-pair writer does), so no
 /// writer that takes that lock adds or resolves a row of either pair while
 /// the act runs. It then re-reads the pair and skips it, writing nothing,
@@ -304,12 +304,17 @@ async fn check_pair_guard(
 ) -> Result<Option<String>, epigraph_db::DbError> {
     // VISIBILITY-EXEMPT: the maintenance connection (every caller's), which
     // bypasses row security; the read decides only whether to act.
-    let pairs: Vec<(Vec<u8>, Uuid)> = sqlx::query_as(
+    let mut pairs: Vec<(Vec<u8>, Uuid)> = sqlx::query_as(
         "SELECT content_hash, agent_id FROM claims WHERE id = ANY($1) AND content_hash IS NOT NULL",
     )
     .bind([dup, survivor].as_slice())
     .fetch_all(&mut *tx)
     .await?;
+    let texts: Vec<_> = pairs
+        .iter()
+        .map(|(hash, _)| (hash.clone(), epigraph_db::TEXT_LOCK_HOLDER))
+        .collect();
+    pairs.extend(texts);
     ClaimRepository::lock_content_hash_agents(&mut *tx, &pairs).await?;
     // Both rows, in id order, until the act commits: the dedup key does not
     // stop a re-own, privatize or share of either claim, and one committing

@@ -58,11 +58,13 @@ still have no factor: those from a claim that holds no belief (a paragraph
 has no mass function of its own), and all of them when the post-commit wiring
 was lost, which a re-ingest repairs together with the atoms.
 
-**Which claim an atom resolves to.** A public ingest resolves an atom to an
-existing PUBLIC claim with the same text, a current one before a retired one,
-the oldest first. A private claim with that text is left alone and the
-document gets a public atom of its own. When only a retired claim holds the
-text it is still used, and `converged_atoms_retired` counts it.
+**Which claim an atom resolves to.** A public ingest resolves an atom only to
+an existing PUBLIC claim with the same text: a current one before a retired
+one, then the one this document already asserts, then the one under the id
+derived from the text, then the oldest. When there is none it writes a public
+atom of its own. That atom's id is usually, not always, the one derived from
+the text: read it from the graph, do not compute it. When only a retired claim
+holds the text it is still used, and `converged_atoms_retired` counts it.
 
 **Relationship paths.** Every `relationships[].source_path` and
 `target_path` must name a node of THIS extraction (zero-based indices, slash

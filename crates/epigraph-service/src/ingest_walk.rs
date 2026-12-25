@@ -2075,6 +2075,7 @@ async fn walk_document(
             TruthValue::clamped(raw_truth),
             decl,
             &adopted,
+            paper_id,
         )
         .await?;
         // Idempotent add: also runs on the dedup branch below, so an atom
@@ -2987,10 +2988,10 @@ async fn ingest_plan_for_scope(
 /// * **document-scoped (COMPOUND, levels 0–2)** — thesis / section / paragraph.
 ///   `id = uuid_v5(COMPOUND_NAMESPACE, hash(text) ++ "{document key}\u{1f}{title}\u{1f}{path}")`, so
 ///   two papers with a section titled "Introduction" get two different ids *by
-///   design*. Written with [`ClaimRepository::create_with_id_if_absent`], which
-///   binds the caller's id and hash and resolves on `ON CONFLICT (id)`. This is
-///   the same primitive `workflow_ingest` and `epigraph-ingest-executor`
-///   already use; the document path was the sole holdout.
+///   design*. Written with
+///   [`ClaimRepository::create_with_id_or_readable_twin_conn`], which binds the
+///   caller's id and hash and resolves on `ON CONFLICT (id)`, as the workflow
+///   ingest does.
 ///
 ///   The legacy [`ClaimRepository::create`] instead re-resolves
 ///   `SELECT id FROM claims WHERE content_hash = $1`, discarding the planner's
@@ -3035,9 +3036,12 @@ async fn persist_planned_claim(
     // The ids [`adopt_recorded_ids`] took over from this scope's earlier
     // ingest of the document: written by id too (see [`writes_by_id`]).
     adopted: &HashSet<Uuid>,
+    // The document: of several public rows with an atom's text, the walk takes
+    // the one this paper already asserts.
+    paper_id: Uuid,
 ) -> Result<(Uuid, bool, Option<Uuid>), ServiceError> {
     if writes_by_id(planned, adopted) {
-        let was_new = ClaimRepository::create_with_id_if_absent_signed_conn(
+        let (stored_id, was_new) = ClaimRepository::create_with_id_or_readable_twin_conn(
             &mut *conn,
             planned.id,
             &planned.content,
@@ -3058,7 +3062,7 @@ async fn persist_planned_claim(
         // and the trace write below leaves the node without trace/evidence, and
         // the retry takes the reuse branch. The old `already_had_trace` probe
         // covered that; closing it again would cost a SELECT per claim.
-        return Ok((planned.id, !was_new, was_new.then_some(agent_id)));
+        return Ok((stored_id, !was_new, was_new.then_some(agent_id)));
     }
 
     // Atom: content-addressed, so `create` dedupes on content_hash and
@@ -3082,13 +3086,18 @@ async fn persist_planned_claim(
     // which took the whole document down (measured before the author signal
     // existed).
     //
-    // A public ingest resolves to a public claim only. When a private one
-    // holds the planned id for this text, the INSERT takes a fresh id: the
-    // returned id is the row's, `planned.id` only names it in the plan.
-    let (persisted, inserted) =
-        ClaimRepository::create_signed_reporting_conn(&mut *conn, claim, decl, Some(signer_id))
-            .await
-            .map_err(internal_error)?;
+    // A public ingest resolves to a public claim only, and a new row may take
+    // another id than `planned.id`: the returned id is the row's, `planned.id`
+    // only names it in the plan.
+    let (persisted, inserted) = ClaimRepository::create_signed_reporting_conn(
+        &mut *conn,
+        claim,
+        decl,
+        Some(signer_id),
+        Some(paper_id),
+    )
+    .await
+    .map_err(internal_error)?;
     let persisted_id: Uuid = persisted.id.into();
     let persisted_author: Uuid = persisted.agent_id.into();
     Ok((persisted_id, !inserted, Some(persisted_author)))

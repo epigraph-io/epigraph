@@ -27,9 +27,9 @@ mod fixture;
 use epigraph_core::{AgentId, Claim, TenancyDecl, TruthValue};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    id_prefix_bounds, ClaimImport, DbError, ExternalIdentityRepository, ExternalImport,
-    ExternalRef, IdPrefixKind, IdPrefixRepository, ScopedPool, SessionGucMode, SupersedeActor,
-    SupersedeTool,
+    id_prefix_bounds, ClaimImport, ClaimRepository, DbError, ExternalIdentityRepository,
+    ExternalImport, ExternalRef, IdPrefixKind, IdPrefixRepository, ScopedPool, SessionGucMode,
+    SupersedeActor, SupersedeTool,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -515,6 +515,16 @@ async fn try_import_as(
     doi: &ExternalRef,
     content: &str,
 ) -> Result<ExternalImport, DbError> {
+    try_import_with(pool, agent, TenancyDecl::group(group), doi, content).await
+}
+
+async fn try_import_with(
+    pool: &PgPool,
+    agent: Uuid,
+    decl: TenancyDecl,
+    doi: &ExternalRef,
+    content: &str,
+) -> Result<ExternalImport, DbError> {
     let claim = Claim::new(
         content.to_string(),
         AgentId::from_uuid(agent),
@@ -530,7 +540,7 @@ async fn try_import_as(
         ClaimImport {
             external: doi,
             claim: &claim,
-            decl: TenancyDecl::group(group),
+            decl,
             signer_id: None,
             actor: SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
             reason: "re-import with changed content",
@@ -696,6 +706,42 @@ async fn a_re_import_by_another_writer_is_credited_to_the_importer(pool: PgPool)
     .await
     .expect("act edge");
     assert_eq!(act_sources, vec![b], "the act edge names the importer");
+}
+
+/// A public import whose content two public claims hold takes the one of its
+/// own owner group, whichever is older: the identity belongs to that group.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_import_takes_its_own_groups_claim_first(pool: PgPool) {
+    let (other, other_group) = fixture::seed_agent_with_group(&pool, "k9other").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "k9own").await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let mut ids = Vec::new();
+    for (author, owner) in [(other, other_group), (agent, group)] {
+        let claim = Claim::new(
+            "the source says O".to_string(),
+            AgentId::from_uuid(author),
+            [0u8; 32],
+            TruthValue::new(0.7).expect("truth"),
+        );
+        ClaimRepository::create_strict(&mut conn, &claim, TenancyDecl::public(owner))
+            .await
+            .expect("a public claim");
+        ids.push(claim.id.as_uuid());
+    }
+
+    let doi = ext("doi", "10.5555/own-first");
+    let out = try_import_with(
+        &pool,
+        agent,
+        TenancyDecl::public(group),
+        &doi,
+        "the source says O",
+    )
+    .await;
+    assert!(
+        matches!(&out, Ok(ExternalImport::Inserted { claim_id, created: false }) if *claim_id == ids[1]),
+        "{out:?}, of {ids:?}"
+    );
 }
 
 /// A source re-imported after its claim was retired (withdrawn, retracted)

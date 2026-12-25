@@ -3,7 +3,8 @@
 //!
 //! * a public document resolves to a public claim only. Beside a private claim
 //!   with the same text it writes a public atom of its own, and the private
-//!   claim is left as it was;
+//!   claim is left as it was, whoever's it is;
+//! * a re-ingest keeps the claims its document already asserts;
 //! * a current claim comes before a retired one;
 //! * when the only match is retired it is still the atom, and the response
 //!   counts it (`converged_atoms_retired`).
@@ -50,7 +51,13 @@ fn document(n: u32) -> DocumentExtraction {
                 "evidence_type": "empirical"
             }]
         }],
-        "relationships": []
+        "relationships": [{
+            "source_path": "sections/0/paragraphs/0/atoms/0",
+            "target_path": "sections/0/paragraphs/0/atoms/1",
+            "relationship": "supports",
+            "rationale": "stated in the text",
+            "strength": 0.8
+        }]
     }))
     .expect("fixture parses")
 }
@@ -161,9 +168,16 @@ async fn everything_about(pool: &PgPool, id: Uuid) -> serde_json::Value {
     .expect("read the claim")
 }
 
-async fn a_public_document_beside_a_private_claim(pool: &PgPool, private_id: Uuid) {
-    let (agent, group) = fixture::seed_agent_with_group(pool, "atom-match-scope").await;
-    file_shared(pool, private_id, agent, TenancyDecl::group(group)).await;
+/// `foreign`: the private claim is another agent's, in a group the ingesting
+/// agent is not in and cannot read.
+async fn a_public_document_beside_a_private_claim(pool: &PgPool, private_id: Uuid, foreign: bool) {
+    let (agent, own_group) = fixture::seed_agent_with_group(pool, "atom-match-scope").await;
+    let (holder, group) = if foreign {
+        fixture::seed_agent_with_group(pool, "atom-match-holder").await
+    } else {
+        (agent, own_group)
+    };
+    file_shared(pool, private_id, holder, TenancyDecl::group(group)).await;
     let before = everything_about(pool, private_id).await;
     let server = app_role_server(pool).await;
 
@@ -233,11 +247,26 @@ async fn a_public_document_beside_a_private_claim(pool: &PgPool, private_id: Uui
     assert_eq!(asserted(pool, &again).await, [atom], "{again}");
     let second = ingest_public(pool, &server, agent, &document(2)).await;
     assert_eq!(asserted(pool, &second).await, [atom], "{second}");
+
+    // No answer names the private claim or its group.
+    for answer in [&first, &again, &second] {
+        for hidden in [private_id, group] {
+            assert!(
+                !answer.to_string().contains(&hidden.to_string()),
+                "{answer}"
+            );
+        }
+    }
+}
+
+/// The atom's id as an ingest derives it from the text.
+fn derived_id() -> Uuid {
+    epigraph_ingest::common::ids::atom_id(&ContentHasher::hash(SHARED.as_bytes()))
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_public_document_never_takes_a_private_claim(pool: PgPool) {
-    a_public_document_beside_a_private_claim(&pool, Uuid::new_v4()).await;
+    a_public_document_beside_a_private_claim(&pool, Uuid::new_v4(), false).await;
 }
 
 /// The private claim holds the id a public atom with this text is given (it
@@ -245,8 +274,72 @@ async fn a_public_document_never_takes_a_private_claim(pool: PgPool) {
 /// another.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_private_claim_under_the_atoms_own_id_does_not_stop_the_document(pool: PgPool) {
-    let id = epigraph_ingest::common::ids::atom_id(&ContentHasher::hash(SHARED.as_bytes()));
-    a_public_document_beside_a_private_claim(&pool, id).await;
+    a_public_document_beside_a_private_claim(&pool, derived_id(), false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_groups_private_claim_does_not_stop_the_document(pool: PgPool) {
+    a_public_document_beside_a_private_claim(&pool, derived_id(), true).await;
+}
+
+/// Every BBA and every cached belief in the database.
+async fn beliefs(pool: &PgPool) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object( \
+           'bbas', (SELECT jsonb_agg(jsonb_build_object('id', m.id, 'claim', m.claim_id, \
+                      'slot', m.slot_id, 'masses', m.masses) ORDER BY m.id) \
+                      FROM mass_functions m), \
+           'beliefs', (SELECT jsonb_agg(jsonb_build_object('id', c.id, 'belief', c.belief, \
+                      'pignistic', c.pignistic_prob) ORDER BY c.id) FROM claims c))",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the beliefs")
+}
+
+/// A private claim with the text is published after the document was ingested.
+/// The document keeps its own atom: its re-ingest writes nothing and moves no
+/// belief, though the published claim is the older. A document that asserts
+/// neither takes the claim under the derived id.
+async fn a_re_ingest_after_a_publish(pool: &PgPool, private_id: Uuid) {
+    let (agent, group) = fixture::seed_agent_with_group(pool, "atom-match-publish").await;
+    file_shared(pool, private_id, agent, TenancyDecl::group(group)).await;
+    let server = app_role_server(pool).await;
+    let first = ingest_public(pool, &server, agent, &document(5)).await;
+    let atoms = asserted(pool, &first).await;
+    assert_eq!(atoms.len(), 1, "{first}");
+    assert_ne!(atoms[0], private_id, "{first}");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+        .execute(&mut *tx)
+        .await
+        .expect("as the publishing act does");
+    sqlx::query("UPDATE claims SET visibility = 'public' WHERE id = $1")
+        .bind(private_id)
+        .execute(&mut *tx)
+        .await
+        .expect("publish");
+    tx.commit().await.expect("commit");
+    let before = beliefs(pool).await;
+
+    let again = ingest_public(pool, &server, agent, &document(5)).await;
+    assert_eq!(asserted(pool, &again).await, atoms, "{again}");
+    assert_eq!(again["relationships_created"], 0, "{again}");
+    assert_eq!(again["already_ingested"], true, "{again}");
+    assert_eq!(beliefs(pool).await, before, "no belief moved");
+
+    let other = ingest_public(pool, &server, agent, &document(6)).await;
+    assert_eq!(asserted(pool, &other).await, [derived_id()], "{other}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_ingest_keeps_its_atom_beside_an_older_published_claim(pool: PgPool) {
+    a_re_ingest_after_a_publish(&pool, Uuid::new_v4()).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_ingest_keeps_its_atom_beside_a_published_claim_under_the_derived_id(pool: PgPool) {
+    a_re_ingest_after_a_publish(&pool, derived_id()).await;
 }
 
 #[sqlx::test(migrations = "../../migrations")]

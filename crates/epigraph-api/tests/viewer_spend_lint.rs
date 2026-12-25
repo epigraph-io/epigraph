@@ -1731,7 +1731,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "AgentRepository::get_by_id",
             "ClaimRepository::create_strict_signed",
-            "ClaimRepository::lock_content_hash_agent",
+            "ClaimRepository::lock_claim_create",
             "ClaimRepository::resolve_write_decl",
             "ClaimRepository::write_tenancy_report",
             "EdgeRepository::create_signed",

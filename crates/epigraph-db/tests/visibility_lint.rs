@@ -1502,6 +1502,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "lock_claim_create",
+        "NO ROW READ. lock_content_hash_agent for a create that dedups on (content_hash, \
+         agent_id) and may write a public row: the pair, and the text alone (the lock the \
+         creates that dedup on the text take), in lock-key order. It reads no table.",
+    ),
+    (
+        "claim.rs",
         "lock_content_hash_agents",
         "NO ROW READ. lock_content_hash_agent for many pairs at once, in lock-key order \
          (backlog 5b587ae8): it reads no table and returns only how many locks it took. Its \
@@ -3799,6 +3806,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "claim.rs",
         "create_signed_reporting_conn",
         "WRITE. create_signed_conn's body, also returning whether THIS call inserted the row (the document walk decides whether it created an atom from that, never from the row): the same dedup probes and INSERT; nothing to filter, and the INSERT is authorised by claims_tenancy's WITH CHECK on the caller's stamped connection.",
+    ),
+    (
+        "claim.rs",
+        "create_with_id_or_readable_twin_conn",
+        "WRITE. create_with_id_if_absent_signed_conn under a derived id that another claim may hold: when nothing was inserted, it returns the id if the session reads that row, else a row with the same content in the declaration's own tenancy, else it inserts under a fresh id. Its two finds are VISIBILITY-EXEMPT write-path probes under row security on the caller's stamped connection; it returns an id and whether this call inserted it, and nothing says that an id was held by a row the session cannot read.",
     ),
     (
         "claim.rs",
@@ -6787,10 +6799,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "claim.rs",
         "create_or_get_serialized",
-        &[
-            "Self::create_strict_signed",
-            "Self::lock_content_hash_agent",
-        ],
+        &["Self::create_strict_signed", "Self::lock_claim_create"],
     ),
     // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
     (
