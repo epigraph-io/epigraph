@@ -106,10 +106,13 @@ async fn registered_signer(pool: &PgPool) -> (AgentSigner, Uuid) {
     (signer, id)
 }
 
+/// `(content_hash, signature, signer_id)`.
+type StoredSignature = (Vec<u8>, Option<Vec<u8>>, Option<Uuid>);
+
 /// Each claim carries a v1 claim signature by `public_key` over the digest it
 /// stores.
 async fn assert_signed(pool: &PgPool, ids: &[Uuid], public_key: &[u8; 32], signer_id: Uuid) {
-    let rows: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Uuid>)> =
+    let rows: Vec<StoredSignature> =
         sqlx::query_as("SELECT content_hash, signature, signer_id FROM claims WHERE id = ANY($1)")
             .bind(ids)
             .fetch_all(pool)

@@ -728,6 +728,9 @@ async fn assert_new_edges_attested(
     rels
 }
 
+/// `(content, content_hash, signature, signer_id)`.
+type StoredClaim = (String, Vec<u8>, Option<Vec<u8>>, Option<Uuid>);
+
 /// Every claim `author` has, except `seeded`, carries a v1 claim signature by
 /// `signer` (not the author) over the digest the row stores (backlog 953d5707).
 async fn assert_claims_attested(
@@ -744,7 +747,7 @@ async fn assert_claims_attested(
         .await
         .expect("the signer's key");
     let public_key: [u8; 32] = public_key.try_into().expect("32 bytes");
-    let rows: Vec<(String, Vec<u8>, Option<Vec<u8>>, Option<Uuid>)> = sqlx::query_as(
+    let rows: Vec<StoredClaim> = sqlx::query_as(
         "SELECT content, content_hash, signature, signer_id FROM claims \
           WHERE agent_id = $1 AND NOT (id = ANY($2))",
     )
