@@ -950,10 +950,15 @@ async fn lock_identity(
 /// Lock the claim rows `ids` until the caller's transaction ends, in id order
 /// so that two callers naming the same pair cannot deadlock on it. A row the
 /// session may not update is not locked, and the writes that follow refuse it.
+///
+/// `NO KEY` is the lock the declaring `UPDATE` takes itself (it sets
+/// `properties` and `updated_at`, no key column), so it is never raised
+/// later. It conflicts with every other writer of the row and lets
+/// foreign-key checks on the claim pass.
 async fn lock_claims(conn: &mut sqlx::PgConnection, ids: [Uuid; 2]) -> Result<(), DbError> {
     sqlx::query(
         "-- VISIBILITY-EXEMPT: WRITE path. Locks the import's own claims on the caller's stamped transaction; returns no value of theirs.\n\
-         SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+         SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
     )
     .bind(ids.to_vec())
     .execute(&mut *conn)

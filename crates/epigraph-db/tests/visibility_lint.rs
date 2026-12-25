@@ -1044,8 +1044,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "external_identity.rs",
         "lock_claims",
-        "Row locks (`FOR UPDATE`) on the claims `import_claim_conn` wrote, deduplicated onto or \
-         retired, on the importer's stamped transaction, whose row security decides which rows \
+        "Row locks (`FOR NO KEY UPDATE`) on the claims `import_claim_conn` wrote, deduplicated \
+         onto or retired, on the importer's stamped transaction, whose row security decides which rows \
          it can lock. No value of a row is returned.",
     ),
     (
