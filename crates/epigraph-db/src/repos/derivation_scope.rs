@@ -437,21 +437,60 @@ impl DerivationScopeRepository {
         claim_id: Uuid,
         since: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, DbError> {
+        Self::cache_age_unproven(
+            executor,
+            viewer,
+            claim_id,
+            since,
+            "AND NOT EXISTS (SELECT 1 FROM security_events e \
+                   WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
+                     AND e.success \
+                     AND (e.details->'claim_ids') @> jsonb_build_array(c.id)) \
+             AND NOT EXISTS (SELECT 1 FROM privatization_audit a \
+                   WHERE a.entity_id = c.id AND a.kind = 'claim' \
+                     AND a.action IN ('item.reassign', 'item.revert'))",
+        )
+        .await
+    }
+
+    /// The first part of [`Self::cache_may_be_written_since`] alone: whether
+    /// the cached belief of `claim_id` may have been written since `since`, by
+    /// its fold time and its interval. The claim's moves are not asked about.
+    ///
+    /// `true` for a claim the viewer cannot read.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn cache_age_may_be_since<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_id: Uuid,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, DbError> {
+        Self::cache_age_unproven(executor, viewer, claim_id, since, "").await
+    }
+
+    /// Whether the claim row does not show a cache older than `since`, or
+    /// `unmoved` (a condition on the claim `c`, a literal of this module) does
+    /// not hold.
+    async fn cache_age_unproven<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_id: Uuid,
+        since: chrono::DateTime<chrono::Utc>,
+        unmoved: &'static str,
+    ) -> Result<bool, DbError> {
         // belief-profile: allow-literal (rounding tolerance for a certain interval)
         let sql = viewer.splice(
-            "SELECT NOT EXISTS (SELECT 1 FROM claims c \
-                 WHERE c.id = $1 \
-                   AND c.belief_folded_at < $2 \
-                   AND COALESCE(c.belief, 0) < 1 - 1e-9 \
-                   AND COALESCE(c.plausibility, 1) > 1e-9 \
-                   AND NOT EXISTS (SELECT 1 FROM security_events e \
-                         WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
-                           AND e.success \
-                           AND (e.details->'claim_ids') @> jsonb_build_array(c.id)) \
-                   AND NOT EXISTS (SELECT 1 FROM privatization_audit a \
-                         WHERE a.entity_id = c.id AND a.kind = 'claim' \
-                           AND a.action IN ('item.reassign', 'item.revert')) \
-                   /* {VISIBILITY:c} */)",
+            &format!(
+                "SELECT NOT EXISTS (SELECT 1 FROM claims c \
+                     WHERE c.id = $1 \
+                       AND c.belief_folded_at < $2 \
+                       AND COALESCE(c.belief, 0) < 1 - 1e-9 \
+                       AND COALESCE(c.plausibility, 1) > 1e-9 \
+                       {unmoved} \
+                       /* {{VISIBILITY:c}} */)"
+            ),
             3,
         );
         let mut q = sqlx::query_scalar(&sql).bind(claim_id).bind(since);

@@ -26,6 +26,8 @@
 //! * [`EVENT_BELIEF`]: the belief re-derivation after an applied repair.
 //! * [`EVENT_CONTINUED`]: a widening act's repair that committed a part of its
 //!   work; it answers nothing, and the next replay goes on from it.
+//! * [`EVENT_PLAN_REVERTED`]: a batch of a privatization plan's revert moved
+//!   claims; the replay follows it up as it does a publicize or a share.
 //! * [`EVENT_RETIRED`]: an operator retired a pending cascade that will not
 //!   replay ([`retire_pending`]), or the maintenance connection closed one that
 //!   can never apply (outcome `obsolete`); it answers the pending rows like an
@@ -75,7 +77,8 @@ pub const EVENT_BELIEF: &str = "cascade.belief_rederived";
 /// recomputed and left unbacked, and its error texts, which can name claims
 /// the triggering principal cannot read. Agent-less for the same reason as
 /// [`EVENT_APPLIED_IDS`]; names the belief row in `details.belief_event_id`
-/// and the applied row in `details.applied_event_id`.
+/// and the applied row in `details.applied_event_id`. That of a widening act is
+/// read on the maintenance connection only (migration 499).
 pub const EVENT_BELIEF_IDS: &str = "cascade.belief_rederived_ids";
 
 /// `security_events.event_type` of a pending cascade an operator retired
@@ -90,8 +93,113 @@ pub const EVENT_RETIRED: &str = "cascade.retired";
 /// finished: what the passes so far leave to the next one
 /// ([`WideningProgress`]). Written in the transaction of the pass, on the
 /// maintenance connection only. It names claims the act's caller may not read,
-/// so its `agent_id` is NULL, and it answers no pending cascade.
+/// so its `agent_id` is NULL and only the maintenance connection reads it
+/// (migration 499), and it answers no pending cascade.
 pub const EVENT_CONTINUED: &str = "cascade.widening_continued";
+
+/// `security_events.event_type` of one batch of a privatization plan's revert
+/// that moved claims: a widening act for the replay
+/// ([`unwalked_widening_acts`]). Written in the batch's transaction, on the
+/// maintenance connection only. It names the plan and no claim (an instance
+/// admin reads these rows, and a plan's items are only for an admin of its
+/// target group): [`widening_act`] reads the claims from the plan's
+/// `item.revert` records of the same transaction.
+pub const EVENT_PLAN_REVERTED: &str = "cascade.plan_reverted";
+
+/// The plan whose revert the row `event_id` records ([`EVENT_PLAN_REVERTED`]);
+/// `None` for any other event. Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn reverted_plan<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    event_id: Uuid,
+) -> Result<Option<Uuid>, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT (e.details->>'plan_id')::uuid FROM security_events e \
+          WHERE e.id = $1 AND e.success AND e.event_type = $2",
+    )
+    .bind(event_id)
+    .bind(EVENT_PLAN_REVERTED)
+    .fetch_optional(executor)
+    .await?)
+}
+
+/// Which of `claims`, given back or being given back by `plan_id`, carry the
+/// cached belief they had when the plan took them: its fold time
+/// (`claims.belief_folded_at`, migration 415) is before the plan's own move of
+/// the claim began, and the fold time moves with every changed value.
+///
+/// A value a further input can leave as it is while the mass on the empty set
+/// changes (nothing left on ignorance, a certain interval included) proves
+/// nothing, and a claim with no cache has nothing to prove: neither is
+/// returned. Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unchanged_while_held<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    plan_id: Uuid,
+    claims: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    // belief-profile: allow-literal (rounding tolerance for no mass on ignorance)
+    Ok(sqlx::query_scalar(
+        "SELECT c.id FROM claims c \
+          WHERE c.id = ANY($2) \
+            AND c.pignistic_prob IS NOT NULL \
+            AND c.plausibility - c.belief > 1e-9 \
+            AND c.belief_folded_at < (SELECT min(a.created_at) FROM privatization_audit a \
+                                       WHERE a.plan_id = $1 AND a.entity_id = c.id \
+                                         AND a.kind = 'claim' \
+                                         AND a.action IN ('item.apply', 'item.reassign')) \
+          ORDER BY 1",
+    )
+    .bind(plan_id)
+    .bind(claims)
+    .fetch_all(executor)
+    .await?)
+}
+
+/// Which of `among` an earlier batch of `plan_id`'s revert gave back and still
+/// show their cached belief as `truth_value`, as that batch left them.
+/// Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn reverted_and_showing_their_cache<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    plan_id: Uuid,
+    among: &[Uuid],
+) -> Result<Vec<Uuid>, DbError> {
+    // belief-profile: allow-literal (rounding tolerance when comparing a copy)
+    Ok(sqlx::query_scalar(
+        "SELECT c.id FROM claims c \
+          WHERE c.id = ANY($2) \
+            AND abs(c.truth_value - c.pignistic_prob) <= 1e-9 \
+            AND EXISTS (SELECT 1 FROM privatization_audit a \
+                         WHERE a.plan_id = $1 AND a.entity_id = c.id \
+                           AND a.kind = 'claim' AND a.action = 'item.revert') \
+          ORDER BY 1",
+    )
+    .bind(plan_id)
+    .bind(among)
+    .fetch_all(executor)
+    .await?)
+}
+
+/// Record that the caller's transaction reverted claims of `plan_id`
+/// ([`EVENT_PLAN_REVERTED`]); its `item.revert` records are written in the same
+/// transaction. Maintenance connection only. Returns the row's id.
+///
+/// # Errors
+/// `DbError::QueryFailed` if the INSERT is refused or fails.
+pub async fn record_plan_revert<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    plan_id: Uuid,
+) -> Result<Uuid, DbError> {
+    let details = serde_json::json!({ "plan_id": plan_id });
+    record(executor, EVENT_PLAN_REVERTED, None, true, &details).await
+}
 
 /// Record a deferred cascade on the CALLER's session, through 117's
 /// `epigraph_record_cascade_deferral` definer, and return the row's id.
@@ -386,7 +494,8 @@ pub const WIDENING_ACTS_FROM: &str = "2026-12-17T00:00:00Z";
 fn unwalked_from() -> String {
     format!(
         "FROM security_events e \
-          WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
+          WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team', \
+                                 '{EVENT_PLAN_REVERTED}') \
             AND e.success \
             AND e.created_at >= '{WIDENING_ACTS_FROM}'::timestamptz \
             AND NOT EXISTS (SELECT 1 FROM security_events a \
@@ -397,15 +506,16 @@ fn unwalked_from() -> String {
     )
 }
 
-/// The audit rows of the two widening acts (publicize, share with a team) that
-/// no cascade of cause `widening` has answered or failed yet, `(id, agent)`,
-/// from [`WIDENING_ACTS_FROM`] on: those with the fewest passes behind them
+/// The audit rows of the widening acts (publicize, share with a team, a batch
+/// of a plan's revert) that no cascade of cause `widening` has answered or
+/// failed yet, `(id, agent)`, from [`WIDENING_ACTS_FROM`] on: those with the
+/// fewest passes behind them
 /// ([`EVENT_CONTINUED`]) first, then oldest first, so a long repair holds no
 /// newer act out of the window. Those in `except` are left out. A failed one is
 /// a pending cascade like any other ([`pending_replays`]).
 ///
 /// Only the acts' own definers and a privileged session write these rows
-/// (migration 396). Runs on the maintenance connection.
+/// (migrations 396 and 117). Runs on the maintenance connection.
 ///
 /// # Errors
 /// `DbError::QueryFailed` on a failed query.
@@ -440,17 +550,25 @@ pub async fn widening_act<'e, E: sqlx::PgExecutor<'e>>(
     event_id: Uuid,
 ) -> Result<Option<(Vec<Uuid>, chrono::DateTime<chrono::Utc>)>, DbError> {
     Ok(sqlx::query_as(
-        "SELECT ARRAY(SELECT DISTINCT c.id::uuid \
-                        FROM jsonb_array_elements_text( \
-                             CASE WHEN jsonb_typeof(e.details->'claim_ids') = 'array' \
-                                  THEN e.details->'claim_ids' ELSE '[]'::jsonb END) AS c(id) \
-                       ORDER BY 1), \
+        "SELECT CASE WHEN e.event_type = $2 THEN \
+                     ARRAY(SELECT DISTINCT a.entity_id \
+                             FROM privatization_audit a \
+                            WHERE a.plan_id = (e.details->>'plan_id')::uuid \
+                              AND a.kind = 'claim' AND a.action = 'item.revert' \
+                              AND a.created_at = e.created_at \
+                            ORDER BY 1) \
+                ELSE ARRAY(SELECT DISTINCT c.id::uuid \
+                             FROM jsonb_array_elements_text( \
+                                  CASE WHEN jsonb_typeof(e.details->'claim_ids') = 'array' \
+                                       THEN e.details->'claim_ids' ELSE '[]'::jsonb END) AS c(id) \
+                            ORDER BY 1) END, \
                 e.created_at \
            FROM security_events e \
           WHERE e.id = $1 AND e.success \
-            AND e.event_type IN ('claim.publicized', 'claim.shared_with_team')",
+            AND e.event_type IN ('claim.publicized', 'claim.shared_with_team', $2)",
     )
     .bind(event_id)
+    .bind(EVENT_PLAN_REVERTED)
     .fetch_optional(executor)
     .await?)
 }
