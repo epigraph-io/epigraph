@@ -41,8 +41,8 @@ case-sensitive because a prefixed name is, so "MIRA:" in a sentence passes.
 ## 3. Where it applies
 
 The check reads the tracked files under `crates/`, `migrations/`,
-`tests/engine-integration/` and `.sqlx/`, the root `Cargo.toml` and
-`Cargo.lock`, where a dependency on the adapter would first appear, and the
+`tests/engine-integration/`, `.sqlx/` and `ns/` (EpiGraph's own record
+vocabulary), the root `Cargo.toml` and `Cargo.lock`, where a dependency on the adapter would first appear, and the
 root `calibration.toml`, the evidence-type and methodology vocabulary that
 `epigraph-engine` embeds with `include_str!` and so ships in the kernel. It
 does not read the docs, `CLAUDE.md` (which state this rule and so must name the
