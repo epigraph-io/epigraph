@@ -100,19 +100,56 @@ fn label_follows(chars: &[char], dot: usize) -> bool {
     }
 }
 
+/// Characters in the longest of [`SCREEN_ABBREVIATIONS`], its dot included.
+/// They are all ASCII, so bytes are characters.
+const LONGEST_SCREEN_ABBREVIATION: usize = {
+    let mut longest = 0;
+    let mut i = 0;
+    while i < SCREEN_ABBREVIATIONS.len() {
+        assert!(SCREEN_ABBREVIATIONS[i].is_ascii());
+        if SCREEN_ABBREVIATIONS[i].len() > longest {
+            longest = SCREEN_ABBREVIATIONS[i].len();
+        }
+        i += 1;
+    }
+    longest
+};
+
 /// Whether the `.` at `chars[dot]` ends one of [`SCREEN_ABBREVIATIONS`].
 fn ends_screen_abbreviation(chars: &[char], dot: usize) -> bool {
-    let mut start = dot;
-    while start > 0 && (chars[start - 1].is_alphabetic() || chars[start - 1] == '.') {
-        start -= 1;
+    is_screen_abbreviation(chars[..dot].iter().rev().copied(), || {
+        label_follows(chars, dot)
+    })
+}
+
+/// [`ends_screen_abbreviation`] for a `.` with `before` in front of it, read
+/// BACKWARDS from the `.`.
+///
+/// It reads at most [`LONGEST_SCREEN_ABBREVIATION`] characters, and after `al.`
+/// also the whitespace before it and three more. No two dots share that
+/// whitespace, so all the dots of a text together read a number of characters
+/// linear in its length.
+fn is_screen_abbreviation(
+    mut before: impl Iterator<Item = char>,
+    label_follows: impl FnOnce() -> bool,
+) -> bool {
+    let mut reversed = vec!['.'];
+    let mut previous = before.next();
+    while let Some(c) = previous.filter(|c| c.is_alphabetic() || *c == '.') {
+        if reversed.len() == LONGEST_SCREEN_ABBREVIATION {
+            // Longer than every entry; lower-casing never drops a character.
+            return false;
+        }
+        reversed.push(c);
+        previous = before.next();
     }
-    let written: String = chars[start..=dot].iter().collect();
+    let written: String = reversed.iter().rev().collect();
     let word = written.to_lowercase();
     if !SCREEN_ABBREVIATIONS.contains(&word.as_str()) {
         return false;
     }
     if LABEL_ABBREVIATIONS.contains(&word.as_str()) {
-        return label_follows(chars, dot);
+        return label_follows();
     }
     if word == "cf." {
         return written == "cf.";
@@ -121,12 +158,12 @@ fn ends_screen_abbreviation(chars: &[char], dot: usize) -> bool {
         return true;
     }
     // `et al.`: the word before must be `et`.
-    let before: String = chars[..start].iter().collect();
-    before
-        .trim_end()
-        .rsplit(|c: char| !c.is_alphabetic())
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("et"))
+    while previous.is_some_and(char::is_whitespace) {
+        previous = before.next();
+    }
+    matches!(previous, Some('t' | 'T'))
+        && matches!(before.next(), Some('e' | 'E'))
+        && !before.next().is_some_and(char::is_alphabetic)
 }
 
 /// Capitalised words whose following single letter is a name of its own
@@ -2076,6 +2113,149 @@ mod tests {
         // `etc.` and initials are not on the list: they end sentences too
         // often.
         assert_eq!(screen("A, B, etc. The rest failed.").sentences, 2);
+    }
+
+    /// [`ends_screen_abbreviation`] as first written: it reads the whole word and
+    /// the whole text before it. The reference for the results.
+    fn reference_abbreviation(chars: &[char], dot: usize) -> bool {
+        let mut start = dot;
+        while start > 0 && (chars[start - 1].is_alphabetic() || chars[start - 1] == '.') {
+            start -= 1;
+        }
+        let written: String = chars[start..=dot].iter().collect();
+        let word = written.to_lowercase();
+        if !SCREEN_ABBREVIATIONS.contains(&word.as_str()) {
+            return false;
+        }
+        if LABEL_ABBREVIATIONS.contains(&word.as_str()) {
+            return label_follows(chars, dot);
+        }
+        if word == "cf." {
+            return written == "cf.";
+        }
+        if word != "al." {
+            return true;
+        }
+        // `et al.`: the word before must be `et`.
+        let before: String = chars[..start].iter().collect();
+        before
+            .trim_end()
+            .rsplit(|c: char| !c.is_alphabetic())
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("et"))
+    }
+
+    /// Asserts that every `.` of `text` gets the reference's answer.
+    fn assert_matches_reference(text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        for dot in (0..chars.len()).filter(|&i| chars[i] == '.') {
+            assert_eq!(
+                ends_screen_abbreviation(&chars, dot),
+                reference_abbreviation(&chars, dot),
+                "the dot at {dot} of {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_abbreviation_check_keeps_its_results_at_the_edges() {
+        let gap = " ".repeat(40);
+        for (text, ends) in [
+            ("approx.", true),
+            ("1approx.", true),
+            ("xapprox.", false),
+            (".approx.", false),
+            ("e.g.", true),
+            ("a.e.g.", false),
+            ("cf.", true),
+            ("Cf.", false),
+            ("al.", false),
+            ("et al.", true),
+            ("ET AL.", true),
+            ("x.et al.", true),
+            ("set al.", false),
+            ("\u{e9}et al.", false),
+            ("t al.", false),
+            ("et, al.", false),
+            ("et-al.", false),
+            ("et. al.", false),
+            ("et\u{a0}\n\tal.", true),
+            (&format!("et{gap}al."), true),
+            (&format!("met{gap}al."), false),
+        ] {
+            let chars: Vec<char> = text.chars().collect();
+            assert_eq!(
+                ends_screen_abbreviation(&chars, chars.len() - 1),
+                ends,
+                "{text:?}"
+            );
+            assert_matches_reference(text);
+        }
+    }
+
+    /// A piece of a text in which abbreviations, and near misses of them, are
+    /// common.
+    fn piece() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => prop::sample::select(SCREEN_ABBREVIATIONS.to_vec()).prop_map(str::to_owned),
+            1 => prop::sample::select(SCREEN_ABBREVIATIONS.to_vec()).prop_map(str::to_uppercase),
+            4 => prop::sample::select(vec![
+                "et", "ET", "Et", "al.", "Al.", "et al.", "Cf.", "Sec.", "a.", "x", "s", "e", "t",
+                "\u{130}", "\u{e9}", ".", "4", "(2)", "III", ",", "-", "The",
+            ])
+            .prop_map(str::to_owned),
+            4 => prop::sample::select(vec![" ", "  ", "     ", "\t", "\n", "\u{a0}"])
+                .prop_map(str::to_owned),
+            1 => any::<char>().prop_map(String::from),
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4096))]
+
+        #[test]
+        fn the_abbreviation_check_matches_its_reference(
+            pieces in proptest::collection::vec(piece(), 0..12)
+        ) {
+            assert_matches_reference(&pieces.concat());
+        }
+    }
+
+    /// Characters the abbreviation check reads backwards over all the dots of
+    /// `text`.
+    fn abbreviation_reads(text: &str) -> usize {
+        let chars: Vec<char> = text.chars().collect();
+        let mut reads = 0;
+        for dot in (0..chars.len()).filter(|&i| chars[i] == '.') {
+            let before = chars[..dot].iter().rev().copied().inspect(|_| reads += 1);
+            is_screen_abbreviation(before, || false);
+        }
+        reads
+    }
+
+    #[test]
+    fn the_abbreviation_check_reads_linearly_many_characters() {
+        for unit in [
+            "a.",
+            "e.g.",
+            "et al. ",
+            "al. ",
+            "et          al. ",
+            "approx.",
+        ] {
+            for repeats in [100, 10_000] {
+                let text = unit.repeat(repeats);
+                let (reads, size) = (abbreviation_reads(&text), text.chars().count());
+                assert!(
+                    reads <= size * LONGEST_SCREEN_ABBREVIATION,
+                    "{reads} reads for {size} characters of {unit:?}"
+                );
+            }
+        }
+        // One wide gap is read once.
+        let gap = format!("et{}al.", " ".repeat(10_000));
+        assert!(abbreviation_reads(&gap) <= gap.len());
     }
 
     #[test]
