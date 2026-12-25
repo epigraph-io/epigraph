@@ -345,6 +345,21 @@ impl PaperRepository {
             })
     }
 
+    /// This database's `papers` requires a title, so that registering a new
+    /// paper without one meets [`Self::is_missing_title`].
+    ///
+    /// # Errors
+    /// The query failing.
+    pub async fn requires_title(conn: &mut sqlx::PgConnection) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute \
+                             WHERE attrelid = 'public.papers'::regclass \
+                               AND attname = 'title' AND attnotnull AND NOT attisdropped)",
+        )
+        .fetch_one(conn)
+        .await?)
+    }
+
     /// What [`Self::get_or_create_stored`] in the scope `decl` names WOULD
     /// return, read without writing: the existing row's id and its title
     /// filled the way the upsert fills it; or, when that scope has no row of
