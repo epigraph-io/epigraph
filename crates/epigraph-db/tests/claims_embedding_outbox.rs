@@ -1084,6 +1084,156 @@ async fn a_return_adds_a_job_only_when_none_is_pending(pool: PgPool) {
     }
 }
 
+/// The pending job a return counts on is as good as the new one it stands in
+/// for: its spent attempts are given back. Its id, its not-before time and its
+/// last error stay.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reused_pending_job_gets_its_full_retries_back(pool: PgPool) {
+    type Job = (Uuid, String, i32, i32, bool, Option<String>);
+    let scoped = app_role_scoped(&pool).await;
+    let who = author(&pool, "return-retries").await;
+    let viewer = &who.2;
+    let claim = retired_claim(&pool, &scoped, &who, "return: spent retries").await;
+    commit_update(&scoped, viewer, claim, CURRENT).await;
+    let id: Uuid = sqlx::query_scalar(
+        "UPDATE jobs SET retry_count = 2, run_after = now() + interval '1 hour', \
+                         error_message = 'provider said no' \
+          WHERE payload #>> '{EmbeddingGeneration,claim_id}' = $1::text RETURNING id",
+    )
+    .bind(claim)
+    .fetch_one(&pool)
+    .await
+    .expect("spend two of the three attempts");
+    commit_update(&scoped, viewer, claim, NOT_CURRENT).await;
+    commit_update(&scoped, viewer, claim, CURRENT).await;
+    let jobs: Vec<Job> = sqlx::query_as(
+        "SELECT id, state::text, retry_count, max_retries, run_after > now(), error_message \
+           FROM jobs WHERE payload #>> '{EmbeddingGeneration,claim_id}' = $1::text",
+    )
+    .bind(claim)
+    .fetch_all(&pool)
+    .await
+    .expect("jobs");
+    let error = Some("provider said no".to_string());
+    assert_eq!(jobs, [(id, "pending".to_string(), 0, 3, true, error)]);
+}
+
+/// Giving the attempts back writes the job's row, so a drain statement that
+/// began before the return committed can meet the row's older version. The
+/// drain's own claim, raced against the return, still takes a job once: no job
+/// is lost, and none is taken twice or taken with attempts another session has
+/// since given back. Older jobs that are not due make the drain read for a while
+/// before it reaches the row. A job held by an uncommitted return is rare here;
+/// the next test pins it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_return_that_gives_attempts_back_races_the_drain_safely(pool: PgPool) {
+    use epigraph_db::repos::job::{JobRepository, JobRow};
+    let scoped = app_role_scoped(&pool).await;
+    let who = author(&pool, "return-race").await;
+    let viewer = &who.2;
+    let types = ["embedding_generation".to_string()];
+    sqlx::query(
+        "INSERT INTO jobs (id, job_type, payload, state, retry_count, max_retries, created_at, \
+                           updated_at, run_after) \
+         SELECT gen_random_uuid(), 'embedding_generation', '{}', 'pending', 0, 3, \
+                now() - interval '1 day', now(), now() + interval '1 day' \
+           FROM generate_series(1, 20000)",
+    )
+    .execute(&pool)
+    .await
+    .expect("jobs that are not due");
+    let claim = retired_claim(&pool, &scoped, &who, "return: raced").await;
+
+    // Orders seen: the drain first; the return first; the return committed while
+    // the drain's statement was running.
+    let mut seen = [0_u32; 3];
+    for round in 0..600_u64 {
+        if round >= 60 && seen[0] > 0 && seen[2] > 0 {
+            break;
+        }
+        sqlx::query("DELETE FROM jobs WHERE payload <> '{}'")
+            .execute(&pool)
+            .await
+            .expect("clear");
+        commit_update(&scoped, viewer, claim, NOT_CURRENT).await;
+        sqlx::query(
+            "INSERT INTO jobs (id, job_type, payload, state, retry_count, max_retries, \
+                               created_at, updated_at) \
+             VALUES (gen_random_uuid(), 'embedding_generation', \
+                     jsonb_build_object('EmbeddingGeneration', \
+                                        jsonb_build_object('claim_id', $1::uuid)), \
+                     'pending', 2, 3, now(), now())",
+        )
+        .bind(claim)
+        .execute(&pool)
+        .await
+        .expect("a job with one attempt left");
+
+        // Every third round starts the return late, the others the drain.
+        let late = std::time::Duration::from_micros(round / 3 % 12 * 700);
+        let (drain_waits, return_waits) = match round % 3 {
+            0 => (std::time::Duration::ZERO, late),
+            _ => (late, std::time::Duration::ZERO),
+        };
+        let drain = async {
+            tokio::time::sleep(drain_waits).await;
+            JobRepository::claim_next_pending_of_types(&pool, &types, &[])
+                .await
+                .expect("the drain's claim")
+        };
+        let back = async {
+            tokio::time::sleep(return_waits).await;
+            let mut tx = scoped.begin_as(viewer).await.expect("stamped transaction");
+            update(&mut tx, claim, CURRENT).await;
+            let at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("clock");
+            tx.commit().await.expect("the return commits");
+            at
+        };
+        let (taken, before_commit): (Option<JobRow>, _) = tokio::join!(drain, back);
+
+        let mut rows: Vec<(Uuid, String, i32)> = sqlx::query_as(
+            "SELECT id, state::text, retry_count FROM jobs WHERE payload <> '{}' ORDER BY state",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("jobs");
+        match taken {
+            // The drain had it first: it runs with the attempts it had, and the
+            // claim has a job of its own.
+            Some(job) if job.retry_count == 2 => {
+                seen[0] += 1;
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                assert_eq!((rows[0].1.as_str(), rows[0].2), ("pending", 0), "{rows:?}");
+                assert_eq!(rows[1], (job.id, "running".to_string(), 2));
+            }
+            // It took the job the return had renewed.
+            Some(job) => {
+                assert_eq!(rows, [(job.id, "running".to_string(), 0)]);
+                if job.started_at.expect("started") < before_commit {
+                    seen[2] += 1;
+                }
+            }
+            // The return held it: it is there for the next pass.
+            None => {
+                seen[1] += 1;
+                let (id, state, retries) = rows.remove(0);
+                assert_eq!((state.as_str(), retries), ("pending", 0));
+                assert!(rows.is_empty(), "{rows:?}");
+                let next = JobRepository::claim_next_pending_of_types(&pool, &types, &[])
+                    .await
+                    .expect("the drain's next claim")
+                    .expect("the job is still there");
+                assert_eq!((next.id, next.retry_count), (id, 0));
+            }
+        }
+    }
+    println!("OUTCOME drain first, held, renewed under a running drain: {seen:?}");
+    assert!(seen[0] > 0 && seen[2] > 0, "CALIBRATION: {seen:?}");
+}
+
 /// The two sides of the race with the drain, which takes a pending job
 /// `FOR UPDATE SKIP LOCKED`: a job it is taking does not count, and one the
 /// return counts on cannot be taken before the return commits.
@@ -1295,7 +1445,7 @@ async fn the_pending_job_look_up_is_an_index_probe_under_row_security(pool: PgPo
     .await
     .expect("the function exists");
     let (_, from) = body
-        .split_once("PERFORM 1\n       FROM public.jobs")
+        .split_once("SELECT j.id INTO v_job\n       FROM public.jobs")
         .expect("the body looks a pending job up");
     let (rest, _) = from.split_once(';').expect("a statement");
     let look_up = format!("SELECT 1 FROM public.jobs{rest}")

@@ -25,7 +25,9 @@
 --
 -- NO SECOND JOB. A claim with a pending job keeps that one. The function locks
 -- it (FOR UPDATE SKIP LOCKED) until COMMIT, so the drain cannot start it on the
--- row as it was before this transaction and complete it as a skip. A job
+-- row as it was before this transaction and complete it as a skip, and gives
+-- its spent attempts back, so it is worth what a new job would be. It keeps
+-- its not-before time, its last error and its place in the queue. A job
 -- the drain is taking or running may already have read that older row, so it
 -- does not count and a new one is written; if the first one does store a
 -- vector, the second completes as an `already_embedded` skip.
@@ -150,6 +152,8 @@ RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 SET enable_seqscan = off AS $$
+DECLARE
+    v_job uuid;
 BEGIN
     -- Deferred to COMMIT: the row as this transaction leaves it decides, not
     -- `NEW`. KEEP IN STEP with `EMBEDDABLE_POPULATION`, every clause.
@@ -166,7 +170,7 @@ BEGIN
     END IF;
 
     -- A pending job is enough, once it is locked against the drain (header, 1).
-    PERFORM 1
+    SELECT j.id INTO v_job
        FROM public.jobs j
       WHERE j.job_type = 'embedding_generation'
         AND j.state = 'pending'
@@ -174,6 +178,9 @@ BEGIN
       LIMIT 1
         FOR UPDATE SKIP LOCKED;
     IF FOUND THEN
+        UPDATE public.jobs
+           SET retry_count = 0, updated_at = pg_catalog.now()
+         WHERE id = v_job AND retry_count > 0;
         RETURN NULL;
     END IF;
 

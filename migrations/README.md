@@ -7901,7 +7901,8 @@ the commit that closes it. No block is open.
   `epigraph_maintenance`, `SET search_path = pg_catalog, pg_temp`, EXECUTE revoked from PUBLIC and
   `epigraph_app`) re-reads the row at COMMIT under the whole const, so a sealed claim gets no job,
   and writes 375's job row unless the claim has a pending one, which it then holds locked until
-  COMMIT. The un-mark of a duplicate, the reuse of a step a workflow deprecation retired, the
+  COMMIT and gives its spent retries back. The un-mark of a duplicate, the reuse of a step a
+  workflow deprecation retired, the
   reversal of a withdrawal and the removal of `telemetry` or `properties.event` all go through it.
   An UPDATE of no membership queues no trigger event. Index `jobs_pending_claim_embedding_idx`
   (partial, on `jobs`) serves the pending-job look-up through
