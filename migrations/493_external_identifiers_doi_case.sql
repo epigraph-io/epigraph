@@ -39,7 +39,10 @@
 --              array_agg(record_kind || ':' || record_id) AS records
 --         FROM external_identifiers WHERE scheme = 'doi' AND is_current
 --        GROUP BY 1, 2 HAVING count(*) > 1;
---     Remove the declaration from all but one of each, then re-run.
+--     Remove the declaration from all but one of each, then re-run;
+--   * 55000 when a record's rows cannot be re-derived: the migrating role does
+--     not read the record (apply as a superuser or a maintenance login), or
+--     the crosswalk held a row its record no longer declares.
 --
 -- Locks: ACCESS EXCLUSIVE on `external_identifiers` from the start (writers
 -- of declaring records and external-id lookups wait), held for the re-derive,
@@ -220,6 +223,21 @@ BEGIN
       CROSS JOIN LATERAL jsonb_array_elements(r.ext) WITH ORDINALITY el(v, n)
      WHERE lower(btrim(el.v ->> 'scheme')) = 'doi'
      ORDER BY r.record_kind, r.record_id, lower(btrim(el.v ->> 'id') COLLATE "C"), el.n;
+
+    -- Every record whose rows were deleted above must have its rows back. One
+    -- without them is a record this session cannot read (`claims`, `edges` and
+    -- `papers` are FORCEd) or a row whose record no longer declares the DOI.
+    SELECT count(*) INTO v_bad FROM pg_temp.ext493 t
+     WHERE NOT EXISTS (SELECT 1 FROM public.external_identifiers x
+                        WHERE x.record_kind = t.record_kind AND x.record_id = t.record_id
+                          AND x.scheme = 'doi');
+    IF v_bad > 0 THEN
+        RAISE EXCEPTION '493: the DOI rows of % record(s) could not be re-derived: role % '
+                        'cannot read them, or they no longer declare a DOI; nothing was '
+                        'changed', v_bad, current_user
+            USING ERRCODE = '55000',
+                  HINT = 'Run as a superuser or a maintenance login.';
+    END IF;
 END $$;
 
 ALTER TABLE public.external_identifiers

@@ -7901,6 +7901,8 @@ the commit that closes it. No block is open.
   declaring two spellings of one DOI keeps one row, its first entry's) and adds CHECK
   `external_identifiers_doi_folded`. Refused 23505, nothing changed, when two CURRENT records of
   one owner group declare one DOI in different case; the header has the query that lists them.
+  Refused 55000, nothing changed, when a record's rows cannot be re-derived (a migrating role
+  that does not read it): apply as a superuser or a maintenance login.
   Pinned by `epigraph-db/tests/external_identifiers_doi_case_493.rs`. Undo:
   `docs/runbooks/493-undo.sql` (md5-guarded, idempotent; re-derives the rows as written), before
   `429-undo.sql`. **Deploy order:** migrate, then the binaries at once: a binary without it looks

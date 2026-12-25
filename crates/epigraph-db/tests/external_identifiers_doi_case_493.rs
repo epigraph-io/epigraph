@@ -310,6 +310,35 @@ async fn the_migration_refuses_two_current_holders_and_an_unknown_body(pool: PgP
     .execute(&pool)
     .await
     .expect("restore the body");
+    // A row whose record cannot be read back is not dropped in silence. An
+    // orphan row stands for it; the same check covers a role that row security
+    // filters on the record tables.
+    let orphan = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO external_identifiers \
+             (record_kind, record_id, scheme, external_id, record_group_id, is_current) \
+         VALUES ('paper', $1, 'doi', '10.5555/ORPHAN', $2, false)",
+    )
+    .bind(orphan)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("an unreadable record's row");
+    let err = migrate(&pool, 493).await.expect_err("a row would be lost");
+    assert!(
+        err.contains("55000") && err.contains("DOI rows of 1 record(s)"),
+        "{err}"
+    );
+    assert_eq!(
+        rows_of(&pool, orphan).await,
+        vec![("doi".into(), "10.5555/ORPHAN".into(), None, false)],
+        "nothing was changed"
+    );
+    sqlx::query("DELETE FROM external_identifiers WHERE record_id = $1")
+        .bind(orphan)
+        .execute(&pool)
+        .await
+        .expect("remove the row");
     migrate(&pool, 493)
         .await
         .expect("one holder per owner group");

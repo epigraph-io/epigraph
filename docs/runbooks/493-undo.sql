@@ -164,4 +164,24 @@ SELECT DISTINCT ON (r.record_kind, r.record_id, btrim(el.v ->> 'id'))
  WHERE lower(btrim(el.v ->> 'scheme')) = 'doi'
  ORDER BY r.record_kind, r.record_id, btrim(el.v ->> 'id'), el.n;
 
+DO $$
+DECLARE
+    v_bad bigint;
+BEGIN
+    -- Every record whose rows were deleted above must have its rows back. One
+    -- without them is a record this session cannot read (`claims`, `edges` and
+    -- `papers` are FORCEd) or a row whose record no longer declares the DOI.
+    SELECT count(*) INTO v_bad FROM pg_temp.ext493 t
+     WHERE NOT EXISTS (SELECT 1 FROM public.external_identifiers x
+                        WHERE x.record_kind = t.record_kind AND x.record_id = t.record_id
+                          AND x.scheme = 'doi');
+    IF v_bad > 0 THEN
+        RAISE EXCEPTION '493-undo: the DOI rows of % record(s) could not be re-derived: role % '
+                        'cannot read them, or they no longer declare a DOI; nothing was '
+                        'changed', v_bad, current_user
+            USING ERRCODE = '55000',
+                  HINT = 'Run as a superuser or a maintenance login.';
+    END IF;
+END $$;
+
 COMMIT;
