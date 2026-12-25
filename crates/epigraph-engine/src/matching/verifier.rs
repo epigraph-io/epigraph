@@ -264,7 +264,7 @@ pub struct ControlReport {
 /// What [`VerifierClient::ask_about_claim`] returns.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaimCheck {
-    /// The model replied, and gave no usable verdict.
+    /// The model refused, or replied twice without a usable verdict.
     pub declined: bool,
     /// Model calls made, a repeated one included.
     pub model_calls: usize,

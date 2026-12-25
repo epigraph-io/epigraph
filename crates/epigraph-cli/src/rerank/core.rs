@@ -1054,6 +1054,9 @@ pub(crate) async fn ask_control(config: &RerankConfig) -> Result<(bool, usize), 
 
 /// Ask the model about `claim` beside a text of [`control_pairs`]. A claim that
 /// is not in the scope is not asked about.
+///
+/// The answer settles every pair of the claim, so a reply that cannot be used is
+/// asked for once more. A refusal is not: the same prompt gets the same one.
 pub(crate) async fn ask_about_claim(
     pool: &PgPool,
     config: &RerankConfig,
@@ -1068,7 +1071,14 @@ pub(crate) async fn ask_about_claim(
     pair.source_content = content;
     pair.source_doi = doi;
     let llm = client(config)?;
-    let (usable, model_calls) = ask_as_given(&*llm, &[pair]).await;
+    let pairs = [pair];
+    let (mut usable, mut model_calls) = ask_as_given(&*llm, &pairs).await;
+    let refused = usable == Err(DiscardReason::AnswerRefused);
+    if usable != Ok(1) && !refused && !usable.is_err_and(DiscardReason::is_call_missing) {
+        let (second, calls) = ask_as_given(&*llm, &pairs).await;
+        usable = second;
+        model_calls += calls;
+    }
     let call_failed = usable.is_err_and(DiscardReason::is_call_missing);
     Ok(ClaimCheck {
         declined: usable != Ok(1) && !call_failed,

@@ -671,7 +671,8 @@ A noted pair is `pending`, never rejected. It shows in the review queue with
 claim's text, the model or the prompt changes.
 
 After three declined pairs of a claim that has no verdict in the run, the model is
-asked about that claim beside a fixed text. If it declines that too, the claim's
+asked about that claim beside a fixed text, a second time if the reply cannot be
+used and is not a refusal. If it declines that too, the claim's
 other pairs are noted without asking, so such a claim costs about 10 calls however
 many candidates it has. Otherwise its other pairs are asked about as usual: what
 the model does with one claim settles nothing for its matches.

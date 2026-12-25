@@ -112,6 +112,8 @@ struct Recorder {
     reword_on_first_call: Option<(PgPool, (Uuid, Uuid))>,
     /// Answer the first this many calls with a rate limit instead.
     rate_limited_calls: usize,
+    /// Answer the first this many calls in prose instead.
+    prose_calls: usize,
     /// What every later call gets in place of an answer.
     fault: Option<Fault>,
 }
@@ -143,6 +145,9 @@ impl LlmProvider for Recorder {
             return Err(LlmError::RateLimited {
                 retry_after_secs: 0,
             });
+        }
+        if call <= self.prose_calls {
+            return Fault::NotJson.reply(prompt);
         }
         if let Some(fault) = self.fault {
             return fault.reply(prompt);
@@ -505,8 +510,9 @@ async fn the_control_question_tells_a_working_model(pool: PgPool) {
     }
 }
 
-/// A question about one claim blames it when the model replies without a usable
-/// verdict, in whatever way, and not when the call fails or the claim is gone.
+/// A question about one claim blames it when the model refuses, or replies twice
+/// without a usable verdict in whatever way, and not when a second reply is
+/// usable, the call fails or the claim is gone.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_question_about_one_claim_tells_whether_it_is_declined(pool: PgPool) {
     let claims = matched_claims(&pool, &["first", "odd"]).await;
@@ -518,15 +524,26 @@ async fn a_question_about_one_claim_tells_whether_it_is_declined(pool: PgPool) {
         }
     };
     for fault in FAULTS {
+        let calls = if matches!(fault, Fault::Refused) {
+            1
+        } else {
+            2
+        };
         assert_eq!(
             ask(answering(fault), claims[0]).await,
             (true, 1, false),
             "{fault:?}"
         );
     }
+    let once = Recorder {
+        fault: Some(Fault::Works),
+        prose_calls: 1,
+        ..Recorder::default()
+    };
+    assert_eq!(ask(once.start(), claims[0]).await, (false, 2, false));
     let model = answering(Fault::ProseAboutOdd);
     assert_eq!(ask(model.clone(), claims[0]).await, (false, 1, false));
-    assert_eq!(ask(model.clone(), claims[1]).await, (true, 1, false));
+    assert_eq!(ask(model.clone(), claims[1]).await, (true, 2, false));
     assert!(model.prompts()[1].contains("odd left"));
     let limited = |rate_limited_calls| {
         Recorder {
