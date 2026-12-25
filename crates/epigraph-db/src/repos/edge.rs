@@ -149,6 +149,11 @@ pub const EDGE_IN_FORCE: &str = "(e.valid_to IS NULL OR e.valid_to > now())";
 /// `EDGE_IN_FORCE`.
 pub const EDGE_IN_FORCE_UNALIASED: &str = "(valid_to IS NULL OR valid_to > now())";
 
+/// What an edge dedup probe matches: every row but a REJECTED candidate
+/// (migration 417). A rejected link is a record, not the link: a live write of
+/// the same link inserts its own row and leaves the rejected one as it is.
+pub(crate) const EDGE_NOT_REJECTED_UNALIASED: &str = "candidate_state <> 'rejected'";
+
 /// One live BBA an in-force `claim -> claim` edge gives, as
 /// [`EdgeRepository::live_edge_bbas_sourced_by`] reads it.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -1399,19 +1404,23 @@ impl EdgeRepository {
             DedupProbe::InForce => format!(
                 "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (in-force rows).\n\
                  SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                        e.relationship, e.properties, e.valid_from, e.valid_to \
+                        e.relationship, e.properties, e.valid_from, e.valid_to, \
+                        e.candidate_state = 'candidate' \
                    FROM edges e \
                   WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
-                    AND {EDGE_IN_FORCE} \
+                    AND {EDGE_IN_FORCE} AND e.candidate_state <> 'rejected' \
+                  ORDER BY (e.candidate_state <> 'committed') \
                   LIMIT 1"
             ),
             DedupProbe::AnyState => "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path \
                  (retracted rows included).\n\
                  SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                        e.relationship, e.properties, e.valid_from, e.valid_to \
+                        e.relationship, e.properties, e.valid_from, e.valid_to, \
+                        e.candidate_state = 'candidate' \
                    FROM edges e \
                   WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
-                  ORDER BY (e.valid_to IS NULL OR e.valid_to > now()) DESC, e.created_at, e.id \
+                    AND e.candidate_state <> 'rejected' \
+                  ORDER BY (e.candidate_state <> 'committed'), (e.valid_to IS NULL OR e.valid_to > now()) DESC, e.created_at, e.id \
                   LIMIT 1"
                 .to_string(),
             DedupProbe::IngestPrincipal(_) => {
@@ -1423,9 +1432,11 @@ impl EdgeRepository {
                      fact per ingest principal; retracted and unmarked rows stop it, a \
                      declined naming does not).\n\
                      SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                            e.relationship, e.properties, e.valid_from, e.valid_to \
+                            e.relationship, e.properties, e.valid_from, e.valid_to, \
+                            e.candidate_state = 'candidate' \
                        FROM edges e \
                       WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
+                        AND e.candidate_state <> 'rejected' \
                         AND ({stops} OR NOT {marked}) \
                       ORDER BY COALESCE({by} = $4, false) DESC, {EDGE_IN_FORCE} DESC, \
                                e.created_at, e.id \
@@ -1444,6 +1455,7 @@ impl EdgeRepository {
             serde_json::Value,
             Option<chrono::DateTime<chrono::Utc>>,
             Option<chrono::DateTime<chrono::Utc>>,
+            bool,
         )> = {
             let q = sqlx::query_as(&sql)
                 .bind(source_id)
@@ -1458,6 +1470,12 @@ impl EdgeRepository {
         };
 
         if let Some(row) = existing {
+            // A caller asserting the link (`InForce`) is told it waits for
+            // review. An ingest re-run converges on the waiting row instead,
+            // so one link never fails a document; the row stays a candidate.
+            if row.9 && probe == DedupProbe::InForce {
+                return Err(DbError::waiting_candidate("link", row.0));
+            }
             tx.commit().await?;
             return Ok((
                 EdgeRow {
@@ -1753,11 +1771,14 @@ impl EdgeRepository {
         lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
         if let Some(key) = key {
             let att = new_attestation(a, "claim", b, "claim", relationship, properties, None);
-            return Ok(
+            let inserted =
                 insert_attested_conn(conn, key, att, None, SymmetricGuard::AnyState, true)
                     .await?
-                    .is_some(),
-            );
+                    .is_some();
+            if !inserted {
+                Self::refuse_waiting_link(conn, a, b, relationship, true).await?;
+            }
+            return Ok(inserted);
         }
         let result = sqlx::query(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
@@ -1768,6 +1789,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($5)
+                   AND candidate_state <> 'rejected'
              )
              ON CONFLICT DO NOTHING",
         )
@@ -1779,7 +1801,62 @@ impl EdgeRepository {
         .execute(&mut *conn)
         .await?;
 
-        Ok(result.rows_affected() > 0)
+        let inserted = result.rows_affected() > 0;
+        if !inserted {
+            Self::refuse_waiting_link(conn, a, b, relationship, true).await?;
+        }
+        Ok(inserted)
+    }
+
+    /// Refuse a live write of the claim link `a -relationship-> b` (either
+    /// direction when `symmetric`) when the only such link in force this
+    /// session can see is a candidate waiting for review.
+    async fn refuse_waiting_link(
+        conn: &mut sqlx::PgConnection,
+        a: Uuid,
+        b: Uuid,
+        relationship: &str,
+        symmetric: bool,
+    ) -> Result<(), DbError> {
+        let probe = format!(
+            "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path; row security on the \
+             caller's session decides which rows it sees.\n\
+             SELECT id, candidate_state = 'candidate' FROM edges \
+              WHERE ((source_id = $1 AND target_id = $2) \
+                  OR ($4 AND source_id = $2 AND target_id = $1)) \
+                AND source_type = 'claim' AND target_type = 'claim' \
+                AND relationship = ANY($3) \
+                AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED} \
+              ORDER BY (candidate_state <> 'committed') LIMIT 1"
+        );
+        let existing: Option<(Uuid, bool)> = sqlx::query_as(&probe)
+            .bind(a)
+            .bind(b)
+            .bind(relationship_spellings(relationship))
+            .bind(symmetric)
+            .fetch_optional(&mut *conn)
+            .await?;
+        match existing {
+            Some((id, true)) => Err(DbError::waiting_candidate("link", id)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The waiting-candidate check of the deduplicating creates, for a writer
+    /// that inserts unconditionally (`POST /api/v1/edges` without
+    /// `if_not_exists`, which may repeat a committed link): refuses the live
+    /// write of a claim link that is waiting for review.
+    ///
+    /// # Errors
+    /// `DbError::Refused` (state, [`DbError::waiting_candidate_id`]) when the
+    /// link waits; `DbError::QueryFailed` if a statement fails.
+    pub async fn refuse_waiting_claim_link_conn(
+        conn: &mut sqlx::PgConnection,
+        source_id: Uuid,
+        target_id: Uuid,
+        relationship: &str,
+    ) -> Result<(), DbError> {
+        Self::refuse_waiting_link(conn, source_id, target_id, relationship, false).await
     }
 
     /// Symmetric idempotent create that also returns the edge id.
@@ -1914,7 +1991,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($5)
-                   AND {EDGE_IN_FORCE_UNALIASED}
+                   AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
              )
              ON CONFLICT DO NOTHING
              RETURNING id"
@@ -1947,19 +2024,23 @@ impl EdgeRepository {
         let probe = format!(
             "-- VISIBILITY-EXEMPT: symmetric-dedup probe inside a WRITE path;
              -- same reasoning as `create_or_get`'s.
-             SELECT id FROM edges
+             SELECT id, candidate_state = 'candidate' FROM edges
              WHERE ((source_id = $1 AND target_id = $2)
                  OR (source_id = $2 AND target_id = $1))
                AND relationship = ANY($3)
-               AND {EDGE_IN_FORCE_UNALIASED}
+               AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
+             ORDER BY (candidate_state <> 'committed')
              LIMIT 1"
         );
-        let existing: Uuid = sqlx::query_scalar(&probe)
+        let (existing, waiting): (Uuid, bool) = sqlx::query_as(&probe)
             .bind(a)
             .bind(b)
             .bind(relationship_spellings(relationship))
             .fetch_one(&mut *conn)
             .await?;
+        if waiting {
+            return Err(DbError::waiting_candidate("link", existing));
+        }
 
         Ok((existing, false))
     }
@@ -2072,7 +2153,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($5)
-                   AND {EDGE_IN_FORCE_UNALIASED}
+                   AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
              )
              RETURNING id, source_id, target_id"
         );
@@ -2107,19 +2188,24 @@ impl EdgeRepository {
         // Dedup hit — surface the existing row in force AS STORED, which may be
         // the reverse of the caller's (a, b).
         let probe = format!(
-            "SELECT id, source_id, target_id FROM edges
+            "SELECT id, source_id, target_id, candidate_state = 'candidate' FROM edges
              WHERE ((source_id = $1 AND target_id = $2)
                  OR (source_id = $2 AND target_id = $1))
                AND relationship = ANY($3)
-               AND {EDGE_IN_FORCE_UNALIASED}
+               AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
+             ORDER BY (candidate_state <> 'committed')
              LIMIT 1"
         );
-        let (edge_id, source_id, target_id): (Uuid, Uuid, Uuid) = sqlx::query_as(&probe)
-            .bind(a)
-            .bind(b)
-            .bind(relationship_spellings(relationship))
-            .fetch_one(&mut *conn)
-            .await?;
+        let (edge_id, source_id, target_id, waiting): (Uuid, Uuid, Uuid, bool) =
+            sqlx::query_as(&probe)
+                .bind(a)
+                .bind(b)
+                .bind(relationship_spellings(relationship))
+                .fetch_one(&mut *conn)
+                .await?;
+        if waiting {
+            return Err(DbError::waiting_candidate("link", edge_id));
+        }
 
         Ok(SymmetricEdgeUpsert {
             edge_id,
@@ -2235,7 +2321,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($7)
-                   AND {EDGE_IN_FORCE_UNALIASED}
+                   AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
              )
              RETURNING id, source_id, source_type, target_id, target_type,
                        relationship, properties, valid_from, valid_to"
@@ -2266,6 +2352,7 @@ impl EdgeRepository {
         b: Uuid,
         relationship: &str,
     ) -> Result<(EdgeRow, bool), DbError> {
+        Self::refuse_waiting_link(conn, a, b, relationship, true).await?;
         let probe = format!(
             "-- VISIBILITY-EXEMPT: symmetric-dedup probe inside a WRITE path;
              -- same reasoning as `create_or_get`'s.
@@ -2275,7 +2362,8 @@ impl EdgeRepository {
               WHERE ((source_id = $1 AND target_id = $2)
                   OR (source_id = $2 AND target_id = $1))
                 AND relationship = ANY($3)
-                AND {EDGE_IN_FORCE_UNALIASED}
+                AND {EDGE_IN_FORCE_UNALIASED} AND {EDGE_NOT_REJECTED_UNALIASED}
+              ORDER BY (candidate_state <> 'committed')
               LIMIT 1"
         );
         let existing: SymmetricRow = sqlx::query_as(&probe)

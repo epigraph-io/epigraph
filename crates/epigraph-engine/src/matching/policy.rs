@@ -31,6 +31,9 @@ pub enum ActOutcome {
     /// The candidate had already been decided (`decided_at` set): its status
     /// and verdict stand, and no edge was written.
     AlreadyDecided,
+    /// The link the action writes is itself waiting for review (migration
+    /// 417): the candidate is left `pending` for a person, with no edge.
+    HeldForReview,
 }
 
 pub struct Policy {
@@ -169,8 +172,23 @@ impl Policy {
             (candidate.decided, self.auto_promote, relationship)
         {
             let v = verdict.as_ref();
-            self.write_edge(&mut tx, a, b, relationship, f, candidate.id, v)
-                .await?;
+            match self
+                .write_edge(&mut tx, a, b, relationship, f, candidate.id, v)
+                .await
+            {
+                Ok(()) => {}
+                Err(e) if e.waiting_candidate_id().is_some() => {
+                    // The whole pair is taken back, so no row reads
+                    // `promoted` without its edge, and stored as pending.
+                    tx.rollback().await?;
+                    let mut tx = self.pool.begin().await?;
+                    self.upsert_candidate(&mut tx, lo, hi, f, "pending", verdict.as_ref())
+                        .await?;
+                    tx.commit().await?;
+                    return Ok(ActOutcome::HeldForReview);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         tx.commit().await?;
         Ok(if candidate.decided {
@@ -202,7 +220,7 @@ impl Policy {
         f: &MatchFeatures,
         candidate_id: Uuid,
         v: Option<&Verdict>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), epigraph_db::DbError> {
         let props = serde_json::json!({
             "matcher_run_id":     self.run_id,
             "score":              f.score,

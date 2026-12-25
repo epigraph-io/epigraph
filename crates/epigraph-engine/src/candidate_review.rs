@@ -252,7 +252,9 @@ pub const REVIEW_REASON_MAX_CHARS: usize = 2000;
 /// The relationships an edge can be staged with: the links between two claims
 /// whose only effect waits for the commit. A structural relationship (a
 /// decomposition, an alternative) changes how its endpoints read as soon as
-/// the row exists, so it is not staged.
+/// the row exists, so it is not staged. Nor is `shifted_to`: the database
+/// holds one per pair in force, so a waiting one would refuse the live link of
+/// a writer who cannot see it.
 pub const STAGEABLE_RELATIONSHIPS: &[&str] = &[
     "supports",
     "corroborates",
@@ -263,9 +265,28 @@ pub const STAGEABLE_RELATIONSHIPS: &[&str] = &[
     "refutes",
     "cites",
     "qualifies",
-    "shifted_to",
     "SAME_MEANING_AS",
 ];
+
+/// Why a link with this canonical `relationship` and these `properties`
+/// cannot be staged, or `None` when it can. A cross-source match is decided on
+/// its own candidate (`decide_match_candidate`), and the database holds one
+/// matcher link per pair, as it does for `shifted_to`.
+#[must_use]
+pub fn stage_refusal(relationship: &str, properties: Option<&serde_json::Value>) -> Option<String> {
+    if !STAGEABLE_RELATIONSHIPS.contains(&relationship) {
+        return Some(format!(
+            "'{relationship}' cannot be staged for review; use one of: {}",
+            STAGEABLE_RELATIONSHIPS.join(", ")
+        ));
+    }
+    let source = properties
+        .and_then(|p| p.get("source"))
+        .and_then(|s| s.as_str());
+    (source == Some("cross_source_matcher")).then(|| {
+        "a cross-source match is reviewed on its match candidate, not staged as a link".to_string()
+    })
+}
 
 /// A checked bulk decision on candidates of one kind, as the HTTP routes and
 /// the MCP tools take it.

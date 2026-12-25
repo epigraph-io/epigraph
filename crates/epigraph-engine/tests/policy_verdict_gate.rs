@@ -438,3 +438,71 @@ async fn a_failed_edge_write_leaves_no_promoted_candidate(pool: PgPool) {
         "a promotion whose edge failed must leave no candidate row behind"
     );
 }
+
+/// The link a promotion writes is itself waiting for review (migration 417):
+/// no edge is written over it and the pair stays `pending`, so no candidate
+/// reads `promoted` without its edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_promotion_whose_link_waits_for_review_is_left_pending(pool: PgPool) {
+    use epigraph_engine::matching::policy::ActOutcome;
+    let agent = insert_agent(&pool).await;
+    let a = insert_claim(&pool, agent).await;
+    let b = insert_claim(&pool, agent).await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            candidate_state) \
+         VALUES ($1, 'claim', $2, 'claim', 'contradicts', 'candidate')",
+    )
+    .bind(b)
+    .bind(a)
+    .execute(&pool)
+    .await
+    .expect("stage the link");
+
+    let policy = Policy::new(pool.clone(), Uuid::new_v4(), true);
+    for (round, expected, status, edges) in [
+        ("waiting", ActOutcome::HeldForReview, "pending", 1_i64),
+        ("rejected", ActOutcome::Recorded, "promoted", 2),
+    ] {
+        if round == "rejected" {
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+                .bind(agent.to_string())
+                .execute(&mut *tx)
+                .await
+                .expect("principal");
+            sqlx::query(
+                "UPDATE edges SET candidate_state = 'rejected', candidate_reason = 'no' \
+                  WHERE source_id = $1 AND candidate_state = 'candidate'",
+            )
+            .bind(b)
+            .execute(&mut *tx)
+            .await
+            .expect("reject the link");
+            tx.commit().await.expect("commit");
+        }
+        let v = verdict(a, b, "contradicts", "they negate each other");
+        let outcome = policy
+            .act(
+                PolicyAction::WriteContradicts,
+                a,
+                b,
+                &features(0.9),
+                Some(v),
+            )
+            .await
+            .expect("act");
+        assert!(outcome == expected, "{round}");
+        let (stored,): (String,) = sqlx::query_as("SELECT status FROM match_candidates")
+            .fetch_one(&pool)
+            .await
+            .expect("one stored pair");
+        assert_eq!(stored, status, "{round}");
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM edges WHERE relationship = 'contradicts'")
+                .fetch_one(&pool)
+                .await
+                .expect("count the links");
+        assert_eq!(n, edges, "{round}");
+    }
+}

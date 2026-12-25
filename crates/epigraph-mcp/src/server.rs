@@ -3190,7 +3190,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Store a link between two claims for review instead of putting it in force: the edge is a candidate and moves no belief until a writer of its owning group commits it with decide_candidate_edges. Takes link_epistemic's inputs and relationships, and refuses what it refuses: a claim you cannot read, a self-loop, an unknown relationship. Also refused, with nothing written, when the link already exists in any state, a rejected one included. Returns edge_id and owned_by_caller. Use link_epistemic when no review is wanted. Requires scope edges:write. Honours read-only mode."
+        description = "Store a link between two claims for review instead of putting it in force: the edge is a candidate and moves no belief until a writer of its owning group commits it with decide_candidate_edges. Takes link_epistemic's inputs and relationships (not shifted_to), and refuses what it refuses: a claim you cannot read, a self-loop, an unknown relationship. Also refused, with nothing written, when the link already exists or is already waiting for review; a rejected one may be staged again. Returns edge_id and owned_by_caller. Use link_epistemic when no review is wanted. Requires scope edges:write. Honours read-only mode."
     )]
     async fn stage_candidate_edge(
         &self,

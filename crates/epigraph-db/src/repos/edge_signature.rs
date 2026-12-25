@@ -157,7 +157,8 @@ pub fn to_stored_micros(t: DateTime<Utc>) -> DateTime<Utc> {
 
 /// The `WHERE NOT EXISTS` an attested INSERT carries, if any: the symmetric
 /// dedup of the `create_symmetric_if_absent*` family (`(a, b)` and `(b, a)`
-/// with one relationship are one edge).
+/// with one relationship are one edge). Neither form matches a rejected
+/// candidate (migration 417): a rejected link never stops the live one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SymmetricGuard {
     /// Unconditional INSERT.
@@ -247,14 +248,17 @@ pub(crate) async fn insert_attested_conn(
             " WHERE NOT EXISTS (SELECT 1 FROM edges \
                  WHERE ((source_id = $2 AND target_id = $4) \
                      OR (source_id = $4 AND target_id = $2)) \
-                   AND relationship = ANY($14) AND {})",
-            crate::repos::edge::EDGE_IN_FORCE_UNALIASED
+                   AND relationship = ANY($14) AND {} AND {})",
+            crate::repos::edge::EDGE_IN_FORCE_UNALIASED,
+            crate::repos::edge::EDGE_NOT_REJECTED_UNALIASED
         ),
-        SymmetricGuard::AnyState => " WHERE NOT EXISTS (SELECT 1 FROM edges \
+        SymmetricGuard::AnyState => format!(
+            " WHERE NOT EXISTS (SELECT 1 FROM edges \
                  WHERE ((source_id = $2 AND target_id = $4) \
                      OR (source_id = $4 AND target_id = $2)) \
-                   AND relationship = ANY($14))"
-            .to_string(),
+                   AND relationship = ANY($14) AND {})",
+            crate::repos::edge::EDGE_NOT_REJECTED_UNALIASED
+        ),
     };
     let conflict = if on_conflict_do_nothing {
         " ON CONFLICT DO NOTHING"

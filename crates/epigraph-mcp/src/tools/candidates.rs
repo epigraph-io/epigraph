@@ -15,7 +15,7 @@
 use epigraph_core::ClaimId;
 use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::{CandidateKind, CandidateStateRepository, ClaimRepository, EdgeRepository};
-use epigraph_engine::candidate_review::{ReviewError, ReviewRequest, STAGEABLE_RELATIONSHIPS};
+use epigraph_engine::candidate_review::{stage_refusal, ReviewError, ReviewRequest};
 use rmcp::model::*;
 
 use crate::errors::{db_caller_error, internal_error, invalid_params, parse_uuid, McpError};
@@ -186,14 +186,8 @@ pub async fn stage_candidate_edge(
         &params.relationship,
         params.properties,
     )?;
-    // The two lists are the same today (`the_stageable_links_are_link_epistemics`);
-    // this keeps a relationship added to `link_epistemic` alone from being staged.
-    if !STAGEABLE_RELATIONSHIPS.contains(&link.relationship.as_str()) {
-        return Err(invalid_params(format!(
-            "'{}' cannot be staged for review; use one of: {}",
-            link.relationship,
-            STAGEABLE_RELATIONSHIPS.join(", ")
-        )));
+    if let Some(reason) = stage_refusal(&link.relationship, link.properties.as_ref()) {
+        return Err(invalid_params(reason));
     }
 
     let actor = server.write_identity(auth, viewer).await?;
@@ -255,12 +249,13 @@ pub async fn stage_candidate_edge(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::tools::link_epistemic::{EPISTEMIC_RELATIONSHIPS, STRUCTURAL_RELATIONSHIPS};
+    use epigraph_engine::candidate_review::STAGEABLE_RELATIONSHIPS;
     use std::collections::BTreeSet;
 
     /// A relationship added to `link_epistemic` must be decided on here too:
     /// can it wait for review, or does it act as soon as the row exists?
+    /// `shifted_to` is the one that does not wait.
     #[test]
     fn the_stageable_links_are_link_epistemics() {
         let stageable: BTreeSet<_> = STAGEABLE_RELATIONSHIPS.iter().copied().collect();
@@ -268,6 +263,7 @@ mod tests {
             .iter()
             .chain(STRUCTURAL_RELATIONSHIPS)
             .copied()
+            .filter(|r| *r != "shifted_to")
             .collect();
         assert_eq!(stageable, linkable);
     }

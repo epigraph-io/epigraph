@@ -50,7 +50,9 @@ pub struct RunReport {
     /// Pairs that survived the recall-stage filters and were scored.
     pub scanned_pairs: usize,
     pub promoted: usize,
-    /// Candidates staged as `pending` for human review (`auto_promote=false`).
+    /// Candidates staged as `pending` for human review: every promotion when
+    /// `auto_promote=false`, else those whose link is itself waiting for review
+    /// (`ActOutcome::HeldForReview`).
     pub staged: usize,
     pub mid_band: usize,
     pub rejected: usize,
@@ -153,6 +155,8 @@ pub async fn run_pipeline(
     let mut mid_band = 0usize;
     let mut rejected = 0usize;
     let mut already_decided = 0usize;
+    // Promotions left pending because the link itself waits for review.
+    let mut held = 0usize;
     let mut skipped_no_verdict = 0usize;
     let policy = Policy::new(pool.clone(), run_id, inputs.auto_promote);
 
@@ -247,6 +251,7 @@ pub async fn run_pipeline(
             match policy.act(action, a, b, &features, Some(verdict)).await? {
                 ActOutcome::Recorded => *counter += 1,
                 ActOutcome::AlreadyDecided => already_decided += 1,
+                ActOutcome::HeldForReview => held += 1,
             }
         }
     }
@@ -256,7 +261,7 @@ pub async fn run_pipeline(
     // wrote `status='pending'` under the same `auto_promote` flag), so report
     // it honestly as `staged` rather than `promoted`.
     let (promoted, staged) = if inputs.auto_promote {
-        (promoted, 0usize)
+        (promoted, held)
     } else {
         (0usize, promoted)
     };

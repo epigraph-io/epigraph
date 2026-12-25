@@ -852,6 +852,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_symmetric_if_absent_row_signed_conn",
             "EdgeRepository::owned_by_session",
+            // backlog d24e7189: the unconditional arm's dedup question, on the
+            // same stamped transaction: does this link wait for review?
+            "EdgeRepository::refuse_waiting_claim_link_conn",
             "WriteRecord::edge_created",
             // backlog b4c2fc2f: the compound-target decomposition test for a
             // `contradicts` / `refutes` edge, read on the caller-stamped

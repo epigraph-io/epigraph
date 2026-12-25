@@ -502,3 +502,147 @@ async fn each_route_asks_for_its_own_scope(pool: PgPool) {
         assert_eq!(status, 403, "{path}: {out}");
     }
 }
+
+/// The live twin of `World::claim` and `World::link`, with the answer.
+impl World {
+    async fn live_claim(&self, agent: Uuid, text: &str) -> (u16, Value) {
+        let body = json!({
+            "content": text, "agent_id": agent, "visibility": "team", "group_id": self.team,
+        });
+        self.post("/api/v1/claims", agent, body).await
+    }
+
+    async fn live_link(
+        &self,
+        agent: Uuid,
+        a: Uuid,
+        b: Uuid,
+        rel: &str,
+        dedup: bool,
+    ) -> (u16, Value) {
+        let body = json!({
+            "source_id": a, "source_type": "claim", "target_id": b, "target_type": "claim",
+            "relationship": rel, "if_not_exists": dedup,
+        });
+        self.post("/api/v1/edges", agent, body).await
+    }
+}
+
+/// A rejection does not stop the same claim and link from being written live:
+/// they are new rows, committed and wired as any live write, beside the
+/// rejected ones, whose record stands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_write_over_a_rejected_candidate_is_a_fresh_live_write(pool: PgPool) {
+    let w = world(&pool).await;
+    let target = w.claim("the fan stopped at dusk", false).await;
+    let source_text = "the fan log ends at dusk";
+    let rejected_claim = w.claim(source_text, true).await;
+    w.decide("claims", w.colleague, "reject", &[rejected_claim])
+        .await;
+
+    let (status, out) = w.live_claim(w.author, source_text).await;
+    assert_eq!(status, 200, "{out}");
+    let source = id(&out);
+    assert_ne!(source, rejected_claim);
+    assert_eq!(out["owner_group_id"], json!(w.team), "{out}");
+    assert_eq!(state(&pool, "claims", source).await.0, "committed");
+    believe(&pool, source).await;
+
+    let rejection = (
+        "rejected".to_string(),
+        Some("reviewed".to_string()),
+        Some(w.colleague),
+    );
+    // One link per relationship shape: directed, and stored once per pair.
+    for (relationship, dedup) in [
+        ("supports", false),
+        ("supports", true),
+        ("contradicts", true),
+    ] {
+        let twin = w
+            .claim(&format!("a twin for {relationship} {dedup}"), false)
+            .await;
+        let target = if dedup {
+            w.claim(&format!("a target for {relationship}"), false)
+                .await
+        } else {
+            target
+        };
+        let (status, out) = w
+            .post(
+                "/api/v1/candidates/edges",
+                w.author,
+                json!({"source_id": source, "target_id": target, "relationship": relationship}),
+            )
+            .await;
+        assert_eq!(status, 201, "{out}");
+        let staged = id(&out);
+        w.decide("edges", w.colleague, "reject", &[staged]).await;
+
+        let (status, out) = w
+            .live_link(w.colleague, source, target, relationship, dedup)
+            .await;
+        assert_eq!(status, 201, "{relationship} {dedup}: {out}");
+        let live = id(&out);
+        assert_ne!(live, staged);
+        assert_eq!(state(&pool, "edges", live).await.0, "committed");
+        assert_eq!(state(&pool, "edges", staged).await, rejection);
+        assert_eq!(out["owned_by_caller"], json!(true), "{out}");
+
+        // It moves its target as the same link does where nothing was staged.
+        let (status, out) = w
+            .live_link(w.colleague, source, twin, relationship, dedup)
+            .await;
+        assert_eq!(status, 201, "{out}");
+        let fresh = cache(&pool, twin).await;
+        assert!(
+            fresh.0.is_some(),
+            "PREMISE: {relationship} moves its target"
+        );
+        assert_eq!(cache(&pool, target).await, fresh, "{relationship} {dedup}");
+    }
+    assert_eq!(state(&pool, "claims", rejected_claim).await, rejection);
+}
+
+/// A live write of what is waiting commits nothing and names the candidate to
+/// a caller who can read it. One who cannot gets the answer it would get if
+/// nothing were waiting.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_write_over_a_waiting_candidate_is_refused_with_its_id(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = w.claim("the lamp was lit", false).await;
+    let b = w.claim("the room was bright", false).await;
+    let text = "the switch was on";
+    let claim = w.claim(text, true).await;
+    let edge = w.link(a, b, true).await;
+    let before = (count(&pool, "claims").await, count(&pool, "edges").await);
+
+    let mut answers = vec![(claim, w.live_claim(w.author, text).await)];
+    for dedup in [false, true] {
+        let answer = w.live_link(w.colleague, a, b, "supports", dedup).await;
+        answers.push((edge, answer));
+    }
+    for (candidate, (status, out)) in answers {
+        assert_eq!(status, 409, "{out}");
+        let said = out.to_string();
+        assert!(said.contains(&candidate.to_string()), "{said}");
+        assert!(said.contains("waiting for review"), "{said}");
+    }
+    assert_eq!(state(&pool, "claims", claim).await.0, "candidate");
+    assert_eq!(state(&pool, "edges", edge).await.0, "candidate");
+    assert_eq!(cache(&pool, b).await, (None, None, None));
+    assert_eq!(
+        before,
+        (count(&pool, "claims").await, count(&pool, "edges").await)
+    );
+
+    let mut heard = Vec::new();
+    for text in [text, "nothing like this is waiting"] {
+        let body = json!({"content": text, "agent_id": w.outsider});
+        let (status, out) = w.post("/api/v1/claims", w.outsider, body).await;
+        assert!(!out.to_string().contains(&claim.to_string()), "{out}");
+        assert_eq!(state(&pool, "claims", id(&out)).await.0, "committed");
+        heard.push(status);
+    }
+    assert_eq!(heard, [200, 200]);
+}

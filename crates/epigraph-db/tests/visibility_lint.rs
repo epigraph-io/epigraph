@@ -3254,6 +3254,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "create_signed_legacy_conn",
+        "WRITE. The one body of create_signed_reporting_conn and create_signed_converging_conn, which differ only in what a dedup hit on a candidate waiting for review does (backlog d24e7189). Same argument as create_signed_reporting_conn.",
+    ),
+    (
+        "claim.rs",
+        "create_signed_converging_conn",
+        "WRITE. create_signed_reporting_conn for the document walk, which points at a claim waiting for review instead of refusing (backlog d24e7189): the same probes and INSERT, authorised by claims_tenancy's WITH CHECK on the caller's stamped connection.",
+    ),
+    (
+        "claim.rs",
+        "refuse_waiting_claim",
+        "WRITE-PATH READ. Whether the row a dedup probe just returned to this caller is a candidate waiting for review (backlog d24e7189): one boolean by the id the caller already holds. The probe that found the id is the filtered or exempt read; this adds no row to it.",
+    ),
+    (
+        "claim.rs",
         "set_properties_conn",
         "WRITE. `UPDATE claims SET properties` by primary key on a claim the same transaction \
          just created — the ingest walk's hierarchy metadata. Authorised by claims_tenancy's \
@@ -3674,6 +3689,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          at INSERT by the caller's key (backlog dae795f8): the same any-state dedup and bare \
          ON CONFLICT DO NOTHING, on the caller's connection; authorised by edges_tenancy's \
          WITH CHECK. It reads no row back to a caller.",
+    ),
+    (
+        "edge.rs",
+        "refuse_waiting_link",
+        "WRITE-PATH READ. The dedup probe's second question, asked when an INSERT was suppressed or is about to repeat a link: is the row in the way a candidate waiting for review (backlog d24e7189)? It runs on the caller's stamped connection, whose row security decides which rows it sees, and answers a refusal naming only such a row.",
+    ),
+    (
+        "edge.rs",
+        "refuse_waiting_claim_link_conn",
+        "WRITE-PATH READ. refuse_waiting_link for `POST /api/v1/edges` without `if_not_exists`, ahead of its INSERT on the same stamped transaction (backlog d24e7189). Same argument.",
     ),
     (
         "edge.rs",
@@ -6885,6 +6910,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "challenge.rs",
         "withdraw_as_challenger",
         &["sqlx::query(SELECT).execute"],
+    ),
+    // write: the viewer's spliced probe found the row; `refuse_waiting_claim` asks one boolean
+    // about that id, and refuses the write when it is a candidate waiting for review.
+    (
+        "claim.rs",
+        "find_by_content_hash_and_agent",
+        &["Self::refuse_waiting_claim"],
+    ),
+    (
+        "claim.rs",
+        "find_current_by_content_hash_and_owner",
+        &["Self::refuse_waiting_claim"],
     ),
     // write: the advisory lock on (content hash, agent) and the strict insert; the existing-row
     // probe takes the viewer.

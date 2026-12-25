@@ -823,6 +823,7 @@ impl PaperRepository {
                 AND e.source_type = 'paper' \
                 AND e.target_type = 'claim' \
                 AND e.relationship = 'asserts' \
+                AND c.candidate_state IS DISTINCT FROM 'rejected' \
                 AND {in_force} \
                 AND {marked}",
             in_force = crate::repos::edge::EDGE_IN_FORCE,
@@ -855,6 +856,8 @@ impl PaperRepository {
     /// PUBLIC rows (a public ingest's claims are owned by its author's group
     /// too, and a later non-public ingest must not fold into them). Oldest
     /// first, so a hash two rows share resolves to the same row every time.
+    /// A row waiting for review (migration 417) comes after every committed
+    /// one, and a rejected one is left out.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -875,7 +878,8 @@ impl PaperRepository {
               WHERE c.owner_group_id = $1 \
                 AND c.visibility::text <> 'public' \
                 AND (c.id = ANY($2) OR c.content_hash = ANY($3)) \
-              ORDER BY c.created_at, c.id",
+                AND c.candidate_state <> 'rejected' \
+              ORDER BY (c.candidate_state <> 'committed'), c.created_at, c.id",
         )
         .bind(owner_group_id)
         .bind(ids)
@@ -933,6 +937,7 @@ impl PaperRepository {
                   WHERE e.source_type = 'paper' \
                     AND e.target_type = 'claim' \
                     AND e.relationship = 'asserts' \
+                    AND c.candidate_state <> 'rejected' \
                     AND {in_force} \
                     AND {marked} \
              ) \

@@ -798,7 +798,8 @@ pub struct StageCandidateClaimResponse {
 ///
 /// # Errors
 /// As [`create_claim`]; 409 when the author already has a claim with this
-/// text, in any candidate state, with nothing written.
+/// text or it is already waiting for review, with nothing written. A claim that
+/// was rejected may be staged again.
 #[cfg(feature = "db")]
 pub async fn stage_candidate_claim(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,

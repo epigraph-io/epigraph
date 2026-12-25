@@ -155,13 +155,23 @@ impl World {
     }
 
     async fn link(&self, source: Uuid, target: Uuid, staged: bool) -> Result<Value, McpError> {
+        self.link_by(self.author, source, target, staged).await
+    }
+
+    async fn link_by(
+        &self,
+        agent: Uuid,
+        source: Uuid,
+        target: Uuid,
+        staged: bool,
+    ) -> Result<Value, McpError> {
         let params = LinkEpistemicParams {
             source_claim_id: source.to_string(),
             target_claim_id: target.to_string(),
             relationship: "supports".into(),
             properties: None,
         };
-        let (viewer, auth) = (self.viewer(self.author).await, token(self.author));
+        let (viewer, auth) = (self.viewer(agent).await, token(agent));
         if staged {
             candidates::stage_candidate_edge(&self.server, &viewer, params, Some(&auth)).await
         } else {
@@ -324,4 +334,128 @@ async fn a_rejection_needs_a_reason(pool: PgPool) {
     let out = w.decide(false, w.author, "reject", &[claim]).await;
     assert_eq!(out["decided"], json!([claim]));
     assert!(w.queue(w.author).await.is_empty());
+}
+
+/// Who owns and signed a row, and the review decision on it.
+type Record = (
+    Option<Uuid>,
+    Option<Uuid>,
+    bool,
+    String,
+    Option<Uuid>,
+    Option<String>,
+);
+
+async fn record(w: &World, table: &str, id: Uuid) -> Record {
+    sqlx::query_as(&format!(
+        "SELECT owner_group_id, signer_id, signature IS NOT NULL, candidate_state::text, \
+                candidate_decided_by, candidate_reason FROM {table} WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(&w.pool)
+    .await
+    .expect("read the record")
+}
+
+/// Over a rejected claim and link the live tools write what they write where
+/// nothing was staged: owner, signature, belief. The rejections stand.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_write_over_a_rejected_candidate_is_a_fresh_live_write(pool: PgPool) {
+    let w = world(pool).await;
+    let target = w.claim("the fan stopped at dusk", false).await;
+    let twin_target = w.claim("the twin fan stopped at dusk", false).await;
+
+    let old_claim = w.claim("the fan log ends at dusk", true).await;
+    w.decide(false, w.colleague, "reject", &[old_claim]).await;
+    let old_claim_record = record(&w, "claims", old_claim).await;
+    assert_eq!(old_claim_record.4, Some(w.colleague));
+
+    let source = w.claim("the fan log ends at dusk", false).await;
+    let twin_source = w.claim("the twin fan log ends at dusk", false).await;
+    assert_ne!(source, old_claim);
+    let fresh = record(&w, "claims", twin_source).await;
+    assert_eq!(fresh.0, Some(w.team));
+    assert_eq!(fresh.3, "committed");
+    assert_eq!(record(&w, "claims", source).await, fresh);
+    assert_eq!(w.cache(source).await, w.cache(twin_source).await);
+
+    let old_link = uuid(&w.link(source, target, true).await.expect("stage")["edge_id"]);
+    w.decide(true, w.colleague, "reject", &[old_link]).await;
+    let old_link_record = record(&w, "edges", old_link).await;
+    let link = w.link_by(w.colleague, source, target, false).await;
+    let link = uuid(&link.expect("the live link")["edge_id"]);
+    let twin = w
+        .link_by(w.colleague, twin_source, twin_target, false)
+        .await;
+    let twin = uuid(&twin.expect("the twin link")["edge_id"]);
+    assert_ne!(link, old_link);
+    let fresh = record(&w, "edges", twin).await;
+    assert!(fresh.2, "PREMISE: a live link is signed");
+    assert_eq!(record(&w, "edges", link).await, fresh);
+    assert_eq!(w.cache(target).await, w.cache(twin_target).await);
+
+    assert_eq!(record(&w, "claims", old_claim).await, old_claim_record);
+    assert_eq!(record(&w, "edges", old_link).await, old_link_record);
+}
+
+/// The live tools refuse what is waiting, naming the candidate, and write
+/// nothing, as the HTTP routes do.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_write_over_a_waiting_candidate_is_refused_with_its_id(pool: PgPool) {
+    let w = world(pool).await;
+    let a = w.claim("the lamp was lit", false).await;
+    let b = w.claim("the room was bright", false).await;
+    let claim = w.claim("the switch was on", true).await;
+    let edge = uuid(&w.link(a, b, true).await.expect("stage")["edge_id"]);
+    let before = (w.rows().await, w.cache(b).await);
+
+    for (candidate, answer) in [
+        (claim, w.submit("the switch was on", false).await),
+        (edge, w.link_by(w.colleague, a, b, false).await),
+    ] {
+        let refused = answer.expect_err("it is waiting");
+        assert!(
+            refused.message.contains(&candidate.to_string()),
+            "{refused:?}"
+        );
+        assert!(
+            refused.message.contains("waiting for review"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!((w.rows().await, w.cache(b).await), before);
+    assert_eq!(w.queue(w.author).await.len(), 2);
+
+    // The candidate still commits.
+    let out = w.decide(true, w.colleague, "commit", &[edge]).await;
+    assert_eq!(out["wired_edges"], json!([edge]));
+}
+
+/// What the database holds once per pair is not staged: waiting, it would
+/// stand in the way of a live write.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_held_once_per_pair_is_not_staged(pool: PgPool) {
+    let w = world(pool).await;
+    let a = w.claim("the tariff is ten", false).await;
+    let b = w.claim("the tariff is twelve", false).await;
+    let before = w.rows().await;
+    for (relationship, properties) in [
+        ("shifted_to", None),
+        (
+            "contradicts",
+            Some(json!({"source": "cross_source_matcher"})),
+        ),
+    ] {
+        let params = LinkEpistemicParams {
+            source_claim_id: a.to_string(),
+            target_claim_id: b.to_string(),
+            relationship: relationship.into(),
+            properties,
+        };
+        let (viewer, auth) = (w.viewer(w.author).await, token(w.author));
+        candidates::stage_candidate_edge(&w.server, &viewer, params, Some(&auth))
+            .await
+            .expect_err("not stageable");
+    }
+    assert_eq!(w.rows().await, before);
 }

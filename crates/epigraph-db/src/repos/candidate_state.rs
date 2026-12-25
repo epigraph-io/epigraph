@@ -186,9 +186,49 @@ impl CandidateStateRepository {
         Ok(q.fetch_one(&mut *conn).await?)
     }
 
+    /// Which of the claims `claim_ids` and edges `edge_ids` are candidates
+    /// waiting for review, among the rows this session can see: what an ingest
+    /// that converged on existing rows reports instead of a refusal.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the query fails.
+    pub async fn waiting_among(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        claim_ids: &[Uuid],
+        edge_ids: &[Uuid],
+    ) -> Result<Vec<(CandidateKind, Uuid)>, DbError> {
+        let sql = viewer.splice(
+            "SELECT 'claim'::text, c.id FROM claims c \
+              WHERE c.id = ANY($1) AND c.candidate_state = 'candidate' /* {VISIBILITY:c} */ \
+             UNION ALL \
+             SELECT 'edge', e.id FROM edges e \
+              WHERE e.id = ANY($2) AND e.candidate_state = 'candidate' \
+                /* {EDGE_VISIBILITY:e} */ \
+              ORDER BY 1, 2",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (String, Uuid)>(&sql)
+            .bind(claim_ids)
+            .bind(edge_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .filter_map(|(kind, id)| Some((CandidateKind::parse(&kind)?, id)))
+            .collect())
+    }
+
     /// Commit or reject the candidate edges among `ids` the viewer may write;
     /// returns the edges decided. An id that is not a candidate, or not
     /// writable by the viewer, is left as it is and not returned.
+    ///
+    /// A rejected edge is also closed (`valid_to`), as a retracted one is: it
+    /// leaves every in-force read and the in-force unique indexes, and its
+    /// row keeps who rejected it, when and why. Not when it has not started
+    /// yet (`valid_from` ahead), which `temporal_ordering` would refuse.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the update fails; a guard refusal
@@ -203,7 +243,11 @@ impl CandidateStateRepository {
     ) -> Result<Vec<DecidedEdge>, DbError> {
         let sql = viewer.splice_write(
             "UPDATE edges AS e \
-                SET candidate_state = $2::epigraph_candidate_state, candidate_reason = $3 \
+                SET candidate_state = $2::epigraph_candidate_state, candidate_reason = $3, \
+                    valid_to = CASE WHEN $2 = 'rejected' \
+                                     AND (e.valid_from IS NULL OR e.valid_from < now()) \
+                                    THEN LEAST(COALESCE(e.valid_to, now()), now()) \
+                                    ELSE e.valid_to END \
               WHERE e.id = ANY($1) AND e.candidate_state = 'candidate' /* {WRITABLE:e} */ \
           RETURNING e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
                     e.relationship, \

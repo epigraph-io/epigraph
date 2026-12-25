@@ -845,9 +845,10 @@ pub struct StageCandidateEdgeResponse {
 /// it (`POST /api/v1/candidates/edges/decide`).
 ///
 /// # Errors
-/// As [`create_edge`]; 400 for a relationship that is not stageable; 409 when
-/// the link already exists, in any candidate state. Nothing is written on an
-/// error.
+/// As [`create_edge`]; 400 for a link that is not stageable
+/// (`epigraph_engine::candidate_review::stage_refusal`); 409 when the link
+/// already exists or is already waiting for review. A link that was rejected
+/// may be staged again. Nothing is written on an error.
 #[cfg(feature = "db")]
 pub async fn stage_candidate_edge(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -855,16 +856,13 @@ pub async fn stage_candidate_edge(
     crate::middleware::bearer::RequireScopeEdgesWrite(auth): crate::middleware::bearer::RequireScopeEdgesWrite,
     Json(body): Json<StageCandidateEdgeRequest>,
 ) -> Result<(StatusCode, Json<StageCandidateEdgeResponse>), ApiError> {
-    use epigraph_engine::candidate_review::STAGEABLE_RELATIONSHIPS;
     let canonical = epigraph_core::edge::relationships::canonical_relationship(&body.relationship);
-    if !STAGEABLE_RELATIONSHIPS.contains(&canonical) {
+    if let Some(reason) =
+        epigraph_engine::candidate_review::stage_refusal(canonical, body.properties.as_ref())
+    {
         return Err(ApiError::ValidationError {
             field: "relationship".to_string(),
-            reason: format!(
-                "'{}' cannot be staged for review; use one of: {}",
-                body.relationship,
-                STAGEABLE_RELATIONSHIPS.join(", ")
-            ),
+            reason,
         });
     }
     crate::middleware::provenance::record_write_call(
@@ -897,6 +895,9 @@ pub async fn stage_candidate_edge(
 }
 
 /// The body of [`create_edge`], whose caller has checked the scope.
+///
+/// A live write of a link that is waiting for review is refused (409) with the
+/// candidate's id, when the caller can see it; a rejected one does not stop it.
 ///
 /// `staged` stores the edge as a candidate: it is refused (409) if the link
 /// already exists, and nothing is wired for it. The request must dedup
@@ -1231,6 +1232,17 @@ async fn create_edge_core(
         .await
         .map_err(refused)?
     } else {
+        // This arm repeats a committed link by contract, but a link waiting
+        // for review is refused here as in the deduplicating arms.
+        if request.source_type == "claim" && request.target_type == "claim" {
+            EdgeRepository::refuse_waiting_claim_link_conn(
+                &mut tx,
+                request.source_id,
+                request.target_id,
+                &request.relationship,
+            )
+            .await?;
+        }
         let id = EdgeRepository::create_signed_conn(
             &mut tx,
             state.edge_signing_key(),

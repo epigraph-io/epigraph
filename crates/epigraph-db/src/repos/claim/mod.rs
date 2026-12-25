@@ -908,6 +908,16 @@ pub struct RagContextHit {
     pub hybrid_score: f64,
 }
 
+/// What a content-hash create does when the claim it finds is a candidate
+/// waiting for review (migration 417).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnWaiting {
+    /// Answer [`DbError::waiting_candidate`]; nothing is written.
+    Refuse,
+    /// Return the waiting row as the existing one.
+    Converge,
+}
+
 /// Result row for [`ClaimRepository::nearest_by_embedding`].
 ///
 /// `distance` is raw pgvector cosine distance (`<=>`), in `[0, 2]`, 0 =
@@ -2847,12 +2857,41 @@ impl ClaimRepository {
     /// author or trace.
     ///
     /// # Errors
-    /// As [`Self::create`].
+    /// As [`Self::create`]; `DbError::Refused` (state,
+    /// [`DbError::waiting_candidate_id`]) when the claim is staged and waiting
+    /// for review.
     pub async fn create_signed_reporting_conn(
         conn: &mut sqlx::PgConnection,
         claim: &Claim,
         decl: TenancyDecl,
         signer_id: Option<Uuid>,
+    ) -> Result<(Claim, bool), DbError> {
+        Self::create_signed_legacy_conn(conn, claim, decl, signer_id, OnWaiting::Refuse).await
+    }
+
+    /// [`Self::create_signed_reporting_conn`] for the document walk: a claim
+    /// that is waiting for review is returned as an existing row (`false`),
+    /// still a candidate, so one atom never fails a document. The caller
+    /// reports it (`CandidateStateRepository::waiting_among`) and stores no
+    /// belief for it.
+    ///
+    /// # Errors
+    /// As [`Self::create`].
+    pub async fn create_signed_converging_conn(
+        conn: &mut sqlx::PgConnection,
+        claim: &Claim,
+        decl: TenancyDecl,
+        signer_id: Option<Uuid>,
+    ) -> Result<(Claim, bool), DbError> {
+        Self::create_signed_legacy_conn(conn, claim, decl, signer_id, OnWaiting::Converge).await
+    }
+
+    async fn create_signed_legacy_conn(
+        conn: &mut sqlx::PgConnection,
+        claim: &Claim,
+        decl: TenancyDecl,
+        signer_id: Option<Uuid>,
+        waiting: OnWaiting,
     ) -> Result<(Claim, bool), DbError> {
         use sqlx::Acquire;
 
@@ -2865,7 +2904,8 @@ impl ClaimRepository {
         // This find decides nothing on a miss; the one under the lock does.
         let content_hash = ContentHasher::hash(claim.content.as_bytes());
         if let Some(existing) =
-            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice()).await?
+            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice(), waiting)
+                .await?
         {
             return Ok((existing, false));
         }
@@ -2880,7 +2920,7 @@ impl ClaimRepository {
             .begin()
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
-        match Self::create_conn_serialized(&mut scope, claim, decl, signer_id).await {
+        match Self::create_conn_serialized(&mut scope, claim, decl, signer_id, waiting).await {
             Ok(out) => {
                 scope
                     .commit()
@@ -2902,21 +2942,47 @@ impl ClaimRepository {
     /// with this `content_hash`, by any agent. Run twice by a create that
     /// misses: unlocked first (a hit returns without taking the dedup lock),
     /// then again under the lock, where its answer decides the insert.
+    ///
+    /// A rejected candidate (migration 417) is not a match; a committed row is
+    /// preferred over a waiting one, which is answered as `waiting` says.
     async fn find_by_content_hash_legacy_conn(
         conn: &mut sqlx::PgConnection,
         content_hash: &[u8],
+        waiting: OnWaiting,
     ) -> Result<Option<Claim>, DbError> {
         let existing = sqlx::query_as::<_, ClaimRow>(concat!(
             "-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.\n",
             "SELECT ",
             claim_row_columns!("claims"),
-            " FROM claims WHERE content_hash = $1 LIMIT 1"
+            " FROM claims WHERE content_hash = $1 AND candidate_state <> 'rejected' \
+              ORDER BY (candidate_state <> 'committed') LIMIT 1"
         ))
         .bind(content_hash)
         .fetch_optional(&mut *conn)
         .await?;
 
-        existing.map(ClaimRow::into_claim).transpose()
+        let existing = existing.map(ClaimRow::into_claim).transpose()?;
+        if let (OnWaiting::Refuse, Some(claim)) = (waiting, &existing) {
+            Self::refuse_waiting_claim(conn, claim.id.into()).await?;
+        }
+        Ok(existing)
+    }
+
+    /// Refuse a live write that found `id` when that claim is a candidate
+    /// waiting for review.
+    async fn refuse_waiting_claim(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<(), DbError> {
+        let waiting: bool = sqlx::query_scalar(
+            "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path, about a row the caller's \
+             session just read.\n\
+             SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND candidate_state = 'candidate')",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if waiting {
+            return Err(DbError::waiting_candidate("claim", id));
+        }
+        Ok(())
     }
 
     /// The miss path of [`Self::create_conn`], run inside its serialization
@@ -2927,6 +2993,7 @@ impl ClaimRepository {
         claim: &Claim,
         decl: TenancyDecl,
         signer_id: Option<Uuid>,
+        waiting: OnWaiting,
     ) -> Result<(Claim, bool), DbError> {
         let id: Uuid = claim.id.into();
         let agent_id: Uuid = claim.agent_id.into();
@@ -2952,7 +3019,8 @@ impl ClaimRepository {
         // `create_conn`'s unlocked probe missed. If a claim with this content
         // now exists, return it instead of inserting a duplicate.
         if let Some(existing) =
-            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice()).await?
+            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice(), waiting)
+                .await?
         {
             return Ok((existing, false));
         }
@@ -5268,6 +5336,9 @@ impl ClaimRepository {
     /// Takes a connection rather than an executor because the settings need
     /// a transaction (a savepoint on a caller's own transaction).
     ///
+    /// Committed claims only (migration 417): a live write is never answered
+    /// with a paraphrase that is waiting for review or was rejected.
+    ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.
     #[instrument(skip(conn, viewer, query_embedding_pgvector))]
@@ -5284,6 +5355,7 @@ impl ClaimRepository {
             FROM claims
             WHERE embedding IS NOT NULL
               AND is_current
+              AND candidate_state = 'committed'
               /* {VISIBILITY:claims} */
             ORDER BY embedding <=> $1::vector
             LIMIT $2
@@ -7222,8 +7294,14 @@ impl ClaimRepository {
     /// Takes `&mut PgConnection` so the caller can compose the lookup with
     /// edge creation in the same transaction.
     ///
+    /// This is the probe of a live write, so candidates (migration 417) answer
+    /// as one: a rejected row is not a match, and a row waiting for review is
+    /// a refusal unless a committed one exists too.
+    ///
     /// # Errors
-    /// Returns `DbError::QueryFailed` if the database query fails.
+    /// Returns `DbError::QueryFailed` if the database query fails;
+    /// `DbError::Refused` (state, [`DbError::waiting_candidate_id`]) when the
+    /// only match is waiting for review.
     pub async fn find_by_content_hash_and_agent(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
@@ -7237,7 +7315,9 @@ impl ClaimRepository {
                 r#"
                FROM claims
                WHERE content_hash = $1 AND agent_id = $2
+                 AND candidate_state <> 'rejected'
                  /* {VISIBILITY:claims} */
+               ORDER BY (candidate_state <> 'committed')
                LIMIT 1"#
             ),
             3,
@@ -7250,7 +7330,11 @@ impl ClaimRepository {
         }
         let row = q.fetch_optional(&mut *conn).await?;
 
-        row.map(ClaimRow::into_claim).transpose()
+        let found = row.map(ClaimRow::into_claim).transpose()?;
+        if let Some(claim) = &found {
+            Self::refuse_waiting_claim(conn, claim.id.into()).await?;
+        }
+        Ok(found)
     }
 
     /// The id of a CURRENT claim with this `content_hash` owned by
@@ -7260,10 +7344,11 @@ impl ClaimRepository {
     /// The dedup probe of a write whose unit is the owning team, not the
     /// author (`POST /api/v1/skills/share`). A caller that inserts on a miss
     /// first takes [`Self::lock_content_hash_agents`] for `(hash, owner_group)`
-    /// and `(hash, author)`.
+    /// and `(hash, author)`. Candidates answer as in
+    /// [`Self::find_by_content_hash_and_agent`].
     ///
     /// # Errors
-    /// Returns `DbError::QueryFailed` if the database query fails.
+    /// As [`Self::find_by_content_hash_and_agent`].
     pub async fn find_current_by_content_hash_and_owner(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
@@ -7273,9 +7358,9 @@ impl ClaimRepository {
         let sql = viewer.splice(
             "SELECT c.id FROM claims c \
               WHERE c.content_hash = $1 AND c.owner_group_id = $2 \
-                AND COALESCE(c.is_current, true) \
+                AND COALESCE(c.is_current, true) AND c.candidate_state <> 'rejected' \
                 /* {VISIBILITY:c} */ \
-              ORDER BY c.created_at, c.id LIMIT 1",
+              ORDER BY (c.candidate_state <> 'committed'), c.created_at, c.id LIMIT 1",
             3,
         );
         let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
@@ -7284,7 +7369,11 @@ impl ClaimRepository {
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_optional(&mut *conn).await?)
+        let found = q.fetch_optional(&mut *conn).await?;
+        if let Some(id) = found {
+            Self::refuse_waiting_claim(conn, id).await?;
+        }
+        Ok(found)
     }
 
     /// Serialize every find-then-insert of one `(content_hash, agent_id)` for
@@ -7478,7 +7567,8 @@ impl ClaimRepository {
               FROM (SELECT DISTINCT hashtext(encode(p.h, 'hex') || p.a::text) AS key
                       FROM unnest($1::bytea[], $2::uuid[]) AS p(h, a)
                      WHERE NOT ($3 AND EXISTS (SELECT 1 FROM claims c
-                                                WHERE c.content_hash = p.h))) k
+                                                WHERE c.content_hash = p.h
+                                                  AND c.candidate_state <> 'rejected'))) k
              ORDER BY k.key"#,
         )
         .bind(&hashes)
@@ -10844,19 +10934,24 @@ impl ClaimRepository {
         // An identical merged claim by this agent is returned rather than
         // inserted again (novelty-gate style), so a retried merge is idempotent
         // instead of minting a second row. Runs under the pair lock taken above,
-        // so a concurrent merge's committed row is visible here.
-        if let Some(existing) = sqlx::query!(
+        // so a concurrent merge's committed row is visible here. Candidates
+        // answer as in `find_by_content_hash_and_agent`: a rejected row is no
+        // match, one waiting for review refuses the merge.
+        let existing: Option<Uuid> = sqlx::query_scalar(
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
-             SELECT id FROM claims WHERE content_hash = $1 AND agent_id = $2"#,
-            content_hash.as_slice(),
-            acting_agent_id,
+             SELECT id FROM claims WHERE content_hash = $1 AND agent_id = $2
+                AND candidate_state <> 'rejected'
+              ORDER BY (candidate_state <> 'committed') LIMIT 1"#,
         )
+        .bind(content_hash.as_slice())
+        .bind(acting_agent_id)
         .fetch_optional(&mut *tx)
-        .await?
-        {
+        .await?;
+        if let Some(merged_id) = existing {
+            Self::refuse_waiting_claim(&mut tx, merged_id).await?;
             tx.rollback().await?;
             return Ok(ConsolidateResult {
-                merged_id: existing.id,
+                merged_id,
                 superseded: vec![],
                 edges_migrated: 0,
                 edges_deduped: 0,
