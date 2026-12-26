@@ -4145,9 +4145,10 @@ async fn a_share_waits_for_a_neighbour_before_it_holds_a_later_claim(pool: PgPoo
 }
 
 /// An act on a claim, and the marking of a duplicate that supports or refutes
-/// it, at the same time: both take the claim, then the edge, so the second
-/// waits and neither is refused. (The third connection holds the claim's
-/// evidence, which stops the act after it has its first locks.)
+/// it, at the same time. The mark waits for a lock held by the act. A share
+/// that encounters the mark's lock on a newly reachable claim can ask for a
+/// retry. Both operations must finish and the BBA must follow the moved edge.
+/// The third connection holds the claim's evidence to stop the act mid-flight.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_act_and_a_mark_that_meet_on_a_claim_both_finish(
     pool_opts: sqlx::postgres::PgPoolOptions,
@@ -4199,6 +4200,7 @@ async fn an_act_and_a_mark_that_meet_on_a_claim_both_finish(
         }
         wire_refutation(&pool, duplicate, eve, target).await;
 
+        let before = tenancy(&pool, "claims", target).await;
         let mut held = pool.begin().await.expect("begin");
         let rows = sqlx::query("SELECT 1 FROM evidence WHERE claim_id = $1 FOR UPDATE")
             .bind(target)
@@ -4215,7 +4217,6 @@ async fn an_act_and_a_mark_that_meet_on_a_claim_both_finish(
                 } else {
                     publicize(&pool, &s, eve, &[target]).await
                 }
-                .map_err(|e| e.message.to_string())
             })
         };
         until_waiting(&pool, 1, &act).await;
@@ -4234,14 +4235,30 @@ async fn an_act_and_a_mark_that_meet_on_a_claim_both_finish(
         };
         until_waiting(&pool, 2, &mark).await;
         held.commit().await.expect("release");
-        act.await
-            .expect("the act's task")
-            .unwrap_or_else(|e| panic!("into_team={into_team}: the act: {e}"));
+        let acted = act.await.expect("the act's task");
         let marked = mark.await.expect("the mark's task").expect("the mark");
         assert!(
             marked.errors.is_empty(),
             "into_team={into_team}: {marked:?}"
         );
+        if let Err(err) = acted {
+            assert!(into_team, "publicize failed: {err:?}");
+            assert_eq!(
+                err.message,
+                epigraph_core::lock_conflict::SHARE_LATE_CLAIM_RETRY,
+                "{err:?}"
+            );
+            let data = err.data.expect("structured retry details");
+            assert_eq!(data["code"], "lock_conflict");
+            assert_eq!(data["retryable"], true);
+            assert_eq!(tenancy(&pool, "claims", target).await, before);
+            share(&pool, &s, eve, &[target], t)
+                .await
+                .expect("share succeeds after the mark finishes");
+        }
+        if into_team {
+            assert_eq!(tenancy(&pool, "claims", target).await, ("group".into(), t));
+        }
         let edges: Vec<Uuid> = sqlx::query_scalar(
             "SELECT e.source_id FROM mass_functions m JOIN edges e ON e.id = m.slot_id \
               WHERE m.claim_id = $1 AND m.slot_kind = 'edge'",
