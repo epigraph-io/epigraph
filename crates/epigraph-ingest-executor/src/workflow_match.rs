@@ -22,7 +22,7 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{DbError, WorkflowRepository};
 use uuid::Uuid;
 
-use crate::goal_tokens::same_distinguishing_tokens;
+use crate::goal_tokens::{GoalTokens, MAX_GOAL_BYTES};
 
 /// Cosine similarity at or above which a store treats a new goal as a
 /// rewording of an existing hierarchical workflow's goal (backlog 5e54282f).
@@ -37,8 +37,11 @@ use crate::goal_tokens::same_distinguishing_tokens;
 /// requires the two goals to carry the same distinguishing tokens.
 pub const STORE_WORKFLOW_MATCH_THRESHOLD: f64 = 0.90;
 
-/// Rows in the first page of candidates; each further page is ten times larger.
-const FIRST_PAGE: i64 = 10;
+/// How many candidates at or above the threshold are considered, nearest
+/// first. When all of them are ruled out the answer is no match, whatever
+/// lies beyond: that costs at most a second lineage, and an unbounded read
+/// would let a long series of near-identical goals slow every store down.
+pub const MAX_CANDIDATES: i64 = 1000;
 
 /// The new lineage a store or ingest is about to mint.
 #[derive(Debug, Clone, Copy)]
@@ -142,11 +145,16 @@ pub async fn lineage_name_taken_conn(
 /// held to it: the hit's, whose vector is the similar one, and the lineage
 /// head's, the plan the caller would be sent to.
 ///
+/// A goal longer than [`MAX_GOAL_BYTES`] is not compared: submitted, it
+/// matches nothing; stored, it is passed over. Either is logged.
+///
 /// # A ruled-out candidate hides nothing
 ///
-/// A series of dated plans can fill any fixed number of nearest rows, so a
-/// page that is full and still at or above the threshold at its end is
-/// followed by a larger one, until the candidates run out.
+/// A series of dated plans can fill a short page of nearest rows, so up to
+/// [`MAX_CANDIDATES`] rows at or above the threshold are considered. They are
+/// read exactly ([`WorkflowRepository::goal_match_candidates`]), never through
+/// the approximate vector index, which can leave out the very row that
+/// matches.
 ///
 /// # Heads, not generations
 ///
@@ -174,6 +182,14 @@ pub async fn matching_workflow_conn(
     declared: Option<TenancyDecl>,
     query: WorkflowGoalQuery<'_>,
 ) -> Result<Option<WorkflowGoalMatch>, DbError> {
+    let Some(tokens) = GoalTokens::of(query.goal) else {
+        tracing::warn!(
+            goal_bytes = query.goal.len(),
+            max = MAX_GOAL_BYTES,
+            "store_workflow: goal too long to compare; not matching"
+        );
+        return Ok(None);
+    };
     let target = match declared {
         Some(d) => d,
         None => match crate::owner::resolve_caller_owner(&mut *conn, caller, None).await {
@@ -196,82 +212,91 @@ pub async fn matching_workflow_conn(
     if lineage_name_taken_conn(&mut *conn, query.canonical_name).await? {
         return Ok(None);
     }
-    let qvec = epigraph_db::pgvector_literal(query.qvec);
+    let hits = WorkflowRepository::goal_match_candidates(
+        &mut *conn,
+        caller_viewer,
+        &epigraph_db::pgvector_literal(query.qvec),
+        0.3,
+        STORE_WORKFLOW_MATCH_THRESHOLD,
+        MAX_CANDIDATES,
+        // One more than is compared, so a longer goal still shows as longer.
+        MAX_GOAL_BYTES + 1,
+    )
+    .await?;
+    let candidates = hits.len();
 
-    let mut limit = FIRST_PAGE;
-    let mut rows_seen: HashSet<Uuid> = HashSet::new();
-    let mut lineages_seen: HashSet<String> = HashSet::new();
-    loop {
-        let hits = WorkflowRepository::search_hierarchical_by_embedding_scored(
-            &mut *conn,
-            caller_viewer,
-            &qvec,
-            0.3,
-            limit,
-            None,
-        )
-        .await?;
-        let more = i64::try_from(hits.len()).is_ok_and(|n| n >= limit)
-            && hits
-                .last()
-                .is_some_and(|h| h.similarity >= STORE_WORKFLOW_MATCH_THRESHOLD);
-
-        for hit in hits
-            .into_iter()
-            .filter(|h| h.similarity >= STORE_WORKFLOW_MATCH_THRESHOLD)
-        {
-            // Rules out this row only: another generation of the lineage may
-            // carry the tokens.
-            if !rows_seen.insert(hit.id) || !same_distinguishing_tokens(query.goal, &hit.goal) {
-                continue;
-            }
-            if !lineages_seen.insert(hit.canonical_name.clone()) {
-                continue;
-            }
-            if WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, &hit.canonical_name)
-                .await?
-            {
-                continue;
-            }
-            let Some(head_id) =
-                WorkflowRepository::head_by_canonical(&mut *conn, &hit.canonical_name).await?
-            else {
-                continue;
-            };
-            let Some(head) =
-                WorkflowRepository::row_as_viewer(&mut *conn, caller_viewer, head_id).await?
-            else {
-                continue;
-            };
-            // Live is `retired_at IS NULL` (backlog 99f6dd92); a retired head is
-            // never matched, whatever its belief. The 0.3 belief floor stays.
-            if head.retired_at.is_some() || head.truth_value < 0.3 {
-                continue;
-            }
-            if !same_distinguishing_tokens(query.goal, &head.goal) {
-                continue;
-            }
-            let Some((visibility, owner_group_id)) =
-                WorkflowRepository::tenancy_as_viewer(&mut *conn, caller_viewer, head_id).await?
-            else {
-                continue;
-            };
-            if visibility != target_visibility || owner_group_id != target_owner {
-                continue;
-            }
-            return Ok(Some(WorkflowGoalMatch {
-                id: head.id,
-                canonical_name: head.canonical_name,
-                generation: head.generation,
-                goal: head.goal,
-                similarity: hit.similarity,
-                visibility,
-                owner_group_id,
-            }));
-        }
-        if !more {
-            return Ok(None);
-        }
-        limit = limit.saturating_mul(10);
+    let too_long = hits
+        .iter()
+        .filter(|hit| hit.goal.len() > MAX_GOAL_BYTES)
+        .count();
+    if too_long > 0 {
+        tracing::warn!(
+            too_long,
+            max = MAX_GOAL_BYTES,
+            "store_workflow: stored goals too long to compare were passed over"
+        );
     }
+    let mut lineages_seen: HashSet<String> = HashSet::new();
+    for hit in hits {
+        // Rules out this row only: another generation of the lineage may
+        // carry the tokens.
+        if GoalTokens::of(&hit.goal).as_ref() != Some(&tokens) {
+            continue;
+        }
+        if !lineages_seen.insert(hit.canonical_name.clone()) {
+            continue;
+        }
+        if WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, &hit.canonical_name).await? {
+            continue;
+        }
+        let Some(head_id) =
+            WorkflowRepository::head_by_canonical(&mut *conn, &hit.canonical_name).await?
+        else {
+            continue;
+        };
+        let Some(head) =
+            WorkflowRepository::row_as_viewer(&mut *conn, caller_viewer, head_id).await?
+        else {
+            continue;
+        };
+        // Live is `retired_at IS NULL` (backlog 99f6dd92); a retired head is
+        // never matched, whatever its belief. The 0.3 belief floor stays.
+        if head.retired_at.is_some() || head.truth_value < 0.3 {
+            continue;
+        }
+        if GoalTokens::of(&head.goal).as_ref() != Some(&tokens) {
+            if head.goal.len() > MAX_GOAL_BYTES {
+                tracing::warn!(
+                    workflow_id = %head.id,
+                    max = MAX_GOAL_BYTES,
+                    "store_workflow: the lineage head's goal is too long to compare"
+                );
+            }
+            continue;
+        }
+        let Some((visibility, owner_group_id)) =
+            WorkflowRepository::tenancy_as_viewer(&mut *conn, caller_viewer, head_id).await?
+        else {
+            continue;
+        };
+        if visibility != target_visibility || owner_group_id != target_owner {
+            continue;
+        }
+        return Ok(Some(WorkflowGoalMatch {
+            id: head.id,
+            canonical_name: head.canonical_name,
+            generation: head.generation,
+            goal: head.goal,
+            similarity: hit.similarity,
+            visibility,
+            owner_group_id,
+        }));
+    }
+    if i64::try_from(candidates).is_ok_and(|n| n >= MAX_CANDIDATES) {
+        tracing::warn!(
+            candidates,
+            "store_workflow: every candidate read was ruled out; not matching"
+        );
+    }
+    Ok(None)
 }

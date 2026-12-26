@@ -7733,7 +7733,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // session: as `search_by_goal_embedding_since` (above): MCP `find_workflow`'s hierarchical
-    // leg and the store-time workflow match (backlog b00aa40e).
+    // leg (backlog b00aa40e).
     (
         "workflow.rs",
         "search_hierarchical_by_embedding_scored",
@@ -7743,6 +7743,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_exact_vector_scan",
             "begin_iterative_ivfflat",
         ],
+    ),
+    // session: `begin_bounded_scan` opens the transaction and sets its timeout; the one read
+    // after it is the viewer-spliced `sql`. The store-time goal match (backlog b8dfc935).
+    (
+        "workflow.rs",
+        "goal_match_candidates",
+        &["begin_bounded_scan"],
     ),
     // session: `begin_bounded_scan` opens the transaction and sets its timeout; the one read
     // after it is the viewer-spliced `sql`.
