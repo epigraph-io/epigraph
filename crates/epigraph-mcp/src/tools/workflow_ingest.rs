@@ -35,12 +35,17 @@ pub struct IngestWorkflowResponse {
     pub workflow_id: String,
     pub canonical_name: String,
     pub generation: i32,
-    /// The stored plan's step claims in plan order: entry `i` is the claim the
-    /// outcome tools resolve `step_index` `i` to, because both read
-    /// `WorkflowRepository::plan_step_claim_ids`. On a re-ingest these are the
-    /// EXISTING workflow's steps, not the submitted text's. The list ends
-    /// before the first step the caller cannot resolve. Absent with
-    /// `matched_existing`.
+    /// The stored plan's step claims: entry `i` is the claim the outcome tools
+    /// resolve `step_index` `i` to, because both read
+    /// `WorkflowRepository::plan_step_claim_ids`. Entry `i` need not be the
+    /// submitted step `i`: a re-ingest lists the EXISTING workflow's steps, and
+    /// an older generation's `step_follows` edges order the steps a new one
+    /// shares with it. The list can be shorter than the plan. It ends at the
+    /// first step whose position cannot be established: one the caller cannot
+    /// read, or one after a repeated step or operation text (a repeated claim
+    /// keeps one `executes` edge, which leaves a gap in the ordinals).
+    /// `get_workflow_plan`'s `chain_order` lists every step the caller can
+    /// read. Absent with `matched_existing`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_claim_ids: Option<Vec<uuid::Uuid>>,
     pub claims_ingested: usize,
