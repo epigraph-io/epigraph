@@ -28,7 +28,8 @@ pub struct TimelineEntry {
     pub entry_type: String,
     /// Human-readable one-liner describing the event
     pub summary: String,
-    /// Full event details (verbatim row fields as JSON)
+    /// The event's fields as JSON; a security event's `details` are what
+    /// `GET /api/v1/audit/security` answers
     pub details: serde_json::Value,
 }
 

@@ -1934,9 +1934,12 @@ enum Command {
     /// Compare each retired claim's typed record with the pointers and edges its
     /// act wrote (backlog de65d02f): one line per claim that differs, then the
     /// counts. Exit 3 when any does, 0 when none does. A claim retired with no
-    /// record is counted, not listed. Read-only; it repairs nothing.
+    /// record is counted, not listed. A record that says no provenance (written
+    /// before migration 489) and has no edge is a NO-EDGE line and its own
+    /// count, and does not set the exit code: a `type-retirements` of that time
+    /// typed claims from their pointers alone. Read-only; it repairs nothing.
     RetirementDrift {
-        /// The most claims to list. The counts always cover all.
+        /// The most claims to list, of each kind of line. The counts always cover all.
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
@@ -5864,6 +5867,9 @@ async fn main_inner() -> anyhow::Result<i32> {
             let report = retirement_drift::check(&mut conn).await?;
             for row in report.rows.iter().take(limit) {
                 println!("{row}");
+            }
+            for row in report.no_edge.iter().take(limit) {
+                println!("{}", row.no_edge_line());
             }
             println!("{report}");
             Ok(if report.rows.is_empty() { 0 } else { 3 })
