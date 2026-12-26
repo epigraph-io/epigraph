@@ -59,6 +59,11 @@ const DECLINES_BEFORE_CHECK: usize = 3;
 /// that has stopped working fails them all.
 const FAILURES_BEFORE_CONTROL: usize = 3;
 
+/// Runs in which the call about a pair failed on a model known to work, after
+/// which the pair is parked: it is not asked about again while the verifier and
+/// both texts are the same, and holds none of its claims back.
+pub const FAILED_RUNS_BEFORE_PARKING: i32 = 3;
+
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub run_id: Uuid,
@@ -115,8 +120,16 @@ pub struct RunReport {
     pub unanswered_pairs: Vec<(Uuid, Uuid)>,
     /// The pairs among those without a reply: their call failed, alone or in a
     /// run on a model that does not work, or the call about one of their claims
-    /// did. Nothing is recorded about them and their seeds stay due.
+    /// did. When the model is known to have worked after the failure, the run is
+    /// counted on the candidate (`MatchCandidateRepo::note_failed`). Their seeds
+    /// stay due, except beside `parked_pairs`.
     pub failed_pairs: Vec<(Uuid, Uuid)>,
+    /// The pairs among those that this run parked: it was the last of
+    /// [`FAILED_RUNS_BEFORE_PARKING`]. No verdict was given on them.
+    pub parked_pairs: Vec<(Uuid, Uuid)>,
+    /// Pairs of `skipped_no_verdict` not asked about because an earlier run
+    /// parked them.
+    pub parked_before: usize,
     /// The pairs among those that are settled: the model replied without a
     /// verdict, and it is known to have worked, by a later verdict of this run
     /// or by its answer to the control question. They are
@@ -126,6 +139,10 @@ pub struct RunReport {
     /// Pairs of `skipped_no_verdict` not asked about because an earlier run
     /// noted them.
     pub declined_before: usize,
+    /// Verdicts the model gave in this run, the stored ones not included.
+    pub verdicts_given: usize,
+    /// Whether a call about a pair or a claim of this run failed.
+    pub call_failed: bool,
     /// The claims with a verdict on some pair in this run, given or reused.
     pub claims_with_verdict: HashSet<Uuid>,
     /// Whether the control question was answered, when the run last asked it.
@@ -158,6 +175,33 @@ pub struct RunReport {
     pub probe_only_routed: usize,
 }
 
+impl RunReport {
+    /// Why somebody should look at this run although it ended normally, as
+    /// reported to them:
+    ///
+    /// - `model_stopped`: the control question was not answered.
+    /// - `no_new_verdict`: calls failed, and the model gave no verdict on any
+    ///   pair, although the control question or stored verdicts say it works.
+    /// - `pairs_parked`: `parked_pairs` is not empty.
+    ///
+    /// A pair whose call always fails is parked by the third run that counts it
+    /// and is not asked about after that, so it accounts for three such runs at
+    /// most.
+    pub fn attention(&self) -> Vec<&'static str> {
+        [
+            (self.control_answered == Some(false), "model_stopped"),
+            (
+                self.verdicts_given == 0 && self.call_failed,
+                "no_new_verdict",
+            ),
+            (!self.parked_pairs.is_empty(), "pairs_parked"),
+        ]
+        .into_iter()
+        .filter_map(|(holds, reason)| holds.then_some(reason))
+        .collect()
+    }
+}
+
 /// The model was asked about pairs of this run and gave a usable verdict on none
 /// of them. "No matches" would be the wrong reading, so the run is an error and
 /// its seeds stay due, whether it had one pair or many.
@@ -170,8 +214,8 @@ pub struct RunReport {
 /// question was answered, the pair is noted ([`RunReport::given_up_pairs`]), and
 /// the next run finishes its seeds without asking. If it was not, nothing is
 /// noted, and every run fails until the model works again. A pair whose call
-/// always fails is asked about by every run that takes its seed
-/// ([`RunReport::failed_pairs`]), and fails the runs that have nothing else.
+/// always fails can fail [`FAILED_RUNS_BEFORE_PARKING`] runs that have nothing
+/// else.
 #[derive(Debug)]
 pub struct NoUsableVerdict {
     pub report: Box<RunReport>,
@@ -368,9 +412,11 @@ pub async fn run_pipeline(
     // declined when it was asked the same.
     let mut verdicts_reused = 0usize;
     let mut declined_before = 0usize;
+    let mut parked_before = 0usize;
     if digests.iter().any(Option::is_some) {
         let stored = candidates.open_verdicts(&keys).await?;
         let declined = candidates.declined(&keys).await?;
+        let parked = candidates.failed(&keys).await?;
         let mut to_ask = Vec::new();
         for i in batches.iter().flatten().copied() {
             let digest = digests[i].as_deref();
@@ -384,11 +430,16 @@ pub async fn run_pipeline(
             } else if digest.is_some() && declined.get(&keys[i]).map(String::as_str) == digest {
                 standing.declined(keys[i]);
                 declined_before += 1;
+            } else if parked.get(&keys[i]).is_some_and(|noted| {
+                noted.runs >= FAILED_RUNS_BEFORE_PARKING && Some(noted.digest.as_str()) == digest
+            }) {
+                standing.failed(keys[i]);
+                parked_before += 1;
             } else {
                 to_ask.push(i);
             }
         }
-        if verdicts_reused + declined_before > 0 {
+        if verdicts_reused + declined_before + parked_before > 0 {
             let left: Vec<(Uuid, Uuid)> = to_ask.iter().map(|&i| mid_pairs[i]).collect();
             batches = inputs
                 .verifier
@@ -408,6 +459,8 @@ pub async fn run_pipeline(
     let mut settled_one = false;
     let mut given_up_pairs = Vec::new();
     let mut failed: Vec<usize> = Vec::new();
+    // How many of `failed` the model is known to have worked after.
+    let mut proven = 0usize;
     let mut failures_in_a_row = 0usize;
     // The parts of the batches whose call failed. They wait until every other
     // batch had its turn, because nothing says that they ever get a reply.
@@ -555,21 +608,31 @@ pub async fn run_pipeline(
             }
         }
         if works {
+            proven = failed.len();
             for i in unproven.drain(..) {
                 dispatch.give_up(&candidates, run_id, i).await?;
                 given_up_pairs.push(mid_pairs[i]);
             }
         }
     }
-    if !unproven.is_empty() && control_answered != Some(false) {
+    let to_prove = !unproven.is_empty() || failed[proven..].iter().any(|&i| digests[i].is_some());
+    if to_prove && control_answered != Some(false) {
         let control = inputs.verifier.ask_control().await?;
         model_calls += control.model_calls;
         control_answered = Some(control.answered);
         if control.answered {
+            proven = failed.len();
             for i in unproven.drain(..) {
                 dispatch.give_up(&candidates, run_id, i).await?;
                 given_up_pairs.push(mid_pairs[i]);
             }
+        }
+    }
+    // On a model that does not work, a failure says nothing about its pair.
+    let mut parked_pairs = Vec::new();
+    for &i in &failed[..proven] {
+        if dispatch.count_failure(&candidates, run_id, i).await? >= FAILED_RUNS_BEFORE_PARKING {
+            parked_pairs.push(mid_pairs[i]);
         }
     }
     skipped_no_verdict += failed.len();
@@ -612,7 +675,11 @@ pub async fn run_pipeline(
         unanswered_pairs,
         failed_pairs,
         given_up_pairs,
+        parked_pairs,
+        parked_before,
         declined_before,
+        verdicts_given: answered,
+        call_failed,
         claims_with_verdict: standing.with_verdict,
         control_answered,
         unasked_pairs,
@@ -658,7 +725,8 @@ struct Standing {
     /// Declined pairs per claim. A pair counts for both of its claims, so this
     /// is a reason to ask about a claim, and says nothing about it.
     declines: HashMap<Uuid, usize>,
-    /// Pairs per claim whose own call failed, counted the same way.
+    /// Pairs per claim whose own call failed, in this run or in the ones that
+    /// parked them, counted the same way.
     failures: HashMap<Uuid, usize>,
     /// The claims asked about on their own, with the answer.
     checked: HashMap<Uuid, ClaimCheck>,
@@ -751,6 +819,31 @@ impl Dispatch<'_> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Count this run on the pair's candidate as one in which its call failed.
+    /// The runs counted so far; 0 for a pair that takes no note.
+    async fn count_failure(
+        &self,
+        candidates: &MatchCandidateRepo,
+        run_id: Uuid,
+        i: usize,
+    ) -> anyhow::Result<i32> {
+        let Some(digest) = &self.digests[i] else {
+            return Ok(0);
+        };
+        let (a, b) = self.pairs[i];
+        let f = &self.features[i];
+        let runs = candidates
+            .note_failed(
+                (a.min(b), a.max(b)),
+                f.score,
+                serde_json::to_value(f)?,
+                run_id,
+                digest,
+            )
+            .await?;
+        Ok(runs.unwrap_or(0))
     }
 
     async fn act(&self, i: usize, verdict: Verdict, tally: &mut Tally) -> anyhow::Result<()> {

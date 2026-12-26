@@ -857,11 +857,12 @@ async fn a_claim_with_many_matches(pool: &PgPool, peers: usize) -> [Uuid; 2] {
     [seeds[0], seeds[1]]
 }
 
-/// Everything a sweep recorded: the candidate rows of `claim`, and of the rest.
+/// The candidates with a verdict: those of `claim`, and the rest.
 async fn recorded(pool: &PgPool, claim: Uuid) -> (i64, i64) {
     sqlx::query_as(
         "SELECT count(*) FILTER (WHERE $1 IN (claim_a, claim_b)), \
-                count(*) FILTER (WHERE $1 NOT IN (claim_a, claim_b)) FROM match_candidates",
+                count(*) FILTER (WHERE $1 NOT IN (claim_a, claim_b)) FROM match_candidates \
+         WHERE verifier_verdict IS NOT NULL",
     )
     .bind(claim)
     .fetch_one(pool)
@@ -869,9 +870,22 @@ async fn recorded(pool: &PgPool, claim: Uuid) -> (i64, i64) {
     .expect("count")
 }
 
+/// Forgets what the sweeps recorded, and makes `seeds` due again.
+async fn reset(pool: &PgPool, seeds: &[Uuid]) {
+    sqlx::query("DELETE FROM match_candidates")
+        .execute(pool)
+        .await
+        .expect("candidates");
+    sqlx::query("UPDATE claims SET last_match_scan_at = NULL WHERE id = ANY($1)")
+        .bind(seeds)
+        .execute(pool)
+        .await
+        .expect("stamps");
+}
+
 /// One pair whose call always fails, in a batch with others: they get their
 /// verdicts, in one run or in as many as a low cap takes. The pair is reported,
-/// nothing is recorded about it, and its seed stays due.
+/// gets no verdict, and its seed stays due until the pair is parked.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_pair_whose_call_fails_leaves_the_others_their_verdicts(pool: PgPool) {
     let [claim, ordinary] = a_claim_with_many_matches(&pool, 12).await;
@@ -883,13 +897,10 @@ async fn a_pair_whose_call_fails_leaves_the_others_their_verdicts(pool: PgPool) 
     .fetch_one(&pool)
     .await
     .expect("a match");
-    for (cap, most) in [(50, 1), (5, 12)] {
-        sqlx::query("DELETE FROM match_candidates")
-            .execute(&pool)
-            .await
-            .expect("reset");
+    let seeds = [claim, ordinary];
+    for (cap, most) in [(5, 12), (50, 1)] {
+        reset(&pool, &seeds).await;
         for _ in 0..most {
-            let seeds = [claim, ordinary];
             let (outcome, _) = sweep_without(&pool, &seeds, &[failing], true, cap).await;
             if let Err(e) = &outcome {
                 assert!(e.is::<NoUsableVerdict>(), "{e}");
@@ -899,8 +910,8 @@ async fn a_pair_whose_call_fails_leaves_the_others_their_verdicts(pool: PgPool) 
             }
         }
         assert_eq!(recorded(&pool, failing).await, (0, 12), "cap {cap}");
-        assert_eq!(due(&pool).await, vec![claim], "cap {cap}");
     }
+    assert_eq!(due(&pool).await, vec![claim]);
 
     let (outcome, asked) = sweep_without(&pool, &[claim], &[failing], true, 50).await;
     let report = outcome.expect("the model works, and stored verdicts were used");
@@ -926,6 +937,126 @@ async fn a_claim_whose_calls_fail_leaves_room_for_the_next(pool: PgPool) {
     assert!(report.model_calls <= 15, "{report:?} {asked:?}");
     assert_eq!(recorded(&pool, failing).await, (0, 1));
     assert_eq!(due(&pool).await, vec![failing]);
+}
+
+/// The parts of a batch whose call failed wait until every other batch had its
+/// turn, so a run that reaches its cap in between has asked about the claim
+/// behind them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_waiting_batch_goes_before_the_parts_of_a_failed_one(pool: PgPool) {
+    let [failing, ordinary] = a_claim_with_many_matches(&pool, 10).await;
+    let (outcome, asked) = sweep_without(&pool, &[failing, ordinary], &[failing], true, 5).await;
+    let report = outcome.expect("the ordinary claim has its verdict");
+    let sizes: Vec<usize> = asked.iter().map(Vec::len).collect();
+    assert_eq!(sizes[..2], [10, 1], "{sizes:?}");
+    assert_eq!(report.staged, 1, "{report:?}");
+    assert!(!report.unasked_pairs.is_empty(), "CALIBRATION: {report:?}");
+    assert_eq!(due(&pool).await, vec![failing]);
+}
+
+/// A claim along `axis`, from its own source: it matches the others along that
+/// axis and no other.
+async fn a_claim_along(pool: &PgPool, axis: usize, minutes_old: usize, stamped: bool) -> Uuid {
+    let agent = insert_agent(pool).await;
+    let id = insert_claim(
+        pool,
+        Claim {
+            paper_doi: &format!("10.1/{agent}"),
+            stamped,
+            age: &format!("{minutes_old} minutes"),
+            ..Claim::fresh(agent)
+        },
+    )
+    .await;
+    let mut v = vec!["0"; 1536];
+    v[axis] = "1";
+    sqlx::query("UPDATE claims SET embedding = $2::vector WHERE id = $1")
+        .bind(id)
+        .bind(format!("[{}]", v.join(",")))
+        .execute(pool)
+        .await
+        .expect("embedding");
+    id
+}
+
+/// More recent claims than one run takes, all matching one claim whose calls
+/// always fail, do not keep a newer claim from its turn: the timer's own
+/// selection reaches it, and every claim is finished in the end.
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_beside_a_failing_one_do_not_keep_the_others_waiting(pool: PgPool) {
+    let failing = a_claim_along(&pool, 0, 60, true).await;
+    for n in 0..30 {
+        a_claim_along(&pool, 0, 59 - n, false).await;
+    }
+    a_claim_along(&pool, 1, 60, true).await;
+    let good = a_claim_along(&pool, 1, 1, false).await;
+
+    let eligibility = served_config().eligibility;
+    let mut good_after = None;
+    let mut runs = 0;
+    while !due(&pool).await.is_empty() && runs < 12 {
+        runs += 1;
+        let seeds = select_recent_seeds(&pool, DAY, 25, &eligibility)
+            .await
+            .expect("select");
+        let (outcome, _) = sweep_without(&pool, &seeds, &[failing], true, 50).await;
+        if let Err(e) = outcome {
+            assert!(e.is::<NoUsableVerdict>(), "{e}");
+        }
+        if good_after.is_none() && !due(&pool).await.contains(&good) {
+            good_after = Some(runs);
+        }
+    }
+    assert!(good_after.is_some_and(|n| n <= 8), "{good_after:?}");
+    assert!(due(&pool).await.is_empty(), "still due after {runs} runs");
+}
+
+/// Sweeps the due claims until none is left, at most 40 times: the number of
+/// runs, and of those that do not exit 0.
+async fn sweep_until_done(pool: &PgPool, failing: Uuid, cap: usize) -> (usize, usize) {
+    let (mut runs, mut not_zero) = (0, 0);
+    loop {
+        let seeds = due(pool).await;
+        if seeds.is_empty() || runs == 40 {
+            return (runs, not_zero);
+        }
+        runs += 1;
+        let (outcome, _) = sweep_without(pool, &seeds, &[failing], true, cap).await;
+        let fine = outcome.is_ok_and(|report| report.attention().is_empty());
+        not_zero += usize::from(!fine);
+    }
+}
+
+/// From a cap of 20 up, the smallest that the timer's unit file allows, a pair
+/// or a claim whose calls always fail holds the claims behind it back for no more
+/// than four runs, and no more than three of them need attention. After that
+/// nothing is due and nothing more is reported.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failing_pair_needs_attention_three_times_at_most(pool: PgPool) {
+    // As many matches as `[matcher.fan_out] max_per_claim`.
+    for (axis, peers, the_claim_fails) in [(0, 1, false), (10, 32, false), (20, 32, true)] {
+        let mut seeds = Vec::new();
+        let mut failing = Uuid::nil();
+        for (n, peers) in [peers, 1, 1, 1].into_iter().enumerate() {
+            let seed = a_claim_along(&pool, axis + n, 50 - n, false).await;
+            for _ in 0..peers {
+                let peer = a_claim_along(&pool, axis + n, 60, true).await;
+                if n == 0 {
+                    failing = if the_claim_fails { seed } else { peer };
+                }
+            }
+            seeds.push(seed);
+        }
+        for cap in [20, 50] {
+            reset(&pool, &seeds).await;
+            let (runs, not_zero) = sweep_until_done(&pool, failing, cap).await;
+            let case = format!("{peers} matches, {the_claim_fails}, cap {cap}");
+            // A verdict on another of its pairs finishes a seed one run sooner.
+            let most = if peers > 1 && !the_claim_fails { 3 } else { 4 };
+            assert!(runs <= most, "{case}: {runs} runs");
+            assert!((1..=3).contains(&not_zero), "{case}: {not_zero} of {runs}");
+        }
+    }
 }
 
 /// A claim the model always declines costs a run a few calls, however many

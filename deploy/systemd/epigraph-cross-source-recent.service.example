@@ -52,12 +52,17 @@ EnvironmentFile=/etc/epigraph/cross-source.env
 Environment=RUST_LOG=info
 # --max-model-calls bounds the paid verifier calls of one run. A run that
 # reaches it exits 0, reports model_call_cap_reached, and leaves the claims it
-# did not finish due. A claim the model always declines takes about 10 calls,
-# however many candidates it has: keep the cap above 10, so that one run
-# finishes it and reaches the claims behind it.
+# did not finish due. Keep the cap at 20 or more: that is the smallest at which a
+# claim whose calls always fail, measured with 32 matches (the matcher's fan-out)
+# ahead of three others, is settled in the fewest runs, as under a cap of 50. It
+# needs four runs and two of them exit 3; at 12 it took up to 15 runs, most of
+# them not 0. A claim the model declines takes about 10 calls. Several such claims
+# in one run each take their share, so leave room above 20.
 ExecStart=/usr/local/bin/epigraph-sweep-lock /usr/local/bin/cross_source_sweep --recent --window 1d --limit 25 --max-model-calls 50 --calibration ${CALIBRATION_PATH} --apply
 # A run that fails (the verifier or the embedder is down, say) leaves its
-# claims unscanned, and the next run takes them again.
+# claims unscanned, and the next run takes them again. Exit 3 is a run that
+# ended normally and has something to report (docs/deploy.md, step 10). Do not
+# list it in SuccessExitStatus=, or OnFailure= does not start the alert for it.
 TimeoutStartSec=1h
 Nice=10
 NoNewPrivileges=yes
