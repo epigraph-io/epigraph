@@ -133,7 +133,10 @@ fn read_validation_response(json: &serde_json::Value, batch_size: usize) -> Pars
     // log, the parser's error included, which quotes it: it may hold text of the
     // claims.
     let mut discard = |position: usize, pair_index: Option<usize>, reason: DiscardReason| {
-        warnings.push(format!("entry {position} of the reply: {}", reason.as_str()));
+        warnings.push(format!(
+            "entry {position} of the reply: {}",
+            reason.as_str()
+        ));
         discards.push(DiscardedEntry { pair_index, reason });
     };
     for (position, item) in arr.iter().enumerate() {

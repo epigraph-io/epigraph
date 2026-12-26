@@ -170,7 +170,11 @@ impl AgentSession {
                     entity: "experiment",
                     id,
                 })?;
-        self.admit(subject(hypothesis, ("experiment", id)), owner, Access::Write)?;
+        self.admit(
+            subject(hypothesis, ("experiment", id)),
+            owner,
+            Access::Write,
+        )?;
         Ok(hypothesis)
     }
 
