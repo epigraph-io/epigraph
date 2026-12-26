@@ -1046,6 +1046,158 @@ async fn a_model_that_fails_part_way_ends_the_run(pool: PgPool) {
     assert_eq!(stored(&pool, &pairs).await, vec![0]);
 }
 
+/// A verdict between failed calls says that the model works: only calls that
+/// fail one after the other lead to the control question. It also says so of the
+/// failures before it, which are then counted without that question.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_verdict_starts_the_count_of_failed_calls_again(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 7).await;
+    let (yes, no) = (Answer::Same, Answer::CallFailed);
+    let script = [yes, no, no, yes, no, no, yes];
+    let (outcome, asked) =
+        run_on(&pool, &pairs, &script, usize::MAX, Some("v1"), false, false).await;
+    let report = outcome.expect("verdicts are a result");
+    assert_eq!(asked, vec![0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(report.control_answered, None, "{report:?}");
+    assert_eq!(failed_runs(&pool, &pairs).await, [0, 1, 1, 0, 1, 1, 0]);
+}
+
+/// The runs noted on each of `pairs` in which its call failed.
+async fn failed_runs(pool: &PgPool, pairs: &[(Uuid, Uuid)]) -> Vec<i32> {
+    let keys: Vec<_> = pairs.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
+    let noted = MatchCandidateRepo::new(pool.clone())
+        .failed(&keys)
+        .await
+        .expect("notes");
+    let runs = |key| noted.get(key).map_or(0, |note| note.runs);
+    keys.iter().map(runs).collect()
+}
+
+/// A pair whose call fails in three runs on a model that works is parked: it is
+/// not asked about again, has no verdict, and is still listed. Only a change of
+/// a text or of the verifier brings it back, and then it counts from the start.
+/// It accounts for three runs that need attention at most.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_whose_call_keeps_failing_is_parked(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 2).await;
+    let run = |script: &'static [Answer], id| run_as(&pool, &pairs, script, 9, Some(id), false);
+    let fails: &[Answer] = &[Answer::CallFailed];
+
+    let (outcome, asked) = run(&[Answer::Same, Answer::CallFailed], "v1").await;
+    let report = outcome.expect("one verdict is a result");
+    assert_eq!(asked, vec![0, 1]);
+    assert_eq!((report.verdicts_given, report.failed_pairs.len()), (1, 1));
+    assert!(report.attention().is_empty(), "{report:?}");
+    let expected: [(i32, &[&str]); 2] = [
+        (2, &["no_new_verdict"]),
+        (3, &["no_new_verdict", "pairs_parked"]),
+    ];
+    for (runs, attention) in expected {
+        let (outcome, asked) = run(fails, "v1").await;
+        let report = outcome.expect("a stored verdict, and the model works");
+        assert_eq!(asked, vec![1]);
+        assert_eq!(failed_runs(&pool, &pairs).await, [0, runs]);
+        assert_eq!(report.attention(), attention, "{report:?}");
+        let parked: &[_] = if runs == 3 { &report.failed_pairs } else { &[] };
+        assert_eq!(report.parked_pairs, parked, "{report:?}");
+    }
+
+    let (outcome, asked) = run(fails, "v1").await;
+    let report = outcome.expect("nothing is left to ask");
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(
+        (report.parked_before, report.skipped_no_verdict),
+        (1, 1),
+        "{report:?}"
+    );
+    assert_eq!((report.staged, report.verdicts_reused), (1, 1));
+    assert!(!report.claims_with_verdict.contains(&pairs[1].0));
+    assert!(report.unanswered_pairs.is_empty(), "{report:?}");
+    assert!(report.attention().is_empty(), "{report:?}");
+    assert_eq!(stored(&pool, &pairs).await, vec![0]);
+
+    let repo = MatchCandidateRepo::new(pool.clone());
+    let listed = repo.list_pending(10).await.expect("list");
+    let row = listed
+        .iter()
+        .find(|row| row.verifier_failed)
+        .expect("it is listed");
+    assert_eq!(index_of(&pairs, &(row.claim_a, row.claim_b)), 1);
+    assert_eq!(
+        (&row.verifier_verdict, row.verifier_declined),
+        (&None, false)
+    );
+    assert!(row.features["score"].is_number(), "{}", row.features);
+    assert!(row.features.get("failed_basis").is_none());
+
+    for end in [pairs[1].0, pairs[1].1] {
+        sqlx::query("UPDATE claims SET content = content || ' (reworded)' WHERE id = $1")
+            .bind(end)
+            .execute(&pool)
+            .await
+            .expect("reword");
+        let (outcome, asked) = run(fails, "v1").await;
+        outcome.expect("the model works");
+        assert_eq!(asked, vec![1]);
+        assert_eq!(failed_runs(&pool, &pairs).await, [0, 1]);
+    }
+    let (outcome, asked) = run(&[], "v2").await;
+    assert_eq!(outcome.expect("another verifier").staged, 2);
+    assert_eq!(asked, vec![0, 1]);
+    assert_eq!(failed_runs(&pool, &pairs).await, [0, 0], "the verdict");
+}
+
+/// While the control question is not answered, no failure is counted against its
+/// pair, however many runs there are.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_model_that_does_not_work_parks_no_pair(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 2).await;
+    let run = |script: &'static [Answer], control| {
+        run_on(&pool, &pairs, script, 9, Some("v1"), false, control)
+    };
+    let (outcome, _) = run(&[Answer::Same, Answer::CallFailed], false).await;
+    let report = outcome.expect("one verdict is a result");
+    assert_eq!(report.attention(), ["model_stopped"], "{report:?}");
+    for _ in 0..4 {
+        let (outcome, asked) = run(&[Answer::CallFailed], false).await;
+        let report = without_a_verdict(outcome);
+        assert_eq!(asked, vec![1], "it is still asked about");
+        assert_eq!(report.attention(), ["model_stopped", "no_new_verdict"]);
+    }
+    assert_eq!(failed_runs(&pool, &pairs).await, [0, 0]);
+}
+
+/// A candidate carries the last of the two notes only, a decided one neither,
+/// and a note about something else starts at one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failure_and_a_decline_replace_each_other(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 1).await;
+    let (a, b) = (pairs[0].0.min(pairs[0].1), pairs[0].0.max(pairs[0].1));
+    let repo = MatchCandidateRepo::new(pool.clone());
+    let failed = |digest: &'static str| {
+        repo.note_failed((a, b), 0.4, serde_json::json!({}), Uuid::nil(), digest)
+    };
+    let mut counted = Vec::new();
+    for digest in ["d", "d", "other", "d"] {
+        counted.push(failed(digest).await.expect("note"));
+    }
+    assert_eq!(counted, [Some(1), Some(2), Some(1), Some(1)]);
+    repo.note_declined((a, b), 0.4, serde_json::json!({}), Uuid::nil(), "d")
+        .await
+        .expect("note");
+    assert_eq!(noted(&pool, &pairs).await, vec![0]);
+    assert_eq!(failed_runs(&pool, &pairs).await, [0]);
+    assert_eq!(failed("d").await.expect("note"), Some(1));
+    assert!(noted(&pool, &pairs).await.is_empty());
+
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM match_candidates")
+        .fetch_one(&pool)
+        .await
+        .expect("candidate");
+    repo.set_status(id, "rejected", None).await.expect("decide");
+    assert_eq!(failed("d").await.expect("note"), None);
+}
+
 /// `n` seeds, each matched by one peer of its own, in the reverse of the order
 /// in which the blockers list their pairs.
 async fn seeds_with_a_peer_each(pool: &PgPool, n: usize) -> Vec<(Uuid, Uuid)> {
@@ -1287,6 +1439,7 @@ async fn a_run_with_a_verdict_settles_its_declined_pairs_only(pool: PgPool) {
     assert_eq!(report.unanswered_pairs.len(), 2, "{report:?}");
     assert_eq!(report.given_up_pairs.len(), 1, "{report:?}");
     assert_eq!(noted(&pool, &pairs).await, vec![0]);
+    assert_eq!(failed_runs(&pool, &pairs).await, [0, 0, 1]);
 }
 
 /// A verdict does not vouch for the pairs declined after it. The control

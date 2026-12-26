@@ -67,6 +67,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ("crates/epigraph-cli/src/k10_retro.rs", "const RESTORE_ROW_SQL", 2, "K10(3) sweep undo re-insert gate: refuse a taken id or upsert key, which a retracted row holds too, so it must be seen; no fold"),
     ("crates/epigraph-cli/src/operator/delete_frames.rs", "plan", 1, "the frame delete's purge list: selects exactly the RETRACTED rows on the frames (retracted_at IS NOT NULL), which migration 194 lets only the purge definer delete; no fold"),
     ("crates/epigraph-cli/src/operator/document_factors.rs", "document_edges", 1, "existence gate: belief edges of a document whose slot holds NO row; a retracted row still counts as present (exists_for_edge's rule), so a factor that was withdrawn is never stored again; no fold"),
+    ("crates/epigraph-cli/src/operator/document_factors.rs", "claim_rows", 1, "existence gate: whether an atom holds a row of its own; a retracted one counts as present, as in the document walk's atoms_missing_a_bba; no fold"),
     ("crates/epigraph-cli/src/operator/evidence_edges.rs", "const REVERSE_UNUSED", 1, "existence gate of the evidence-edge reversal: an edge keyed by ANY stored BBA, retracted or not, is kept in use and never deleted, so a retracted row must be seen; no fold"),
     ("crates/epigraph-cli/src/operator/frame_belief_profile.rs", "run", 1, "read-back of the frame-belief-profile write: the claims with ANY stored BBA on the frame, retracted or not, because that is the set migration 404's enqueue trigger queues and every one of them must carry this transaction's queue row; an extra claim only costs the drain a refold, which itself excludes retracted rows; no fold"),
     ("crates/epigraph-cli/src/operator/hide.rs", "print_surfaces", 1, "operator hide report: counts every stored row naming a hidden evidence row, retracted or not (the rows the hide leaves in place)"),
@@ -297,7 +298,7 @@ fn the_named_readers_are_scanned() {
         ),
         (
             "crates/epigraph-db/src/repos/mass_function.rs",
-            "resolve_cache_owner_frame",
+            "resolve_cache_owner_frames",
         ),
         (
             "crates/epigraph-db/src/repos/mass_function.rs",

@@ -31,8 +31,11 @@ use epigraph_auth::AuthContext;
 use epigraph_core::ClaimId;
 use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ClaimRepository, FrameRepository, MassFunctionRepository, MassFunctionRow};
+use epigraph_db::{
+    BbaSlot, ClaimRepository, FrameRepository, MassFunctionRepository, MassFunctionRow,
+};
 use epigraph_engine::derivation_scope::retain_for_viewer;
+use epigraph_engine::source_dependence::EDGE_FACTOR_METHOD;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -75,9 +78,14 @@ pub struct StoredBba {
     pub source_agent_id: Option<Uuid>,
     pub perspective_id: Option<Uuid>,
     /// What keys an edge, evidence, assessment or analysis BBA instead of a
-    /// perspective. A submission writes no slot, so a slotted row never holds
-    /// a submission's key.
+    /// perspective. A submission writes no slot, so a row shown with a slot
+    /// never holds a submission's key. A `dedup_moved` row is a submission a
+    /// dedup repair moved here, and it is shown on the key it was submitted
+    /// on, with no slot, as every fold reads it
+    /// ([`MassFunctionRow::slot`]).
     pub slot_kind: Option<String>,
+    /// The edge or evidence row the slot names, when that row is a source the
+    /// viewer filter checked for this BBA; `null` for every other slot.
     pub slot_id: Option<Uuid>,
     /// The masses as stored, after any discount the writer applied.
     pub masses: serde_json::Value,
@@ -89,6 +97,23 @@ pub struct StoredBba {
     pub created_at: DateTime<Utc>,
 }
 
+/// The stored `slot_kind` of a BBA a dedup repair moved onto its canonical
+/// claim (migration 372).
+const DEDUP_MOVED: &str = "dedup_moved";
+
+/// `row`'s slot id, when `retain_for_viewer` has checked the row it names: the
+/// edge of an edge-factor BBA, or the evidence the BBA cites. Any other kind,
+/// one added later included, has none here.
+fn checked_slot_id(row: &MassFunctionRow) -> Option<Uuid> {
+    match row.slot()? {
+        BbaSlot::Edge(id) if row.combination_method.as_deref() == Some(EDGE_FACTOR_METHOD) => {
+            Some(id)
+        }
+        BbaSlot::Evidence(id) if row.evidence_id == Some(id) => Some(id),
+        _ => None,
+    }
+}
+
 impl From<&MassFunctionRow> for StoredBba {
     fn from(row: &MassFunctionRow) -> Self {
         Self {
@@ -97,8 +122,8 @@ impl From<&MassFunctionRow> for StoredBba {
             frame_id: row.frame_id,
             source_agent_id: row.source_agent_id,
             perspective_id: row.perspective_id,
-            slot_kind: row.slot_kind.clone(),
-            slot_id: row.slot_id,
+            slot_kind: row.slot_kind.clone().filter(|kind| kind != DEDUP_MOVED),
+            slot_id: checked_slot_id(row),
             masses: row.masses.clone(),
             combination_method: row.combination_method.clone(),
             source_strength: row.source_strength,
@@ -227,4 +252,60 @@ pub async fn replaced_bba(
     }
     let readable = retain_for_viewer(conn, viewer, vec![prior.clone()]).await?;
     Ok(readable.first().map(StoredBba::from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The slot each stored kind is answered with: an id only where the row it
+    /// names is a source of the BBA, and no slot for a moved submission.
+    #[test]
+    fn a_slot_is_shown_with_an_id_only_for_a_checked_source() {
+        let id = Uuid::new_v4();
+        let (factor, other) = (Some(EDGE_FACTOR_METHOD), Some("Dempster"));
+        let (cited, not_cited) = (Some(id), Some(Uuid::new_v4()));
+        for (kind, method, evidence_id, shown_kind, shown_id) in [
+            (None, other, None, None, None),
+            (Some("edge"), factor, None, Some("edge"), Some(id)),
+            (Some("edge"), other, None, Some("edge"), None),
+            (Some("evidence"), other, cited, Some("evidence"), Some(id)),
+            (Some("evidence"), other, not_cited, Some("evidence"), None),
+            (Some("evidence"), other, None, Some("evidence"), None),
+            (Some("assessment"), other, None, Some("assessment"), None),
+            (Some("analysis"), other, None, Some("analysis"), None),
+            (
+                Some("a later kind"),
+                other,
+                cited,
+                Some("a later kind"),
+                None,
+            ),
+            (Some("dedup_moved"), other, cited, None, None),
+        ] {
+            let bba = StoredBba::from(&MassFunctionRow {
+                id: Uuid::new_v4(),
+                claim_id: Uuid::new_v4(),
+                frame_id: Uuid::new_v4(),
+                source_agent_id: Some(Uuid::new_v4()),
+                perspective_id: None,
+                slot_kind: kind.map(str::to_string),
+                slot_id: kind.map(|_| id),
+                masses: serde_json::json!({"0": 1.0}),
+                conflict_k: None,
+                combination_method: method.map(str::to_string),
+                source_strength: None,
+                evidence_type: None,
+                locality_tag: "unknown".to_string(),
+                evidence_id,
+                class_weight_baked: false,
+                created_at: DateTime::UNIX_EPOCH,
+            });
+            assert_eq!(
+                (bba.slot_kind.as_deref(), bba.slot_id),
+                (shown_kind, shown_id),
+                "{kind:?} {method:?} {evidence_id:?}"
+            );
+        }
+    }
 }

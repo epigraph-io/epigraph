@@ -62,7 +62,7 @@ use uuid::Uuid;
 /// open them. The schema's CHECKs refuse a nonce that is not 12 bytes, a
 /// ciphertext shorter than a 32-byte secret plus its 16-byte tag, and a blank
 /// key id.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebhookSubscriptionRow {
     pub id: Uuid,
     /// The `agents.id` that registered this subscription. NOT NULL in the
@@ -79,6 +79,33 @@ pub struct WebhookSubscriptionRow {
     pub secret_key_id: String,
     pub active: bool,
     pub created_at: DateTime<Utc>,
+}
+
+/// Without the URL (a receiver may keep a credential in it) and the sealed
+/// bytes; the row's `id` finds both.
+impl std::fmt::Debug for WebhookSubscriptionRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            id,
+            agent_id,
+            url: _,
+            event_types,
+            secret_ciphertext: _,
+            secret_nonce: _,
+            secret_key_id,
+            active,
+            created_at,
+        } = self;
+        f.debug_struct("WebhookSubscriptionRow")
+            .field("id", id)
+            .field("agent_id", agent_id)
+            .field("url", &"<redacted>")
+            .field("event_types", event_types)
+            .field("secret_key_id", secret_key_id)
+            .field("active", active)
+            .field("created_at", created_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Persistence for [`WebhookSubscriptionRow`].
@@ -267,5 +294,30 @@ impl WebhookSubscriptionRepository {
             .execute(pool)
             .await?;
         Ok(res.rows_affected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_leaves_out_the_url_of_a_subscription_row() {
+        let shown = format!(
+            "{:?}",
+            WebhookSubscriptionRow {
+                id: Uuid::nil(),
+                agent_id: Uuid::nil(),
+                url: "https://hook.example/marker-value?t=marker-value".into(),
+                event_types: vec!["claim.created".into()],
+                secret_ciphertext: vec![],
+                secret_nonce: vec![],
+                secret_key_id: "k1".into(),
+                active: true,
+                created_at: DateTime::UNIX_EPOCH,
+            }
+        );
+        assert!(shown.contains("claim.created"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
     }
 }

@@ -9,7 +9,8 @@
 //! stored nothing. A first ingest now wires every edge, and a re-ingest adds
 //! the factors an older one missed (`epigraph_service::ingest`'s document
 //! walk). This verb does for papers nobody will ingest again what that
-//! re-ingest would.
+//! re-ingest would, except for an atom without its own belief row, which it
+//! leaves (below).
 //!
 //! # What is selected
 //!
@@ -45,8 +46,11 @@
 //!   marker's `by`), and no later than that agent's first stamp after that,
 //!   was written while the ingest was open. That alone does not say who wrote
 //!   it, so the edge's recorded writer (`edges.writer_group_id`, which the
-//!   database sets from the writing session) must also be a home group of the
-//!   agent: its own personal group, or its operator's. The maintenance step
+//!   database sets from the writing session) must also be the agent's own
+//!   personal group, and one no other agent's writes are recorded under. An
+//!   operator's group is recorded for every agent of that operator, and for the
+//!   operator itself, so it says whose agent wrote the edge but not which one
+//!   (`ingest_writer_shared`). The maintenance step
 //!   `epigraph_reown_legacy_edges_to_signer` rewrites that column from the
 //!   edge's signing key, so on an edge older than its last run the column
 //!   cannot be that second proof. It can still speak against an agent the
@@ -65,6 +69,17 @@
 //! could lift is held too (`behind_held`): a factor is a snapshot of its
 //! source's belief and is never taken again, so wiring it now would freeze a
 //! belief that lacks the held edge.
+//!
+//! An ingest gives each atom a belief row of its own before it wires an edge,
+//! and a re-ingest adds the row where it is missing. The row is made from the
+//! document's extraction (its evidence type and labeled axis are stored
+//! nowhere else), so this verb cannot store the same one. It leaves every edge
+//! into or out of such an atom (`atom_without_own_row`), and those behind it:
+//! so each belief it moves is the one a fresh ingest gives. Ingesting the
+//! document again, as the atom's author, stores the row and then those factors.
+//! Which claims are atoms is read from the level an ingest records on a claim.
+//! A claim without a row of its own whose level is missing or is none an ingest
+//! writes is left in the same way (`claim_level_unknown`).
 //!
 //! # The prediction is exact, or absent
 //!
@@ -97,6 +112,7 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, FrameRepository, MassFunctionRow};
 use epigraph_engine::belief_modes::{self, BeliefModes};
 use epigraph_engine::belief_profile::BeliefProfile;
+use epigraph_engine::calibration::{CalibrationConfig, CalibrationSource};
 use epigraph_engine::edge_factor::{
     build_edge_bba, edge_intra_locality_factor, edge_source_is_intra, find_binary_frame,
     preview_claim_belief_with_prospective, EdgeBbaBuild,
@@ -105,6 +121,7 @@ use epigraph_engine::sheaf::{restriction_kind_with_profile, RestrictionKind, Res
 use epigraph_service::ingest::factor_order;
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
@@ -144,6 +161,9 @@ pub enum Hold {
     /// Written while one agent's ingest was open; the edge records no writer,
     /// or one a later maintenance step may have written.
     IngestWriterUnrecorded,
+    /// Written while one agent's ingest was open; the edge records a group that
+    /// several agents write under (an operator's), so not which of them.
+    IngestWriterShared,
     /// Written before one agent's stamp, after `asserts` rows that name no
     /// ingest.
     IngestUnmarked,
@@ -151,9 +171,16 @@ pub enum Hold {
     SourceNotReadable,
     /// The ingesting agent may not write in the target claim's group today.
     TargetNotWritable,
+    /// One of its claims is an atom without a belief row of its own, which an
+    /// ingest stores first and only an ingest can (module doc).
+    AtomWithoutOwnRow,
+    /// One of its claims has no belief row of its own and records no level an
+    /// ingest writes, so nothing says whether it is such an atom.
+    ClaimLevelUnknown,
     /// Its exact effect cannot be computed without writing it (module doc).
     NotPredicted,
-    /// Its source waits for an edge held for one of the seven reasons above.
+    /// Its source waits for an edge held for a reason a later decision could
+    /// lift ([`Hold::holds_downstream`]).
     BehindHeld,
     /// The source holds no belief, and nothing in this run gives it one.
     SourceWithoutBelief,
@@ -170,9 +197,12 @@ impl Hold {
             Self::IngestAgentUnproven
                 | Self::IngestWriterDiffers
                 | Self::IngestWriterUnrecorded
+                | Self::IngestWriterShared
                 | Self::IngestUnmarked
                 | Self::SourceNotReadable
                 | Self::TargetNotWritable
+                | Self::AtomWithoutOwnRow
+                | Self::ClaimLevelUnknown
                 | Self::NotPredicted
                 | Self::BehindHeld
         )
@@ -189,9 +219,12 @@ impl Hold {
             Self::IngestAgentUnproven => "ingest_agent_unproven",
             Self::IngestWriterDiffers => "ingest_writer_differs",
             Self::IngestWriterUnrecorded => "ingest_writer_unrecorded",
+            Self::IngestWriterShared => "ingest_writer_shared",
             Self::IngestUnmarked => "ingest_unmarked",
             Self::SourceNotReadable => "source_not_readable",
             Self::TargetNotWritable => "target_not_writable",
+            Self::AtomWithoutOwnRow => "atom_without_own_row",
+            Self::ClaimLevelUnknown => "claim_level_unknown",
             Self::NotPredicted => "not_predicted",
             Self::BehindHeld => "behind_held",
             Self::SourceWithoutBelief => "source_without_belief",
@@ -289,6 +322,11 @@ struct ClaimRow {
     public: bool,
     owner_group_id: Uuid,
     compound: bool,
+    /// The level an ingest recorded on it, as text.
+    level: Option<String>,
+    /// It holds a belief row of its own, as a re-ingest asks it: a retracted
+    /// row counts as one.
+    own_row: bool,
     belief: Option<f64>,
     plausibility: Option<f64>,
     pignistic_prob: Option<f64>,
@@ -297,6 +335,21 @@ struct ClaimRow {
 }
 
 impl ClaimRow {
+    /// Why its edges wait for a belief row of its own, if they do. An ingest
+    /// gives an atom (level 3) one, and a thesis, section or paragraph (0 to 2)
+    /// none. An atom that an ingest found already written by another tool
+    /// records no level.
+    fn awaits_own_row(&self) -> Option<Hold> {
+        if self.own_row {
+            return None;
+        }
+        match self.level.as_deref() {
+            Some("0" | "1" | "2") => None,
+            Some("3") => Some(Hold::AtomWithoutOwnRow),
+            _ => Some(Hold::ClaimLevelUnknown),
+        }
+    }
+
     const fn cache(&self) -> Cache {
         Cache {
             belief: self.belief,
@@ -325,8 +378,49 @@ pub struct PlannedWire {
     pub on_cycle: bool,
     /// The source had no belief before the run.
     pub source_gains_belief: bool,
-    /// The target's cache once this factor is stored.
+    /// The row it stores.
+    pub row: PlannedRow,
+    /// The target's cache once this factor is stored. A factor that does not
+    /// enter the cached belief leaves it as it was, whatever its row says.
     pub cache_after: Cache,
+}
+
+/// What a factor's `mass_functions` row says.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct PlannedRow {
+    pub masses: Value,
+    pub source_strength: Option<f64>,
+    pub evidence_type: Option<String>,
+    pub locality_tag: String,
+}
+
+impl PlannedRow {
+    /// The masses by focal element, in order.
+    fn by_element(&self) -> BTreeMap<&str, Option<f64>> {
+        self.masses
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(element, mass)| (element.as_str(), mass.as_f64()))
+            .collect()
+    }
+
+    /// The same evidence, to [`TOLERANCE`].
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        let close = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(a), Some(b)) => (a - b).abs() <= TOLERANCE,
+            _ => false,
+        };
+        let (mine, others) = (self.by_element(), other.by_element());
+        mine.len() == others.len()
+            && mine
+                .iter()
+                .all(|(element, &mass)| others.get(element).is_some_and(|&m| close(mass, m)))
+            && close(self.source_strength, other.source_strength)
+            && self.evidence_type == other.evidence_type
+            && self.locality_tag == other.locality_tag
+    }
 }
 
 /// A claim whose cached belief the run changes.
@@ -439,7 +533,16 @@ impl Modes {
             std::env::var("EPIGRAPH_API").ok(),
             std::env::var("EPIGRAPH_API_URL").ok(),
         );
-        let not_as_the_api = match fetch_server_modes(&reqwest::Client::new(), &api).await {
+        // The server itself, not what a proxy variable or a redirect names.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build();
+        let theirs = match http {
+            Ok(http) => fetch_server_modes(&http, &api).await,
+            Err(e) => Err(e.to_string()),
+        };
+        let not_as_the_api = match theirs {
             Err(why) => Some(format!("the API's could not be read: {why}")),
             Ok(theirs) => {
                 let skew: Vec<String> = ours.skew(&theirs).iter().map(|s| s.to_string()).collect();
@@ -457,15 +560,72 @@ impl Modes {
     }
 }
 
+/// The calibration this process weighs and folds with. An API server does not
+/// report its own, so nothing here says that they are the same: a run that
+/// writes needs the digest of the server's, stated by the operator.
+#[derive(Debug, Clone, Serialize)]
+pub struct Calibration {
+    /// The file `CALIBRATION_PATH` names, or the copy compiled in.
+    pub source: String,
+    /// SHA-256 of the TOML text, as `sha256sum` gives it for the file.
+    pub sha256: String,
+}
+
+impl Calibration {
+    /// The process's calibration.
+    ///
+    /// # Errors
+    /// `CALIBRATION_PATH` names a file that cannot be loaded: the copy compiled
+    /// in would then be used in its place.
+    pub fn read() -> anyhow::Result<Self> {
+        let source = CalibrationConfig::cached_source();
+        if let CalibrationSource::Embedded {
+            failed_override: Some((path, why)),
+        } = source
+        {
+            bail!(
+                "CALIBRATION_PATH={} cannot be loaded ({why}); nothing was done",
+                path.display()
+            );
+        }
+        Ok(Self {
+            source: source.to_string(),
+            sha256: hex::encode(Sha256::digest(CalibrationConfig::cached_text())),
+        })
+    }
+
+    /// Refuse a writing run unless `server`, the operator's word for what the
+    /// API server runs with, is this calibration's digest.
+    ///
+    /// # Errors
+    /// It is missing or another.
+    pub fn confirm(&self, server: Option<&str>) -> anyhow::Result<()> {
+        match server {
+            None => bail!(
+                "--apply needs --confirm-calibration <SHA-256 of the calibration.toml the API \
+                 server runs with>: the server does not report it, so it is not checked"
+            ),
+            Some(server) if server.trim().eq_ignore_ascii_case(&self.sha256) => Ok(()),
+            Some(server) => bail!(
+                "refusing: --confirm-calibration {server} is not this process's calibration, {} \
+                 ({}); nothing was done",
+                self.sha256,
+                self.source
+            ),
+        }
+    }
+}
+
 /// The run's options.
 #[derive(Debug, Clone)]
 pub struct Options {
     pub modes: Modes,
+    pub calibration: Calibration,
+    /// Under `--apply`, the digest of the API server's calibration.
+    pub confirm_calibration: Option<String>,
     pub apply: bool,
-    /// Under `--apply`, the dry run's count of factors to store.
-    pub confirm_edges: Option<u64>,
-    /// Under `--apply`, the dry run's count of claims whose belief moves.
-    pub confirm_claims: Option<u64>,
+    /// Under `--apply`, the approved plan's [`digest`].
+    pub confirm_plan: Option<String>,
     /// Where the machine-readable plan goes (a new file).
     pub out: Option<PathBuf>,
     /// Where the applied run records what it wrote (a new file).
@@ -480,15 +640,13 @@ pub struct Options {
 /// Refuse a bad option set before any connection.
 ///
 /// # Errors
-/// A dry run without `--out`; `--apply` without both confirmed counts, a new
-/// `--manifest-out` and a `--reason`; a file that exists.
+/// A dry run without `--out`; `--apply` without the plan's digest, the digest
+/// of the server's calibration, a new `--manifest-out` and a `--reason`; a file
+/// that exists.
 pub fn validate(o: &Options) -> anyhow::Result<()> {
     if o.apply {
-        if o.confirm_edges.is_none() || o.confirm_claims.is_none() {
-            bail!(
-                "--apply needs --confirm-edges and --confirm-claims: the dry run's `factors to \
-                 store` and `claims whose belief moves`"
-            );
+        if o.confirm_plan.is_none() {
+            bail!("--apply needs --confirm-plan <the approved dry run's `plan digest`>");
         }
         if o.manifest_out.is_none() {
             bail!("--apply needs --manifest-out <a new file>");
@@ -499,17 +657,18 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
         if o.max_batches == Some(0) {
             bail!("--max-batches must be at least 1");
         }
+        o.calibration.confirm(o.confirm_calibration.as_deref())?;
     } else {
         if o.out.is_none() {
             bail!("a dry run needs --out <a new file> for its machine-readable plan");
         }
-        if o.confirm_edges.is_some()
-            || o.confirm_claims.is_some()
+        if o.confirm_calibration.is_some()
+            || o.confirm_plan.is_some()
             || o.manifest_out.is_some()
             || o.max_batches.is_some()
         {
             bail!(
-                "--confirm-edges, --confirm-claims, --manifest-out and --max-batches go with \
+                "--confirm-calibration, --confirm-plan, --manifest-out and --max-batches go with \
                  --apply; nothing was done"
             );
         }
@@ -611,7 +770,8 @@ type Asserts = Vec<(DateTime<Utc>, Option<Uuid>)>;
 pub enum Writer {
     /// The agent's own personal group.
     OwnGroup,
-    /// Its operator's personal group.
+    /// Its operator's personal group, which other agents write under too: the
+    /// agent is proven by the edge's exact instant.
     OperatorGroup,
     /// None: the agent is proven by the edge's exact instant alone.
     Unrecorded,
@@ -641,6 +801,9 @@ struct Traces {
     /// The groups a named agent's own writes are recorded under, and whose
     /// they are.
     homes: HashMap<Uuid, HashMap<Uuid, Writer>>,
+    /// The named agents whose own group other agents' writes are recorded
+    /// under too, because they act for it.
+    operators: HashSet<Uuid>,
 }
 
 impl Traces {
@@ -699,8 +862,13 @@ impl Traces {
                 if edge.writer_group_id.is_none() || edge.writer_may_be_rewritten {
                     Err(Hold::IngestWriterUnrecorded)
                 } else {
-                    own.then_some(Proof::Marker)
-                        .ok_or(Hold::IngestWriterDiffers)
+                    match self.writer(edge, agent) {
+                        None => Err(Hold::IngestWriterDiffers),
+                        Some(Writer::OwnGroup) if !self.operators.contains(&agent) => {
+                            Ok(Proof::Marker)
+                        }
+                        Some(_) => Err(Hold::IngestWriterShared),
+                    }
                 }
             } else if open_at_the_edge(unmarked()) {
                 Err(if own || edge.writer_may_be_rewritten {
@@ -796,17 +964,18 @@ async fn ingest_traces(
                 .or_insert(proof);
         }
     }
-    traces.homes = home_groups(&mut *conn, &traces.named).await?;
+    (traces.homes, traces.operators) = home_groups(&mut *conn, &traces.named).await?;
     Ok(traces)
 }
 
 /// The groups the database records as the writer of an agent's edges
 /// (`epigraph_writer_group()`): its personal group, or its operator's, of an
-/// ended operator link too, since the edge may date from then.
+/// ended operator link too, since the edge may date from then. With them, the
+/// agents whose own group is such an operator's.
 async fn home_groups(
     conn: &mut PgConnection,
     named: &HashMap<Uuid, BTreeSet<Uuid>>,
-) -> anyhow::Result<HashMap<Uuid, HashMap<Uuid, Writer>>> {
+) -> anyhow::Result<(HashMap<Uuid, HashMap<Uuid, Writer>>, HashSet<Uuid>)> {
     let agents: Vec<Uuid> = named
         .values()
         .flatten()
@@ -814,12 +983,16 @@ async fn home_groups(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let rows: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
-        "SELECT a.id, g.id, true FROM unnest($1::uuid[]) AS a(id) \
+    let rows: Vec<(Uuid, Uuid, bool, bool)> = sqlx::query_as(
+        "SELECT a.id, g.id, true, \
+                public.epigraph_is_human_operator(a.id) \
+                OR EXISTS (SELECT 1 FROM public.operator_links l \
+                            WHERE l.operator_id = a.id OR l.operator_group_id = g.id) \
+           FROM unnest($1::uuid[]) AS a(id) \
            JOIN public.groups g ON g.did_key = 'did:epigraph:personal:' || a.id::text \
             AND g.kind = 'personal' AND g.created_by_agent_id = a.id \
           UNION \
-         SELECT a.id, o.operator_group_id, false FROM unnest($1::uuid[]) AS a(id) \
+         SELECT a.id, o.operator_group_id, false, false FROM unnest($1::uuid[]) AS a(id) \
           CROSS JOIN LATERAL public.epigraph_operator_of_author(a.id) o \
           WHERE o.operator_group_id IS NOT NULL",
     )
@@ -827,7 +1000,11 @@ async fn home_groups(
     .fetch_all(&mut *conn)
     .await?;
     let mut homes: HashMap<Uuid, HashMap<Uuid, Writer>> = HashMap::new();
-    for (agent, group, own) in rows {
+    let mut operators = HashSet::new();
+    for (agent, group, own, operator) in rows {
+        if operator {
+            operators.insert(agent);
+        }
         let whose = if own {
             Writer::OwnGroup
         } else {
@@ -840,7 +1017,7 @@ async fn home_groups(
             .and_modify(|w| *w = (*w).min(whose))
             .or_insert(whose);
     }
-    Ok(homes)
+    Ok((homes, operators))
 }
 
 /// The agent proven to have written an edge, or why none is.
@@ -887,6 +1064,11 @@ async fn claim_rows(
                 c.candidate_state = 'committed' AS committed, \
                 c.visibility = 'public' AS public, c.owner_group_id, \
                 {compound} AS compound, \
+                c.properties->>'level' AS level, \
+                EXISTS (SELECT 1 FROM public.mass_functions mf \
+                         WHERE mf.claim_id = c.id \
+                           AND mf.perspective_id IS NULL \
+                           AND mf.slot_kind IS NULL) AS own_row, \
                 c.belief, c.plausibility, c.pignistic_prob, c.open_world_mass, \
                 c.belief_frame_id \
            FROM public.claims c WHERE c.id = ANY($1)"
@@ -1065,6 +1247,8 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
                 Err(why) => Some(*why),
                 Ok((agent, _)) => groups[agent]
                     .refuse(source.public, source.owner_group_id, target.owner_group_id)
+                    .or_else(|| source.awaits_own_row())
+                    .or_else(|| target.awaits_own_row())
                     .or_else(|| {
                         unpredictable
                             .contains(&e.target_id)
@@ -1118,7 +1302,7 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
                 {
                     Wire::SourceWithoutBelief => unfed.push(i),
                     Wire::Vacuous => holds[i] = Some(Hold::Vacuous),
-                    Wire::Stored(place) => {
+                    Wire::Stored(place, row) => {
                         wired_any = true;
                         match place {
                             Place::InCache => {}
@@ -1138,6 +1322,7 @@ async fn plan_on(conn: &mut PgConnection, viewer: &Viewer) -> anyhow::Result<Pla
                             on_cycle: step.cyclic,
                             source_gains_belief: source.belief.is_none()
                                 || source.plausibility.is_none(),
+                            row,
                             cache_after: predicted.caches[&edges[i].target_id],
                         });
                     }
@@ -1228,7 +1413,7 @@ enum Place {
 enum Wire {
     SourceWithoutBelief,
     Vacuous,
-    Stored(Place),
+    Stored(Place, PlannedRow),
 }
 
 /// The state the run would have reached so far: the cache of every claim, and
@@ -1274,6 +1459,12 @@ impl Predicted {
             EdgeBbaBuild::Vacuous => return Ok(Wire::Vacuous),
             EdgeBbaBuild::NonEpistemic => bail!("edge {} carries no belief", edge.id),
         };
+        let row = PlannedRow {
+            masses: bba.masses_json.clone(),
+            source_strength: Some(bba.source_strength),
+            evidence_type: Some(bba.evidence_type.clone()),
+            locality_tag: bba.locality_tag.to_string(),
+        };
         if !DerivationScopeRepository::edge_factor_would_be_admissible(
             &mut *conn,
             edge.id,
@@ -1281,10 +1472,10 @@ impl Predicted {
         )
         .await?
         {
-            return Ok(Wire::Stored(Place::OutsideCache));
+            return Ok(Wire::Stored(Place::OutsideCache, row));
         }
         if compound {
-            return Ok(Wire::Stored(Place::OnCompound));
+            return Ok(Wire::Stored(Place::OnCompound, row));
         }
         let rows = self.rows.entry(edge.target_id).or_default();
         rows.push(MassFunctionRow {
@@ -1333,7 +1524,7 @@ impl Predicted {
                 belief_frame_id: Some(frame),
             },
         );
-        Ok(Wire::Stored(Place::InCache))
+        Ok(Wire::Stored(Place::InCache, row))
     }
 }
 
@@ -1426,6 +1617,61 @@ fn bucket(change: Option<f64>) -> String {
     format!("{from} or more")
 }
 
+/// What an approval of the plan is an approval of: SHA-256 over every factor in
+/// order (its edge with both claims and the relationship, the target's group,
+/// who signs, the row it stores, and the belief it gives) and over the belief
+/// modes and the calibration they were computed with. The row is there for
+/// itself: a factor that does not enter its target's cached belief leaves that
+/// belief as it was. The numbers enter in millionths, since two folds of the
+/// same rows may differ in the last bits ([`TOLERANCE`]).
+#[must_use]
+pub fn digest(p: &Plan, o: &Options) -> String {
+    // `+ 0.0` turns a negative zero into zero.
+    let millionths = |v: Option<f64>| {
+        v.map_or_else(
+            || "none".to_string(),
+            |v| format!("{:.0}", (v * 1e6).round() + 0.0),
+        )
+    };
+    let mut hash = Sha256::new();
+    hash.update(format!(
+        "{OPERATION} {VERSION}\n{}\n{}\n",
+        o.modes.this_process.summary(),
+        o.calibration.sha256
+    ));
+    for w in &p.wires {
+        let c = &w.cache_after;
+        hash.update(format!(
+            "{} {} {:?} {} {} {}\n",
+            w.edge.id,
+            w.edge.source_id,
+            w.edge.relationship,
+            w.edge.target_id,
+            w.owner_group,
+            w.signer,
+        ));
+        for (element, mass) in w.row.by_element() {
+            hash.update(format!("{element:?} {} ", millionths(mass)));
+        }
+        hash.update(format!(
+            "{} {:?} {:?}\n",
+            millionths(w.row.source_strength),
+            w.row.evidence_type,
+            w.row.locality_tag,
+        ));
+        hash.update(format!(
+            "{} {} {} {} {}\n",
+            millionths(c.belief),
+            millionths(c.plausibility),
+            millionths(c.pignistic_prob),
+            millionths(c.open_world_mass),
+            c.belief_frame_id
+                .map_or_else(|| "none".to_string(), |f| f.to_string()),
+        ));
+    }
+    hex::encode(hash.finalize())
+}
+
 /// The counts, as the report file and the summary give them.
 #[must_use]
 pub fn counts(p: &Plan) -> Value {
@@ -1457,14 +1703,16 @@ pub fn counts(p: &Plan) -> Value {
 
 /// The machine-readable report.
 #[must_use]
-pub fn report(p: &Plan, modes: &Modes, session_user: &str, read_only: bool) -> Value {
+pub fn report(p: &Plan, o: &Options, session_user: &str, read_only: bool) -> Value {
     json!({
         "operation": OPERATION,
         "version": VERSION,
         "created_at": Utc::now().to_rfc3339(),
         "session_user": session_user,
         "session_default_read_only": read_only,
-        "belief_modes": modes,
+        "belief_modes": o.modes,
+        "calibration": o.calibration,
+        "plan_digest": digest(p, o),
         "counts": counts(p),
         "factors": p.wires.iter().enumerate().map(|(n, w)| json!({
             "order": n,
@@ -1479,6 +1727,7 @@ pub fn report(p: &Plan, modes: &Modes, session_user: &str, read_only: bool) -> V
             "owner_group": w.owner_group,
             "across_groups": w.cross_group,
             "on_cycle": w.on_cycle,
+            "row": w.row,
             "target_cache_after": w.cache_after,
         })).collect::<Vec<_>>(),
         "claims": p.moved,
@@ -1525,6 +1774,20 @@ pub fn describe(p: &Plan) -> Vec<String> {
         "claims_by_size_of_change",
     );
     table("left without a factor", "left_without_a_factor");
+    if p.held.iter().any(|h| h.why == Hold::AtomWithoutOwnRow) {
+        out.push(
+            "  atom_without_own_row: repaired by ingesting the document again as the atom's \
+             author, which stores the atom's row and then its factors"
+                .to_string(),
+        );
+    }
+    if p.held.iter().any(|h| h.why == Hold::ClaimLevelUnknown) {
+        out.push(
+            "  claim_level_unknown: a claim that has no belief row of its own and records no \
+             level; whether it is an atom that lacks one is a decision by hand"
+                .to_string(),
+        );
+    }
     for (title, key) in [
         (
             "edges left whose ingesting agent is not proven, though every trace of the paper \
@@ -1607,7 +1870,8 @@ pub fn describe(p: &Plan) -> Vec<String> {
 /// database.
 ///
 /// # Errors
-/// The plan cannot be read, or the file cannot be created.
+/// The session of a dry run is not read-only by default, the file cannot be
+/// created, or the plan cannot be read.
 pub async fn dry_run(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -1615,16 +1879,38 @@ pub async fn dry_run(
     session_user: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<Plan> {
-    let p = plan(&mut *conn, viewer, &o.statement_timeout).await?;
     let read_only: bool =
         sqlx::query_scalar("SELECT current_setting('default_transaction_read_only')::boolean")
             .fetch_one(&mut *conn)
             .await?;
+    if !o.apply && !read_only {
+        bail!(
+            "a dry run needs a session that is read-only by default: set PGOPTIONS='-c \
+             default_transaction_read_only=on'. Nothing was done"
+        );
+    }
+    // Before the plan, so that a path that cannot be written costs no run.
+    let file = match &o.out {
+        Some(path) => Some((
+            path,
+            super::create_private(path).with_context(|| format!("creating {}", path.display()))?,
+        )),
+        None => None,
+    };
+    let p = match plan(&mut *conn, viewer, &o.statement_timeout).await {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some((path, _)) = &file {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(e);
+        }
+    };
     for line in describe(&p) {
         writeln!(out, "{line}")?;
     }
     match &o.modes.not_as_the_api {
-        None => writeln!(out, "belief modes: the API server's")?,
+        None => writeln!(out, "belief modes: the same as the API server's")?,
         Some(why) => writeln!(
             out,
             "belief modes: NOT KNOWN to be the API server's, so the beliefs above hold only for \
@@ -1632,10 +1918,16 @@ pub async fn dry_run(
             o.modes.this_process.summary()
         )?,
     }
-    if let Some(path) = &o.out {
-        let mut file =
-            super::create_private(path).with_context(|| format!("creating {}", path.display()))?;
-        serde_json::to_writer_pretty(&mut file, &report(&p, &o.modes, session_user, read_only))?;
+    writeln!(
+        out,
+        "calibration: {}, sha256 {}; NOT CHECKED against the API server's, which does not report \
+         it: the beliefs above are the server's only if its calibration has this digest",
+        o.calibration.source, o.calibration.sha256
+    )?;
+    let digest = digest(&p, o);
+    writeln!(out, "plan digest: {digest}")?;
+    if let Some((path, mut file)) = file {
+        serde_json::to_writer_pretty(&mut file, &report(&p, o, session_user, read_only))?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         writeln!(out, "plan: {}", path.display())?;
@@ -1643,12 +1935,9 @@ pub async fn dry_run(
     if !o.apply {
         writeln!(
             out,
-            "DRY RUN: nothing was written (session read-only by default: {}). After approval: \
-             --apply --confirm-edges {} --confirm-claims {} --manifest-out <new file> \
-             --reason <text>",
-            if read_only { "yes" } else { "no" },
-            p.wires.len(),
-            p.moved.len()
+            "DRY RUN: nothing was written (session read-only by default: yes). After approval: \
+             --apply --confirm-calibration <sha256 of the server's calibration.toml> \
+             --confirm-plan {digest} --manifest-out <new file> --reason <text>"
         )?;
     }
     Ok(p)
@@ -1815,6 +2104,27 @@ mod tests {
             Err(Hold::IngestWriterDiffers),
             "an agent without a home group wrote no recorded edge"
         );
+    }
+
+    #[test]
+    fn a_group_several_agents_write_under_names_none_of_them_in_a_time_window() {
+        let x = 7;
+        let agent = Uuid::from_u128(x);
+        let open = || traces(&[(5, 1, Some(x)), (6, 2, Some(x))], &[(12, x)]);
+        let mut operated = open();
+        operated.homes.insert(
+            agent,
+            HashMap::from([(Uuid::from_u128(x + 1000), Writer::OperatorGroup)]),
+        );
+        assert_eq!(proven(&operated, Some(x)), Err(Hold::IngestWriterShared));
+        let mut operator = open();
+        operator.operators.insert(agent);
+        assert_eq!(proven(&operator, Some(x)), Err(Hold::IngestWriterShared));
+        // The edge's exact instant names the agent without its writer.
+        for mut traces in [operated, operator] {
+            traces.at(Uuid::from_u128(100), 10, agent, Proof::Marker);
+            assert_eq!(proven(&traces, Some(x)), Ok((x, Proof::Marker)));
+        }
     }
 
     #[test]

@@ -260,6 +260,89 @@ async fn the_application_records_the_operator_and_live(pool: PgPool) {
     }
 }
 
+/// On a `claims:admin` borrow the recorded retirer is the borrow's caller, so
+/// the operator is the caller's, not the session principal's. The lookup of the
+/// caller is another migration's, so a stand-in is written here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_borrow_records_the_operator_of_its_caller(pool: PgPool) {
+    let (server_human, g, server) = operated(&pool, "rr489-borrow-server").await;
+    let (human, _, caller) = operated(&pool, "rr489-borrow-caller").await;
+    let borrowed = fixture::seed_group_claim(&pool, server, g, "rr489-borrow: x").await;
+    let own = fixture::seed_group_claim(&pool, server, g, "rr489-borrow: own").await;
+    pool.execute(
+        format!(
+            "CREATE OR REPLACE FUNCTION public.epigraph_admin_borrow_caller(p_claim uuid) \
+             RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER \
+             SET search_path = pg_catalog, pg_temp AS \
+             $$ SELECT '{caller}'::uuid WHERE p_claim = '{borrowed}'::uuid $$"
+        )
+        .as_str(),
+    )
+    .await
+    .expect("a stand-in for the recorded caller");
+    for (claim, by, operator) in [(borrowed, caller, human), (own, server, server_human)] {
+        let sql = retiring("withdrawal", "");
+        let n = as_app(&pool, server, g, |mut conn| async move {
+            let n = set(&mut conn, claim, &sql).await;
+            (conn, n)
+        })
+        .await;
+        assert_eq!(n.expect("withdraw"), 1);
+        let got: (Option<Uuid>, Option<Uuid>) =
+            sqlx::query_as("SELECT retired_by, retired_on_behalf_of FROM claims WHERE id = $1")
+                .bind(claim)
+                .fetch_one(&pool)
+                .await
+                .expect("the record");
+        assert_eq!(got, (Some(by), Some(operator)));
+    }
+}
+
+/// A retirer that is its own operator acts for nobody else, so none is
+/// recorded, on either session. `operator_links` refuses such a link, so the
+/// refusal is taken away here: the record does not rest on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retirer_that_is_its_own_operator_records_none(pool: PgPool) {
+    let (human, g) = fixture::seed_human_operator(&pool, "rr489-self").await;
+    pool.execute("ALTER TABLE operator_links DROP CONSTRAINT operator_links_not_self")
+        .await
+        .expect("drop the link table's own refusal");
+    sqlx::query(
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) VALUES ($1, $1, $2)",
+    )
+    .bind(human)
+    .bind(g)
+    .execute(&pool)
+    .await
+    .expect("a link to itself");
+    let operator: Option<Uuid> =
+        sqlx::query_scalar("SELECT operator_id FROM public.epigraph_operator_actor($1)")
+            .bind(human)
+            .fetch_optional(&pool)
+            .await
+            .expect("the operator");
+    assert_eq!(operator, Some(human), "CALIBRATION: the link is live");
+
+    let app = fixture::seed_group_claim(&pool, human, g, "rr489-self: app").await;
+    let sql = retiring("withdrawal", "");
+    let n = as_app(&pool, human, g, |mut conn| async move {
+        let n = set(&mut conn, app, &sql).await;
+        (conn, n)
+    })
+    .await;
+    assert_eq!(n.expect("withdraw"), 1);
+    let privileged = fixture::seed_group_claim(&pool, human, g, "rr489-self: priv").await;
+    let sql = retiring("withdrawal", &format!(", retired_by = '{human}'"));
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert_eq!(set(&mut conn, privileged, &sql).await.expect("withdraw"), 1);
+    for c in [app, privileged] {
+        assert_eq!(
+            extra(&pool, c).await,
+            rec("withdrawal", None, None, Some("live"))
+        );
+    }
+}
+
 /// A revision is written in two statements. The second one, which points it at
 /// its successor, keeps the operator the first recorded, though the link has
 /// ended in between.

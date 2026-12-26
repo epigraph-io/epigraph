@@ -97,6 +97,31 @@ pub struct BeliefResponse {
     /// `ignorance` is returned directly and is derived from the same corpus-wide
     /// columns as the interval.
     pub mass_function_count: i64,
+    /// The caller's viewer lens, with `?viewer_lens=true` only (backlog
+    /// c08ba5fa): the claim's belief folded on read from every input THIS
+    /// reader may read, on the shared belief's frame while the reader may read
+    /// an input there (the frame used is echoed). The key is absent without
+    /// the flag, for a compound, and when the reader may read no input of the
+    /// claim.
+    #[cfg(feature = "db")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lensed_belief: Option<epigraph_service::lens::LensedBelief>,
+}
+
+/// Query parameters for `GET /api/v1/claims/:id/belief`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ClaimBeliefQuery {
+    /// `true` adds `lensed_belief` to the response, as `viewer_lens` does on
+    /// MCP `get_belief`.
+    #[serde(default)]
+    pub viewer_lens: Option<bool>,
+    /// Read only to refuse it beside `viewer_lens`, as MCP does; this route
+    /// serves no framed belief.
+    #[serde(default)]
+    pub frame_id: Option<String>,
+    /// As `frame_id`; the perspective lens is `/claims/:id/belief/lensed`.
+    #[serde(default)]
+    pub perspective_id: Option<String>,
 }
 
 /// Response for a frame of discernment
@@ -938,13 +963,30 @@ pub(crate) fn compute_hypothesis_belief(
 /// its belief interval, a 404 proved it did not. Neither fact is public.
 /// A claim the viewer cannot see is now indistinguishable from one that does
 /// not exist — both are 404 — which is the intended shape.
+///
+/// `?viewer_lens=true` adds the caller's viewer lens, the twin of MCP
+/// `get_belief`'s (backlog c08ba5fa): computed on the same stamped read,
+/// never stored, and refused 400 beside `frame_id` or `perspective_id`.
+///
+/// The route parses those three parameters, where it used to ignore its whole
+/// query string. So a `viewer_lens` that is not `true` or `false` (`yes`, `1`,
+/// empty), or any of the three given twice, is now a 400. `frame_id` or
+/// `perspective_id` without the flag, and any other key, are still ignored.
 #[cfg(feature = "db")]
 pub async fn get_claim_belief(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
     Path(claim_id): Path<Uuid>,
+    Query(query): Query<ClaimBeliefQuery>,
 ) -> Result<Json<BeliefResponse>, ApiError> {
     use epigraph_db::repos::derivation_scope::DerivationScopeRepository;
+
+    let viewer_lens = epigraph_service::lens::wants_viewer_lens(
+        query.viewer_lens,
+        query.frame_id.as_deref(),
+        query.perspective_id.as_deref(),
+    )
+    .map_err(crate::routes::mcp_twins::from_service)?;
 
     let mut read = state.read_as(&viewer).await.map_err(|e| {
         tracing::error!(
@@ -983,6 +1025,24 @@ pub async fn get_claim_belief(
                 message: e.to_string(),
             })?;
 
+    let lensed_belief = if viewer_lens {
+        epigraph_engine::belief_query::viewer_lensed_belief_conn(
+            &mut read,
+            &viewer,
+            claim_id,
+            epigraph_engine::atom_items::modes(),
+        )
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Viewer lens failed: {e}"),
+        })?
+        .map(|(frame_id, interval)| {
+            epigraph_service::lens::LensedBelief::viewer(frame_id, &interval)
+        })
+    } else {
+        None
+    };
+
     crate::routes::finish_scoped_read(read, "get_claim_belief").await?;
 
     let ignorance = match (cols.belief, cols.plausibility) {
@@ -999,6 +1059,7 @@ pub async fn get_claim_belief(
         mass_on_missing: cols.mass_on_missing,
         pignistic_prob: cols.pignistic_prob,
         mass_function_count,
+        lensed_belief,
     }))
 }
 
@@ -3412,6 +3473,7 @@ pub async fn frame_ancestry(
 #[cfg(not(feature = "db"))]
 pub async fn get_claim_belief(
     Path(claim_id): Path<Uuid>,
+    Query(_query): Query<ClaimBeliefQuery>,
 ) -> Result<Json<BeliefResponse>, ApiError> {
     Ok(Json(BeliefResponse {
         claim_id,
@@ -3696,6 +3758,8 @@ mod tests {
             mass_on_missing: Some(0.05),
             pignistic_prob: Some(0.85),
             mass_function_count: 3,
+            #[cfg(feature = "db")]
+            lensed_belief: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("pignistic_prob"));
@@ -3836,6 +3900,8 @@ mod tests {
             mass_on_missing: Some(0.10),
             pignistic_prob: Some(0.7),
             mass_function_count: 2,
+            #[cfg(feature = "db")]
+            lensed_belief: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(
@@ -3859,6 +3925,8 @@ mod tests {
             mass_on_missing: None,
             pignistic_prob: None,
             mass_function_count: 0,
+            #[cfg(feature = "db")]
+            lensed_belief: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"mass_on_missing\":null"));

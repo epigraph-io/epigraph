@@ -1035,9 +1035,8 @@ async fn neighborhoods_expand_direct_edges_describe_the_graph_its_nodes_do(pool:
 }
 
 /// A readable member is served as standalone when the claim at the other end of
-/// its readable `decomposes_to` edge is not readable, so a neighbourhood with a
-/// readable member never expands to no nodes, and `direct_edges` keeps that
-/// member's edges. `child` has an unreadable parent, `parent` an unreadable
+/// its readable `decomposes_to` edge is not readable, and `direct_edges` keeps
+/// that member's edges. `child` has an unreadable parent, `parent` an unreadable
 /// child; every edge is public, so only the claim predicate can act.
 ///
 /// `mine` (its parent private to the viewer's own group) is the calibration
@@ -1092,6 +1091,106 @@ async fn neighborhoods_expand_serves_a_member_whose_parent_claim_is_unreadable(p
         .map(|e| (e.source, e.target, e.relationship.as_str()))
         .collect();
     assert_eq!(direct, vec![(child, parent, "supports")]);
+}
+
+/// A member with a readable child is served as a compound when that child is
+/// outside the neighbourhood too, with an `atom_count` of 0, and the edge
+/// arrays know it as one: a direct edge to it, and a `shared_ancestor` link
+/// with another such member.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neighborhoods_expand_serves_a_member_whose_children_are_outside(pool: PgPool) {
+    let (viewer_agent, _) = seed_agent_with_group(&pool, "gx-out-mine").await;
+    let world = world_group(&pool).await;
+    let mut ids = Vec::new();
+    for label in ["m1", "c1", "m2", "c2", "y", "g"] {
+        ids.push(seed_public_claim(&pool, viewer_agent, &format!("gx out: {label}")).await);
+    }
+    let [m1, c1, m2, c2, y, g] = ids[..] else {
+        unreachable!("six claims")
+    };
+    for (source, target, relationship) in [
+        (m1, c1, "decomposes_to"),
+        (m2, c2, "decomposes_to"),
+        (m1, y, "supports"),
+    ] {
+        edge_owned(&pool, source, target, relationship, "public", world).await;
+    }
+    let run = seed_run(&pool, 1).await;
+    let nodes = |out: &epigraph_api::routes::graph_neighborhood::CompoundResponse| {
+        out.nodes
+            .iter()
+            .map(|n| (n.id, n.kind.clone(), n.atom_count))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let compound = |id: Uuid, atoms: i32| (id, "compound".to_string(), atoms);
+
+    // Alone in its neighbourhood: the whole answer is that one node.
+    join_neighborhood(&pool, &run, m1).await;
+    let out = compound_expand(&pool, viewer_agent, run.neighborhood_id).await;
+    assert_eq!(nodes(&out), [compound(m1, 0)].into());
+
+    for member in [m2, y] {
+        join_neighborhood(&pool, &run, member).await;
+    }
+    let out = compound_expand(&pool, viewer_agent, run.neighborhood_id).await;
+    let standalone = (y, "standalone".to_string(), 0);
+    assert_eq!(
+        nodes(&out),
+        [compound(m1, 0), compound(m2, 0), standalone.clone()].into()
+    );
+    let direct: Vec<(Uuid, Uuid)> = out
+        .direct_edges
+        .iter()
+        .map(|e| (e.source, e.target))
+        .collect();
+    assert_eq!(direct, vec![(m1, y)]);
+    assert!(out.structural_edges.is_empty());
+
+    // A common parent is served over its two members, which stay compounds.
+    for member in [m1, m2] {
+        edge_owned(&pool, g, member, "decomposes_to", "public", world).await;
+    }
+    let out = compound_expand(&pool, viewer_agent, run.neighborhood_id).await;
+    assert_eq!(
+        nodes(&out),
+        [compound(m1, 0), compound(m2, 0), compound(g, 2), standalone].into()
+    );
+    let structural: Vec<(Uuid, Uuid, &str, i32)> = out
+        .structural_edges
+        .iter()
+        .map(|e| (e.source, e.target, e.kind.as_str(), e.atom_count))
+        .collect();
+    assert_eq!(
+        structural,
+        vec![(m1.min(m2), m1.max(m2), "shared_ancestor", 1)]
+    );
+}
+
+/// A member whose only `decomposes_to` edge is a retired one to a child is
+/// served.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neighborhoods_expand_serves_a_member_whose_only_child_link_is_retired(pool: PgPool) {
+    let (viewer_agent, _) = seed_agent_with_group(&pool, "gx-ret-mine").await;
+    let world = world_group(&pool).await;
+    let member = seed_public_claim(&pool, viewer_agent, "gx ret: member").await;
+    let child = seed_public_claim(&pool, viewer_agent, "gx ret: child").await;
+    edge_owned(&pool, member, child, "decomposes_to", "public", world).await;
+    let retired = sqlx::query(
+        "UPDATE edges SET valid_to = now() - interval '1 day' \
+         WHERE source_id = $1 AND target_id = $2",
+    )
+    .bind(member)
+    .bind(child)
+    .execute(&pool)
+    .await
+    .expect("retire edge");
+    assert_eq!(retired.rows_affected(), 1);
+
+    let run = seed_run(&pool, 1).await;
+    join_neighborhood(&pool, &run, member).await;
+    let out = compound_expand(&pool, viewer_agent, run.neighborhood_id).await;
+    let served: Vec<Uuid> = out.nodes.iter().map(|n| n.id).collect();
+    assert_eq!(served, vec![member]);
 }
 
 /// `induced_edges` and `structural_edges` aggregate only edges the viewer can

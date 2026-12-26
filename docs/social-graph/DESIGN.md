@@ -56,7 +56,7 @@ A row that says "Closed since" was updated on 2026-12-25, after migrations 450, 
 | People exist only as `agents` rows. A third party becomes one only as a side effect of a document ingest (`ingest_author`, a name-derived `seed-derived` key, migration 230), or as an organisation agent the provenance route creates for an affiliation (`AFFILIATED_WITH`, `routes/provenance.rs`). | 001, 230 |
 | `agents.agent_type` defaults to `'human'` and is not evidence of anything; `find_agent` / `get_agent` derive `kind` from evidence (`repos/agent_lookup.rs`), so no node can be typed person or organisation today. | 001, `agent_lookup.rs` |
 | `agents` is tier B (069's `tenancy_exempt`). Migration 405 added `agents.scope_group_id` and `scoped_name_key`: a team or private ingest writes its name-only authors as its own group's node, readable only through that group. The CHECK `agents_scoped_row_is_an_author_node` admits a scoped row only when its `key_kind` is `seed-derived` and it is owned by a real group. The CHECK keys on the key kind, not on what kind of agent the row is: 230 also gives some principals a `seed-derived` key (the legacy workflow-ingest system agent, the unkeyed LLM identities), and the CHECK alone would admit them scoped. What keeps every principal (OAuth-derived, registered human, system agent, operated agent) unscoped and world-readable is that no principal writer sets `scope_group_id`, and 118-style column grants. | 230, 405 |
-| Still open under 34864fb5 (`docs/tenancy/papers-tenancy-followup.md` section 7, "Still open"): a group author node is not widened or merged when its claims are publicized or shared; the narrowing rule for a public author node; two other writers (the workflow ingest executor and `POST /api/v1/claims/:id/provenance`) still write public author rows; author nodes from earlier non-public ingests stay public. Papers are widened, merged and narrowed by 406. | 405, 406 |
+| Closed since under 34864fb5 (`docs/tenancy/papers-tenancy-followup.md`): a group's author node follows its claims when they are publicized or shared, widened in place or merged into the target scope's node of the same ORCID (476, 503; 7.2); when a public author node may be given to a group is a rule in the database (475); the workflow ingest executor and `POST /api/v1/claims/:id/provenance` write a non-public claim's authors as the group's own nodes; `epigraph-operator scope-authors` gives a group the older public author nodes that only its rows name, which an operator runs per group. Papers are widened, merged and narrowed by 406. | 405, 406, 475, 476, 503 |
 | An edge between two agents is a row in `edges` with `source_type = target_type = 'agent'`. `epigraph_edges_tenancy` (last restated in 413) answers an unscoped agent as a public endpoint, so a tie between two unscoped agents lands `('public', world)`: public, and owned by the memberless world group, so no application session can retract it. 120's writer-owner arm covers a claim, evidence or synthesis source with a claim or evidence target only, and 413's source-owned arm workflow edges only. A tie is narrower only when its writer binds `('group', H)` at insert. Such rows already exist: `POST /api/v1/claims/:id/provenance` writes `ATTRIBUTED_TO`, `AUTHORED`, `AFFILIATED_WITH` (author to an organisation agent it creates) and `WAS_ASSOCIATED_WITH`, each with an agent endpoint and so world-owned (its module doc says neither the claim's owner nor the writer could take one back). | 120, 413, `routes/provenance.rs` |
 | A declared group is kept and recorded (`declared_owner_group_id`, 260) only when BOTH endpoints are public. With one endpoint scoped to G, `epigraph_edges_tenancy` stamps the row `('group', G)` whatever was declared, and records no declaration. 284 and 413 let a re-meet only narrow a DECLARED edge; an undeclared one follows its endpoints. So an edge declared private to G on a node scoped to G went public when that node was widened. Closed since: 450 records the declaration an INSERT makes whatever its endpoints are, and 470 holds a declared edge whose endpoints leave no room for its groups. | 260, 284, 413, 450, 470 |
 | `edges.visibility` is not frozen the way its owner columns are: a writer of the owning group can set it to public with a plain UPDATE (319's header). Since 450 that is refused for an edge with a recorded declaration (`TEN08`). | 120, 319, 450 |
@@ -65,7 +65,7 @@ A row that says "Closed since" was updated on 2026-12-25, after migrations 450, 
 | No unique index covers an edge's (source, target, relationship) any more; `create_symmetric_if_absent*` checks with `NOT EXISTS`, without a lock. `edges_no_self_loop` refuses a new self-tie (an `edges` table older than 001 has it from 496 on, and keeps the self-ties it already held). A factor is minted only for an edge between two claims, so an agent-to-agent edge has none. An edge signature covers `properties`, not `valid_to`. | 001, 017, 018, 496, `edge.rs`, `edge_signature.rs` |
 | An edge whose endpoints sit in two different groups is co-owned (072): readable only by a viewer in both groups. Two owners is the most the edge row can express. | 072 |
 | `edges.valid_from` / `valid_to` mean record validity: `valid_to` set means the edge is retired (`patch_edge`; 423 reads an edge as current while `valid_to IS NULL`). | 001, 423 |
-| `relation_registry` (416) mirrors `epigraph_core::relation_registry::REGISTRY`: per edge relationship, endpoint entity types, whether it moves belief, its PROV-O term. It has no direction, symmetry or inverse column, and no social relation is registered; that `contradicts` and `corroborates` are symmetric is a separate Rust constant (`SYMMETRIC_CLAIM_RELATIONSHIPS`). An unregistered name is unconstrained. 438 registered `CORROBORATED` as act-only: described there, and refused by every generic writer. | 416, 438 |
+| `relation_registry` (416) mirrors `epigraph_core::relation_registry::REGISTRY`: per edge relationship, endpoint entity types, whether it moves belief, its PROV-O term. It has no direction, symmetry or inverse column, and no social relation is registered; that `contradicts` and `corroborates` are symmetric is a separate Rust constant (`SYMMETRIC_CLAIM_RELATIONSHIPS`). An unregistered name is unconstrained. 438 registered `CORROBORATED` as act-only: described there, and refused by every generic writer. 500 registered `OPERATED_BY` and `MANUFACTURED_BY`, agent to agent. | 416, 438, 500 |
 | `external_identifiers` (423) is the crosswalk for claims, edges and papers (`record_kind`). Its unique index `external_identifiers_current_key` is `(record_group_id, scheme, external_id) WHERE is_current`, across every record kind: one current record per identity per owner group, whatever kind of record holds it. Agents are not a record kind. `agents.orcid` and `agents.ror_id` are format-checked columns from 001. | 001, 423 |
 | `agent_identity_links` (371) is the only record that two agents are the same person: an audited, reversible side link from an ingest author record to a registered human, with no edge rewrite. Only an administrator writes one; a live link is shown to a viewer who may see the human named and may read both sides. It refuses DELETE. | 371 |
 | `match_candidates` (036) and its tools (`find_cross_source_matches`, `decide_match_candidate`) hold CLAIM pairs for a human to decide: `claim_a` / `claim_b` are foreign keys to `claims`, so the table cannot hold an agent pair. It has no row security and no tenancy columns (069 lists it as PENDING: the pair alone is a near-duplicate oracle over the private corpus); `repos/match_candidate.rs` hides a pair only by joining both claims' visibility. 118 revokes DELETE from the application role ("no statement in this repository deletes a candidate"). 417 adds a candidate state (`candidate`, `committed`, `rejected`) to claims and edges. | 036, 069, 118, 417 |
@@ -118,8 +118,8 @@ of K1 are the exception: they are the feature's, and are in the kernel's registr
 | K2 | a declared group on an edge is always recorded, and never widened by a re-meet or a plain UPDATE; a registered relation can require a declaration | 260's promise that a declared edge is not widened fails when an endpoint is scoped (section 1) | yes. **Built** (450, 470), except the requirement flag, which is a column of K1 and waits with K1 |
 | K3 | `edge_evidence`, and a read rule: an edge must not reveal evidence the viewer cannot read (6.2). With it go two kernel functions, because the rule hides these rows from the extension's own session: an owning-group admin lists and withdraws the group's hidden edges by id, and a repeated write replaces a hidden row (4.5) | an edge can cite its evidence only in free-form `properties` today, and nothing bounds it by that evidence | as a neutral guard for any edge that cites evidence; ties would be its first user |
 | K4 | `agents.subject_kind`, with 405's CHECK restated (3.2) | the provenance route already creates organisations that no reader can tell from people | partly: see below |
-| K5 | `external_identifiers` gains the kind `agent`; `find_agent` takes an external id (7.1) | `agents.orcid` and `ror_id` are not in the crosswalk, so authors are matched by name | yes: 34864fb5 needs a strong identifier |
-| K6-merge | agent merge and revert over kernel rows (7.2) | duplicate author nodes exist now | yes: 34864fb5 needs it |
+| K5 | `external_identifiers` gains the kind `agent`; `find_agent` takes an external id (7.1) | `agents.orcid` and `ror_id` are not in the crosswalk, so authors are matched by name | yes. Not built: 34864fb5 reads the ORCID an ingest recorded on the `authored` edge instead, and `find_agent` searches `agents.orcid` and `ror_id` only |
+| K6-merge | agent merge and revert over kernel rows (7.2) | duplicate author nodes exist now | yes. Built for ingest author nodes (476, 503); merges of person and organisation nodes, and a verb for a group's own writer, are not (7.2) |
 | K6-erase | agent erase over kernel rows (section 8), driven by a neutral registry flag, with an administrator's route and tool of its own (10.1) | nothing erases an agent, and a document's author can ask for it too | yes for an ingest author; most of its rows serve this feature |
 | K7 | 396's audience estimate leaves out scoped agents (6.3) | it counted other groups' scoped author nodes | yes. **Built** (474) |
 | K8 | an agent-to-agent edge event is listed only to a viewer who may read the edge | the event list showed events about private agent edges (section 1) | yes. **Built** (450 and `EventRepository::list_query`) |
@@ -530,9 +530,9 @@ another group sees. Migration 474 (K7, built) restates it to the agents every re
 ### 6.4 Ingest-created author nodes
 
 405 covers team and private ingests: a group's author node is readable only through that group. What
-it left open (section 1) is 34864fb5's remaining work, which the build waits for (12.11). An author
-node may now be a tie endpoint (3.4), but it stays a separate row of a separate kind: a tie on it
-does not make it a person node, and no ingest writes a tie or a person node.
+it left open is closed (section 1). An author node may now be a tie endpoint (3.4), but it stays a
+separate row of a separate kind: a tie on it does not make it a person node, and no ingest writes a
+tie or a person node.
 
 ### 6.5 No sensitive attributes
 
@@ -599,6 +599,32 @@ does not make it a person node, and no ingest writes a tie or a person node.
 
 ### 7.2 Merge (K6)
 
+**Built for ingest author nodes** (476 and 503; `docs/tenancy/papers-tenancy-followup.md`, "Merge,
+redirect, revert"): the merge by a shared ORCID as part of a publicize or a share, a person's merge
+of two named nodes (`epigraph_merge_authors`, through `epigraph-operator merge-authors`), its undo
+(`epigraph_revert_agent_merge`) and the redirect of an old id. Both verbs are the maintenance
+role's. What holds there, and what a later merge of person nodes keeps to:
+
+- **An undone merge stays apart.** The undo marks the pair in `agent_kept_distinct`. While the mark
+  is current no publicize or share merges the two, whatever ORCID they share, directly or through a
+  third node that has taken in either of them. The mark also covers the group's other nodes of that
+  author, by the merge's ORCID or by a key of a node the undone one had taken in, so a later ingest
+  does not bring the merge back. Such an act leaves the node where it is and reports
+  `kept_distinct`. Only a person who names both nodes joins them again: that ends the mark, and
+  undoing that merge sets it again.
+- **A merge closes a repeated authorship and no other relation.** Where both nodes are credited on
+  one claim or document in the same way, one row is closed. Two rows of any other relation, such as
+  two affiliations with different dates, or a claim the author repeated or interpreted, are both
+  kept. The undo restores exactly what its merge
+  closed, from the merge's record.
+- **The reason is a code** from a fixed list, for a merge and for an undo
+  (`epigraph_author_merge_reasons`): no free text about a person enters the merge's record or the
+  security log.
+
+Not built: a merge of person or organisation nodes, a merge or undo by a group's own writer over MCP
+or REST, the merge of two nodes of one scope when the second is given the ORCID of the first, and a
+"kept distinct" decision without a merge before it. The rest of this section is the design for those.
+
 `merge_agents(canonical, duplicates[], reason_code)` follows 406's paper merge, which is reviewed and
 revertible. It rewrites kernel rows that no application session can write, so it is a kernel function
 and a kernel tool, and it works with no extension installed:
@@ -609,7 +635,7 @@ and a kernel tool, and it works with no extension installed:
   the revert can move it back. The old ends are also what the edge's signature covered: a re-pointed
   edge reports that its content no longer matches, as any re-pointed edge does;
 - three cases need a rule of their own. An edge between the duplicate and the survivor would become a
-  self-loop: it is retired and recorded, not moved. A symmetric relation (5.1) has its ends put back
+  self-loop: it is retired and recorded, not moved (built). A symmetric relation (5.1) has its ends put back
   in canonical order. Two current rows that now state one tie are both kept, because the kernel does
   not read `properties.tie`, and the social reads report them as one hop with both rows' evidence;
 - re-point 371's identity-link references, and leave a `merged_into` redirect so an old id resolves
@@ -635,7 +661,8 @@ Who may merge, and when:
   system, since distinct people share names (34864fb5 (6)). It is reported, and can become a
   candidate (7.3).
 - A principal is never merged; it is linked (3.3). `merge_agents` refuses a principal pair and
-  records a "kept distinct" decision with its reason code in `agent_merges` (12.12), which
+  records a "kept distinct" decision with its reason code (12.12; in `agent_kept_distinct`, whose rows
+  only an undo writes today), which
   8bd5bca8's DONE accepts. The ingest author rows of the set are linked to the principal through 371
   or merged into a person node.
 
@@ -654,9 +681,9 @@ The kernel does not file into this table. The follow-up to 12.14 (a) says that 3
 files its name-only candidates here, and 34864fb5's own DONE condition asks for a filed candidate.
 But the table is in the extension, and that widening is kernel work which must finish before the
 build starts. So a widening that meets a public node of the same name and no shared ORCID merges
-nothing: the kernel leaves both nodes as they are and says so in its answer (S3), and 34864fb5's
-DONE text is amended to match. The extension's `find_agent_matches` finds such pairs later, from the
-nodes themselves.
+nothing: the kernel leaves both nodes as they are and says so in its answer (S3, built as
+`name_match`), and 34864fb5's DONE text is amended to match. The extension's `find_agent_matches`
+finds such pairs later, from the nodes themselves.
 
 ## 8. Erasure as a unit (1c02326b (6)), and the report of what is held
 

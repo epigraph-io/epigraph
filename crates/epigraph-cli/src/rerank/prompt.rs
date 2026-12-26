@@ -4,6 +4,7 @@
 //! reused by both the original global-join CLI and the new candidates-table
 //! library entry point.
 
+use crate::enrichment::llm_client::typed_answer;
 use crate::rerank::candidates::{
     CandidatePair, DiscardReason, DiscardedEntry, ValidationResult, VALID_RELATIONSHIPS,
 };
@@ -92,42 +93,54 @@ pub(crate) fn truncate(s: &str, max_len: usize) -> String {
 pub(crate) struct ParsedBatch {
     pub results: Vec<ValidationResult>,
     pub discards: Vec<DiscardedEntry>,
+    /// One line per discard, for the operator: the entry's place in the reply
+    /// and the fixed text of its reason. Never the entry, which the model wrote.
+    pub warnings: Vec<String>,
 }
 
 /// Parse and validate the LLM's JSON response into `ValidationResult`s,
-/// recording why each rejected entry was dropped.
+/// recording why each rejected entry was dropped and printing it on stderr.
 pub(crate) fn parse_validation_response(
     json: &serde_json::Value,
     batch_size: usize,
 ) -> ParsedBatch {
+    let parsed = read_validation_response(json, batch_size);
+    for warning in &parsed.warnings {
+        eprintln!("  WARNING: {warning}");
+    }
+    parsed
+}
+
+fn read_validation_response(json: &serde_json::Value, batch_size: usize) -> ParsedBatch {
     let arr = match json.as_array() {
         Some(a) => a,
         None => {
-            eprintln!("  WARNING: {}", DiscardReason::ResponseNotArray.as_str());
             return ParsedBatch {
                 results: Vec::new(),
                 discards: vec![DiscardedEntry {
                     pair_index: None,
                     reason: DiscardReason::ResponseNotArray,
                 }],
+                warnings: vec![DiscardReason::ResponseNotArray.as_str().to_string()],
             };
         }
     };
 
     let mut results = Vec::new();
     let mut discards = Vec::new();
+    let mut warnings = Vec::new();
     // Names the entry by its place in the reply. Its content is left out of the
     // log, the parser's error included, which quotes it: it may hold text of the
     // claims.
     let mut discard = |position: usize, pair_index: Option<usize>, reason: DiscardReason| {
-        eprintln!(
-            "  WARNING: entry {position} of the reply: {}",
+        warnings.push(format!(
+            "entry {position} of the reply: {}",
             reason.as_str()
-        );
+        ));
         discards.push(DiscardedEntry { pair_index, reason });
     };
     for (position, item) in arr.iter().enumerate() {
-        let parsed: ValidationResult = match serde_json::from_value(item.clone()) {
+        let parsed: ValidationResult = match typed_answer(item.clone()) {
             Ok(v) => v,
             Err(_) => {
                 // Read `pair_index` straight off the raw entry: deserialization
@@ -195,7 +208,11 @@ pub(crate) fn parse_validation_response(
         results.push(parsed);
     }
 
-    ParsedBatch { results, discards }
+    ParsedBatch {
+        results,
+        discards,
+        warnings,
+    }
 }
 
 // =============================================================================
@@ -323,20 +340,6 @@ mod tests {
         }
     }
 
-    /// The reranker INSERTs its claim -> claim edge itself, outside the edge
-    /// repository's registry check, so no name it accepts may be a relation
-    /// the registry refuses between claims.
-    #[test]
-    fn no_accepted_relationship_is_refused_between_claims() {
-        for rel in VALID_RELATIONSHIPS {
-            assert_eq!(
-                epigraph_core::relation_registry::write_refusal(rel, "claim", "claim"),
-                None,
-                "{rel}"
-            );
-        }
-    }
-
     #[test]
     fn test_build_prompt_truncates_long_content() {
         let long_content = "A".repeat(500);
@@ -365,6 +368,35 @@ mod tests {
         assert!(results[0].valid);
         assert_eq!(results[0].relationship.as_deref(), Some("supports"));
         assert!((results[0].strength.unwrap() - 0.75).abs() < f64::EPSILON);
+    }
+
+    /// The warnings are printed, and a model can answer with the claims it was
+    /// shown.
+    #[test]
+    fn a_warning_places_a_refused_answer_and_does_not_quote_it() {
+        let item = serde_json::json!({
+            "pair_index": 0, "valid": "quokka\nclaim", "rationale": ""
+        });
+        let json = serde_json::json!([
+            item,
+            {"pair_index": 1, "valid": true, "relationship": "quokka\nlink", "rationale": ""},
+        ]);
+        let parsed = read_validation_response(&json, 2);
+        assert_eq!(parsed.discards.len(), 2);
+        assert_eq!(
+            parsed.warnings,
+            [
+                format!(
+                    "entry 0 of the reply: {}",
+                    DiscardReason::EntrySchemaMismatch.as_str()
+                ),
+                format!(
+                    "entry 1 of the reply: {}",
+                    DiscardReason::RelationshipOutOfVocabulary.as_str()
+                ),
+            ]
+        );
+        assert!(parsed.warnings.iter().all(|w| !w.contains("quokka")));
     }
 
     #[test]

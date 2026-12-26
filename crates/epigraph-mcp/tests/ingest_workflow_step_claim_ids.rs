@@ -11,6 +11,11 @@
 //! * `the_list_ends_before_a_step_the_caller_cannot_read`: another caller's
 //!   re-ingest of a public workflow is shown the steps before the hidden one
 //!   and no others.
+//! * `the_list_ends_after_a_repeated_text_the_caller_reads`: a step after a
+//!   repeated operation or step text is not listed, even for the author, while
+//!   `get_workflow_plan`'s `chain_order` has it.
+//! * `an_older_generations_order_holds_for_shared_steps`: entry `i` of a new
+//!   generation is not the submitted step `i`.
 //!
 //! The field is absent when nothing was stored for a near-identical goal:
 //! `ingest_workflow_matches_existing.rs`.
@@ -56,21 +61,38 @@ async fn ingest(
     name: &str,
     steps: [&str; 3],
 ) -> Value {
-    let step = |s: &str| {
-        json!({"compound": s, "rationale": "", "operations": [], "generality": [],
-               "confidence": 0.9})
-    };
+    let [a, b, c] = steps.map(|s| step(s, &[]));
+    ingest_phases(server, viewer, auth, name, 0, vec![vec![a, b], vec![c]]).await
+}
+
+fn step(text: &str, operations: &[&str]) -> Value {
+    json!({"compound": text, "rationale": "", "operations": operations,
+           "generality": vec![0; operations.len()], "confidence": 0.9})
+}
+
+/// A public `generation` of `name` with one phase per element of `phases`.
+async fn ingest_phases(
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    auth: &AuthContext,
+    name: &str,
+    generation: u32,
+    phases: Vec<Vec<Value>>,
+) -> Value {
+    let phases: Vec<Value> = phases
+        .into_iter()
+        .enumerate()
+        .map(|(i, steps)| {
+            json!({"title": format!("Phase {i}"), "steps": steps,
+                   "summary": format!("Phase {i} of generation {generation} of {name}")})
+        })
+        .collect();
     let extraction = serde_json::from_value(json!({
         "source": {"canonical_name": name, "goal": format!("The goal of {name}"),
-                   "generation": 0, "metadata": {}},
+                   "generation": generation, "metadata": {}},
         "thesis": format!("The thesis of {name}"),
         "thesis_derivation": "TopDown",
-        "phases": [
-            {"title": "Prepare", "summary": format!("Prepare for {name}"),
-             "steps": [step(steps[0]), step(steps[1])]},
-            {"title": "Finish", "summary": format!("Finish {name}"),
-             "steps": [step(steps[2])]},
-        ],
+        "phases": phases,
         "relationships": [],
     }))
     .expect("extraction");
@@ -212,4 +234,59 @@ async fn the_list_ends_before_a_step_the_caller_cannot_read(pool: PgPool) {
     let cut = ingest(&server, &other, &other_auth, "step-ids-hidden", STEPS).await;
     assert_eq!(cut["already_ingested"], true, "calibration: {cut}");
     assert_eq!(listed(&cut), steps[..1]);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_list_ends_after_a_repeated_text_the_caller_reads(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (_, auth, viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let [a, b, c] = STEPS;
+    let shared = &["Read the display"][..];
+    for (name, steps) in [
+        (
+            "step-ids-operation",
+            vec![step(a, shared), step(b, shared), step(c, &[])],
+        ),
+        (
+            "step-ids-repeat",
+            vec![step(a, &[]), step(b, &[]), step(a, &[]), step(c, &[])],
+        ),
+    ] {
+        let answer = ingest_phases(&server, &viewer, &auth, name, 0, vec![steps]).await;
+        let workflow = workflow_id(&answer);
+        let stored = stored_steps(&pool, workflow).await;
+        let texts: Vec<&str> = stored.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts, STEPS, "{name}: calibration: the plan as stored");
+        let ids: Vec<Uuid> = stored.iter().map(|(id, _)| *id).collect();
+        assert_eq!(listed(&answer), ids[..2], "{name}");
+
+        let plan = first_text(
+            &epigraph_mcp::tools::workflow_plan::get_workflow_plan(
+                &server,
+                &viewer,
+                serde_json::from_value(json!({"workflow_id": workflow})).expect("plan params"),
+            )
+            .await
+            .expect("plan"),
+        );
+        assert_eq!(plan["chain_order"], json!(ids), "{name}: {plan}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_older_generations_order_holds_for_shared_steps(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (_, auth, viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let [a, b, _] = STEPS;
+    let name = "step-ids-generations";
+    let one_phase = vec![vec![step(a, &[]), step(b, &[])]];
+    let first = ingest_phases(&server, &viewer, &auth, name, 0, one_phase).await;
+    let swapped = vec![vec![step(b, &[])], vec![step(a, &[])]];
+    let second = ingest_phases(&server, &viewer, &auth, name, 1, swapped).await;
+    assert_eq!(second["already_ingested"], false, "calibration: {second}");
+    let stored = stored_steps(&pool, workflow_id(&second)).await;
+    let texts: Vec<&str> = stored.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts, [b, a], "calibration: stored in the submitted order");
+    assert_eq!(listed(&second), listed(&first));
+    assert_eq!(listed(&second), [stored[1].0, stored[0].0]);
 }

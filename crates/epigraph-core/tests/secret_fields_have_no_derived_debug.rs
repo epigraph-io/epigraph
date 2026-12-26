@@ -1,4 +1,5 @@
-//! A type that holds a secret does not derive `Debug`.
+//! A type that holds a secret does not derive `Debug`, and a span records no
+//! credential.
 //!
 //! The rule: under `crates/*/src` and `services/*/src`, a `struct` or `enum`
 //! that derives `Debug` has no text or byte field (or one-value enum variant)
@@ -8,13 +9,24 @@
 //! `epigraph-api/src/routes/elevation.rs::CreateTicketResponse`) and has a test
 //! that formats it with a marker value.
 //!
-//! A field whose name ends like a secret and is not one is registered in
-//! [`NOT_SECRET`] with the reason; an entry that no longer matches fails.
+//! In the same directories, an `#[instrument]` function skips every argument
+//! (`skip(..)` or `skip_all`) whose name ends like a secret or is in
+//! [`SPAN_CREDENTIALS`], and every connection-options argument.
 //!
-//! Limits: the scan goes by NAME, so a secret in a field called `value` or
-//! `code`, one inside another type (a map, a nested struct) and one in a
-//! hand-written `Debug` are not seen. Test directories are not scanned. The
-//! scan is textual and adds no dependency.
+//! A field or argument whose name ends like a secret and is not one is
+//! registered in [`NOT_SECRET`] with the reason; an entry that no longer
+//! matches fails.
+//!
+//! Limits. The scan is textual and adds no dependency. It does not see:
+//! - by NAME: a field whose name does not end like [`SECRET_NAME_ENDINGS`]
+//!   (`value`, `code`, `state`, a plural, `token_value`);
+//! - by TYPE: a field whose type does not spell `String`, `str` or `u8` (a type
+//!   alias, a generic `T`, `OsString`, `HeaderValue`, `Bytes`, a JSON value, a
+//!   nested struct);
+//! - other printers: a hand-written `Debug`, a `tracing` macro's field, an
+//!   `#[instrument(fields(..))]` expression, or an argument that holds a
+//!   credential under another name (`id`);
+//! - test directories.
 //!
 //! CI selection: declared in `.github/scripts/test-shard.py` (WALKERS).
 
@@ -33,6 +45,8 @@ const SECRET_NAME_ENDINGS: &[&str] = &[
     "apikey",
     "privatekey",
     "signingkey",
+    "secretkey",
+    "encryptionkey",
     "agentkey",
     "basekey",
     "basekeyhex",
@@ -45,7 +59,19 @@ const SECRET_NAME_ENDINGS: &[&str] = &[
     "ticket",
 ];
 
-/// (file, type, field or variant, why it is not a secret).
+/// Argument names that are a credential in a span: the id in a ceremony's URL
+/// (`epigraph-api/src/serving.rs::loggable_path` masks it), an authorization
+/// code, a challenge. With `Uuid` for the ids: an `act: &str` is an act's name.
+const SPAN_CREDENTIALS: &[(&str, &str)] = &[
+    ("enrollment", "Uuid"),
+    ("act", "Uuid"),
+    ("admin_act", "Uuid"),
+    ("code", ""),
+    ("challenge", ""),
+];
+
+/// (file, type or function, field, variant or argument, why it is not a
+/// secret).
 const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
     (
         "crates/epigraph-api/src/boot.rs",
@@ -70,6 +96,12 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
         "Citation",
         "token",
         "a word of the linted text that looks like a claim id",
+    ),
+    (
+        "crates/epigraph-db/src/repos/elevation_ceremony.rs",
+        "record_standing_refusal",
+        "code",
+        "the refusal's code, a fixed word of the audit row",
     ),
 ];
 
@@ -168,12 +200,14 @@ fn words(s: &[char]) -> Vec<String> {
         .collect()
 }
 
-/// `s` split at its top-level commas (`<` and `>` count as brackets).
+/// `s` split at its top-level commas (`<` and `>` count as brackets, the `>`
+/// of `->` does not).
 fn split_commas(s: &[char]) -> Vec<&[char]> {
     let (mut depth, mut from, mut parts) = (0, 0, Vec::new());
     for (i, c) in s.iter().enumerate() {
         match c {
             '(' | '[' | '{' | '<' => depth += 1,
+            '>' if i > 0 && s[i - 1] == '-' => {}
             ')' | ']' | '}' | '>' => depth -= 1,
             ',' if depth == 0 => {
                 parts.push(&s[from..i]);
@@ -186,10 +220,15 @@ fn split_commas(s: &[char]) -> Vec<&[char]> {
     parts
 }
 
-/// Is `name: ty` (or `Name(ty)`) secret text or bytes by the rule above?
-fn is_secret(name: &str, ty: &[char]) -> bool {
+/// Does `name` end like a secret?
+fn named_like_a_secret(name: &str) -> bool {
     let n = name.replace('_', "").to_lowercase();
     SECRET_NAME_ENDINGS.iter().any(|e| n.ends_with(e))
+}
+
+/// Is `name: ty` (or `Name(ty)`) secret text or bytes by the rule above?
+fn is_secret(name: &str, ty: &[char]) -> bool {
+    named_like_a_secret(name)
         && words(ty)
             .iter()
             .any(|w| matches!(w.as_str(), "String" | "str" | "u8"))
@@ -287,6 +326,76 @@ fn scan(src: &str) -> (Vec<(String, String)>, usize) {
     (hits, seen)
 }
 
+/// `(function, argument)` of every credential an `#[instrument]` in `src`
+/// records, and how many `#[instrument]` functions were read.
+fn scan_spans(src: &str) -> (Vec<(String, String)>, usize) {
+    let s = blank_non_code(src);
+    let (mut hits, mut seen, mut i) = (Vec::new(), 0, 0);
+    while i < s.len() {
+        if s[i] != '#' || s.get(i + 1) != Some(&'[') {
+            i += 1;
+            continue;
+        }
+        let end = after_close(&s, i + 1);
+        let attr = &s[i + 2..end - 1];
+        i = end;
+        let path = attr.iter().position(|c| *c == '(').unwrap_or(attr.len());
+        if words(&attr[..path]).last().map(String::as_str) != Some("instrument") {
+            continue;
+        }
+        let settings = match attr.get(path) {
+            Some(_) => split_commas(&attr[path + 1..after_close(attr, path) - 1]),
+            None => Vec::new(),
+        };
+        let mut skipped = settings.iter().map(|p| words(p)).filter_map(|mut w| {
+            let skips = matches!(w.first().map(String::as_str), Some("skip" | "skip_all"));
+            skips.then(|| w.split_off(1))
+        });
+        let skip_all = settings.iter().any(|p| words(p) == ["skip_all"]);
+        let skipped = skipped.next().unwrap_or_default();
+
+        // `[attributes] [pub] [async] fn name [<generics>] ( arguments )`.
+        let rest = skip_attributes(&s[i..]);
+        let mut depth = 0;
+        let Some(open) = rest.iter().enumerate().position(|(k, c)| {
+            match c {
+                '<' => depth += 1,
+                '>' if rest[k - 1] != '-' => depth -= 1,
+                _ => {}
+            }
+            // Not the parenthesis of `pub(crate)`.
+            *c == '(' && depth == 0 && words(&rest[..k]).iter().any(|w| w == "fn")
+        }) else {
+            continue;
+        };
+        let head = words(&rest[..open]);
+        let Some(f) = head.iter().position(|w| w == "fn") else {
+            continue;
+        };
+        seen += 1;
+        if skip_all {
+            continue;
+        }
+        for arg in split_commas(&rest[open + 1..after_close(rest, open) - 1]) {
+            let arg = skip_attributes(arg);
+            let Some(colon) = arg.iter().position(|c| *c == ':') else {
+                continue;
+            };
+            let name = words(&arg[..colon]).pop().unwrap_or_default();
+            let ty = words(&arg[colon + 1..]);
+            let credential = named_like_a_secret(&name)
+                || ty.iter().any(|w| w.ends_with("ConnectOptions"))
+                || SPAN_CREDENTIALS
+                    .iter()
+                    .any(|(n, t)| *n == name && (t.is_empty() || ty.iter().any(|w| w == t)));
+            if credential && !skipped.contains(&name) {
+                hits.push((head[f + 1].clone(), name));
+            }
+        }
+    }
+    (hits, seen)
+}
+
 /// Every `.rs` file under `dir`, recursively.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -303,7 +412,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn no_type_with_a_secret_field_derives_debug() {
+fn no_debug_derive_or_span_shows_a_secret() {
     let root = Path::new(ROOT);
     let mut files = Vec::new();
     for group in ["crates", "services"] {
@@ -316,16 +425,20 @@ fn no_type_with_a_secret_field_derives_debug() {
     }
     files.sort();
 
-    let (mut found, mut types) = (Vec::new(), 0);
+    let (mut found, mut types, mut spans) = (Vec::new(), 0, 0);
     for f in &files {
         let src = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
         let rel = f.strip_prefix(root).unwrap().to_string_lossy().into_owned();
         let (hits, seen) = scan(&src);
         types += seen;
         found.extend(hits.into_iter().map(|(t, m)| (rel.clone(), t, m)));
+        let (hits, seen) = scan_spans(&src);
+        spans += seen;
+        found.extend(hits.into_iter().map(|(f, a)| (rel.clone(), f, a)));
     }
     // Calibration: the walk and the parser saw the tree.
     assert!(types > 1000, "only {types} types deriving Debug were read");
+    assert!(spans > 400, "only {spans} instrumented functions were read");
 
     let new: Vec<String> = found
         .iter()
@@ -338,9 +451,10 @@ fn no_type_with_a_secret_field_derives_debug() {
         .collect();
     assert!(
         new.is_empty(),
-        "{} secret field(s) in a type that derives Debug. Drop `Debug` from the derive, or \
-         write it by hand with \"<redacted>\" for the field; a field that is not a secret goes \
-         in NOT_SECRET with the reason:\n{}",
+        "{} secret field(s) in a type that derives Debug, or argument(s) an #[instrument] \
+         records. For a type, drop `Debug` from the derive or write it by hand with \
+         \"<redacted>\" for the field; for a function, name the argument in `skip(..)`. What \
+         is not a secret goes in NOT_SECRET with the reason:\n{}",
         new.len(),
         new.join("\n")
     );
@@ -398,6 +512,14 @@ fn the_scan_reads_each_shape_of_declaration() {
             "K.base_key"
         ]
     );
+    // A function-typed field does not hide the ones after it.
+    assert_eq!(
+        hits(
+            "#[derive(Debug)] struct F { f: fn(u8) -> u8, token: String, \
+             secret_key: Vec<u8>, encryption_key: [u8; 32] }"
+        ),
+        ["F.token", "F.secret_key", "F.encryption_key"]
+    );
     // Not secrets, or not derived.
     assert_eq!(
         hits(
@@ -408,6 +530,39 @@ fn the_scan_reads_each_shape_of_declaration() {
              impl std::fmt::Debug for C {}
              // #[derive(Debug)] struct D { token: String }
              "
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn the_span_scan_reads_each_shape_of_function() {
+    let hits = |src: &str| -> Vec<String> {
+        scan_spans(src)
+            .0
+            .into_iter()
+            .map(|(f, a)| format!("{f}.{a}"))
+            .collect()
+    };
+    assert_eq!(
+        hits(
+            "#[instrument] pub(crate) async fn a(conn: &mut C, ticket: Uuid) {}
+             #[tracing::instrument(skip(conn), fields(n = f(1, 2)))]
+             /// Docs.
+             #[must_use]
+             pub fn b<F: Fn(u8) -> u8, E>(f: F, mut api_key: &str, act: Uuid) -> u8 { 0 }
+             #[instrument(level = 1, skip(self))]
+             fn c(&self, options: PgConnectOptions, code: &str) {}"
+        ),
+        ["a.ticket", "b.api_key", "b.act", "c.options", "c.code"]
+    );
+    // Skipped, not a credential, or not instrumented.
+    assert_eq!(
+        hits(
+            "#[instrument(skip(conn, ticket))] fn a(conn: C, ticket: Uuid) {}
+             #[instrument(skip_all, fields(id = 1))] fn b(token: &str) {}
+             #[instrument] fn c(act: &str, client: Uuid, options: PoolOptions) {}
+             #[must_use] fn d(token: &str) {}"
         ),
         Vec::<String>::new()
     );

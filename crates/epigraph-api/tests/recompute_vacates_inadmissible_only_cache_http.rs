@@ -38,7 +38,7 @@
 
 mod viewer_fixture;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use epigraph_api::middleware::bearer::{AuthContext, ViewerExtractor};
@@ -156,9 +156,14 @@ fn is_vacuous(c: &Cache, frame: Uuid) -> bool {
 /// full ignorance, with no BBA the reader can trace.
 async fn assert_served_ignorance(state: &AppState, pool: &PgPool, reader: Uuid, claim: Uuid) {
     let viewer = Viewer::resolve(pool, reader).await.expect("viewer");
-    let Json(served) = get_claim_belief(ViewerExtractor(viewer), State(state.clone()), Path(claim))
-        .await
-        .unwrap_or_else(|e| panic!("get_claim_belief failed: {e:?}"));
+    let Json(served) = get_claim_belief(
+        ViewerExtractor(viewer),
+        State(state.clone()),
+        Path(claim),
+        Query(Default::default()),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("get_claim_belief failed: {e:?}"));
     assert!(
         near(served.pignistic_prob, 0.5)
             && near(served.belief, 0.0)

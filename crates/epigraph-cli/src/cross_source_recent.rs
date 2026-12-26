@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epigraph_core::labels::STATUS_CLAIM_LABELS;
+use epigraph_db::repos::corpus_stats::CROSS_SOURCE_SEED_RULE;
 use epigraph_db::repos::match_candidate::STRUCTURAL_LEVELS;
 use epigraph_embeddings::EmbeddingService;
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
@@ -167,20 +168,25 @@ pub async fn select_recent_seeds(
 /// # Errors
 /// The query failing.
 pub async fn select_due_seeds(pool: &PgPool, limit: i64) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(&due_seeds_sql())
+        .bind(&STRUCTURAL_LEVELS[..])
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+/// [`select_due_seeds`]'s query. A condition on which claims are seeds goes in
+/// [`CROSS_SOURCE_SEED_RULE`], which `system_stats` counts with too.
+#[must_use]
+pub fn due_seeds_sql() -> String {
+    format!(
         "SELECT id FROM claims
-         WHERE COALESCE(is_current, true) = true
-           AND (last_match_scan_at IS NULL
+         WHERE (last_match_scan_at IS NULL
                 OR last_match_scan_at < now() - INTERVAL '7 days')
-           AND embedding IS NOT NULL
-           AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($2::text[]))
+           AND {CROSS_SOURCE_SEED_RULE}
          ORDER BY created_at DESC
-         LIMIT $1",
+         LIMIT $2"
     )
-    .bind(limit)
-    .bind(&STRUCTURAL_LEVELS[..])
-    .fetch_all(pool)
-    .await
 }
 
 /// What one sweep pass runs the matcher with. Both the default sweep and
@@ -207,10 +213,12 @@ pub struct SweepInputs {
 /// `--recent` for good and from the default sweep for 7 days, so these seeds of
 /// a run that succeeds stay due as well:
 ///
-/// - a seed of a pair whose model call failed or that the run did not reach;
+/// - a seed of a pair whose model call failed or that the run did not reach,
+///   until the pair is parked;
 /// - a seed with a pair the model declined in this run
 ///   (`RunReport::given_up_pairs`) and no verdict on any other pair. The next
-///   run does not ask about that pair again and finishes the seed.
+///   run does not ask about that pair again and finishes the seed;
+/// - the same beside a pair this run parked (`RunReport::parked_pairs`).
 ///
 /// The blockers and the pair scorer both read on `scorer`, the sweep's
 /// maintenance session (its connection and bypass viewer together).
@@ -237,10 +245,15 @@ pub async fn sweep_seeds(
         },
     )
     .await?;
-    let given_up: HashSet<(Uuid, Uuid)> = report.given_up_pairs.iter().copied().collect();
+    let done_with: HashSet<(Uuid, Uuid)> = report
+        .given_up_pairs
+        .iter()
+        .chain(&report.parked_pairs)
+        .copied()
+        .collect();
     let mut unfinished: HashSet<Uuid> = HashSet::new();
     for &(a, b) in report.unanswered_pairs.iter().chain(&report.unasked_pairs) {
-        let settled = given_up.contains(&(a, b));
+        let settled = done_with.contains(&(a, b));
         unfinished.extend(
             [a, b]
                 .into_iter()

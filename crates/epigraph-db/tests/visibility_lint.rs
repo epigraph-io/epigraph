@@ -4453,6 +4453,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "atlas_map.rs",
+        "lock_all_maps_for_publish",
+        "NO TENANT ROW READ. Takes lock_map_for_publish's lock for every `groups` row that can \
+         have a map, for a seal on the maintenance connection; it returns nothing.",
+    ),
+    (
+        "atlas_map.rs",
         "lock_map_for_build",
         "NO ROW READ. Takes the session-level `pg_advisory_lock` on the same key as \
          lock_map_for_publish, so an operator build and the nightly's publish of one map \
@@ -4647,6 +4653,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          neighbourhood ids and counts. Called by `seal_claims_conn`, \
          bounded to the claims it sealed, and by `clear_sealed_conn`, both on the maintenance \
          connection. Which rows go depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_text_conn",
+        "WRITE, through `clear_atlas_runs`, plus the maps' `readable_set_epochs` counters; it \
+         returns a count. Called by `seal_claims_conn`, bounded to the runs that drew the claims it \
+         sealed, and by `clear_sealed_conn`, both on the maintenance connection. Which runs go \
+         depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_runs",
+        "WRITE. Private body of `clear_atlas_text_conn` and `clear_atlas_run_since_conn`: replaces \
+         sealed nodes' labels and every name in the `atlas_map_levels` documents, and the naming \
+         record in `atlas_map_runs.params`, of runs that drew a sealed claim; it returns owner ids. \
+         Which runs go depends on `claim_encryption`, not on who asks.",
     ),
     (
         "seal_map_rows.rs",
@@ -7620,11 +7642,26 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "pool::restore_statement_timeout",
         ],
     ),
+    // write: the publisher's own unpublished run, cleared in the transaction that publishes it, for
+    // the claims `claim_encryption` holds, whoever asks. It returns nothing to the caller. The
+    // counter read before it takes the viewer.
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_run_since_conn",
+        &["Self::clear_atlas_runs"],
+    ),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     (
         "semantic_link.rs",
         "retract",
         &["sqlx::query_as(WITH).fetch_one"],
+    ),
+    // session: the `set_config(.., true)` time bound of the viewer-spliced look-up of
+    // people after it, as `atlas_serve.rs::read_co_owned_leaf_edges`; it reads no row.
+    (
+        "sources.rs",
+        "name_people",
+        &["sqlx::query(SELECT).execute"],
     ),
     // session: as `privatization.rs::select`.
     (
@@ -7696,7 +7733,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // session: as `search_by_goal_embedding_since` (above): MCP `find_workflow`'s hierarchical
-    // leg and the store-time workflow match (backlog b00aa40e).
+    // leg (backlog b00aa40e).
     (
         "workflow.rs",
         "search_hierarchical_by_embedding_scored",
@@ -7706,6 +7743,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_exact_vector_scan",
             "begin_iterative_ivfflat",
         ],
+    ),
+    // session: `begin_bounded_scan` opens the transaction and sets its timeout; the one read
+    // after it is the viewer-spliced `sql`. The store-time goal match (backlog b8dfc935).
+    (
+        "workflow.rs",
+        "goal_match_candidates",
+        &["begin_bounded_scan"],
     ),
     // session: `begin_bounded_scan` opens the transaction and sets its timeout; the one read
     // after it is the viewer-spliced `sql`.

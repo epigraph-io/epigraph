@@ -67,6 +67,10 @@ fn each_verbs_help_opens_with_its_own_description() {
             "Name another owner for listed ACTIVE agent OAuth clients",
         ),
         (
+            "retype-agents",
+            "Store the right type on listed software agents typed `human`",
+        ),
+        (
             "backfill-snapshot-groups",
             "Record the group of listed prompt snapshots that name none",
         ),

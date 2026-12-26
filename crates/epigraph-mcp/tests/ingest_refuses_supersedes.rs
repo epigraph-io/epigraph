@@ -14,6 +14,9 @@
 //! (`do_ingest_document`, which the CLI binary also calls, and
 //! `do_ingest_document_spine`), and `ingest_workflow`.
 //!
+//! The same entry points refuse, the same way, `CORROBORATED` and a relation the
+//! registry enforces between other types than two claims.
+//!
 //! Each test has a CONTROL with `supports`, the same paths, that lands, so the
 //! refusal is the relationship and nothing else. The HTTP workflow ingest is
 //! pinned in `epigraph-api/tests/workflow_ingest_refuses_supersedes_http.rs`.
@@ -705,4 +708,194 @@ async fn an_ingest_workflow_relationship_of_corroborated_is_refused(pool: PgPool
 async fn an_ingest_workflow_relationship_of_corroborated_is_refused_on_the_app_role(pool: PgPool) {
     let server = app_role_server(&pool).await;
     assert_ingest_workflow_refuses_corroborated(&pool, &server).await;
+}
+
+// ── Relations the registry enforces between other types than claim -> claim ──
+
+/// Every one but `CORROBORATED`, which has its own refusal above.
+const CLAIM_ENDS_REFUSED: [&str; 6] = [
+    "used",
+    "based_on",
+    "tests_hypothesis",
+    "associated_with",
+    "OPERATED_BY",
+    "MANUFACTURED_BY",
+];
+
+/// The refusal is the caller's payload error naming the entry and the types
+/// the relation joins.
+fn assert_wrong_typed_refused(err: &McpError, name: &str, what: &str) {
+    assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{what}: {err:?}");
+    assert!(
+        err.message
+            .contains(&format!("relationships[0].relationship {name:?}: "))
+            && err.message.contains("of type"),
+        "{what}: the refusal names the entry and the types: {err:?}"
+    );
+}
+
+async fn assert_no_wrong_typed_document(pool: &PgPool, tag: &str, name: &str, what: &str) {
+    assert_eq!(
+        papers_with_doi(pool, &doi(tag)).await,
+        0,
+        "{what}: no papers row"
+    );
+    assert_eq!(
+        claims_tagged(pool, &format!("k12a ingest {tag}")).await,
+        0,
+        "{what}: no claim"
+    );
+    assert_eq!(edges_spelled(pool, name).await, 0, "{what}: no {name} edge");
+}
+
+/// Every document entry (the two detached handlers with `wait: false`, inline
+/// and file path, the core and the spine) refuses an extraction naming one of
+/// these relations before any write. CONTROL: `generated`, typed but
+/// report-only, ingests through the core.
+async fn assert_every_document_entry_refuses_wrong_typed(pool: &PgPool, server: &EpiGraphMcpFull) {
+    let pool = pool.clone();
+    let viewer = fixture::public_viewer(&pool).await;
+
+    for (i, name) in CLAIM_ENDS_REFUSED.iter().enumerate() {
+        let tag = format!("rel-inline-{i}");
+        let err = ingest_document_inline(
+            server,
+            &viewer,
+            IngestDocumentInlineParams {
+                extraction: document(&tag, name),
+                wait: Some(false),
+                visibility: Some("public".to_string()),
+                group_id: None,
+                workflow_id: None,
+                refuse_other_scope_copy: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("refused by the handler, not queued");
+        assert_wrong_typed_refused(&err, name, "inline");
+        assert_no_wrong_typed_document(&pool, &tag, name, "inline").await;
+
+        let tag = format!("rel-file-{i}");
+        let file = CwdFixture::write(&document(&tag, name));
+        let err = ingest_document(server, &viewer, file.params(), None)
+            .await
+            .expect_err("refused by the file-path handler, not queued");
+        assert_wrong_typed_refused(&err, name, "file path");
+        assert_no_wrong_typed_document(&pool, &tag, name, "file path").await;
+
+        let tag = format!("rel-core-{i}");
+        let err = do_ingest_document(
+            server,
+            &viewer,
+            &document(&tag, name),
+            None,
+            epigraph_core::VisibilityChoice::Public,
+        )
+        .await
+        .expect_err("the core refuses it");
+        assert_wrong_typed_refused(&err, name, "core");
+        assert_no_wrong_typed_document(&pool, &tag, name, "core").await;
+
+        let tag = format!("rel-spine-{i}");
+        let err = do_ingest_document_spine(
+            server,
+            &viewer,
+            &document(&tag, name),
+            None,
+            epigraph_core::VisibilityChoice::Public,
+        )
+        .await
+        .expect_err("the spine refuses it");
+        assert_wrong_typed_refused(&err, name, "spine");
+        assert_no_wrong_typed_document(&pool, &tag, name, "spine").await;
+    }
+
+    do_ingest_document(
+        server,
+        &viewer,
+        &document("rel-core-control", "generated"),
+        None,
+        epigraph_core::VisibilityChoice::Public,
+    )
+    .await
+    .expect("CONTROL: the same document with a report-only relation ingests");
+    assert!(
+        edges_spelled(&pool, "generated").await >= 1,
+        "CONTROL: the relationship edge was written"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_document_entry_refuses_a_relation_of_other_types(pool: PgPool) {
+    let server = server(&pool).await;
+    assert_every_document_entry_refuses_wrong_typed(&pool, &server).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_document_entry_refuses_a_relation_of_other_types_on_the_app_role(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    assert_every_document_entry_refuses_wrong_typed(&pool, &server).await;
+}
+
+/// MCP `ingest_workflow` refuses an extraction naming one of these relations
+/// before its stamped transaction.
+async fn assert_ingest_workflow_refuses_wrong_typed(pool: &PgPool, server: &EpiGraphMcpFull) {
+    let pool = pool.clone();
+    let (h, _) = fixture::seed_human_operator(&pool, "rel-wf").await;
+    let auth = token(h);
+    let viewer = tools::viewer::request_viewer(server, Some(&auth))
+        .await
+        .expect("HTTP viewer");
+
+    for (i, name) in CLAIM_ENDS_REFUSED.iter().enumerate() {
+        let canonical = format!("rel-wf-{i}");
+        let err = tools::workflow_ingest::ingest_workflow(
+            server,
+            &viewer,
+            IngestWorkflowParams {
+                extraction: workflow(&canonical, name),
+                tenancy: None,
+                embed: Some(false),
+                force_new: None,
+            },
+            Some(&auth),
+        )
+        .await
+        .expect_err("a relation of other types is refused");
+        assert_wrong_typed_refused(&err, name, name);
+        assert_eq!(
+            workflows_named(&pool, &canonical).await,
+            0,
+            "{name}: no row"
+        );
+        assert_eq!(edges_spelled(&pool, name).await, 0, "{name}: no such edge");
+    }
+
+    tools::workflow_ingest::ingest_workflow(
+        server,
+        &viewer,
+        IngestWorkflowParams {
+            extraction: workflow("rel-wf-control", "generated"),
+            tenancy: None,
+            embed: Some(false),
+            force_new: None,
+        },
+        Some(&auth),
+    )
+    .await
+    .expect("CONTROL: the same workflow with a report-only relation ingests");
+    assert_eq!(workflows_named(&pool, "rel-wf-control").await, 1, "CONTROL");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_workflow_relation_of_other_types_is_refused(pool: PgPool) {
+    let server = server(&pool).await;
+    assert_ingest_workflow_refuses_wrong_typed(&pool, &server).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_workflow_relation_of_other_types_is_refused_on_the_app_role(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    assert_ingest_workflow_refuses_wrong_typed(&pool, &server).await;
 }

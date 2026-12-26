@@ -391,7 +391,7 @@ pub struct GetWorkflowPlanParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FindAgentParams {
     #[schemars(
-        description = "The name to look up (2 to 200 characters), or an ORCID / ROR id. Case-insensitive and accent-folded: 'jose nunez' finds 'José Núñez'."
+        description = "The name to look up (2 to 200 characters), or the ORCID / ROR id on the agent's own record (not one a document gives for its author). Case-insensitive and accent-folded: 'jose nunez' finds 'José Núñez'."
     )]
     pub name: String,
     #[schemars(
@@ -464,7 +464,7 @@ pub struct GetClaimParams {
     #[schemars(
         description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
                        including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
-                       Never stored. Cannot be combined with frame_id or perspective_id."
+                       Absent on a compound or a claim with no input you may read. Never stored. Cannot be combined with frame_id or perspective_id."
     )]
     #[serde(default)]
     pub viewer_lens: Option<bool>,
@@ -1643,7 +1643,7 @@ pub struct GetBeliefParams {
     #[schemars(
         description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
                        including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
-                       Never stored. Cannot be combined with frame_id or perspective_id."
+                       Absent on a compound or a claim with no input you may read. Never stored. Cannot be combined with frame_id or perspective_id."
     )]
     #[serde(default)]
     pub viewer_lens: Option<bool>,
@@ -2976,11 +2976,12 @@ pub struct NeighborhoodEdge {
 
 #[derive(Debug, Serialize)]
 pub struct NeighborhoodResponse {
-    /// The node the edges are read for: the id asked for, or the paper that id
-    /// was merged into (then `resolved_from` holds the id asked for).
+    /// The node the edges are read for: the id asked for, or the paper or author
+    /// record that id was merged into (then `resolved_from` holds the id asked
+    /// for).
     pub node_id: String,
-    /// The id asked for, when it names a paper since merged into `node_id`.
-    /// Absent otherwise.
+    /// The id asked for, when it names a paper or an author record since merged
+    /// into `node_id`. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_from: Option<String>,
     /// The node's entity type(s) as recorded on the edges this caller can see
@@ -3023,11 +3024,12 @@ pub struct TraverseEdge {
 
 #[derive(Debug, Serialize)]
 pub struct TraverseResponse {
-    /// The node the walk starts at: the id asked for, or the paper that id was
-    /// merged into (then `resolved_from` holds the id asked for).
+    /// The node the walk starts at: the id asked for, or the paper or author
+    /// record that id was merged into (then `resolved_from` holds the id asked
+    /// for).
     pub start_id: String,
-    /// The id asked for, when it names a paper since merged into `start_id`.
-    /// Absent otherwise.
+    /// The id asked for, when it names a paper or an author record since merged
+    /// into `start_id`. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_from: Option<String>,
     pub nodes: Vec<TraverseNode>,
@@ -3963,6 +3965,12 @@ pub struct CheckSheafConsistencyResponse {
     pub sections: Vec<SheafSectionEntry>,
     pub min_radius_threshold: f64,
     pub max_radius: f64,
+    /// Claims whose shortfall against their supporters is competition inside
+    /// their alternative set: not in any section's radius, listed here with
+    /// the rivals, largest first. Cut off and truncated as `sections` is.
+    pub alternative_competition: Vec<epigraph_engine::NodeCompetition>,
+    /// How many there are before the truncation.
+    pub alternative_competition_count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -3996,6 +4004,12 @@ pub struct SheafCohomologyResponse {
     pub ignorance_drift_count: usize,
     pub obstructions: Vec<CdstObstructionEntry>,
     pub obstruction_count: usize,
+    /// Supporting edges whose shortfall is competition inside the target's
+    /// alternative set: in `edge_count`, but in no H1 sum and no obstruction.
+    /// The 50 largest.
+    pub alternative_competition: Vec<epigraph_engine::EdgeCompetition>,
+    /// How many there are before the truncation.
+    pub alternative_competition_count: usize,
 }
 
 #[derive(Debug, Serialize)]

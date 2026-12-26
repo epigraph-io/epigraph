@@ -77,6 +77,72 @@ async fn an_extensions_http_error_is_logged_by_status_and_length() {
     logs_assert(|lines| not_in_this_servers_lines(lines, "quokka"));
 }
 
+/// What a dial says when the extension answers `initialize` under an id of its
+/// own, with `outcome` as the rest of the answer.
+async fn failed_dial(outcome: serde_json::Value) -> String {
+    let answer = move |axum::Json(_): axum::Json<serde_json::Value>| {
+        let mut body = serde_json::json!({ "jsonrpc": "2.0", "id": "quokka\nsecond line" });
+        body.as_object_mut()
+            .unwrap()
+            .extend(outcome.as_object().unwrap().clone());
+        async move { axum::Json(body) }
+    };
+    let router = axum::Router::new().route("/mcp", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    match epigraph_mcp::federation::client::discovery_session(&addr, "discovery-tok").await {
+        Ok(_) => panic!("the answer is not to this request"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_under_another_id_is_named_without_the_id() {
+    let result = serde_json::json!({ "result": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "serverInfo": { "name": "stub", "version": "0" },
+    }});
+    let error = serde_json::json!({ "error": { "code": -32600, "message": "quokka" } });
+    for outcome in [result, error] {
+        let said = failed_dial(outcome).await;
+        assert!(
+            said.ends_with("the extension answered initialize under another request id"),
+            "{said:?}"
+        );
+        assert!(!said.contains("quokka") && !said.contains('\n'), "{said:?}");
+    }
+}
+
+/// What an exchange says when the token endpoint answers `status` with `body`.
+async fn failed_exchange(status: u16, body: serde_json::Value) -> String {
+    let status = axum::http::StatusCode::from_u16(status).unwrap();
+    let answer = move || async move { (status, axum::Json(body)) };
+    let router = axum::Router::new().route("/oauth/token", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    epigraph_mcp::federation::client::TokenExchange::new(&url)
+        .expect("loopback")
+        .exchange("caller-token", "ext")
+        .await
+        .expect_err("no access token was issued")
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_refused_exchange_shows_an_error_code_and_no_other_text() {
+    let code = failed_exchange(400, serde_json::json!({ "error": "invalid_target" })).await;
+    assert!(code.contains("400 Bad Request, invalid_target"), "{code}");
+    let text = serde_json::json!({ "error": "quokka\nsecond line" });
+    let text = failed_exchange(400, text).await;
+    assert!(text.contains("400 Bad Request, unknown"), "{text}");
+    let other = serde_json::json!({ "issued_token_type": "quokka\ntype", "access_token": "t" });
+    let other = failed_exchange(200, other).await;
+    assert!(other.contains("another token type"), "{other}");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 #[traced_test]
 async fn a_recall_whose_embedder_fails_logs_the_querys_length(pool: sqlx::PgPool) {

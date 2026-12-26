@@ -267,4 +267,40 @@ async fn an_interpreted_by_edge_the_viewer_cannot_see_is_not_reported(pool: PgPo
         vec![open],
         "visible_input_ids: the public input only"
     );
+
+    // The evidence row's own tenancy decides too: its claim moves to the
+    // group after the link was written, and the link stays public.
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(open_source)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("move the source to the group");
+    let tenancy: (String, String) = sqlx::query_as(
+        "SELECT ev.visibility::text, e.visibility::text FROM evidence ev \
+         JOIN edges e ON e.source_id = ev.id AND e.target_id = $2 WHERE ev.id = $1",
+    )
+    .bind(open)
+    .bind(analysis)
+    .fetch_one(&pool)
+    .await
+    .expect("tenancy");
+    assert_eq!(
+        tenancy,
+        ("group".to_string(), "public".to_string()),
+        "CALIBRATION"
+    );
+    let none: Vec<Uuid> = Vec::new();
+    assert_eq!(
+        inputs_for_claim(&pool, &public, claim, analysis).await,
+        none
+    );
+    let listed = AnalysisRepository::visible_input_ids(&pool, &public, analysis).await;
+    assert_eq!(listed.expect("visible_input_ids"), none);
+    let read = AnalysisRepository::get_visible(&pool, &public, analysis).await;
+    let read = read.expect("get_visible").expect("a public analysis");
+    assert_eq!(read.input_evidence_ids, none);
+    let read = AnalysisRepository::get_visible(&pool, &bypass, analysis).await;
+    let read = read.expect("get_visible").expect("the analysis");
+    assert_eq!(read.input_evidence_ids.len(), 2, "both links are in force");
 }

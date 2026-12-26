@@ -28,6 +28,13 @@ const BIN: &str = env!("CARGO_BIN_EXE_epigraph-operator");
 const DSN_ENV: &str = "EPIGRAPH_OPERATOR_MAINTENANCE_DSN";
 const READ_ONLY: &str = "-c default_transaction_read_only=on";
 
+/// `sha256sum` of the calibration.toml the binary was built with.
+static CALIBRATION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use sha2::{Digest, Sha256};
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../calibration.toml");
+    hex::encode(Sha256::digest(std::fs::read(file).expect(file)))
+});
+
 // ── the command ────────────────────────────────────────────────────────────
 
 struct Run {
@@ -72,6 +79,10 @@ async fn login(pool: &PgPool) -> Login {
 
 impl Login {
     fn run(&self, pgoptions: Option<&str>, args: &[&str]) -> Run {
+        self.run_with(pgoptions, None, args)
+    }
+
+    fn run_with(&self, pgoptions: Option<&str>, calibration: Option<&Path>, args: &[&str]) -> Run {
         let mut command = Command::new(BIN);
         command
             .args(args)
@@ -79,10 +90,14 @@ impl Login {
             .env_remove("DATABASE_URL")
             .env_remove("MAINTENANCE_DATABASE_URL")
             .env_remove("PGOPTIONS")
+            .env_remove("CALIBRATION_PATH")
             .env("EPIGRAPH_API", "http://127.0.0.1:9")
             .env(DSN_ENV, &self.url);
         if let Some(options) = pgoptions {
             command.env("PGOPTIONS", options);
+        }
+        if let Some(path) = calibration {
+            command.env("CALIBRATION_PATH", path);
         }
         let out = command.output().expect("spawn epigraph-operator");
         Run {
@@ -106,20 +121,17 @@ impl Login {
         plan
     }
 
-    /// Apply `plan`'s counts; the run and its manifest.
+    /// Apply `plan`, by its digest; the run and its manifest.
     fn apply(&self, plan: &Value, extra: &[&str]) -> (Run, PathBuf) {
         let manifest = scratch("manifest.jsonl");
-        let (edges, claims) = (
-            count(plan, "factors_to_store").to_string(),
-            count(plan, "claims_whose_belief_moves").to_string(),
-        );
+        let digest = plan["plan_digest"].as_str().expect("a digest");
         let mut args = vec![
             "wire-document-factors",
             "--apply",
-            "--confirm-edges",
-            &edges,
-            "--confirm-claims",
-            &claims,
+            "--confirm-calibration",
+            &CALIBRATION,
+            "--confirm-plan",
+            digest,
             "--manifest-out",
             p(&manifest),
             "--reason",
@@ -483,16 +495,16 @@ async fn an_applied_plan_is_what_a_fresh_ingest_stores_and_what_the_dry_run_said
     }
 
     // A session that is read-only refuses the applied run too.
-    let edges = count(&plan, "factors_to_store").to_string();
+    let digest = plan["plan_digest"].as_str().expect("a digest");
     let refused = login.run(
         Some(READ_ONLY),
         &[
             "wire-document-factors",
             "--apply",
-            "--confirm-edges",
-            &edges,
-            "--confirm-claims",
-            "5",
+            "--confirm-calibration",
+            &CALIBRATION,
+            "--confirm-plan",
+            digest,
             "--manifest-out",
             p(&scratch("m.jsonl")),
             "--reason",
@@ -506,12 +518,6 @@ async fn an_applied_plan_is_what_a_fresh_ingest_stores_and_what_the_dry_run_said
     let (run, manifest) = login.apply(&plan, &[]);
     assert_eq!(run.code, 0, "{}", run.show());
     assert!(run.stdout.contains("7 factor(s) stored"), "{}", run.show());
-    assert!(
-        run.stdout
-            .contains("differ from the prediction by more than 1e-9: 0"),
-        "{}",
-        run.show()
-    );
     assert_same_beliefs(&beliefs(&pool).await, &fresh, "after the applied run");
     assert_as_predicted(&pool, &plan).await;
     let lines: Vec<Value> = std::fs::read_to_string(&manifest)
@@ -550,30 +556,265 @@ async fn an_applied_plan_is_what_a_fresh_ingest_stores_and_what_the_dry_run_said
     login.drop(&pool).await;
 }
 
-/// Counts that are not the plan's: refused, whichever of the two differs, with
-/// nothing written.
+/// An approval is of one plan: another one with the same counts is refused, and
+/// so is one of the same edges with another belief, with nothing written.
 #[sqlx::test(migrations = "../../migrations")]
-async fn counts_that_differ_from_the_plan_are_refused(pool: PgPool) {
+async fn a_plan_that_is_not_the_approved_one_is_refused(pool: PgPool) {
     let author = author(&pool).await;
-    ingest(&author, "counts", &[('A', '+', 'B'), ('B', '+', 'C')]).await;
+    ingest(&author, "approved", &[('A', '+', 'B'), ('C', '+', 'D')]).await;
     strip_factors(&pool).await;
     let login = login(&pool).await;
-    let plan = login.plan();
-    assert_eq!(count(&plan, "factors_to_store"), 2, "{plan}");
-    assert_eq!(count(&plan, "claims_whose_belief_moves"), 2, "{plan}");
-    let before = whole_database(&pool).await;
-    for (edges, claims) in [(1, 2), (2, 1), (3, 2)] {
-        let stated = json!({"counts": {
-            "factors_to_store": edges, "claims_whose_belief_moves": claims
-        }});
-        let (run, manifest) = login.apply(&stated, &[]);
+    let end = "UPDATE edges SET valid_to = now() - interval '1 hour' WHERE id = $1";
+    let resume = "UPDATE edges SET valid_to = NULL WHERE id = $1";
+    let (ab, cd) = (
+        edge(&pool, "approved", 'A', 'B').await,
+        edge(&pool, "approved", 'C', 'D').await,
+    );
+    change(&pool, end, cd).await;
+    let approved = login.plan();
+    assert_eq!(edges_of(&approved), std::collections::BTreeSet::from([ab]));
+    assert_eq!(approved["plan_digest"], login.plan()["plan_digest"]);
+    let refuse = |approved: &Value| {
+        let (run, manifest) = login.apply(approved, &[]);
         assert_eq!(run.code, 1, "{}", run.show());
-        assert!(run.stderr.contains("refusing --apply"), "{}", run.show());
+        assert!(
+            run.stderr.contains("the plan is not the approved one"),
+            "{}",
+            run.show()
+        );
         assert!(!manifest.exists(), "no manifest for a refused run");
+    };
+
+    // The other edge instead: the same counts.
+    change(&pool, end, ab).await;
+    change(&pool, resume, cd).await;
+    let before = whole_database(&pool).await;
+    let other = login.plan();
+    for key in ["factors_to_store", "claims_whose_belief_moves", "papers"] {
+        assert_eq!(count(&approved, key), count(&other, key));
     }
+    refuse(&approved);
     assert_eq!(whole_database(&pool).await, before);
-    let (run, _) = login.apply(&plan, &[]);
+    change(&pool, end, cd).await;
+    change(&pool, resume, ab).await;
+
+    // The same edge, from another belief.
+    let a = claim(&pool, "approved", 'A').await;
+    let nudge = |by: &str| format!("UPDATE claims SET belief = belief {by} WHERE id = $1");
+    change(&pool, &nudge("- 0.0001"), a).await;
+    refuse(&approved);
+    change(&pool, &nudge("+ 0.0001"), a).await;
+
+    // The approved plan again.
+    let (run, _) = login.apply(&approved, &[]);
     assert_eq!(run.code, 0, "{}", run.show());
+    login.drop(&pool).await;
+}
+
+/// The approval covers the row of each factor, also where the target's cached
+/// belief says nothing about it: a factor of a private claim on a public one,
+/// and one on a compound. A source whose belief changed and an edge that states
+/// another relationship are other plans, although every count and every cached
+/// belief is the same.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_approval_covers_the_row_of_a_factor_outside_the_cached_belief(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "rows", &[('A', '+', 'B'), ('C', '+', 'D')]).await;
+    strip_factors(&pool).await;
+    outside_the_cache(&pool, "rows").await;
+    let login = login(&pool).await;
+    let approved = login.plan();
+    assert_eq!(count(&approved, "factors_to_store"), 2, "{approved}");
+    assert_eq!(count(&approved, "stored_outside_the_targets_cache"), 1);
+    assert_eq!(count(&approved, "stored_on_a_compound"), 1);
+    assert_eq!(count(&approved, "claims_whose_belief_moves"), 0);
+    for (source, target) in [('A', 'B'), ('C', 'D')] {
+        let (from, edge) = (
+            claim(&pool, "rows", source).await,
+            edge(&pool, "rows", source, target).await,
+        );
+        for (what, id, now, then) in [
+            (
+                "belief",
+                from,
+                "UPDATE claims SET belief = belief - 0.0001 WHERE id = $1",
+                "UPDATE claims SET belief = belief + 0.0001 WHERE id = $1",
+            ),
+            (
+                "relationship",
+                edge,
+                "UPDATE edges SET relationship = 'contradicts' WHERE id = $1",
+                "UPDATE edges SET relationship = 'supports' WHERE id = $1",
+            ),
+        ] {
+            change(&pool, now, id).await;
+            let other = login.plan();
+            for key in [
+                "factors_to_store",
+                "stored_outside_the_targets_cache",
+                "stored_on_a_compound",
+                "claims_whose_belief_moves",
+            ] {
+                assert_eq!(count(&approved, key), count(&other, key), "{source} {what}");
+            }
+            let (run, _) = login.apply(&approved, &[]);
+            assert_eq!(run.code, 1, "{source} {what}: {}", run.show());
+            assert!(
+                run.stderr.contains("the plan is not the approved one"),
+                "{}",
+                run.show()
+            );
+            change(&pool, then, id).await;
+        }
+    }
+
+    let (run, _) = login.apply(&approved, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    for factor in approved["factors"].as_array().expect("factors") {
+        let (masses, strength): (Value, f64) = sqlx::query_as(
+            "SELECT masses, source_strength FROM mass_functions \
+              WHERE slot_kind = 'edge' AND slot_id = $1",
+        )
+        .bind(id(&factor["edge"]))
+        .fetch_one(&pool)
+        .await
+        .expect("the row");
+        assert!(
+            close(&factor["row"]["masses"], &masses)
+                && close(&factor["row"]["source_strength"], &json!(strength)),
+            "{factor} {masses} {strength}"
+        );
+    }
+    login.drop(&pool).await;
+}
+
+/// The same between the applied run's own plan and the write: a factor whose
+/// row would not be the planned one is taken back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_factor_whose_row_would_not_be_the_planned_one_is_not_stored(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "rows", &[('A', '+', 'B'), ('C', '+', 'D')]).await;
+    strip_factors(&pool).await;
+    outside_the_cache(&pool, "rows").await;
+    let a = claim(&pool, "rows", 'A').await;
+    after_the_plan(
+        &pool,
+        &format!("UPDATE claims SET belief = belief - 0.0001 WHERE id = '{a}';"),
+    )
+    .await;
+    let login = login(&pool).await;
+    let (run, _) = login.apply(&login.plan(), &[]);
+    assert_eq!(run.code, 3, "{}", run.show());
+    let left = edge(&pool, "rows", 'A', 'B').await;
+    assert!(
+        run.stdout.contains(&format!(
+            "  {left}: it would not store the planned factor now"
+        )),
+        "{}",
+        run.show()
+    );
+    let stored: Vec<Uuid> =
+        sqlx::query_scalar("SELECT slot_id FROM mass_functions WHERE slot_kind = 'edge'")
+            .fetch_all(&pool)
+            .await
+            .expect("factors");
+    assert_eq!(stored, [edge(&pool, "rows", 'C', 'D').await]);
+    login.drop(&pool).await;
+}
+
+/// A dry run in a session that may write is refused, before it creates a file.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dry_run_needs_a_read_only_session(pool: PgPool) {
+    let login = login(&pool).await;
+    let file = scratch("plan.json");
+    let run = login.run(None, &["wire-document-factors", "--out", p(&file)]);
+    assert_eq!(run.code, 1, "{}", run.show());
+    assert!(
+        run.stderr.contains("default_transaction_read_only=on"),
+        "{}",
+        run.show()
+    );
+    assert!(!file.exists());
+    login.drop(&pool).await;
+}
+
+/// The plan names the calibration it was computed with and does not call it the
+/// server's; a file that cannot be loaded is refused, and so is a run that
+/// writes, either way, without the digest of the calibration in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_names_its_calibration_and_a_writing_run_needs_its_digest(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "calibration", &[('A', '+', 'B')]).await;
+    strip_factors(&pool).await;
+    let login = login(&pool).await;
+    let file = scratch("calibration.toml");
+    let shipped = concat!(env!("CARGO_MANIFEST_DIR"), "/../../calibration.toml");
+    let shipped = std::fs::read_to_string(shipped).expect("the workspace calibration");
+    std::fs::write(&file, format!("{shipped}\n# another file\n")).expect("write");
+    assert_eq!(login.plan()["calibration"]["sha256"], CALIBRATION.as_str());
+    let out = scratch("plan.json");
+    let named = login.run_with(
+        Some(READ_ONLY),
+        Some(&file),
+        &["wire-document-factors", "--out", p(&out)],
+    );
+    assert_eq!(named.code, 0, "{}", named.show());
+    let plan: Value = serde_json::from_slice(&std::fs::read(&out).expect("plan")).expect("JSON");
+    let sha256 = plan["calibration"]["sha256"].as_str().expect("a digest");
+    assert_ne!(sha256, CALIBRATION.as_str());
+    let source = plan["calibration"]["source"].as_str().expect("a source");
+    assert!(source.contains(p(&file)), "{source}");
+    assert!(
+        named
+            .stdout
+            .contains(&format!("sha256 {sha256}; NOT CHECKED")),
+        "{}",
+        named.show()
+    );
+
+    let absent = scratch("absent.toml");
+    let (plan_out, manifest) = (scratch("p.json"), scratch("m.jsonl"));
+    let apply = [
+        "wire-document-factors",
+        "--apply",
+        "--confirm-plan",
+        "1",
+        "--manifest-out",
+        p(&manifest),
+        "--reason",
+        "test",
+        "--allow-mode-skew",
+    ];
+    let reverse = [
+        "reverse-document-factors",
+        "--manifest",
+        p(&manifest),
+        "--apply",
+        "--reason",
+        "test",
+        "--allow-mode-skew",
+    ];
+    let (missing, another) = (
+        "--apply needs --confirm-calibration",
+        "is not this process's calibration",
+    );
+    let stated = ["--confirm-calibration", sha256];
+    for (calibration, args, why) in [
+        (
+            Some(absent.as_path()),
+            vec!["wire-document-factors", "--out", p(&plan_out)],
+            "cannot be loaded",
+        ),
+        (None, apply.to_vec(), missing),
+        (None, reverse.to_vec(), missing),
+        (None, [&apply[..], &stated[..]].concat(), another),
+        (None, [&reverse[..], &stated[..]].concat(), another),
+    ] {
+        let refused = login.run_with(Some(READ_ONLY), calibration, &args);
+        assert_eq!(refused.code, 1, "{args:?} {}", refused.show());
+        assert!(refused.stderr.contains(why), "{args:?} {}", refused.show());
+    }
+    assert!(!plan_out.exists() && !manifest.exists());
     login.drop(&pool).await;
 }
 
@@ -583,8 +824,6 @@ async fn counts_that_differ_from_the_plan_are_refused(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_run_stopped_half_way_is_finished_by_the_next(pool: PgPool) {
     let (one, two) = (author(&pool).await, author(&pool).await);
-    // The second agent acts for a human, whose group its edges record.
-    operated(&pool, two.agent).await;
     let chain = [('C', '+', 'D'), ('B', '+', 'C'), ('A', '+', 'B')];
     ingest(&one, "first", &chain).await;
     ingest(&two, "second", &chain).await;
@@ -597,7 +836,7 @@ async fn a_run_stopped_half_way_is_finished_by_the_next(pool: PgPool) {
     assert_eq!(count(&plan, "papers"), 2);
     assert_eq!(
         plan["counts"]["by_recorded_writer"],
-        json!({"operator_group": 3, "own_group": 3}),
+        json!({"own_group": 6}),
         "{plan}"
     );
     let (run, _) = login.apply(&plan, &["--max-batches", "1"]);
@@ -972,7 +1211,14 @@ async fn a_cross_group_factor_belongs_to_the_target_and_a_run_is_reversed(pool: 
     );
     assert_eq!(whole_database(&pool).await, before, "a dry reversal");
     let mut args = reverse.to_vec();
-    args.extend(["--apply", "--reason", "undo", "--allow-mode-skew"]);
+    args.extend([
+        "--apply",
+        "--reason",
+        "undo",
+        "--allow-mode-skew",
+        "--confirm-calibration",
+        &CALIBRATION,
+    ]);
     let undone = login.run(None, &args);
     assert_eq!(undone.code, 0, "{}", undone.show());
     assert!(
@@ -1000,6 +1246,101 @@ async fn a_cross_group_factor_belongs_to_the_target_and_a_run_is_reversed(pool: 
         "{}",
         twice.show()
     );
+    login.drop(&pool).await;
+}
+
+/// A manifest whose last line was cut off still reverses its run. The line is
+/// named, and a factor it may have described is looked for in the database: one
+/// that stands is reported and left. A line that is broken elsewhere is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_incomplete_last_manifest_line_does_not_stop_the_reversal(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "torn", &[('A', '+', 'B'), ('C', '+', 'D')]).await;
+    strip_factors(&pool).await;
+    let old = beliefs(&pool).await;
+    let login = login(&pool).await;
+    let (run, manifest) = login.apply(&login.plan(), &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    let whole = std::fs::read_to_string(&manifest).expect("manifest");
+    let lines: Vec<&str> = whole.lines().collect();
+    assert_eq!(lines.len(), 4, "PREMISE: header, two factors, their batch");
+    let second: Value = serde_json::from_str(lines[2]).expect("JSON");
+    let reverse = |text: &str, apply: bool| {
+        std::fs::write(&manifest, text).expect("write");
+        let mut args = vec!["reverse-document-factors", "--manifest", p(&manifest)];
+        if apply {
+            args.extend([
+                "--apply",
+                "--reason",
+                "undo",
+                "--allow-mode-skew",
+                "--confirm-calibration",
+                &CALIBRATION,
+            ]);
+            login.run(None, &args)
+        } else {
+            login.run(Some(READ_ONLY), &args)
+        }
+    };
+
+    let broken = format!("{}\n{{\"batch\n{}\n", lines[0], lines[1]);
+    let refused = reverse(&broken, false);
+    assert_eq!(refused.code, 1, "{}", refused.show());
+
+    // The second factor's line cut off, although its batch stands.
+    let cut = &lines[2][..60];
+    let standing = reverse(&format!("{}\n{}\n{cut}", lines[0], lines[1]), false);
+    assert_eq!(standing.code, 3, "{}", standing.show());
+    for line in [
+        format!(":3 is incomplete, cut off while it was written, and was not used: {cut}"),
+        "that no line records: 1 (left".to_string(),
+        format!(
+            "  {} on edge {}",
+            id(&second["mass_function"]),
+            id(&second["edge"])
+        ),
+        "Factors --apply would retract: 1;".to_string(),
+    ] {
+        assert!(
+            standing.stdout.contains(&line),
+            "{line}\n{}",
+            standing.show()
+        );
+    }
+
+    // The `committed_batch` line cut off: the batch stands, and is recorded.
+    let marker = &lines[3][..lines[3].len() - 1];
+    let head = lines[..3].join("\n");
+    let committed = reverse(&format!("{head}\n{marker}"), false);
+    assert_eq!(committed.code, 0, "{}", committed.show());
+    for line in [
+        "that no line records: 0",
+        "Factors --apply would retract: 2;",
+    ] {
+        assert!(
+            committed.stdout.contains(line),
+            "{line}\n{}",
+            committed.show()
+        );
+    }
+
+    // A next batch was undone after one whole line and a part of another:
+    // nothing of it stands, and the run is reversed.
+    let mut lost = second.clone();
+    lost["batch"] = json!(2);
+    lost["mass_function"] = json!(Uuid::new_v4());
+    let undone = reverse(&format!("{whole}{lost}\n{{\"batch\":2,\"mass_func"), true);
+    assert_eq!(undone.code, 0, "{}", undone.show());
+    for line in [
+        ":6 is incomplete",
+        "that no line records: 0",
+        "factors retracted: 2;",
+        "never stored: 1;",
+    ] {
+        assert!(undone.stdout.contains(line), "{line}\n{}", undone.show());
+    }
+    let now = beliefs(&pool).await;
+    assert!(close(&now["caches"], &old["caches"]), "the old beliefs");
     login.drop(&pool).await;
 }
 
@@ -1091,6 +1432,272 @@ async fn an_edge_another_session_may_have_written_is_not_signed(pool: PgPool) {
     assert_eq!(
         left(&plan),
         &json!({"ingest_writer_unrecorded": 3, "ingest_unmarked": 1}),
+        "{plan}"
+    );
+    login.drop(&pool).await;
+}
+
+/// Make A private, so that its factor does not enter the public B's cached
+/// belief, and D a compound, whose cached belief no factor moves.
+async fn outside_the_cache(pool: &PgPool, tag: &str) {
+    change(
+        pool,
+        "UPDATE claims SET visibility = 'group' WHERE id = $1",
+        claim(pool, tag, 'A').await,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'decomposes_to')",
+    )
+    .bind(claim(pool, tag, 'D').await)
+    .bind(claim(pool, tag, '2').await)
+    .execute(pool)
+    .await
+    .expect("a part of D");
+}
+
+/// Take a claim's belief rows and belief away, as an ingest left it whose
+/// belief half was lost.
+async fn unbelieve(pool: &PgPool, claim: Uuid) {
+    change(
+        pool,
+        "DELETE FROM mass_functions WHERE claim_id = $1",
+        claim,
+    )
+    .await;
+    change(pool, "DELETE FROM claim_frames WHERE claim_id = $1", claim).await;
+    change(
+        pool,
+        "UPDATE claims SET belief = NULL, plausibility = NULL, pignistic_prob = NULL, \
+                open_world_mass = 0, belief_frame_id = NULL WHERE id = $1",
+        claim,
+    )
+    .await;
+}
+
+/// The cached beliefs of `claims`, as [`beliefs`] gives them.
+fn caches_of(beliefs: &Value, claims: &[Uuid]) -> Vec<Value> {
+    let all = beliefs["caches"].as_array().expect("caches");
+    let mine = all.iter().filter(|c| claims.contains(&id(&c["id"])));
+    mine.cloned().collect()
+}
+
+/// An atom without its own belief row takes no factor and gives none, so every
+/// belief the run moves is the fresh ingest's. The next ingest of the document
+/// stores the row and the factors behind it, and the whole document is then
+/// the fresh ingest's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_atom_without_its_own_row_is_left_to_the_next_ingest(pool: PgPool) {
+    let author = author(&pool).await;
+    let document = [
+        ('A', '+', 'B'),
+        ('B', '+', 'C'),
+        ('C', '+', 'D'),
+        ('E', '+', 'F'),
+    ];
+    ingest(&author, "rowless", &document).await;
+    let fresh = beliefs(&pool).await;
+    strip_factors(&pool).await;
+    unbelieve(&pool, claim(&pool, "rowless", 'B').await).await;
+    let old = beliefs(&pool).await;
+
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(
+        left(&plan),
+        &json!({"atom_without_own_row": 2, "behind_held": 1}),
+        "{plan}"
+    );
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert!(
+        run.stdout
+            .contains("atom_without_own_row: repaired by ingesting the document again"),
+        "{}",
+        run.show()
+    );
+    let now = beliefs(&pool).await;
+    let f = [claim(&pool, "rowless", 'F').await];
+    assert!(
+        close(&json!(caches_of(&now, &f)), &json!(caches_of(&fresh, &f))),
+        "the claim the run moved holds the fresh ingest's belief"
+    );
+    let mut others = Vec::new();
+    for atom in ['A', 'B', 'C', 'D', 'E'] {
+        others.push(claim(&pool, "rowless", atom).await);
+    }
+    assert_eq!(
+        caches_of(&now, &others),
+        caches_of(&old, &others),
+        "no other belief moved"
+    );
+
+    ingest(&author, "rowless", &document).await;
+    assert_same_beliefs(&beliefs(&pool).await, &fresh, "after the next ingest");
+    assert_eq!(count(&login.plan(), "factors_to_store"), 0);
+    login.drop(&pool).await;
+}
+
+/// A claim that records no level an ingest writes may be an atom. Without a
+/// belief row of its own it is left, under its own reason, with the edges
+/// behind it; with one, or as a compound level, nothing is missing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_records_no_level_and_no_row_is_left(pool: PgPool) {
+    let author = author(&pool).await;
+    let document = [
+        ('A', '+', 'B'),
+        ('B', '+', 'C'),
+        ('C', '+', 'D'),
+        ('E', '+', 'F'),
+        ('E', '+', '1'),
+    ];
+    ingest(&author, "level", &document).await;
+    strip_factors(&pool).await;
+    let b = claim(&pool, "level", 'B').await;
+    unbelieve(&pool, b).await;
+    let no_level = "UPDATE claims SET properties = properties - 'level' WHERE id = $1";
+    // F has no level either, but it has its row.
+    change(&pool, no_level, claim(&pool, "level", 'F').await).await;
+    let mut wired = std::collections::BTreeSet::new();
+    for end in ['F', '1'] {
+        wired.insert(edge(&pool, "level", 'E', end).await);
+    }
+
+    let login = login(&pool).await;
+    for level in [
+        no_level,
+        "UPDATE claims SET properties = properties || '{\"level\": null}' WHERE id = $1",
+        "UPDATE claims SET properties = properties || '{\"level\": 4}' WHERE id = $1",
+    ] {
+        change(&pool, level, b).await;
+        let plan = login.plan();
+        assert_eq!(
+            left(&plan),
+            &json!({"claim_level_unknown": 2, "behind_held": 1}),
+            "{level}: {plan}"
+        );
+        assert_eq!(edges_of(&plan), wired, "{level}");
+    }
+    let plan = login.plan();
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert!(
+        run.stdout.contains("claim_level_unknown: "),
+        "{}",
+        run.show()
+    );
+    login.drop(&pool).await;
+}
+
+/// A row of its own that was retracted is one: no ingest stores it again, so
+/// the atom's edges are wired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_atom_whose_own_row_was_retracted_is_not_waited_for(pool: PgPool) {
+    let author = author(&pool).await;
+    let document = [('A', '+', 'B'), ('B', '+', 'C')];
+    ingest(&author, "retracted", &document).await;
+    strip_factors(&pool).await;
+    let b = claim(&pool, "retracted", 'B').await;
+    change(
+        &pool,
+        "UPDATE mass_functions SET retracted_at = now(), retracted_by = source_agent_id, \
+                retract_reason = 'test' WHERE claim_id = $1",
+        b,
+    )
+    .await;
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(left(&plan), &json!({}), "{plan}");
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    let stored = beliefs(&pool).await;
+    ingest(&author, "retracted", &document).await;
+    assert_same_beliefs(&beliefs(&pool).await, &stored, "a re-ingest adds nothing");
+    login.drop(&pool).await;
+}
+
+/// An operator's group is recorded for all of its agents and for itself. In a
+/// time window alone it does not say which of them wrote an edge, so the edge
+/// is left, whoever ingested the document; at the ingest's exact instant the
+/// agent is named, and the edge is wired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_under_a_group_several_agents_write_under_is_left(pool: PgPool) {
+    let (first, sibling) = (author(&pool).await, author(&pool).await);
+    let human = operated(&pool, first.agent).await;
+    let alone = author(&pool).await;
+    let operator = author(&pool).await;
+    fixture::make_human_operator(&pool, operator.agent).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    for (agent, acts_for) in [
+        (sibling.agent, human),
+        (crate::author(&pool).await.agent, operator.agent),
+    ] {
+        epigraph_db::AgentRepository::link_operator(&mut conn, agent, acts_for)
+            .await
+            .expect("operator link");
+    }
+    drop(conn);
+    let two = [('A', '+', 'B'), ('C', '+', 'D')];
+    ingest(&first, "shared", &two).await;
+    ingest(&operator, "operator", &two[..1]).await;
+    ingest(&alone, "alone", &two[..1]).await;
+    ingest(&sibling, "sibling", &two[..1]).await;
+    strip_factors(&pool).await;
+
+    // C -> D is the sibling's own later link, inside a window that a stamp two
+    // days on closes: its record is the one the first agent's edges carry.
+    let later = edge(&pool, "shared", 'C', 'D').await;
+    let writers: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT writer_group_id) FROM edges WHERE id = ANY($1)")
+            .bind([later, edge(&pool, "sibling", 'A', 'B').await])
+            .fetch_one(&pool)
+            .await
+            .expect("writers");
+    assert_eq!(writers, 1, "PREMISE: siblings record one group");
+    change(
+        &pool,
+        "UPDATE edges SET created_at = created_at + interval '1 day' WHERE id = $1",
+        later,
+    )
+    .await;
+    let a = claim(&pool, "shared", 'A').await;
+    change(
+        &pool,
+        "UPDATE edges SET created_at = created_at + interval '2 days' \
+          WHERE relationship = 'processed_by' AND source_id IN \
+                (SELECT source_id FROM edges WHERE relationship = 'asserts' AND target_id = $1)",
+        a,
+    )
+    .await;
+
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(left(&plan), &json!({"ingest_writer_shared": 4}), "{plan}");
+    for (tag, agent) in [("shared", first.agent), ("operator", operator.agent)] {
+        let entry = entry(&plan, edge(&pool, tag, 'A', 'B').await);
+        assert_eq!(id(&entry["likely_agent"]), agent, "{entry}");
+    }
+    assert_eq!(
+        edges_of(&plan),
+        std::collections::BTreeSet::from([edge(&pool, "alone", 'A', 'B').await])
+    );
+
+    // The first agent's own edge at the instant of its ingest's `asserts` row.
+    let named = edge(&pool, "shared", 'A', 'B').await;
+    change(
+        &pool,
+        "UPDATE edges e SET created_at = (SELECT max(a.created_at) FROM edges a \
+            WHERE a.relationship = 'asserts' AND a.source_type = 'paper' \
+              AND a.target_id IN (e.source_id, e.target_id)) WHERE e.id = $1",
+        named,
+    )
+    .await;
+    let plan = login.plan();
+    assert!(edges_of(&plan).contains(&named), "{plan}");
+    assert_eq!(
+        plan["counts"]["by_recorded_writer"],
+        json!({"operator_group": 1, "own_group": 1}),
         "{plan}"
     );
     login.drop(&pool).await;
@@ -1270,6 +1877,159 @@ async fn an_edge_that_changed_since_the_plan_is_left(pool: PgPool) {
             .await
             .expect("factors");
     assert_eq!(stored, 0);
+    login.drop(&pool).await;
+}
+
+/// A factor that would give its claim another belief than the approved one,
+/// because evidence arrived after the plan was read, is not stored; nor is one
+/// behind it. The next plan takes them up.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_factor_that_would_not_give_the_planned_belief_is_not_stored(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(
+        &author,
+        "planned",
+        &[('A', '+', 'B'), ('B', '+', 'C'), ('E', '+', 'F')],
+    )
+    .await;
+    strip_factors(&pool).await;
+    let other = crate::author(&pool).await.agent;
+    let b = claim(&pool, "planned", 'B').await;
+    after_the_plan(
+        &pool,
+        &format!(
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses, \
+                    combination_method, source_strength, evidence_type) \
+             SELECT m.claim_id, m.frame_id, '{other}', '{{\"1\": 0.5, \"0,1\": 0.5}}'::jsonb, \
+                    'manual', 1.0, 'testimonial' \
+               FROM mass_functions m WHERE m.claim_id = '{b}' AND m.slot_kind IS NULL LIMIT 1;"
+        ),
+    )
+    .await;
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(count(&plan, "factors_to_store"), 3, "{plan}");
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 3, "{}", run.show());
+    let left = edge(&pool, "planned", 'A', 'B').await;
+    for line in [
+        format!("  {left}: it would not give claim {b} the planned belief now"),
+        "left, behind one of those: 1".to_string(),
+    ] {
+        assert!(run.stdout.contains(&line), "{line}\n{}", run.show());
+    }
+    let stored: Vec<Uuid> =
+        sqlx::query_scalar("SELECT slot_id FROM mass_functions WHERE slot_kind = 'edge'")
+            .fetch_all(&pool)
+            .await
+            .expect("factors");
+    assert_eq!(stored, [edge(&pool, "planned", 'E', 'F').await]);
+
+    sqlx::query("DROP TRIGGER test_after_the_plan ON security_events")
+        .execute(&pool)
+        .await
+        .expect("reset");
+    let plan = login.plan();
+    assert_eq!(count(&plan, "factors_to_store"), 2, "{plan}");
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert_as_predicted(&pool, &plan).await;
+    login.drop(&pool).await;
+}
+
+/// An edge whose effect the plan cannot state is left, with those behind it:
+/// into a claim assigned another hypothesis of the frame, or into a hypothesis,
+/// whose evidence is filed on another frame. One that became so since the plan
+/// is left by the run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_whose_effect_cannot_be_stated_is_left(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(
+        &author,
+        "unstated",
+        &[
+            ('A', '+', 'B'),
+            ('B', '+', 'C'),
+            ('A', '+', 'D'),
+            ('E', '+', 'F'),
+        ],
+    )
+    .await;
+    strip_factors(&pool).await;
+    let assign = "UPDATE claim_frames SET hypothesis_index = 1 WHERE claim_id = $1";
+    change(&pool, assign, claim(&pool, "unstated", 'B').await).await;
+    change(
+        &pool,
+        "UPDATE claims SET properties = properties || '{\"hypothesis_status\": \"active\"}' \
+          WHERE id = $1",
+        claim(&pool, "unstated", 'D').await,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO frames (name, hypotheses) \
+         VALUES ('hypothesis_assessment', ARRAY['true', 'false'])",
+    )
+    .execute(&pool)
+    .await
+    .expect("the hypothesis frame");
+    let f = claim(&pool, "unstated", 'F').await;
+    after_the_plan(&pool, &assign.replace("$1", &format!("'{f}'; "))).await;
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(
+        left(&plan),
+        &json!({"not_predicted": 2, "behind_held": 1}),
+        "{plan}"
+    );
+    let last = edge(&pool, "unstated", 'E', 'F').await;
+    assert_eq!(edges_of(&plan), std::collections::BTreeSet::from([last]));
+    let (run, _) = login.apply(&plan, &[]);
+    assert_eq!(run.code, 3, "{}", run.show());
+    assert!(
+        run.stdout.contains(&format!(
+            "  {last}: the target's evidence is filed on another frame now"
+        )),
+        "{}",
+        run.show()
+    );
+    login.drop(&pool).await;
+}
+
+/// A batch whose transaction could not be stamped as the signer stores nothing
+/// and is repeated: here the first read of the agent's groups in a transaction
+/// that may write fails, which the stamp answers by leaving no principal.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_that_is_not_stamped_as_its_signer_is_undone(pool: PgPool) {
+    let author = author(&pool).await;
+    ingest(&author, "stamped", &[('A', '+', 'B')]).await;
+    let fresh = beliefs(&pool).await;
+    strip_factors(&pool).await;
+    for ddl in [
+        "CREATE SEQUENCE test_group_reads",
+        "GRANT USAGE, SELECT ON SEQUENCE test_group_reads TO PUBLIC",
+        "ALTER FUNCTION public.epigraph_readable_teams(uuid) RENAME TO test_readable_teams",
+        "CREATE FUNCTION public.epigraph_readable_teams(p_agent uuid) \
+           RETURNS TABLE (group_id uuid, via text) LANGUAGE plpgsql AS $$ BEGIN \
+           IF current_setting('transaction_read_only') = 'off' \
+              AND nextval('public.test_group_reads') = 1 THEN \
+             RAISE EXCEPTION 'the groups cannot be read'; \
+           END IF; \
+           RETURN QUERY SELECT * FROM public.test_readable_teams(p_agent); END $$",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.expect(ddl);
+    }
+    let login = login(&pool).await;
+    let plan = login.plan();
+    assert_eq!(count(&plan, "factors_to_store"), 1, "{plan}");
+    let (run, _) = login.apply(&plan, &[]);
+    let reads: i64 = sqlx::query_scalar("SELECT last_value FROM test_group_reads")
+        .fetch_one(&pool)
+        .await
+        .expect("reads");
+    assert!(reads > 1, "PREMISE: a read failed");
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert!(run.stdout.contains("(1 repeated)"), "{}", run.show());
+    assert_same_beliefs(&beliefs(&pool).await, &fresh, "after the repeated batch");
     login.drop(&pool).await;
 }
 

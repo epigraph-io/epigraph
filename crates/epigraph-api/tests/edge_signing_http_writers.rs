@@ -35,6 +35,27 @@ async fn pool() -> (String, PgPool) {
     (url, pool)
 }
 
+/// The API's own signer agent is software (backlog 9d4673a0), not the
+/// `human` the column defaults to; resolving it again finds the same row.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_signer_agent_is_stored_as_software() {
+    let (_, pool) = pool().await;
+    let signer = AgentSigner::generate();
+    for _ in 0..2 {
+        let id = edge_signer::resolve_signer_agent(&pool, &signer)
+            .await
+            .expect("resolve the API signer agent");
+        let (kind, key): (String, Vec<u8>) =
+            sqlx::query_as("SELECT agent_type::text, public_key FROM agents WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("the signer row");
+        assert_eq!(kind, "software_agent");
+        assert_eq!(key, signer.public_key());
+    }
+}
+
 /// A fresh API key and its signer agent, resolved as `bin/server.rs` does.
 async fn api_signer(pool: &PgPool) -> (ApiEdgeSigner, Uuid) {
     let signer = AgentSigner::generate();
