@@ -73,6 +73,11 @@
 //! own `statement_timeout` ([`SOURCES_OVERVIEW_STATEMENT_TIMEOUT`]) and puts
 //! the connection's previous value back on every exit. An overrun is a `57014
 //! query_canceled`, which the route answers with a 503.
+//!
+//! The people are extra to the list, so their look-up has a shorter bound of
+//! its own ([`SOURCE_PEOPLE_STATEMENT_TIMEOUT`]) on a nested transaction. When
+//! it runs past that, the page is served without people and says so
+//! ([`SourcePage::people_unavailable`]); any other failure fails the page.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -95,11 +100,14 @@ pub const SOURCE_TEXT_MAX: i32 = 300;
 /// exist.
 pub const SOURCE_PEOPLE_MAX: usize = 10;
 /// Most claims of one agent whose human is looked up, newest first. The
-/// look-up is one function call per claim and shares the page's
-/// [`SOURCES_OVERVIEW_STATEMENT_TIMEOUT`], so a page costs at most this many
+/// look-up is one function call per claim, so a page costs at most this many
 /// calls per agent it lists.
 pub const SOURCE_PEOPLE_CLAIMS_MAX: i64 = 200;
-/// The bound on each statement of one overview page
+/// The bound on the look-up of a page's people, after which the page is served
+/// without them. Well under [`SOURCES_OVERVIEW_STATEMENT_TIMEOUT`], so that a
+/// client that waits less than that bound still gets the list.
+pub const SOURCE_PEOPLE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The bound on each other statement of one overview page
 /// ([`SourceOverviewRepository::page_bounded`]). A placeholder until the
 /// unthemed overview has been measured at production scale: without it an
 /// unthemed request in a loop is an unbounded aggregation of the corpus per
@@ -277,7 +285,8 @@ pub enum SourceDetail {
         /// Clipped to [`SOURCE_TEXT_MAX`] characters.
         display_name: Option<String>,
         /// The people it filed the counted claims for; `None` when the query
-        /// did not ask ([`SourceQuery::people`]).
+        /// did not ask ([`SourceQuery::people`]) or the look-up ran past its
+        /// bound ([`SourcePage::people_unavailable`]).
         people: Option<SourcePeople>,
     },
     Web {
@@ -301,6 +310,9 @@ pub struct SourcePage {
     pub sources: Vec<SourceEntry>,
     /// `Some` when more may follow; pass it back as `after`.
     pub next: Option<SourceCursor>,
+    /// The people were asked for, and their look-up ran past
+    /// [`SOURCE_PEOPLE_STATEMENT_TIMEOUT`]: no entry has any.
+    pub people_unavailable: bool,
 }
 
 /// The keyset filter, order and cap every kind's statement ends with, over a
@@ -359,7 +371,8 @@ impl SourceOverviewRepository {
             let more_of_kind = rows.len() > room;
             rows.truncate(room);
             if people && k == SourceKind::Agent {
-                Self::name_people(conn, viewer, scope, &mut rows).await?;
+                page.people_unavailable =
+                    !Self::name_people_in_time(conn, viewer, scope, &mut rows).await?;
             }
             page.sources.append(&mut rows);
             let full = page.sources.len() >= limit;
@@ -578,9 +591,47 @@ impl SourceOverviewRepository {
             .collect())
     }
 
+    /// [`Self::name_people`] under [`SOURCE_PEOPLE_STATEMENT_TIMEOUT`], on a
+    /// nested transaction that is always rolled back: a look-up that is cut
+    /// off neither aborts the caller's transaction nor leaves its bound on the
+    /// connection. `false` when it was cut off, and `rows` are as they were.
+    async fn name_people_in_time(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        scope: SourceScope<'_>,
+        rows: &mut [SourceEntry],
+    ) -> Result<bool, DbError> {
+        if rows.is_empty() {
+            return Ok(true);
+        }
+        let mut sp = sqlx::Acquire::begin(&mut *conn).await?;
+        let named = Self::name_people(&mut sp, viewer, scope, rows).await;
+        let rolled_back = sp.rollback().await;
+        let in_time = match named {
+            Ok(()) => true,
+            Err(DbError::QueryFailed { source })
+                if source
+                    .as_database_error()
+                    .and_then(sqlx::error::DatabaseError::code)
+                    .as_deref()
+                    == Some("57014") =>
+            {
+                tracing::warn!(
+                    "sources overview: the look-up of people ran past its time bound; \
+                     serving the page without them"
+                );
+                false
+            }
+            Err(e) => return Err(e),
+        };
+        rolled_back?;
+        Ok(in_time)
+    }
+
     /// Fill in the people behind each of `rows` (`agent` entries): see the
     /// module docs. The claims looked at are the ones [`Self::agents`]
-    /// counted, by the same filter.
+    /// counted, by the same filter. Leaves its time bound on the transaction,
+    /// so it is called by [`Self::name_people_in_time`] only.
     async fn name_people(
         conn: &mut sqlx::PgConnection,
         viewer: &Viewer,
@@ -597,40 +648,44 @@ impl SourceOverviewRepository {
         if agents.is_empty() {
             return Ok(());
         }
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(format!("{}ms", SOURCE_PEOPLE_STATEMENT_TIMEOUT.as_millis()))
+            .execute(&mut *conn)
+            .await?;
         let sql = viewer.splice(
             &format!(
-                "SELECT s.agent_id, s.human, \
+                // MATERIALIZED: merged into the outer query, the call would run
+                // once per use of `human`, not once per claim.
+                "WITH b AS MATERIALIZED ( \
+                     SELECT f.agent_id, \
+                            public.epigraph_operator_bound_at(f.agent_id, f.created_at) AS human \
+                       FROM (SELECT c.agent_id, c.created_at, \
+                                    row_number() OVER ( \
+                                        PARTITION BY c.agent_id \
+                                        ORDER BY c.created_at DESC, c.id DESC) AS nth \
+                               FROM claims c \
+                              WHERE c.agent_id = ANY($1) \
+                                AND COALESCE(c.is_current, true) \
+                                AND ($2::uuid IS NULL OR c.theme_id = $2::uuid) \
+                                AND ($3::uuid[] IS NULL OR c.id = ANY($3::uuid[])) \
+                                /* {{VISIBILITY:c}} */ \
+                                AND NOT EXISTS ( \
+                                    SELECT 1 FROM edges ae \
+                                     WHERE ae.target_id = c.id \
+                                       AND ae.target_type = 'claim' \
+                                       AND ae.source_type = 'paper' \
+                                       AND lower(ae.relationship) = 'asserts' \
+                                       AND (ae.valid_to IS NULL OR ae.valid_to > now()) \
+                                       AND {marked} \
+                                       /* {{EDGE_VISIBILITY:ae}} */)) f \
+                      WHERE f.nth <= $4) \
+                 SELECT s.agent_id, s.human, \
                         left(CASE WHEN public.epigraph_human_named_to_viewer(s.human) \
                                   THEN a.display_name \
                                   ELSE public.epigraph_unnamed_agent_name(s.human) END, \
                              {SOURCE_TEXT_MAX}) AS display_name \
                    FROM (SELECT b.agent_id, b.human, COUNT(*) AS n \
-                           FROM (SELECT f.agent_id, \
-                                        public.epigraph_operator_bound_at(f.agent_id, f.created_at) \
-                                            AS human \
-                                   FROM (SELECT c.agent_id, c.created_at, \
-                                                row_number() OVER ( \
-                                                    PARTITION BY c.agent_id \
-                                                    ORDER BY c.created_at DESC, c.id DESC) AS nth \
-                                           FROM claims c \
-                                          WHERE c.agent_id = ANY($1) \
-                                            AND COALESCE(c.is_current, true) \
-                                            AND ($2::uuid IS NULL OR c.theme_id = $2::uuid) \
-                                            AND ($3::uuid[] IS NULL OR c.id = ANY($3::uuid[])) \
-                                            /* {{VISIBILITY:c}} */ \
-                                            AND NOT EXISTS ( \
-                                                SELECT 1 FROM edges ae \
-                                                 WHERE ae.target_id = c.id \
-                                                   AND ae.target_type = 'claim' \
-                                                   AND ae.source_type = 'paper' \
-                                                   AND lower(ae.relationship) = 'asserts' \
-                                                   AND (ae.valid_to IS NULL OR ae.valid_to > now()) \
-                                                   AND {marked} \
-                                                   /* {{EDGE_VISIBILITY:ae}} */)) f \
-                                  WHERE f.nth <= $4 \
-                                  /* a fence: merged into the outer query, the \
-                                     call would run once per use of b.human */ \
-                                 OFFSET 0) b \
+                           FROM b \
                           WHERE b.human IS NOT NULL \
                           GROUP BY b.agent_id, b.human) s \
                    JOIN agents a ON a.id = s.human \

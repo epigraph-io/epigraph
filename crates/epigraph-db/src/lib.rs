@@ -280,7 +280,7 @@ pub use repos::{
     SourceAuthor, SourceCursor, SourceDetail, SourceEntry, SourceKind, SourceOverviewRepository,
     SourcePage, SourcePeople, SourcePerson, SourceQuery, SourceScope,
     SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX, SOURCE_AUTHORS_MAX,
-    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX,
+    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX, SOURCE_PEOPLE_STATEMENT_TIMEOUT,
 };
 // The ego/placement reads the Explorer's claim page and graph canvas call.
 pub use repos::{

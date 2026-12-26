@@ -8,7 +8,8 @@
 //! of current claims the viewer could list one at a time; a source with no
 //! such claim is absent. There is no total. A theme's read also asks for
 //! `include_people=true`: the people each agent filed those claims for. An API
-//! that does not know the parameter answers without `people`.
+//! that does not know the parameter answers without `people`, and one that
+//! could not look them up in time says `people_unavailable`.
 //!
 //! `GET /api/v1/atlas/maps/:map/themes/:theme_id/sources` is the same read of
 //! the claims one map draws in a theme, always with the people.
@@ -119,6 +120,9 @@ pub struct SourcesOverview {
     /// `null` on the last page; otherwise passed back as `after`.
     #[serde(default)]
     pub next_cursor: Option<String>,
+    /// The people behind the agents could not be looked up in time.
+    #[serde(default)]
+    pub people_unavailable: bool,
 }
 
 impl Api<'_> {

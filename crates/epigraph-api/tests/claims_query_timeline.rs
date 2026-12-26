@@ -284,6 +284,15 @@ async fn a_link_across_pages_arrives_once_with_its_later_end(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("retire");
+    // A retracted link between two served claims.
+    let retracted = supports(&pool, c[1], c[3]).await;
+    let ended = sqlx::query("UPDATE edges SET valid_to = now() - interval '1 day' WHERE id = $1")
+        .bind(retracted)
+        .execute(&pool)
+        .await
+        .expect("retract")
+        .rows_affected();
+    assert_eq!(ended, 1);
 
     let base =
         format!("theme_id={t}&is_current=true&include_links=true&links_across_pages=true&limit=2");

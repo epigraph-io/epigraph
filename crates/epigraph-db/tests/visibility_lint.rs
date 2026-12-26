@@ -7626,6 +7626,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "retract",
         &["sqlx::query_as(WITH).fetch_one"],
     ),
+    // session: the `set_config(.., true)` time bound of the viewer-spliced look-up of
+    // people after it, as `atlas_serve.rs::read_co_owned_leaf_edges`; it reads no row.
+    (
+        "sources.rs",
+        "name_people",
+        &["sqlx::query(SELECT).execute"],
+    ),
     // session: as `privatization.rs::select`.
     (
         "sources.rs",
