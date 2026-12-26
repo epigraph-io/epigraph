@@ -117,14 +117,14 @@ impl TenancyGaugeSampler {
     /// both directions. Reaching for `state.db_pool` here would silently
     /// inherit an exemption written for a different statement.
     ///
-    /// The read takes no `Viewer`: migration 498's definer answers with one
+    /// The read takes no `Viewer`: migration 504's definer answers with one
     /// number for the instance. See `GroupRepository::count_reseal_overdue`.
     ///
     /// # A count that was not taken is exported as `-1`
     ///
     /// Never zero and never the previous value: zero is the healthy value, so
     /// either would report an instance nobody measured. That covers a failed
-    /// read, a database below migration 498, and a definer whose owner is not a
+    /// read, a database below migration 504, and a definer whose owner is not a
     /// member of the maintenance role (`None`). An alert on `> 0` ignores `-1`;
     /// alert on `< 0` held for several sample intervals to learn that the count
     /// is missing: one failed read shows `-1` until the next good sample.

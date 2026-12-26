@@ -1,4 +1,4 @@
--- 498: one number for the re-key gauge: how many groups, of the whole
+-- 504: one number for the re-key gauge: how many groups, of the whole
 -- instance, have owed a re-key for more than seven days.
 --
 -- ===================================================================
@@ -36,16 +36,16 @@
 -- sampler runs as, role-guarded like 379.
 --
 -- REGISTERED in `crates/epigraph-cli/src/bin/tenancy_backfill.rs`
--- `DEFERRED_DEFINER_FUNCTIONS` and `OPERATOR_FUNCTION_GRANTS` at 498.
+-- `DEFERRED_DEFINER_FUNCTIONS` and `OPERATOR_FUNCTION_GRANTS` at 504.
 --
 -- ===================================================================
 -- 3. DEPLOY ORDER AND UNDO
 --
--- No order against the binaries. An API built with 498 on a database below it
+-- No order against the binaries. An API built with 504 on a database below it
 -- serves and exports -1 ("not measured") with a warning on each sample; an
 -- older API never calls this function.
 --
--- UNDO: `docs/runbooks/498-undo.sql`. No row is read or changed by applying
+-- UNDO: `docs/runbooks/504-undo.sql`. No row is read or changed by applying
 -- or undoing this file.
 SET LOCAL lock_timeout = '3s';
 

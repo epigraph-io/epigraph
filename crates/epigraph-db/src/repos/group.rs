@@ -239,7 +239,7 @@ impl GroupRepository {
     /// obligation is a normal operational state, an obligation a week old is
     /// one nobody is servicing, and a gauge without it alerts on the former.
     ///
-    /// The count, and the seven days, are migration 498's SECURITY DEFINER
+    /// The count, and the seven days, are migration 504's SECURITY DEFINER
     /// `public.epigraph_groups_reseal_overdue()`. `groups` is under FORCE ROW
     /// LEVEL SECURITY and the sampler has no viewer to stamp, so the definer
     /// counts every group and returns that one number. The window is fixed in
@@ -251,7 +251,7 @@ impl GroupRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the call fails, as on a database
-    /// below migration 498.
+    /// below migration 504.
     #[instrument(skip(pool))]
     pub async fn count_reseal_overdue(pool: &PgPool) -> Result<Option<i64>, DbError> {
         let n: Option<i64> = sqlx::query_scalar("SELECT public.epigraph_groups_reseal_overdue()")

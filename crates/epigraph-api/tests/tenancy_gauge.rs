@@ -373,8 +373,8 @@ async fn the_reseal_gauge_counts_every_overdue_group_and_no_recent_one(pool: PgP
 /// A failed read exports `-1`, not zero and not the previous value, and the
 /// next good sample puts the count back.
 ///
-/// The read is broken by migration 498's undo, so this is also an API built
-/// with 498 on a database without it. The good sample first matters: the
+/// The read is broken by migration 504's undo, so this is also an API built
+/// with 504 on a database without it. The good sample first matters: the
 /// gauge starts at `-1`, so a fresh `Metrics` would show `-1` whatever the
 /// sampler did.
 #[sqlx::test(migrations = "../../migrations")]
@@ -391,10 +391,10 @@ async fn a_failed_reseal_read_exports_unknown_and_recovers(pool: PgPool) {
         .expect("sample");
     assert_eq!(reseal_gauge(&metrics), 1, "CALIBRATION: a good sample");
 
-    sqlx::raw_sql(include_str!("../../../docs/runbooks/498-undo.sql"))
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/504-undo.sql"))
         .execute(&pool)
         .await
-        .expect("undo 498");
+        .expect("undo 504");
     sampler
         .sample_reseal_required(&app, &metrics)
         .await
@@ -406,11 +406,11 @@ async fn a_failed_reseal_read_exports_unknown_and_recovers(pool: PgPool) {
     );
 
     sqlx::raw_sql(include_str!(
-        "../../../migrations/498_groups_reseal_overdue_count.sql"
+        "../../../migrations/504_groups_reseal_overdue_count.sql"
     ))
     .execute(&pool)
     .await
-    .expect("re-apply 498");
+    .expect("re-apply 504");
     sampler
         .sample_reseal_required(&app, &metrics)
         .await

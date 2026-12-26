@@ -2628,7 +2628,7 @@ pretending otherwise:
   to that epoch too. The exposure extends forward in time, not only backward
   over what was already sealed, which is why the window is meant to be short.
 - `epigraph_groups_reseal_required` counts groups whose debt is more than seven
-  days old, over every group of the instance (migration 498's
+  days old, over every group of the instance (migration 504's
   `epigraph_groups_reseal_overdue()`, which returns that one number). Zero is the
   healthy value; `-1` means not measured: the sampler has not run yet, or its
   last sample took no count. One failed read shows `-1` until the next good

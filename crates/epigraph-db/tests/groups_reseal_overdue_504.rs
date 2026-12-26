@@ -1,4 +1,4 @@
-//! Migration 498's instance count, `public.epigraph_groups_reseal_overdue()`,
+//! Migration 504's instance count, `public.epigraph_groups_reseal_overdue()`,
 //! the number behind the `epigraph_groups_reseal_required` gauge.
 //!
 //! Pinned here:
@@ -209,7 +209,7 @@ async fn the_window_does_not_depend_on_session_settings(pool: PgPool) {
     }
 }
 
-/// Applying 498 waits at most three seconds for a lock, in its own
+/// Applying 504 waits at most three seconds for a lock, in its own
 /// transaction only.
 #[sqlx::test(migrations = "../../migrations")]
 async fn applying_498_bounds_its_lock_wait(pool: PgPool) {
@@ -223,11 +223,11 @@ async fn applying_498_bounds_its_lock_wait(pool: PgPool) {
 
     let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
     sqlx::raw_sql(include_str!(
-        "../../../migrations/498_groups_reseal_overdue_count.sql"
+        "../../../migrations/504_groups_reseal_overdue_count.sql"
     ))
     .execute(&mut *tx)
     .await
-    .expect("498 re-applies over itself");
+    .expect("504 re-applies over itself");
     let during: String = sqlx::query_scalar(setting)
         .fetch_one(&mut *tx)
         .await
@@ -244,8 +244,8 @@ async fn applying_498_bounds_its_lock_wait(pool: PgPool) {
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_undo_drops_the_definer_is_idempotent_and_498_re_applies(pool: PgPool) {
-    const UNDO: &str = include_str!("../../../docs/runbooks/498-undo.sql");
-    assert_catalog_shape(&pool, "CALIBRATION: 498 is applied").await;
+    const UNDO: &str = include_str!("../../../docs/runbooks/504-undo.sql");
+    assert_catalog_shape(&pool, "CALIBRATION: 504 is applied").await;
     for run in 1..=2 {
         sqlx::raw_sql(UNDO)
             .execute(&pool)
@@ -259,10 +259,10 @@ async fn the_undo_drops_the_definer_is_idempotent_and_498_re_applies(pool: PgPoo
         assert!(!exists, "run {run}: the definer is gone");
     }
     sqlx::raw_sql(include_str!(
-        "../../../migrations/498_groups_reseal_overdue_count.sql"
+        "../../../migrations/504_groups_reseal_overdue_count.sql"
     ))
     .execute(&pool)
     .await
-    .expect("498 re-applies after the undo");
+    .expect("504 re-applies after the undo");
     assert_catalog_shape(&pool, "after undo and re-apply").await;
 }
