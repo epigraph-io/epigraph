@@ -459,11 +459,12 @@ async fn a_reseal_count_not_taken_is_exported_as_unknown_and_logged(pool: PgPool
     );
 }
 
-/// The server's sampling loop calls all three samplers. A sampler nobody
-/// calls leaves its gauge at the start value, and no test above would notice.
+/// The server's sampling loop (in `boot/start.rs`, where the library boot
+/// runs it) calls all three samplers. A sampler nobody calls leaves its gauge
+/// at the start value, and no test above would notice.
 #[test]
 fn the_server_loop_calls_every_sampler() {
-    let code: String = include_str!("../src/bin/server.rs")
+    let code: String = include_str!("../src/boot/start.rs")
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .flat_map(str::chars)
@@ -471,7 +472,7 @@ fn the_server_loop_calls_every_sampler() {
         .collect();
     let (_, sampling) = code
         .split_once("TenancyGaugeSampler::new();loop{ticker.tick().await;")
-        .expect("the sampling loop of bin/server.rs");
+        .expect("the sampling loop of boot/start.rs");
     for call in [
         "sampler.sample(&sampler_pool,&sampler_metrics).await",
         "sampler.sample_reseal_required(&sampler_pool,&sampler_metrics).await",
