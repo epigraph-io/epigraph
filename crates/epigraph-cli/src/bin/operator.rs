@@ -2415,8 +2415,8 @@ enum Command {
     /// has no factor. Dry run (default) is read-only, computes each claim's
     /// new belief exactly, prints a summary and writes the plan to `--out`;
     /// it needs nothing but a maintenance login and runs with
-    /// `default_transaction_read_only=on`. `--apply` needs the dry run's two
-    /// counts, stores each factor as the document's ingesting agent, in small
+    /// `default_transaction_read_only=on`. `--apply` needs the dry run's plan
+    /// digest, stores each factor as the document's ingesting agent, in small
     /// batches that can be stopped and resumed. Undone by
     /// `reverse-document-factors --manifest`.
     WireDocumentFactors {
@@ -2427,12 +2427,14 @@ enum Command {
         /// Store the factors. Without it, the dry run.
         #[arg(long)]
         apply: bool,
-        /// Under `--apply`, the dry run's `factors to store`, repeated back.
+        /// Under `--apply`, the SHA-256 of the calibration.toml the API server
+        /// runs with (`sha256sum`). It must be this process's too.
         #[arg(long)]
-        confirm_edges: Option<u64>,
-        /// Under `--apply`, the dry run's `claims whose belief moves`.
+        confirm_calibration: Option<String>,
+        /// Under `--apply`, the approved dry run's `plan digest`. The plan is
+        /// computed again and must still be that one.
         #[arg(long)]
-        confirm_claims: Option<u64>,
+        confirm_plan: Option<String>,
         /// Under `--apply`, where to record each stored factor (a new file).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
@@ -2467,6 +2469,10 @@ enum Command {
         /// Why; recorded on each retracted row. Required under `--apply`.
         #[arg(long, default_value = "")]
         reason: String,
+        /// Under `--apply`, the SHA-256 of the calibration.toml the API server
+        /// runs with (`sha256sum`). It must be this process's too.
+        #[arg(long)]
+        confirm_calibration: Option<String>,
         /// `lock_timeout` for each row.
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
@@ -3598,8 +3604,8 @@ async fn document_factors_validate(
         Command::WireDocumentFactors {
             out,
             apply,
-            confirm_edges,
-            confirm_claims,
+            confirm_calibration,
+            confirm_plan,
             manifest_out,
             reason,
             max_batches,
@@ -3608,10 +3614,11 @@ async fn document_factors_validate(
             allow_mode_skew,
         } => {
             let o = document_factors::Options {
+                calibration: document_factors::Calibration::read()?,
+                confirm_calibration: confirm_calibration.clone(),
                 modes: document_factors::Modes::read(BIN).await,
                 apply: *apply,
-                confirm_edges: *confirm_edges,
-                confirm_claims: *confirm_claims,
+                confirm_plan: confirm_plan.clone(),
                 out: out.clone(),
                 manifest_out: manifest_out.clone(),
                 reason: reason.clone(),
@@ -3624,9 +3631,16 @@ async fn document_factors_validate(
         }
         Command::ReverseDocumentFactors {
             apply,
+            confirm_calibration,
             allow_mode_skew,
             ..
-        } => (None, *apply, *allow_mode_skew),
+        } => {
+            let calibration = document_factors::Calibration::read()?;
+            if *apply {
+                calibration.confirm(confirm_calibration.as_deref())?;
+            }
+            (None, *apply, *allow_mode_skew)
+        }
         _ => return Ok(None),
     };
     let intent = if writes {

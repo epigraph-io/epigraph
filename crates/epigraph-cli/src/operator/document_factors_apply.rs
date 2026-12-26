@@ -5,14 +5,17 @@
 //! # The applied run
 //!
 //! Under the session advisory lock [`LOCK_NAME`] the plan is read again, and
-//! the run refuses unless its two counts are the ones the operator confirmed.
+//! the run refuses unless its [`digest`] is the approved one.
 //! The factors are then stored in the plan's order, in batches of at most
 //! [`DS_BATCH`] (the document walk's own), each batch one agent's and one
 //! transaction: it is stamped as the ingesting agent exactly as that agent's
 //! privileged ingest is ([`stamp_privileged_ingest`]), locks its targets in id
 //! order, checks each edge and the agent's rights on its two claims again on
 //! current rows, and stores it with
-//! [`auto_wire_ds_for_edge`]. There is no second mass formula.
+//! [`auto_wire_ds_for_edge`]. There is no second mass formula. A factor whose
+//! row is not the planned one, or that gives its claim another belief than the
+//! plan's (something it rests on has changed since), is taken back within the
+//! transaction and the edge is left, so what stands is what was approved.
 //!
 //! # A batch that fails
 //!
@@ -27,7 +30,7 @@
 //!
 //! Each batch stands once committed, and a plan leaves out every edge that has
 //! a factor, so a stopped run is resumed by a new dry run and a new `--apply`
-//! with its counts, and a second full run finds nothing to store.
+//! with its digest, and a second full run finds nothing to store.
 //!
 //! # The manifest, and undoing a run
 //!
@@ -40,6 +43,15 @@
 //! again. The refold is taken from the rows left, so a cache that was empty or
 //! out of date before the run does not return to that value: such a claim is
 //! counted, and its earlier values are in the manifest.
+//!
+//! A run that dies while it writes to the manifest leaves an incomplete last
+//! line: a factor's, whose batch had not been committed, or a
+//! `committed_batch` line, whose batch has all its factor lines before it. So
+//! the reversal goes on without the line, names it, and asks the database what
+//! it may have described: the header lists the planned edges, and a live factor
+//! on one of them that no line records is reported and left (exit 3). A line
+//! whose row does not exist, of a batch that was undone, is counted as never
+//! stored.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
@@ -61,8 +73,8 @@ use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use super::document_factors::{
-    agent_groups, counts, dry_run, files_elsewhere, AgentGroups, Cache, Options, Plan, PlannedWire,
-    OPERATION, TOLERANCE, VERSION,
+    agent_groups, counts, digest, dry_run, files_elsewhere, AgentGroups, Cache, Options, Plan,
+    PlannedRow, PlannedWire, OPERATION, VERSION,
 };
 use crate::belief_cache::{read_cache_columns, CacheColumns};
 
@@ -90,8 +102,6 @@ pub struct Applied {
     pub failed: Vec<(Uuid, String)>,
     /// Behind an edge that was left or failed.
     pub behind: Vec<Uuid>,
-    /// Targets whose belief after a wire was not the predicted one.
-    pub not_as_predicted: Vec<Uuid>,
     /// Stopped by `--max-batches`.
     pub stopped_early: bool,
     /// The run cannot go on (the manifest, or a commit of unknown outcome).
@@ -179,11 +189,11 @@ async fn unlock(conn: &mut PgConnection) {
         .await;
 }
 
-/// Plan again, check the confirmed counts and store the factors.
+/// Plan again, check that it is the approved plan and store the factors.
 ///
 /// # Errors
-/// The lock is held, the plan cannot be read, a count differs from the one
-/// confirmed, or the manifest cannot be created: nothing was written. What
+/// The lock is held, the plan cannot be read or is not the approved one, or the
+/// manifest cannot be created: nothing was written. What
 /// goes wrong afterwards is in [`Applied`].
 pub async fn apply(
     conn: &mut PgConnection,
@@ -206,19 +216,15 @@ async fn apply_locked(
     out: &mut impl Write,
 ) -> anyhow::Result<Applied> {
     let plan = dry_run(&mut *conn, viewer, o, session_user, out).await?;
-    let found = (plan.wires.len() as u64, plan.moved.len() as u64);
-    let confirmed = o
-        .confirm_edges
-        .zip(o.confirm_claims)
-        .ok_or_else(|| anyhow!("--apply needs --confirm-edges and --confirm-claims"))?;
-    if confirmed != found {
+    let found = digest(&plan, o);
+    let approved = o
+        .confirm_plan
+        .as_deref()
+        .ok_or_else(|| anyhow!("--apply needs --confirm-plan"))?;
+    if !approved.trim().eq_ignore_ascii_case(&found) {
         bail!(
-            "refusing --apply: confirmed {} factor(s) and {} claim(s), found {} and {}; run the \
-             dry run again and repeat its counts. Nothing was written",
-            confirmed.0,
-            confirmed.1,
-            found.0,
-            found.1
+            "refusing --apply: the plan is not the approved one (approved {approved}, found \
+             {found}); run the dry run again and have its plan approved. Nothing was written"
         );
     }
     if plan.wires.is_empty() {
@@ -237,7 +243,10 @@ async fn apply_locked(
             "created_at": Utc::now().to_rfc3339(),
             "session_user": session_user,
             "reason": o.reason,
+            "plan_digest": found,
+            "calibration": o.calibration,
             "counts": counts(&plan),
+            "edges": plan.wires.iter().map(|w| w.edge.id).collect::<Vec<_>>(),
         }),
     )?;
     let applied = store(&mut *conn, viewer, o, &plan, session_user, &mut manifest).await?;
@@ -264,14 +273,6 @@ async fn apply_locked(
         }
     }
     writeln!(out, "left, behind one of those: {}", applied.behind.len())?;
-    writeln!(
-        out,
-        "beliefs that differ from the prediction by more than {TOLERANCE:e}: {}",
-        applied.not_as_predicted.len()
-    )?;
-    for claim in &applied.not_as_predicted {
-        writeln!(out, "  {claim}")?;
-    }
     if applied.stopped_early {
         writeln!(
             out,
@@ -320,40 +321,49 @@ async fn store(
         let audit = (applied.batches_committed == 0).then_some(session_user);
         let mut attempt = 1;
         let done = loop {
-            match store_batch(
+            let e = match store_batch(
                 &mut *conn, viewer, o, plan, &batch, number, audit, &unsettled,
             )
             .await
             {
                 Ok(done) => break Some(done),
-                Err(e) if attempt < ATTEMPTS => {
-                    tracing::warn!(batch = number, attempt, error = %format!("{e:#}"),
-                        "a batch of edge factors was undone and is repeated");
-                    applied.repeated += 1;
-                    tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
-                    attempt += 1;
-                }
-                Err(e) => {
-                    if let [only] = batch[..] {
-                        applied.failed.push((only.edge.id, format!("{e:#}")));
-                        unsettled.insert(only.edge.target_id);
-                    } else {
-                        applied.repeated += 1;
-                        for wire in batch.iter().rev() {
-                            queue.push_front(vec![wire]);
-                        }
-                    }
-                    break None;
+                Err(e) => e,
+            };
+            if conn.ping().await.is_err() {
+                applied.fatal = Some(format!(
+                    "batch {number} (undone): the connection was lost: {e:#}"
+                ));
+                break None;
+            }
+            if attempt < ATTEMPTS {
+                tracing::warn!(batch = number, attempt, error = %format!("{e:#}"),
+                    "a batch of edge factors was undone and is repeated");
+                applied.repeated += 1;
+                tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                attempt += 1;
+                continue;
+            }
+            if let [only] = batch[..] {
+                applied.failed.push((only.edge.id, format!("{e:#}")));
+                unsettled.insert(only.edge.target_id);
+            } else {
+                applied.repeated += 1;
+                for wire in batch.iter().rev() {
+                    queue.push_front(vec![wire]);
                 }
             }
+            break None;
         };
+        if applied.fatal.is_some() {
+            break;
+        }
         let Some(Batch { tx, outcomes }) = done else {
             continue;
         };
         let lines: Vec<&Stored> = outcomes
             .iter()
             .filter_map(|(_, o)| match o {
-                Outcome::Stored(line, _) => Some(&**line),
+                Outcome::Stored(line) => Some(&**line),
                 _ => None,
             })
             .collect();
@@ -376,11 +386,7 @@ async fn store(
         applied.stored += stored;
         for (wire, outcome) in outcomes {
             match outcome {
-                Outcome::Stored(line, as_predicted) => {
-                    if !as_predicted {
-                        applied.not_as_predicted.push(line.claim);
-                    }
-                }
+                Outcome::Stored(_) => {}
                 Outcome::StoredByAnother => applied.stored_by_another += 1,
                 Outcome::Changed(why) => {
                     unsettled.insert(wire.edge.target_id);
@@ -403,8 +409,8 @@ async fn store(
 }
 
 enum Outcome {
-    /// The manifest line, and whether the target's belief is the predicted one.
-    Stored(Box<Stored>, bool),
+    /// The manifest line.
+    Stored(Box<Stored>),
     StoredByAnother,
     Changed(String),
     Behind,
@@ -467,6 +473,7 @@ async fn store_batch<'c, 'p>(
             "session_user": session_user,
             "factors": plan.wires.len(),
             "claims": plan.moved.len(),
+            "plan_digest": o.confirm_plan,
             "manifest": o.manifest_out.as_ref().map(|p| p.display().to_string()),
         }))
         .execute(&mut *tx)
@@ -576,8 +583,9 @@ async fn store_one(
         return Ok(Outcome::Changed(why));
     }
     let before = cache_of(&mut *conn, e.target_id).await?;
+    let mut sp = conn.begin().await?;
     match auto_wire_ds_for_edge(
-        &mut *conn,
+        &mut sp,
         viewer,
         e.id,
         wire.signer,
@@ -595,7 +603,32 @@ async fn store_one(
             )))
         }
     }
-    let after = cache_of(&mut *conn, e.target_id).await?;
+    let after = cache_of(&mut sp, e.target_id).await?;
+    if !comparable(&after).same(&wire.cache_after) {
+        sp.rollback().await?;
+        return Ok(Outcome::Changed(format!(
+            "it would not give claim {} the planned belief now",
+            e.target_id
+        )));
+    }
+    // The belief says nothing about a row that does not enter it.
+    let row: PlannedRow = sqlx::query_as(
+        "SELECT mf.masses, mf.source_strength, mf.evidence_type, mf.locality_tag \
+           FROM public.mass_functions mf \
+          WHERE mf.slot_kind = 'edge' AND mf.slot_id = $1 AND mf.claim_id = $2 \
+            AND mf.retracted_at IS NULL",
+    )
+    .bind(e.id)
+    .bind(e.target_id)
+    .fetch_one(&mut *sp)
+    .await?;
+    if !row.same(&wire.row) {
+        sp.rollback().await?;
+        return Ok(Outcome::Changed(
+            "it would not store the planned factor now".to_string(),
+        ));
+    }
+    sp.commit().await?;
     let (mass_function, frame, owner_group): (Uuid, Uuid, Uuid) = sqlx::query_as(
         "SELECT mf.id, mf.frame_id, mf.owner_group_id FROM public.mass_functions mf \
           WHERE mf.slot_kind = 'edge' AND mf.slot_id = $1 AND mf.claim_id = $2 \
@@ -605,21 +638,17 @@ async fn store_one(
     .bind(e.target_id)
     .fetch_one(&mut *conn)
     .await?;
-    let as_predicted = comparable(&after).same(&wire.cache_after);
-    Ok(Outcome::Stored(
-        Box::new(Stored {
-            batch,
-            mass_function,
-            edge: e.id,
-            claim: e.target_id,
-            signer: wire.signer,
-            owner_group,
-            frame,
-            before,
-            after,
-        }),
-        as_predicted,
-    ))
+    Ok(Outcome::Stored(Box::new(Stored {
+        batch,
+        mass_function,
+        edge: e.id,
+        claim: e.target_id,
+        signer: wire.signer,
+        owner_group,
+        frame,
+        before,
+        after,
+    })))
 }
 
 /// What a reversal did (or, in a dry run, what stands to be done).
@@ -635,12 +664,15 @@ pub struct Reversed {
     pub claims_not_as_before: u64,
     /// Rows that could not be retracted, with the reason.
     pub failed: Vec<(Uuid, String)>,
+    /// Where the manifest's last line is incomplete: live factors on the run's
+    /// edges that no line records, as (row, edge). They are left.
+    pub unrecorded: Vec<(Uuid, Uuid)>,
 }
 
 impl Reversed {
     #[must_use]
     pub fn exit_code(&self) -> i32 {
-        if self.failed.is_empty() {
+        if self.failed.is_empty() && self.unrecorded.is_empty() {
             0
         } else {
             3
@@ -648,8 +680,19 @@ impl Reversed {
     }
 }
 
-/// The factors a manifest records, in the order they were stored.
-fn read_manifest(path: &Path) -> anyhow::Result<Vec<Stored>> {
+/// What a manifest records.
+struct Recorded {
+    /// The factors, in the order they were stored.
+    stored: Vec<Stored>,
+    /// The edges the run set out to give a factor.
+    planned: Vec<Uuid>,
+    /// The number and text of an incomplete last line.
+    torn: Option<(usize, String)>,
+}
+
+/// Read a manifest. A last line that ends without a line break and is no JSON
+/// is a write that was cut off; any other line that cannot be read is an error.
+fn read_manifest(path: &Path) -> anyhow::Result<Recorded> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut lines = text.lines();
@@ -661,10 +704,22 @@ fn read_manifest(path: &Path) -> anyhow::Result<Vec<Stored>> {
             path.display()
         );
     }
+    let planned = serde_json::from_value(header["edges"].clone())
+        .with_context(|| format!("{}: its header's edges", path.display()))?;
     let mut stored = Vec::new();
-    for (n, line) in lines.enumerate() {
-        let value: Value =
-            serde_json::from_str(line).with_context(|| format!("{}:{}", path.display(), n + 2))?;
+    let mut torn = None;
+    let mut lines = lines.enumerate().peekable();
+    while let Some((n, line)) = lines.next() {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) if lines.peek().is_none() && !text.ends_with('\n') => {
+                torn = Some((n + 2, line.to_string()));
+                break;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("{}:{}", path.display(), n + 2));
+            }
+        };
         if value.get("committed_batch").is_none() {
             stored.push(
                 serde_json::from_str(line)
@@ -672,7 +727,29 @@ fn read_manifest(path: &Path) -> anyhow::Result<Vec<Stored>> {
             );
         }
     }
-    Ok(stored)
+    Ok(Recorded {
+        stored,
+        planned,
+        torn,
+    })
+}
+
+/// The live factors on `edges` that `stored` does not record, as (row, edge).
+async fn unrecorded(
+    conn: &mut PgConnection,
+    edges: &[Uuid],
+    stored: &[Stored],
+) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+    let recorded: Vec<Uuid> = stored.iter().map(|s| s.mass_function).collect();
+    Ok(sqlx::query_as(
+        "SELECT mf.id, mf.slot_id FROM public.mass_functions mf \
+          WHERE mf.slot_kind = 'edge' AND mf.slot_id = ANY($1) AND mf.id <> ALL($2) \
+            AND mf.retracted_at IS NULL ORDER BY mf.slot_id, mf.id",
+    )
+    .bind(edges)
+    .bind(&recorded)
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 /// Retract the factors `manifest`'s run stored, newest first, each in its own
@@ -693,7 +770,11 @@ pub async fn reverse(
     if apply && reason.trim().is_empty() {
         bail!("--apply needs --reason <text>");
     }
-    let stored = read_manifest(manifest)?;
+    let Recorded {
+        stored,
+        planned,
+        torn,
+    } = read_manifest(manifest)?;
     let mut done = Reversed::default();
     if apply {
         try_lock(&mut *conn).await?;
@@ -714,6 +795,19 @@ pub async fn reverse(
         done.retracted = u64::try_from(live)?;
         done.already_retracted = u64::try_from(retracted)?;
         done.absent = (ids.len() as u64).saturating_sub(done.retracted + done.already_retracted);
+    }
+    if let Some((n, line)) = &torn {
+        done.unrecorded = unrecorded(&mut *conn, &planned, &stored).await?;
+        writeln!(
+            out,
+            "{}:{n} is incomplete, cut off while it was written, and was not used: {line}\n\
+             live factors on the run's edges that no line records: {} (left as they are)",
+            manifest.display(),
+            done.unrecorded.len()
+        )?;
+        for (row, edge) in &done.unrecorded {
+            writeln!(out, "  {row} on edge {edge}")?;
+        }
     }
     // The first line of a claim holds its belief before the run.
     let mut original: BTreeMap<Uuid, &CacheColumns> = BTreeMap::new();
