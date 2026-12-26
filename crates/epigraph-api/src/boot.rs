@@ -100,6 +100,9 @@ pub enum BootRefusal {
     TenancyTriggers(epigraph_db::DbError),
     /// The RLS posture verdict refused ([`AppState::assert_rls_posture_on`]).
     RlsPosture(epigraph_db::DbError),
+    /// Two of the [`RouterExtension`](crate::routes::extensions::RouterExtension)s
+    /// given to [`boot`] share this name.
+    DuplicateExtension(String),
     /// The key that seals webhook signing secrets is set but unusable
     /// ([`crate::routes::webhooks::WebhookSecretKey::from_env`]).
     WebhookSecretKey(crate::routes::webhooks::WebhookSecretKeyError),
@@ -155,6 +158,11 @@ impl fmt::Display for BootRefusal {
             Self::RlsPosture(e) => {
                 write!(f, "refusing to serve: RLS posture assertion failed: {e}")
             }
+            Self::DuplicateExtension(name) => write!(
+                f,
+                "router extension {name:?} is registered twice; each name mounts exactly one \
+                 prefix"
+            ),
             Self::WebhookSecretKey(e) => write!(
                 f,
                 "the webhook secret key ({WEBHOOK_SECRET_KEY_ENV} / \
