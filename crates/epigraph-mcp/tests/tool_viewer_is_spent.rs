@@ -1878,6 +1878,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "optional_read",
         ],
     ),
+    // opener: `recall::optional_read`, the savepoint the lens page's one
+    // degradable read runs in, as in `recall_post_embed` above. It returns no
+    // row; the read inside it (`viewer_lensed_belief_batch_conn`) is handed the
+    // viewer (#1592, the viewer lens on recall and the belief route).
+    (
+        "epigraph-service/src/lens.rs",
+        "viewer_lensed_page",
+        &["recall::optional_read"],
+    ),
     // write: `EvidenceRepository::create_with_source_url` (the caller's corroborating evidence
     // on the matched claim), `claim_helper::emit_verb_edge_best_effort` (its CORROBORATED edge), both
     // on the author-stamped transaction, after the claim's tenancy was read through the viewer
