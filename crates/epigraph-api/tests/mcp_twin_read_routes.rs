@@ -1064,6 +1064,285 @@ async fn claim_bbas_twin_refuses_as_the_tool_and_hides_an_unreadable_claim(pool:
     }
 }
 
+/// A page holds 1 to 100 BBAs whatever `limit` says, and 100 when it says
+/// nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn claim_bbas_twin_clamps_the_page_size(pool: PgPool) {
+    let on = surfaces(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "bbas-many").await;
+    let claim = fixture::seed_public_claim(&pool, author, "a claim with many BBAs").await;
+    let frame = fixture::seed_frame(&pool, &format!("bbas-{}", Uuid::new_v4())).await;
+    sqlx::query(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, slot_kind, slot_id, \
+                                     masses, combination_method) \
+         SELECT $1, $2, $3, 'analysis', gen_random_uuid(), '{\"0\": 1.0}', 'error_derived' \
+           FROM generate_series(1, 101)",
+    )
+    .bind(claim)
+    .bind(frame)
+    .bind(author)
+    .execute(&pool)
+    .await
+    .expect("seed 101 BBAs");
+    for (limit, served) in [
+        (None, 100),
+        (Some(101), 100),
+        (Some(i64::MAX), 100),
+        (Some(2), 2),
+        (Some(0), 1),
+        (Some(-7), 1),
+    ] {
+        let page = both_bba_pages(&on, author, claim, frame, limit, None).await;
+        assert_eq!(bba_ids(&page).len(), served, "limit {limit:?}");
+        assert!(page["next_cursor"].is_string(), "limit {limit:?}");
+    }
+}
+
+/// A slotted BBA says what keys it. Its `slot_id` is the edge or the evidence
+/// it was derived from; an analysis BBA has the kind only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn claim_bbas_twin_shows_what_keys_a_slotted_bba(pool: PgPool) {
+    let on = surfaces(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "bbas-slots").await;
+    let claim = fixture::seed_public_claim(&pool, author, "a claim with slotted BBAs").await;
+    let source = fixture::seed_public_claim(&pool, author, "its supporter").await;
+    let frame = fixture::seed_frame(&pool, &format!("bbas-{}", Uuid::new_v4())).await;
+    let edge = fixture::seed_edge(&pool, source, claim).await;
+    let evidence = fixture::seed_evidence(&pool, claim, "document").await;
+    let rows = [
+        ("edge", edge, "edge_factor", None, json!(edge)),
+        (
+            "evidence",
+            evidence,
+            "Dempster",
+            Some(evidence),
+            json!(evidence),
+        ),
+        (
+            "analysis",
+            Uuid::new_v4(),
+            "error_derived",
+            None,
+            Value::Null,
+        ),
+    ];
+    for (kind, slot, method, cites, _) in &rows {
+        sqlx::query(
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, slot_kind, \
+                                         slot_id, masses, combination_method, evidence_id) \
+             VALUES ($1, $2, $3, $4, $5, '{\"0\": 0.6, \"0,1\": 0.4}', $6, $7)",
+        )
+        .bind(claim)
+        .bind(frame)
+        .bind(author)
+        .bind(kind)
+        .bind(slot)
+        .bind(method)
+        .bind(cites)
+        .execute(&pool)
+        .await
+        .expect("seed a slotted BBA");
+    }
+    let page = both_bba_pages(&on, author, claim, frame, None, None).await;
+    assert_eq!(bba_ids(&page).len(), rows.len(), "{page}");
+    for (kind, _, _, _, shown) in &rows {
+        let bba = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["slot_kind"] == *kind)
+            .unwrap_or_else(|| panic!("{kind}: {page}"));
+        assert_eq!(&bba["slot_id"], shown, "{kind}");
+        assert_eq!(bba["perspective_id"], Value::Null, "{kind}");
+    }
+}
+
+/// BBAs a dedup repair moved onto the canonical claim are listed the same way
+/// for the team and, once the canonical is published, for everyone: a moved
+/// submission on the key it was submitted on, which is still taken (a
+/// submission there is refused), and an analysis BBA by its kind.
+#[sqlx::test(migrations = "../../migrations")]
+async fn claim_bbas_twin_lists_a_deduplicated_claims_bbas_alike_for_every_reader(pool: PgPool) {
+    let on = surfaces(&pool).await;
+    let (writer, group) = fixture::seed_human_operator(&pool, "bbas-dedup").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "bbas-reader").await;
+    let canonical = fixture::seed_group_claim(&pool, writer, group, "the canonical").await;
+    let duplicate = fixture::seed_group_claim(&pool, writer, group, "the duplicate").await;
+    let frame = fixture::seed_frame(&pool, &format!("bbas-{}", Uuid::new_v4())).await;
+    let holder = fixture::seed_mass_function(&pool, canonical, frame, writer).await;
+    sqlx::query(
+        "UPDATE mass_functions SET retracted_at = now(), retracted_by = $2, \
+                retract_reason = 'fixture' WHERE id = $1",
+    )
+    .bind(holder)
+    .bind(writer)
+    .execute(&pool)
+    .await
+    .expect("retract");
+    let moved = fixture::seed_mass_function(&pool, duplicate, frame, writer).await;
+    let result = Uuid::new_v4();
+    let analysis: Uuid = sqlx::query_scalar(
+        "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, slot_kind, slot_id, \
+                                     masses, combination_method) \
+         VALUES ($1, $2, $3, 'analysis', $4, '{\"0\": 1.0}', 'error_derived') RETURNING id",
+    )
+    .bind(duplicate)
+    .bind(frame)
+    .bind(writer)
+    .bind(result)
+    .fetch_one(&pool)
+    .await
+    .expect("seed an analysis BBA");
+    let repair = epigraph_db::ClaimRepository::mark_duplicate_with_repair(
+        &pool,
+        epigraph_core::ClaimId::from_uuid(duplicate),
+        epigraph_core::ClaimId::from_uuid(canonical),
+    )
+    .await
+    .expect("dedup");
+    assert_eq!(repair.rekeyed_bbas, [moved], "CALIBRATION: re-keyed");
+
+    let check = |who: &str, page: &Value| {
+        let mut ids = bba_ids(page);
+        ids.sort();
+        let mut want = [moved.to_string(), analysis.to_string()];
+        want.sort();
+        assert_eq!(ids, want, "{who}: {page}");
+        for bba in page["items"].as_array().unwrap() {
+            let kind = if bba["mass_function_id"] == json!(moved) {
+                Value::Null
+            } else {
+                json!("analysis")
+            };
+            assert_eq!(bba["slot_kind"], kind, "{who}: {page}");
+            assert_eq!(bba["slot_id"], Value::Null, "{who}: {page}");
+            assert_eq!(bba["perspective_id"], Value::Null, "{who}: {page}");
+            assert_eq!(bba["source_agent_id"], json!(writer), "{who}: {page}");
+            assert_eq!(bba["claim_id"], json!(canonical), "{who}: {page}");
+        }
+        for id in [duplicate, result] {
+            assert!(!page.to_string().contains(&id.to_string()), "{who}: {page}");
+        }
+    };
+    let team = both_bba_pages(&on, writer, canonical, frame, None, None).await;
+    check("the team", &team);
+
+    let token = common::mint_person_token(&["claims:read", "claims:write"], writer);
+    let (status, body) = call(
+        &on.0,
+        Method::POST,
+        "/api/v1/claims/publicize",
+        Some(&token),
+        Some(json!({ "claim_ids": [canonical], "dry_run": false, "reason": "publish" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (who, agent) in [("the team, published", writer), ("a stranger", stranger)] {
+        let page = both_bba_pages(&on, agent, canonical, frame, None, None).await;
+        check(who, &page);
+        assert_eq!(page["items"], team["items"], "{who}");
+    }
+    let (status, body) = get(
+        &on.0,
+        &format!("/api/v1/claims/{duplicate}"),
+        &bearer(stranger, &["claims:read"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = call(
+        &on.0,
+        Method::POST,
+        &format!("/api/v1/frames/{frame}/evidence"),
+        Some(&token),
+        Some(json!({
+            "claim_id": canonical, "reliability": 0.9, "masses": {"0": 0.3, "0,1": 0.7},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "the key is taken: {body}");
+}
+
+/// Simultaneous replacements of one BBA, over both surfaces, each return the
+/// BBA they overwrote: the answers form one chain from the first stored BBA to
+/// the last.
+#[sqlx::test(migrations = "../../migrations")]
+async fn simultaneous_replacements_each_return_the_bba_they_overwrote(pool: PgPool) {
+    let (router, server) = &surfaces(&pool).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "bbas-chain").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "replaced at once").await;
+    let frame = fixture::seed_frame(&pool, &format!("bbas-{}", Uuid::new_v4())).await;
+    let token = bearer(agent, &["claims:read", "claims:write"]);
+    let path = format!("/api/v1/frames/{frame}/evidence");
+    let auth = epigraph_auth::AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: None,
+        client_type: epigraph_auth::ClientType::Agent,
+        scopes: vec!["claims:read".to_string(), "evidence:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+    let viewer = mcp_viewer(server, agent).await;
+    let masses = |percent: u32| {
+        let m = f64::from(percent) / 100.0;
+        json!({ "0": m, "0,1": 1.0 - m })
+    };
+    let rest = |percent: u32| {
+        let body = json!({ "claim_id": claim, "reliability": 1.0, "masses": masses(percent) });
+        let (path, token) = (&path, &token);
+        async move {
+            let (status, body) = call(router, Method::POST, path, Some(token), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            body
+        }
+    };
+    let mcp = |percent: u32| {
+        let args = json!({
+            "claim_id": claim, "frame_id": frame, "hypothesis_index": 0,
+            "masses": masses(percent),
+        });
+        let (viewer, auth) = (&viewer, &auth);
+        async move {
+            let params = serde_json::from_value(args).unwrap();
+            let out = tools::ds::submit_ds_evidence(server, viewer, params, Some(auth)).await;
+            tool_json(&out.expect("submit_ds_evidence"))
+        }
+    };
+    let percent = |bba: &Value| (bba["masses"]["0"].as_f64().expect("m0") * 100.0).round() as u32;
+
+    rest(10).await;
+    let mut stored = 10;
+    for round in 0..4 {
+        let (x, y, z) = (20 + round * 3, 21 + round * 3, 22 + round * 3);
+        let (a, b, c) = tokio::join!(rest(x), mcp(y), rest(z));
+        let mut left = Vec::new();
+        for (wrote, answer) in [(x, a), (y, b), (z, c)] {
+            assert_eq!(answer["write_outcome"], "replaced", "{answer}");
+            left.push((wrote, percent(&answer["replaced_bba"])));
+        }
+        while !left.is_empty() {
+            let next = left
+                .iter()
+                .position(|(_, prior)| *prior == stored)
+                .unwrap_or_else(|| panic!("no answer returned {stored}: {left:?}"));
+            stored = left.remove(next).0;
+        }
+        let row: Value = sqlx::query_scalar(
+            "SELECT jsonb_build_object('masses', masses) FROM mass_functions WHERE claim_id = $1",
+        )
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the one stored BBA");
+        assert_eq!(percent(&row), stored, "the last writer's BBA is stored");
+    }
+}
+
 // ── check_already_ingested ─────────────────────────────────────────────────
 
 /// The route reads the `processed_by` stamps as the CALLER, as the tool does.

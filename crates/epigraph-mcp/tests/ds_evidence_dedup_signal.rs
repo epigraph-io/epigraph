@@ -347,7 +347,8 @@ async fn listing_the_bbas_first_avoids_a_replacement_and_a_replaced_bba_is_retur
 }
 
 /// The overwritten BBA is read data: a caller whose token carries the write
-/// scope but not `claims:read` is told `replaced` without it.
+/// scope but not `claims:read` is told `replaced` without it, and so is one
+/// that cannot read a source of that BBA. An `unchanged` answer has none.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_replaced_answer_needs_the_read_scope_to_carry_the_prior_bba(pool: PgPool) {
     let server = make_server(pool.clone()).await;
@@ -374,11 +375,31 @@ async fn a_replaced_answer_needs_the_read_scope_to_carry_the_prior_bba(pool: PgP
     let frame = ensure_binary_frame(&mut pool.acquire().await.unwrap(), &viewer)
         .await
         .unwrap();
-    for (m, who, outcome, shown) in [
-        (0.7, &reader, "inserted", false),
-        (0.6, &reader, "replaced", true),
-        (0.5, &writer, "replaced", false),
+    let (_, other_group) = fixture::seed_agent_with_group(&pool, "5d0f3d49-other").await;
+    let hidden = fixture::seed_evidence(&pool, claim, "document").await;
+    sqlx::query("UPDATE evidence SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(hidden)
+        .bind(other_group)
+        .execute(&pool)
+        .await
+        .expect("narrow the evidence");
+    for (m, who, cites_hidden, outcome, shown) in [
+        (0.7, &reader, false, "inserted", false),
+        (0.7, &reader, false, "unchanged", false),
+        (0.6, &reader, false, "replaced", true),
+        (0.5, &writer, false, "replaced", false),
+        (0.4, &reader, true, "replaced", false),
     ] {
+        if cites_hidden {
+            let cited =
+                sqlx::query("UPDATE mass_functions SET evidence_id = $2 WHERE claim_id = $1")
+                    .bind(claim)
+                    .bind(hidden)
+                    .execute(&pool)
+                    .await
+                    .expect("cite it");
+            assert_eq!(cited.rows_affected(), 1);
+        }
         let params = serde_json::from_value(serde_json::json!({
             "claim_id": claim, "frame_id": frame, "hypothesis_index": 0,
             "masses": {"0": m, "0,1": 1.0 - m},
