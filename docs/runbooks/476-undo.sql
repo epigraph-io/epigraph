@@ -6,7 +6,8 @@
 --
 -- ROLL THE BINARY BACK FIRST: `get_agent` and `GET /api/v1/agents/:id` call
 -- `epigraph_agent_merged_into`, and `find_agent` reads the merged rows' keys.
--- Then docs/runbooks/479-undo.sql (479's share calls functions this one drops).
+-- Then docs/runbooks/479-undo.sql (479's share calls functions this one drops)
+-- and docs/runbooks/503-undo.sql (503 re-states four of them).
 -- Then this undo, then those of 475 (it refuses while 476 stands, whose acts ask
 -- 475's principal rule), 472, 470, 456, 455, 406 (whose undo drops the function
 -- this one re-states), 405 and 368.
@@ -21,9 +22,11 @@
 --         `epigraph_share_lock_set` is installed, whatever `_sqlx_migrations`
 --         says: run 479-undo.sql first. Where 479 was never applied, or is
 --         undone, this one runs;
+--       - while migration 503 is in place, that is while its
+--         `epigraph_author_merge_reasons` is installed: run 503-undo.sql first;
 --       - while an author merge is not reverted: its merged node would lose
 --         its redirect and its revert record. Revert each, the latest first
---         (`SELECT epigraph_revert_agent_merge(id, '<reason>') FROM
+--         (`SELECT epigraph_revert_agent_merge(id, 'rollback') FROM
 --         agent_merges WHERE reverted_at IS NULL ORDER BY seq DESC`: the
 --         merges of one act share `merged_at`), and read each report's
 --         `edges_left` and `records_left`: what they need to be put right by
@@ -53,6 +56,15 @@ BEGIN
                 WHERE p.pronamespace = 'public'::regnamespace
                   AND p.proname = 'epigraph_share_lock_set') THEN
         RAISE EXCEPTION '476-undo: migration 479 is in place. Run 479-undo.sql first; nothing '
+                        'was changed'
+              USING ERRCODE = '55000';
+    END IF;
+    -- By name as well: its function would stay behind, and with it four bodies
+    -- that 503-undo.sql could no longer restore.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+                WHERE p.pronamespace = 'public'::regnamespace
+                  AND p.proname = 'epigraph_author_merge_reasons') THEN
+        RAISE EXCEPTION '476-undo: migration 503 is in place. Run 503-undo.sql first; nothing '
                         'was changed'
               USING ERRCODE = '55000';
     END IF;

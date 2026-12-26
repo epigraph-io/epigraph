@@ -1,12 +1,15 @@
 //! `merge-authors`: record that a group's author record and another author
 //! record are one author, through migration 476's audited maintenance definer
-//! `epigraph_merge_authors` (backlog 34864fb5).
+//! `epigraph_merge_authors` (backlog 34864fb5), re-stated by 503.
 //!
 //! The widening acts merge two author records only when both carry the same
 //! ORCID and no one has marked the pair as two people. This verb is for the
 //! rest: a person says that two records are one author, including a pair kept
 //! apart by an earlier revert. It ends that mark; reverting the merge
 //! (`epigraph_revert_agent_merge(merge, reason)`) sets it again.
+//!
+//! The reason is one of [`REASONS`], here as in the definer (migration 503):
+//! the merge record and the security event hold a code, no text.
 //!
 //! Like every `epigraph-operator` verb it connects on [`super::DSN_ENV`]
 //! alone and refuses a session user outside `epigraph_maintenance`.
@@ -20,6 +23,25 @@ use sqlx::{Connection, PgConnection};
 use std::io::Write;
 use uuid::Uuid;
 
+/// How it is known that the two records are one author: the codes of
+/// `epigraph_author_merge_reasons('merge')`, in its order (a test compares).
+pub const REASONS: [&str; 4] = [
+    "same_orcid",
+    "author_confirmed",
+    "publication_record",
+    "mistaken_undo",
+];
+
+/// Why a merge is taken back, for the undo this verb prints: the codes of
+/// `epigraph_author_merge_reasons('undo')`, likewise.
+pub const UNDO_REASONS: [&str; 5] = [
+    "different_people",
+    "wrong_orcid",
+    "author_request",
+    "not_confirmed",
+    "rollback",
+];
+
 /// The run's options.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -27,6 +49,7 @@ pub struct Options {
     pub canonical: Uuid,
     /// The group's record that is merged into it.
     pub duplicate: Uuid,
+    /// One of [`REASONS`].
     pub reason: String,
     pub apply: bool,
 }
@@ -34,13 +57,17 @@ pub struct Options {
 /// Refuse a bad option set before any connection.
 ///
 /// # Errors
-/// The same id twice, or a blank `--reason`.
+/// The same id twice, or a `--reason` that is not one of [`REASONS`]; what was
+/// given is not repeated.
 pub fn validate(o: &Options) -> anyhow::Result<()> {
     if o.canonical == o.duplicate {
         bail!("merge-authors needs two different author records");
     }
-    if o.reason.trim().is_empty() {
-        bail!("merge-authors needs --reason <how it is known that the two are one author>");
+    if !REASONS.contains(&o.reason.as_str()) {
+        bail!(
+            "merge-authors needs --reason, one of: {}",
+            REASONS.join(", ")
+        );
     }
     Ok(())
 }
@@ -108,8 +135,11 @@ pub async fn run(
         writeln!(
             out,
             "APPLIED: {} merged into {}; merge {merge} (agent_merges). To take it back, on this \
-             DSN: SELECT epigraph_revert_agent_merge('{merge}', '<reason>');",
-            o.duplicate, o.canonical
+             DSN: SELECT epigraph_revert_agent_merge('{merge}', '<reason>'); the reason is one \
+             of: {}",
+            o.duplicate,
+            o.canonical,
+            UNDO_REASONS.join(", ")
         )?;
     } else {
         tx.rollback().await?;

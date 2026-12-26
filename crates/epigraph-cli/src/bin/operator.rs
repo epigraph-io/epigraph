@@ -312,8 +312,8 @@
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
 //!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
-//!     epigraph-operator merge-authors --canonical <uuid> --duplicate <uuid> --reason TEXT \
-//!         [--apply]
+//!     epigraph-operator merge-authors --canonical <uuid> --duplicate <uuid> --reason CODE \
+//!         [--apply]   (CODE: see merge_authors::REASONS)
 //!     epigraph-operator scope-authors --group <uuid> [--limit N] \
 //!         [--apply --confirm-count N --confirm-digest HEX --manifest-out authors-1.jsonl \
 //!          --reason TEXT]
@@ -2656,7 +2656,8 @@ enum Command {
         /// The group's record that is merged into it.
         #[arg(long)]
         duplicate: Uuid,
-        /// How it is known that the two are one author (audit rows).
+        /// How it is known that the two are one author: same_orcid,
+        /// author_confirmed, publication_record or mistaken_undo (audit rows).
         #[arg(long)]
         reason: String,
         /// Commit. Without it, the merge is rolled back.

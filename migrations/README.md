@@ -7918,8 +7918,8 @@ the commit that closes it. No block is open.
   declaration around each change of a node's scope. Registered in `tenancy_backfill`'s
   deferred-definer and EXECUTE registers. Pinned by `epigraph-db/tests/author_widening_476.rs` and,
   as the application role, `epigraph-mcp/tests/author_widening_app_role.rs`. Undo:
-  `docs/runbooks/476-undo.sql` (binary first; refuses while 479 is in place, whose undo runs
-  before it, and while a merge is not reverted or a pair is kept distinct; before the undos of
+  `docs/runbooks/476-undo.sql` (binary first; refuses while 479 or 503 is in place, whose undos
+  run before it, and while a merge is not reverted or a pair is kept distinct; before the undos of
   475, 472, 470, 456, 455, 406, 405 and 368). **Deploy order:** migrate before
   the binary, whose `get_agent` calls `epigraph_agent_merged_into`. **Validated on a throwaway
   database when written.**
@@ -8233,6 +8233,24 @@ the commit that closes it. No block is open.
   binaries, which read the Rust registry. Undo: `docs/runbooks/500-undo.sql`, in any order.
   **Validated on a throwaway database when written.**
 
+- **503**: `author_merge_reason_codes` (backlog 34864fb5, in part). Two rules of 476's author
+  merge. REASONS: `epigraph_merge_authors` and `epigraph_revert_agent_merge` take one of the codes
+  of NEW `epigraph_author_merge_reasons('merge' | 'undo')` (maintenance only, SECURITY INVOKER)
+  and refuse anything else with `AGM02` (22023), which lists the codes and does not repeat what
+  was given. The merge of a publicize or a share is recorded as `same_orcid`; the act's own reason
+  is not touched. RELATIONS: `epigraph_author_move_edges` closes a moved edge the survivor already
+  held only when it is an authorship of a claim or a document (a name of
+  `epigraph_author_credit_names` but `amplified_by` and `interpreted_by`, which say that the agent
+  repeated or interpreted the work); any other relation is kept beside the one it resembles. Re-states those three and
+  `epigraph_merge_author_node`, md5-guarded (55000 over any body but 476's); signatures, owners
+  and grants are unchanged. No row is changed: a merge recorded before it keeps its text and can
+  be undone, which restores what it closed. The codes are no CHECK on the tables, since a CHECK
+  would refuse that later update. No migration from 477 to 500 re-states one of the four.
+  `epigraph-operator merge-authors` lists the same codes. Pinned by section 9 of
+  `epigraph-db/tests/author_widening_476.rs` and by
+  `epigraph-cli/tests/operator_merge_authors.rs`. Undo: `docs/runbooks/503-undo.sql`, before
+  476's, which refuses (55000) while 503 is in place. **Deploy order:** after 476, none against
+  the binaries. **Validated on throwaway databases only.**
 - **504**: `groups_reseal_overdue_count`. NEW definer `epigraph_groups_reseal_overdue()`: how many
   groups of the instance have a `reseal_required_at` more than seven days old, the number the
   `epigraph_groups_reseal_required` gauge shows. It counts every group and returns that one number:
@@ -8244,6 +8262,7 @@ the commit that closes it. No block is open.
   **Deploy order:** none; a new API below 504 serves and shows `-1`, an older API never calls it.
   Undo: `docs/runbooks/504-undo.sql` (idempotent), in any order. **Validated on a throwaway database
   when written.**
+
 
 ## `-- no-transaction` migrations
 

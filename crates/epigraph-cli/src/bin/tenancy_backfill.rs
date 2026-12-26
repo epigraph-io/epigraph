@@ -6636,6 +6636,9 @@ mod definer_register_tests {
         "epigraph_merge_author_node",
         "epigraph_author_follow_merge",
         "epigraph_author_record_replay",
+        // 503: the reason codes of the author merge and its undo, read by the
+        // two definers, as `epigraph_maintenance`.
+        "epigraph_author_merge_reasons",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.
