@@ -83,6 +83,60 @@ reads the state and writes none.
 A rebase-merged PR is ingested commit by commit: the reconciler matches the
 PR's commits, as GitHub lists them, against main's history.
 
+## Before the first live run
+
+On a server where operator binding is armed
+([`docs/tenancy.md`](../tenancy.md)), a claim is written only for an author
+that answers to a registered human, by a caller of the same human. Two things
+follow for a live run: the identity that holds the token, and every agent the
+run writes as.
+
+**The token's identity.** Set up a service client as in "Non-interactive
+service filer" of [`docs/tenancy.md`](../tenancy.md):
+
+1. Register a `service` OAuth client and mint one token for it, which creates
+   its agent. Do not link that agent to a human: a linked agent loses its
+   HTTP access.
+2. Allow the client to write for the human with `epigraph-operator
+   allow-author-binding-client`.
+3. Make its agent a `writer` of the one team that is to own the history, with
+   `epigraph-operator group-member add`. The human must write that team too.
+4. Grant it `claims:read`, `claims:write` (the packets and the author check),
+   `edges:write` (the tree and the `RESOLVED_BY` links) and `agents:write`
+   (the run registers its authors). It needs no admin scope.
+
+**The agents the run writes as.** These are the repository's system agent, the
+orchestrator and one agent per git author. Before its first write a live run
+asks the server about each of them (`GET /api/v1/agents/author-naming`). If the
+server would refuse any, the run stops, writes nothing, registers nobody, and
+lists every one of them:
+
+```
+pr-ingest failed: nothing was written: 1 of the 3 agents this run writes as would be refused:
+  - git author Ada Example <ada@example.com>: not registered, public_key <64 hex>: linked to no live human operator
+```
+
+For each agent in the list that a human of yours runs:
+
+1. If it is not registered, register its key: `POST /api/v1/agents` with
+   `{"public_key": "<64 hex>", "display_name": "<name>"}`. The answer has its
+   agent id. (An author's key depends on the author key file, so settle that
+   file first.)
+2. Run `epigraph-operator link --agent <agent id> --operator <human's agent
+   id>` on the maintenance DSN. As written it only shows what it would do.
+3. Apply it with `epigraph-operator link --apply` and the same two ids. A link
+   is for life: an agent is never moved to another human.
+
+Then repeat the run. An agent answers to the person who runs it, so never link
+an outside contributor's agent to one of your humans. A pull request with a
+commit by such an author is not ingested on an armed server. An agent listed
+as belonging to another human cannot be linked either. The reconciler logs the
+list and tries the pull request again after its backoff.
+
+Where the binding is not armed, the check admits an author without a link.
+Link the authors there too: an unlinked author's claim goes to that author's
+own group by default, which the token's agent does not write.
+
 ## Three worked entries
 
 Each commit becomes one claim with the content `[type][scope] claim`:
@@ -169,11 +223,12 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    server with `EPIGRAPH_REQUIRE_SIGNATURES` on refuses it. That is a known
    limit.
 
-   This step has not been run end to end, and it may be refused. The
-   token's principal is never an author of these packets: the authors are
-   the agents in the table below. A deployment that checks whether a caller
-   may write on an author's behalf can refuse the run at the first packet,
-   the repository node. Where the run is allowed, the packets send no
+   This step has not been run end to end for this page. The token's
+   principal is never an author of these packets: the authors are the agents
+   in the table below. A server that binds authors to humans is asked about
+   all of them first, and the run is refused before its first write if one is
+   not linked ([before the first live run](#before-the-first-live-run)).
+   Where the run is allowed, the packets send no
    `visibility`, so each claim takes its author's default under
    [claim visibility controls](../tenancy/claim-visibility-controls.md)
    (team or private), and step 3 from another principal may find nothing.
@@ -232,6 +287,10 @@ re-run finds the same node again instead of making a new one.
 ## Change log
 
 Newest first.
+
+- 2026-12-25 (backlog 95e46610): a live run checks every agent it writes as
+  before its first write and names those the server would refuse; "Before the
+  first live run" has the setup steps.
 
 - 2026-12-23: only a claim or PR number listed after a resolving word is
   linked with `RESOLVED_BY` (every mention was before), and all the claims that

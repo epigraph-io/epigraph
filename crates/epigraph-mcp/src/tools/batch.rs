@@ -110,11 +110,17 @@ pub async fn batch_submit_claims(
 /// (with `status: "error"`) in `results`: `{index, error, kind, code}`, the
 /// message the tool would have sent and the kind and refusal code its `data`
 /// names ([`crate::errors::with_kind`], so an error built without a helper
-/// is classified as the dispatcher would classify it). An entry whose evidence
-/// the claim already holds also carries `refusal: "duplicate_evidence"` and the
-/// `claim_id`, both from that refusal's `data`.
+/// is classified as the dispatcher would classify it). An entry that lost a
+/// lock conflict has the code `lock_conflict` and also carries
+/// `retryable: true`: nothing of that entry was kept, and it alone can be sent
+/// again. An entry whose evidence the claim already holds also carries
+/// `refusal: "duplicate_evidence"` and the `claim_id`, both from that refusal's
+/// `data`.
 fn entry_error(index: usize, e: McpError) -> serde_json::Map<String, serde_json::Value> {
-    let e = crate::errors::with_kind(e);
+    let e = crate::errors::with_kind(crate::errors::lock_conflict_answer(
+        "batch_submit_claims",
+        e,
+    ));
     let field = |key: &str| {
         e.data
             .as_ref()
@@ -127,6 +133,9 @@ fn entry_error(index: usize, e: McpError) -> serde_json::Map<String, serde_json:
     out.insert("error".into(), serde_json::json!(e.message));
     out.insert("kind".into(), field("kind"));
     out.insert("code".into(), field("code"));
+    if field("code") == epigraph_core::lock_conflict::LOCK_CONFLICT_CODE {
+        out.insert("retryable".into(), field("retryable"));
+    }
     if field("error") == "duplicate_evidence" {
         out.insert("refusal".into(), field("error"));
         out.insert("claim_id".into(), field("claim_id"));
@@ -246,6 +255,14 @@ pub async fn system_stats(
         // the edge one: readable claims with and without a signature.
         stats["claims_signed"] = serde_json::json!(counts.signed_claims.unwrap_or(0));
         stats["claims_unsigned"] = serde_json::json!(counts.unsigned_claims.unwrap_or(0));
+
+        // Whether the cross-source sweep is keeping up with the readable claims.
+        let sweep =
+            epigraph_db::CorpusStatsRepository::cross_source_sweep_status_conn(&mut read, viewer)
+                .await
+                .map_err(internal_error)?;
+        stats["cross_source_last_scan_at"] = serde_json::json!(sweep.last_scan_at);
+        stats["cross_source_never_scanned"] = serde_json::json!(sweep.never_scanned);
     }
     read.commit().await.map_err(internal_error)?;
 

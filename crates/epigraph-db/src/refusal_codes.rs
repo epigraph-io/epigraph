@@ -118,6 +118,12 @@ pub const ABR01: &str = "ABR01";
 /// operator has not registered the MCP server's agent, or the borrow is not
 /// on the server's stamp).
 pub const ABR02: &str = "ABR02";
+
+/// `SGR02: ` as `42501` (migration 498): the token carries
+/// `claims:revoke-signature`, but its client record holds no live grant of it
+/// for the session's principal.
+pub const REVOKE_SIGNATURE_GRANT_REFUSED: &str = "SGR02";
+
 /// `AK02: ` as `42501` (migrations 161, 162, 163, 239): a `signing` (or
 /// `identity-legacy`) agent key is attested state, changed only by the host's
 /// identity registration or a maintenance session.
@@ -170,6 +176,17 @@ pub const AUTHORED_SOURCE_REFUSED: &str = "AUT02";
 /// caller as an authority refusal ([`Answer::Guard`]).
 pub const CLAIM_VERSIONS_FROZEN: &str = "CVF01";
 
+/// `EVS01: ` as `42501` (migration 477): a plaintext evidence row of the claim's
+/// own group, inserted under, re-pointed to or re-owned under a sealed claim. Raised by a
+/// trigger any evidence write can reach, and about the claim's state rather than
+/// the caller's authority ([`Answer::Guard`]).
+pub const EVIDENCE_UNDER_SEAL_REFUSED: &str = "EVS01";
+
+/// `EVS02: ` as `42501` (migration 477): an owner change of a sealed claim to a
+/// group that holds a plaintext evidence row on it. Raised by a trigger, about
+/// the claim's state rather than the caller's authority ([`Answer::Guard`]).
+pub const SEALED_CLAIM_OWNER_REFUSED: &str = "EVS02";
+
 /// `COR02: ` as `42501` (migration 438): a session inserted, re-labelled or
 /// re-pointed a `CORROBORATED` edge that is not its own principal ->
 /// claim in that spelling (or, unstamped, is not privileged). Raised by a
@@ -177,6 +194,14 @@ pub const CLAIM_VERSIONS_FROZEN: &str = "CVF01";
 /// authority refusal ([`Answer::Guard`]). `COR01` is the application's own
 /// refusal of the name on the generic writers.
 pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
+
+/// `LNK01: ` as `42501` (migration 482): a session inserted a link between two
+/// public claims whose SOURCE claim belongs to a group it does not write (the
+/// link would be that group's). Raised by a trigger any edge INSERT can reach,
+/// so it is answered for every caller as an authority refusal
+/// ([`Answer::Guard`]); [`DbError::is_source_claim_link_refusal`] names it for
+/// a batch writer that leaves out the one link and goes on.
+pub const SOURCE_CLAIM_LINK_REFUSED: &str = "LNK01";
 
 /// `AGS02: ` (migrations 356 and 370, SQLSTATE `55000`): the agent-scope
 /// guard and maintenance verbs refuse a scope row (a human or role node as
@@ -395,6 +420,9 @@ pub const REGISTRY: &[RefusalCode] = &[
         answer: Answer::Route,
     },
     in_42501(ABR02, Answer::Route),
+    // Migration 498: the claim-signature revocation's grant check, answered
+    // by its one route.
+    in_42501(REVOKE_SIGNATURE_GRANT_REFUSED, Answer::Route),
     // Migrations 161, 268 and 276: the prompt history's reader.
     sqlstate(PROMPT_HISTORY_REFUSED, Answer::Route),
     // Migration 120's cascade-deferral definer, answered by the supersede
@@ -426,8 +454,17 @@ pub const REGISTRY: &[RefusalCode] = &[
     // Migration 433: an INSERT into the frozen `claim_versions`, by any
     // statement. Only as 42501.
     in_42501(CLAIM_VERSIONS_FROZEN, Answer::Guard(RefusalKind::Authority)),
+    // Migration 477: evidence of the claim's own group under a sealed claim.
+    // Only as 42501.
+    in_42501(EVIDENCE_UNDER_SEAL_REFUSED, Answer::Guard(RefusalKind::State)),
+    // Migration 477: a sealed claim moved to a group that holds plaintext on it.
+    // Only as 42501.
+    in_42501(SEALED_CLAIM_OWNER_REFUSED, Answer::Guard(RefusalKind::State)),
     // Migration 438: the same for a CORROBORATED edge. Only as 42501.
     in_42501(CORROBORATED_SOURCE_REFUSED, Answer::Guard(RefusalKind::Authority)),
+    // Migration 482: a link from a public claim of a group the session does
+    // not write, by any statement. Only as 42501.
+    in_42501(SOURCE_CLAIM_LINK_REFUSED, Answer::Guard(RefusalKind::Authority)),
     // Migrations 356 and 370: the agent-scope guard's refusal, answered by
     // the operator CLI that calls the maintenance verbs (`agent-scopes`).
     prefix(AGENT_SCOPE_GUARD_REFUSED, Answer::Route),
@@ -467,6 +504,14 @@ pub const REGISTRY: &[RefusalCode] = &[
     in_42501("RSV07", Answer::Guard(RefusalKind::Authority)),
     prefix("RSV08", Answer::Guard(RefusalKind::State)),
     prefix("RSV09", Answer::Guard(RefusalKind::State)),
+    // Migration 476: an author record changed while a publicize or a share ran.
+    // Nothing was changed; a retry reads the new state. Its other codes are a
+    // maintenance session's.
+    RefusalCode {
+        code: "AGM12",
+        carrier: Carrier::Prefix { sqlstate: Some("40001") },
+        answer: Answer::Guard(RefusalKind::State),
+    },
 ];
 
 /// A family of codes one definer (or one migration's definers) raises, and
@@ -519,7 +564,7 @@ impl Family {
 }
 
 /// The code `message` opens with, `"CODE: ..."`.
-fn message_code(message: &str) -> Option<&str> {
+pub(crate) fn message_code(message: &str) -> Option<&str> {
     message.split_once(": ").map(|(code, _)| code)
 }
 
@@ -584,6 +629,27 @@ pub fn route_code(e: &DbError) -> Option<&'static str> {
     lookup(source.as_database_error()?)
         .filter(|c| c.answer == Answer::Route)
         .map(|c| c.code)
+}
+
+/// The guard trigger's code ([`Answer::Guard`]) a `DbError` carries, whether
+/// the repo converted the driver error (`DbError::Refused`) or kept it
+/// (`DbError::QueryFailed`). A guard refuses a state of the rows, so the same
+/// statement is refused again: a job that meets one stops instead of retrying.
+#[must_use]
+pub fn guard_code(e: &DbError) -> Option<&'static str> {
+    let is_guard = |c: &RefusalCode| matches!(c.answer, Answer::Guard(_));
+    match e {
+        DbError::QueryFailed { source } => lookup(source.as_database_error()?).filter(is_guard),
+        DbError::Refused { message, .. } => {
+            let code = message_code(message)?;
+            REGISTRY
+                .iter()
+                .find(|c| c.code == code && is_guard(c))
+                .copied()
+        }
+        _ => None,
+    }
+    .map(|c| c.code)
 }
 
 /// Every refusal code migration 176 introduced, and the ones migration 359
@@ -747,6 +813,30 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_code_is_read_from_either_form_of_the_error() {
+        for code in [EVIDENCE_UNDER_SEAL_REFUSED, SEALED_CLAIM_OWNER_REFUSED] {
+            let message = format!("{code}: x");
+            let kept = DbError::QueryFailed {
+                source: error("42501", &message),
+            };
+            assert_eq!(guard_code(&kept), Some(code));
+            assert_eq!(guard_code(&error("42501", &message).into()), Some(code));
+        }
+        let refused = |message: &str| DbError::Refused {
+            kind: RefusalKind::State,
+            message: message.to_string(),
+        };
+        assert_eq!(guard_code(&refused("the pair already holds one")), None);
+        assert_eq!(guard_code(&refused("VIS04: x")), None, "not a guard's");
+        for (state, message) in [("40P01", "deadlock detected"), ("55000", "EVS02: x")] {
+            let e = DbError::QueryFailed {
+                source: error(state, message),
+            };
+            assert_eq!(guard_code(&e), None, "{state} {message}");
+        }
+    }
+
+    #[test]
     fn a_family_holds_only_its_own_codes() {
         assert!(Family::Vis.holds("VIS01") && Family::Tgp.holds("TGP08"));
         for (family, code) in [
@@ -788,6 +878,10 @@ mod tests {
         assert_eq!(route_code(&q("42501", "AK02: x")), Some(AK02));
         assert_eq!(route_code(&q("42501", "AK03: x")), Some(AK03));
         assert_eq!(route_code(&q("42501", "ADM02: x")), Some(ADM02));
+        assert_eq!(
+            route_code(&q("42501", "SGR02: x")),
+            Some(REVOKE_SIGNATURE_GRANT_REFUSED)
+        );
         assert_eq!(route_code(&q("42501", "CX03: x")), Some("CX03"));
         assert_eq!(
             route_code(&q("AID06", "AID06: x")),

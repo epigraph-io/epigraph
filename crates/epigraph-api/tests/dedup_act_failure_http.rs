@@ -182,3 +182,122 @@ async fn a_dedup_act_that_fails_without_refusing_is_a_redacted_500(pool: PgPool)
     .unwrap_or_else(|e| panic!("CONTROL: the released row is marked: {e:?}"));
     assert_eq!(resp.duplicate_id, dup, "CONTROL: the dedup landed");
 }
+
+/// [`human`] with its client and owner registered: `provenance_log` references
+/// `oauth_clients` for both, so an unregistered caller's row is refused.
+async fn registered_human(pool: &PgPool, agent: Uuid) -> RequireScopeWrite {
+    let caller = human(agent);
+    for id in [
+        caller.0.client_id,
+        caller.0.owner_id.expect("the fixture names an owner"),
+    ] {
+        sqlx::query(
+            "INSERT INTO oauth_clients (id, client_id, client_name, client_type, \
+                                        allowed_scopes, status) \
+             VALUES ($1, $2, 'dedup fixture', 'human', ARRAY['claims:write'], 'active')",
+        )
+        .bind(id)
+        .bind(format!("fixture-dedup-{id}"))
+        .execute(pool)
+        .await
+        .expect("register the client");
+    }
+    caller
+}
+
+/// The dedup's `provenance_log` rows for `dup`.
+async fn provenance_rows(pool: &PgPool, dup: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM provenance_log WHERE record_id = $1 AND action = 'mark_duplicate'",
+    )
+    .bind(dup)
+    .fetch_one(pool)
+    .await
+    .expect("count the rows")
+}
+
+/// The dedup's provenance row is written by the act's own transaction:
+/// `provenance_log.created_at` and `claims.retired_at` are both the writing
+/// transaction's `now()`, so they are equal only when one transaction wrote
+/// both. A group claim's row takes the claim's owner group and visibility.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_dedups_provenance_row_commits_with_the_act(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (h, hg) = seed_agent_with_group(&pool, "dedup-prov").await;
+    let registered = registered_human(&pool, h).await;
+    let dup = viewer_fixture::seed_group_claim(&pool, h, hg, "prov duplicate").await;
+    let canonical = viewer_fixture::seed_group_claim(&pool, h, hg, "prov canonical").await;
+    let _ = mark_duplicate(
+        ViewerExtractor(Viewer::resolve(&pool, h).await.expect("resolve")),
+        State(state),
+        registered,
+        Path(dup),
+        Json(DedupRequest {
+            canonical_id: canonical,
+            reason: Some("same fact".to_string()),
+        }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the dedup lands: {e:?}"));
+
+    assert_eq!(provenance_rows(&pool, dup).await, 1, "one row per dedup");
+    let (same_tx, visibility, owner, patch): (Option<bool>, String, Uuid, serde_json::Value) =
+        sqlx::query_as(
+            "SELECT p.created_at = c.retired_at, p.visibility::text, p.owner_group_id, \
+                    p.patch_payload \
+               FROM provenance_log p JOIN claims c ON c.id = p.record_id \
+              WHERE p.record_id = $1 AND p.action = 'mark_duplicate'",
+        )
+        .bind(dup)
+        .fetch_one(&pool)
+        .await
+        .expect("the row");
+    assert_eq!(same_tx, Some(true), "written by the act's own transaction");
+    assert_eq!((visibility.as_str(), owner), ("group", hg));
+    assert_eq!(patch["canonical_id"], serde_json::json!(canonical));
+    assert_eq!(patch["reason"], serde_json::json!("same fact"));
+}
+
+/// The row is best-effort: when `provenance_log` refuses the INSERT, the dedup
+/// still commits, because the row is written under a savepoint.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_provenance_row_does_not_undo_the_dedup(pool: PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.test_no_provenance() RETURNS trigger LANGUAGE plpgsql AS \
+         $f$ BEGIN RAISE EXCEPTION 'test: no provenance'; END $f$; \
+         CREATE TRIGGER test_no_provenance BEFORE INSERT ON public.provenance_log \
+         FOR EACH ROW EXECUTE FUNCTION public.test_no_provenance();",
+    )
+    .execute(&pool)
+    .await
+    .expect("install the refusing trigger");
+    let state = app_role_state(&pool).await;
+    let (h, hg) = seed_agent_with_group(&pool, "dedup-prov-refused").await;
+    let registered = registered_human(&pool, h).await;
+    let dup = claim_of(&pool, h, hg, "refused duplicate").await;
+    let canonical = claim_of(&pool, h, hg, "refused canonical").await;
+    let _ = mark_duplicate(
+        ViewerExtractor(Viewer::resolve(&pool, h).await.expect("resolve")),
+        State(state),
+        registered,
+        Path(dup),
+        Json(DedupRequest {
+            canonical_id: canonical,
+            reason: None,
+        }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the dedup lands without its row: {e:?}"));
+    assert_eq!(
+        provenance_rows(&pool, dup).await,
+        0,
+        "the trigger refused it"
+    );
+    let (supersedes, current): (Option<Uuid>, bool) =
+        sqlx::query_as("SELECT supersedes, is_current FROM claims WHERE id = $1")
+            .bind(dup)
+            .fetch_one(&pool)
+            .await
+            .expect("dup");
+    assert_eq!((supersedes, current), (Some(canonical), false));
+}

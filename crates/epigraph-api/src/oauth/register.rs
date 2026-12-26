@@ -44,7 +44,7 @@ pub struct RegisterRequest {
     pub legal_contact_email: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct RegisterResponse {
     pub client_id: String,
     pub client_secret: Option<String>,
@@ -56,6 +56,23 @@ pub struct RegisterResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect_uris: Option<Vec<String>>,
     pub message: String,
+}
+
+impl std::fmt::Debug for RegisterResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterResponse")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("client_name", &self.client_name)
+            .field("client_type", &self.client_type)
+            .field("status", &self.status)
+            .field("allowed_scopes", &self.allowed_scopes)
+            .field("redirect_uris", &self.redirect_uris)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The name a dynamic registration without `client_name` is stored under.
@@ -384,4 +401,28 @@ pub async fn register_endpoint(
     Err(ApiError::ServiceUnavailable {
         service: "database required for OAuth2".to_string(),
     })
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::RegisterResponse;
+
+    #[test]
+    fn debug_leaves_out_the_client_secret() {
+        let shown = format!(
+            "{:?}",
+            RegisterResponse {
+                client_id: "client-1".into(),
+                client_secret: Some("marker-value".into()),
+                client_name: "name".into(),
+                client_type: "service".into(),
+                status: "pending".into(),
+                allowed_scopes: vec![],
+                redirect_uris: None,
+                message: String::new()
+            }
+        );
+        assert!(shown.contains("client-1"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 }

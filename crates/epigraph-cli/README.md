@@ -32,7 +32,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `assign_unthemed_themes` | standing | Nightly: assigns every unthemed, embedded claim to its nearest theme. |
 | `recompute_theme_centroids` | standing | Nightly, after `scripts/maintain_themes.py` whatever that returned: recomputes each theme's centroid and count over every member claim. |
 | `atlas_nightly` | standing | The nightly Atlas refresh (`deploy/systemd/epigraph-atlas-nightly.timer`). |
-| `cross_source_sweep` | standing | Batch driver for the cross-source matcher over recently touched, unscanned claims; `--recent [--window 1d]` drains only never-scanned, embedded, non-status claims written within the window that pass the matcher's eligibility gate. |
+| `cross_source_sweep` | standing | Batch driver for the cross-source matcher over recently touched, unscanned claims; `--recent [--window 1d]` drains only never-scanned, embedded, non-status claims written within the window that pass the matcher's eligibility gate. `--max-model-calls` (default 100) bounds one run; the seeds it does not finish stay due. |
 | `sweep_semantic_duplicates` | standing | Sweeps one page of the corpus for semantic near-duplicates; collapses exact restatements with `--apply`. |
 | `atomicity_sweep` | standing | Labels current atoms that still assert several things `compound-atom`, and unlabels claims that no longer qualify. |
 | `atom_faithfulness_audit` | standing | Samples atoms whose paragraph edge was written within the window (default one day), checks each against its paragraph with the NLI service, reports the failure rate, and labels the ones no visible paragraph entails `atom-unfaithful` with `--apply`. |
@@ -43,7 +43,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `epigraph-privatize` | admin | Client half of the seal ceremony: seals, unseals and reseals a plan's members over HTTP with locally derived keys. |
 | `epigraph-tenancy-backfill` | admin | The batched tenancy backfill of pre-existing rows (`run`, one-shot), and the `verify` subcommand used as a standing deploy pre-flight. |
 | `bootstrap_clients` | admin | Idempotently provisions the three service OAuth clients of a new deployment. |
-| `unmark_duplicate` | admin | Un-marks a duplicate (or every mark of one label-dedup apply) on the maintenance connection. |
+| `unmark_duplicate` | admin | Un-marks a duplicate on the maintenance connection. |
 | `export_provenance` | admin | Exports a claim's provenance graph as PROV-O JSON-LD; read-only. |
 | `recompute_claim_belief` | standing | Drains the belief recompute queue (`--from-queue`, every 5 min on the recompute-belief timer, migration 386), and recomputes the cached belief columns of listed claims from their current mass functions as an operator wave. |
 | `recompute_betp` | admin | Reviewed belief-cache waves over evidenced atoms, and the accepted-vacate path. |
@@ -55,6 +55,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `atlas_naming` | admin | Hand-run LLM naming of one Atlas map's groups. |
 | `cache_owner_audit` | one-shot | Read-only measurement for the cache-owner repair (backlog `d33a5c9f`). |
 | `hypothesis_fold_census` | one-shot | Read-only census of hypotheses whose belief is not one fold on their status frame, run before any recompute (backlog `4146768d`). |
+| `model_dependence_census` | one-shot | Read-only census of agent assessments by the model behind them, with a dry-run refold of the claims they share under a model-family grouping (backlog `c308b118`). Changes no belief. |
 | `belief_shadow_report` | one-shot | Read-only report of served beliefs beside the atom-fold derivation, for the atom-level belief cutover review. |
 | `supersede_belief_delta` | one-shot | Read-only dry-run belief delta of the supersede belief fixes. |
 | `r131_factor_mint` | one-shot | Mints the missing BP factors of factorless claim-to-claim `corroborates`/`refutes` edges (backlog `5094766c`). |
@@ -73,7 +74,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `import_rulings_docket` | ingest | Imports a private JSON export of Rulings Docket dossiers and rulings through the rulings write API, with the operator's own token (backlog `f717ae8c`). A dossier may carry stakes and an evidence context, and one item may carry several dossiers (written in file order, oldest first). A ruling may carry the chosen option's label and the ids of the legacy ruling claims it restates (linked by `derived_from`). `--check-items` writes nothing and reports, by row, what a run would meet (unreadable or non-docket items, items already holding another dossier or ruling). The export is never committed. |
 | `ingest-document` | ingest | Operator wrapper of the hierarchical `ingest_document` pipeline with a per-invocation database target. Its write transaction names the acting agent (the signer) as its principal, with the groups that agent really writes. A document's `labels` merge onto an existing claim it converges onto only when that agent, or the human who operates it, writes the claim's owner group; otherwise the claim gets the `doi:` label only and is counted in `converged_claims_caller_labels_withheld`. If the agent's groups cannot be read, the ingest still runs, says so on stderr (a `tenancy` warning, which the default log filter shows), and withholds the labels from every converged claim. An internal failure is printed without its cause; the default log filter puts the cause on stderr (target `mcp.internal_error`). |
 | `dekg` | ingest | HTTP client for the Dempster-Shafer routes: frames, beliefs, divergence, evidence submission, entities. |
-| `analyze_graph` | experiment | Runs the Datalog reasoning engine over all claims and edges and prints an analysis report. |
+| `analyze_graph` | experiment | Runs the Datalog reasoning engine over all claims and the claim-to-claim edges in force, and prints an analysis report. |
 | `compare_routes` | experiment | Compares reasoning entropy across database variants of evidence-promotion routes. |
 | `embed_bridge` | experiment | Embedding-based cross-component bridge detection with LLM classification. |
 | `rerank_bridges` | experiment | LLM re-ranking of embedding-similar claim pairs before they become edges. |

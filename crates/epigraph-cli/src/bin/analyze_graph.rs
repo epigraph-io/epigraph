@@ -1,7 +1,7 @@
 //! Graph Reasoning Analysis CLI
 //!
 //! Connects to the EpiGraph development database, loads all claims and
-//! claim-to-claim edges, runs the Ascent Datalog reasoning engine, and
+//! the claim-to-claim edges in force, runs the Ascent Datalog reasoning engine, and
 //! prints a comprehensive analysis report.
 //!
 //! # Usage
@@ -12,6 +12,7 @@
 //! ```
 
 use epigraph_cli::text::prefix_on_char_boundary;
+use epigraph_db::repos::edge::EDGE_IN_FORCE_UNALIASED;
 use epigraph_engine::{ReasoningClaim, ReasoningEdge, ReasoningEngine};
 use sqlx::Row;
 use std::collections::HashMap;
@@ -61,14 +62,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Loaded {} claims", claims.len());
 
     // -----------------------------------------------------------------------
-    // Load claim-to-claim edges
+    // Load the claim-to-claim edges in force
     // -----------------------------------------------------------------------
-    let edge_rows = sqlx::query(
+    let edge_rows = sqlx::query(&format!(
         "SELECT source_id, target_id, relationship, properties \
          FROM edges \
-         WHERE source_type = 'claim' AND target_type = 'claim' \
+         WHERE source_type = 'claim' AND target_type = 'claim' AND {EDGE_IN_FORCE_UNALIASED} \
          ORDER BY relationship",
-    )
+    ))
     .fetch_all(&pool)
     .await?;
 
@@ -411,18 +412,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!();
         } else {
-            // Summarize isolated nodes
-            if i == components_sorted.len() - 1 || components_sorted[i + 1].len() > 1 {
-                // Count remaining singletons
-                let singleton_count = components_sorted[i..]
-                    .iter()
-                    .filter(|c| c.len() == 1)
-                    .count();
-                if singleton_count > 0 {
-                    println!("  + {} isolated claim(s) (no edges)", singleton_count);
-                }
-                break;
-            }
+            // Largest first, so every component from here on is one claim.
+            println!(
+                "  + {} isolated claim(s) (no edges)",
+                components_sorted.len() - i
+            );
+            break;
         }
     }
 
@@ -502,7 +497,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "  Claims in contradictions:     {} ({:.1}%)",
         claims_in_contradiction.len(),
-        claims_in_contradiction.len() as f64 / claims.len() as f64 * 100.0
+        claims_in_contradiction.len() as f64 / claims.len().max(1) as f64 * 100.0
     );
     println!("  Elaboration depth (indirect): {}", indirect_elabs.len());
     println!(

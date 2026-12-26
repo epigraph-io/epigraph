@@ -11,6 +11,7 @@
 //!
 //! All share the same batch loop, prompt, and edge-creation helpers.
 
+use epigraph_engine::matching::verifier::ClaimCheck;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -24,11 +25,14 @@ use crate::rerank::prompt::{build_validation_prompt, parse_validation_response};
 // CONFIG / SUMMARY
 // =============================================================================
 
-/// Which claims a run may take its candidates from.
+/// Which claims a run may take its candidates from. In either scope the claims
+/// are read again just before each model call, whose prompt is written from that
+/// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClaimScope {
     /// Both ends public and current, checked when the candidates are read and
     /// again just before each model call, because a run can outlast a change.
+    /// An edge is written only while both ends are still in the scope.
     #[default]
     PublicCurrent,
     /// Every claim the connection reads. For a caller that has already chosen
@@ -98,6 +102,15 @@ pub struct RerankSummary {
     /// Accepted pairs whose edge could not be checked or written. Also counted
     /// in `errors`.
     pub edge_failures: usize,
+    /// Accepted pairs whose edge was not written because an end had left
+    /// [`RerankConfig::scope`] since the model call. Not an error.
+    pub edges_withheld: usize,
+    /// Batches whose answers do not count as complete: no answer, no usable
+    /// verdict in it, or an entry in it that names no pair of the batch. No
+    /// verdict of such a batch is acted on.
+    pub batches_lost: usize,
+    /// Model calls made, the one repeated after a rate limit included.
+    pub model_calls: usize,
     /// Wall-clock duration of the rerank loop.
     pub duration_ms: u128,
     /// First accepted pair whose relationship is `contradicts`.
@@ -146,18 +159,14 @@ impl RerankSummary {
         out
     }
 
-    /// Whether the run did what it was asked: every batch got an answer that
-    /// could be read, and every accepted edge was written.
+    /// Whether the run did what it was asked: no batch was lost
+    /// ([`Self::batches_lost`]), and every accepted edge was written.
     ///
     /// The bridge programs exit 1 when it did not. Not the same as
     /// `errors == 0`, which also counts single pairs the model left out of, or
-    /// answered wrongly in, an otherwise readable answer.
+    /// answered wrongly in, an otherwise usable answer.
     pub fn is_complete(&self) -> bool {
-        self.edge_failures == 0
-            && !self
-                .per_pair_discards
-                .iter()
-                .any(|d| d.reason.is_batch_lost())
+        self.edge_failures == 0 && self.batches_lost == 0
     }
 }
 
@@ -171,6 +180,10 @@ pub struct RerankReport {
     pub llm_rejected: usize,
     pub edges_created: usize,
     pub edge_failures: usize,
+    /// [`RerankSummary::edges_withheld`].
+    pub edges_withheld: usize,
+    /// [`RerankSummary::batches_lost`].
+    pub batches_lost: usize,
     /// Pairs without a verdict, plus `edge_failures`.
     pub errors: usize,
     /// Pairs without a verdict, by reason ([`RerankSummary::discard_breakdown`]).
@@ -191,6 +204,8 @@ impl From<&RerankSummary> for RerankReport {
             llm_rejected: s.llm_rejected,
             edges_created: s.edges_created,
             edge_failures: s.edge_failures,
+            edges_withheld: s.edges_withheld,
+            batches_lost: s.batches_lost,
             errors: s.errors,
             no_verdict: s.discard_breakdown(),
             complete: s.is_complete(),
@@ -237,14 +252,18 @@ pub(crate) struct BatchInterpretation {
     /// Batch indices with no surviving entry — the model was silent about
     /// them, or their entry was discarded. Counted as errors by the caller.
     pub unanswered: Vec<usize>,
+    /// Whether the batch counts in [`RerankSummary::batches_lost`].
+    pub lost: bool,
 }
 
-/// No response ever came back for this batch: the LLM call itself failed
-/// (after the one rate-limit retry), or was not made, so nothing was parsed.
+/// No list of verdicts came back for this batch: the LLM call itself failed
+/// (after the one rate-limit retry) or was not made, or the model declined, or
+/// its answer was not JSON.
 ///
 /// Every pair is unanswered and every one carries `reason`
-/// ([`DiscardReason::BatchCallFailed`] or
-/// [`DiscardReason::ScopeCheckFailed`]). Without this, a failed call left all
+/// ([`DiscardReason::BatchCallFailed`], [`DiscardReason::ScopeCheckFailed`],
+/// [`DiscardReason::AnswerRefused`] or [`DiscardReason::AnswerUnreadable`]).
+/// Without this, a failed call left all
 /// `batch_size` pairs looking exactly like pairs the model *answered about and
 /// omitted* — the same conflation this module exists to remove, one layer up.
 pub(crate) fn interpret_failed_batch(
@@ -263,6 +282,7 @@ pub(crate) fn interpret_failed_batch(
             })
             .collect(),
         unanswered: (0..batch.len()).collect(),
+        lost: true,
     }
 }
 
@@ -287,7 +307,7 @@ pub(crate) fn interpret_batch_response(
     json: &serde_json::Value,
 ) -> BatchInterpretation {
     let parsed = parse_validation_response(json, batch.len());
-    let results = parsed.results;
+    let mut results = parsed.results;
 
     let mut attributed: std::collections::HashMap<usize, DiscardReason> =
         std::collections::HashMap::new();
@@ -319,6 +339,25 @@ pub(crate) fn interpret_batch_response(
             }
         }
     }
+    // An entry that names no pair of the batch leaves in doubt which pairs the
+    // other entries are about, so none of them is a verdict.
+    if batch_wide.is_some() {
+        results.clear();
+    }
+
+    // One verdict per pair: entries that agree count once, and entries that do
+    // not are no verdict.
+    let says = |r: &ValidationResult| (r.valid, r.valid.then(|| r.relationship.clone()));
+    let mut first: std::collections::HashMap<usize, _> = std::collections::HashMap::new();
+    for r in &results {
+        if *first.entry(r.pair_index).or_insert_with(|| says(r)) != says(r) {
+            attributed.insert(r.pair_index, DiscardReason::ContradictoryEntries);
+        }
+    }
+    results.retain(|r| {
+        attributed.get(&r.pair_index) != Some(&DiscardReason::ContradictoryEntries)
+            && first.remove(&r.pair_index).is_some()
+    });
 
     let verdicts: Vec<PerPairVerdict> = results
         .iter()
@@ -353,11 +392,14 @@ pub(crate) fn interpret_batch_response(
         })
         .collect();
 
+    let lost = results.is_empty();
+
     BatchInterpretation {
         results,
         verdicts,
         discards,
         unanswered,
+        lost,
     }
 }
 
@@ -602,28 +644,57 @@ pub async fn find_candidates_from_table(
         .collect())
 }
 
-/// The pairs of `batch` whose two claims are still public and current.
-async fn still_public_current(
+/// The text and DOI of those of `ids` that are in `scope` now.
+async fn read_claims(
     pool: &PgPool,
+    scope: ClaimScope,
+    ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, (String, Option<String>)>, sqlx::Error> {
+    Ok(
+        sqlx::query_as::<_, (Uuid, String, Option<String>)>(&format!(
+            "SELECT c.id, c.content, c.properties->>'paper_doi' \
+           FROM claims c WHERE c.id = ANY($1) {}",
+            match scope {
+                ClaimScope::PublicCurrent => format!("AND {}", public_current("c")),
+                ClaimScope::Corpus => String::new(),
+            }
+        ))
+        .bind(ids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(id, content, doi)| (id, (content, doi)))
+        .collect(),
+    )
+}
+
+/// The pairs of `batch` whose two claims are in `scope` now, with the text and
+/// DOI read by [`read_claims`].
+async fn read_again(
+    pool: &PgPool,
+    scope: ClaimScope,
     batch: &[CandidatePair],
 ) -> Result<Vec<CandidatePair>, sqlx::Error> {
     let ids: Vec<Uuid> = batch
         .iter()
         .flat_map(|p| [p.source_id, p.target_id])
         .collect();
-    let eligible: std::collections::HashSet<Uuid> = sqlx::query_scalar(&format!(
-        "SELECT c.id FROM claims c WHERE c.id = ANY($1) AND {}",
-        public_current("c")
-    ))
-    .bind(&ids)
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
+    let claims = read_claims(pool, scope, &ids).await?;
     Ok(batch
         .iter()
-        .filter(|p| eligible.contains(&p.source_id) && eligible.contains(&p.target_id))
-        .cloned()
+        .filter_map(|p| {
+            let (source_content, source_doi) = claims.get(&p.source_id)?.clone();
+            let (target_content, target_doi) = claims.get(&p.target_id)?.clone();
+            Some(CandidatePair {
+                source_id: p.source_id,
+                target_id: p.target_id,
+                source_content,
+                target_content,
+                source_doi,
+                target_doi,
+                similarity: p.similarity,
+            })
+        })
         .collect())
 }
 
@@ -651,15 +722,7 @@ async fn rerank_inner(
         return Ok(summary);
     }
 
-    // The LLM client factory reads `ENRICHMENT_MODEL` from env. If the caller
-    // supplied an override via `config.model`, propagate it before constructing
-    // the client. (Process-global mutation; library callers in async contexts
-    // should be aware, but the rerank loop is single-shot per process today.)
-    if let Some(ref model) = config.model {
-        std::env::set_var("ENRICHMENT_MODEL", model);
-    }
-
-    let llm = create_llm_client(&config.provider).map_err(|e| RerankError::Llm(e.to_string()))?;
+    let llm = client(config)?;
     let model_name = llm.model_name().to_string();
 
     let num_batches = candidates.len().div_ceil(config.batch_size);
@@ -674,46 +737,25 @@ async fn rerank_inner(
             );
         }
 
-        // From here on `batch` is what the prompt describes: every
+        // From here on `batch` is what the last prompt described: every
         // `pair_index` the model answers with is an index into it.
-        let in_scope;
-        let batch = match config.scope {
-            ClaimScope::Corpus => batch,
-            ClaimScope::PublicCurrent => match still_public_current(pool, batch).await {
-                Ok(pairs) => {
-                    summary.out_of_scope += batch.len() - pairs.len();
-                    summary.candidates_evaluated -= batch.len() - pairs.len();
-                    in_scope = pairs;
-                    &in_scope[..]
-                }
-                Err(e) => {
-                    eprintln!("  ERROR checking the batch's claims: {e}");
-                    summary.errors += batch.len();
-                    summary.per_pair_discards.extend(
-                        interpret_failed_batch(batch, DiscardReason::ScopeCheckFailed).discards,
-                    );
-                    continue;
-                }
-            },
-        };
+        let (batch, answer) = ask(pool, &*llm, config.scope, batch, &mut summary).await;
+        let batch = &batch[..];
         if batch.is_empty() {
             continue;
         }
-
-        let prompt = build_validation_prompt(batch);
-
-        let json = match call_llm_with_retry(&*llm, &prompt).await {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("  ERROR calling LLM: {e}");
+        let json = match answer {
+            Ok(json) => json,
+            Err(reason) => {
                 summary.errors += batch.len();
+                summary.batches_lost += 1;
                 // Record WHY these pairs have no verdict. Bumping `errors` and
                 // moving on used to leave every pair in the batch
                 // indistinguishable from one the model answered about and
                 // omitted.
                 summary
                     .per_pair_discards
-                    .extend(interpret_failed_batch(batch, DiscardReason::BatchCallFailed).discards);
+                    .extend(interpret_failed_batch(batch, reason).discards);
                 continue;
             }
         };
@@ -723,7 +765,9 @@ async fn rerank_inner(
             verdicts,
             discards,
             unanswered,
+            lost,
         } = interpret_batch_response(batch, &json);
+        summary.batches_lost += usize::from(lost);
 
         // Capture per-pair verdicts before mutating `summary` further. Output
         // preserves input order across batches.
@@ -768,19 +812,27 @@ async fn rerank_inner(
                                 println!("    (edge already exists, skipping)");
                             }
                         }
-                        Ok(false) => match create_edge(pool, pair, result, &model_name).await {
-                            Ok(edge_id) => {
-                                summary.edges_created += 1;
-                                if config.verbose {
-                                    println!("    Created edge {edge_id}");
+                        Ok(false) => {
+                            match create_edge(pool, config.scope, pair, result, &model_name).await {
+                                Ok(Some(edge_id)) => {
+                                    summary.edges_created += 1;
+                                    if config.verbose {
+                                        println!("    Created edge {edge_id}");
+                                    }
+                                }
+                                Ok(None) => {
+                                    summary.edges_withheld += 1;
+                                    if config.verbose {
+                                        println!("    (a claim has left the scope, skipping)");
+                                    }
+                                }
+                                Err(e) => {
+                                    summary.errors += 1;
+                                    summary.edge_failures += 1;
+                                    eprintln!("    ERROR creating edge: {e}");
                                 }
                             }
-                            Err(e) => {
-                                summary.errors += 1;
-                                summary.edge_failures += 1;
-                                eprintln!("    ERROR creating edge: {e}");
-                            }
-                        },
+                        }
                         Err(e) => {
                             summary.errors += 1;
                             summary.edge_failures += 1;
@@ -855,13 +907,15 @@ pub(crate) async fn edge_exists(pool: &PgPool, a: Uuid, b: Uuid) -> Result<bool,
     Ok(row > 0)
 }
 
-/// Create a validated edge in the edges table.
+/// Create a validated edge in the edges table. `None`: an end is no longer in
+/// `scope`, which the insert itself checks, and nothing was written.
 pub(crate) async fn create_edge(
     pool: &PgPool,
+    scope: ClaimScope,
     pair: &CandidatePair,
     result: &ValidationResult,
     model_name: &str,
-) -> Result<Uuid, sqlx::Error> {
+) -> Result<Option<Uuid>, sqlx::Error> {
     let properties = serde_json::json!({
         "strength": result.strength.unwrap_or(0.5),
         "cosine_similarity": pair.similarity,
@@ -875,34 +929,211 @@ pub(crate) async fn create_edge(
 
     let relationship = result.relationship.as_deref().unwrap_or("analogous");
 
-    sqlx::query_scalar::<_, Uuid>(
+    let scope_clause = scope.and_clause("c1", "c2");
+    sqlx::query_scalar::<_, Uuid>(&format!(
         r#"
         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties)
-        VALUES ($1, 'claim', $2, 'claim', $3, $4)
+        SELECT c1.id, 'claim', c2.id, 'claim', $3, $4
+        FROM claims c1, claims c2
+        WHERE c1.id = $1 AND c2.id = $2 {scope_clause}
         RETURNING id
-        "#,
-    )
+        "#
+    ))
     .bind(pair.source_id)
     .bind(pair.target_id)
     .bind(relationship)
     .bind(properties)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
 }
 
-/// Call the LLM with one retry on rate limit.
-async fn call_llm_with_retry(
+fn client(config: &RerankConfig) -> Result<std::sync::Arc<dyn LlmProvider>, RerankError> {
+    // The LLM client factory reads `ENRICHMENT_MODEL` from env. If the caller
+    // supplied an override via `config.model`, propagate it before constructing
+    // the client. (Process-global mutation; library callers in async contexts
+    // should be aware, but the rerank loop is single-shot per process today.)
+    if let Some(ref model) = config.model {
+        std::env::set_var("ENRICHMENT_MODEL", model);
+    }
+    create_llm_client(&config.provider).map_err(|e| RerankError::Llm(e.to_string()))
+}
+
+/// Two pairs of plain facts, one related and one not, that are in no database.
+fn control_pairs() -> [CandidatePair; 2] {
+    let pair = |n: u128, source: &str, target: &str, similarity| CandidatePair {
+        source_id: Uuid::from_u128(2 * n),
+        target_id: Uuid::from_u128(2 * n + 1),
+        source_content: source.into(),
+        target_content: target.into(),
+        source_doi: None,
+        target_doi: None,
+        similarity,
+    };
+    [
+        pair(
+            1,
+            "Water boils at a lower temperature when the surrounding pressure is reduced.",
+            "On a high mountain, where air pressure is low, water boils below 100 degrees Celsius.",
+            0.85,
+        ),
+        pair(
+            2,
+            "Copper conducts electricity better than iron at room temperature.",
+            "The bark of the cork oak grows back after it has been harvested.",
+            0.40,
+        ),
+    ]
+}
+
+/// Ask the model about `pairs` as they are, in the prompt of any other batch and
+/// with one more try after a rate limit. Returns the number of pairs with a
+/// usable verdict, or the reason there is no answer, and the model calls made.
+async fn ask_as_given(
     llm: &dyn LlmProvider,
-    prompt: &str,
-) -> Result<serde_json::Value, LlmError> {
-    match llm.complete_json(prompt).await {
-        Ok(v) => Ok(v),
-        Err(LlmError::RateLimited { retry_after_secs }) => {
-            eprintln!("  Rate limited, waiting {retry_after_secs}s before retry...");
-            tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
-            llm.complete_json(prompt).await
+    pairs: &[CandidatePair],
+) -> (Result<usize, DiscardReason>, usize) {
+    let prompt = build_validation_prompt(pairs);
+    let mut calls = 1;
+    let mut answer = llm.complete_json(&prompt).await;
+    if let Err(LlmError::RateLimited { retry_after_secs }) = answer {
+        tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
+        calls += 1;
+        answer = llm.complete_json(&prompt).await;
+    }
+    let usable = match answer {
+        Ok(json) => Ok(interpret_batch_response(pairs, &json).verdicts.len()),
+        Err(e) => Err(report_no_answer("a check question", pairs, &e)),
+    };
+    (usable, calls)
+}
+
+fn why_no_answer(e: &LlmError) -> DiscardReason {
+    match e {
+        LlmError::Refusal { .. } => DiscardReason::AnswerRefused,
+        LlmError::MalformedResponse { .. } => DiscardReason::AnswerUnreadable,
+        _ => DiscardReason::BatchCallFailed,
+    }
+}
+
+/// Log that a call about `pairs` got no answer, and return why.
+///
+/// The line gives the kind of failure, the length of its message and the claim
+/// ids. The message itself is left out: it may hold the model's reply, which may
+/// quote the claims.
+fn report_no_answer(asked: &str, pairs: &[CandidatePair], e: &LlmError) -> DiscardReason {
+    let kind = match e {
+        LlmError::NotAvailable(_) => "no provider",
+        LlmError::RequestFailed { .. } => "request failed",
+        LlmError::MalformedResponse { .. } => "malformed response",
+        LlmError::RateLimited { .. } => "rate limited",
+        LlmError::MissingApiKey { .. } => "no API key",
+        LlmError::Refusal { .. } => "refusal",
+    };
+    let reason = why_no_answer(e);
+    let ids: Vec<String> = pairs
+        .iter()
+        .map(|p| format!("{}/{}", p.source_id, p.target_id))
+        .collect();
+    eprintln!(
+        "  ERROR asking the model {asked}: {} ({kind}, message of {} bytes not shown); pairs: {}",
+        reason.as_str(),
+        e.to_string().len(),
+        ids.join(" ")
+    );
+    reason
+}
+
+/// Ask the model about [`control_pairs`]. Returns whether both got a usable
+/// verdict, whatever it says, and the model calls made.
+pub(crate) async fn ask_control(config: &RerankConfig) -> Result<(bool, usize), RerankError> {
+    let llm = client(config)?;
+    let pairs = control_pairs();
+    let (usable, calls) = ask_as_given(&*llm, &pairs).await;
+    Ok((usable == Ok(pairs.len()), calls))
+}
+
+/// Ask the model about `claim` beside a text of [`control_pairs`]. A claim that
+/// is not in the scope is not asked about.
+///
+/// The answer settles every pair of the claim, so a reply that cannot be used is
+/// asked for once more. A refusal is not: the same prompt gets the same one.
+pub(crate) async fn ask_about_claim(
+    pool: &PgPool,
+    config: &RerankConfig,
+    claim: Uuid,
+) -> Result<ClaimCheck, RerankError> {
+    let read = read_claims(pool, config.scope, &[claim]).await?;
+    let Some((content, doi)) = read.get(&claim).cloned() else {
+        return Ok(ClaimCheck::default());
+    };
+    let [_, mut pair] = control_pairs();
+    pair.source_id = claim;
+    pair.source_content = content;
+    pair.source_doi = doi;
+    let llm = client(config)?;
+    let pairs = [pair];
+    let (mut usable, mut model_calls) = ask_as_given(&*llm, &pairs).await;
+    let refused = usable == Err(DiscardReason::AnswerRefused);
+    if usable != Ok(1) && !refused && !usable.is_err_and(DiscardReason::is_call_missing) {
+        let (second, calls) = ask_as_given(&*llm, &pairs).await;
+        usable = second;
+        model_calls += calls;
+    }
+    let call_failed = usable.is_err_and(DiscardReason::is_call_missing);
+    Ok(ClaimCheck {
+        declined: usable != Ok(1) && !call_failed,
+        model_calls,
+        call_failed,
+    })
+}
+
+/// Ask the model about `batch`, with one more try after a rate limit.
+///
+/// The claims are read just before each send, the second one included, and the
+/// prompt is written from that read. Pairs that have left the scope are dropped
+/// and counted in [`RerankSummary::out_of_scope`].
+///
+/// Returns the pairs the last prompt described with the model's answer, or with
+/// the reason there is none. When no pair was left to ask about, the list is
+/// empty, nothing was sent, and the answer means nothing.
+async fn ask(
+    pool: &PgPool,
+    llm: &dyn LlmProvider,
+    scope: ClaimScope,
+    batch: &[CandidatePair],
+    summary: &mut RerankSummary,
+) -> (Vec<CandidatePair>, Result<serde_json::Value, DiscardReason>) {
+    let mut pairs = batch.to_vec();
+    let mut may_wait = true;
+    loop {
+        match read_again(pool, scope, &pairs).await {
+            Ok(read) => {
+                let dropped = pairs.len() - read.len();
+                summary.out_of_scope += dropped;
+                summary.candidates_evaluated -= dropped;
+                pairs = read;
+            }
+            Err(e) => {
+                eprintln!("  ERROR checking the batch's claims: {e}");
+                return (pairs, Err(DiscardReason::ScopeCheckFailed));
+            }
         }
-        Err(e) => Err(e),
+        if pairs.is_empty() {
+            return (pairs, Ok(serde_json::Value::Null));
+        }
+        summary.model_calls += 1;
+        match llm.complete_json(&build_validation_prompt(&pairs)).await {
+            Ok(json) => return (pairs, Ok(json)),
+            Err(LlmError::RateLimited { retry_after_secs }) if may_wait => {
+                eprintln!("  Rate limited, waiting {retry_after_secs}s before retry...");
+                tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
+                may_wait = false;
+            }
+            Err(e) => {
+                let reason = report_no_answer("a batch", &pairs, &e);
+                return (pairs, Err(reason));
+            }
+        }
     }
 }
 
@@ -1002,11 +1233,14 @@ mod tests {
             DiscardReason::EntrySchemaMismatch,
             DiscardReason::RelationshipOutOfVocabulary,
             DiscardReason::StrengthOutOfRange,
+            DiscardReason::ContradictoryEntries,
         ] {
             assert!(r.is_pair_scoped(), "{r:?} should be pair-scoped");
         }
         for r in [
             DiscardReason::BatchCallFailed,
+            DiscardReason::AnswerRefused,
+            DiscardReason::AnswerUnreadable,
             DiscardReason::ScopeCheckFailed,
             DiscardReason::ResponseNotArray,
             DiscardReason::UnattributableEntry,
@@ -1057,32 +1291,49 @@ mod tests {
     }
 
     /// A lost batch or a lost edge makes a run incomplete; a pair the model
-    /// left out, or one bad entry in a readable answer, does not.
+    /// left out of, or answered wrongly in, a usable answer does not.
     #[test]
     fn a_run_is_complete_unless_a_batch_or_an_edge_was_lost() {
         let batch = [candidate(), candidate()];
-        let answered = |json| interpret_batch_response(&batch, &json);
-        let bad_entry = serde_json::json!([
-            {"pair_index": 0, "valid": true, "relationship": "causes",
-             "strength": 0.7, "rationale": "r"}
-        ]);
-        for (complete, interpretation) in [
-            (true, answered(serde_json::json!([]))),
-            (true, answered(bad_entry)),
-            (false, answered(serde_json::json!({"verdicts": []}))),
-            (
-                false,
-                interpret_failed_batch(&batch, DiscardReason::BatchCallFailed),
-            ),
-            (
-                false,
-                interpret_failed_batch(&batch, DiscardReason::ScopeCheckFailed),
-            ),
+        let entry = |pair_index: usize, relationship: &str| {
+            serde_json::json!({
+                "pair_index": pair_index, "valid": true, "relationship": relationship,
+                "strength": 0.7, "rationale": "r"
+            })
+        };
+        let good = |i| entry(i, "supports");
+        let bad = |i| entry(i, "causes");
+        let garbage = serde_json::json!("no entry");
+        // (complete, pairs without a verdict, the model's answer)
+        for (complete, errors, json) in [
+            (true, 0, serde_json::json!([good(0), good(1)])),
+            (true, 1, serde_json::json!([good(0)])),
+            (true, 1, serde_json::json!([good(0), bad(1)])),
+            (false, 2, serde_json::json!({"verdicts": []})),
+            (false, 2, serde_json::json!([])),
+            (false, 2, serde_json::json!([bad(0), bad(1)])),
+            (false, 2, serde_json::json!([garbage])),
+            // An entry that names no pair of the batch voids the others.
+            (false, 2, serde_json::json!([good(0), garbage])),
+            (false, 2, serde_json::json!([good(0), good(2)])),
+            (false, 2, serde_json::json!([good(1), good(2)])),
+            (false, 2, serde_json::json!([good(0), good(1), garbage])),
+            (false, 2, serde_json::json!([good(0), good(1), good(2)])),
         ] {
-            let discards = format!("{:?}", interpretation.discards);
-            let summary = summarize(vec![interpretation]);
+            let summary = summarize(vec![interpret_batch_response(&batch, &json)]);
+            assert_eq!(summary.per_pair_verdicts.len(), 2 - errors, "{json}");
+            assert_eq!(summary.errors, errors, "{json}");
+            assert_eq!(summary.is_complete(), complete, "{json}");
+        }
+        for reason in [
+            DiscardReason::BatchCallFailed,
+            DiscardReason::AnswerRefused,
+            DiscardReason::AnswerUnreadable,
+            DiscardReason::ScopeCheckFailed,
+        ] {
+            let summary = summarize(vec![interpret_failed_batch(&batch, reason)]);
             assert_eq!(summary.errors, 2);
-            assert_eq!(summary.is_complete(), complete, "{discards}");
+            assert!(!summary.is_complete(), "{reason:?}");
         }
         let edge_lost = RerankSummary {
             edge_failures: 1,
@@ -1091,12 +1342,45 @@ mod tests {
         assert!(!edge_lost.is_complete());
     }
 
+    /// Several entries for one pair give one verdict when they agree, and none
+    /// when they do not.
+    #[test]
+    fn a_pair_has_one_verdict_or_none() {
+        let batch = [candidate(), candidate()];
+        let entry = |pair_index: usize, valid: bool, relationship: &str| {
+            serde_json::json!({
+                "pair_index": pair_index, "valid": valid, "relationship": relationship,
+                "strength": 0.7, "rationale": "r"
+            })
+        };
+        let yes = entry(0, true, "supports");
+        let no = entry(0, false, "supports");
+        for (again, verdicts) in [(&yes, 2), (&no, 1), (&entry(0, true, "contradicts"), 1)] {
+            let json = serde_json::json!([yes, entry(1, true, "refines"), again]);
+            let got = interpret_batch_response(&batch, &json);
+            assert_eq!(got.verdicts.len(), verdicts, "{json}");
+            assert_eq!(got.results.len(), verdicts, "{json}");
+            assert_eq!(got.unanswered.len(), 2 - verdicts, "{json}");
+            assert!(!got.lost, "{json}");
+            if let [d] = &got.discards[..] {
+                assert_eq!(d.source_id, batch[0].source_id);
+                assert_eq!(d.reason, DiscardReason::ContradictoryEntries);
+            } else {
+                assert_eq!(verdicts, 2, "{json}");
+            }
+        }
+        // Agreed rejections, whatever relationship they carry.
+        let json = serde_json::json!([no, entry(0, false, "refines")]);
+        assert_eq!(interpret_batch_response(&batch, &json).verdicts.len(), 1);
+    }
+
     /// Accumulate batches into a `RerankSummary` the way `rerank_inner` does,
     /// so the tests below read the same struct a production caller reads.
     fn summarize(batches: Vec<BatchInterpretation>) -> RerankSummary {
         let mut s = RerankSummary::default();
         for b in batches {
             s.errors += b.unanswered.len();
+            s.batches_lost += usize::from(b.lost);
             s.per_pair_verdicts.extend(b.verdicts);
             s.per_pair_discards.extend(b.discards);
         }

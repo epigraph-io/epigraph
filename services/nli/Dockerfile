@@ -28,6 +28,12 @@ RUN python -c "import sys, torch; \
 
 COPY app.py precache_model.py ./
 
+# The service runs as this user, which owns nothing under /app. It is set
+# before the pre-cache, so the model cache lands in its own home directory,
+# where the running service reads it.
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin nli
+USER 10001
+
 # Pre-cache the model into the image so first request is not a cold pull, and
 # fail the build if it does not load and score (precache_model.py). Pass
 # --build-arg NLI_STUB=1 to skip the model for a stub image. NLI_STUB is a
@@ -39,5 +45,7 @@ ARG NLI_STUB=0
 RUN python precache_model.py
 
 EXPOSE 8000
+# 0.0.0.0 is the container's own interface; publish the port on the host's
+# loopback only (README.md, Run). Requests need NLI_SERVICE_TOKEN.
 # 2 workers keeps RAM bounded; the model is loaded per-worker on first call.
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]

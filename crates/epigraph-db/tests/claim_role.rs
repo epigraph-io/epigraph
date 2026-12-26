@@ -180,6 +180,23 @@ async fn force_edge_tenancy(pool: &PgPool, edge: Uuid, visibility: &str, group: 
     .expect("force edge tenancy");
 }
 
+/// Add `agent` to `group` as a `writer`, so a `decomposes_to` edge that group
+/// owns counts toward the compound role of a claim `agent` authored (the
+/// author-membership arm of `claim_role::has_decomposition`). Mirrors the
+/// membership row `viewer_fixture::seed_agent_with_group` writes for its own
+/// member.
+async fn join_group_as_writer(pool: &PgPool, group: Uuid, agent: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(group)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("join group as writer");
+}
+
 // ── reading ────────────────────────────────────────────────────────────────
 
 /// Run a closure read with a hard timeout: a closure that fails to terminate
@@ -592,6 +609,9 @@ async fn a_node_whose_whole_decomposition_is_hidden_is_a_leaf_for_that_viewer(po
     let (member, group) = fixture::seed_agent_with_group(&pool, "claim-role-owner").await;
     let anonymous = fixture::public_viewer(&pool).await;
     let owner = Viewer::resolve(&pool, member).await.expect("resolve owner");
+    // The author owns the group that privately decomposes its public claims, so
+    // the decomposition is its own side's and counts toward the compound role.
+    join_group_as_writer(&pool, group, s.agent).await;
 
     // K1 -> M1 -(forced public)-> private claim
     let k1 = claim(&pool, &s, "public root, claim-hidden arm").await;
@@ -668,6 +688,9 @@ async fn the_role_sql_is_unspliced_while_the_closure_is_spliced(pool: PgPool) {
     let (member, group) = fixture::seed_agent_with_group(&pool, "claim-role-owner").await;
     let anonymous = fixture::public_viewer(&pool).await;
     let owner = Viewer::resolve(&pool, member).await.expect("resolve owner");
+    // The author owns the group its public claim's private child sits in, so
+    // the decomposition counts; the unspliced role read sees the membership.
+    join_group_as_writer(&pool, group, s.agent).await;
 
     let k = claim(&pool, &s, "public compound, private child").await;
     let child = claim_full(
@@ -747,6 +770,11 @@ async fn on_an_app_session_row_security_hides_a_wholly_private_decomposition(poo
     let (member, group) = fixture::seed_agent_with_group(&pool, "claim-role-owner").await;
     let anonymous = fixture::public_viewer(&pool).await;
     let owner = Viewer::resolve(&pool, member).await.expect("resolve owner");
+    // The author owns the group its public claim's private child sits in. On
+    // the owner app session the membership row is visible (group in its read
+    // set) so the role is Compound; the anonymous session sees neither the
+    // private edge nor the membership, so the same claim reads Standalone.
+    join_group_as_writer(&pool, group, s.agent).await;
 
     let k = claim(&pool, &s, "public compound, private child").await;
     let child = claim_full(
@@ -1557,13 +1585,26 @@ fn assert_root_attach_refused(got: Result<Uuid, sqlx::Error>, what: &str) {
     );
 }
 
+/// Seat `agent` as a live writer of `group`.
+async fn seat_writer(pool: &PgPool, group: Uuid, agent: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'writer')",
+    )
+    .bind(group)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("seat a writer");
+}
+
 /// The residual the procedural rule could not tell apart (module doc of
 /// `claim_role`, `is_procedural!`): a claim stamped as a workflow root,
 /// attached by `decomposes_to` ABOVE another group's ordinary ROOT, leaves
 /// itself the only root of that tree, so the whole tree would read
 /// procedural for every reader. Migration 407 refuses the attach in the
 /// database: G's writer cannot give H's root an in-edge, so H's tree keeps
-/// its roles; H's own writer can (case 2), and attaching under a node that
+/// its roles; a writer of both ends' groups can (case 2), and attaching under a node that
 /// already has a parent stays open (case 3).
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_stamped_claim_cannot_attach_above_another_groups_root(pool: PgPool) {
@@ -1608,10 +1649,13 @@ async fn a_stamped_claim_cannot_attach_above_another_groups_root(pool: PgPool) {
             .expect("count");
     assert_eq!(in_edges, 0, "nothing was written");
 
-    // (2) H's own writer may: it writes the root's group.
+    // (2) A writer of H may, once it also writes G: an edge out of G's public
+    // claim takes a writer of G (migration 482), and one onto H's root takes a
+    // writer of H (407).
+    seat_writer(&pool, g, h_writer).await;
     app_decomposes_to(&pool, h_writer, stamped, root)
         .await
-        .expect("a writer of H attaches above its own root");
+        .expect("a writer of both groups attaches above H's root");
     // Calibration: this is the attach that makes H's tree procedural, so the
     // refusal in (1) is the guard, not a shape the rule ignores.
     let got = roles(&pool, &viewer, &[root, leaf]).await;
@@ -1704,7 +1748,7 @@ async fn decomposing_your_own_claim_and_attaching_under_a_non_root_still_work(po
 /// Case 5: `decompose_claims` POSTs each atom with `if_not_exists`, so an
 /// atom whose text the parent's author already has dedups onto that EXISTING
 /// claim, which can be a standalone root. The runner's edge onto it links
-/// when the runner writes that claim's group, and is refused with the coded
+/// when the runner writes that claim's group as well as the parent's, and is refused with the coded
 /// error when it does not (`decompose_claims` reports that atom and skips it:
 /// `epigraph-cli/tests/decompose_claims_as_agent.rs`).
 #[sqlx::test(migrations = "../../migrations")]
@@ -1731,10 +1775,11 @@ async fn an_atom_deduped_onto_an_existing_standalone_links_only_for_a_writer_of_
         app_decomposes_to(&pool, runner, parent, foreign).await,
         "the runner does not write the deduped claim's group",
     );
-    // The author's group's own writer links it.
+    // A writer of both ends' groups links it.
+    seat_writer(&pool, runner_group, author).await;
     app_decomposes_to(&pool, author, parent, foreign)
         .await
-        .expect("a writer of the deduped claim's group");
+        .expect("a writer of the parent's and the deduped claim's group");
     let got = roles(&pool, &viewer, &[parent, writable, foreign]).await;
     assert_eq!(got[&parent], ClaimRole::Compound { spine: false });
     assert_eq!(got[&writable], ClaimRole::Atom);

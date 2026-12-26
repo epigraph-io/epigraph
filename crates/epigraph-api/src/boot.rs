@@ -1,9 +1,15 @@
-//! Startup gates a process must pass before it serves, as library calls.
+//! Starting an EpiGraph API, as library calls.
 //!
-//! `bin/server.rs::main` calls them, and an embedder that builds its own
-//! [`AppState`](crate::state::AppState) and mounts
+//! [`boot`] is the whole startup: every gate, the state, the background
+//! tasks and the router. `bin/server.rs::main` calls it, and a program that
+//! embeds the API calls it too, with its
+//! [`RouterExtension`](crate::routes::extensions::RouterExtension)s, and so
+//! starts under the same refusals ([`BootRefusal`]).
+//!
+//! The two gate functions it runs are public for a program that builds its
+//! own [`AppState`](crate::state::AppState) and mounts
 //! [`create_router_with_extensions`](crate::routes::create_router_with_extensions)
-//! must call them too: the router does not run them itself.
+//! itself; such a program must call them, since the router does not.
 //!
 //! [`check_env_gates`] is the environment half, run before any connection:
 //! the maintenance-DSN refusal, the JWT key gate, and the refusals of a
@@ -19,6 +25,10 @@
 //! [`ScopedPool`](epigraph_db::ScopedPool) and its GUC mode
 //! (`ScopedPool::probe_session_gucs`).
 
+mod start;
+
+pub use start::{boot, BootHandles};
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -26,13 +36,15 @@ use epigraph_db::PgPool;
 
 use crate::migrate::PgvectorVersionError;
 use crate::routes::search::SearchCursorKey;
+use crate::routes::webhooks::{WEBHOOK_SECRET_KEY_ENV, WEBHOOK_SECRET_KEY_ID_ENV};
 use crate::security::rate_limit::RateLimitSettings;
 use crate::serving::{RequestPoolSettings, ServeSettings};
 use crate::state::{ApiConfig, AppState};
 
 /// Why a startup gate refused to let this process serve. Its `Display` is
 /// the reason; [`BootRefusal::line`] is the whole line the server prints
-/// before it exits 1.
+/// before it exits 1 ([`BootRefusal::Startup`] and
+/// [`BootRefusal::ResourceMetadataUrl`] it reports otherwise).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum BootRefusal {
@@ -69,6 +81,10 @@ pub enum BootRefusal {
         /// Why it was rejected.
         error: String,
     },
+    /// `EPIGRAPH_EXPLORER_BASE_URL` is set and cannot be redirected to
+    /// ([`crate::routes::records::parse_explorer_base`]).
+    #[cfg(feature = "db")]
+    ExplorerBaseUrl(String),
     /// The pgvector floor ([`crate::migrate::check_pgvector_version`]):
     /// below 0.8.0 every semantic search fails on `hnsw.iterative_scan`.
     Pgvector(PgvectorVersionError),
@@ -84,6 +100,28 @@ pub enum BootRefusal {
     TenancyTriggers(epigraph_db::DbError),
     /// The RLS posture verdict refused ([`AppState::assert_rls_posture_on`]).
     RlsPosture(epigraph_db::DbError),
+    /// The key that seals webhook signing secrets is set but unusable
+    /// ([`crate::routes::webhooks::WebhookSecretKey::from_env`]).
+    WebhookSecretKey(crate::routes::webhooks::WebhookSecretKeyError),
+    /// `EPIGRAPH_MIGRATE_ON_BOOT` is set and no migration DSN is usable
+    /// ([`crate::migrate::migration_dsn_from_env`]).
+    MigrationDsn(String),
+    /// `EPIGRAPH_MIGRATE_ON_BOOT` is set and the migration database cannot
+    /// be reached.
+    MigrationDatabase {
+        /// The variable that named the database.
+        var: &'static str,
+        /// Why it cannot be reached.
+        error: String,
+    },
+    /// The API's edge signing key is set but unusable, or not its own
+    /// ([`crate::edge_signer`]).
+    EdgeSigner(String),
+    /// A startup step failed: `DATABASE_URL` is unset, the database cannot
+    /// be reached, the session-GUC probe or a migration failed, a setting of
+    /// the state does not parse, or the providers registry was refused. The
+    /// server panics with this text (exit status 101).
+    Startup(String),
 }
 
 impl fmt::Display for BootRefusal {
@@ -102,6 +140,11 @@ impl fmt::Display for BootRefusal {
                 f,
                 "EPIGRAPH_RESOURCE_METADATA_URL is unusable; refusing to start: {url:?}: {error}"
             ),
+            #[cfg(feature = "db")]
+            Self::ExplorerBaseUrl(reason) => write!(
+                f,
+                "EPIGRAPH_EXPLORER_BASE_URL is unusable; refusing to start: {reason}"
+            ),
             Self::Pgvector(e) => write!(f, "refusing to serve: {e}"),
             Self::SoftwareAttestation(refusal) | Self::OperatorBinding(refusal) => {
                 f.write_str(refusal)
@@ -112,6 +155,22 @@ impl fmt::Display for BootRefusal {
             Self::RlsPosture(e) => {
                 write!(f, "refusing to serve: RLS posture assertion failed: {e}")
             }
+            Self::WebhookSecretKey(e) => write!(
+                f,
+                "the webhook secret key ({WEBHOOK_SECRET_KEY_ENV} / \
+                 {WEBHOOK_SECRET_KEY_ID_ENV}) is misconfigured: {e}. Set both correctly, \
+                 or unset both to run without webhooks."
+            ),
+            Self::MigrationDsn(reason) => {
+                write!(f, "EPIGRAPH_MIGRATE_ON_BOOT is set: {reason}")
+            }
+            Self::MigrationDatabase { var, error } => write!(
+                f,
+                "EPIGRAPH_MIGRATE_ON_BOOT is set and the migration database ({var}) cannot be \
+                 reached: {error}"
+            ),
+            Self::EdgeSigner(refusal) => write!(f, "refusing to start: {refusal}"),
+            Self::Startup(failure) => f.write_str(failure),
         }
     }
 }
@@ -166,13 +225,19 @@ pub struct EnvPosture {
     /// [`Self::public_base_url`]. Validated; not yet installed
     /// ([`crate::errors::init_resource_metadata_url`] is the caller's).
     pub resource_metadata_url: String,
+    /// `EPIGRAPH_EXPLORER_BASE_URL`; `None` when unset
+    /// ([`AppState::with_explorer_base`] installs it).
+    #[cfg(feature = "db")]
+    pub explorer_base: Option<epigraph_engine::export::prov::RecordIriBase>,
 }
 
 impl fmt::Debug for EnvPosture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EnvPosture")
-            // The algorithm only: the config holds the signing key.
-            .field("jwt_config", &self.jwt_config.signing_algorithm())
+        let mut out = f.debug_struct("EnvPosture");
+        #[cfg(feature = "db")]
+        out.field("explorer_base", &self.explorer_base);
+        // The algorithm only: the config holds the signing key.
+        out.field("jwt_config", &self.jwt_config.signing_algorithm())
             .field("search_cursor_key", &self.search_cursor_key)
             .field("rate_limit", &self.rate_limit)
             .field("serve", &self.serve)
@@ -200,7 +265,8 @@ impl fmt::Debug for EnvPosture {
 /// 5. a request-pool value that does not parse;
 /// 6. a partial or malformed passkey relying-party configuration, then one
 ///    the relying party cannot be built from;
-/// 7. a resource-metadata URL that cannot be embedded in a header.
+/// 7. a resource-metadata URL that cannot be embedded in a header;
+/// 8. an Explorer address that cannot be redirected to.
 ///
 /// It logs nothing: what is in force is the caller's to log, from the
 /// returned [`EnvPosture`].
@@ -269,7 +335,15 @@ pub fn check_env_gates_from(
         });
     }
 
+    #[cfg(feature = "db")]
+    let explorer_base = get("EPIGRAPH_EXPLORER_BASE_URL")
+        .map(|raw| crate::routes::records::parse_explorer_base(&raw))
+        .transpose()
+        .map_err(BootRefusal::ExplorerBaseUrl)?;
+
     Ok(EnvPosture {
+        #[cfg(feature = "db")]
+        explorer_base,
         jwt_config: Arc::new(jwt_config),
         search_cursor_key,
         rate_limit,
@@ -346,7 +420,8 @@ pub struct DbPostureOptions<'a> {
 ///
 /// Call it on the request pool after migrations and before serving. It
 /// spawns nothing: the server's running posture watch
-/// (`epigraph_db::operator_binding::spawn_posture_watch`) is the caller's.
+/// (`epigraph_db::operator_binding::spawn_posture_watch`) is the caller's
+/// ([`boot`] spawns it).
 ///
 /// # Errors
 /// The first [`BootRefusal`] met, in the order above.
@@ -559,6 +634,26 @@ mod env_gate_tests {
         };
         assert_eq!(url, "");
         assert!(error.contains("set but empty"), "{error}");
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn an_explorer_address_is_optional_and_validated() {
+        let base = |vars: &[(&str, &str)]| {
+            let posture = gates(vars).expect("admitted");
+            posture.explorer_base.map(|b| b.as_str().to_string())
+        };
+        const VAR: &str = crate::routes::records::EXPLORER_BASE_URL_ENV;
+        assert_eq!(base(&[INSECURE]), None);
+        assert_eq!(
+            base(&[INSECURE, (VAR, "https://explorer.example/")]).as_deref(),
+            Some("https://explorer.example")
+        );
+        for bad in ["", "explorer.example", "https://explorer.exämple"] {
+            let r = refusal(&[INSECURE, (VAR, bad)]);
+            assert!(matches!(r, BootRefusal::ExplorerBaseUrl(_)), "{r:?}");
+            assert!(r.to_string().contains(VAR), "{r}");
+        }
     }
 
     #[test]

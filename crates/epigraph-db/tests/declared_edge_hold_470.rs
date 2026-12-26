@@ -1674,7 +1674,8 @@ async fn whole_schema(pool: &PgPool) -> Vec<String> {
 }
 
 /// 470's triggers name columns that 426's and 405's undos drop, and a trigger
-/// of 472 calls a function that 470's undo drops; 475 is newer than those three.
+/// of 472 calls a function that 470's undo drops; 475 is newer than those three,
+/// and the acts of 476 ask 475's rule.
 /// Each undo refuses while a later migration it depends on stands, says to run
 /// that one's undo first and changes nothing; after it, all run in their place
 /// in the order of undos.
@@ -1685,10 +1686,24 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
     let undo_470 = repo_file("docs/runbooks/470-undo.sql");
     let undo_472 = repo_file("docs/runbooks/472-undo.sql");
     let undo_475 = repo_file("docs/runbooks/475-undo.sql");
+    let undo_476 = repo_file("docs/runbooks/476-undo.sql");
+    let undo_479 = repo_file("docs/runbooks/479-undo.sql");
+    let undo_484 = repo_file("docs/runbooks/484-undo.sql");
+    // 494 re-states bodies that 475's, 472's and 426's undos restore or drop, so
+    // its undo runs before any of them.
+    sqlx::raw_sql(&repo_file("docs/runbooks/494-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("the 494 undo");
     for (undo, first) in [
         (&undo_426, "470"),
         (&undo_405, "470"),
         (&undo_470, "475"),
+        (&undo_475, "476"),
+        (&undo_476, "479"),
+        (&undo_484, ""),
+        (&undo_479, ""),
+        (&undo_476, ""),
         (&undo_475, ""),
         (&undo_470, "472"),
     ] {
@@ -1696,7 +1711,7 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
             sqlx::raw_sql(undo)
                 .execute(&pool)
                 .await
-                .expect("the 475 undo");
+                .expect("the undo whose turn it is");
             continue;
         }
         let before = whole_schema(&pool).await;
@@ -1716,6 +1731,7 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
         assert_eq!(whole_schema(&pool).await, before);
     }
     for (name, undo) in [
+        ("482", repo_file("docs/runbooks/482-undo.sql")),
         ("456", repo_file("docs/runbooks/456-undo.sql")),
         ("455", repo_file("docs/runbooks/455-undo.sql")),
         ("430", repo_file("docs/runbooks/430-undo.sql")),
@@ -1725,6 +1741,7 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
         ("457", repo_file("docs/runbooks/457-undo.sql")),
         ("421", repo_file("docs/runbooks/421-undo.sql")),
         ("449", repo_file("docs/runbooks/449-undo.sql")),
+        ("491", repo_file("docs/runbooks/491-undo.sql")),
         ("420", repo_file("docs/runbooks/420-undo.sql")),
         ("413", repo_file("docs/runbooks/413-undo.sql")),
         ("406", repo_file("docs/runbooks/406-undo.sql")),

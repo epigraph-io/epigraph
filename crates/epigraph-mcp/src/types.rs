@@ -28,12 +28,8 @@ macro_rules! novelty_threshold_doc {
              corroboration.refused says why. A match in [threshold, 0.15) still inserts but \
              is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the \
              0.15 near-duplicate label still applies. Not needed for recurring status \
-             reports: a claim labelled status or telemetry, the generic status labels, or \
-             with one of the legacy product labels gen-status, generator-summary, \
-             review-status, revise-status, research-scan, norcal-rfp-gen-status, \
-             norcal-rfp-review-status, norcal-rfp-revise-status, norcal-rfp-dedup-status, \
-             grant-gen-status, grant-run-status, grant-dedup-status or journal-status (kept \
-             until their reporters relabel to status) is never deduplicated by this gate \
+             reports: a claim labelled status or telemetry (exact match, any other labels \
+             alongside) is never deduplicated by this gate \
              (as if 0.0 were passed), so successive runs that differ only in numbers and \
              dates each persist as their own claim."
         )
@@ -924,9 +920,12 @@ pub struct QueryClaimsByEvidenceParams {
     pub evidence_type: String,
 
     #[schemars(
-        description = "Minimum evidence strength (0.0-1.0, default 0.0). Above 0.0, only \
-                       evidence of the type with a strength recorded on its link to the claim \
-                       counts."
+        description = "Minimum evidence strength (0.0-1.0, default 0.0: no filter). Above 0.0, \
+                       only evidence of the type counts whose edge to the claim has a numeric \
+                       `strength` property of at least this. No tool that files evidence \
+                       records one (update_with_evidence's strength moves belief and is not \
+                       stored there), so most evidence never matches: a caller has to have \
+                       set the property on the edge itself."
     )]
     pub min_strength: Option<f64>,
 
@@ -1043,7 +1042,7 @@ pub struct StoreWorkflowParams {
     pub tenancy: Option<epigraph_ingest::workflow::WorkflowTenancy>,
 
     #[schemars(
-        description = "Mint a new generation-0 lineage even when an existing hierarchical workflow has a near-identical goal (default false). Without it, a goal whose embedding is at least 0.90 cosine-similar to a live workflow's goal under a DIFFERENT canonical_name stores nothing and returns the head of that workflow's lineage with matched_existing=true, its similarity and a hint to evolve it with improve_workflow_hierarchy instead. Only a workflow in exactly the tenancy this store would use is matched: the declared tenancy, else the private default a new lineage gets; a public or other-group plan you can merely read is never matched. An identical goal (same canonical_name) is a no-op as before (already_ingested)."
+        description = "Mint a new generation-0 lineage even when an existing hierarchical workflow has a near-identical goal (default false). Without it, a goal whose embedding is at least 0.90 cosine-similar to a live workflow's goal, with the same dates, numbers, versions and ids, under a DIFFERENT canonical_name stores nothing and returns the head of that workflow's lineage with matched_existing=true, its similarity and a hint to evolve it with improve_workflow_hierarchy instead. Only a workflow in exactly the tenancy this store would use is matched: the declared tenancy, else the private default a new lineage gets; a public or other-group plan you can merely read is never matched. An identical goal (same canonical_name) is a no-op as before (already_ingested)."
     )]
     #[serde(default)]
     pub force_new: Option<bool>,
@@ -1265,7 +1264,7 @@ pub struct IngestWorkflowParams {
     pub embed: Option<bool>,
 
     #[schemars(
-        description = "Mint a new lineage even when an existing hierarchical workflow has a near-identical goal (default false). Applies to an ingest that would start a new lineage: no parent_canonical_name, and a canonical_name that names no workflow yet. Without force_new, such an ingest whose goal embedding is at least 0.90 cosine-similar to a live workflow's goal under a DIFFERENT canonical_name stores nothing and returns the head of that workflow's lineage with matched_existing=true, its similarity and a hint to evolve it with improve_workflow_hierarchy instead (the rule store_workflow applies). Only a workflow in exactly the tenancy this ingest would use is matched: the declared tenancy, else the private default a new lineage gets; a public or other-group plan you can merely read is never matched. An ingest of an existing canonical_name (a re-ingest or a new generation) is never matched."
+        description = "Mint a new lineage even when an existing hierarchical workflow has a near-identical goal (default false). Applies to an ingest that would start a new lineage: no parent_canonical_name, and a canonical_name that names no workflow yet. Without force_new, such an ingest whose goal embedding is at least 0.90 cosine-similar to a live workflow's goal, with the same dates, numbers, versions and ids, under a DIFFERENT canonical_name stores nothing and returns the head of that workflow's lineage with matched_existing=true, its similarity and a hint to evolve it with improve_workflow_hierarchy instead (the rule store_workflow applies). Only a workflow in exactly the tenancy this ingest would use is matched: the declared tenancy, else the private default a new lineage gets; a public or other-group plan you can merely read is never matched. An ingest of an existing canonical_name (a re-ingest or a new generation) is never matched."
     )]
     #[serde(default)]
     pub force_new: Option<bool>,
@@ -1679,6 +1678,9 @@ pub struct CompareMethodsParams {
     #[serde(default)]
     pub perspective_id: Option<String>,
 }
+
+/// `list_claim_bbas`' parameters, which its REST twin fills too.
+pub use epigraph_service::claim_bbas::ListClaimBbasParams;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScopedBeliefParams {
@@ -2166,7 +2168,7 @@ pub use epigraph_service::ingest::{IngestDocumentInlineParams, IngestDocumentSpi
 // (backlog 15f37caf).
 pub use epigraph_service::ingest::{
     AuthorCandidate, IngestAuthorReport, IngestDocumentResponse, IngestDocumentSpineResponse,
-    RefusedRootAttach, ReplacedAuthor, SourceDigestMismatch,
+    RefusedRootAttach, RefusedSourceLink, ReplacedAuthor, SourceDigestMismatch,
 };
 
 // `structure_source`'s parameters: defined in the service crate with the core
@@ -2238,9 +2240,9 @@ pub struct LinkHierarchicalResponse {
     pub created: bool,
     /// Whether this server's writing session owns the returned edge (its owner
     /// or co-owner is in the session's writable set), and so may patch,
-    /// retract or delete it. `false` on a re-assertion of another writer's edge
-    /// (operator decision D8: an edge between two public claims is its
-    /// writer's).
+    /// retract or delete it. `false` on a re-assertion of another group's edge
+    /// (an edge between two public claims belongs to the group that owns its
+    /// source claim).
     pub owned_by_caller: bool,
 }
 
@@ -2768,6 +2770,11 @@ pub struct FindWorkflowResult {
     pub workflow_id: String,
     pub goal: String,
     pub steps: Vec<String>,
+    /// Hierarchical results only (absent for flat workflow claims): how much
+    /// of the plan behind `steps` the caller is not shown, in the counts
+    /// `get_workflow_plan` reports. All zero does not prove `steps` complete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_gaps: Option<epigraph_ingest::workflow::frozen_plan::PlanGaps>,
     pub truth_value: f64,
     pub similarity: f64,
     pub use_count: i64,
@@ -3071,6 +3078,12 @@ pub struct DsEvidenceResponse {
     /// True iff `write_outcome` is `unchanged`: an identical resubmission is
     /// stored once, not combined again.
     pub deduplicated: bool,
+    /// The BBA a `replaced` write overwrote, as it was stored before
+    /// (`epigraph_service::claim_bbas::replaced_bba`; backlog 5d0f3d49).
+    /// Omitted for any other outcome, and when the caller may not read that
+    /// BBA (no `claims:read` scope, or a source of it is not readable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_bba: Option<epigraph_service::claim_bbas::StoredBba>,
     /// Human-readable notes about inputs that were ACCEPTED but do not do what
     /// their name suggests (e.g. a non-default `combination_method` or any
     /// `gamma`, neither of which changes the returned belief). Omitted when
@@ -3210,6 +3223,13 @@ pub struct SupersedeClaimParams {
     pub truth_value: f64,
     #[schemars(description = "Why the previous claim is being superseded")]
     pub reason: String,
+    #[schemars(
+        description = "correction (default: the old claim was wrong), update (it was right, and \
+                       what it describes changed) or restatement (the same, reworded). Recorded \
+                       only."
+    )]
+    #[serde(default)]
+    pub cause: Option<String>,
 }
 
 /// `submit_bug_report` (migration 207's intake).
@@ -3476,7 +3496,12 @@ pub struct ListEventsParams {
     pub group_id: Option<String>,
 
     #[schemars(
-        description = "Cursor (RFC 3339 timestamp): return the OLDEST events at or after it, oldest first, instead of the newest. To resume, pass back the response's next_cursor (since and after_id). The cursor is not commit-ordered: a consumer that must not miss events re-reads an overlap window (5 minutes) behind since and dedupes by event id."
+        description = "Resumable cursor that serves each event you may read exactly once, oldest first, even while others are writing. Pass 'start' (from the oldest event) or 'now' (no events, only a cursor for what comes next), then each response's next_cursor (an opaque string) unchanged; it survives a restart. While the response's caught_up is false, page again at once, even if the page is short or empty; when it is true, poll again later. Newer events may still be waiting: each is released once every older write transaction in the database cluster has ended. After a database restore, start again from 'start' and drop repeats by event id. An event hidden from you when the cursor passes it is not served later, even if what it names becomes readable: start again from 'start' to get it. Each call logs one event you can read, so without an `event_type` filter use a limit well above 1. Order is by writing transaction, not created_at. Cannot be combined with since or after_id."
+    )]
+    pub after: Option<String>,
+
+    #[schemars(
+        description = "Time cursor (RFC 3339 timestamp): return the OLDEST events at or after it, oldest first, instead of the newest. To resume, pass back the response's next_cursor (since and after_id). It is not commit-ordered and can miss an event that commits late: use after to follow the log, or re-read an overlap window (5 minutes) behind since and dedupe by event id."
     )]
     pub since: Option<String>,
 
@@ -3491,7 +3516,9 @@ pub struct ListEventsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PublishEventParams {
-    #[schemars(description = "Event type (e.g. 'claim.created', 'analysis.completed')")]
+    #[schemars(
+        description = "Event type of your own (e.g. 'analysis.completed'). A type the server records itself (e.g. 'claim.created', 'agent.registered', 'edge.added') is refused."
+    )]
     pub event_type: String,
 
     #[schemars(
@@ -3686,6 +3713,10 @@ pub struct VisibilityActResponse {
     /// Saved revisions you read that the new audience cannot open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
+    /// The authors of what moved: `widened`, `merged` or `kept`; on a dry run,
+    /// what would happen to them (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4246,155 +4277,6 @@ pub struct RecomputeBeliefsParams {
     )]
     #[serde(default)]
     pub offset: Option<i64>,
-}
-
-// ── Label-family dedup (plan / apply / probe) ──
-
-/// One would-be claim a writer asks `probe_label_dedup` about.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct LabelDedupCandidateParam {
-    #[schemars(description = "Caller-chosen key, echoed back with the verdict")]
-    pub key: String,
-    #[schemars(description = "The content the writer is about to file")]
-    pub content: String,
-    #[schemars(description = "The labels the writer is about to file it with")]
-    #[serde(default)]
-    pub labels: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct PlanLabelDedupParams {
-    #[schemars(
-        description = "STDIO ONLY. Path of the dedup profile file: absolute under, or relative to, the profile root this server was started with (EPIGRAPH_MCP_PROFILE_ROOT). Refused over HTTP, when no root is set, outside the root, through a symlink, or when it is not a regular file. Exactly one of profile_path / profile_json / profile_claim_id."
-    )]
-    pub profile_path: Option<String>,
-    #[schemars(
-        description = "HTTP ONLY. The dedup profile as inline JSON text (schema label-dedup-profile/v2). Refused on stdio. Exactly one of profile_path / profile_json / profile_claim_id."
-    )]
-    pub profile_json: Option<String>,
-    #[schemars(
-        description = "Id of a claim whose content is the dedup profile's exact bytes (a profile stored in the graph). Read as you: a claim you cannot read is PROFILE_NOT_FOUND, like a missing one. Its bytes must hash to profile_hash. Over HTTP always accepted; on stdio only when this server was started with a pin (EPIGRAPH_MCP_PROFILE_PIN), else PROFILE_CLAIM_REFUSED. The plan reports it in profile_source. Exactly one of profile_path / profile_json / profile_claim_id."
-    )]
-    pub profile_claim_id: Option<String>,
-    #[schemars(
-        description = "REQUIRED. BLAKE3 (hex) of the exact profile bytes; a profile that hashes differently is refused (PROFILE_HASH_MISMATCH). On stdio it must also equal the pin this server was started with (EPIGRAPH_MCP_PROFILE_PIN) when one is set."
-    )]
-    pub profile_hash: String,
-    #[schemars(description = "Run tag substituted into {run_tag}; must be a valid label")]
-    pub run_tag: String,
-    #[schemars(
-        description = "YYYY-MM-DD. Required by the closeout and lifecycle sections; never defaulted to today"
-    )]
-    pub as_of: Option<String>,
-    #[schemars(
-        description = "Sections to plan: any of hygiene, dedup, closeout, lifecycle, signal_dedup. Default [hygiene, dedup]"
-    )]
-    #[serde(default)]
-    pub sections: Vec<String>,
-    #[schemars(
-        description = "Most claims read per family (default and server cap 5000; a larger value is clamped and the clamp reported). A family larger than this is reported truncated, and apply refuses a truncated plan."
-    )]
-    pub max_claims: Option<i64>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct ApplyLabelDedupParams {
-    #[schemars(description = "As plan_label_dedup (stdio only)")]
-    pub profile_path: Option<String>,
-    #[schemars(description = "As plan_label_dedup (HTTP only)")]
-    pub profile_json: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub profile_claim_id: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub profile_hash: String,
-    #[schemars(description = "As plan_label_dedup")]
-    pub run_tag: String,
-    #[schemars(description = "As plan_label_dedup")]
-    pub as_of: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    #[serde(default)]
-    pub sections: Vec<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub max_claims: Option<i64>,
-    #[schemars(
-        description = "REQUIRED. The plan_hash of the plan you reviewed. Apply re-plans from live state with the same arguments and refuses with PLAN_DRIFT, writing nothing, when the hash differs."
-    )]
-    pub plan_hash: String,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct ProbeLabelDedupParams {
-    #[schemars(description = "As plan_label_dedup (stdio only)")]
-    pub profile_path: Option<String>,
-    #[schemars(description = "As plan_label_dedup (HTTP only)")]
-    pub profile_json: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub profile_claim_id: Option<String>,
-    #[schemars(description = "As plan_label_dedup")]
-    pub profile_hash: String,
-    #[schemars(description = "At most 100 would-be claims to classify")]
-    pub candidates: Vec<LabelDedupCandidateParam>,
-    #[schemars(
-        description = "Also match against closed lifecycle signals (verdict match_only). Default false"
-    )]
-    #[serde(default)]
-    pub include_closed_signals: bool,
-    #[schemars(description = "As plan_label_dedup")]
-    pub max_claims: Option<i64>,
-}
-
-/// One label change an apply committed, as `apply_label_dedup` returned it.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct AppliedLabelChangeParam {
-    pub unit: String,
-    pub claim_id: String,
-    #[serde(default)]
-    pub labels_added: Vec<String>,
-    #[serde(default)]
-    pub labels_removed: Vec<String>,
-}
-
-/// One duplicate an apply marked, as `apply_label_dedup` returned it.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct AppliedMarkParam {
-    pub unit: String,
-    #[schemars(description = "The marked duplicate")]
-    pub dup: String,
-    #[schemars(description = "The claim it was marked a duplicate of")]
-    pub canonical: String,
-    #[schemars(description = "The matching tier, as the apply returned it")]
-    pub rule: String,
-    #[serde(default)]
-    pub matched_on: String,
-    #[schemars(
-        description = "The identity edge the mark wrote; when given, a claim marked again since (a new edge) is not un-marked"
-    )]
-    #[serde(default)]
-    pub identity_edge: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct RevertLabelDedupParams {
-    #[schemars(description = "applied_units from the apply_label_dedup response, verbatim")]
-    #[serde(default)]
-    pub applied_units: Vec<AppliedLabelChangeParam>,
-    #[schemars(description = "applied_marks from the apply_label_dedup response, verbatim")]
-    #[serde(default)]
-    pub applied_marks: Vec<AppliedMarkParam>,
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct LabelDedupIndexViewParams {
-    #[schemars(description = "Canonical claim ids (at most 100)")]
-    pub claim_ids: Vec<String>,
-    #[schemars(
-        description = "Cap on the duplicates read across all canonicals (default and server cap 5000); a read that hits it is reported truncated"
-    )]
-    pub max_claims: Option<i64>,
-    #[schemars(
-        description = "Leave out a duplicate whose author has another owner than the canonical's, as the plan does (default true); each one left out is listed in foreign_duplicates_ignored. false returns every duplicate"
-    )]
-    pub same_owner_only: Option<bool>,
 }
 
 /// `docket_list` (Rulings Docket, backlog 3ed8be55).

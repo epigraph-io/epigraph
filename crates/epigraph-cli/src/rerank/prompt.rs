@@ -103,7 +103,7 @@ pub(crate) fn parse_validation_response(
     let arr = match json.as_array() {
         Some(a) => a,
         None => {
-            eprintln!("  WARNING: LLM response is not a JSON array");
+            eprintln!("  WARNING: {}", DiscardReason::ResponseNotArray.as_str());
             return ParsedBatch {
                 results: Vec::new(),
                 discards: vec![DiscardedEntry {
@@ -116,10 +116,20 @@ pub(crate) fn parse_validation_response(
 
     let mut results = Vec::new();
     let mut discards = Vec::new();
-    for item in arr {
+    // Names the entry by its place in the reply. Its content is left out of the
+    // log, the parser's error included, which quotes it: it may hold text of the
+    // claims.
+    let mut discard = |position: usize, pair_index: Option<usize>, reason: DiscardReason| {
+        eprintln!(
+            "  WARNING: entry {position} of the reply: {}",
+            reason.as_str()
+        );
+        discards.push(DiscardedEntry { pair_index, reason });
+    };
+    for (position, item) in arr.iter().enumerate() {
         let parsed: ValidationResult = match serde_json::from_value(item.clone()) {
             Ok(v) => v,
-            Err(e) => {
+            Err(_) => {
                 // Read `pair_index` straight off the raw entry: deserialization
                 // usually fails on some *other* field, so the index is normally
                 // still there and the discard stays attributable. Without it we
@@ -138,29 +148,23 @@ pub(crate) fn parse_validation_response(
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize)
                     .filter(|i| *i < batch_size);
-                eprintln!("  WARNING: Failed to parse validation item: {e}");
-                discards.push(DiscardedEntry {
-                    pair_index,
-                    reason: if pair_index.is_some() {
-                        DiscardReason::EntrySchemaMismatch
-                    } else {
-                        DiscardReason::UnattributableEntry
-                    },
-                });
+                let reason = if pair_index.is_some() {
+                    DiscardReason::EntrySchemaMismatch
+                } else {
+                    DiscardReason::UnattributableEntry
+                };
+                discard(position, pair_index, reason);
                 continue;
             }
         };
 
         // Bounds check
         if parsed.pair_index >= batch_size {
-            eprintln!(
-                "  WARNING: pair_index {} out of bounds (batch size {})",
-                parsed.pair_index, batch_size
+            discard(
+                position,
+                Some(parsed.pair_index),
+                DiscardReason::PairIndexOutOfBounds,
             );
-            discards.push(DiscardedEntry {
-                pair_index: Some(parsed.pair_index),
-                reason: DiscardReason::PairIndexOutOfBounds,
-            });
             continue;
         }
 
@@ -168,27 +172,21 @@ pub(crate) fn parse_validation_response(
         if parsed.valid {
             if let Some(ref rel) = parsed.relationship {
                 if !VALID_RELATIONSHIPS.contains(&rel.as_str()) {
-                    eprintln!(
-                        "  WARNING: pair {}: invalid relationship '{}', skipping",
-                        parsed.pair_index, rel
+                    discard(
+                        position,
+                        Some(parsed.pair_index),
+                        DiscardReason::RelationshipOutOfVocabulary,
                     );
-                    discards.push(DiscardedEntry {
-                        pair_index: Some(parsed.pair_index),
-                        reason: DiscardReason::RelationshipOutOfVocabulary,
-                    });
                     continue;
                 }
             }
             if let Some(strength) = parsed.strength {
                 if !(0.3..=1.0).contains(&strength) {
-                    eprintln!(
-                        "  WARNING: pair {}: strength {:.2} out of [0.3, 1.0], skipping",
-                        parsed.pair_index, strength
+                    discard(
+                        position,
+                        Some(parsed.pair_index),
+                        DiscardReason::StrengthOutOfRange,
                     );
-                    discards.push(DiscardedEntry {
-                        pair_index: Some(parsed.pair_index),
-                        reason: DiscardReason::StrengthOutOfRange,
-                    });
                     continue;
                 }
             }
@@ -321,6 +319,20 @@ mod tests {
             assert!(
                 prompt.contains(rel),
                 "Prompt missing relationship type: {rel}"
+            );
+        }
+    }
+
+    /// The reranker INSERTs its claim -> claim edge itself, outside the edge
+    /// repository's registry check, so no name it accepts may be a relation
+    /// the registry refuses between claims.
+    #[test]
+    fn no_accepted_relationship_is_refused_between_claims() {
+        for rel in VALID_RELATIONSHIPS {
+            assert_eq!(
+                epigraph_core::relation_registry::write_refusal(rel, "claim", "claim"),
+                None,
+                "{rel}"
             );
         }
     }

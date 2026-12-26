@@ -1,0 +1,11 @@
+{
+  "statements": {
+    "RAaaa": { "assertion": "Method A reaches a yield of 90 percent.", "revision": "1" },
+    "RAbbb": { "assertion": "Method A was repeated in three laboratories.", "revision": "1" },
+    "RAccc": { "assertion": "Method A reaches a yield of 40 percent.", "revision": "3" }
+  },
+  "links": [
+    { "code": "RAl01", "from": "RAbbb", "predicate": "supports", "to": "RAaaa", "note": "replication" },
+    { "code": "RAl02", "from": "RAccc", "predicate": "contradicts", "to": "RAaaa" }
+  ]
+}

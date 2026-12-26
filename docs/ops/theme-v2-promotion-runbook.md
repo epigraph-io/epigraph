@@ -75,7 +75,7 @@ Claude Code's auto-mode classifier refuses both `systemd-run` and the live prod 
 which is the same gate recorded in claim `aabbb75c`. Run this yourself:
 
 ```bash
-MAINTENANCE_DATABASE_URL="$(sudo sed -n 's/^MAINTENANCE_DATABASE_URL=//p' /etc/epiclaw/epigraph-maintenance.env)" \
+MAINTENANCE_DATABASE_URL="$(sudo sed -n 's/^MAINTENANCE_DATABASE_URL=//p' <maintenance env file>)" \
 systemd-run --user --scope -p MemoryMax=1900M \
   --working-directory=<checkout> \
   python3 scripts/theme_pipeline.py grow --batch-size 2000 --target-k 72 --max-size 8000
@@ -104,8 +104,8 @@ systemd-run --user --scope -p MemoryMax=1900M \
 
 **Run every theme script as the maintenance role.** `claims` and `claim_clusters`
 have FORCED row-level security. Only a member of `epigraph_maintenance` (the
-`epigraph_maint_login` DSN, `MAINTENANCE_DATABASE_URL` in
-`/etc/epiclaw/epigraph-maintenance.env`) passes `epigraph_bypass()`. The application
+`epigraph_maint_login` DSN, `MAINTENANCE_DATABASE_URL` in the host's maintenance
+env file) passes `epigraph_bypass()`. The application
 DSN in `epigraph-api.env` that earlier versions of this file used now sees, and
 updates, only a subset: the projection and the assign "succeed" on part of the
 corpus and exit 0. `theme_lib.connect` and `maintenance_dsn()` already prefer
@@ -287,7 +287,7 @@ has been PAUSED as a stopgap; it has not been fixed. Re-enabling the cron before
 edits below land will destroy the current 209 themes exactly the same way. A pause is
 not a fix.
 
-The 4 AM task is `theme-maintenance` in `/var/lib/epiclaw/data/scheduler.db`
+The 4 AM task is `theme-maintenance` in the scheduler's database
 (`scheduled_tasks`), cron `0 0 4 * * *`, model `claude-haiku-5-5`, `context_mode=isolated`.
 Its prompt says only "find_workflow(goal: 'Run k-means theme maintenance on knowledge
 graph claims'), follow the best-matching workflow steps."

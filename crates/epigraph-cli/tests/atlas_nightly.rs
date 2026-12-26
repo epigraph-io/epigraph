@@ -2816,13 +2816,33 @@ async fn a_failed_over_cap_read_does_not_lose_the_summary(pool: PgPool) {
     assert_eq!(split["committed"], true, "{s:#}");
     assert!(split["still_over_cap_error"].is_string(), "{s:#}");
 
-    // The next night: the first read fails, so nothing is split.
+    // The next night: the first read fails, so nothing is split. The unthemed
+    // read uses `is_current` too, and its error ends the night, so here only a
+    // themed row's value is unreadable.
     std::fs::remove_file(dir.join("started")).unwrap();
+    sqlx::raw_sql(
+        "ALTER TABLE claims RENAME COLUMN is_current_away TO is_current; \
+         ALTER TABLE claims RENAME TO claims_away; \
+         DO $$ BEGIN EXECUTE ( \
+           SELECT 'CREATE VIEW claims AS SELECT ' || string_agg( \
+                    CASE attname WHEN 'is_current' THEN \
+                      'CASE WHEN theme_id IS NULL THEN is_current \
+                            ELSE (''unreadable '' || id)::boolean END AS is_current' \
+                    ELSE quote_ident(attname) END, ', ' ORDER BY attnum) \
+                  || ' FROM claims_away' \
+             FROM pg_attribute \
+            WHERE attrelid = 'claims_away'::regclass AND attnum > 0 AND NOT attisdropped); \
+         END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("break the read of themed claims only");
     let (s, ok) = run_night(&mut conn, &viewer, &backend, &o)
         .await
         .expect("the night returns its summary");
     assert!(!ok);
-    assert!(s["themes"]["over_cap_error"].is_string(), "{s:#}");
+    let error = s["themes"]["over_cap_error"].as_str().unwrap_or_default();
+    assert!(error.contains("unreadable"), "{s:#}");
     assert!(s["themes"].get("split").is_none(), "{s:#}");
     assert!(!dir.join("started").exists(), "nothing was split");
     for d in [&dir, &work] {

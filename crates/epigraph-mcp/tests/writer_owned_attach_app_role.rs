@@ -1305,6 +1305,7 @@ async fn supersede_tool_on_the_app_role_runs_its_cascade_with_admin_authority(po
             content: "my claim, corrected".to_string(),
             truth_value: 0.6,
             reason: "a correction".to_string(),
+            cause: None,
         },
         Some(&non_admin_owner(agent)),
     )
@@ -1387,6 +1388,7 @@ async fn supersede_without_an_admin_connection_commits_the_act_and_defers(pool: 
             content: "my claim, corrected".to_string(),
             truth_value: 0.6,
             reason: "a correction".to_string(),
+            cause: None,
         },
         Some(&non_admin_owner(agent)),
     )
@@ -1514,6 +1516,7 @@ async fn the_supersede_result_names_no_row_the_caller_cannot_read(pool: PgPool) 
             content: "my claim, corrected".to_string(),
             truth_value: 0.6,
             reason: "a correction".to_string(),
+            cause: None,
         },
         Some(&non_admin_owner(agent)),
     )
@@ -1712,6 +1715,7 @@ async fn deferred_cascades_are_replayed_on_the_maintenance_connection(pool: PgPo
                 content: "my claim, corrected".to_string(),
                 truth_value: 0.6,
                 reason: "a correction".to_string(),
+                cause: None,
             },
             Some(&auth),
         )
@@ -1916,6 +1920,7 @@ async fn an_applied_repair_never_commits_without_its_audit_row(pool: PgPool) {
             content: "my claim, corrected".to_string(),
             truth_value: 0.6,
             reason: "a correction".to_string(),
+            cause: None,
         },
         Some(&non_admin_owner(agent)),
     )
@@ -2421,6 +2426,7 @@ async fn the_admin_cascade_keeps_another_writers_edge_its_writers(pool: PgPool) 
             content: "my claim, corrected".to_string(),
             truth_value: 0.6,
             reason: "a correction".to_string(),
+            cause: None,
         },
         Some(&non_admin_owner(agent)),
     )
@@ -2657,6 +2663,7 @@ async fn a_supersede_applied_row_names_no_edge_ids_to_its_trigger(pool: PgPool) 
             content: "my claim, corrected".to_string(),
             truth_value: 0.6,
             reason: "a correction".to_string(),
+            cause: None,
         },
         Some(&non_admin_owner(agent)),
     )

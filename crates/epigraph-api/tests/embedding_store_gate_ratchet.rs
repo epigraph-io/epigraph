@@ -126,6 +126,12 @@ const STORES: &[Store] = &[
         why: "the embedding_generation job service, registered only when \
               provider.may_restore_claim_embeddings() (jobs_drain.rs, checked below)",
     },
+    Store {
+        file: "embedding_restore.rs",
+        call: "EvidenceRepository::store_restored_embedding(",
+        gate: None,
+        why: "the evidence_embedding_generation job service, registered in the same block",
+    },
 ];
 
 /// The store calls the register covers, matched as written (each is a
@@ -139,6 +145,7 @@ const STORE_CALLS: &[&str] = &[
     "store_embedding_if_unsealed(",
     "store_embedding_if_unsealed_and_missing(",
     "EvidenceRepository::store_embedding_as(",
+    "EvidenceRepository::store_restored_embedding(",
     // Migration 449's per-space store: no call yet, so the first one has to
     // be registered with its gate.
     "EvidenceRepository::store_embedding_in_space_as(",

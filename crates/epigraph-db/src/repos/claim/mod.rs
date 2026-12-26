@@ -18,9 +18,11 @@ use uuid::Uuid;
 mod dedup;
 mod retire;
 mod search;
+mod supersede_cause;
 
 pub use retire::{SupersedeActor, SupersedeTool};
 pub use search::{EmbeddingPage, HybridCandidates};
+pub use supersede_cause::SupersedeCause;
 
 /// A claim's cached `(belief, plausibility, open_world_mass)`, each NULL when
 /// never combined: what [`ClaimRepository::edge_source_interval`] returns.
@@ -33,6 +35,20 @@ pub struct ClaimRepository;
 /// negative value would turn that query into a silent "return nothing" (or a
 /// Postgres error) rather than a cap. Enforced at compile time.
 const _: () = assert!(ClaimRepository::MAX_AGENT_CLAIMS > 0);
+
+/// What stands in the agent's place in the dedup lock that covers a TEXT, any
+/// agent's ([`ClaimRepository::lock_content_hash_agent`]).
+pub const TEXT_LOCK_HOLDER: Uuid = Uuid::nil();
+
+/// Whose dedup lock a legacy content-hash create takes: the text's when it is
+/// public (its find answers with any agent's public row), else the agent's.
+fn legacy_lock_holder(decl: TenancyDecl, agent_id: Uuid) -> Uuid {
+    if decl.visibility_bind() == Some("public") {
+        TEXT_LOCK_HOLDER
+    } else {
+        agent_id
+    }
+}
 
 /// **The belief score** a truth gate compares against, as one SQL expression
 /// over an unaliased `claims` row: the Dempster-Shafer pignistic probability
@@ -464,19 +480,9 @@ impl KeysetPosition {
     }
 }
 
-/// One row of [`ClaimRepository::list_all_by_labels_ordered_by_id`]: the
-/// fields a label-family planner reads, and nothing else.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-pub struct LabelFamilyRow {
-    pub id: Uuid,
-    pub content: String,
-    pub labels: Vec<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
 /// One row of [`ClaimRepository::marked_duplicates_of`]: a claim marked a
-/// duplicate (at any depth) of `canonical`, with the fields a label-family
-/// planner reads.
+/// duplicate (at any depth) of `canonical`, with what it kept and the owners of
+/// both claims.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct MarkedDuplicateRow {
     pub canonical: Uuid,
@@ -1424,7 +1430,8 @@ pub struct LegacyIdentityBackfill {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DuplicateProvenance {
     /// The surface that marked it (`mark_duplicate`, `http:mark_duplicate`,
-    /// `sweep_semantic_duplicates`, `label_dedup`, ...).
+    /// `sweep_semantic_duplicates`, ...). A stored edge may also name
+    /// `label_dedup`, a tool this server no longer has.
     pub tool: String,
     /// Why the two claims are one: [`Self::RULE_CALLER_ASSERTED`],
     /// [`Self::RULE_EXACT_RESTATEMENT`], or a caller's own rule name.
@@ -1557,6 +1564,10 @@ pub const RETIRED_KIND_WITHDRAWAL: &str = "withdrawal";
 /// (`epigraph_admin_borrow_caller`, migration 440), else the session
 /// principal. No other session setting is read. The statement must update
 /// `claims` unaliased: the fragment names `claims.id`.
+///
+/// Migration 489's guard adds `retired_on_behalf_of` and `retired_provenance`
+/// (`live`) to a statement that retires a claim, on every session. A writer
+/// that has a `retired_cause` sets it beside this fragment.
 #[must_use]
 pub fn retirement_record_set_sql(kind: &str, into: &str, actor: &str) -> String {
     format!(
@@ -1571,6 +1582,8 @@ pub fn retirement_record_set_sql(kind: &str, into: &str, actor: &str) -> String 
 
 /// The SET-list fragment that CLEARS the typed retirement record, for every
 /// path that makes a retired claim current again (an un-mark, a revival).
+/// Migration 489's guard takes `retired_cause`, `retired_on_behalf_of` and
+/// `retired_provenance` away with the kind.
 pub const RETIREMENT_RECORD_CLEAR_SQL: &str =
     "retired_kind = NULL, retired_into = NULL, retired_at = NULL, retired_by = NULL";
 
@@ -1794,11 +1807,13 @@ pub(crate) const STEP_LINEAGE_FROZEN_RELATIONSHIPS: &[&str] =
 ///
 /// `activity` and `span` are the PROV activity and the traced agent span that
 /// generated or used the claim; `experiment_result` is a measured result. The
-/// set is closed: `task`, `event`, `experiment` and `analysis` nodes are
-/// plans, announcements or interpretations, not records of one execution, and
-/// keep moving with the head until a decision names them. An execution record
-/// stored as a CLAIM (an actual, an observation) is told by its label, and
-/// only on a workflow step: see [`EXECUTION_RECORD_CLAIM_LABELS`].
+/// set is closed: `task`, `event` and `analysis` nodes are plans,
+/// announcements or interpretations, not records of one execution, and keep
+/// moving with the head until a decision names them. An `experiment` stays on
+/// a workflow step only: see [`STEP_EXECUTION_RECORD_ENDPOINT_TYPES`]. An
+/// execution record stored as a CLAIM (an actual, an observation) is told by
+/// its label, and only on a workflow step too: see
+/// [`EXECUTION_RECORD_CLAIM_LABELS`].
 pub(crate) const EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] =
     &["activity", "span", "experiment_result"];
 
@@ -1820,6 +1835,17 @@ pub(crate) const EXECUTION_RECORD_CLAIM_LABELS: &[&str] = &["actual", "observati
 /// endpoint; the same step test as [`EXECUTION_RECORD_CLAIM_LABELS`].
 pub(crate) const STEP_EXECUTION_RECORD_RELATIONSHIPS: &[&str] = &["deviates_from"];
 
+/// Entity types whose edges to or from a workflow STEP record an execution of
+/// it, in addition to [`EXECUTION_RECORD_ENDPOINT_TYPES`]: an `experiment` is a
+/// run, and it ran the step version it is linked to (backlog 4cca5b35). Left on
+/// a retired step in either direction, whatever the relationship; the same step
+/// test as [`EXECUTION_RECORD_CLAIM_LABELS`].
+///
+/// Not in [`EXECUTION_RECORD_ENDPOINT_TYPES`], which covers every claim: an
+/// experiment also tests an ordinary hypothesis (`tests_hypothesis`), and that
+/// link follows the hypothesis's restatement.
+pub(crate) const STEP_EXECUTION_RECORD_ENDPOINT_TYPES: &[&str] = &["experiment"];
+
 /// Whether claim `c` is a workflow step by its own row and edges: it has a
 /// `step_lineage_id`, or a workflow `executes` it.
 const OWN_STEP_SQL: &str = "(c.step_lineage_id IS NOT NULL \
@@ -1828,8 +1854,9 @@ const OWN_STEP_SQL: &str = "(c.step_lineage_id IS NOT NULL \
                     AND x.relationship = 'executes' AND x.target_id = c.id))";
 
 /// Which of the `retired` claims are workflow STEPS, for
-/// [`EXECUTION_RECORD_CLAIM_LABELS`] and
-/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]: a claim that is one by itself
+/// [`EXECUTION_RECORD_CLAIM_LABELS`],
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`] and
+/// [`STEP_EXECUTION_RECORD_ENDPOINT_TYPES`]: a claim that is one by itself
 /// ([`OWN_STEP_SQL`]), or one an earlier run of the same replacement found to
 /// be one ([`record_moved_steps`]). A replacement that is a step says nothing
 /// about the claim it replaces: a dedup's canonical, or a merged claim holding
@@ -1897,11 +1924,12 @@ pub(crate) async fn record_moved_steps(
     Ok(())
 }
 
-/// The labels and relationships that keep an execution record on a retired
-/// claim ([`EXECUTION_RECORD_CLAIM_LABELS`],
-/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`]), as bind values when that claim is a
-/// step, else two empty sets, which match no edge.
-pub(crate) fn step_record_sets(is_step: bool) -> (Vec<String>, Vec<String>) {
+/// The labels, relationships and endpoint types that keep an execution record
+/// on a retired step ([`EXECUTION_RECORD_CLAIM_LABELS`],
+/// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`],
+/// [`STEP_EXECUTION_RECORD_ENDPOINT_TYPES`]), as bind values when the retired
+/// claim is a step, else three empty sets, which match no edge.
+pub(crate) fn step_record_sets(is_step: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
     let when_step = |set: &[&str]| -> Vec<String> {
         set.iter()
             .filter(|_| is_step)
@@ -1911,6 +1939,7 @@ pub(crate) fn step_record_sets(is_step: bool) -> (Vec<String>, Vec<String>) {
     (
         when_step(EXECUTION_RECORD_CLAIM_LABELS),
         when_step(STEP_EXECUTION_RECORD_RELATIONSHIPS),
+        when_step(STEP_EXECUTION_RECORD_ENDPOINT_TYPES),
     )
 }
 
@@ -2170,6 +2199,19 @@ pub struct PatchClaimDiff {
     pub after_props: serde_json::Value,
     pub before_trace: Option<Uuid>,
     pub after_trace: Option<Uuid>,
+}
+
+impl From<AdminClaimWrite> for PatchClaimDiff {
+    fn from(w: AdminClaimWrite) -> Self {
+        Self {
+            before_labels: w.before_labels,
+            after_labels: w.labels,
+            before_props: w.before_properties,
+            after_props: w.properties,
+            before_trace: w.before_trace_id,
+            after_trace: w.trace_id,
+        }
+    }
 }
 
 /// The `(signature, signer_id)` a NEW claim row stores: both, or neither (the
@@ -2833,7 +2875,7 @@ impl ClaimRepository {
         signer_id: Option<Uuid>,
     ) -> Result<Claim, DbError> {
         Ok(
-            Self::create_signed_reporting_conn(conn, claim, decl, signer_id)
+            Self::create_signed_reporting_conn(conn, claim, decl, signer_id, None)
                 .await?
                 .0,
         )
@@ -2846,13 +2888,24 @@ impl ClaimRepository {
     /// `persist_planned_claim`) decides from this, never from the row's
     /// author or trace.
     ///
+    /// Which existing row answers depends on `decl`
+    /// (`find_by_content_hash_legacy_conn`): a public create never resolves to
+    /// a private claim. `paper` is the document this create is part of, whose
+    /// own row for the text is preferred; `None` outside a document.
+    ///
+    /// The returned claim's id is not always `claim.id`, even for a new row
+    /// (see [`Self::create_conn_serialized`]): the caller writes what belongs
+    /// to the claim under the returned id.
+    ///
     /// # Errors
-    /// As [`Self::create`].
+    /// As [`Self::create`]; [`DbError::DuplicateKey`] when `claim.id` is
+    /// another text's row.
     pub async fn create_signed_reporting_conn(
         conn: &mut sqlx::PgConnection,
         claim: &Claim,
         decl: TenancyDecl,
         signer_id: Option<Uuid>,
+        paper: Option<Uuid>,
     ) -> Result<(Claim, bool), DbError> {
         use sqlx::Acquire;
 
@@ -2863,9 +2916,8 @@ impl ClaimRepository {
         // document commits, so two same-author ingests sharing pre-existing
         // atoms would serialize (and could deadlock) on rows neither writes.
         // This find decides nothing on a miss; the one under the lock does.
-        let content_hash = ContentHasher::hash(claim.content.as_bytes());
         if let Some(existing) =
-            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice()).await?
+            Self::find_by_content_hash_legacy_conn(&mut *conn, claim, decl, paper).await?
         {
             return Ok((existing, false));
         }
@@ -2880,7 +2932,7 @@ impl ClaimRepository {
             .begin()
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
-        match Self::create_conn_serialized(&mut scope, claim, decl, signer_id).await {
+        match Self::create_conn_serialized(&mut scope, claim, decl, signer_id, paper).await {
             Ok(out) => {
                 scope
                     .commit()
@@ -2898,21 +2950,60 @@ impl ClaimRepository {
         }
     }
 
-    /// The legacy content-hash dedup probe of [`Self::create_conn`]: any row
-    /// with this `content_hash`, by any agent. Run twice by a create that
-    /// misses: unlocked first (a hit returns without taking the dedup lock),
-    /// then again under the lock, where its answer decides the insert.
+    /// The legacy content-hash dedup probe of [`Self::create_conn`]: a row
+    /// with this `content_hash`, by any agent, that a create declaring `decl`
+    /// may resolve to. Run twice by a create that misses: unlocked first (a
+    /// hit returns without taking the dedup lock), then again under the lock,
+    /// where its answer decides the insert.
+    ///
+    /// A PUBLIC create resolves to a public row only: what is written next
+    /// (a document's edges, a mass function) is public, and must not hang on
+    /// a private claim that merely holds the same text. Of several rows one is
+    /// taken in a fixed order:
+    ///
+    /// 1. a current one before a retired one (a retired row is still taken
+    ///    when it is the only match);
+    /// 2. the one `paper` already asserts, so that a document keeps its claim
+    ///    when another row of the text becomes public;
+    /// 3. for a non-public create, one of the declared visibility and owner
+    ///    group, then a public one;
+    /// 4. outside a document (`paper` is `None`), one the declared group owns;
+    /// 5. the one whose id is `claim.id` (for an ingest atom, the id derived
+    ///    from the text);
+    /// 6. the oldest.
     async fn find_by_content_hash_legacy_conn(
         conn: &mut sqlx::PgConnection,
-        content_hash: &[u8],
+        claim: &Claim,
+        decl: TenancyDecl,
+        paper: Option<Uuid>,
     ) -> Result<Option<Claim>, DbError> {
+        let content_hash = ContentHasher::hash(claim.content.as_bytes());
+        let id: Uuid = claim.id.into();
         let existing = sqlx::query_as::<_, ClaimRow>(concat!(
             "-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.\n",
             "SELECT ",
             claim_row_columns!("claims"),
-            " FROM claims WHERE content_hash = $1 LIMIT 1"
+            " FROM claims WHERE content_hash = $1 \
+                AND ($2::text IS DISTINCT FROM 'public' OR visibility = 'public') \
+              ORDER BY COALESCE(is_current, true) DESC, \
+                       ($4::uuid IS NOT NULL AND EXISTS ( \
+                            SELECT 1 FROM edges e \
+                             WHERE e.source_id = $4 AND e.source_type = 'paper' \
+                               AND e.target_id = claims.id AND e.target_type = 'claim' \
+                               AND e.relationship = 'asserts' \
+                               AND (e.valid_to IS NULL OR e.valid_to > now()))) DESC, \
+                       ($2 <> 'public' AND visibility = $2 AND owner_group_id = $3) IS TRUE DESC, \
+                       (visibility = 'public') DESC, \
+                       ($4::uuid IS NULL AND owner_group_id = $3) IS TRUE DESC, \
+                       (id = $5) DESC, \
+                       created_at, id \
+              LIMIT 1"
         ))
-        .bind(content_hash)
+        .bind(content_hash.as_slice())
+        .bind(decl.visibility_bind())
+        .bind(decl.owner_group_bind())
+        .bind(paper)
+        .bind(id)
         .fetch_optional(&mut *conn)
         .await?;
 
@@ -2920,13 +3011,21 @@ impl ClaimRepository {
     }
 
     /// The miss path of [`Self::create_conn`], run inside its serialization
-    /// scope: the `(content_hash, agent_id)` dedup lock, the legacy
-    /// content-hash find again (now deciding), then the insert.
+    /// scope: the create's dedup lock, the legacy content-hash find again (now
+    /// deciding), then the insert.
+    ///
+    /// The insert asks nothing about `claim.id` first. When the id is taken
+    /// (an ingest derives it from the text), the find runs once more, since a
+    /// writer that takes no dedup lock may have committed the row meanwhile;
+    /// failing that, the row goes in under a fresh id, which the returned claim
+    /// carries. Only an id this session can see holding OTHER content is an
+    /// error, the primary key's own.
     async fn create_conn_serialized(
         conn: &mut sqlx::PgConnection,
         claim: &Claim,
         decl: TenancyDecl,
         signer_id: Option<Uuid>,
+        paper: Option<Uuid>,
     ) -> Result<(Claim, bool), DbError> {
         let id: Uuid = claim.id.into();
         let agent_id: Uuid = claim.agent_id.into();
@@ -2938,21 +3037,25 @@ impl ClaimRepository {
         // Calculate content hash using BLAKE3
         let content_hash = ContentHasher::hash(claim.content.as_bytes());
 
-        // Serialize against every other find-then-insert of this
-        // `(content_hash, agent_id)` — `create_or_get`, POST /claims, a
-        // consolidation, and another caller of this method — before the
-        // deciding find (backlog 00f1a517). Without it two first creates both
-        // miss the find (neither can see the other's uncommitted row) and both
-        // insert. The find stays content-hash-only (the legacy contract); the
-        // lock serializes the pair the INSERT writes.
-        Self::lock_content_hash_agent(&mut *conn, content_hash.as_slice(), agent_id).await?;
+        // Serialize against every other find-then-insert this one may race —
+        // `create_or_get`, POST /claims, a consolidation, and another caller of
+        // this method — before the deciding find (backlog 00f1a517). Without it
+        // two first creates both miss the find (neither can see the other's
+        // uncommitted row) and both insert. A public create resolves to any
+        // agent's public row of the text, so it locks the text, not the pair.
+        Self::lock_content_hash_agent(
+            &mut *conn,
+            content_hash.as_slice(),
+            legacy_lock_holder(decl, agent_id),
+        )
+        .await?;
 
         // Dedup, re-run under the lock: a new statement under READ COMMITTED,
         // so it sees a row a previous lock holder committed after
         // `create_conn`'s unlocked probe missed. If a claim with this content
         // now exists, return it instead of inserting a duplicate.
         if let Some(existing) =
-            Self::find_by_content_hash_legacy_conn(&mut *conn, content_hash.as_slice()).await?
+            Self::find_by_content_hash_legacy_conn(&mut *conn, claim, decl, paper).await?
         {
             return Ok((existing, false));
         }
@@ -2963,30 +3066,57 @@ impl ClaimRepository {
             claim.signature,
             signer_id,
         );
-        let row = sqlx::query_as::<_, ClaimRow>(concat!(
-            r#"
+        let mut insert_id = id;
+        let row = loop {
+            let row = sqlx::query_as::<_, ClaimRow>(concat!(
+                r#"
             INSERT INTO claims (
                 id, content, content_hash, truth_value, agent_id, trace_id,
                 created_at, updated_at, visibility, owner_group_id, signature, signer_id
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT (id) DO NOTHING
             RETURNING "#,
-            claim_row_columns!("claims")
-        ))
-        .bind(id)
-        .bind(&claim.content)
-        .bind(content_hash.as_slice())
-        .bind(truth_value)
-        .bind(agent_id)
-        .bind(trace_id)
-        .bind(created_at)
-        .bind(updated_at)
-        .bind(decl.visibility_bind())
-        .bind(decl.owner_group_bind())
-        .bind(signature)
-        .bind(signer_id)
-        .fetch_one(&mut *conn)
-        .await?;
+                claim_row_columns!("claims")
+            ))
+            .bind(insert_id)
+            .bind(&claim.content)
+            .bind(content_hash.as_slice())
+            .bind(truth_value)
+            .bind(agent_id)
+            .bind(trace_id)
+            .bind(created_at)
+            .bind(updated_at)
+            .bind(decl.visibility_bind())
+            .bind(decl.owner_group_bind())
+            .bind(&signature)
+            .bind(signer_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(row) = row {
+                break row;
+            }
+            if let Some(existing) =
+                Self::find_by_content_hash_legacy_conn(&mut *conn, claim, decl, paper).await?
+            {
+                return Ok((existing, false));
+            }
+            let other_content: bool = sqlx::query_scalar(
+                "-- VISIBILITY-EXEMPT: WRITE path. Row security on the caller's session is the filter: only a row the session can read makes the taken id an error.\n\
+                 SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND content_hash <> $2)",
+            )
+            .bind(insert_id)
+            .bind(content_hash.as_slice())
+            .fetch_one(&mut *conn)
+            .await?;
+            if other_content {
+                return Err(DbError::DuplicateKey {
+                    entity: "Claim".to_string(),
+                    constraint: Some("claims_pkey".to_string()),
+                });
+            }
+            insert_id = Uuid::new_v4();
+        };
 
         // Fire-and-forget claim.created event (closes #61). This is the
         // central emit for ALL writers that go through ClaimRepository::create
@@ -6323,8 +6453,7 @@ impl ClaimRepository {
     /// when this runs is waited for and its result read; one that starts
     /// afterwards waits for the caller's commit. `FOR KEY SHARE` would not
     /// conflict with it at all. `FOR SHARE` would, but two callers would then
-    /// both hold the row and deadlock when each goes on to `UPDATE` it (a
-    /// label-dedup unit relabels its canonical after marking onto it), where
+    /// both hold the row and deadlock when each goes on to `UPDATE` it, where
     /// `FOR NO KEY UPDATE` makes the second wait for the first and then read
     /// its result. It does not conflict with `FOR KEY SHARE`, so a foreign-key
     /// check against the row is not blocked.
@@ -6732,69 +6861,6 @@ impl ClaimRepository {
         rows.into_iter()
             .map(|r| Ok((r.row.into_claim()?, r.labels)))
             .collect()
-    }
-
-    /// Every claim carrying ALL of `include` and NONE of `exclude`, in id
-    /// order, with no offset: a whole label family in one deterministic read.
-    ///
-    /// Returns at most `cap + 1` rows. A caller that receives more than `cap`
-    /// knows the family is larger than its cap and must treat the read as
-    /// truncated (the planner refuses to act on a prefix), which offset paging
-    /// over `created_at` could never tell it: a page boundary drifts under
-    /// concurrent writes.
-    ///
-    /// Viewer-scoped: rows the viewer cannot read are absent. Under forced
-    /// row security a group-private row is visible only on a connection
-    /// stamped from a viewer that reads its group, so call it on
-    /// `ScopedPool::read_as`.
-    ///
-    /// # Errors
-    /// `DbError::InvalidData` when `include` is empty (that would read every
-    /// claim) or `cap` is negative; `DbError::QueryFailed` on a database
-    /// failure.
-    #[instrument(skip(executor, viewer))]
-    pub async fn list_all_by_labels_ordered_by_id<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        viewer: &crate::visibility::Viewer,
-        include: &[String],
-        exclude: &[String],
-        current_only: bool,
-        cap: i64,
-    ) -> Result<Vec<LabelFamilyRow>, DbError> {
-        if include.is_empty() {
-            return Err(DbError::InvalidData {
-                reason: "a label-family read needs at least one include label; an empty set \
-                         would read every claim"
-                    .to_string(),
-            });
-        }
-        if cap < 0 {
-            return Err(DbError::InvalidData {
-                reason: format!("a label-family read needs a non-negative cap, got {cap}"),
-            });
-        }
-        let sql = viewer.splice(
-            r#"
-            SELECT c.id, c.content, COALESCE(c.labels, ARRAY[]::text[]) AS labels, c.created_at
-            FROM claims c
-            WHERE c.labels @> $1
-              AND ($2::text[] = '{}'::text[] OR NOT (c.labels && $2))
-              AND ($3 = false OR COALESCE(c.is_current, true) = true)
-              /* {VISIBILITY:c} */
-            ORDER BY c.id
-            LIMIT $4
-            "#,
-            5,
-        );
-        let mut q = sqlx::query_as::<_, LabelFamilyRow>(&sql)
-            .bind(include)
-            .bind(exclude)
-            .bind(current_only)
-            .bind(cap.saturating_add(1));
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        Ok(q.fetch_all(executor).await?)
     }
 
     /// List claims that have NEVER been touched by decomposition: claims that
@@ -7219,6 +7285,14 @@ impl ClaimRepository {
     /// the noun-claim invariant that `(content_hash, agent_id)` is the
     /// canonical key.
     ///
+    /// Several rows can share the pair. The answer is then fixed: a current
+    /// claim before a retired one, the oldest (`created_at`, then id) first. A
+    /// retired claim is returned only when the pair has no readable current
+    /// one, and the caller tells it by `is_current`: `submit/packet` and the
+    /// docket refuse to adopt it. The other callers of `create_or_get` (the
+    /// submit path in `epigraph-service`'s `claims.rs`, the API's
+    /// `if_not_exists`) hand that retired claim back as the existing one.
+    ///
     /// Takes `&mut PgConnection` so the caller can compose the lookup with
     /// edge creation in the same transaction.
     ///
@@ -7238,6 +7312,7 @@ impl ClaimRepository {
                FROM claims
                WHERE content_hash = $1 AND agent_id = $2
                  /* {VISIBILITY:claims} */
+               ORDER BY COALESCE(is_current, true) DESC, created_at, id
                LIMIT 1"#
             ),
             3,
@@ -7290,6 +7365,10 @@ impl ClaimRepository {
     /// Serialize every find-then-insert of one `(content_hash, agent_id)` for
     /// the rest of the caller's CURRENT TRANSACTION.
     ///
+    /// With [`TEXT_LOCK_HOLDER`] in the agent's place it is the TEXT's lock: it
+    /// serializes the public creates of the text, whoever writes them. "Pair"
+    /// below covers both.
+    ///
     /// # Why the database does not do this
     ///
     /// Migration 013's `uq_claims_content_hash_agent` is absent on the
@@ -7331,9 +7410,16 @@ impl ClaimRepository {
     /// (`if_not_exists=false`), the legacy content-hash creates
     /// ([`Self::create_conn`], and [`Self::create`] / [`Self::create_with_tx`],
     /// which delegate to it), [`Self::consolidate_act_conn`]'s "identical
-    /// merged claim already exists" probe, and `POST /api/v1/skills/share`, which locks
+    /// merged claim already exists" probe, the ingest walks'
+    /// [`Self::create_with_id_or_readable_twin_conn`], and `POST /api/v1/skills/share`, which locks
     /// its author's pair and, because its unit is the owning team, also the pair
     /// with the TEAM's id in the agent's place.
+    /// Which locks a create takes follows what its find may resolve to. A
+    /// public legacy create resolves to any agent's public row, so it takes the
+    /// text's lock alone; a private one takes its pair. The others resolve to
+    /// the agent's own row and take the pair, plus the text's when their row
+    /// may be public ([`Self::lock_claim_create`]), so that a legacy create
+    /// waits for them.
     /// Each takes it BEFORE the find that decides its insert, and before any row
     /// lock of its own. `create_conn` first runs an unlocked find that answers
     /// only a hit.
@@ -7343,8 +7429,8 @@ impl ClaimRepository {
     /// - [`Self::create_strict`] and the other unconditional INSERTs
     ///   (supersede, `evolve_step`, `batch_create`, hypothesis creation) have
     ///   no find, so there is no check-then-act to race.
-    /// - [`Self::create_with_id_if_absent`] and the ingest-executor's
-    ///   workflow `add_step` dedup on a caller-derived deterministic id
+    /// - [`Self::create_with_id_if_absent`] (outside an ingest walk) and the
+    ///   ingest-executor's workflow `add_step` dedup on a caller-derived deterministic id
     ///   (`ON CONFLICT (id)`), which the primary key already serializes among
     ///   their own callers; one id means one pair. They have NO pair dedup at
     ///   all, so they do not dedup against a random-id row of the same pair:
@@ -7386,9 +7472,10 @@ impl ClaimRepository {
     /// Two such writers then wait in one order, and neither waits on a pair
     /// while holding a row lock. The per-create lock that follows re-takes a
     /// lock the transaction already holds, which never waits. No shipped
-    /// transaction runs more than one `create_or_get`. A single-pair writer
-    /// (POST /claims, `create_or_get`, a consolidation) takes its one pair before
-    /// its row locks, so it closes no cycle either.
+    /// transaction runs more than one `create_or_get`. A writer of one claim
+    /// (POST /claims, `create_or_get`, a consolidation) takes its pair and its
+    /// text's lock the same way, in one statement and in key order, before its
+    /// row locks, so it closes no cycle either.
     ///
     /// Every lock held until commit takes an entry in the shared lock table
     /// (`max_locks_per_transaction` x (`max_connections` +
@@ -7421,6 +7508,29 @@ impl ClaimRepository {
         Ok(())
     }
 
+    /// The dedup lock of an ordinary create ([`Self::create_or_get`], POST
+    /// /claims) declaring `decl`: the pair's, which keeps two creates by one
+    /// agent apart, and, unless the row will be private, the text's too, which
+    /// keeps it apart from a public legacy create by any agent. A private
+    /// create leaves the text lock alone: no public create resolves to its row,
+    /// and holding it would make another group's write wait.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the lock statement fails.
+    pub async fn lock_claim_create(
+        conn: &mut sqlx::PgConnection,
+        content_hash: &[u8],
+        agent_id: Uuid,
+        decl: TenancyDecl,
+    ) -> Result<(), DbError> {
+        let mut pairs = vec![(content_hash.to_vec(), agent_id)];
+        if decl.visibility_bind() != Some("group") {
+            pairs.push((content_hash.to_vec(), TEXT_LOCK_HOLDER));
+        }
+        Self::lock_content_hash_agents(conn, &pairs).await?;
+        Ok(())
+    }
+
     /// Take [`Self::lock_content_hash_agent`] for every `(content_hash,
     /// agent_id)` in `pairs`, in ONE statement and in lock-key order, for the
     /// rest of the caller's transaction. Returns how many distinct locks it
@@ -7438,28 +7548,37 @@ impl ClaimRepository {
         conn: &mut sqlx::PgConnection,
         pairs: &[(Vec<u8>, Uuid)],
     ) -> Result<usize, DbError> {
-        Self::lock_pairs_in_key_order(conn, pairs, false).await
+        Self::lock_pairs_in_key_order(conn, pairs, None).await
     }
 
     /// [`Self::lock_content_hash_agents`] for the pairs a run of legacy
-    /// creates ([`Self::create_conn`] and its siblings) would lock: only those
-    /// whose `content_hash` has no row this session can see, which is the
-    /// unlocked hit `create_conn` answers without a lock. An ingest therefore
-    /// pre-locks exactly its new atoms, as many as it held before.
+    /// creates ([`Self::create_conn`] and its siblings), each declaring
+    /// `decl`, would lock: only those whose `content_hash` has no row this
+    /// session can see and such a create may resolve to, which is the unlocked
+    /// hit `create_conn` answers without a lock. As there, a public create's
+    /// lock is the text's, so an ingest pre-locks exactly its new atoms, one
+    /// lock each.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the lock statement fails.
     pub async fn lock_new_content_hash_agents(
         conn: &mut sqlx::PgConnection,
         pairs: &[(Vec<u8>, Uuid)],
+        decl: TenancyDecl,
     ) -> Result<usize, DbError> {
-        Self::lock_pairs_in_key_order(conn, pairs, true).await
+        let pairs: Vec<(Vec<u8>, Uuid)> = pairs
+            .iter()
+            .map(|(hash, agent)| (hash.clone(), legacy_lock_holder(decl, *agent)))
+            .collect();
+        Self::lock_pairs_in_key_order(conn, &pairs, Some(decl)).await
     }
 
     async fn lock_pairs_in_key_order(
         conn: &mut sqlx::PgConnection,
         pairs: &[(Vec<u8>, Uuid)],
-        skip_existing_content: bool,
+        // `Some`: skip a pair whose content a create declaring this resolves
+        // to an existing row.
+        skip_existing_for: Option<TenancyDecl>,
     ) -> Result<usize, DbError> {
         if pairs.is_empty() {
             return Ok(0);
@@ -7478,12 +7597,15 @@ impl ClaimRepository {
               FROM (SELECT DISTINCT hashtext(encode(p.h, 'hex') || p.a::text) AS key
                       FROM unnest($1::bytea[], $2::uuid[]) AS p(h, a)
                      WHERE NOT ($3 AND EXISTS (SELECT 1 FROM claims c
-                                                WHERE c.content_hash = p.h))) k
+                                                WHERE c.content_hash = p.h
+                                                  AND ($4::text IS DISTINCT FROM 'public'
+                                                       OR c.visibility = 'public')))) k
              ORDER BY k.key"#,
         )
         .bind(&hashes)
         .bind(&agents)
-        .bind(skip_existing_content)
+        .bind(skip_existing_for.is_some())
+        .bind(skip_existing_for.and_then(|decl| decl.visibility_bind()))
         .fetch_all(&mut *conn)
         .await?;
         Ok(locked.len())
@@ -7628,7 +7750,7 @@ impl ClaimRepository {
     ///
     /// **Race handling:** the find and the insert run inside one transaction
     /// (a real `BEGIN` on a bare connection, a SAVEPOINT inside the caller's)
-    /// that first takes [`Self::lock_content_hash_agent`]. Two concurrent first
+    /// that first takes [`Self::lock_claim_create`]. Two concurrent first
     /// creates of one pair therefore serialize: the second waits for the
     /// first's transaction to end, then its find sees the committed row and it
     /// returns `was_created=false`. This holds without any unique constraint,
@@ -7753,7 +7875,7 @@ impl ClaimRepository {
         let agent_id: Uuid = claim.agent_id.into();
         let content_hash = ContentHasher::hash(claim.content.as_bytes());
 
-        Self::lock_content_hash_agent(&mut *conn, content_hash.as_slice(), agent_id).await?;
+        Self::lock_claim_create(&mut *conn, content_hash.as_slice(), agent_id, decl).await?;
 
         if let Some(existing) = Self::find_by_content_hash_and_agent(
             &mut *conn,
@@ -7997,6 +8119,74 @@ impl ClaimRepository {
         }
 
         Ok(was_inserted)
+    }
+
+    /// [`Self::create_with_id_if_absent_signed_conn`] for an ingest walk, which
+    /// must end up with a row it can link: returns the id the claim is stored
+    /// under, and whether this call INSERTED it.
+    ///
+    /// The id is `id` whenever the session can read the row that has it. When
+    /// the insert did nothing and the session cannot, the answer is a row of
+    /// the same `content_hash` and of `decl`'s own tenancy (a public one for a
+    /// public declaration, else one of the declared group), current ones first,
+    /// then the oldest; and when there is none, a row inserted under a fresh
+    /// id. The caller maps `id` to the returned one everywhere it links the
+    /// claim. Two walks that must not both insert take
+    /// [`Self::lock_new_content_hash_agents`] for their claims first.
+    ///
+    /// # Errors
+    /// As [`Self::create_with_id_if_absent`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_with_id_or_readable_twin_conn(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        content: &str,
+        content_hash: &[u8; 32],
+        agent_id: Uuid,
+        truth: TruthValue,
+        labels: &[String],
+        decl: TenancyDecl,
+        signed: Option<([u8; 32], [u8; 64], Uuid)>,
+    ) -> Result<(Uuid, bool), DbError> {
+        let mut insert_id = id;
+        loop {
+            if Self::create_with_id_if_absent_signed_conn(
+                &mut *conn,
+                insert_id,
+                content,
+                content_hash,
+                agent_id,
+                truth,
+                labels,
+                decl,
+                signed,
+            )
+            .await?
+            {
+                return Ok((insert_id, true));
+            }
+            // One statement: the row at the id if the session can read it, else
+            // its twin.
+            let readable: Option<Uuid> = sqlx::query_scalar(
+                "-- VISIBILITY-EXEMPT: WRITE path. Row security on the caller's session is the filter; the id returned is one the caller may already read.\n\
+                 SELECT id FROM claims \
+                  WHERE id = $1 \
+                     OR (content_hash = $2 AND visibility = $3 \
+                         AND ($3 = 'public' OR owner_group_id = $4)) \
+                  ORDER BY (id = $1) DESC, COALESCE(is_current, true) DESC, created_at, id \
+                  LIMIT 1",
+            )
+            .bind(insert_id)
+            .bind(content_hash.as_slice())
+            .bind(decl.visibility_bind())
+            .bind(decl.owner_group_bind())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(readable) = readable {
+                return Ok((readable, false));
+            }
+            insert_id = Uuid::new_v4();
+        }
     }
 
     /// Walks `supersedes` edges on a step lineage. Returns one row per head:
@@ -8622,15 +8812,15 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(pool, viewer, text, embedding_pgvector))]
-    pub async fn store_backfilled_embedding(
-        pool: &PgPool,
+    #[instrument(skip(conn, viewer, text, embedding_pgvector))]
+    pub async fn store_backfilled_embedding<'c, A: sqlx::Acquire<'c, Database = sqlx::Postgres>>(
+        conn: A,
         viewer: &crate::visibility::Viewer,
         id: Uuid,
         text: &str,
         embedding_pgvector: &str,
     ) -> Result<bool, DbError> {
-        let mut tx = pool.begin().await?;
+        let mut tx = conn.begin().await?;
 
         // The lock, as its own statement.
         sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
@@ -9354,6 +9544,9 @@ impl ClaimRepository {
     ///   parent's locked read does not return (row security hides it).
     /// - `DbError::Conflict` for `supersedes` on a parent that is no longer
     ///   current.
+    /// - `DbError::Refused` of kind `State` (`SEAL01`) for `supersedes` on a
+    ///   sealed parent, as in [`Self::supersede_act_conn`]. `revises`
+    ///   supersedes nothing and is not refused.
     /// - `DbError::WriteRefused` for `supersedes` when the retire of a parent
     ///   the locked read returned changed no row (for example a trigger
     ///   skipped it), and for either edge type when the lineage back-fill of
@@ -9443,6 +9636,8 @@ impl ClaimRepository {
             });
         }
         if edge_type == "supersedes" {
+            // Under the parent's row lock, taken by the read above.
+            retire::refuse_sealed_predecessor(&mut *tx, parent_uuid).await?;
             // Retire the predecessor BEFORE any other write (the lineage
             // back-fill, the successor, its edge), and refuse when the retire
             // changed nothing (backlog d34f5096). An UPDATE that changes no
@@ -10582,8 +10777,10 @@ impl ClaimRepository {
     /// unsigned with `key = None`.
     ///
     /// # Errors
-    /// As [`Self::consolidate`], and `DbError::InvalidData` if a stored edge
-    /// cannot be attested.
+    /// As [`Self::consolidate`], `DbError::InvalidData` if a stored edge
+    /// cannot be attested, and `DbError::Refused` of kind `State` (`SEAL01`)
+    /// for a merge of a sealed source, as in [`Self::supersede_act_conn`]. An
+    /// abstraction retires no source and is not refused.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub async fn consolidate_act_conn(
         conn: &mut sqlx::PgConnection,
@@ -10649,7 +10846,13 @@ impl ClaimRepository {
         // then never holds a source row lock while it waits on the pair, which
         // is the order every other holder of this lock uses (pair lock, then
         // its own row writes).
-        Self::lock_content_hash_agent(&mut tx, content_hash.as_slice(), acting_agent_id).await?;
+        // The merged row's visibility is known only after those row locks, so
+        // the text lock is taken as for a public row.
+        Self::lock_content_hash_agents(
+            &mut tx,
+            &[acting_agent_id, TEXT_LOCK_HOLDER].map(|holder| (content_hash.clone(), holder)),
+        )
+        .await?;
 
         // Lock every source up front so a concurrent merge/supersede cannot
         // interleave between validation and retirement.
@@ -10690,6 +10893,14 @@ impl ClaimRepository {
                         r.id
                     ),
                 ));
+            }
+        }
+        // A merge retires its sources into `merged_content`, stored in
+        // plaintext. Asked under the sources' row locks, before the owner
+        // lookup and the "already exists" return below.
+        if mode.retires_sources() {
+            for source in source_ids {
+                retire::refuse_sealed_predecessor(&mut tx, *source).await?;
             }
         }
 
@@ -11090,12 +11301,16 @@ async fn migrate_consolidated_edges(
     //
     // Nor is an execution record: an edge to a run, span or measured result
     // (`EXECUTION_RECORD_ENDPOINT_TYPES`), and, on a source that is a workflow
-    // step, an edge to an `actual` / `observation` claim or a `deviates_from`.
-    // The execution ran against that source, not the merged claim. The label is
-    // read at the end OPPOSITE the step, so a record claim that is itself a
-    // source still carries its edges onto the merged claim.
+    // step, an edge to an `experiment` or to an `actual` / `observation` claim,
+    // or a `deviates_from`. The execution ran against that source, not the
+    // merged claim. The label and the type are read at the end OPPOSITE the
+    // step, so a record claim that is itself a source still carries its edges
+    // onto the merged claim.
     let steps = retired_steps(&mut *tx, source_ids, &[merged_id]).await?;
-    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
+    // `step_record_types` is tested per source, inside the step clauses: an
+    // ordinary source of the same merge hands its experiments on.
+    let (record_labels, record_relationships, step_record_types) =
+        step_record_sets(!steps.is_empty());
     let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
         .iter()
         .map(|s| (*s).to_string())
@@ -11134,11 +11349,13 @@ async fn migrate_consolidated_edges(
           AND NOT (e.source_type = ANY($8) OR e.target_type = ANY($8))
           AND NOT (e.source_id = ANY($9) AND e.source_type = 'claim'
                    AND (e.relationship = ANY($11)
+                        OR e.target_type = ANY($12)
                         OR (e.target_type = 'claim'
                             AND EXISTS (SELECT 1 FROM claims r
                                          WHERE r.id = e.target_id AND r.labels && $10))))
           AND NOT (e.target_id = ANY($9) AND e.target_type = 'claim'
                    AND (e.relationship = ANY($11)
+                        OR e.source_type = ANY($12)
                         OR (e.source_type = 'claim'
                             AND EXISTS (SELECT 1 FROM claims r
                                          WHERE r.id = e.source_id AND r.labels && $10))))
@@ -11155,6 +11372,7 @@ async fn migrate_consolidated_edges(
     .bind(&steps)
     .bind(&record_labels)
     .bind(&record_relationships)
+    .bind(&step_record_types)
     .fetch_all(&mut *tx)
     .await?;
 

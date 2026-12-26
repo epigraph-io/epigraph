@@ -142,9 +142,13 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // transaction. `import_claim_conn`'s reads (the identity's current holder
     // in the declared owner group; the written claim read back) only decide
     // the import they guard; `declare_conn`'s UPDATE is spliced on the
-    // viewer's writable set.
+    // viewer's writable set. `import_edge_conn` splices the viewer into the
+    // read of both ends; its exempt reads are the identity's records in the
+    // declared owner group, the dedup probe of the edge writers between two
+    // ends the viewer reads, and the written edge read back.
     ("external_identity.rs", "declare_conn"),
     ("external_identity.rs", "import_claim_conn"),
+    ("external_identity.rs", "import_edge_conn"),
     ("mass_function.rs", "list_claim_ids"),
     ("semantic_link.rs", "retract"),
     ("triple.rs", "index_counts"),
@@ -782,6 +786,39 @@ fn the_exemption_set_is_exactly_what_was_reviewed() {
 /// count `43 → 54` the same way.
 const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "run.rs",
+        "create_conn",
+        "WRITE: one `experiments` INSERT and its `provenance_log` row on the caller's stamped \
+         transaction, admitted by `experiments_tenancy`'s WITH CHECK (backlog 4e639884). When the \
+         owner group already uses the idempotency key it reads back that run's id and whether the \
+         request is the same one, under the same row policy.",
+    ),
+    (
+        "run.rs",
+        "revise_conn",
+        "WRITE: one run by primary key, read FOR UPDATE and updated on the caller's stamped \
+         transaction, with its `provenance_log` row (backlog 4e639884). `experiments_tenancy` \
+         decides both halves: a run the session does not read is `None`.",
+    ),
+    (
+        "run.rs",
+        "seal",
+        "No table read or written: `SELECT ($1::jsonb)::text` renders the caller's own record \
+         as the database will, for its digest.",
+    ),
+    (
+        "run.rs",
+        "append",
+        "WRITE: the `provenance_log` row of a revision this transaction just stored; it returns \
+         nothing.",
+    ),
+    (
+        "edge_signature.rs",
+        "signer_keys_conn",
+        "READ of one agent's `agent_keys` rows and `agents.public_key`: public verification \
+         material without tenancy columns, for an edge or a revision read through the viewer.",
+    ),
+    (
         "analysis.rs",
         "persist_bundle",
         "INSERTs one `analyses` row and its `concludes` and `interpreted_by` edges, and returns \
@@ -1035,6 +1072,28 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          read back to the caller; the viewer is spent on the stamp.",
     ),
     (
+        "external_identity.rs",
+        "import_paper_conn",
+        "WRITE (get-or-create) of one `papers` row in the scope its declared `TenancyDecl` \
+         names, on the importer's stamped connection (backlog 16f30831). Its one read of its \
+         own is the identity's current holder in that owner group, which 423's row policy \
+         filters; the paper goes through `find_in_scope` and `get_or_create_declaring`. It \
+         returns the id of the scope's own row and whether that row differs.",
+    ),
+    (
+        "external_identity.rs",
+        "lock_identity",
+        "Takes one transaction-scoped advisory lock keyed on an owner group and an external \
+         identity. It reads no table.",
+    ),
+    (
+        "external_identity.rs",
+        "paper_fields",
+        "READ of one `papers` row by the id `import_paper_conn` just resolved in the declared \
+         scope, on the importer's stamped connection, whose row security filters `papers` and \
+         `external_identifiers`. The values are only compared; none is returned to the caller.",
+    ),
+    (
         "paper.rs",
         "get_or_create",
         "WRITE of one `papers` row through `get_or_create_stored`, returning only its id: the \
@@ -1050,6 +1109,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          writes, and the scope's conflicting row is always one the writer reads (public, or \
          its own group's). The id and title it returns are the writer's own row's; it reads \
          nothing else.",
+    ),
+    (
+        "paper.rs",
+        "get_or_create_declaring",
+        "The body of `get_or_create_stored` (same statement, same scope, same row security), \
+         which also sets a NEW row's `properties`; a hit never touches the stored ones.",
     ),
     (
         "paper.rs",
@@ -1502,6 +1567,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "lock_claim_create",
+        "NO ROW READ. lock_content_hash_agent for a create that dedups on (content_hash, \
+         agent_id) and may write a public row: the pair, and the text alone (the lock the \
+         creates that dedup on the text take), in lock-key order. It reads no table.",
+    ),
+    (
+        "claim.rs",
         "lock_content_hash_agents",
         "NO ROW READ. lock_content_hash_agent for many pairs at once, in lock-key order \
          (backlog 5b587ae8): it reads no table and returns only how many locks it took. Its \
@@ -1512,7 +1584,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "claim.rs",
         "lock_new_content_hash_agents",
         "WRITE path, discloses nothing. As lock_content_hash_agents, skipping a pair whose \
-         content_hash has a row this session can see: that probe is create_conn's own unlocked \
+         content_hash has a row this session can see and a create of the same declaration may \
+         resolve to (a public one, for a public create): that probe is create_conn's own unlocked \
          VISIBILITY-EXEMPT dedup find, run on the caller's (ingest's) stamped transaction, and \
          it decides only which locks to take; the function returns a lock count, never a row.",
     ),
@@ -1566,6 +1639,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          registry is instance-wide and carries no tenancy, so a viewer would filter nothing. \
          Connection-taking since batch W12b (migration 120) so the HTTP edge create route's \
          read-through rides its caller-stamped write transaction, under a SAVEPOINT.",
+    ),
+    (
+        "event.rs",
+        "log_bounds",
+        "READ of positions in the event log (migration 499): the snapshot horizon, the highest \
+         `events.written_xact` below it, and the transaction and `graph_version` where the page's \
+         scan budget ends. The horizon moves with every write \
+         transaction in the cluster. By replaying cursors, a caller can learn how many hidden \
+         events there are, their `graph_version` numbers, and which share a transaction with \
+         each other or with an event the caller can read. No event id, type, actor, payload or \
+         claim is returned. The events themselves are read by `EventRepository::fetch`, which \
+         splices the viewer.",
     ),
     (
         "event.rs",
@@ -1783,6 +1868,20 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "apply_meets_plaintext_count_conn",
+        "READ of `privatization_plan_items`, `claims`, `evidence` and the two encryption tables, \
+         returning a COUNT and no ids: the sealed claims an apply would move while they carry \
+         evidence that is not sealed. Maintenance connection, because the database refuses that \
+         move whoever asks and a filtered count would let the plan start.",
+    ),
+    (
+        "privatization.rs",
+        "revert_meets_plaintext_count_conn",
+        "`apply_meets_plaintext_count_conn` for the claims a revert would give back: the same \
+         tables, a COUNT and no ids, and the same reason.",
+    ),
+    (
+        "privatization.rs",
         "public_items_of_other_groups_conn",
         "READ of `privatization_plan_items` joined to `claims`: the plan's PUBLIC items another \
          group owns, for the preview. Same connection as `plan_conflicts_conn`, in the plan's own \
@@ -1856,6 +1955,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          append-only audit and not from a value anybody can see, and returns ids only. A viewer \
          predicate would drop a claim from every one of its three lists, so the revert would \
          neither restore it nor report that it was left.",
+    ),
+    (
+        "privatization.rs",
+        "classify_reverts_conn",
+        "The READ half of `revertible_plan_items_conn`, for that function and for \
+         `revert_meets_plaintext_count_conn`, which takes its count. Same maintenance connection \
+         and the same reason.",
     ),
     (
         "privatization.rs",
@@ -1965,6 +2071,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "epoch_is_active_for_share_conn",
+        "READ, with a share lock, of one `group_key_epochs` row, returning ONE boolean. Like \
+         `active_epoch_conn` above: the table has no `visibility` and no owner column to spend a \
+         Viewer on, and the group is the plan's own `target_group_id`, which the caller is \
+         authorised against under §6.6.",
+    ),
+    (
+        "privatization.rs",
         "plan_contains_conn",
         "READ of `privatization_plan_items`, projecting the INTERSECTION of a caller-supplied id \
          list with a plan's frozen set — so it returns only ids the caller already named, and can \
@@ -1984,14 +2098,93 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
-        "seal_tcb_shape_conn",
-        "READ of `claim_versions` and `evidence`, projecting IDS ONLY and no content. It answers \
-         the completeness question for FINAL-PLAN §6.5.6 — which rows a seal-commit must cover — \
-         and a viewer-filtered answer is the failure it exists to prevent: a shape narrowed to what \
-         the actor can read would declare a commit complete while a version row the actor cannot \
-         see keeps its plaintext. Its only caller has already been authorised under §6.6 for the \
-         plan whose frozen item set bounds the id list, and the ids reach a refusal message, never \
-         a content projection.",
+        "seal_commit_rows_conn",
+        "READ of `claims`, `claim_versions` and `evidence` for the ids of one seal-commit, inside \
+         its transaction and under its row locks. It feeds the digest comparison and the \
+         completeness check of FINAL-PLAN §6.5.6 and is never returned to the caller. A \
+         viewer-filtered answer is the failure it exists to prevent: rows narrowed to what the \
+         actor can read would declare a commit complete while a version row the actor cannot see \
+         keeps its plaintext. Its only caller is authorised under §6.6 for the plan whose frozen \
+         item set bounds the id list.",
+    ),
+    (
+        "privatization.rs",
+        "seal_manifest_items_conn",
+        "READ of `claim_versions` and `evidence` for claim rows its two callers already read: \
+         `seal_manifest_page_conn`, which carries the bypass witness, and \
+         `seal_commit_rows_conn`, above. Private to the repo.",
+    ),
+    (
+        "privatization.rs",
+        "unseal_manifest_items_conn",
+        "READ of `claim_version_encryption` and `evidence_encryption`, ciphertext only, for claim \
+         rows its two callers already read: `unseal_manifest_page_conn` and \
+         `unseal_commit_rows_conn`, below. Private to the repo.",
+    ),
+    (
+        "privatization.rs",
+        "lock_claims_for_seal_conn",
+        "LOCK of `claims` rows by id, projecting nothing. A viewer-filtered lock would leave a row \
+         the seal is about to replace unlocked. The ids were checked against the plan's frozen \
+         set by the caller, authorised under §6.6.",
+    ),
+    (
+        "privatization.rs",
+        "not_resealable_conn",
+        "READ of `claims` and `claim_encryption`, projecting back ids the caller passed in, which \
+         are items of a plan it is authorised for under §6.6. A viewer-filtered read would drop \
+         exactly the claims it looks for: the ones another group owns now.",
+    ),
+    (
+        "privatization.rs",
+        "left_open_by_reseal_conn",
+        "READ of `privatization_audit`, `privatization_plans`, `claims` and `claim_encryption`, \
+         projecting ids the group's own plans opened for a re-seal and the group still owns. Its \
+         callers are the re-seal job, which only counts them, and the manifests, for a plan their \
+         caller is authorised for under §6.6. A filtered read would hide a claim still open.",
+    ),
+    (
+        "privatization.rs",
+        "sealed_for_another_group_conn",
+        "READ of `claim_encryption`, which has no `visibility` column, projecting back ids the \
+         caller passed in: the claims of a commit it is authorised for under §6.6 that hold \
+         another group's ciphertext. Filtered to what the caller may read, it would drop exactly \
+         those, and the commit would count them as done.",
+    ),
+    (
+        "privatization.rs",
+        "seal_holds_text_conn",
+        "READ of one boolean about one claim id: whether it is sealed or due to be. Its callers are \
+         the drain's embedding jobs, which have no principal, on a maintenance connection. A \
+         filtered read would answer `false` for a claim it could not see, and its text would go to \
+         the provider.",
+    ),
+    (
+        "privatization.rs",
+        "embedded_evidence_conn",
+        "READ projecting back ids the caller passed in: the evidence rows of a commit it is \
+         authorised for under §6.6, narrowed to the kind that is embedded. A row the caller \
+         cannot read is restored by the commit all the same and is owed its vector.",
+    ),
+    (
+        "privatization.rs",
+        "reseal_check_due_conn",
+        "READ of `groups.reseal_required_at` with `stale_epoch_seal_count_conn` and \
+         `left_open_by_reseal_conn`, returning a BOOLEAN: whether to queue the re-seal check, \
+         which measures again. A filtered count would call an unfinished re-seal finished.",
+    ),
+    (
+        "privatization.rs",
+        "previously_sealed_conn",
+        "READ of `privatization_plan_items` and `privatization_audit`, projecting ids of the \
+         plan's OWN frozen set. Neither table has a `visibility` column; both are gated on the \
+         connection, and the caller is authorised for this plan under §6.6.",
+    ),
+    (
+        "privatization.rs",
+        "all_sealed_at_conn",
+        "READ of `claim_encryption`, projecting one boolean about claims of a commit whose plan \
+         the caller is authorised for under §6.6. It recognises a re-delivered commit.",
     ),
     (
         "privatization.rs",
@@ -2051,14 +2244,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
-        "unseal_tcb_shape_conn",
-        "READ of `claim_encryption`, `claim_version_encryption` and `evidence_encryption`, \
-         projecting IDS ONLY and no ciphertext, for claim ids the caller already named and only \
-         where the row is bound to the plan's target group. It answers the unseal-side cover \
-         question — which ciphertext rows a commit must account for — for a caller that has \
-         already passed §6.6 and plan membership. A scoped viewer has no predicate to contribute: \
-         there is no plaintext here and the group binding is an explicit argument rather than a \
-         viewer-derived one.",
+        "unseal_commit_rows_conn",
+        "READ of `claim_encryption`, `claim_version_encryption` and `evidence_encryption`: \
+         ciphertext only, for claim ids the caller already named and only where the row is bound \
+         to the plan's target group. The unseal-commit digests it and compares the digest, and \
+         returns none of it. Its caller has already passed §6.6 and plan membership; there is no \
+         plaintext here for a viewer predicate to narrow, and the group binding is an explicit \
+         argument.",
+    ),
+    (
+        "privatization.rs",
+        "key_check_row_conn",
+        "READ of `claim_encryption` joined to `claims`, `privatization_audit` and \
+         `privatization_plans`: one claim id and its content CIPHERTEXT, sealed for the plan's \
+         target group and still owned by it. Served by the unseal manifest to an admin of that \
+         group (§6.6), who may read the group's claims; the server cannot decrypt it.",
     ),
     (
         "privatization.rs",
@@ -2110,8 +2310,26 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "write_record.rs",
         "append",
-        "WRITE, append-only (backlog 49efaec1): the module-private step of the three below that \
-         appends the `provenance_log` row. Returns nothing.",
+        "WRITE, append-only (backlog 49efaec1): the module-private step of the five below that \
+         appends the `provenance_log` row, under a SAVEPOINT. Returns only why a row was refused.",
+    ),
+    (
+        "write_record.rs",
+        "append_or_log",
+        "WRITE, append-only (backlog 49efaec1): `append`, with a refusal logged. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "claim_created",
+        "WRITE, append-only (backlog 49efaec1): the `provenance_log` row of a claim the caller has \
+         just inserted in the same transaction. Returns nothing.",
+    ),
+    (
+        "write_record.rs",
+        "claim_patched",
+        "WRITE, append-only (backlog 49efaec1): as `claim_created`, for a claim the caller has just \
+         patched. The before and after values it stores are the ones the caller's own patch \
+         returned. Returns only why the row was refused.",
     ),
     (
         "write_record.rs",
@@ -2486,6 +2704,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "clear_author_outcomes_conn",
+        "SETs migration 476's transaction-local report setting to empty before a widening act, \
+         so that the act's own answer is what is read. Reads and writes no table.",
+    ),
+    (
+        "claim_visibility.rs",
+        "author_outcomes_conn",
+        "READ of migration 476's transaction setting, the ids the widening act that just ran on \
+         this transaction reported, and of `agents.display_name` for the author records it \
+         widened. `agents` has no `visibility` column; its row security on the act's \
+         caller-STAMPED transaction leaves out a group's record the caller may not read. \
+         `epigraph_engine::visibility_act::apply` is the only caller.",
+    ),
+    (
+        "claim_visibility.rs",
         "set_agent_default_conn",
         "WRITE through 209's definer `epigraph_set_agent_default_group` on a STAMPED \
          transaction: one agent's `default_group_id` / `default_private`, authority decided in the \
@@ -2550,6 +2783,20 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE through 206's definer `epigraph_share_claims_with_team` on a STAMPED \
          transaction: as `publicize_conn`, classified against the session's readable groups, \
          the principal's home group and its writable teams, all or nothing, audited.",
+    ),
+    (
+        "claim_visibility.rs",
+        "lock_for_share_conn",
+        "LOCK through 479's definer `epigraph_lock_claims_for_share` on a STAMPED transaction: \
+         the claims `share_with_team_conn` locks, for the calls it could admit, and of the ids \
+         the caller passes those the session's own groups read. It answers nothing.",
+    ),
+    (
+        "claim_visibility.rs",
+        "lock_share_home_group_conn",
+        "LOCK, on the widening act's own caller-STAMPED transaction: the advisory lock 456's \
+         definer takes, keyed by the session principal's own home group. Returns nothing and \
+         reads no claim; the viewer is spent on the stamp.",
     ),
     (
         "claim_visibility.rs",
@@ -3041,6 +3288,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `bba_retract.rs`.",
     ),
     (
+        "claim_signature_revocation.rs",
+        "revoke_conn",
+        "WRITE through migration 498's SECURITY DEFINER `epigraph_revoke_claim_signature` \
+         (backlog 02962931). The function takes the revoker from the session's \
+         `epigraph.principal_id`, re-checks the token's `oauth_clients` grant and applies the \
+         read control itself, from the same session GUCs a Viewer is stamped from: a claim that \
+         is neither public nor in `epigraph_session_groups()` is `not_found`, the answer a \
+         random id gets. No FROM is left for a viewer splice. Pinned by \
+         `revoke_signature_app_role.rs`.",
+    ),
+    (
         "claim.rs",
         "admin_patch_claim_conn",
         "WRITE through migration 111's SECURITY DEFINER `epigraph_admin_patch_claim` (batch H-b, \
@@ -3275,13 +3533,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          (nulling both vectors) and returns what the replacement inherits, then the replacement \
          INSERT, the `supersedes` edge and the actor's `AUTHORED` edge; authorised by \
          claims_tenancy's / edges_tenancy's USING and WITH CHECK. A row lock of the old claim \
-         runs first and returns nothing to the caller. Its one read runs only when \
+         runs first and returns nothing to the caller, then \
+         refuse_sealed_predecessor (its own entry). Its other read runs only when \
          that UPDATE matched no row: `SELECT is_current` of the old claim under the caller's \
          row security, to classify the refusal. No row is NotFound, so a claim the caller \
          cannot read refuses exactly as a missing one; a readable retired claim is the State \
          refusal (already superseded) and a readable current one is WriteRefused, both about \
          a row the caller can already read. It projects one boolean, never row content \
          (supersede_concurrency.rs pins all three).",
+    ),
+    (
+        "claim.rs",
+        "refuse_sealed_predecessor",
+        "WRITE path: one boolean, under the claim's row lock, on the transaction of the act that \
+         is about to supersede it (supersede_act_conn, evolve_step_conn, a merging \
+         consolidate_act_conn): is the claim current and sealed. Read under the caller's row security, so it says nothing of a claim or a \
+         seal the caller cannot read.",
     ),
     (
         "claim.rs",
@@ -3404,12 +3671,6 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "READ of the session's own write authority (`epigraph_session_writes_node`) over two \
          claims the caller already read through its viewer, plus the canonical's visibility; \
          projects one boolean, no tenant content.",
-    ),
-    (
-        "claim.rs",
-        "session_may_mark_conn",
-        "READ. session_may_unmark_conn's predicate (the mark act's own authority), asked by a \
-         planner predicting which marks apply; projects one boolean, no tenant content.",
     ),
     (
         "claim.rs",
@@ -3657,7 +3918,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "create_symmetric_if_absent_conn",
         "WRITE. `create_symmetric_if_absent` on a caller's connection, so a matcher promotion \
          writes its edge on the same transaction as the candidate's status flip \
-         (`MatchCandidateRepo::promote_if_pending`); the pool form delegates here. One \
+         (`MatchCandidateRepo::promote_if_pending_conn`); the pool form delegates here. One \
          INSERT ... WHERE NOT EXISTS (any-state dedup), authorised by edges_tenancy's WITH CHECK.",
     ),
     (
@@ -3867,6 +4128,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "create_with_id_or_readable_twin_conn",
+        "WRITE. create_with_id_if_absent_signed_conn under a derived id that another claim may hold: when nothing was inserted, it returns the id if the session reads that row, else a row with the same content in the declaration's own tenancy, else it inserts under a fresh id. Its two finds are VISIBILITY-EXEMPT write-path probes under row security on the caller's stamped connection; it returns an id and whether this call inserted it, and nothing says that an id was held by a row the session cannot read.",
+    ),
+    (
+        "claim.rs",
         "create_with_id_if_absent_signed_conn",
         "WRITE. The signed twin of the unsigned form above it (backlog 4ff87716): the same INSERT plus the claim's v1 signature and signer_id, gated by v1_claim_signature_to_store; nothing to filter, and the INSERT is authorised by claims_tenancy's WITH CHECK on the caller's stamped connection.",
     ),
@@ -4036,6 +4302,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "edge_signature.rs",
         "insert_plan_members_by_definer_conn",
         "WRITE through migration 414's SECURITY DEFINER `epigraph_add_plan_member`: one public plan `executes` edge, attested at INSERT (the digest and v1 signature computed here, bound by the definer), re-made once over the stored row if the database rewrote a column. The definer re-checks the session principal's live workflow authority and stamps the plan's group; it returns only the row it wrote, so there is no read for a viewer to filter.",
+    ),
+    (
+        "edge_signature.rs",
+        "insert_plan_claim_link_by_definer_conn",
+        "WRITE through migration 482's SECURITY DEFINER `epigraph_add_plan_claim_link`: one link between two of a plan's own claims, attested at INSERT as above. The definer re-checks the session principal's live workflow authority and stamps the source claim's group; it returns only the row it wrote or the public link already there.",
+    ),
+    (
+        "edge.rs",
+        "remove_plan_step_link_conn",
+        "WRITE through migration 482's SECURITY DEFINER `epigraph_remove_plan_step_link`: the `step_follows` link a mid-chain `add_step` takes out. The definer re-checks the session principal's live workflow authority; it returns only how many links it removed.",
+    ),
+    (
+        "edge.rs",
+        "create_plan_claim_link_signed_conn",
+        "WRITE PATH. A workflow edit's chain link: the ordinary signed INSERT, or 482's definer where the source claim's group is not the session's. Its one read asks only whether the target is public, to choose between them.",
     ),
     (
         "edge.rs",
@@ -4350,6 +4631,46 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          404's queued recompute and the read-back that refuses a write which queued nothing \
          share ONE transaction. No viewer filter to splice.",
     ),
+    (
+        "seal_map_rows.rs",
+        "clear_labels_at_seal_conn",
+        "WRITE: replaces `cluster_labels.label`, a table with no tenancy column and no policy, with \
+         a placeholder for the clusters of the claims a seal just sealed. Called only by \
+         `seal_claims_conn` inside its maintenance transaction. It returns nothing; a viewer-filtered answer would leave the label of a cluster whose \
+         members the viewer cannot read.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_graph_rows_conn",
+        "WRITE: replaces the labels of sealed claims' `graph_neighborhoods` rows and DELETEs those \
+         claims' `claim_cluster_membership` and `claim_neighborhood_membership` rows; it returns \
+         neighbourhood ids and counts. Called by `seal_claims_conn`, \
+         bounded to the claims it sealed, and by `clear_sealed_conn`, both on the maintenance \
+         connection. Which rows go depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "find_sealed_conn",
+        "READ, corpus-wide maintenance enumerator behind the operator's dry run: `(run, cluster)` \
+         pairs of `cluster_labels` rows, `graph_neighborhoods` ids and two row counts, no text, \
+         no claim id. It has no caller \
+         to scope by, and must report exactly what `clear_sealed_conn` would clear.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_sealed_conn",
+        "WRITE: the operator's one-off pass under `--apply` on the maintenance DSN, over every sealed \
+         claim. It clears what `find_sealed_conn` reports and returns the same shape.",
+    ),
+    (
+        "community.rs",
+        "lock_communities_of_perspective",
+        "The communities of one perspective with their member perspectives, locked for the \
+         caller's transaction. Reads and locks `community_members` (no RLS, no tenancy columns: \
+         ids only) and locks `groups` rows by id, which FORCE'd row security filters; nothing \
+         reaches a response. `submit_evidence` folds each community's belief from these ids, \
+         and reads the BBAs themselves through its viewer.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
@@ -4504,6 +4825,13 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "run.rs",
+        "unknown_agents",
+        "READ of which of the caller's own ids name no `agents` row. `agents` carries its own \
+         row policy, so an agent the stamped session does not read is answered as unknown; no \
+         column of a found one is returned. Its caller is `routes/runs.rs` (backlog 4e639884).",
+    ),
+    (
         "hypothesis.rs",
         "has_explicit_scope",
         "READ of one boolean: whether an analysis of this hypothesis's own experiments states \
@@ -4559,6 +4887,13 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "UPDATE by id of `activities` (no visibility or owner_group_id column, no row \
          security), so there is no predicate to splice. routes/activities.rs first checks that \
          the caller speaks for the activity's agent, on the same stamped transaction.",
+    ),
+    (
+        "agent.rs",
+        "merged_into",
+        "READ through migration 476's app-callable definer `epigraph_agent_merged_into(agent)`: \
+         one agent id, only when the stamped session may read both author records. No corpus \
+         row; the caller then reads the answered id on the same stamped connection.",
     ),
     (
         "agent.rs",
@@ -4771,6 +5106,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          splice; the viewer-scoped twin `viewer_derived` takes a `&Viewer` and splices.",
     ),
     (
+        "derivation_scope.rs",
+        "edge_factor_would_be_admissible",
+        "READ of one boolean: whether a factor of the given edge, carrying the target claim's own \
+         tenancy, could enter that claim's cached belief. `cache_admissible`'s rule (above) \
+         asked before the row exists: the audience is the claim's readers, not a viewer's, so \
+         there is no viewer predicate to splice, and no row content is returned.",
+    ),
+    (
         "admin_scope_enforcement.rs",
         "read",
         "READ of migration 128's admin-scope switch through its app-callable definer \
@@ -4816,6 +5159,38 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "READ of `security_events`: the id and principal of each publicize or share act no \
          cascade has followed up, for the replay. Maintenance connection only, like \
          `pending_replays`; it returns audit rows' ids, no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "widening_progress",
+        "READ of `security_events`: how far the replay of one publicize or share act has come, as \
+         its last pass recorded it. Maintenance connection only, like `pending_replays`; claim ids, \
+         no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "waiting_widening_acts",
+        "READ of `security_events` and `pg_locks`: the publicize and share acts whose replay waits \
+         for an open client transaction, and its server processes. Maintenance connection only, \
+         like `pending_replays`; no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "open_writers",
+        "READ of `pg_locks`: the ids of the open transactions that can have written a claim or a \
+         BBA. No tenant table is read.",
+    ),
+    (
+        "admin_cascade.rs",
+        "still_open",
+        "READ of `pg_locks`: which of the given transactions have not ended. No tenant table is \
+         read.",
+    ),
+    (
+        "admin_cascade.rs",
+        "bound_lock_waits",
+        "Sets `lock_timeout` for the caller's transaction, a `set_config` call. No table is read or \
+         written, so there is no row to filter.",
     ),
     (
         "admin_cascade.rs",
@@ -4971,6 +5346,14 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          returns the database clock so `get_neighborhood` and `patch_edge` judge an edge's \
          `valid_to` against the same clock `EDGE_IN_FORCE` and the BBA withdrawal compare it \
          with, on the read connection or the patch's own transaction.",
+    ),
+    (
+        "edge.rs",
+        "link_sources_not_written",
+        "READ, `claims`, of public rows only, keyed on the caller's own ids: it answers which of \
+         them belong to a group the SESSION does not write (migration 482, `LNK01`), the question \
+         the edges guard asks, so a viewer's readable groups would be the wrong set. Its caller, \
+         `decompose_claims`, passes the connection its writes are stamped on.",
     ),
     (
         "edge.rs",
@@ -5375,17 +5758,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "`store_in_slot` on the evidence row's slot when one is named, the agent's unscoped key \
          otherwise (the DS evidence auto-wire, C-1). Runs no SQL of its own; same write-side \
          control.",
-    ),
-    (
-        "scoped_belief.rs",
-        "clear_community_folds_of_member",
-        "DELETE of one community's stored `ds_combined_beliefs` folds on the keys where a \
-         removed member perspective holds a live BBA, with a count of the matching rows the \
-         session can see. A cache cleanup the membership removal runs on the caller's stamped \
-         transaction; its control is the table's FORCE'd RLS (077 tenancy, 115 owner-scoped \
-         DELETE, 126 elevated refusal) against that transaction's GUCs, so it deletes only rows \
-         the caller may write and reports the rest as left. Pinned on the application role by \
-         `epigraph-api/tests/community_membership_scope_test.rs`.",
     ),
     (
         "scoped_belief.rs",
@@ -5974,10 +6346,11 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          parent's tenancy under FORCEd row security, so the session stamp's policy filters it. \
          `routes/experiment_loop.rs` reads the RESULT row (`ExperimentResultRepository::get`) on \
          the caller's stamped transaction after `require_experiment_hypothesis` has read the \
-         hypothesis through the viewer and tied the result to the experiment. No API route reads \
-         the experiment row through `ExperimentRepository::get` any more (the gate reads it); \
-         that function shares this row because the lint keys on file and name, and its only \
-         caller is the CLI on `&PgPool`. SCOPE: executor only; the SQL is unchanged.",
+         hypothesis through the viewer and tied the result to the experiment. \
+         `ExperimentRepository::get` shares this row because the lint keys on file and name: \
+         `routes/experiment_loop.rs::get_experiment` runs it on the caller's stamped connection \
+         after `hypothesis_target_of` has read the hypothesis through the viewer, and the CLI on \
+         `&PgPool`. SCOPE: executor only; the SQL is unchanged.",
     ),
     (
         "experiment.rs",
@@ -6884,10 +7257,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "claim.rs",
         "create_or_get_serialized",
-        &[
-            "Self::create_strict_signed",
-            "Self::lock_content_hash_agent",
-        ],
+        &["Self::create_strict_signed", "Self::lock_claim_create"],
     ),
     // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
     (
@@ -7069,14 +7439,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // untenanted: the signer's `agent_keys` and `agents.public_key`, for an edge read through
     // the viewer.
-    (
-        "edge_signature.rs",
-        "verify_conn",
-        &[
-            "sqlx::query_as(SELECT).fetch_all",
-            "sqlx::query_as(SELECT).fetch_optional",
-        ],
-    ),
+    ("edge_signature.rs", "verify_conn", &["signer_keys_conn"]),
+    // untenanted: the same read, for a revision read through the viewer (backlog 4e639884).
+    ("run.rs", "revisions_conn", &["signer_keys_conn"]),
     // untenanted: `untenanted_entity_types`, a catalog read of the entity-type registry.
     ("ego.rs", "edges", &["Self::untenanted_entity_types"]),
     // untenanted: `agents` display names; the claim, evidence, trace and (since migration 246
@@ -7097,6 +7462,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_scalar(SELECT).fetch_one",
         ],
     ),
+    // untenanted: `events` has no tenancy columns, and `log_bounds` returns log positions (the
+    // horizon, the newest `written_xact` below it, the end of the scan budget), never an event's
+    // id, type, actor or payload. What a caller can still learn about hidden events from them is
+    // in its CONN_WITHOUT_VIEWER entry. The page's events come from `fetch`, which splices the
+    // viewer.
+    ("event.rs", "list_after", &["Self::log_bounds"]),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     ("evidence.rs", "delete", &["sqlx::query!(WITH).fetch_one"]),
     // write: the evidence insert, its tenancy dedup probe and its link edge, all for a parent
@@ -7160,6 +7531,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "store_embedding_in_space_as",
         &["sqlx::query(SELECT).fetch_optional"],
     ),
+    // write: the claim's `FOR SHARE` and the row's `FOR UPDATE` locks before the `{WRITABLE}`
+    // update; they return nothing.
+    (
+        "evidence.rs",
+        "store_restored_embedding",
+        &[
+            "sqlx::query(SELECT).fetch_optional",
+            "sqlx::query(SELECT).fetch_optional",
+        ],
+    ),
     // write: the previous content hash, read inside the write's own transaction and only
     // compared; and the tenancy dedup probe after the `{WRITABLE}` update.
     (
@@ -7172,8 +7553,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write (backlog 16f30831, K9 import), all on the caller's stamped
     // transaction: the transaction-scoped advisory lock that serializes one
-    // identity's imports; the read of its current holder in the declared owner
-    // group (423's row policy and claims' row security hide one the session
+    // identity's imports (`lock_identity`); the read of its current holder in
+    // the declared owner group, the check for a retired record of the same
+    // content (423's row policy and claims' row security hide what the session
     // cannot read) and the read-back of the claim just written, each only
     // compared to decide the import; and the two writes, whose WITH CHECK
     // judges the stamp. The declaration itself (`declare_conn`) is spliced.
@@ -7183,9 +7565,29 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::create_signed_reporting_conn",
             "ClaimRepository::supersede_act_conn",
-            "sqlx::query(SELECT).execute",
+            "lock_identity",
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_as(dynamic).fetch_optional",
+            "sqlx::query_scalar(dynamic).fetch_one",
+        ],
+    ),
+    // write (backlog 16f30831, K9 import), as above, after a spliced read of
+    // both ends: the lock, the identity's records in the declared owner group,
+    // the edge writers' dedup probe between those ends, the retraction of the
+    // edge the import replaces with its belief inputs, the insert, and the
+    // read-back of the written edge's owner group.
+    (
+        "external_identity.rs",
+        "import_edge_conn",
+        &[
+            "EdgeRepository::create_if_not_exists_signed_conn",
+            "EdgeRepository::create_symmetric_if_absent_row_signed_conn",
+            "EdgeRepository::retract_by_id",
+            "EdgeRepository::withdraw_edge_bbas_conn",
+            "lock_identity",
+            "sqlx::query_as(dynamic).fetch_all",
+            "sqlx::query_scalar(dynamic).fetch_optional",
+            "sqlx::query_scalar(dynamic).fetch_optional",
         ],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.
@@ -7206,10 +7608,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "privatization.rs",
         "seal_manifest_page_conn",
-        &[
-            "sqlx::query_as(SELECT).fetch_all",
-            "sqlx::query_as(SELECT).fetch_all",
-        ],
+        &["Self::seal_manifest_items_conn"],
     ),
     // session: the statement-timeout save, set and restore around the spliced selection.
     (

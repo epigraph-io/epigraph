@@ -135,10 +135,6 @@ const DATABASE_URL_READERS: &[(&str, usize)] = &[
     ),
     ("crates/epigraph-api/tests/hypothesize_cluster_test.rs", 2),
     (
-        "crates/epigraph-api/tests/integration/lineage_integration_tests.rs",
-        2,
-    ),
-    (
         "crates/epigraph-api/tests/label_shell_variable_rejection.rs",
         1,
     ),
@@ -156,10 +152,6 @@ const DATABASE_URL_READERS: &[(&str, usize)] = &[
     ("crates/epigraph-api/tests/read_path_authz_test.rs", 1),
     (
         "crates/epigraph-api/tests/resource_metadata_challenge.rs",
-        1,
-    ),
-    (
-        "crates/epigraph-api/tests/routes/semantic_search_tests.rs",
         1,
     ),
     ("crates/epigraph-api/tests/routes/submit_packet_tests.rs", 3),

@@ -322,8 +322,9 @@ async fn seed(pool: &PgPool) -> Fx {
     let edge_w = signed_edge(pool, c_world, c_actor, stranger).await;
     let edge_prior =
         fixture::seed_edge_owned_by(pool, c_world, c_third, "public", retired_group).await;
-    // Migration 120: an edge the STRANGER wrote between two public claims is
-    // the stranger's (written on a session stamped as the stranger).
+    // An edge the STRANGER wrote from a world-owned public claim is the
+    // stranger's (migration 482 keeps migration 120's rule there), written on
+    // a session stamped as the stranger.
     let edge_writer = {
         let v = epigraph_db::visibility::Viewer::resolve(pool, stranger)
             .await
@@ -350,8 +351,8 @@ async fn seed(pool: &PgPool) -> Fx {
             "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
              VALUES ($1, 'claim', $2, 'claim', 'refutes') RETURNING id",
         )
-        .bind(c_actor)
         .bind(c_world)
+        .bind(c_actor)
         .fetch_one(&mut *conn)
         .await
         .expect("the stranger's edge");

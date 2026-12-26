@@ -159,6 +159,36 @@ impl DerivationScopeRepository {
         Ok(ids.into_iter().collect())
     }
 
+    /// Whether the edge factor of `edge_id` on `target_id`, were it stored now
+    /// with the tenancy of its target claim (what an ordinary writer's row
+    /// gets), could enter that claim's cached belief: the rule
+    /// [`Self::cache_admissible`] applies to the stored row, asked before
+    /// there is one. Read-only; for a dry run that predicts a wire.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn edge_factor_would_be_admissible<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        edge_id: Uuid,
+        target_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM claims c \
+               CROSS JOIN LATERAL (SELECT NULL::timestamptz AS retracted_at, \
+                      c.visibility, c.owner_group_id, NULL::uuid AS evidence_id, \
+                      'edge_factor'::text AS combination_method, \
+                      NULL::uuid AS perspective_id, 'edge'::text AS slot_kind, \
+                      $1::uuid AS slot_id) mf \
+              WHERE c.id = $2 AND {admissible})",
+            admissible = cache_admissible_predicate("mf", "c"),
+        );
+        Ok(sqlx::query_scalar(&sql)
+            .bind(edge_id)
+            .bind(target_id)
+            .fetch_one(executor)
+            .await?)
+    }
+
     /// The tenancy (`is public`, owner group) of each claim among `ids` that
     /// `viewer` can read; an id that is no claim, or one the viewer cannot
     /// read, is absent.
@@ -391,6 +421,70 @@ impl DerivationScopeRepository {
             3,
         );
         let mut q = sqlx::query_scalar(&sql).bind(claim_id).bind(row_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
+    /// Whether the cached belief of `claim_id` MAY HAVE BEEN WRITTEN SINCE
+    /// `since`, OR FOR ANOTHER AUDIENCE THAN THE CLAIM HAS NOW, as far as the
+    /// record shows. One of:
+    ///
+    /// * its fold time (`claims.belief_folded_at`, migration 415) is `since` or
+    ///   later, or unknown (NULL), or the interval is certain (Bel 1 or Pl 0):
+    ///   the fold time moves only with a changed value, and further input
+    ///   leaves a certain interval as it is while the mass on the empty set
+    ///   changes;
+    /// * a publicize or a share moved the claim, at any time
+    ///   (`security_events`, `details.claim_ids`: every claim the act moved,
+    ///   the revisions a share brought along included), so the value may have
+    ///   been folded for the audience of before;
+    /// * a privatization plan moved it from one group into another or back to
+    ///   where it was (`privatization_audit`), at any time.
+    ///
+    /// The fold time is the moment of the write (`clock_timestamp()`), and a
+    /// fold reads its input before it writes, so a value dated before `since`
+    /// was read before `since`. A move's record bears the time its transaction
+    /// BEGAN, and nothing stored says when it ended, so no comparison of that
+    /// time with `since` or with the fold time tells which came first: a
+    /// recorded move counts whenever it was. The answer errs towards `true`,
+    /// also for a claim that was folded again after its move.
+    ///
+    /// Not seen: a move whose record does not name its claims. The operator
+    /// commands that move claims between groups, or reverse a restriction, name
+    /// them in a manifest file only. A narrowing adds no reader and is left out.
+    ///
+    /// `true` for a claim the viewer cannot read. Maintenance connection only:
+    /// row security hides both audit tables from any other session, which
+    /// would be answered from the claim row alone.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn cache_may_be_written_since<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_id: Uuid,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, DbError> {
+        // belief-profile: allow-literal (rounding tolerance for a certain interval)
+        let sql = viewer.splice(
+            "SELECT NOT EXISTS (SELECT 1 FROM claims c \
+                 WHERE c.id = $1 \
+                   AND c.belief_folded_at < $2 \
+                   AND COALESCE(c.belief, 0) < 1 - 1e-9 \
+                   AND COALESCE(c.plausibility, 1) > 1e-9 \
+                   AND NOT EXISTS (SELECT 1 FROM security_events e \
+                         WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
+                           AND e.success \
+                           AND (e.details->'claim_ids') @> jsonb_build_array(c.id)) \
+                   AND NOT EXISTS (SELECT 1 FROM privatization_audit a \
+                         WHERE a.entity_id = c.id AND a.kind = 'claim' \
+                           AND a.action IN ('item.reassign', 'item.revert')) \
+                   /* {VISIBILITY:c} */)",
+            3,
+        );
+        let mut q = sqlx::query_scalar(&sql).bind(claim_id).bind(since);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }

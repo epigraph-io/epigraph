@@ -3405,6 +3405,14 @@ async fn stub_api(lookup: wiremock::ResponseTemplate) -> wiremock::MockServer {
         .respond_with(lookup)
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true
+        })))
+        .with_priority(10)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/agents"))
         .respond_with(
@@ -3526,6 +3534,46 @@ async fn a_misconfigured_key_file_stops_the_run_before_any_write() {
     }
 }
 
+/// The author check is what lets a run start, so a run whose check gets no
+/// usable answer writes nothing (backlog 95e46610): an error of the server, a
+/// server without the route, a refused token and a body that does not parse.
+#[tokio::test]
+async fn a_run_whose_author_check_gets_no_answer_writes_nothing() {
+    use wiremock::matchers::{method, path};
+    let orchestrator_id = Uuid::new_v4();
+    for (status, body) in [
+        (503u16, "down"),
+        (404, "no such route"),
+        (403, "no scope"),
+        (200, "{}"),
+    ] {
+        let server = stub_api(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"items": [{"id": orchestrator_id}]})),
+        )
+        .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/v1/agents/author-naming"))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let repo = ScratchRepo::new();
+        let err = run_pr_ingest(&pr_ingest_args(&repo, server.uri(), orchestrator_id))
+            .await
+            .expect_err("the run is refused");
+        assert!(err.contains("author check"), "{status}: {err}");
+        let writes = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .count();
+        assert_eq!(writes, 0, "{status}: nothing is written");
+    }
+}
+
 #[test]
 fn only_an_unavailable_server_counts_as_a_transient_key_lookup_failure() {
     use reqwest::StatusCode;
@@ -3541,4 +3589,54 @@ fn only_an_unavailable_server_counts_as_a_transient_key_lookup_failure() {
             "{s}"
         );
     }
+}
+
+// -------------------------------------------------------------------------
+// Refs lines (backlog 010b9007)
+// -------------------------------------------------------------------------
+
+#[test]
+fn a_refs_line_names_claims_by_uuid_or_by_its_first_eight_digits() {
+    let ids = |line: &str| refs_claim_ids(&[line.to_string()]);
+    assert_eq!(ids("Refs: 0a1b2c3d"), ["0a1b2c3d"]);
+    assert_eq!(ids("refs: backlog 0A1B2C3D."), ["0a1b2c3d"]);
+    assert_eq!(ids(&format!("Refs: {U1}, {U2}")), [U1, U2]);
+    assert_eq!(
+        ids("Refs: 0a1b2c3d 1a1b2c3d; `2a1b2c3d` and 0A1B2C3D"),
+        ["0a1b2c3d", "1a1b2c3d", "2a1b2c3d"]
+    );
+    // The other references the protocol allows, and near misses, name no claim.
+    for none in [
+        "Refs: #12",
+        "Refs: PR 1534, owner/repo#12, deadbeef/repo#12",
+        "Refs: ruling R-25",
+        "Refs: 0a1b2c3",
+        "Refs: 0a1b2c3d4",
+        "Refs: 0a1b2c3d-1111",
+        "Refs: 0a1b2c3g",
+        "Co-Authored-By: 0a1b2c3d <a@example.com>",
+    ] {
+        assert!(ids(none).is_empty(), "{none}");
+    }
+}
+
+#[test]
+fn a_refs_line_is_read_wherever_the_commit_lint_accepts_it() {
+    let refs = |message: &str| refs_claim_ids(&commit_trailers(message));
+    let body = "fix(x): y\n\n**Verification:**\n- ran it\n\n";
+    for tail in [
+        "Refs: 0a1b2c3d\nCo-Authored-By: T <t@example.com>",
+        "Refs: 0a1b2c3d\n\nCo-Authored-By: T <t@example.com>",
+        "Unverified: the rest\nRefs: 0a1b2c3d\n\nCo-Authored-By: T <t@example.com>",
+        "Refs: 0a1b2c3d",
+    ] {
+        assert_eq!(refs(&format!("{body}{tail}")), ["0a1b2c3d"], "{tail}");
+    }
+    // Prose that only mentions one is not a `Refs:` line.
+    assert!(refs(&format!("{body}see Refs: 0a1b2c3d\n\nT-By: x")).is_empty());
+    // Reading them leaves the block itself as it was.
+    assert_eq!(
+        commit_trailers("fix(x): y\n\nRefs: 0a1b2c3d\n\nA-B: c\nD-E: f"),
+        ["A-B: c", "D-E: f", "Refs: 0a1b2c3d"]
+    );
 }

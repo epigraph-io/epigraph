@@ -40,8 +40,9 @@ async fn pipeline_dry_run_with_isolated_components(pool: PgPool) {
         zeros[0] = mag.to_string();
         let pgvec = format!("[{}]", zeros.join(","));
         sqlx::query(
-            "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, properties, embedding) \
-             VALUES ($1, $2, $3, $4, 0.5, jsonb_build_object('level', 3), $5::vector)",
+            "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, properties, embedding, visibility, owner_group_id) \
+             VALUES ($1, $2, $3, $4, 0.5, jsonb_build_object('level', 3), $5::vector, 'public', \
+             (SELECT id FROM groups WHERE kind = 'world' LIMIT 1))",
         )
         .bind(id)
         .bind(format!("a-{id}"))

@@ -1106,20 +1106,16 @@ async fn the_seal_skips_evidence_another_group_holds_on_the_claim(pool: PgPool) 
         .expect("hold the row in the other group");
 
     let mut conn = pool.acquire().await.expect("acquire");
-    let shape = PrivatizationRepository::seal_tcb_shape_conn(&mut conn, &[claim])
+    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim])
         .await
         .expect("tcb shape");
     drop(conn);
     assert_eq!(shape.len(), 1);
     assert!(
-        !shape[0].evidence_ids.contains(&held),
+        !shape[0].evidence.iter().any(|e| e.id == held),
         "the commit's TCB must not require another group's evidence"
     );
-    assert_eq!(
-        shape[0].evidence_ids.len(),
-        1,
-        "the owner's own row is in it"
-    );
+    assert_eq!(shape[0].evidence.len(), 1, "the owner's own row is in it");
 
     // `seal_payload` reads every evidence row of the claim, the held one too.
     let payload = seal_payload(&pool, claim).await;
@@ -1374,11 +1370,10 @@ async fn seed_sibling_group(pool: &PgPool, world: &World) -> Uuid {
 /// The predicate FILTERS: the foreign-bound row is not in the returned set, and
 /// its content, version and ciphertext are left exactly as they were. That is a
 /// property of this statement, and it is the property the assertions below
-/// measure. It is not the same statement as an end-to-end refusal — what a
-/// route built on top of this reports to its caller is the route's own
-/// question, and it is tracked separately under `D-PR21-unseal-commit-shape`
-/// (owner: privatization route layer; analysis held outside this repository).
-/// This test is deliberately not evidence about that.
+/// measure. It is not the same statement as an end-to-end refusal: the route
+/// answers such a claim with a `409`, which
+/// `privatization_seal.rs::an_unseal_commit_counts_only_claims_with_no_ciphertext_as_done`
+/// (`epigraph-api`) asserts. This test is deliberately not evidence about that.
 ///
 /// # Both directions, over one row
 ///
@@ -1531,18 +1526,18 @@ async fn the_tcb_shape_is_read_from_the_database_not_from_the_manifest(pool: PgP
         .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::PrivatizationSelection)
         .await
         .expect("maintenance connection");
-    let shape = PrivatizationRepository::seal_tcb_shape_conn(&mut conn, &[claim])
+    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim])
         .await
         .expect("tcb shape");
     assert_eq!(shape.len(), 1);
     assert_eq!(
-        shape[0].version_ids.len(),
+        shape[0].versions.len(),
         2,
         "the shape must see the row inserted after the manifest was served"
     );
     let covered: std::collections::BTreeSet<Uuid> = payload.versions.iter().map(|v| v.id).collect();
     assert!(
-        shape[0].version_ids.iter().any(|id| !covered.contains(id)),
+        shape[0].versions.iter().any(|v| !covered.contains(&v.id)),
         "an uncovered TCB member must be visible to the commit's completeness check"
     );
 }
@@ -3460,4 +3455,222 @@ async fn the_one_off_pass_finds_and_deletes_centroids_left_by_an_earlier_seal(po
             .expect("the delete");
     assert_eq!(deleted, vec![(CLUSTER_RUN, 0)]);
     assert_eq!(clusters_with_a_centroid(&pool).await, vec![1]);
+}
+
+// =========================================================================
+// The claim map: stored cluster labels and membership rows (backlog 06cdffaa)
+// =========================================================================
+
+/// Store `label` for cluster `cluster` of clustering run `run`, written
+/// `minutes_ago` from `members` claims. A script writes a run's (or a split's)
+/// labels in one transaction, so labels written together share a time.
+async fn store_cluster_label(
+    pool: &PgPool,
+    (run, cluster): (Uuid, i32),
+    label: &str,
+    members: i32,
+    minutes_ago: i32,
+) {
+    sqlx::query(
+        "INSERT INTO cluster_labels (cluster_run_id, cluster_id, label, sample_count, created_at) \
+         VALUES ($1, $2, $3, $4, timestamptz '2026-01-01' - make_interval(mins => $5))",
+    )
+    .bind(run)
+    .bind(cluster)
+    .bind(label)
+    .bind(members)
+    .bind(minutes_ago)
+    .execute(pool)
+    .await
+    .expect("store the cluster label");
+}
+
+/// The labels of clustering run `run`, by cluster id.
+async fn cluster_labels(pool: &PgPool, run: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT label FROM cluster_labels WHERE cluster_run_id = $1 ORDER BY cluster_id",
+    )
+    .bind(run)
+    .fetch_all(pool)
+    .await
+    .expect("read the labels")
+}
+
+/// One graph run holding `claims` in one cluster and one neighbourhood.
+async fn place_on_map(pool: &PgPool, claims: &[Uuid]) {
+    let (run, cluster, hood) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO graph_cluster_runs (run_id, cluster_count) VALUES ($1, 1)")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("seed the run");
+    sqlx::query("INSERT INTO graph_clusters (id, run_id, label, size) VALUES ($1, $2, 'all', 2)")
+        .bind(cluster)
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("seed the graph cluster");
+    sqlx::query(
+        "WITH t AS (INSERT INTO claim_themes (label) VALUES ('map theme') RETURNING id) \
+         INSERT INTO graph_neighborhoods (id, run_id, theme_id, label, size) \
+         SELECT $1, $2, t.id, 'all', 2 FROM t",
+    )
+    .bind(hood)
+    .bind(run)
+    .execute(pool)
+    .await
+    .expect("seed the neighbourhood");
+    for (table, column, to) in [
+        ("claim_cluster_membership", "cluster_id", cluster),
+        ("claim_neighborhood_membership", "neighborhood_id", hood),
+    ] {
+        sqlx::query(&format!(
+            "INSERT INTO {table} (claim_id, run_id, {column}) \
+             SELECT c, $2, $3 FROM unnest($1::uuid[]) c"
+        ))
+        .bind(claims)
+        .bind(run)
+        .bind(to)
+        .execute(pool)
+        .await
+        .unwrap_or_else(|e| panic!("seed {table}: {e}"));
+    }
+}
+
+/// `claim`'s row counts in the graph map's two membership tables.
+async fn map_rows(pool: &PgPool, claim: Uuid) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM claim_cluster_membership WHERE claim_id = $1), \
+                (SELECT count(*) FROM claim_neighborhood_membership WHERE claim_id = $1)",
+    )
+    .bind(claim)
+    .fetch_one(pool)
+    .await
+    .expect("count the map rows")
+}
+
+/// A seal replaces the stored label of every cluster the sealed claim belongs
+/// to (alone or beside an unsealed member) and of another cluster whose label
+/// quotes it; a label written with them whose members are all readable stays.
+///
+/// Verified to fail: without the seal's label step the first two survive; with
+/// `HAS_SEALED_MEMBER` requiring every member sealed, the mixed cluster's
+/// label survives; without `QUOTES_CLAIM`, the two quoting labels survive;
+/// matching the excerpt without its separators replaces the last one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_replaces_the_stored_labels_of_its_claims_clusters(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    // Longer than the 100 characters a label takes of a claim, and holding the
+    // label's own separator.
+    let text = format!("the alpha result; {}", "measured twice ".repeat(12));
+    let alone = seed_sealable_claim(&pool, &world, &text).await;
+    let beside = seed_sealable_claim(&pool, &world, "the beta result").await;
+    place_in_cluster(&pool, alone, 0).await;
+    place_in_cluster(&pool, beside, 1).await;
+    for (content, cluster) in [("c1", 1), ("c2", 2), ("c3", 3), ("c4", 4)] {
+        let readable = seed_sealable_claim(&pool, &world, content).await;
+        place_in_cluster(&pool, readable, cluster).await;
+    }
+    let excerpt: String = text.chars().take(100).collect();
+    for (cluster, label, members) in [
+        (0, excerpt.clone(), 1),
+        (1, "beta and gamma results".into(), 2),
+        (
+            2,
+            format!("the gamma result; {excerpt}; the delta result"),
+            1,
+        ),
+        (3, "DS: the beta result; the delta result".into(), 1),
+        // Shares words with a sealed claim, quotes none.
+        (4, "the beta result of another study".into(), 1),
+    ] {
+        store_cluster_label(&pool, (CLUSTER_RUN, cluster), &label, members, 0).await;
+    }
+
+    let items = [
+        seal_payload(&pool, alone).await,
+        seal_payload(&pool, beside).await,
+    ];
+    assert_eq!(commit_seal(&pool, &world, &items).await.len(), 2);
+
+    assert_eq!(
+        cluster_labels(&pool, CLUSTER_RUN).await,
+        [
+            "cluster-0",
+            "cluster-1",
+            "cluster-2",
+            "cluster-3",
+            "the beta result of another study"
+        ],
+    );
+}
+
+/// A seal also replaces the labels whose source members `claim_clusters` no
+/// longer tells: those of a superseded run, of a cluster split since its label
+/// was written (whatever it still holds), and of a cluster with fewer members
+/// than its label records. A label of the newest write whose members are all
+/// there and readable stays.
+///
+/// Verified to fail: without `UNTRACED` all three survive; without its "no
+/// newer label" half, the split parent's survives; without its member count,
+/// the short cluster's survives.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_replaces_the_labels_whose_source_members_cannot_be_told(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let sealed = seed_sealable_claim(&pool, &world, "moved by the split").await;
+    // Cluster 0 was split: `sealed` went to 10, one member stayed.
+    place_in_cluster(&pool, sealed, 10).await;
+    for (content, cluster) in [("stayed", 0), ("s1", 11), ("s2", 12), ("s3", 12)] {
+        let readable = seed_sealable_claim(&pool, &world, content).await;
+        place_in_cluster(&pool, readable, cluster).await;
+    }
+    // Names, as the LLM or the operator writes them: they quote no claim.
+    let superseded = Uuid::new_v4();
+    store_cluster_label(&pool, (superseded, 0), "Superseded Name", 1, 50).await;
+    // The assign phase refreshes `sample_count`, so the count alone looks whole.
+    store_cluster_label(&pool, (CLUSTER_RUN, 0), "Parent Name", 1, 40).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 10), "First Child", 1, 0).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 11), "Short Child", 2, 0).await;
+    store_cluster_label(&pool, (CLUSTER_RUN, 12), "Readable Child", 2, 0).await;
+
+    let items = [seal_payload(&pool, sealed).await];
+    assert_eq!(commit_seal(&pool, &world, &items).await, vec![sealed]);
+
+    assert_eq!(cluster_labels(&pool, superseded).await, ["cluster-0"]);
+    assert_eq!(
+        cluster_labels(&pool, CLUSTER_RUN).await,
+        ["cluster-0", "cluster-10", "cluster-11", "Readable Child"],
+    );
+}
+
+/// A seal deletes the sealed claim's graph cluster and neighbourhood rows of
+/// EVERY run, and no other claim's, and the name of each of its neighbourhoods
+/// becomes the placeholder; another neighbourhood keeps its name.
+///
+/// Verified to fail: without the seal's graph step both runs' rows stay;
+/// without its label statement the names stay.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_takes_its_claims_off_the_graph_map(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let sealed = seed_sealable_claim(&pool, &world, "leaves the map").await;
+    let kept = seed_sealable_claim(&pool, &world, "stays on the map").await;
+    place_on_map(&pool, &[sealed, kept]).await;
+    place_on_map(&pool, &[sealed, kept]).await;
+    place_on_map(&pool, &[kept]).await;
+    assert_eq!(map_rows(&pool, sealed).await, (2, 2), "CALIBRATION");
+
+    let items = [seal_payload(&pool, sealed).await];
+    assert_eq!(commit_seal(&pool, &world, &items).await, vec![sealed]);
+
+    assert_eq!(map_rows(&pool, sealed).await, (0, 0));
+    assert_eq!(map_rows(&pool, kept).await, (3, 3));
+    let named: Vec<(bool, i64)> = sqlx::query_as(
+        "SELECT h.label = 'all', count(*) FROM graph_neighborhoods h \
+          WHERE h.label = 'all' OR h.label = 'neighborhood-' || left(h.id::text, 8) \
+          GROUP BY 1 ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the neighbourhood labels");
+    assert_eq!(named, [(false, 2), (true, 1)]);
 }

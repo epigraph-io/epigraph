@@ -120,7 +120,7 @@ use crate::state::{AppState, SealedWebhookSecret, WebhookSubscription};
 // =============================================================================
 
 /// Request body for registering a new webhook subscription
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct WebhookRegistration {
     /// Target URL for webhook delivery
     pub url: String,
@@ -128,6 +128,16 @@ pub struct WebhookRegistration {
     pub event_types: Vec<String>,
     /// HMAC-SHA256 secret for payload signing (minimum 32 characters)
     pub secret: String,
+}
+
+impl std::fmt::Debug for WebhookRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookRegistration")
+            .field("url", &self.url)
+            .field("event_types", &self.event_types)
+            .field("secret", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 // =============================================================================
@@ -2326,6 +2336,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(key.key_id(), "k1");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_secret_of_a_registration() {
+        let shown = format!(
+            "{:?}",
+            WebhookRegistration {
+                url: "https://hook.example/in".into(),
+                event_types: vec![],
+                secret: "marker-value".into()
+            }
+        );
+        assert!(shown.contains("https://hook.example/in"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
     }
 
     #[test]

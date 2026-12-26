@@ -1466,6 +1466,111 @@ async fn logout_survives_a_failed_revocation() {
     assert_eq!(res.header_all("set-cookie").len(), 2);
 }
 
+/// Upstream takes far longer over each revocation than a sign-out waits: the
+/// browser is signed out all the same, and every token is still revoked.
+#[tokio::test]
+async fn logout_does_not_wait_for_a_slow_revocation() {
+    let app = spawn_with(&[(ENV_UPSTREAM_TIMEOUT_MS, "30000")], Router::new()).await;
+    let slow = ResponseTemplate::new(200).set_delay(StdDuration::from_millis(3000));
+    mount_revoke(&app, slow).await;
+    let hour = Utc::now() + Duration::hours(1);
+    let sid = app.state.sessions.create("a1".into(), "r1".into(), hour);
+
+    let started = std::time::Instant::now();
+    let res = post_logout(&app, Some(&sid), Some(ORIGIN)).await;
+    let took = started.elapsed();
+    assert!(took < StdDuration::from_millis(4500), "took {took:?}");
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert!(app.state.sessions.get(&sid).is_none(), "signed out");
+    assert_eq!(res.header_all("set-cookie").len(), 2, "cookies cleared");
+
+    assert_eq!(
+        revoked_until(&app, 2).await,
+        pairs(&[("r1", "refresh_token"), ("a1", "access_token")]),
+        "the revocation goes on"
+    );
+}
+
+/// A sign-out does not wait for a refresh in flight either. The pair that
+/// refresh returns is the one revoked.
+#[tokio::test]
+async fn logout_does_not_wait_for_a_refresh_in_flight() {
+    let app = spawn_with(
+        &[
+            (ENV_CLIENT_ID, CLIENT_ID),
+            (ENV_UPSTREAM_TIMEOUT_MS, "30000"),
+        ],
+        Router::new().route("/bff/probe", get(probe)),
+    )
+    .await;
+    let past = Utc::now() - Duration::seconds(5);
+    let sid = app.state.sessions.create("a1".into(), "r1".into(), past);
+    mount_single_use_refresh(&app, StdDuration::from_secs(5)).await;
+    mount_revoke(&app, ResponseTemplate::new(200)).await;
+    abandon_request_mid_refresh(&app, &sid).await;
+
+    let res = post_logout(&app, Some(&sid), Some(ORIGIN)).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert_eq!(res.header_all("set-cookie").len(), 2, "cookies cleared");
+    assert!(app.state.sessions.get(&sid).is_none(), "signed out");
+    assert!(revoked(&app).await.is_empty(), "the refresh is not over");
+
+    // Waits for the revocation under way, which waits for the refresh.
+    settle_sessions(&app.state).await;
+    assert_eq!(
+        revoked(&app).await,
+        pairs(&[("r2", "refresh_token"), ("a2", "access_token")])
+    );
+    assert_eq!(token_calls(&app).await, 1, "r1 is presented once");
+}
+
+/// The process is told to stop while a sign-out's revocation is under way: it
+/// revokes both tokens before it is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_a_slow_revocation_still_revokes_both_tokens() {
+    let app = spawn_with(&[(ENV_UPSTREAM_TIMEOUT_MS, "30000")], Router::new()).await;
+    let slow = ResponseTemplate::new(200).set_delay(StdDuration::from_secs(3));
+    mount_revoke(&app, slow).await;
+    let hour = Utc::now() + Duration::hours(1);
+    let sid = app.state.sessions.create("a1".into(), "r1".into(), hour);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    // Its own runtime, dropped when `serve` returns, as the process's is.
+    let state = app.state.clone();
+    let server = std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serving = tokio::spawn(explorer_app::serve(listener, state, async move {
+                let _ = stopped.await;
+            }));
+            let logout = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap()
+                .post(format!("http://{addr}/explorer/auth/logout"))
+                .header("origin", ORIGIN)
+                .header("cookie", TestApp::cookie(&sid));
+            let res = logout.send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            serving.await.unwrap().unwrap();
+        });
+    });
+    assert_eq!(
+        revoked_until(&app, 1).await.len(),
+        1,
+        "the first is under way"
+    );
+    stop.send(()).unwrap();
+    tokio::task::spawn_blocking(move || server.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        revoked(&app).await,
+        pairs(&[("r1", "refresh_token"), ("a1", "access_token")])
+    );
+}
+
 /// The bodies `/oauth/revoke` received, as `(token, hint)`, in order.
 async fn revoked(app: &TestApp) -> Vec<(String, String)> {
     let requests = app.upstream.received_requests().await.unwrap();
@@ -1791,6 +1896,59 @@ async fn a_redeemed_sign_in_ends_the_session_it_replaces() {
     }
     settle_sessions(&app.state).await;
     assert_eq!(revoked(&app).await, expected, "nothing else is revoked");
+}
+
+/// A popup session ends, with its tokens revoked, unless a request presents its
+/// cookie: its code was never redeemed, or the browser did not keep the cookie.
+/// Any page keeps it, one that is not found included.
+#[tokio::test]
+async fn a_popup_session_ends_unless_a_request_presents_its_cookie() {
+    let cases = [
+        (false, None),
+        (true, None),
+        (true, Some("/explorer/bff/probe")),
+        (true, Some("/explorer/no-such-page")),
+    ];
+    for (redeemed, page) in cases {
+        let app = app().await;
+        mount_revoke(&app, ResponseTemplate::new(200)).await;
+        any_token_call()
+            .respond_with(ResponseTemplate::new(200).set_body_json(token_json("a1", "r1")))
+            .mount(&app.upstream)
+            .await;
+        let started = start_login(&app, "?mode=popup").await;
+        let res = finish_login(&app, &started, "&code=c").await;
+        let code = attr(&res.body, "data-handoff").unwrap().to_string();
+        let redeem = || async {
+            let body = format!("code={code}");
+            let h = [("origin", ORIGIN)];
+            send_with(&app, Method::POST, "/explorer/auth/redeem", &h, &body).await
+        };
+        if redeemed {
+            let res = redeem().await;
+            assert_eq!(res.status, StatusCode::NO_CONTENT);
+            let (sid, _) = set_cookie(&res, "epx_session").unwrap();
+            if let Some(page) = page {
+                app.get_as(page, &SessionId::parse(&sid).unwrap()).await;
+            }
+        }
+
+        let ended = app.state.sessions.end_awaiting_cookie(StdDuration::ZERO);
+        settle_sessions(&app.state).await;
+        let case = format!("redeemed: {redeemed}, page: {page:?}");
+        if page.is_some() {
+            assert_eq!((ended, app.state.sessions.len()), (0, 1), "{case}");
+            assert_eq!(revoked(&app).await, pairs(&[]), "{case}");
+        } else {
+            assert_eq!((ended, app.state.sessions.len()), (1, 0), "{case}");
+            assert_eq!(
+                revoked(&app).await,
+                pairs(&[("r1", "refresh_token"), ("a1", "access_token")]),
+                "{case}"
+            );
+            assert_eq!(redeem().await.status, StatusCode::BAD_REQUEST, "{case}");
+        }
+    }
 }
 
 // ---- housekeeping -----------------------------------------------------------------

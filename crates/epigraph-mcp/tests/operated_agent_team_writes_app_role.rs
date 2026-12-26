@@ -40,11 +40,12 @@
 //!   again after it is one piece of evidence: the second attach is refused and
 //!   moves nothing;
 //! * on a public `T` claim, with 370's scopes armed, each half follows its own
-//!   class: `edge_write` alone gives `T` the link's factor and leaves the
-//!   evidence `A`'s own, `evidence_write` alone the reverse;
+//!   class: `edge_write` alone gives `T` the link and its factor and leaves the
+//!   evidence `A`'s own; `evidence_write` alone gives `T` the evidence, and the
+//!   link, which is `T`'s (migration 482), is refused;
 //! * `A`'s BBA on a `T` claim, private or public, is `T`'s: `retract_bba` by `A`
-//!   is refused by name and `H` retracts it; `A`'s deleted edge between two
-//!   public `T` claims leaves its factor to the maintenance replay;
+//!   is refused by name and `H` retracts it; `A`'s link between two public `T`
+//!   claims is `T`'s too: `A` is refused its delete by name;
 //! * `submit_ds_evidence` at `A`'s own key once `H` only reads `T` is refused
 //!   `not_writer`, nothing written, on a private and a public claim;
 //! * `share_claims_with_team` and `publicize_claims` by `A` stay refused
@@ -573,17 +574,17 @@ async fn decompositions(pool: &PgPool, source: Uuid, target: Uuid) -> i64 {
 
 /// While 370's scopes are armed, the root-attach guard (migration 407)
 /// credits the operator's team membership only where the agent declared
-/// `edge_write` in the TARGET's team. Between two PUBLIC claims the edge is
-/// owned by the writer's own group (120), so 370's edges door charges that
-/// group, not the team: the guard is the only check that asks about the
-/// team. Disarmed, the arm is the policy's, with no scope asked.
+/// `edge_write` in the TARGET's team. From a world-owned public claim the
+/// edge is owned by the writer's own group (120, 482), so 370's edges door
+/// charges that group, not the team: the guard is the only check that asks about
+/// the team. Disarmed, the arm is the policy's, with no scope asked.
 #[sqlx::test(migrations = "../../migrations")]
 async fn armed_scopes_narrow_the_root_attach_guards_inherited_arm_to_edge_write_in_the_target_team(
     pool: PgPool,
 ) {
     let w = world(&pool).await;
     let v = viewer(&pool, w.agent).await;
-    let source = public_team_claim(&pool, w.human, w.team, "source").await;
+    let source = public_team_claim(&pool, w.human, Uuid::nil(), "source").await;
     let first_root = public_team_claim(&pool, w.human, w.team, "root-disarmed").await;
     let root = public_team_claim(&pool, w.human, w.team, "root-armed").await;
 
@@ -601,7 +602,7 @@ async fn armed_scopes_narrow_the_root_attach_guards_inherited_arm_to_edge_write_
     .expect("the disarmed edge");
     assert_ne!(
         writer_group, w.team,
-        "PREMISE: an edge between two public claims is the writer's, not the team's"
+        "PREMISE: an edge from a world-owned claim is the writer's, not the team's"
     );
 
     // Armed, with `edge_write` only where 370's door charges this edge (the
@@ -1109,6 +1110,12 @@ async fn a_body_attached_before_469_is_not_counted_again_after_it(pool: PgPool) 
         ..evidence_params(claim, &[])
     };
 
+    pool.execute(repo_text("docs/runbooks/484-undo.sql").as_str())
+        .await
+        .expect("484 re-states 479's body, so its undo runs first");
+    pool.execute(repo_text("docs/runbooks/479-undo.sql").as_str())
+        .await
+        .expect("479 re-states 469's body, so its undo runs next");
     pool.execute(repo_text("docs/runbooks/469-undo.sql").as_str())
         .await
         .expect("the database before 469");
@@ -1165,9 +1172,15 @@ async fn give_belief(pool: &PgPool, source: Uuid) {
     .expect("give the source a belief");
 }
 
-/// `A` links two fresh public team claims; answers `(edge, target)`.
-async fn link_public(pool: &PgPool, w: &World, v: &Viewer) -> (Uuid, Uuid) {
-    let source = public_team_claim(pool, w.human, w.team, "link-source").await;
+/// `A` links a public claim of `source_group` to a public claim of `T`: the
+/// edge and its target.
+async fn link_public(
+    pool: &PgPool,
+    w: &World,
+    v: &Viewer,
+    source_group: Uuid,
+) -> Result<(Uuid, Uuid), rmcp::ErrorData> {
+    let source = public_team_claim(pool, w.human, source_group, "link-source").await;
     let target = public_team_claim(pool, w.human, w.team, "link-target").await;
     give_belief(pool, source).await;
     link_epistemic(
@@ -1181,15 +1194,14 @@ async fn link_public(pool: &PgPool, w: &World, v: &Viewer) -> (Uuid, Uuid) {
         },
         None,
     )
-    .await
-    .expect("link two public team claims");
+    .await?;
     let edge = sqlx::query_scalar("SELECT id FROM edges WHERE source_id = $1 AND target_id = $2")
         .bind(source)
         .bind(target)
         .fetch_one(pool)
         .await
         .expect("the edge");
-    (edge, target)
+    Ok((edge, target))
 }
 
 /// `(owner, writer_owned)` of the factor BBAs keyed on `edge`.
@@ -1255,14 +1267,20 @@ async fn armed_scopes_split_a_public_team_claims_halves_by_class(pool: PgPool) {
             );
         }
 
-        let (edge, _) = link_public(&pool, &w, &v).await;
-        let factors = factors_of(&pool, edge).await;
-        assert_eq!(factors.len(), 1, "{class}: the edge's factor");
-        assert_eq!(
-            factors[0] == (w.team, false),
-            !evidence_is_teams,
-            "{class}: the factor follows edge_write: {factors:?}"
-        );
+        let linked = link_public(&pool, &w, &v, w.team).await;
+        if evidence_is_teams {
+            // The link itself is the team's (482), so 370's edges door asks for
+            // edge_write there.
+            let e = linked.expect_err("no edge_write in the team");
+            assert!(e.message.contains("AGS01"), "{class}: {e:?}");
+        } else {
+            let (edge, _) = linked.expect("edge_write in the team links");
+            assert_eq!(
+                factors_of(&pool, edge).await,
+                vec![(w.team, false)],
+                "{class}: the factor follows edge_write"
+            );
+        }
     }
 }
 
@@ -1332,14 +1350,65 @@ async fn the_agents_bba_on_a_team_claim_is_retracted_by_a_team_writer(pool: PgPo
     }
 }
 
-/// `A` withdraws its own edge between two public team claims. The edge is
-/// `A`'s and goes at once; its factor is the team's, handed to the maintenance
+/// Between two public `T` claims `A`'s link is `T`'s (migration 482), as it is
+/// between two private ones: `A` is admitted to write it (392's INSERT arm) and
+/// refused its delete by name; a writer of `T` deletes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_agents_link_between_public_team_claims_is_the_teams(pool: PgPool) {
+    let w = world(&pool).await;
+    let v = viewer(&pool, w.agent).await;
+    let (edge, _) = link_public(&pool, &w, &v, w.team)
+        .await
+        .expect("the agent links from its operator's team's public claim");
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(&pool)
+        .await
+        .expect("the edge");
+    assert_eq!(owner, w.team);
+    let e = do_delete_edge(
+        &w.server,
+        &v,
+        DeleteEdgeParams {
+            edge_id: edge.to_string(),
+        },
+        None,
+    )
+    .await
+    .expect_err("the link is the team's, and the agent does not write the team");
+    assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{e:?}");
+    assert_eq!(
+        factors_of(&pool, edge).await,
+        vec![(w.team, false)],
+        "nothing was written"
+    );
+
+    let url = fixture::database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let hv = viewer(&pool, w.human).await;
+    let mut tx = scoped.begin_as(&hv).await.expect("begin as the operator");
+    let gone = sqlx::query("DELETE FROM edges WHERE id = $1")
+        .bind(edge)
+        .execute(&mut *tx)
+        .await
+        .expect("a team writer deletes it");
+    assert_eq!(gone.rows_affected(), 1);
+    tx.rollback().await.expect("rollback");
+}
+
+/// `A` withdraws its own edge from a world-owned claim to a public team claim.
+/// The edge is `A`'s and goes at once; its factor is the team's, handed to the maintenance
 /// replay by the deferral recorded in the same act, which removes it.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_deleted_edges_team_factor_is_removed_by_the_maintenance_replay(pool: PgPool) {
     let w = world(&pool).await;
     let v = viewer(&pool, w.agent).await;
-    let (edge, target) = link_public(&pool, &w, &v).await;
+    let (edge, target) = link_public(&pool, &w, &v, Uuid::nil())
+        .await
+        .expect("link from a world-owned claim");
     assert_eq!(
         factors_of(&pool, edge).await,
         vec![(w.team, false)],

@@ -104,12 +104,13 @@ async fn job_state(pool: &PgPool, id: Uuid) -> (String, Option<String>) {
         .expect("the job row")
 }
 
-/// Every one of the FIVE handlers the drain registers, run on the maintenance
+/// Every one of the SIX handlers the drain registers, run on the maintenance
 /// login: a graph clustering run (its retention sweep DELETEs from the four
 /// clustering tables), a privatization apply and then its revert (the real lifecycle: world, plan,
-/// dispatch), a privatization reseal check (clears the group's flag), and an
+/// dispatch), a privatization reseal check (clears the group's flag), an
 /// `embedding_generation` job (the owning provider's handler, with a mock
-/// embedder, writes the claim's vector). Any grant 119 missed fails its job
+/// embedder, writes the claim's vector) and an `evidence_embedding_generation`
+/// job (the same for an evidence row). Any grant 119 missed fails its job
 /// with `permission denied`, and the report says so. A final run then does
 /// nothing and exits 0.
 #[sqlx::test(migrations = "../../migrations")]
@@ -156,6 +157,31 @@ async fn the_drain_runs_every_job_type_on_the_maintenance_login(pool: PgPool) {
         },
     )
     .await;
+    // `evidence_embedding_generation`: a figure with no vector.
+    sqlx::query(
+        "INSERT INTO papers (doi, title, licence, visibility, owner_group_id) \
+         VALUES ('10.0000/open', 'Open', 'CC-BY-4.0', 'public', \
+                 '00000000-0000-0000-0000-000000000000')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed a paper whose figures may be kept");
+    let evidence: Uuid = sqlx::query_scalar(
+        "INSERT INTO evidence (content_hash, evidence_type, claim_id, properties) \
+         VALUES (decode(repeat('ab', 32), 'hex'), 'figure', $1, \
+                 '{\"doi\": \"10.0000/open\", \"caption\": \"drain embed me too\"}') RETURNING id",
+    )
+    .bind(unembedded)
+    .fetch_one(&pool)
+    .await
+    .expect("seed a figure");
+    let embed_evidence = enqueue(
+        &pool,
+        EpiGraphJob::EvidenceEmbeddingGeneration {
+            evidence_id: evidence,
+        },
+    )
+    .await;
     // `privatization_reseal`: a group flagged for re-seal with no stale epoch
     // seal, so the check clears the flag (an UPDATE of `groups`).
     sqlx::query("UPDATE groups SET reseal_required_at = now() WHERE id = $1")
@@ -191,6 +217,7 @@ async fn the_drain_runs_every_job_type_on_the_maintenance_login(pool: PgPool) {
         ("cluster_graph", cluster),
         ("privatization_apply", apply),
         ("embedding_generation", embed),
+        ("evidence_embedding_generation", embed_evidence),
         ("privatization_reseal", reseal),
     ] {
         assert_eq!(
@@ -226,6 +253,13 @@ async fn the_drain_runs_every_job_type_on_the_maintenance_login(pool: PgPool) {
             .await
             .expect("the claim");
     assert!(has_vector, "the embedding job ran but wrote no vector");
+    let evidence_has_vector: bool =
+        sqlx::query_scalar("SELECT embedding IS NOT NULL FROM evidence WHERE id = $1")
+            .bind(evidence)
+            .fetch_one(&pool)
+            .await
+            .expect("the evidence");
+    assert!(evidence_has_vector, "the evidence job wrote no vector");
     let still_flagged: bool =
         sqlx::query_scalar("SELECT reseal_required_at IS NOT NULL FROM groups WHERE id = $1")
             .bind(world.target_group)
@@ -234,7 +268,7 @@ async fn the_drain_runs_every_job_type_on_the_maintenance_login(pool: PgPool) {
             .expect("the group");
     assert!(!still_flagged, "the reseal check did not clear the flag");
 
-    // The fifth handler: revert the applied plan.
+    // The sixth handler: revert the applied plan.
     let revert_correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
     let revert = {
         let job = fx::revert_job(plan, world.actor, &revert_correlation);
@@ -710,19 +744,21 @@ async fn an_unregistered_job_type_at_the_head_of_the_queue_does_not_wedge_the_dr
 
     let scoped = maintenance_scoped(&pool).await;
     let (mock_runner, queue) = runner_on(&scoped, EmbeddingProviderKind::Mock);
-    assert!(
-        !mock_runner
-            .registered_job_types()
-            .contains(&"embedding_generation".to_string()),
-        "a mock provider was allowed to write claims.embedding"
-    );
+    let (jina_runner, _) = runner_on(&scoped, EmbeddingProviderKind::Jina);
     let (owning_runner, _) = runner_on(&scoped, EmbeddingProviderKind::OpenAi);
-    assert!(
-        owning_runner
-            .registered_job_types()
-            .contains(&"embedding_generation".to_string()),
-        "the owning provider's embedding handler is not registered"
-    );
+    for job_type in ["embedding_generation", "evidence_embedding_generation"] {
+        let job_type = job_type.to_string();
+        for other in [&mock_runner, &jina_runner] {
+            assert!(
+                !other.registered_job_types().contains(&job_type),
+                "a provider of another space was allowed to run {job_type}"
+            );
+        }
+        assert!(
+            owning_runner.registered_job_types().contains(&job_type),
+            "the owning provider's {job_type} handler is not registered"
+        );
+    }
 
     let report = jobs_drain::drain(&mock_runner, &queue, Duration::from_secs(600))
         .await

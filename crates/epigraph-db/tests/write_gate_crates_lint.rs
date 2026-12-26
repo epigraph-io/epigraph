@@ -1,9 +1,9 @@
-//! **The scoped-write register for three crates outside the repo layer.**
+//! **The scoped-write register for the crates outside the repo layer.**
 //!
 //! `write_gate_lint.rs` reads `src/repos/` and `viewer_route_table_lint.rs`
 //! reads the API's routes. This file reads the crates that issue SQL of their
 //! own against tenancy-scoped tables: the ingest executor, the embeddings
-//! crate and the command-line tools (backlog 47576915).
+//! crate, the engine and the command-line tools (backlog 47576915).
 //!
 //! [`SCOPED_WRITES`] is the exact set of their scoped writes, keyed on crate,
 //! file and function, each row listing every statement in that function and
@@ -42,6 +42,7 @@ use std::collections::BTreeMap;
 const CRATES: &[&str] = &[
     "epigraph-cli",
     "epigraph-embeddings",
+    "epigraph-engine",
     "epigraph-ingest-executor",
 ];
 
@@ -255,7 +256,7 @@ const SCOPED_WRITES: &[Row] = &[
     row(
         "epigraph-cli",
         "matching_client.rs",
-        "verify_reporting",
+        "read_candidates",
         &["INSERT {table}"],
         "fills a temporary table of the pairs being checked, not a scoped table",
     ),
@@ -482,6 +483,20 @@ const SCOPED_WRITES: &[Row] = &[
         "restore_into",
         &["UPDATE claims"],
         "maintenance connection; recorded claims that still hold the value the run wrote",
+    ),
+    row(
+        "epigraph-engine",
+        "retraction_cascade.rs",
+        "const DELETE_EXACT_EDGE_ROWS_SQL",
+        &["DELETE mass_functions"],
+        "maintenance connection; the sweep's own measured rows of one edge, by id, retracted rows kept",
+    ),
+    row(
+        "epigraph-engine",
+        "visibility_act.rs",
+        "rebuild_moved_beta_tracks",
+        &["DELETE ds_bayesian_divergence"],
+        "maintenance connection, refused without a bypass viewer; one locked claim an act moved, rolled back unless applying",
     ),
     row(
         "epigraph-ingest-executor",

@@ -141,6 +141,7 @@ pub mod reasoning;
 /// The caller's own recall history (`GET /api/v1/recall-events`).
 #[cfg(feature = "db")]
 pub mod recall_events;
+#[cfg(feature = "db")]
 pub mod records;
 pub mod revoke_signature;
 /// The Rulings Docket read API (`GET /api/v1/rulings/...`).
@@ -150,6 +151,8 @@ pub mod rulings_docket;
 /// docket item's dossier, written as team-owned claims.
 #[cfg(feature = "db")]
 pub mod rulings_record;
+#[cfg(feature = "db")]
+pub mod runs;
 #[cfg(feature = "db")]
 pub mod search;
 /// Image (sketch) query over figure evidence (`POST /api/v1/search/sketch`).
@@ -502,8 +505,10 @@ pub fn create_router(state: AppState) -> Router {
 /// # Startup gates are the caller's
 ///
 /// This builds routes; it checks nothing about the process or the database.
-/// An embedder must run the gates `bin/server.rs::main` runs, in its order,
-/// before it serves the returned router:
+/// An embedder starts through [`crate::boot::boot`], which runs every gate the
+/// server runs, builds the state and calls this. One that builds its own
+/// state must run the gates itself, in this order, before it serves the
+/// returned router:
 ///
 /// 1. **[`crate::boot::check_env_gates`], before any connection:** no
 ///    maintenance DSN in a request-serving process, the JWT key gate, and the
@@ -782,6 +787,8 @@ pub fn create_router_with_extensions(
             "/api/v1/experiments/:eid/results/:rid/analyze",
             post(experiment_loop::analyze_result),
         )
+        .route("/api/v1/runs", post(runs::create_run))
+        .route("/api/v1/runs/:id/revisions", post(runs::revise_run))
         .route("/api/v1/bp/propagate", post(computation::propagate_beliefs))
         .route(
             "/api/v1/sheaf/reconcile",
@@ -975,6 +982,14 @@ pub fn create_router_with_extensions(
             get(atlas_maps::atlas_map_themes),
         )
         .route(
+            "/api/v1/atlas/maps/:map/themes/:theme_id/claims",
+            get(atlas_maps::atlas_map_theme_claims),
+        )
+        .route(
+            "/api/v1/atlas/maps/:map/themes/:theme_id/sources",
+            get(atlas_maps::atlas_map_theme_sources),
+        )
+        .route(
             "/api/v1/atlas/maps/:map/:hierarchy/levels/:id",
             get(atlas_maps::atlas_level),
         )
@@ -1057,6 +1072,8 @@ pub fn create_router_with_extensions(
         // The token's own agent (backlog 076e94cc); a static segment, so
         // `me` is not read as an `:id`.
         .route("/api/v1/agents/me", get(agents::get_me))
+        // The submit's author check, asked before a write (backlog 95e46610).
+        .route("/api/v1/agents/author-naming", get(agents::author_naming))
         .route(
             "/agents/:id",
             get(agents::get_agent).layer(middleware::from_fn(deprecated_unversioned_alias)),
@@ -1151,6 +1168,25 @@ pub fn create_router_with_extensions(
             get(cross_source::get_cross_source_matches),
         )
         .route("/api/v1/edges", get(edges::list_edges))
+        // One edge, paper, experiment and analysis by id: what the record
+        // addresses (`/r/:kind/:id`) of those kinds redirect to.
+        .route(
+            "/api/v1/edges/:id",
+            get(edges::get_edge).layer(middleware::map_response(viewer_scoped_cache_headers)),
+        )
+        .route(
+            "/api/v1/papers/:id",
+            get(papers::get_paper).layer(middleware::map_response(viewer_scoped_cache_headers)),
+        )
+        .route(
+            "/api/v1/experiments/:id",
+            get(experiment_loop::get_experiment)
+                .layer(middleware::map_response(viewer_scoped_cache_headers)),
+        )
+        .route(
+            "/api/v1/analyses/:id",
+            get(crud::get_analysis).layer(middleware::map_response(viewer_scoped_cache_headers)),
+        )
         .route(
             "/api/v1/papers",
             get(papers::list_papers).layer(middleware::map_response(viewer_scoped_cache_headers)),
@@ -1360,6 +1396,9 @@ pub fn create_router_with_extensions(
             "/api/v1/experiments",
             get(experiment_loop::list_experiments),
         )
+        .route("/api/v1/runs", get(runs::list_runs))
+        .route("/api/v1/runs/:id", get(runs::get_run))
+        .route("/api/v1/runs/:id/revisions", get(runs::list_run_revisions))
         .route("/api/v1/methods/:id", get(methods::get_method))
         // The agent epistemic profile (the Explorer's agent page). The
         // political-monitoring routes that were mounted around it were deleted
@@ -1402,6 +1441,7 @@ pub fn create_router_with_extensions(
             "/api/v1/claims/:id/compare-methods",
             get(mcp_twins::compare_methods),
         )
+        .route("/api/v1/claims/:id/bbas", get(mcp_twins::list_claim_bbas))
         .route(
             "/api/v1/alternative-sets/suggestions",
             get(mcp_twins::suggest_alternative_sets),
@@ -1447,7 +1487,13 @@ pub fn create_router_with_extensions(
     // bearer layer, so it charges each request to its verified principal
     // rather than to an address many principals may share; outside the
     // recorder, so a refused request is never served and never recorded.
+    //
+    // Innermost: an attach that lost a lock conflict is answered as the retry
+    // it is, so the recorder and every layer outside see that answer.
     let protected = extensions::mount_all(protected, extensions, &state)
+        .route_layer(middleware::from_fn(
+            crate::middleware::attach_conflict::answer_lock_conflict_as_retry,
+        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::elevated_access::record_elevated_access,

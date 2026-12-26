@@ -382,8 +382,8 @@ impl ClaimDigraph {
 
     /// Whether any edge lies on a cycle: a component of two or more claims,
     /// or a claim with an edge to itself. The schema forbids claim-to-claim
-    /// self-loops (`edges_no_self_loop`), so the second case cannot come from
-    /// the database; it keeps the graph type correct on its own.
+    /// self-loops (`edges_no_self_loop`), so the second case can come only from
+    /// a row older than the constraint (migration 496).
     fn has_cycle(&self) -> bool {
         let mut size = vec![0usize; self.comp_count];
         for &c in &self.comp {

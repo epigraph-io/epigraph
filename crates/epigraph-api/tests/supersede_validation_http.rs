@@ -88,6 +88,7 @@ fn request(
         content: content.into(),
         truth_value,
         reason: reason.into(),
+        cause: None,
     }
 }
 
@@ -316,6 +317,64 @@ async fn reason_one_byte_over_the_cap_is_refused(pool: PgPool) {
         ..valid()
     };
     assert_refused(&pool, "v-long-reason", req, "reason", "Reason too long").await;
+}
+
+// --- cause -----------------------------------------------------------------
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unknown_cause_is_refused(pool: PgPool) {
+    let req = SupersedeRequest {
+        cause: Some("typo".to_string()),
+        ..valid()
+    };
+    assert_refused(
+        &pool,
+        "v-cause",
+        req,
+        "cause",
+        "must be one of correction, update or restatement",
+    )
+    .await;
+}
+
+/// The body's `cause` is recorded on the retired claim, a body without one
+/// records a correction, and `GET /claims/:id` answers both with the record's
+/// provenance.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_cause_is_recorded_and_read_back(pool: PgPool) {
+    use epigraph_api::routes::claims::{get_claim, GetClaimQuery};
+    for (label, given, recorded) in [
+        ("v-cause-default", None, "correction"),
+        ("v-cause-given", Some("restatement"), "restatement"),
+    ] {
+        let (state, h, old) = setup(&pool, label).await;
+        let mut body = serde_json::json!({
+            "content": format!("{label} said again"), "truth_value": 0.6, "reason": "wording",
+        });
+        if let Some(cause) = given {
+            body["cause"] = cause.into();
+        }
+        let req = serde_json::from_value(body).expect("the request body");
+        let new = supersede(&pool, &state, h, old, req)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let Json(got) = get_claim(
+            ViewerExtractor(Viewer::resolve(&pool, h).await.expect("resolve")),
+            State(state.clone()),
+            Path(old),
+            axum::extract::Query(GetClaimQuery::default()),
+            None,
+        )
+        .await
+        .expect("GET the claim");
+        let got = serde_json::to_value(&got).expect("serialize");
+        let r = &got["retirement"];
+        assert_eq!(r["kind"], "revision", "{got}");
+        assert_eq!(r["retired_into"], new.to_string(), "{got}");
+        assert_eq!(r["cause"], recorded, "{label}: {got}");
+        assert_eq!(r["provenance"], "live", "{got}");
+        assert!(r.get("retired_on_behalf_of").is_none(), "{got}");
+    }
 }
 
 // --- truth_value -----------------------------------------------------------

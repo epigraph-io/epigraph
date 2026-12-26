@@ -122,6 +122,7 @@ async fn a_deferred_supersede_names_every_readable_dependent(pool: PgPool) {
             content: "the restated claim".to_string(),
             truth_value: 0.6,
             reason: "dependents on the deferred path".to_string(),
+            cause: None,
         },
         None,
     )
@@ -218,6 +219,7 @@ async fn an_applied_supersede_names_the_dependents_the_cascade_does_not(pool: Pg
             content: format!("replacement for {a}"),
             truth_value: 0.5,
             reason: "dependents on the applied path".to_string(),
+            cause: None,
         },
         Some(&auth),
     )

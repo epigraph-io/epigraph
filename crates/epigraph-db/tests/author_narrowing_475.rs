@@ -351,6 +351,8 @@ const PRINCIPAL_ARMS: &[(&str, &str)] = &[
     ("challenges", "resolved_by"),
     ("analyses", "agent_id"),
     ("experiments", "created_by"),
+    ("experiments", "controller_agent_id"),
+    ("experiments", "revision_signer_id"),
     ("perspectives", "owner_agent_id"),
     ("paper_ingest_records", "ingested_by"),
     ("paper_ingest_records", "human_id"),
@@ -402,11 +404,17 @@ const PRINCIPAL_ARMS: &[(&str, &str)] = &[
 ];
 
 /// Foreign keys to `agents` that show no principal; 475's header has the reason
-/// for each.
+/// for each it lists.
 const NOT_COUNTED: &[(&str, &str)] = &[
     ("agent_identity_links", "ingest_agent_id"),
     ("agents", "parent_agent_id"),
     ("events", "actor_id"),
+    // 476: the node that was merged or kept apart, not an act of it (its header,
+    // section 5).
+    ("agent_merges", "merged_agent_id"),
+    ("agent_merges", "merged_into"),
+    ("agent_kept_distinct", "agent_low"),
+    ("agent_kept_distinct", "agent_high"),
 ];
 
 /// Every foreign key to `agents` is read by the rule or is in [`NOT_COUNTED`].
@@ -1651,8 +1659,9 @@ fn the_undo_names_every_older_one_that_breaks_the_rule() {
 
 /// The undos 475's must run before refuse while it stands, and change nothing;
 /// so does 475's own over a body it does not know.
-#[sqlx::test(migrations = "../../migrations")]
+#[sqlx::test(migrations = false)]
 async fn the_older_undos_run_only_after_475s(pool: PgPool) {
+    migrate_to(&pool, 476).await;
     let before = catalog(&pool).await;
     let refused = |sql: String, words: &'static str| {
         let pool = pool.clone();
@@ -1687,7 +1696,17 @@ async fn the_older_undos_run_only_after_475s(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("back");
+    // 476's acts ask 475's principal rule.
+    refused(
+        repo_file("docs/runbooks/475-undo.sql"),
+        "Run 476-undo.sql first; nothing was changed",
+    )
+    .await;
     assert_eq!(catalog(&pool).await, before);
+    sqlx::raw_sql(&repo_file("docs/runbooks/476-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("476's undo");
 
     sqlx::raw_sql(
         "CREATE OR REPLACE FUNCTION public.epigraph_paper_edges_follow() RETURNS trigger \

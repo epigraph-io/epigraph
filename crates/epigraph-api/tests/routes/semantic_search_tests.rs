@@ -1700,131 +1700,82 @@ async fn test_semantic_search_invalid_json_body() {
 }
 
 // ============================================================================
-// Test Module Configuration
+// The real route on a real database
 // ============================================================================
 
-/// Marker for integration tests that require a real database
-///
-/// These tests are skipped by default and only run when the
-/// `integration` feature is enabled:
-/// ```
-/// cargo test --features integration
-/// ```
+#[cfg(feature = "integration")]
+#[path = "../common/mod.rs"]
+mod common;
+
+#[cfg(feature = "integration")]
+#[path = "../viewer_fixture.rs"]
+mod viewer_fixture;
+
+/// Built with `--features integration` (CI's `test-extra` job). A
+/// `#[sqlx::test]` fails when `DATABASE_URL` is unset or unreachable.
 #[cfg(feature = "integration")]
 mod integration {
-    use super::*;
+    use super::{common, viewer_fixture};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use epigraph_api::{create_router, ApiConfig, AppState};
+    use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use tower::ServiceExt;
 
-    /// Helper to check if database URL is configured
-    fn get_database_url() -> Option<String> {
-        std::env::var("DATABASE_URL").ok()
-    }
-
-    /// Test semantic search against a real PostgreSQL database with pgvector
-    ///
-    /// This test validates the full integration including:
-    /// - Database connection and query execution
-    /// - pgvector similarity search
-    /// - Result ranking and pagination
-    #[tokio::test]
-    async fn test_semantic_search_with_real_database() {
-        // Skip if DATABASE_URL is not set
-        let database_url = match get_database_url() {
-            Some(url) => url,
-            None => {
-                eprintln!("Skipping integration test: DATABASE_URL not set");
-                return;
-            }
-        };
-
-        // This test requires:
-        // 1. PostgreSQL with pgvector extension
-        // 2. DATABASE_URL environment variable
-        // 3. Seeded test data with embeddings
-
-        // When the real database integration is complete, this will:
-        // 1. Connect to PostgreSQL using the DATABASE_URL
-        // 2. Ensure pgvector extension is available
-        // 3. Seed test claims with pre-computed embeddings
-        // 4. Execute semantic search queries
-        // 5. Verify results match expected similarity rankings
-
-        // For now, verify we can at least parse the database URL
-        assert!(
-            database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
-            "DATABASE_URL should be a valid PostgreSQL connection string"
-        );
-
-        // Create app with real database connection
-        // let pool = sqlx::PgPool::connect(&database_url).await
-        //     .expect("Failed to connect to database");
-        // let state = AppState::with_db(ApiConfig::default(), pool);
-        // let router = create_router(state);
-
-        // Placeholder assertions until database layer is integrated
-        eprintln!(
-            "Integration test ready for implementation. \
-             Requires epigraph-db integration with pgvector support."
-        );
-    }
-
-    /// Test semantic search with real embedding service
-    ///
-    /// This test validates the embedding computation pipeline:
-    /// - Query text is converted to vector embeddings
-    /// - Embeddings are correctly sized (e.g., 1536 for OpenAI)
-    /// - Vector similarity search returns ranked results
-    #[tokio::test]
-    async fn test_semantic_search_embedding_service_integration() {
-        // Skip if embedding service URL is not configured
-        let embedding_url = std::env::var("EMBEDDING_SERVICE_URL").ok();
-
-        if embedding_url.is_none() {
-            eprintln!("Skipping integration test: EMBEDDING_SERVICE_URL not set");
-            return;
+    /// `POST /api/v1/search/semantic` embeds the query through the configured
+    /// service and ranks the stored vectors by pgvector's cosine distance. A
+    /// claim with no vector is not an answer.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_route_ranks_stored_vectors_by_the_embedded_query(pool: sqlx::PgPool) {
+        const QUERY: &str = "graphite cools quickly";
+        let embedder = Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
+        let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "semantic-route").await;
+        // The far claim first, so insertion order is not the expected order.
+        let mut seeded = Vec::new();
+        for text in ["an unrelated statement about tides", QUERY] {
+            let claim = viewer_fixture::seed_public_claim(&pool, agent, text).await;
+            let vector = embedder.generate(text).await.expect("mock embedding");
+            let literal = epigraph_db::pgvector_literal(&vector);
+            viewer_fixture::set_claim_embedding(&pool, claim, &literal).await;
+            seeded.push(claim);
         }
+        let bare = viewer_fixture::seed_public_claim(&pool, agent, "no vector stored").await;
 
-        // This test requires:
-        // 1. Running embedding service (or mock)
-        // 2. Actual vector computation
+        let scoped = viewer_fixture::scoped_pool(&pool).await;
+        let state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+            .with_embedding_service(embedder);
+        let token = common::mint_token_with_agent(&["claims:read"], agent);
+        let request = Request::post("/api/v1/search/semantic")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "query": QUERY, "limit": 10 }).to_string(),
+            ))
+            .expect("request");
+        let response = create_router(state).oneshot(request).await.expect("answer");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let answer: serde_json::Value = serde_json::from_str(&text).expect("JSON");
 
-        // When the embedding service is integrated, this will:
-        // 1. Send a query to the embedding service
-        // 2. Receive vector embeddings
-        // 3. Verify embedding dimensions (typically 1536 for text-embedding-ada-002)
-        // 4. Execute similarity search with real vectors
-
-        // Placeholder assertions
-        eprintln!(
-            "Embedding service integration test ready for implementation. \
-             Requires epigraph-embeddings crate integration."
-        );
-    }
-
-    /// Test end-to-end semantic search with real infrastructure
-    ///
-    /// This test combines database and embedding service for full integration
-    #[tokio::test]
-    async fn test_semantic_search_end_to_end() {
-        let database_url = get_database_url();
-        let embedding_url = std::env::var("EMBEDDING_SERVICE_URL").ok();
-
-        if database_url.is_none() || embedding_url.is_none() {
-            eprintln!(
-                "Skipping end-to-end test: requires both DATABASE_URL and EMBEDDING_SERVICE_URL"
-            );
-            return;
+        let results = answer["results"].as_array().expect("results");
+        let first = &results[0];
+        assert_eq!(first["claim_id"], seeded[1].to_string(), "{answer}");
+        assert_eq!(first["statement"], QUERY, "{answer}");
+        let near = first["similarity"].as_f64().expect("similarity");
+        assert!(near > 0.999, "the query's own text: {answer}");
+        for other in &results[1..] {
+            assert_eq!(other["claim_id"], seeded[0].to_string(), "{answer}");
+            assert!(other["similarity"].as_f64().expect("similarity") < near);
         }
-
-        // End-to-end test flow:
-        // 1. Connect to real database
-        // 2. Seed claims with embeddings computed from embedding service
-        // 3. Execute semantic search query
-        // 4. Verify results are ranked by actual vector similarity
-        // 5. Clean up test data
-
-        eprintln!(
-            "End-to-end integration test ready for implementation. \
-             Requires full infrastructure setup."
-        );
+        assert!(!text.contains(&bare.to_string()), "{answer}");
     }
 }

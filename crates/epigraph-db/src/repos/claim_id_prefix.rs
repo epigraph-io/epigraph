@@ -64,26 +64,40 @@ pub struct ClaimIdPrefixMatch {
 pub struct ClaimIdPrefixRepository;
 
 /// The record kinds an id prefix resolves for (backlog `16f30831`, K9): the
-/// kinds that exist today. Questions, observations, runs, requests, artifacts
-/// and bundles join when their tables land.
+/// kinds stored today under a tenancy of their own. Questions, observations,
+/// requests and bundles join when their tables land, and source artifacts when
+/// theirs carries an owner group and row security.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdPrefixKind {
     Claim,
     Edge,
     Paper,
+    Evidence,
+    /// An executed activity: a row of `experiments`.
+    Run,
+    /// A row of `analyses`.
+    Analysis,
 }
 
 impl IdPrefixKind {
-    /// The kind a caller names (`claim`, `edge`, `paper`; case and
-    /// surrounding space ignored), or `None` for any other word.
+    /// Every kind, in the order the messages list them.
+    pub const ALL: [Self; 6] = [
+        Self::Claim,
+        Self::Edge,
+        Self::Paper,
+        Self::Evidence,
+        Self::Run,
+        Self::Analysis,
+    ];
+
+    /// The kind a caller names ([`Self::as_str`]; case and surrounding space
+    /// ignored), or `None` for any other word.
     #[must_use]
     pub fn parse(kind: &str) -> Option<Self> {
-        match kind.trim().to_ascii_lowercase().as_str() {
-            "claim" => Some(Self::Claim),
-            "edge" => Some(Self::Edge),
-            "paper" => Some(Self::Paper),
-            _ => None,
-        }
+        let kind = kind.trim();
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str().eq_ignore_ascii_case(kind))
     }
 
     #[must_use]
@@ -92,6 +106,9 @@ impl IdPrefixKind {
             Self::Claim => "claim",
             Self::Edge => "edge",
             Self::Paper => "paper",
+            Self::Evidence => "evidence",
+            Self::Run => "run",
+            Self::Analysis => "analysis",
         }
     }
 }
@@ -104,9 +121,10 @@ impl IdPrefixKind {
 ///
 /// A match's `content` is what tells matches apart: a claim's text, an
 /// edge's `source_type:source_id relationship target_type:target_id`, a
-/// paper's title (its document key when it has none). `is_current` is a
-/// claim's `is_current`, an edge's `valid_to IS NULL`, and always true for a
-/// paper.
+/// paper's title (its document key when it has none), an evidence row's type
+/// and source, a run's status and protocol, an analysis's type and method.
+/// `is_current` is a claim's `is_current`, an edge's `valid_to IS NULL`, and
+/// always true for the kinds that are never retired.
 pub struct IdPrefixRepository;
 
 impl IdPrefixRepository {
@@ -149,6 +167,42 @@ impl IdPrefixRepository {
                      WHERE p.id BETWEEN $1 AND $2 \
                        /* {VISIBILITY:p} */ \
                      ORDER BY p.id \
+                     LIMIT $3) \
+                 SELECT id, left(text, $4) AS content, char_length(text) > $4 AS content_truncated, \
+                        true AS is_current \
+                 FROM m ORDER BY id"
+            }
+            IdPrefixKind::Evidence => {
+                "WITH m AS ( \
+                     SELECT v.id, v.evidence_type || COALESCE(': ' || NULLIF(v.source_url, ''), '') AS text \
+                     FROM evidence v \
+                     WHERE v.id BETWEEN $1 AND $2 \
+                       /* {VISIBILITY:v} */ \
+                     ORDER BY v.id \
+                     LIMIT $3) \
+                 SELECT id, left(text, $4) AS content, char_length(text) > $4 AS content_truncated, \
+                        true AS is_current \
+                 FROM m ORDER BY id"
+            }
+            IdPrefixKind::Run => {
+                "WITH m AS ( \
+                     SELECT r.id, r.status || COALESCE(': ' || NULLIF(r.protocol, ''), '') AS text \
+                     FROM experiments r \
+                     WHERE r.id BETWEEN $1 AND $2 \
+                       /* {VISIBILITY:r} */ \
+                     ORDER BY r.id \
+                     LIMIT $3) \
+                 SELECT id, left(text, $4) AS content, char_length(text) > $4 AS content_truncated, \
+                        true AS is_current \
+                 FROM m ORDER BY id"
+            }
+            IdPrefixKind::Analysis => {
+                "WITH m AS ( \
+                     SELECT a.id, a.analysis_type || ': ' || a.method_description AS text \
+                     FROM analyses a \
+                     WHERE a.id BETWEEN $1 AND $2 \
+                       /* {VISIBILITY:a} */ \
+                     ORDER BY a.id \
                      LIMIT $3) \
                  SELECT id, left(text, $4) AS content, char_length(text) > $4 AS content_truncated, \
                         true AS is_current \
@@ -266,7 +320,7 @@ mod tests {
 
     #[test]
     fn the_kinds_parse_by_name_and_nothing_else_does() {
-        for kind in [IdPrefixKind::Claim, IdPrefixKind::Edge, IdPrefixKind::Paper] {
+        for kind in IdPrefixKind::ALL {
             assert_eq!(IdPrefixKind::parse(kind.as_str()), Some(kind));
         }
         assert_eq!(IdPrefixKind::parse(" Edge "), Some(IdPrefixKind::Edge));

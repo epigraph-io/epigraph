@@ -179,13 +179,27 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_belief",
         ],
     ),
-    // maintenance: the widening replay's failure and belief audit rows. The
-    // walk itself (`replay_widening`) is handed the viewer, and the act's
-    // caller is told nothing of it.
+    // maintenance: the widening replay's failure, progress and belief audit
+    // rows. The walk itself (`replay_widening`) is handed the viewer, and the
+    // act's caller is told nothing of it.
     (
         "admin_cascade.rs",
         "apply_after_widening",
-        &["failed", "failed", "failed", "record_belief"],
+        &["failed", "failed", "record_belief"],
+    ),
+    (
+        "admin_cascade.rs",
+        "walk_once",
+        &[
+            "audit::bound_lock_waits",
+            "audit::open_writers",
+            "audit::open_writers",
+            "audit::still_open",
+            "audit::widening_progress",
+            "record_progress",
+            "record_progress",
+            "record_progress",
+        ],
     ),
     // maintenance: the un-mark's revert record and open
     // cascades, and the caller's precondition (`UnmarkPrecondition::check`,
@@ -214,6 +228,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "audit::pending_replays",
             "audit::stuck_replays",
             "audit::unwalked_widening_acts",
+            "audit::waiting_widening_acts",
+            "audit::waiting_widening_acts",
         ],
     ),
     (
@@ -305,10 +321,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "compute_combined_belief",
         &["fold_profile"],
     ),
+    // The discount-and-combine half of the fn below, which the preview shares.
+    ("edge_factor.rs", "combine_admitted_rows", &["fold_profile"]),
     (
         "edge_factor.rs",
         "compute_combined_belief_over",
-        &["derivation_scope::retain_for_cache", "fold_profile"],
+        &["derivation_scope::retain_for_cache"],
+    ),
+    // narrows: the claim's stored rows, read through the viewer, to those its
+    // cache may hold.
+    (
+        "edge_factor.rs",
+        "preview_claim_belief_with_prospective",
+        &["derivation_scope::retain_for_cache"],
     ),
     // write: the canonical binary frame, created once.
     (
@@ -458,12 +483,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "delete_exact_edge_rows",
         ],
     ),
-    // keyed: locks an edge whose BBA the fn just read through its viewer. The
-    // answer (in force or not) is not used.
+    // keyed: locks edges whose BBA its callers (`lock_downstream`,
+    // `lock_replay_pass`) just read through their viewer. The answer (in force
+    // or not) is not used.
+    (
+        "retraction_cascade.rs",
+        "lock_claims_then_edges",
+        &["EdgeRepository::lock_in_force"],
+    ),
+    // keyed: the share's lock (migration 479) decides by the session's own
+    // rights and answers nothing.
     (
         "retraction_cascade.rs",
         "lock_downstream",
-        &["EdgeRepository::lock_in_force"],
+        &["ClaimRepository::lock_for_share_conn"],
     ),
     (
         "retraction_cascade.rs",
@@ -488,6 +521,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "retraction_cascade.rs",
         "settle_target",
+        &["is_compound_target"],
+    ),
+    // keyed: the same check of a claim the replay settles.
+    (
+        "retraction_cascade.rs",
+        "settle_rederived",
         &["is_compound_target"],
     ),
     // maintenance: the act's own audit row (which claims it moved, and when),
@@ -620,6 +659,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "stored_and_roles",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
+    // session: clears, then reads, the transaction setting migration 476's act
+    // leaves its author report in. The names it adds are read on the caller's
+    // stamped session, under the row security of `agents`; the act in between
+    // is handed the viewer.
+    (
+        "visibility_act.rs",
+        "apply",
+        &[
+            "ClaimRepository::author_outcomes_conn",
+            "ClaimRepository::clear_author_outcomes_conn",
+        ],
+    ),
     // write: 396's definer decides which of the claims the stamped session may
     // take back; the revisions left behind are read through the viewer.
     (
@@ -679,12 +730,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "refold_moved",
         &["ClaimRepository::claims_not_writable_on_session"],
     ),
-    // write, after the act's own preview names the revisions it will take
+    // write, after the lock of the caller's own home group (it reads no claim)
+    // and after the act's own preview names the revisions it will take
     // (their scoped keys are read through the viewer before it runs).
     (
         "visibility_act.rs",
         "share_claims_with_team",
         &[
+            "ClaimRepository::lock_share_home_group_conn",
             "ClaimRepository::preview_share_with_team_conn",
             "ClaimRepository::share_with_team_conn",
         ],

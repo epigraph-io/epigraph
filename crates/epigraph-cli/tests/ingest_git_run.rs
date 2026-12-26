@@ -117,8 +117,16 @@ fn restrict(path: &Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-/// The routes both modes write to, except the ones a test mounts itself.
+/// The author check, agent registration and activity routes; a test mounts
+/// the others itself.
 async fn stub_registration(api: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true
+        })))
+        .mount(api)
+        .await;
     Mock::given(method("POST"))
         .and(path("/agents"))
         .respond_with(
@@ -221,6 +229,51 @@ async fn a_packet_accepted_on_a_retry_is_submitted() {
         r.show()
     );
     assert_eq!(r.code, Some(0), "{}", r.show());
+}
+
+/// The server's 409 for a submission the database stopped over a lock is
+/// tried again, by its code; any other 409 is not, whatever it says.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_lock_conflict_409_is_tried_again() {
+    let marked =
+        |code: &str| serde_json::json!({ "reason": "any words", "code": code, "retryable": true });
+    for (details, counted, code) in [
+        (
+            marked(epigraph_core::lock_conflict::LOCK_CONFLICT_CODE),
+            "1 submitted, 0 skipped, 0 failed, 1 total",
+            0,
+        ),
+        (
+            marked("another_code"),
+            "0 submitted, 0 skipped, 1 failed, 1 total",
+            1,
+        ),
+        (
+            serde_json::json!({ "reason": epigraph_db::LOCK_CONFLICT_RETRY }),
+            "0 submitted, 0 skipped, 1 failed, 1 total",
+            1,
+        ),
+    ] {
+        let api = MockServer::start().await;
+        stub_registration(&api).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/submit/packet"))
+            .respond_with(
+                ResponseTemplate::new(409)
+                    .set_body_json(serde_json::json!({ "error": "Conflict", "details": details })),
+            )
+            .up_to_n_times(1)
+            .mount(&api)
+            .await;
+        stub_submit_ok(&api).await;
+        stub_edges(&api, 201).await;
+        let repo = Repo::new();
+        repo.empty_commit("feat(x): one commit");
+
+        let r = repo.run(&["--endpoint", &api.uri()]);
+        assert!(r.stdout.contains(counted), "{details}: {}", r.show());
+        assert_eq!(r.code, Some(code), "{details}: {}", r.show());
+    }
 }
 
 /// The claim is stored but the edge that records which run made it is
@@ -398,4 +451,119 @@ async fn an_unknown_claim_id_is_dropped() {
     );
     assert_eq!(r.code, Some(0), "{}", r.show());
     assert!(r.stdout.contains("resolved_links=0"), "{}", r.show());
+}
+
+/// The `target_id`s of the `cites` edges the run posted.
+async fn cited(api: &MockServer) -> Vec<Uuid> {
+    api.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/v1/edges")
+        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap())
+        .filter(|b| b["relationship"] == "cites")
+        .map(|b| b["target_id"].as_str().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// `GET /api/v1/resolve/prefix` answers `ids` for `prefix`.
+async fn stub_prefix(api: &MockServer, prefix: &str, ids: &[Uuid]) {
+    let matches: Vec<_> = ids.iter().map(|id| json!({ "id": id })).collect();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/resolve/prefix"))
+        .and(query_param("prefix", prefix))
+        .and(query_param("kind", "claim"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"prefix": prefix, "matches": matches, "ambiguous": ids.len() > 1}),
+        ))
+        .mount(api)
+        .await;
+}
+
+/// Both modes link a commit to the claims its `Refs:` line names. An id with no
+/// answer, a short id with none and one that fits two claims are each
+/// reported in the same words, and none of them fails the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refs_line_links_what_it_names_and_an_unknown_id_is_no_error() {
+    let api = MockServer::start().await;
+    stub_registration(&api).await;
+    stub_submit_ok(&api).await;
+    stub_edges(&api, 201).await;
+    let (full, short, unknown) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/claims/{full}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&api)
+        .await;
+    stub_prefix(&api, "0a1b2c3d", &[short]).await;
+    stub_prefix(&api, "00000000", &[]).await;
+    stub_prefix(&api, "11111111", &[Uuid::new_v4(), Uuid::new_v4()]).await;
+    let repo = Repo::new();
+    repo.empty_commit("feat(x): base");
+    repo.empty_commit(&format!(
+        "fix(x): the change\n\n\
+         Refs: {full}, backlog 0a1b2c3d, {unknown}, 00000000, 11111111, #12"
+    ));
+
+    let endpoint = api.uri();
+    let mut seen = 0;
+    for mode in ["history", "pr"] {
+        let r = if mode == "pr" {
+            repo.run_pr("", &["--endpoint", &endpoint])
+        } else {
+            repo.run(&["--endpoint", &endpoint])
+        };
+        assert_eq!(r.code, Some(0), "{mode}: {}", r.show());
+        let all = cited(&api).await;
+        assert_eq!(all[seen..], [full, short], "{mode}: {}", r.show());
+        seen = all.len();
+        for id in [unknown.to_string().as_str(), "00000000", "11111111"] {
+            let line = format!("Refs {id}: names no single claim this caller can read; not linked");
+            assert!(r.stderr.contains(&line), "{mode}, {id}: {}", r.show());
+        }
+        assert!(!r.stderr.contains("#12"), "{mode}: {}", r.show());
+    }
+}
+
+/// A `Refs:` lookup the server could not answer, or an edge it refused, fails
+/// the run in both modes: it is not "no such claim".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_refs_lookup_or_edge_fails_the_run() {
+    for (lookup, broken) in [(500, "stub lookup broke"), (200, "stub edge")] {
+        let api = MockServer::start().await;
+        stub_registration(&api).await;
+        stub_submit_ok(&api).await;
+        let id = Uuid::new_v4();
+        Mock::given(method("GET"))
+            .and(path("/api/v1/resolve/prefix"))
+            .respond_with(if lookup == 200 {
+                ResponseTemplate::new(200).set_body_json(json!({"matches": [{ "id": id }]}))
+            } else {
+                ResponseTemplate::new(lookup).set_body_string(broken)
+            })
+            .mount(&api)
+            .await;
+        // Every edge but `cites` is accepted.
+        Mock::given(method("POST"))
+            .and(path("/api/v1/edges"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"relationship": "cites"}),
+            ))
+            .respond_with(ResponseTemplate::new(500).set_body_string(broken))
+            .with_priority(1)
+            .mount(&api)
+            .await;
+        stub_edges(&api, 201).await;
+        let repo = Repo::new();
+        repo.empty_commit("feat(x): base");
+        repo.empty_commit("fix(x): the change\n\nRefs: 0a1b2c3d");
+        let endpoint = api.uri();
+        for r in [
+            repo.run(&["--endpoint", &endpoint]),
+            repo.run_pr("", &["--endpoint", &endpoint]),
+        ] {
+            assert_eq!(r.code, Some(1), "{broken}: {}", r.show());
+            assert!(r.stderr.contains(broken), "{broken}: {}", r.show());
+        }
+    }
 }

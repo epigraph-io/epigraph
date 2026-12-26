@@ -770,6 +770,91 @@ pub fn cautious_rule(
     Ok(Some(MassFunction::from_raw(frame.clone(), masses)))
 }
 
+/// The cautious rule on what each source adds BEYOND evidence that is distinct.
+///
+/// Each unit is `(whole, distinct)`: a source's BBA, and the part of it that
+/// is independent of every other unit (`None` when there is none). In
+/// canonical weights the result is
+/// `prod_k w_distinct_k(A) * min_k (w_whole_k(A) / w_distinct_k(A))`: every
+/// distinct part counts in full, and only the excesses over them are combined
+/// as non-distinct. With no distinct part it is [`cautious_rule`] over the
+/// wholes; for one unit it is that unit's whole.
+///
+/// The result is a valid BBA whenever the inputs are: it is unit `k`'s whole,
+/// combined conjunctively with the other distinct parts and with simple
+/// supports of weight `min / excess_k <= 1`.
+///
+/// Unlike [`cautious_rule`] the result is NORMALISED, so the weight of the
+/// empty set (which only scales every other commonality) is left out.
+///
+/// Returns `Ok(None)` where [`cautious_rule`] is not defined on the inputs,
+/// for no unit, and when rounding leaves no usable mass.
+///
+/// # Errors
+/// `DsError::IncompatibleFrames` if the frames differ.
+pub fn cautious_beyond(
+    units: &[(MassFunction, Option<MassFunction>)],
+) -> Result<Option<MassFunction>, DsError> {
+    let Some((first, _)) = units.first() else {
+        return Ok(None);
+    };
+    let parts = || units.iter().flat_map(|(w, d)| std::iter::once(w).chain(d));
+    for m in parts() {
+        check_frame_compat(first, m)?;
+    }
+    let frame = first.frame();
+    let n = frame.hypothesis_count();
+    if n > CAUTIOUS_RULE_MAX_HYPOTHESES {
+        return Ok(None);
+    }
+    let open = !parts().all(MassFunction::is_classical);
+    let bits = if open { n + 1 } else { n };
+    let size = 1_usize << bits;
+    let full = size - 1;
+    let mut distinct = vec![0.0_f64; size];
+    let mut excess = vec![f64::INFINITY; size];
+    for (whole, part) in units {
+        let Some(w) = log_weights(whole, n, open) else {
+            return Ok(None);
+        };
+        let d = match part {
+            Some(part) => match log_weights(part, n, open) {
+                Some(d) => d,
+                None => return Ok(None),
+            },
+            None => vec![0.0; size],
+        };
+        for a in 0..size {
+            distinct[a] += d[a];
+            excess[a] = excess[a].min(w[a] - d[a]);
+        }
+    }
+    let lw: Vec<f64> = (0..size)
+        .map(|a| {
+            if a == 0 || a == full {
+                0.0
+            } else {
+                distinct[a] + excess[a]
+            }
+        })
+        .collect();
+    // As in `cautious_rule`: commonalities from the weights, then masses.
+    let total: f64 = lw.iter().sum();
+    let mut sup = lw;
+    superset_sum(&mut sup, bits);
+    let mut q: Vec<f64> = sup.iter().map(|s| (total - s).exp()).collect();
+    superset_mobius(&mut q, bits);
+    let sum: f64 = q[1..].iter().sum();
+    if !(sum.is_finite() && sum > 0.0) || q[1..].iter().any(|v| v / sum < -1e-9) {
+        return Ok(None);
+    }
+    let masses = (1..size)
+        .filter(|&a| q[a] / sum > 1e-12)
+        .map(|a| (mask_to_element(a, n, open), q[a] / sum))
+        .collect();
+    Ok(Some(MassFunction::from_raw(frame.clone(), masses)))
+}
+
 /// The canonical log-weights `ln w(A)` of `m` over the subsets of `Θ` (or of
 /// `Θ ∪ {ω}` when `open`, bit `n` being `ω`), indexed by bitmask; the entry
 /// for the full set is 0. `None` for a dogmatic `m` (zero commonality on the

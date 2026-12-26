@@ -171,6 +171,7 @@ fn params(claim: Uuid) -> SupersedeClaimParams {
         content: format!("a correction of {claim}"),
         truth_value: 0.6,
         reason: "k5 coded denial".to_string(),
+        cause: None,
     }
 }
 
@@ -726,4 +727,180 @@ async fn a_rol01_supersede_is_a_coded_invalid_request(pool: PgPool) {
         .await
         .unwrap_or_else(|e| panic!("CONTROL: A now holds the role: {e:?}"));
     assert!(!is_current(&pool, s.x_claim).await, "CONTROL: it landed");
+}
+
+/// Seal `claim` under `group`'s epoch 0, as the superuser: the ciphertext row
+/// alone, the content left as it is, so what the act answers is that row.
+async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seal");
+}
+
+async fn unseal(pool: &PgPool, claim: Uuid) {
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(claim)
+        .execute(pool)
+        .await
+        .expect("unseal");
+}
+
+/// A sealed claim is superseded only by an encrypted successor, and this tool
+/// stores plaintext: `INVALID_REQUEST`, kind `conflict`, code `SEAL01`, with
+/// nothing written, on the application role. Once unsealed, the same writer supersedes the
+/// same claim, and a sealed claim that is no longer current is "already
+/// superseded", the caller's error as well.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_is_superseded_only_by_an_encrypted_successor(pool: PgPool) {
+    let (server, _) = app_role_server(&pool).await;
+    let (writer, group) = fixture::seed_agent_with_group(&pool, "seal-writer").await;
+    let claim = fixture::seed_group_claim(&pool, writer, group, "a sealed finding").await;
+    seal(&pool, claim, group).await;
+
+    let err = supersede_as(&pool, &server, writer, claim)
+        .await
+        .expect_err("a sealed claim is not superseded in plaintext");
+    assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert_eq!(
+        err.data,
+        Some(serde_json::json!({ "kind": "conflict", "code": "SEAL01" })),
+        "{err:?}"
+    );
+    assert!(err.message.contains(&claim.to_string()), "{err:?}");
+    assert_nothing_written(&pool, claim, "sealed").await;
+
+    unseal(&pool, claim).await;
+    supersede_as(&pool, &server, writer, claim)
+        .await
+        .expect("control: the unsealed claim is superseded");
+    assert_eq!(successors(&pool, claim).await, 1);
+
+    seal(&pool, claim, group).await;
+    let err = supersede_as(&pool, &server, writer, claim)
+        .await
+        .expect_err("already superseded");
+    assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert!(err.message.contains("already been superseded"), "{err:?}");
+}
+
+/// Seal `claim` as a plan does (`PrivatizationRepository::seal_claims_conn`):
+/// the ciphertext row, and the claim's body and labels scrubbed.
+async fn seal_for_real(pool: &PgPool, claim: Uuid, group: Uuid) {
+    use epigraph_db::repos::privatization::{PrivatizationRepository, SealCommitItem};
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("key epoch");
+    let item = SealCommitItem {
+        claim_id: claim,
+        content_ct: vec![0xAA; 48],
+        labels_ct: vec![0xAB; 48],
+        properties_ct: vec![0xAC; 48],
+        content_hash: claim.as_bytes().iter().copied().cycle().take(32).collect(),
+        versions: vec![],
+        evidence: vec![],
+    };
+    let mut tx = pool.begin().await.expect("begin");
+    let sealed = PrivatizationRepository::seal_claims_conn(&mut tx, group, 0, &[item], None)
+        .await
+        .expect("seal");
+    assert_eq!(sealed, vec![claim]);
+    tx.commit().await.expect("commit");
+}
+
+/// A merge retires its sources into a plaintext claim, so one sealed source,
+/// wherever it stands in the list, refuses the whole merge as
+/// `supersede_claim` refuses it: `INVALID_REQUEST`, kind `conflict`, code
+/// `SEAL01`, for an ordinary writer on the application role, with neither
+/// source retired and no merged claim, edge or cascade deferral written. The
+/// same writer merges the open sources, and an abstraction, which retires
+/// nothing, accepts the sealed one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_does_not_retire_a_sealed_source_into_plaintext(pool: PgPool) {
+    const MERGED: &str = "one synthesized claim";
+    let (server, _) = app_role_server(&pool).await;
+    let (writer, group) = fixture::seed_agent_with_group(&pool, "merge-writer").await;
+    let sealed = fixture::seed_group_claim(&pool, writer, group, "a sealed source").await;
+    let open = fixture::seed_group_claim(&pool, writer, group, "an open source").await;
+    let other = fixture::seed_group_claim(&pool, writer, group, "another open source").await;
+    seal_for_real(&pool, sealed, group).await;
+    let viewer = viewer(&pool, writer).await;
+    let auth = human(writer, &["claims:write"]);
+    let consolidate = |mode: &str, sources: [Uuid; 2], content: &str| {
+        epigraph_mcp::tools::consolidate::consolidate_claims(
+            &server,
+            &viewer,
+            epigraph_mcp::types::ConsolidateClaimsParams {
+                source_claim_ids: sources.iter().map(ToString::to_string).collect(),
+                merged_content: content.into(),
+                mode: mode.into(),
+                survivor_claim_id: None,
+                reason: "test".into(),
+                confidence: Some(0.5),
+            },
+            Some(&auth),
+        )
+    };
+    let edges = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM edges")
+            .fetch_one(&pool)
+            .await
+            .expect("count edges")
+    };
+    let before = edges().await;
+
+    for sources in [[sealed, open], [open, sealed]] {
+        let err = consolidate("merge", sources, MERGED)
+            .await
+            .expect_err("a sealed source is not merged into plaintext");
+        assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+        assert_eq!(
+            err.data,
+            Some(serde_json::json!({ "kind": "conflict", "code": "SEAL01" })),
+            "{err:?}"
+        );
+        assert!(err.message.contains(&sealed.to_string()), "{err:?}");
+        assert_nothing_written(&pool, sealed, "the sealed source").await;
+        assert_nothing_written(&pool, open, "the open source").await;
+        let merged: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE content = $1")
+            .bind(MERGED)
+            .fetch_one(&pool)
+            .await
+            .expect("count merged");
+        assert_eq!((merged, edges().await), (0, before), "no claim and no edge");
+    }
+
+    consolidate("abstract", [sealed, open], "a more general claim")
+        .await
+        .expect("an abstraction retires nothing");
+    assert!(is_current(&pool, sealed).await && is_current(&pool, open).await);
+
+    consolidate("merge", [open, other], MERGED)
+        .await
+        .expect("control: the open sources merge");
+    assert!(!is_current(&pool, open).await && !is_current(&pool, other).await);
+
+    let err = consolidate("merge", [open, other], "a second merge")
+        .await
+        .expect_err("the sources were retired");
+    assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{err:?}");
+    assert!(err.message.contains("is not current"), "{err:?}");
 }

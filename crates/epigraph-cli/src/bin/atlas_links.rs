@@ -62,7 +62,7 @@ use epigraph_db::repos::atlas_leaf::ATLAS_LEAF_NODE_CAP;
 use epigraph_db::repos::atlas_map::AtlasMap;
 use uuid::Uuid;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "atlas_links",
     about = "Export a map's themes for the off-box \"by links\" grouping, apply it with the \

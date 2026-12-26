@@ -2,8 +2,10 @@
 //! revoked upstream, and only then is it forgotten.
 //!
 //! Every path that ends a session goes through [`end_session`]: sign-out, a
-//! sign-in that replaces it, in page mode or in an embed, a refused refresh, a
-//! second upstream 401, and the age limit.
+//! sign-in that replaces it, in page mode or in an embed, a refused refresh, and
+//! a second upstream 401. Housekeeping ends sessions past the age limit and
+//! popup sessions whose cookie never came back, and [`settle_sessions`] revokes
+//! their tokens.
 
 use std::time::Duration;
 
@@ -96,6 +98,12 @@ pub async fn settle_sessions(state: &AppState) {
             settle_refresh(state, &id).await;
         })
         .await;
+    settle_revocations(state).await;
+}
+
+/// Revoke the tokens of every session that has ended, waiting for a
+/// revocation already under way (it holds the session's lock).
+pub async fn settle_revocations(state: &AppState) {
     futures::stream::iter(state.sessions.awaiting_revocation())
         .for_each_concurrent(HOUSEKEEPING_CONCURRENCY, |id| async move {
             revoke_ended(state, &id).await;

@@ -58,6 +58,8 @@ pub struct PendingCandidate {
     pub claim_b: String,
     pub score: f32,
     pub features: serde_json::Value,
+    /// The verifier was last asked about the pair and gave no verdict.
+    pub verifier_declined: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
     pub matcher_run_id: Option<String>,
@@ -172,6 +174,7 @@ pub async fn get_cross_source_matches(
             claim_b: r.claim_b.to_string(),
             score: r.score,
             features: r.features,
+            verifier_declined: r.verifier_declined,
             verifier_verdict: r.verifier_verdict,
             verifier_rationale: r.verifier_rationale,
             matcher_run_id: r.matcher_run_id.map(|u| u.to_string()),
@@ -212,6 +215,8 @@ pub struct PendingCandidateOut {
     pub claim_b: String,
     pub claim_b_excerpt: String,
     pub score: f32,
+    /// The verifier was last asked about the pair and gave no verdict.
+    pub verifier_declined: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
     pub created_at: String,
@@ -314,6 +319,7 @@ pub async fn list_candidates(
             claim_b_excerpt: excerpt(content_by_id.get(&r.claim_b)),
             claim_b: r.claim_b.to_string(),
             score: r.score,
+            verifier_declined: r.verifier_declined,
             verifier_verdict: r.verifier_verdict,
             verifier_rationale: r.verifier_rationale,
             created_at: r.created_at.to_rfc3339(),
@@ -345,7 +351,9 @@ pub struct DecideCandidateRequest {
 /// (backlog 642a3c93: a thesis, section or paragraph, never a cross-source
 /// match) is a 422 `StructuralEndpoint` whose `details` are `{"code":
 /// "STRUCTURAL_ENDPOINT", "claim_ids": [...]}`, the code MCP
-/// `decide_match_candidate` answers in its `data.code`.
+/// `decide_match_candidate` answers in its `data.code`. A promote of a
+/// candidate that the verifier declined when it was last asked is a 422
+/// `VerifierDeclined`, `details` `{"code": "VERIFIER_DECLINED"}`.
 #[cfg(feature = "db")]
 fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<(), ApiError> {
     match outcome {
@@ -381,6 +389,18 @@ fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<
                 }),
             ))
         }
+        epigraph_db::DecideOutcome::VerifierDeclined => Err(ApiError::refused_with(
+            crate::errors::RefusalStatus::UnprocessableEntity,
+            "VerifierDeclined",
+            format!(
+                "cannot promote candidate {id}: the verifier was last asked about this pair and gave no \
+                 verdict, so how the claims relate is not known; nothing was written. Reject it, \
+                 or promote it once it has a new verdict."
+            ),
+            serde_json::json!({
+                "code": epigraph_db::repos::match_candidate::VERIFIER_DECLINED,
+            }),
+        )),
     }
 }
 
@@ -638,6 +658,11 @@ pub async fn decide_candidate(
             // retirement cannot slip between the status flip and the edge
             // INSERT, and a matcher re-score of the verdict `relationship` was
             // resolved from refuses the promote instead of inverting it.
+            //
+            // The transaction is stamped with the caller: the edge belongs to
+            // the group that owns its source claim (migration 482), so the
+            // database refuses a decider who does not write for that group
+            // (`LNK01`, 403) and the candidate stays `pending`.
             let props = serde_json::json!({
                 "candidate_id": id,
                 "score": row.score,
@@ -660,12 +685,16 @@ pub async fn decide_candidate(
                 // A pair with a group-private side, and a caller who reads both
                 // claims but does not write for the group that owns the edge:
                 // row security refuses the edge, and the flip goes with it.
-                if crate::errors::db_is_insufficient_privilege(&e) {
+                let coded = epigraph_db::refusal_codes::guard_code(&e).is_some()
+                    || epigraph_db::refusal_codes::route_code(&e).is_some();
+                if !coded && crate::errors::db_is_insufficient_privilege(&e) {
                     return crate::errors::write_refused("candidate's edge");
                 }
-                ApiError::DatabaseError {
-                    message: e.to_string(),
-                }
+                // Migration 482's coded refusal (`LNK01`, 403: the source claim's
+                // group owns the edge and the decider does not write for it) is
+                // answered by the shared mapping with its code, as is every other
+                // error.
+                ApiError::from(e)
             })?;
             refuse_if_lost_race(id, outcome)?;
             tx.commit().await?;

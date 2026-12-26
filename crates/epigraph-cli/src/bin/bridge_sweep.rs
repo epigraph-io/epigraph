@@ -53,9 +53,10 @@ OPTIONS:
 
 EXIT STATUS:
   1 when the sweep failed, or, after the report, when a component has an `error`
-  or an incomplete rerank (rerank.complete is false): a model call failed or
-  gave no readable answer, or an accepted edge could not be written. A component
-  with nothing to propose is `skipped`, which is not a failure.
+  or an incomplete rerank (rerank.complete is false): a batch was lost or an
+  accepted edge could not be written. A batch is lost when its model call failed,
+  its answer held no usable verdict, or an entry in it names no pair of the batch.
+  A component with nothing to propose is `skipped`, which is not a failure.
 "#;
 
 #[derive(Debug)]
@@ -216,8 +217,8 @@ fn parse_f64(argv: &[String], i: usize, name: &str) -> Result<f64, String> {
     let v = argv
         .get(i)
         .ok_or_else(|| format!("{name} requires a value"))?;
-    v.parse::<f64>()
-        .map_err(|_| format!("{name} expects a float, got: {v}"))
+    epigraph_cli::float_args::finite(v)
+        .map_err(|_| format!("{name} expects a finite number, got: {v}"))
 }
 fn parse_u32(argv: &[String], i: usize, name: &str) -> Result<u32, String> {
     let v = argv

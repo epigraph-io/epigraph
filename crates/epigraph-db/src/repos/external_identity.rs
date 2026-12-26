@@ -19,14 +19,28 @@
 //! row security. An identity naming only records the viewer cannot read
 //! resolves to no match, exactly like one nobody declared.
 //!
+//! # One identity, one key
+//!
+//! A scheme is lower-cased. An id is kept as written, except a DOI: DOI names
+//! are case-insensitive, so [`ExternalRef::new`] and migration 493's trigger
+//! both key them on their ASCII-lower-cased form. `properties.external` keeps
+//! the source's spelling on a record written by anyone else.
+//!
 //! # Import semantics
 //!
-//! [`ExternalIdentityRepository::import_claim_conn`]: the same identity with
-//! the same content is a no-op; the same identity with changed content
-//! supersedes the current record (lineage through `supersedes`, and the
-//! successor inherits the retired record's identities); a new identity
-//! inserts. Edges and papers have no supersession yet, so they are resolved
-//! but not imported here.
+//! For every kind, the same identity with the same content is a no-op and a
+//! new identity inserts. Changed content depends on what the kind can do:
+//!
+//! | kind | changed content |
+//! |---|---|
+//! | claim ([`ExternalIdentityRepository::import_claim_conn`]) | supersedes: `supersedes` lineage, the successor inherits the identities |
+//! | edge ([`ExternalIdentityRepository::import_edge_conn`]) | the edge is retracted and a new one written with its identities; the retired crosswalk row is the lineage |
+//! | paper ([`ExternalIdentityRepository::import_paper_conn`]) | reported, nothing written: a stored title or journal is corrected by the maintenance path only |
+//!
+//! Content that a RETIRED holder of the identity already had (a withdrawn
+//! record, or a source that went back to an earlier version) is refused for
+//! claims and edges: an import never revives a retired record, nor writes its
+//! content again under the same identity.
 
 use serde::Serialize;
 use sqlx::FromRow;
@@ -34,7 +48,16 @@ use uuid::Uuid;
 
 use crate::errors::DbError;
 use crate::repos::claim::{ClaimRepository, SupersedeActor};
+use crate::repos::edge::{
+    EdgeRepository, EdgeWithdrawal, EDGE_IN_FORCE, EDGE_RETRACT_DEFERRAL_REASON,
+};
 use crate::repos::edge_signature::EdgeSigningKey;
+use crate::repos::paper::{
+    canonical_document_key, is_placeholder_document_key, PaperRepository, StoredPaper,
+};
+use epigraph_core::edge::relationships::{
+    canonical_relationship, is_symmetric_claim_relationship, relationship_spellings,
+};
 use epigraph_core::{Claim, ClaimId, TenancyDecl};
 use epigraph_crypto::ContentHasher;
 
@@ -44,9 +67,12 @@ pub const MAX_EXTERNAL_ID_CHARS: usize = 2048;
 /// Longest version, in characters (423's `external_identifiers_version_shape`).
 pub const MAX_EXTERNAL_VERSION_CHARS: usize = 256;
 
-/// One external identity, normalised as 423's trigger stores it: the scheme
-/// lower-cased and trimmed, the id and version trimmed, an empty version
-/// absent.
+/// The one scheme whose ids are case-insensitive (migration 493).
+const DOI_SCHEME: &str = "doi";
+
+/// One external identity, normalised as the crosswalk's trigger stores it
+/// (423, 493): the scheme lower-cased and trimmed, the id and version trimmed,
+/// a `doi` id lower-cased (ASCII letters), an empty version absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExternalRef {
     pub scheme: String,
@@ -65,7 +91,11 @@ impl ExternalRef {
         // `trim_matches(' ')`, not `trim()`: SQL's `btrim` strips spaces
         // only, and both sides must store and look up the same string.
         let scheme = scheme.trim_matches(' ').to_ascii_lowercase();
-        let id = id.trim_matches(' ').to_string();
+        let mut id = id.trim_matches(' ').to_string();
+        if scheme == DOI_SCHEME {
+            // ASCII only, as 493's `lower(.. COLLATE "C")`.
+            id.make_ascii_lowercase();
+        }
         let version = version
             .map(|v| v.trim_matches(' '))
             .filter(|v| !v.is_empty())
@@ -150,6 +180,97 @@ pub struct ClaimImport<'a> {
     pub reason: &'a str,
 }
 
+/// The claim -> claim relationships an import may write, in their stored
+/// spelling: what a source record can state about two statements. Structure
+/// (document order, decomposition, workflow plans), identity and lineage links
+/// and authorship are written by their own acts, never by an import.
+pub const IMPORTABLE_EDGE_RELATIONSHIPS: &[&str] = &[
+    "supports",
+    "refutes",
+    "contradicts",
+    "corroborates",
+    "relates_to",
+    "elaborates",
+    "generalizes",
+    "specializes",
+    "refines",
+    "cites",
+    "qualifies",
+];
+
+/// One claim -> claim edge import: the identity and the edge as the source
+/// now states it.
+pub struct EdgeImport<'a> {
+    pub external: &'a ExternalRef,
+    pub source_claim: Uuid,
+    pub target_claim: Uuid,
+    /// One of [`IMPORTABLE_EDGE_RELATIONSHIPS`] (the case-folded ones in any
+    /// case).
+    pub relationship: &'a str,
+    /// The edge's other properties, a JSON object. Not `external`, which is
+    /// written from the identity.
+    pub properties: Option<&'a serde_json::Value>,
+    /// The scope the identity is unique in. An edge's owner group is derived
+    /// by the database from its ends and its writer, so this is checked
+    /// against the stored edge, never written.
+    pub owner_group_id: Uuid,
+}
+
+/// What [`ExternalIdentityRepository::import_edge_conn`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalEdgeImport {
+    /// The identity's edge already states this: nothing written.
+    Unchanged { edge_id: Uuid },
+    /// The source changed: `old` is retracted, `new` carries its identities.
+    Superseded { old: Uuid, new: Uuid },
+    /// The identity was new: `edge_id` carries it.
+    Inserted { edge_id: Uuid },
+    /// This link is already in force as `edge_id`, which does not declare the
+    /// identity. Nothing written: a second edge would state one fact twice.
+    Undeclared { edge_id: Uuid },
+}
+
+/// One paper import: the identity and the bibliographic record as the source
+/// now states it.
+pub struct PaperImport<'a> {
+    pub external: &'a ExternalRef,
+    /// The document key `papers.doi` holds (a DOI, or the ingest's own key),
+    /// as the source writes it. Separate from the identity: a paper can be
+    /// imported under a scheme that is no DOI.
+    pub document_key: &'a str,
+    pub title: Option<&'a str>,
+    pub journal: Option<&'a str>,
+    /// Must be [`TenancyDecl::Declared`], as for a claim.
+    pub decl: TenancyDecl,
+}
+
+/// What [`ExternalIdentityRepository::import_paper_conn`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalPaperImport {
+    /// The identity's paper already holds everything the source states.
+    Unchanged { paper_id: Uuid },
+    /// A title or journal the paper lacked was filled in.
+    Filled { paper_id: Uuid },
+    /// The source states another title, journal or document key than the
+    /// paper holds. Nothing written: a paper has no successor, and a stored
+    /// value is corrected by the maintenance path only.
+    Changed { paper_id: Uuid },
+    /// The identity and the document were new: `paper_id` carries the identity.
+    Inserted { paper_id: Uuid },
+    /// The document is already stored as `paper_id`, which does not declare
+    /// the identity. Nothing written: an ingest's session declares a paper's
+    /// identity only when it creates the paper.
+    Undeclared { paper_id: Uuid },
+}
+
+/// A record of an identity, seen by an edge import: `(kind, id, is_current,
+/// states what the source states now, properties.external)`; the last two are
+/// absent for a record that is no edge the session reads.
+type IdentityRecord = (String, Uuid, bool, Option<bool>, Option<serde_json::Value>);
+
+/// A paper's compared fields: `(id, doi, title, journal, declares)`.
+type StoredPaperFields = (Uuid, String, Option<String>, Option<String>, bool);
+
 pub struct ExternalIdentityRepository;
 
 impl ExternalIdentityRepository {
@@ -212,17 +333,21 @@ impl ExternalIdentityRepository {
     ///   ([`ClaimRepository::create_signed_reporting_conn`]) and declares the
     ///   identity.
     ///
+    /// Before either write, content that a retired claim of this identity in
+    /// the owner group already had is refused: the source went back to an
+    /// earlier version, or its record was withdrawn here.
+    ///
     /// Concurrent imports of one identity in one owner group serialize on a
     /// transaction-scoped advisory lock, so two first imports insert once.
     ///
     /// # Errors
     /// * [`DbError::InvalidData`] when `decl` is not declared, when the
     ///   identity's current record in the owner group is not a claim, when
-    ///   the identity has no current holder and the content exists only as a
-    ///   retired claim (a withdrawn or superseded record is not revived by a
-    ///   re-import), or when the claim's content already exists from the same
-    ///   agent in another owner group (the identity would be keyed where the
-    ///   caller did not ask);
+    ///   the content is that of a retired claim (one of this identity, or, for
+    ///   a new identity, any the content dedup finds: a withdrawn or superseded
+    ///   record is not revived by a re-import), or when the claim's content
+    ///   already exists from the same agent in another owner group (the
+    ///   identity would be keyed where the caller did not ask);
     /// * whatever the claim writes return (a refused write, a unique
     ///   violation from 423 when the owner group's holder is hidden from the
     ///   caller).
@@ -237,22 +362,10 @@ impl ExternalIdentityRepository {
         import: ClaimImport<'_>,
     ) -> Result<ExternalImport, DbError> {
         let TenancyDecl::Declared { owner_group_id, .. } = import.decl else {
-            return Err(DbError::InvalidData {
-                reason: "an external import declares its owner group; it is never inherited"
-                    .to_string(),
-            });
+            return Err(undeclared_scope());
         };
         let ext = import.external;
-
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended( \
-                 'epigraph.external_identity:' || $1::text || ':' || $2 || ':' || $3, 0))",
-        )
-        .bind(owner_group_id)
-        .bind(&ext.scheme)
-        .bind(&ext.id)
-        .execute(&mut *conn)
-        .await?;
+        lock_identity(&mut *conn, owner_group_id, ext).await?;
 
         let holder: Option<(String, Uuid, Option<Vec<u8>>)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path. The caller's stamped transaction; 423's row policy and claims' row security hide a holder the caller cannot read, and this read only decides the import it guards.
@@ -269,18 +382,35 @@ impl ExternalIdentityRepository {
         .await?;
 
         let entry = serde_json::Value::Array(vec![ext.to_json()]);
+        let hash = ContentHasher::hash(import.claim.content.as_bytes());
+        match &holder {
+            Some((kind, _, _)) if kind != "claim" => {
+                return Err(held_by_another_kind(ext, kind, "claim"))
+            }
+            Some((_, id, stored)) if stored.as_deref() == Some(hash.as_slice()) => {
+                return Ok(ExternalImport::Unchanged { claim_id: *id });
+            }
+            _ => {}
+        }
+        let retired: bool = sqlx::query_scalar(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, as the holder read above.
+             SELECT EXISTS (SELECT 1 FROM external_identifiers x
+                              JOIN claims c ON c.id = x.record_id
+                             WHERE x.record_kind = 'claim' AND NOT x.is_current
+                               AND x.record_group_id = $1 AND x.scheme = $2
+                               AND x.external_id = $3 AND c.content_hash = $4)"#,
+        )
+        .bind(owner_group_id)
+        .bind(&ext.scheme)
+        .bind(&ext.id)
+        .bind(hash.as_slice())
+        .fetch_one(&mut *conn)
+        .await?;
+        if retired {
+            return Err(retired_content(ext, "claim"));
+        }
         match holder {
-            Some((kind, _, _)) if kind != "claim" => Err(DbError::InvalidData {
-                reason: format!(
-                    "external identity {}:{} names a {kind} in this owner group, not a claim",
-                    ext.scheme, ext.id
-                ),
-            }),
-            Some((_, old, stored)) => {
-                let hash = ContentHasher::hash(import.claim.content.as_bytes());
-                if stored.as_deref() == Some(hash.as_slice()) {
-                    return Ok(ExternalImport::Unchanged { claim_id: old });
-                }
+            Some((_, old, _)) => {
                 let (new, old) = ClaimRepository::supersede_act_conn(
                     &mut *conn,
                     key,
@@ -300,6 +430,7 @@ impl ExternalIdentityRepository {
                     import.claim,
                     import.decl,
                     import.signer_id,
+                    None,
                 )
                 .await?;
                 let id: Uuid = row.id.into();
@@ -365,7 +496,9 @@ impl ExternalIdentityRepository {
                                                   THEN s.properties -> 'external'
                                                   ELSE '[]'::jsonb END) el
                                    WHERE NOT (lower(btrim(el ->> 'scheme')) = $3
-                                              AND btrim(el ->> 'id') = $4)),
+                                              AND CASE WHEN $3 = 'doi'
+                                                       THEN lower(btrim(el ->> 'id') COLLATE "C")
+                                                       ELSE btrim(el ->> 'id') END = $4)),
                                  '[]'::jsonb) || $5::jsonb),
                     updated_at = NOW()
                FROM claims s
@@ -390,6 +523,436 @@ impl ExternalIdentityRepository {
         }
         Ok(())
     }
+
+    /// Import a claim -> claim edge under `import.external` in the owner group
+    /// `import.owner_group_id`, on the caller's stamped transaction:
+    ///
+    /// * the identity's current edge there has the same ends, relationship and
+    ///   properties: [`ExternalEdgeImport::Unchanged`]. The ends of a symmetric
+    ///   relationship are compared as a pair, and a changed `version` alone is
+    ///   no change;
+    /// * it states something else: it is retracted
+    ///   ([`EdgeRepository::retract_by_id`], with the belief inputs keyed on
+    ///   it withdrawn, as every edge retraction does) and a new edge is written
+    ///   carrying every identity it declared, this one at its new version;
+    /// * no current edge: the edge is created and declares the identity.
+    ///
+    /// When the link the source states is already in force as an edge that does
+    /// not hold the identity, nothing is written
+    /// ([`ExternalEdgeImport::Undeclared`]).
+    ///
+    /// The caller owns what follows a new edge on the other link paths: the
+    /// compound-contradiction guard before, the belief wiring and the event
+    /// after. On an error it rolls its transaction back.
+    ///
+    /// # Errors
+    /// * [`DbError::NotFound`] for an end `viewer` may not read, exactly as for
+    ///   one that does not exist;
+    /// * [`DbError::InvalidData`] for a relationship outside
+    ///   [`IMPORTABLE_EDGE_RELATIONSHIPS`], a self-loop, properties that are no
+    ///   object or carry `external` or a reserved key, an identity whose
+    ///   current record is no edge, content a retired edge of this identity
+    ///   already had, or an edge the database placed in another owner group;
+    /// * whatever the edge writes return.
+    pub async fn import_edge_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        key: Option<EdgeSigningKey<'_>>,
+        import: EdgeImport<'_>,
+    ) -> Result<ExternalEdgeImport, DbError> {
+        let ext = import.external;
+        let relationship = canonical_relationship(import.relationship);
+        let content = import
+            .properties
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(reason) = edge_import_refusal(&import, relationship, &content) {
+            return Err(DbError::InvalidData { reason });
+        }
+        let (source, target) = (import.source_claim, import.target_claim);
+        let symmetric = is_symmetric_claim_relationship(relationship);
+
+        let sql = viewer.splice(
+            "SELECT c.id FROM claims c WHERE c.id = ANY($1) /* {VISIBILITY:c} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(vec![source, target]);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let readable = q.fetch_all(&mut *conn).await?;
+        if let Some(missing) = [source, target].into_iter().find(|e| !readable.contains(e)) {
+            return Err(DbError::NotFound {
+                entity: "Claim".to_string(),
+                id: missing,
+            });
+        }
+
+        lock_identity(&mut *conn, import.owner_group_id, ext).await?;
+
+        // Every record of the identity in the owner group, the current one
+        // first, and whether it states what the source states now.
+        let rows: Vec<IdentityRecord> =
+            sqlx::query_as(
+                r#"-- VISIBILITY-EXEMPT: WRITE path. The caller's stamped transaction; 423's row policy and edges' row security hide what the caller cannot read, and this read only decides the import it guards.
+                 SELECT x.record_kind, x.record_id, x.is_current,
+                        e.source_type = 'claim' AND e.target_type = 'claim'
+                          AND e.relationship = $4 AND (e.properties - 'external') = $7
+                          AND ((e.source_id = $5 AND e.target_id = $6)
+                               OR ($8 AND e.source_id = $6 AND e.target_id = $5)),
+                        e.properties -> 'external'
+                   FROM external_identifiers x
+                   LEFT JOIN edges e ON x.record_kind = 'edge' AND e.id = x.record_id
+                  WHERE x.record_group_id = $1 AND x.scheme = $2 AND x.external_id = $3
+                  ORDER BY x.is_current DESC"#,
+            )
+            .bind(import.owner_group_id)
+            .bind(&ext.scheme)
+            .bind(&ext.id)
+            .bind(relationship)
+            .bind(source)
+            .bind(target)
+            .bind(&content)
+            .bind(symmetric)
+            .fetch_all(&mut *conn)
+            .await?;
+        let holder = rows.first().filter(|r| r.2);
+        if let Some((kind, id, _, same, _)) = holder {
+            if kind != "edge" {
+                return Err(held_by_another_kind(ext, kind, "edge"));
+            }
+            if *same == Some(true) {
+                return Ok(ExternalEdgeImport::Unchanged { edge_id: *id });
+            }
+        }
+        if rows.iter().any(|r| !r.2 && r.3 == Some(true)) {
+            return Err(retired_content(ext, "edge"));
+        }
+        let old = holder.map(|r| r.1);
+
+        let in_force: Option<Uuid> = sqlx::query_scalar(&format!(
+            "-- VISIBILITY-EXEMPT: WRITE path, the dedup probe of the edge writers.\n\
+             SELECT e.id FROM edges e \
+              WHERE ((e.source_id = $1 AND e.target_id = $2) \
+                     OR ($3 AND e.source_id = $2 AND e.target_id = $1)) \
+                AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                AND e.relationship = ANY($4) AND {EDGE_IN_FORCE} \
+                AND e.id IS DISTINCT FROM $5 \
+              ORDER BY e.created_at, e.id LIMIT 1"
+        ))
+        .bind(source)
+        .bind(target)
+        .bind(symmetric)
+        .bind(relationship_spellings(relationship))
+        .bind(old)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(edge_id) = in_force {
+            return Ok(ExternalEdgeImport::Undeclared { edge_id });
+        }
+
+        if let Some(old) = old {
+            if !EdgeRepository::retract_by_id(&mut *conn, old).await? {
+                return Err(DbError::NotFound {
+                    entity: "edge".to_string(),
+                    id: old,
+                });
+            }
+            EdgeRepository::withdraw_edge_bbas_conn(
+                &mut *conn,
+                old,
+                EdgeWithdrawal::Retracted,
+                None,
+                EDGE_RETRACT_DEFERRAL_REASON,
+            )
+            .await?;
+        }
+
+        // The identities go into the INSERT: the edge is attested over its
+        // properties, so they are part of what is signed.
+        let mut properties = content;
+        properties["external"] = identities_with(holder.and_then(|r| r.4.as_ref()), ext);
+        let (row, created) = if symmetric {
+            EdgeRepository::create_symmetric_if_absent_row_signed_conn(
+                &mut *conn,
+                key,
+                source,
+                target,
+                relationship,
+                Some(properties),
+                None,
+                None,
+            )
+            .await?
+        } else {
+            EdgeRepository::create_if_not_exists_signed_conn(
+                &mut *conn,
+                key,
+                source,
+                "claim",
+                target,
+                "claim",
+                relationship,
+                Some(properties),
+                None,
+                None,
+            )
+            .await?
+        };
+        let new = row.id;
+        let owner: Option<Uuid> = sqlx::query_scalar(
+            r#"-- VISIBILITY-EXEMPT: WRITE path. Reads back the owner group the database gave the edge this import just wrote.
+             SELECT owner_group_id FROM edges WHERE id = $1"#,
+        )
+        .bind(new)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+        if !created || owner != Some(import.owner_group_id) {
+            return Err(DbError::InvalidData {
+                reason: if created {
+                    "the database places an edge between these claims in another owner group \
+                     than the import names; import it there"
+                } else {
+                    "another writer linked these claims while this import ran; run it again"
+                }
+                .to_string(),
+            });
+        }
+        Ok(match old {
+            Some(old) => ExternalEdgeImport::Superseded { old, new },
+            None => ExternalEdgeImport::Inserted { edge_id: new },
+        })
+    }
+
+    /// Import a paper under `import.external` in the declared scope, on the
+    /// caller's stamped transaction. The identity's paper there, else the
+    /// scope's paper of `document_key`, is compared field by field with what
+    /// the source states (a field the source leaves out is not compared); see
+    /// [`ExternalPaperImport`] for each outcome. No stored value is replaced.
+    ///
+    /// # Errors
+    /// * [`DbError::InvalidData`] when `decl` is not declared, when the
+    ///   document key is a placeholder, or when the identity's current record
+    ///   in the owner group is no paper;
+    /// * whatever [`PaperRepository::get_or_create_stored`] returns.
+    pub async fn import_paper_conn(
+        conn: &mut sqlx::PgConnection,
+        import: PaperImport<'_>,
+    ) -> Result<ExternalPaperImport, DbError> {
+        let TenancyDecl::Declared { owner_group_id, .. } = import.decl else {
+            return Err(undeclared_scope());
+        };
+        let ext = import.external;
+        if is_placeholder_document_key(import.document_key) {
+            return Err(DbError::InvalidData {
+                reason: "a paper import names its document; the document key is empty or a \
+                         placeholder"
+                    .to_string(),
+            });
+        }
+        lock_identity(&mut *conn, owner_group_id, ext).await?;
+
+        let holder: Option<(String, Uuid)> = sqlx::query_as(
+            r#"-- VISIBILITY-EXEMPT: WRITE path, as `import_claim_conn`'s holder read.
+             SELECT record_kind, record_id FROM external_identifiers
+              WHERE record_group_id = $1 AND scheme = $2 AND external_id = $3 AND is_current"#,
+        )
+        .bind(owner_group_id)
+        .bind(&ext.scheme)
+        .bind(&ext.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let found = match holder {
+            Some((kind, _)) if kind != "paper" => {
+                return Err(held_by_another_kind(ext, &kind, "paper"))
+            }
+            Some((_, id)) => Some(id),
+            None => {
+                PaperRepository::find_in_scope(&mut *conn, import.document_key, import.decl).await?
+            }
+        };
+
+        let Some(paper_id) = found else {
+            let properties = serde_json::json!({ "external": [ext.to_json()] });
+            let StoredPaper { id, .. } = PaperRepository::get_or_create_declaring(
+                &mut *conn,
+                import.document_key,
+                import.title,
+                import.journal,
+                import.decl,
+                None,
+                Some(&properties),
+            )
+            .await?;
+            // A concurrent ingest of the document can have won the insert.
+            let declares = paper_fields(&mut *conn, id, ext)
+                .await?
+                .is_some_and(|p| p.4);
+            return Ok(if declares {
+                ExternalPaperImport::Inserted { paper_id: id }
+            } else {
+                ExternalPaperImport::Undeclared { paper_id: id }
+            });
+        };
+
+        let Some((_, doi, title, journal, declares)) =
+            paper_fields(&mut *conn, paper_id, ext).await?
+        else {
+            return Err(DbError::NotFound {
+                entity: "Paper".to_string(),
+                id: paper_id,
+            });
+        };
+        if !declares {
+            return Ok(ExternalPaperImport::Undeclared { paper_id });
+        }
+        let differs = |stated: Option<&str>, stored: &Option<String>| matches!((stated, stored), (Some(a), Some(b)) if a != b);
+        if !canonical_document_key(&doi)
+            .eq_ignore_ascii_case(&canonical_document_key(import.document_key))
+            || differs(import.title, &title)
+            || differs(import.journal, &journal)
+        {
+            return Ok(ExternalPaperImport::Changed { paper_id });
+        }
+        if (import.title.is_none() || title.is_some())
+            && (import.journal.is_none() || journal.is_some())
+        {
+            return Ok(ExternalPaperImport::Unchanged { paper_id });
+        }
+        // The stored key, not the source's spelling of it: the lookup is
+        // case-exact, and another spelling would insert a second paper.
+        let filled = PaperRepository::get_or_create_stored(
+            &mut *conn,
+            &doi,
+            import.title,
+            import.journal,
+            import.decl,
+            None,
+        )
+        .await?;
+        if filled.id != paper_id {
+            return Err(DbError::InvalidData {
+                reason: "this document has more than one paper in the declared scope; merge \
+                         them, then import again"
+                    .to_string(),
+            });
+        }
+        Ok(ExternalPaperImport::Filled { paper_id })
+    }
+}
+
+/// Serialize imports of one identity in one owner group until the caller's
+/// transaction ends.
+async fn lock_identity(
+    conn: &mut sqlx::PgConnection,
+    owner_group_id: Uuid,
+    ext: &ExternalRef,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended( \
+             'epigraph.external_identity:' || $1::text || ':' || $2 || ':' || $3, 0))",
+    )
+    .bind(owner_group_id)
+    .bind(&ext.scheme)
+    .bind(&ext.id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The compared fields of paper `id`, and whether it declares `ext`.
+async fn paper_fields(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    ext: &ExternalRef,
+) -> Result<Option<StoredPaperFields>, DbError> {
+    Ok(sqlx::query_as(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. The import's own paper, on the caller's stamped transaction.
+         SELECT p.id, p.doi, p.title, p.journal,
+                EXISTS (SELECT 1 FROM external_identifiers x
+                         WHERE x.record_kind = 'paper' AND x.record_id = p.id
+                           AND x.scheme = $2 AND x.external_id = $3)
+           FROM papers p WHERE p.id = $1"#,
+    )
+    .bind(id)
+    .bind(&ext.scheme)
+    .bind(&ext.id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// `stored` (a record's `properties.external`) with `ext` in place of its
+/// entry for the same identity, or appended.
+fn identities_with(stored: Option<&serde_json::Value>, ext: &ExternalRef) -> serde_json::Value {
+    let field = |el: &serde_json::Value, k: &str| el[k].as_str().unwrap_or_default().to_string();
+    let mut all: Vec<serde_json::Value> = stored
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|el| {
+            ExternalRef::new(&field(el, "scheme"), &field(el, "id"), None)
+                .is_none_or(|r| (&r.scheme, &r.id) != (&ext.scheme, &ext.id))
+        })
+        .cloned()
+        .collect();
+    all.push(ext.to_json());
+    serde_json::Value::Array(all)
+}
+
+/// Why this edge is not one an import writes, or `None`. `relationship` is
+/// the canonical spelling of `import.relationship`.
+fn edge_import_refusal(
+    import: &EdgeImport<'_>,
+    relationship: &str,
+    properties: &serde_json::Value,
+) -> Option<String> {
+    if !IMPORTABLE_EDGE_RELATIONSHIPS.contains(&relationship) {
+        return Some(format!(
+            "relationship '{relationship}' is not one an import writes; it takes one of {}",
+            IMPORTABLE_EDGE_RELATIONSHIPS.join(", ")
+        ));
+    }
+    if import.source_claim == import.target_claim {
+        return Some("an edge links two different claims".to_string());
+    }
+    if !properties.is_object() {
+        return Some("an edge's properties are a JSON object".to_string());
+    }
+    if properties.get("external").is_some() {
+        return Some(
+            "an imported edge's properties do not carry `external`; it is written from the \
+             import's identity"
+                .to_string(),
+        );
+    }
+    crate::repos::claim::reserved_edge_property_refusal(properties).map(str::to_string)
+}
+
+fn undeclared_scope() -> DbError {
+    DbError::InvalidData {
+        reason: "an external import declares its owner group; it is never inherited".to_string(),
+    }
+}
+
+fn held_by_another_kind(ext: &ExternalRef, held: &str, wanted: &str) -> DbError {
+    DbError::InvalidData {
+        reason: format!(
+            "external identity {}:{} names a record of kind {held} in this owner group, not \
+             {wanted}",
+            ext.scheme, ext.id
+        ),
+    }
+}
+
+fn retired_content(ext: &ExternalRef, kind: &str) -> DbError {
+    DbError::InvalidData {
+        reason: format!(
+            "the content stated for {}:{} is that of a retired {kind} of this identity, and an \
+             import does not bring a retired record back; nothing was written",
+            ext.scheme, ext.id
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -400,11 +963,22 @@ mod tests {
     fn an_identity_is_normalised_as_the_trigger_stores_it() {
         let r = ExternalRef::new(" DOI ", " 10.1000/X1 ", Some(" ")).expect("valid");
         assert_eq!(r.scheme, "doi");
-        assert_eq!(r.id, "10.1000/X1");
+        assert_eq!(r.id, "10.1000/x1", "a DOI is case-insensitive");
         assert_eq!(r.version, None);
         assert_eq!(
             r.to_json(),
-            serde_json::json!({"scheme": "doi", "id": "10.1000/X1"})
+            serde_json::json!({"scheme": "doi", "id": "10.1000/x1"})
+        );
+        // ASCII letters only, as the trigger folds them; and only for DOIs.
+        assert_eq!(
+            ExternalRef::new("doi", "10.1/\u{c9}A", None)
+                .expect("valid")
+                .id,
+            "10.1/\u{c9}a"
+        );
+        assert_eq!(
+            ExternalRef::new("nanopub", "RAbC", None).expect("valid").id,
+            "RAbC"
         );
         let v = ExternalRef::new("remote-epigraph", "abc", Some("2")).expect("valid");
         assert_eq!(v.to_json()["version"], "2");
@@ -421,5 +995,48 @@ mod tests {
         assert_eq!(ExternalRef::new("doi", &"x".repeat(2049), None), None);
         assert_eq!(ExternalRef::new("doi", "x", Some(&"v".repeat(257))), None);
         assert!(ExternalRef::new("at+uri.v-2", "x", None).is_some());
+    }
+
+    #[test]
+    fn a_successor_keeps_every_other_identity_and_one_entry_for_its_own() {
+        let ext = ExternalRef::new("doi", "10.1/a", Some("2")).expect("valid");
+        let stored = serde_json::json!([
+            {"scheme": "DOI", "id": " 10.1/A ", "version": "1"},
+            {"scheme": "nanopub", "id": "RA1"},
+        ]);
+        assert_eq!(
+            identities_with(Some(&stored), &ext),
+            serde_json::json!([
+                {"scheme": "nanopub", "id": "RA1"},
+                {"scheme": "doi", "id": "10.1/a", "version": "2"},
+            ])
+        );
+        assert_eq!(
+            identities_with(None, &ext),
+            serde_json::json!([ext.to_json()])
+        );
+    }
+
+    /// Every importable relationship is one the generic writers take between
+    /// two claims, in its stored spelling.
+    #[test]
+    fn an_importable_relationship_is_no_acts_own_edge() {
+        for rel in IMPORTABLE_EDGE_RELATIONSHIPS {
+            assert_eq!(canonical_relationship(rel), *rel);
+            assert!(!epigraph_core::edge::relationships::is_lineage_relationship(rel));
+            assert!(!epigraph_core::edge::relationships::is_retired_equivalence_spelling(rel));
+            assert_eq!(crate::authored_act_only_refusal(rel), None, "{rel}");
+            assert_eq!(crate::corroborated_act_only_refusal(rel), None, "{rel}");
+            assert_eq!(
+                crate::ingest_only_edge_refusal("claim", "claim", rel),
+                None,
+                "{rel}"
+            );
+            assert_eq!(
+                epigraph_core::relation_registry::write_refusal(rel, "claim", "claim"),
+                None,
+                "{rel}"
+            );
+        }
     }
 }

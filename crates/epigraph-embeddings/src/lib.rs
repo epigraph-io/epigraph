@@ -60,6 +60,8 @@ pub mod errors;
 pub mod normalizer;
 pub mod providers;
 pub mod rate_limiter;
+#[cfg(any(feature = "openai", feature = "jina", feature = "local"))]
+pub mod refusal;
 pub mod service;
 pub mod tokenizer;
 

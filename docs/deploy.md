@@ -56,7 +56,7 @@ installed name of the template; you may install it under another.
 | MCP server | `epigraph-mcp-full` (`epigraph-mcp`) | `--database-url` / `DATABASE_URL` | its own login, a member of `epigraph_app`, made like the API login (step 4) | stdio by default. HTTP with `--listen`, which needs `--jwt-secret`. Same refusal on `MAINTENANCE_DATABASE_URL`, on every transport. |
 | Migrator | `epigraph-migrate` (`epigraph-api`) | `MIGRATION_DATABASE_URL` (falls back to `DATABASE_URL` with a WARN, shown only when `RUST_LOG` enables `warn`; the default filter shows errors only) | the migration login: the schema owner or a superuser | Applies every embedded migration up to the build's head, then exits. |
 | Cascade replay | `replay_deferred_cascades` (`epigraph-cli`) | `MAINTENANCE_DATABASE_URL` (**required**; no fallback) and `DATABASE_URL` (naming the same database) | the maintenance login | Applies the cascades every request process defers. Suggested unit: `epigraph-cascade-replay.timer`. |
-| Job drain | `drain_jobs` (`epigraph-api`) | `MAINTENANCE_DATABASE_URL` (**required**) and `DATABASE_URL` (the same database) | the maintenance login | Drains the job queue once per run. Suggested unit: `epigraph-jobs-drain.timer`. Exits 0 drained, 1 a job failed, 5 a privatization plan is stranded in `applying` or `reverting` (reported on every run until aborted and reverted; `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs no handler claims, 3 out of time (treat 3 as success, and 4 and 5 as failures). On an instance whose embedding provider does not own `claims.embedding` (anything but OpenAI), add `--cancel-pending embedding_generation` to the unit's command line: since migration 375 every new claim enqueues an `embedding_generation` job, which that drain registers no handler for, so without the flag every run exits 4 (see the scheduled-jobs table below). |
+| Job drain | `drain_jobs` (`epigraph-api`) | `MAINTENANCE_DATABASE_URL` (**required**) and `DATABASE_URL` (the same database) | the maintenance login | Drains the job queue once per run. Suggested unit: `epigraph-jobs-drain.timer`. Exits 0 drained, 1 a job failed, 5 a privatization plan is stranded in `applying` or `reverting` (reported on every run until aborted and reverted; `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs no handler claims, 3 out of time (treat 3 as success, and 4 and 5 as failures). On an instance whose embedding provider does not own `claims.embedding` (anything but OpenAI), add `--cancel-pending embedding_generation` to the unit's command line: since migration 375 every new claim enqueues an `embedding_generation` job, which that drain registers no handler for, so without the flag every run exits 4 (see the scheduled-jobs table below). If claims are unsealed on that instance, add `--cancel-pending evidence_embedding_generation` too. |
 | Operator CLI | `epigraph-operator` (`epigraph-cli`) | `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` **only** | the maintenance login (some verbs need a superuser; each says so) | Audited administrative acts. No fallback to any other variable. |
 | Other CLIs | `bootstrap_clients`, `embed_backfill`, `embedding_audit`, `recompute_claim_belief`, `epigraph-tenancy-backfill`, `unmark_duplicate`, `sweep_semantic_duplicates`, `backfill_evidence_type`, `prune_recall_events` and others (`epigraph-cli`) | `MAINTENANCE_DATABASE_URL`, falling back to `DATABASE_URL` with a WARN | the maintenance login | Some refuse the fallback (see section 5). `decompose_claims --as-agent <id>` runs on the application login. |
 
@@ -121,7 +121,10 @@ SQLX_OFFLINE=true cargo build --release --locked \
 
 Add `--features epigraph-api/tls` to that command if the API terminates TLS
 itself (step 8). The build needs Rust 1.88 or newer, `pkg-config` and the
-OpenSSL headers; see the quickstart's prerequisites. Build every binary you
+OpenSSL headers; see the quickstart's prerequisites. `rust-toolchain.toml`
+makes rustup use the stable toolchain here. Check that `rustc --version`, run in
+the checkout, prints no `-nightly`: a nightly build compiles code affected by
+RUSTSEC-2026-0620 (`docs/audits/curve25519-dalek-5.md`). Build every binary you
 deploy from the same commit. Several deploy orders below depend on it.
 
 **Check:** the newest file in `migrations/` is embedded in the build. See
@@ -512,12 +515,12 @@ neither.
 
 | Job | Command | Cadence | Notes |
 |---|---|---|---|
-| Cascade replay | `replay_deferred_cascades --max-failures 20` | every 90 s (the binary's own documentation) | Exit 2 while a cascade is stuck: read the report and `--retire <event id> --reason <text>` it. `--report-only` is a read-only staleness check that takes no lock. |
-| Job drain | `drain_jobs` | your choice; one run drains until empty or `--max-runtime` (default 50 min) | Exit 0 drained (or `{"locked": true}`), 1 a job failed or the run could not start, 5 a privatization plan is stranded in `applying` or `reverting` with no job to finish it (the report's `stranded_privatization_plans` names each; reported on every run until it is recovered, see `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs of a type this run has no handler for are waiting (the report's `pending_unregistered` names each type and its count; typically `embedding_generation` on an instance whose embedding provider may not write `claims.embedding`, which wait until a drain that registers the type runs), 3 out of time with work pending. Treat 4 and 5 as failures (do not add either to `SuccessExitStatus=`). On an instance that will never register the type, run `drain_jobs --cancel-pending <TYPE>` (repeatable): that run sets the type's pending jobs `cancelled`, lists them in `cancelled_unregistered`, and refuses (exit 1, nothing written) a type it has a handler for. For `embedding_generation` this is not a one-off clean-up: since migration 375 (the `claims_enqueue_embedding` outbox trigger) every new claim that commits without a vector enqueues one, so an instance whose provider does not own `claims.embedding` (Jina, or the development mock) must pass `--cancel-pending embedding_generation` on EVERY run, in the unit's `ExecStart=`, or every run exits 4. A run with the flag cancels again just before its end-of-run count and does not count the named type, so a claim that commits while it runs does not turn it into exit 4 (that job is cancelled by the next run). Do not add it on an instance whose provider is OpenAI: there the type has a handler, and every run would exit 1. Cancelling an `embedding_generation` job leaves its claim's `claims.embedding` NULL; `embed_backfill` refills missing vectors, and needs an OpenAI key. `epigraph-cli reembed` does NOT restore them: it writes `embedding_3072`. While the embedding provider is rate limiting, failing, unreachable or refusing the sign-in, `embedding_generation` jobs stay `pending` without using up their attempts: the run stops claiming that type after three such failures in a row (`paused_provider_unavailable` in the report, with the due jobs left waiting), carries on with the other types and exits 1; a later run embeds the claims once the provider answers. A job older than 7 days does use its attempts, and the run that spends the last one sets it `failed` and lists it in `failures` with an error that starts `given up:`; `embed_backfill` then restores that claim's vector. |
+| Cascade replay | `replay_deferred_cascades --max-failures 20` | every 90 s (the binary's own documentation) | Exit 2 while a cascade is stuck: read the report and `--retire <event id> --reason <text>` it. Also exit 2 while the repair after a publicize or share has waited an hour or more for an open client transaction: the message names its server process id (`pg_stat_activity.pid`); end that transaction, there is nothing to retire. `--report-only` is a read-only staleness check that takes no lock. |
+| Job drain | `drain_jobs` | your choice; one run drains until empty or `--max-runtime` (default 50 min) | Exit 0 drained (or `{"locked": true}`), 1 a job failed or the run could not start, 5 a privatization plan is stranded in `applying` or `reverting` with no job to finish it (the report's `stranded_privatization_plans` names each; reported on every run until it is recovered, see `docs/tenancy.md`, "A plan stranded in `applying` or `reverting`"), 4 pending jobs of a type this run has no handler for are waiting (the report's `pending_unregistered` names each type and its count; typically `embedding_generation` on an instance whose embedding provider may not write `claims.embedding`, which wait until a drain that registers the type runs), 3 out of time with work pending. Treat 4 and 5 as failures (do not add either to `SuccessExitStatus=`). On an instance that will never register the type, run `drain_jobs --cancel-pending <TYPE>` (repeatable): that run sets the type's pending jobs `cancelled`, lists them in `cancelled_unregistered`, and refuses (exit 1, nothing written) a type it has a handler for. For `embedding_generation` this is not a one-off clean-up: since migration 375 (the `claims_enqueue_embedding` outbox trigger) every new claim that commits without a vector enqueues one, so an instance whose provider does not own `claims.embedding` (Jina, or the development mock) must pass `--cancel-pending embedding_generation` on EVERY run, in the unit's `ExecStart=`, or every run exits 4. A run with the flag cancels again just before its end-of-run count and does not count the named type, so a claim that commits while it runs does not turn it into exit 4 (that job is cancelled by the next run). Do not add it on an instance whose provider is OpenAI: there the type has a handler, and every run would exit 1. `evidence_embedding_generation`, which an unseal queues once per figure, has a handler under the same condition: such an instance passes `--cancel-pending evidence_embedding_generation` as well if claims are unsealed on it (no backfill fills `evidence.embedding`; `docs/tenancy.md`, "Known gaps in what unseal restores", lists the figures whose job was cancelled, skipped them or gave up, and queues them again). Deploy `drain_jobs` before or with the API that queues it: an older `drain_jobs` leaves these jobs pending and exits 4. Cancelling an `embedding_generation` job leaves its claim's `claims.embedding` NULL; `embed_backfill` refills missing vectors, and needs an OpenAI key. `epigraph-cli reembed` does NOT restore them: it writes `embedding_3072`. While the embedding provider is rate limiting, failing, unreachable or refusing the sign-in, `embedding_generation` jobs stay `pending` without using up their attempts: the run stops claiming that type after three such failures in a row (`paused_provider_unavailable` in the report, with the due jobs left waiting), carries on with the other types and exits 1; a later run embeds the claims once the provider answers. A job older than 7 days does use its attempts, and the run that spends the last one sets it `failed` and lists it in `failures` with an error that starts `given up:`; `embed_backfill` then restores that claim's vector. |
 | Belief recompute queue drain | `recompute_claim_belief --from-queue --limit 20000 --disk-path <db data volume> --disk-check-cmd <backup check> --snapshot-dir <wave dir>` (`epigraph-cli`) | every 5 min | Recomputes the cached belief of every claim migration 386's triggers queued (a BBA of the claim, or a belief-moving edge into it, was written) before the run started, oldest first, each in one transaction that deletes exactly the queue rows it took (a write committed meanwhile stays queued for the next run); stdout reports `dequeued:` (claims), `rows:` (queue rows deleted), `busy:` (another transaction held the claim; left queued, not a failure) and `gone:` (the claim was deleted), and `vacated:` (claims whose last cache-owning BBA was retracted, which take the explicit vacuous cache; see the `recompute_claim_belief` bullets below). Exit 2 a claim's recompute failed (it stays queued, so every later run fails on it too until it is fixed: read the claim id from the run's stderr, repair its input or recompute it by list, or drop it from the queue on the maintenance login with `DELETE FROM belief_recompute_queue WHERE claim_id = '<id>'`), 3 the belief-mode check refused (the environment file needs `EPIGRAPH_API_URL`) or a wave record could not be written, 4 the disk gate stopped it. `--snapshot-dir` writes one wave file per run with work (`restore_belief_cache --from <file>` undoes it); nothing prunes them. The queue starts empty at migrate: queue known-stale caches by hand (`INSERT INTO belief_recompute_queue (claim_id, reason) SELECT id, 'operator' FROM claims WHERE ...`, maintenance login). A bulk re-tenant or backfill of BBAs or edges queues every claim it touches (one row per claim per statement), and the following runs refold them all. `--dry-run` prints how many claims are queued. The template's backup check is `epigraph-backup-check`, which reads the file the next row keeps. |
 | Backup status file | `epigraph-backup-status` (a script in `deploy/systemd/`) | every 15 min, as root | Runs `EPIGRAPH_BACKUP_HEALTH_CMD`, your own command that exits 0 only when the last backup succeeded, the newest backup is younger than a limit you set and WAL archiving works, and writes the verdict and the time (nothing else) to `/var/lib/epigraph-backup-status/status`. Exit 1 when unhealthy, when the command takes longer than `EPIGRAPH_BACKUP_HEALTH_TIMEOUT` seconds (default 300) and when none is set. `epigraph-backup-check` then lets a job whose user cannot run that command refuse to write: it exits 1 when the file is missing, malformed, not root's, unhealthy, or older than `--max-age` (default 2700 seconds; keep it above the timer's interval plus the command's time). A backup that turns bad is therefore seen at the next status run, not at once. |
 | Confirmation check | `epigraph-operator verify-confirmations` (`epigraph-cli`) | hourly | Re-verifies every stored passkey confirmation ("The offline confirmation verifier", section 10). Exit 2 on a finding, on every run until it is dealt with, and 1 when it could not check: treat both as failures. Its environment file holds `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` (the maintenance login), `EPIGRAPH_WEBAUTHN_RP_ID` and `EPIGRAPH_WEBAUTHN_ORIGIN`. Compare those two values with the API's before the first run: a wrong one records a lasting security event for every genuine confirmation. |
-| Cross-source matching of recent claims | `epigraph-sweep-lock cross_source_sweep --recent --window 1d --limit 25 --calibration <file> --apply` (a script in `deploy/systemd/`; `epigraph-cli`, built with `--features genai`) | 5 min after the last run ended | Matches each claim written in the last day once it is embedded, and writes `CORROBORATES` and `contradicts` edges for the pairs the LLM verifier approves, without review. Needs an LLM credential (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) and, for the probes that look for contradicting claims, `OPENAI_API_KEY`; both providers are paid and are sent claim text. `--calibration` names the file whose `[matcher]` table sets the thresholds; the template takes it from `CALIBRATION_PATH` in the environment file, and a file that is missing or does not parse, or none named, fails the run. The script runs the sweep under one shared lock, `/var/lib/epigraph-sweep/lock`: a run that finds it held prints that it was skipped and exits 0. Any other scheduled `cross_source_sweep` must run through the same script and name the same calibration file. A failed run leaves its claims due. Do not schedule it with `--dry-run`: a dry run marks the claims scanned, and an applying sweep then passes over them for seven days (`--count-only` marks nothing). |
+| Cross-source matching of recent claims | `epigraph-sweep-lock cross_source_sweep --recent --window 1d --limit 25 --max-model-calls 50 --calibration <file> --apply` (a script in `deploy/systemd/`; `epigraph-cli`, built with `--features genai`) | 5 min after the last run ended | Matches each claim written in the last day once it is embedded, and writes `CORROBORATES` and `contradicts` edges for the pairs the LLM verifier approves, without review. Needs an LLM credential (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) and, for the probes that look for contradicting claims, `OPENAI_API_KEY`; both providers are paid and are sent claim text. `--calibration` names the file whose `[matcher]` table sets the thresholds; the template takes it from `CALIBRATION_PATH` in the environment file, and a file that is missing or does not parse, or none named, fails the run. The script runs the sweep under one shared lock, `/var/lib/epigraph-sweep/lock`: a run that finds it held prints that it was skipped and exits 0. Any other scheduled `cross_source_sweep` must run through the same script and name the same calibration file. A failed run leaves its claims due. Do not schedule it with `--dry-run`: a dry run marks the claims scanned, and an applying sweep then passes over them for seven days (`--count-only` marks nothing). |
 | Corroboration-orphan screen | `epigraph-hallucination-orphans` (a script in `deploy/systemd/`), which runs `epigraph-operator hallucination-screen orphans` | weekly | Writes `orphans-<date>.json`, the confident claims nothing corroborates, to `EPIGRAPH_SCREEN_OUTPUT_DIR` (the template: `/var/lib/epigraph-hallucination-screen`), which must exist and be closed to group and others. `EPIGRAPH_SCREEN_VIEWER` is the agent whose read scope applies: the report quotes the private claims that agent may read. Reads only. Its environment file holds `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` and `EPIGRAPH_SCREEN_VIEWER`. Two runs on an unchanged corpus write identical bytes, so the date is in the file name and the report's own `run_date` is always `1970-01-01`; an edge whose validity window closes between two runs still changes the report. Nothing prunes the reports. |
 | Scheduled job enqueue | `enqueue_job --job '{"ClusterGraph":{"resolution":1.0,"retain_runs":3}}' --unique` (`epigraph-cli`) | your choice (e.g. nightly, before a drain) | Validates the job as an `EpiGraphJob` (an unknown or removed kind, a retired kind with no handler (`TruthPropagation`, `ReputationUpdate`, `WebhookNotification`, `DataCleanup`), a stray field and the privatization kinds are refused, nothing written) and enqueues it through `PostgresJobQueue`, the queue `drain_jobs` runs; never `INSERT INTO jobs` by hand. `MAINTENANCE_DATABASE_URL` is required (no fallback). `--unique` writes nothing when a job of the same type is already pending (report `outcome: already_pending`, exit 0); `--dry-run` validates and connects to nothing; the job may come on stdin. Enqueue only a type `drain_jobs` has a handler for (`cluster_graph`), or every drain exits 4. After the drain has run a `ClusterGraph`, name its neighbourhoods with `scripts/label_themes_llm.py --neighborhoods`. |
 | Embedding backfill | `embed_backfill` | as needed | Fills `NULL` claim embeddings and `workflows.goal_embedding`. Needs `OPENAI_API_KEY`. `--space <name>` instead fills a registered local embedding space from a model served on this host's loopback address: claims only, `OPENAI_API_KEY` unused, and exit 1 with nothing written if the local model does not match the space (`docs/architecture/embedding-spaces.md`, "Running a local space"). `--allow-mock` (deterministic mock vectors, for a smoke run) is refused, exit 1 with nothing read or written, unless the database's name ends in `_test` or `EPIGRAPH_ENV=test` is set: a mock vector in a real database is served by recall as a real one and never refilled. |
@@ -642,6 +645,53 @@ do not schedule overlapping runs of them. `cross_source_sweep` takes none
 itself: run it through `epigraph-sweep-lock`, a run by hand included. Do not let
 theme maintenance and a theme rebuild overlap each other (both write `claim_themes`).
 
+A scheduled `cross_source_sweep` run (`epigraph-cli`) should name
+`--max-model-calls` itself, in its `ExecStart=` or crontab line, rather than
+rely on the binary's default, so that the schedule states how much one run may
+do. A run that reaches the cap exits 0, reports `model_call_cap_reached` and
+`unasked`, and leaves the seeds it did not finish due for the next run.
+
+What a sweep does when the model gives no usable verdict on a pair:
+
+- **On no pair of the run** (one pair or many): the run exits 1, reports
+  `no_usable_verdict: true`, and leaves every seed due. The run also asks the
+  model a control question about two fixed pairs (`control_answered`).
+  - Answered: the model works, so the declined pairs are noted on their
+    `match_candidates` rows. The next run does not ask about them again and
+    finishes their seeds. A claim the model always declines therefore fails one
+    run, or under a cap of a few calls up to one run per pair, and not every run.
+  - Not answered: nothing is noted, no further pair is asked about, and every run
+    exits 1 until the model or the prompt works again.
+- **On some pairs:** the run exits 0 and notes them (`given_up`). A seed is
+  finished when another of its pairs has a verdict; otherwise the next run
+  finishes it.
+- **A run with stored verdicts to use and nothing usable for the rest** exits 0
+  if the control question was answered.
+
+A call that fails (an HTTP error, or a rate limit on both tries) says nothing
+about its pairs. If the control question is answered, the batch is asked
+about again in parts, after the other batches, until the failing pair stands
+alone. The others get their verdicts; that pair is listed in `failed_pairs`,
+nothing is recorded about it, and its seed stays due and is asked about by the
+next run. Three failed calls in a row lead to the control question again, and a
+run on a model that no longer answers it stops there. A claim whose calls all
+fail is found by the same question as a declined one (below), and its other
+pairs then wait for the next run. Such a pair or claim takes about 10 to 15 calls
+of each run that takes its seed, so keep the cap well above that; under a cap of a
+few calls it can use up the whole run.
+
+A noted pair is `pending`, never rejected. It shows in the review queue with
+`verifier_declined: true`, and cannot be promoted until it has a new verdict (422,
+`VERIFIER_DECLINED`): one from before the note does not count. It can be rejected.
+It is asked about again when either claim's text, the model or the prompt changes.
+
+After three declined pairs of a claim that has no verdict in the run, the model is
+asked about that claim beside a fixed text, a second time if the reply cannot be
+used and is not a refusal. If it declines that too, the claim's
+other pairs are noted without asking, so such a claim costs about 10 calls however
+many candidates it has. Otherwise its other pairs are asked about as usual: what
+the model does with one claim settles nothing for its matches.
+
 ### Step 11 — Bind writers and arm, when you are ready
 
 A fresh database starts **unarmed**: claims by agents that are not bound to a
@@ -694,6 +744,7 @@ For the others, anything else is off.
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `EPIGRAPH_REDIRECT_URI` | — | Read because `providers.toml.example`'s Google provider names them (`client_id_env`, `client_secret_env`, `audience_env`, `redirect_uri_env`). Missing while the provider is configured → startup refusal (`env var ... not set`). `EPIGRAPH_REDIRECT_URI` is also read once at startup as the browser OAuth flow's legacy redirect fallback (after the caller's and the provider's; unset → `http://127.0.0.1:1`). |
 | `EPIGRAPH_PUBLIC_BASE_URL` | `http://localhost:8080` | The public origin, with no trailing slash. |
 | `EPIGRAPH_RESOURCE_METADATA_URL` | `${EPIGRAPH_PUBLIC_BASE_URL}/.well-known/oauth-protected-resource` | Advertised in every 401's `WWW-Authenticate`. A value that is empty, non-ASCII, contains a TAB, is not an absolute `http(s)://` URL, or cannot go in an HTTP header → exit 1. |
+| `EPIGRAPH_EXPLORER_BASE_URL` | unset | The Explorer's public address (an absolute `http(s)` URL, a path allowed). Set, a record address (`GET /r/<kind>/<uuid>`) asked for as `text/html` redirects to the Explorer's page for a claim, an agent or an evidence row; unset, record addresses offer JSON only. An unusable value, an empty one included → exit 1. |
 | `EPIGRAPH_PORT` | `8080` | The application port. |
 | `EPIGRAPH_BIND_ADDR` | `0.0.0.0` | The IP address the application listener binds (for example `127.0.0.1` behind a reverse proxy on the same host, or `::`). An IP address only; the port is `EPIGRAPH_PORT`. Not an IP address → exit 1. |
 | `EPIGRAPH_REQUEST_TIMEOUT_SECS` | `300` | Seconds a request may take before the server answers it `408 Request Timeout` and drops the handler. `0` turns the timeout off (warned at boot). The bound covers the time to the response headers, not a streamed body. A timeout that fires after a handler committed answers 408 for a write that happened, so keep it above your slowest legitimate request. Not a whole number → exit 1. |
@@ -768,11 +819,10 @@ For the others, anything else is off.
 | `EPIGRAPH_MCP_RECONNECT_SECS` | `30` | Period of the federation health timer: an unhealthy extension is re-dialled, a healthy one has its tool list re-read (and is demoted if it no longer answers). |
 | `EPIGRAPH_MCP_EXTENSION_CALL_TIMEOUT_SECS` | `300` | Longest a proxied federated `tools/call` may take before the gateway abandons it and answers the caller with a timeout. |
 | `EPIGRAPH_MCP_TOKEN_EXCHANGE_URL` | unset | The kernel's absolute `/oauth/token` URL (https, or http to a loopback host; anything else is a boot error). An http URL naming `localhost` is dialled as `127.0.0.1`, never resolved. A loopback URL is dialled directly, whatever proxy the environment names; a remote https URL keeps the environment's proxy settings. Every federated `tools/call` exchanges the caller's bearer there for a token of at most five minutes whose audience is the extension's name, and forwards only that; the caller's own bearer never reaches an extension. Unset with extensions mounted: every federated call is refused (warned at boot). The extension must accept `aud = <its name>`. |
-| `EPIGRAPH_MCP_PROFILE_ROOT`, `EPIGRAPH_MCP_PROFILE_PIN`, `EPIGRAPH_LABEL_DEDUP_INDEX_FAMILIES` | unset | Label-dedup tool configuration (`crates/epigraph-mcp/src/tools/label_dedup.rs`). |
 | `EPIGRAPH_MCP_STDIO_DRAIN_SECS` | `120` | stdio, the HTTP listener, and the operator `ingest-document` CLI. After the client disconnects (or, for the CLI, after its walk returns), how long the process waits for work its tools detached (a `queued` document ingest, post-commit embedding) before exiting. On the HTTP listener it bounds the whole stop after SIGTERM or SIGINT, from the signal: the listener stops accepting, gives open requests up to 10 s, ends the MCP sessions still open (which closes a client's open SSE stream), then waits for that work. A connected client's stream therefore holds every restart for about 10 s, during which new connections are refused. Keep the unit's `TimeoutStopSec` above it (plus a few seconds), or systemd kills the process mid-drain. `0` exits at once and abandons that work. |
 | `EPIGRAPH_MCP_SIGNING_KEY_RECHECK_SECS` | `30` | How often, in seconds, the running server re-checks that the claim and edge verifiers still admit its signing key (clamped to 1..=300), on every transport. A key no longer admitted (revoked, rotated out, window closed), or whose recorded window ends within 5 s, logs the reason and exits 1 at once, without draining detached work. In the separate-signing-key mode the key is watched from boot (boot already refused an inadmissible one). With `--agent-key` there is no boot check: a key not admitted at startup is logged (WARN, "do not admit this signing key") and the server keeps serving, and the watch stops it only once a key it saw admitted loses admission, so after such a stop a restart on the same key serves again. To rotate, register the new key and restart onto it before retiring the old one, as for the API. |
 | `EPIGRAPH_MCP_LOG_PAYLOADS` | off | Lifts the INFO cap on `rmcp` logging, which then writes request and result bodies to the log. Local debugging only. |
-| `RUST_LOG` | `epigraph_mcp=info,epigraph_service=info,tenancy=info` | Log filter, to stderr. `rmcp*` is capped at INFO regardless. An explicit value should keep `epigraph_service=info`: DS auto-wiring (`epigraph_service::ds_auto`) logs its warnings there. |
+| `RUST_LOG` | `epigraph_mcp=info,epigraph_service=info,tenancy=info,mcp.internal_error=error` | Log filter, to stderr. `rmcp*` is capped at INFO regardless. An explicit value should keep `epigraph_service=info`: DS auto-wiring (`epigraph_service::ds_auto`) logs its warnings there. It should also keep `mcp.internal_error=error`: the cause of an error whose reply is redacted is logged there and nowhere else. |
 | `CALIBRATION_PATH`, the belief-mode variables | as for the API | |
 
 The MCP server does not read `EPIGRAPH_API_URL`: it talks to the database,
@@ -816,8 +866,8 @@ not to the API.
 | `EPIGRAPH_INGEST_AGENT_KEY` | `ingest_document` (the `--agent-key` flag's variable; conflicts with `--agent-key-file`) | The signing agent's Ed25519 secret key, 64 hex characters. One of the flag, the file or this variable is required: there is no default signer, and the publicly computable `document-ingest-cli` key is refused. Prefer the variable or the file to the flag, whose value every local user can see in the process list. |
 | `EPIGRAPH_LOCAL_EMBEDDING_URL` | `embed_backfill --space` (the `--local-embedding-url` flag's variable) | The Text-Embeddings-Inference server that serves the space's model: a loopback IP address, for example `http://127.0.0.1:8080`. Used with `--space` only ([Running a local space](architecture/embedding-spaces.md#running-a-local-space)). |
 | `EPIGRAPH_LOCAL_EMBEDDING_WEIGHTS` | `embed_backfill --space` (`--local-embedding-weights`) | The path of the weights file that server loaded. Its SHA-256 must be the space's `weights_hash`, or the run stops. |
-| `EPIGRAPH_GROUP_BASE_KEY` | `epigraph-privatize`: `seal` and `unseal` (the `--base-key-hex` flag's variable; conflicts with `--base-key-file`), `reseal` (`--new-base-key-hex`) | A group base key, 64 hex characters: the key the content is sealed under, and for `reseal` the key to re-seal under. The server never holds it, so `seal` and `unseal` stop without it or the file. |
-| `EPIGRAPH_GROUP_OLD_BASE_KEY` | `epigraph-privatize reseal` (`--old-base-key-hex`) | The base key the content is sealed under now, before the rotation `reseal` moves it off. |
+| `EPIGRAPH_GROUP_BASE_KEY` | `epigraph-privatize`: `seal` and `unseal` (the `--base-key-hex` flag's variable; for `seal` it conflicts with `--base-key-file`), `reseal` (`--new-base-key-hex`; conflicts with `--new-base-key-file`) | A group base key with the epoch it belongs to, `EPOCH=HEX` (64 hex characters): the key the content is sealed under, and for `reseal` the key to re-seal under. `unseal` takes several, separated by commas. The server never holds it, so every one of them stops without it or the file. A value without its epoch is refused. The `-hex` flags are deprecated on the command line, where they print a warning; the variable is not. |
+| `EPIGRAPH_GROUP_OLD_BASE_KEY` | `epigraph-privatize reseal` (`--old-base-key-hex`) | The base keys the content is sealed under now, before the rotations `reseal` moves it off: `EPOCH=HEX`, several separated by commas. Added to those `--old-base-key-file` names. |
 | `DECOMPOSE_FIXTURE_PATH` | `decompose_claims --provider fixture` | A JSON file of canned decompositions keyed by claim text, for a deterministic run of the write path without LLM credentials. `--provider fixture` without it is refused; every other provider ignores it. |
 | `CALIBRATION_PATH` | `scripts/run_assessment_worker.py` and `scripts/lib/tiered_enrichment.py::auto_tier` | The file whose `[conformal.quantiles]` Tier-1 routing reads; unset, the repository's `calibration.toml`. Unlike the Rust binaries, the scripts have no compiled-in copy to fall back to: a missing file or one without `[conformal.quantiles]` is an error, and the worker exits at startup (also under `--dry-run`). |
 
@@ -832,6 +882,7 @@ at a time.
 | `RERANK_API_KEY` | the MCP server, for `recall_with_context` called with `rerank: true` | unset | The key for a cross-encoder rerank service. Unset → the call degrades to plain ANN order with a warning. Set → the query and the candidate claims' content are sent to `RERANK_ENDPOINT`. |
 | `RERANK_ENDPOINT`, `RERANK_MODEL` | as above, only when `RERANK_API_KEY` is set | `https://api.cohere.com/v2/rerank`, `rerank-english-v3.0` | The rerank endpoint and the model it is asked for. |
 | `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` | the built-in Anthropic client (`epigraph_service::llm`, re-exported as the CLI's `enrichment::llm_client`): the CLIs that call an LLM (`decompose_claims`, `protocol_gen`, `method_search`, `embed_bridge`, `rerank_bridges`, `ingest_git --enricher llm`) and the API server in a `genai` build | unset | Credentials for the Anthropic API. The OAuth token is used when both are set. With neither, the `epigraph` auto-detect selector finds no active provider and the caller fails. |
+| `EPIGRAPH_CLAUDE_CREDENTIALS_FILE` | the same Anthropic client, with `CLAUDE_CODE_OAUTH_TOKEN` | unset | A file holding the current Claude login in the Claude CLI's shape (`claudeAiOauth.accessToken`), for a host where another process renews the login while the program runs. After a 401 to its OAuth token the client reads the file, for up to 5 seconds until it holds another token, and sends the call once more. The file is never written, and never read with an API key. Unset, or with no other token in the file, a 401 fails the call. |
 | `ENRICHMENT_MODEL` | the same client | `claude-sonnet-5-6` | The model that client requests. |
 | `EPIGRAPH_LLM_PROVIDER` | the API server, in a build with the `genai` feature | `anthropic` | The provider behind `POST /api/v1/analyze/unconstrained`: `anthropic`, `epigraph` (the first active registered provider), `mock`, or the name of a registered extension. Read once at startup (empty or blank is `anthropic`); a change needs a restart. The request's question is sent to it; the route requires `claims:admin`. A build without `genai` answers that route 503. |
 | `ENRICHMENT_LLM_PROVIDER` | `ingest_git --enricher llm` | `epigraph` | The provider selector for the commit enricher; same values. |
@@ -841,6 +892,7 @@ at a time.
 | `EPIGRAPH_ORCHESTRATOR_KEY_FILE` | `ingest_git --pr-ingest` (when `--orchestrator-key-file` is not given) | unset | A file holding the orchestrator agent's own Ed25519 seed as 64 hex characters (mode 0600). It is read before any network call and signs the PR node when the PR's orchestrator is that key's agent, as `EPIGRAPH_REQUIRE_SIGNATURES` needs. Unset, or a key whose agent is not the PR's orchestrator, leaves the PR node unsigned with a warning; it is then refused where `EPIGRAPH_REQUIRE_SIGNATURES` is on. |
 | `API_ENDPOINT` | `embed_bridge` | `http://localhost:8080` | The API's base URL for that CLI. |
 | `NLI_SERVICE_URL` | `NliClient::from_env` (`epigraph-cli`, `enrichment::nli_client`) | unset | The URL of an NLI classification service, which is POSTed `{premise, hypothesis}`. Read by `atom_faithfulness_audit`, which refuses to run without it (step 10's maintenance jobs). Point it at `services/nli` running the real model, not `NLI_STUB=1`. The client sets no request timeout, so bound the run with the unit's `TimeoutStartSec=`. |
+| `NLI_SERVICE_TOKEN` | `NliClient::from_env` (`epigraph-cli`) and `scripts/lib/nli_stance.py`; also the `services/nli` service itself | unset | The bearer token of that service: the same random value in the service's environment and in each client's (`openssl rand -hex 32`). The service scores nothing without it: it answers 503 when it has none and 401 to a request that does not carry it. The clients send it when it is set, so keep `NLI_SERVICE_URL` on the loopback or on `https://`. |
 
 ## 4. Database migrations
 
@@ -1179,9 +1231,8 @@ the `unmark_duplicate` CLI and `backfill_evidence_type` require
 work.
 
 - An un-mark has no deferred form. The `unmark_duplicate` CLI is the only
-  process that completes one: MCP `unmark_duplicate`, HTTP
-  `POST /api/v1/claims/:id/undedup` and `revert_label_dedup` with marks refuse
-  on a request server.
+  process that completes one: MCP `unmark_duplicate` and HTTP
+  `POST /api/v1/claims/:id/undedup` refuse on a request server.
 - `drain_jobs` also refuses a connection that does not satisfy
   `epigraph_bypass()`, whether or not row security is active yet.
 - Each timer and the sweep take their own session advisory lock, so a
@@ -1189,7 +1240,7 @@ work.
   `unmark_duplicate` takes the replay's lock instead. While a replay holds
   it, `unmark_duplicate` exits 1 with nothing written.
 - `replay_deferred_cascades --report-only` prints
-  `{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s"}`
+  `{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s","waiting","oldest_waiting_age_s"}`
   in a read-only transaction and takes no lock. Use it as the staleness check.
 
 `decompose_claims` needs the maintenance DSN only on its maintenance path. A
@@ -1613,6 +1664,7 @@ undocumented, not anonymous.
 | `POST /api/v1/ingest/paper`, `POST /api/v1/ingest/paper-url` | `claims:admin` | **403**. With the scope, a `source` that is not an arXiv id or arXiv DOI is **400** and an unknown body field (such as the removed `output_dir`) is **422**, before any file is written. |
 | `POST /api/v1/analyze/unconstrained` | `claims:admin` | **403**, checked before the body is parsed, so no provider call is made. |
 | `POST /api/v1/groups`, `POST /api/v1/communities` | `groups:write` | 403 |
+| `POST /api/v1/rulings/docket/:item_id/ruling` | `claims:write` **and** a registered human operator's own token | **403** for an agent client's token (even one naming the operator), a delegated run token, and a person not registered with `epigraph-operator register-human-operator`. The dossier route asks for `claims:write` only. |
 | `POST`/`DELETE /api/v1/groups/:id/members`, `POST /api/v1/communities/:id/members` | `groups:admin` **and** live membership | 403 |
 | `DELETE /api/v1/communities/:id/members/:perspective_id` | `groups:admin` **and** live membership, or the caller's own perspective | 403 |
 
@@ -1859,14 +1911,43 @@ separate feed, and an event in one is not implied to be in the other. A
 subscriber that must not miss claims should reconcile against the API
 rather than rely on webhooks alone.
 
-To reconcile, page with the `(since, after_id)` cursor: both surfaces take it
-and return `next_cursor` to pass back, and both take `group_id` (one of the
-caller's own groups) to narrow to events naming that group's readable claims.
-The cursor is not commit-ordered: an event that commits after a later-started
-one can land behind a cursor that has already moved past it. A consumer that
-must not miss events re-reads 300 seconds (`EVENTS_SINCE_OVERLAP_SECS`) behind
-its cursor and dedupes by event id. A write transaction longer than that
-window can still be missed.
+To reconcile, page with the `after` cursor: start with `after=start` (the
+whole log) or `after=now` (only what comes next), then pass each response's
+`next_cursor`, an opaque string, back as `after`. Each event the caller may
+read is served exactly once, even while others write, and the cursor can be
+stored across a consumer's restart (not across a database restore, below).
+Both surfaces also take `group_id` (one of the caller's own groups) to narrow to
+events naming that group's readable claims.
+
+* **`caught_up` says when to wait, not the page's length.** One page examines at
+  most 2,000 events (`EventRepository::LOG_SCAN_BUDGET`), so with a filter that
+  matches little a page can be short or empty long before the end. While
+  `caught_up` is `false`, page again at once from `next_cursor`. When it is
+  `true`, everything released so far has been read; newer events may still be
+  waiting behind an open write transaction (next point).
+* **An event passed over while hidden is not served later.** If the claim or
+  edge it names becomes readable to the consumer after the cursor has passed,
+  only a new pass from `after=start` delivers it.
+* **A long write transaction delays the feed.** An event is served only once
+  every older write transaction in the database CLUSTER (any database) has
+  ended. If the feed stands still while events are written, look for the
+  oldest one: `SELECT pid, datname, state, xact_start, backend_xid FROM
+  pg_stat_activity WHERE backend_xid IS NOT NULL ORDER BY age(backend_xid)
+  DESC LIMIT 5`, and `SELECT * FROM pg_prepared_xacts`.
+* **A restore that loses commits voids every cursor.** After point-in-time
+  recovery, an older backup, or failover to a standby that was behind, restart
+  every consumer from `after=start` and drop repeats by event id. Do this even
+  if no consumer reports an error: a cursor ahead of the log is refused only
+  until the transaction counter catches up with it, and from then on it skips
+  events silently. After a `pg_dump` is restored into a different cluster, also
+  repair the rows as the header of `migrations/499_events_written_xact.sql`
+  says.
+
+The older `(since, after_id)` cursor is not commit-ordered: an event that
+commits after a later-started one can land behind a cursor that has already
+moved past it. A consumer that stays on it re-reads 300 seconds
+(`EVENTS_SINCE_OVERLAP_SECS`) behind its cursor and dedupes by event id. A
+write transaction longer than that window can still be missed.
 
 ### Webhook egress guard
 
@@ -4188,6 +4269,89 @@ the refusal comes before the dry run rather than at the apply. A blank reason
 was accepted before when nothing retracted was purged; it is now refused
 whatever the frames hold.
 
+### `epigraph-operator wire-document-factors`: belief factors older ingests left out (no migration)
+
+A document's own claim-to-claim relationships (`supports`, `contradicts`, ...)
+move belief through one stored factor per edge. A first ingest stores every
+one, and a re-ingest of a document adds those an older ingest missed. This verb
+does the same for documents nobody will ingest again: it selects each belief
+edge between two claims that one paper asserts and that has no factor, and
+stores the factors in the ingest's own order, each signed by the agent that
+ingested the document and owned by the target claim's group.
+
+Install it with (or after) the `epigraph-api` and `epigraph-mcp` whose ingest
+wires every edge, so that no new document arrives with the gap.
+
+**1. Dry run, in a read-only session.** It needs a maintenance login (a member
+of `epigraph_maintenance`; no superuser, no `BYPASSRLS`) in
+`EPIGRAPH_OPERATOR_MAINTENANCE_DSN`, and writes nothing to the database:
+
+```bash
+PGOPTIONS='-c default_transaction_read_only=on' epigraph-operator wire-document-factors --out <new file>
+```
+
+Set `EPIGRAPH_API` and the server's belief settings as for the applied run. The
+summary's `belief modes:` line says whether they are the server's; do not
+approve a plan where they are not, because its beliefs would differ.
+
+It prints the counts and writes the whole plan as JSON to `--out` (mode 0600):
+every factor with its signer and the target's belief after it, every claim
+whose belief moves (before and after, largest change first), and every edge it
+leaves, with the reason. The last line says whether the session was read-only.
+The beliefs are computed by the wire's and the refold's own functions, not
+estimated; an edge whose effect cannot be computed without writing is left as
+`not_predicted`.
+
+| Left as | Meaning |
+|---|---|
+| `ended_edge`, `candidate`, `belief_neutral`, `retired_end` | the edge or one of its claims no longer takes part |
+| `ingest_agent_unproven` | no single ingesting agent is proven for the edge from the paper's `asserts`, `processed_by` and ingest records, so nobody can sign; an edge added by a second ingest at the same pipeline version is one |
+| `ingest_writer_differs` | the edge was written while one agent's ingest was open, or at its exact time, but its recorded writer is someone else |
+| `ingest_writer_unrecorded` | the edge was written while one agent's ingest was open, and it records no writer or is older than the last `epigraph_reown_legacy_edges_to_signer` run, which rewrites that record |
+| `ingest_unmarked` | the paper's `asserts` rows do not name the ingest, and no trace has the edge's exact time |
+| `source_not_readable`, `target_not_writable` | the ingesting agent (with its operator's teams) lacks that right today; this decides every edge across two groups |
+| `not_predicted` | the target's evidence is filed on another frame, or it is assigned another hypothesis |
+| `behind_held` | its source waits for an edge held for one of the reasons in the previous six rows |
+| `source_without_belief`, `vacuous` | there is nothing to pass on |
+
+For the four `ingest_` reasons the JSON also gives `likely_agent` when every
+trace of the paper names one agent. That is a hint for a decision by hand, not
+a proof, and the verb never signs by it.
+
+**2. Stop.** Have the plan reviewed and approved: beliefs move. A backup taken
+now is the only complete undo (see step 4).
+
+**3. Apply**, on the same login without `PGOPTIONS`, repeating the two counts:
+
+```bash
+epigraph-operator wire-document-factors --apply --confirm-edges <factors to store> --confirm-claims <claims whose belief moves> --manifest-out <new file> --reason "<why>"
+```
+
+It plans again and refuses, writing nothing, unless both counts are the same.
+Before each factor it checks the edge, and the agent's rights on both claims,
+once more; an edge that no longer passes is listed and left.
+Run it under the API server's belief modes; it refuses when it cannot read
+them or they differ (`--allow-mode-skew` overrides). Each batch of at most ten
+factors is one transaction that locks its target claims in id order, as an
+ingest does, so the services can stay up. A batch that loses a deadlock or a
+lock wait is undone and repeated. An edge that keeps failing is listed, and the
+edges behind it are left too, so no factor is taken from a belief that lacks
+one. Exit 0: all stored. 3: something was left, a `--max-batches` stop
+included; repeat from step 1. 1: refused, nothing written. 2: stopped on an
+error; committed batches stand.
+
+A factor keeps the belief its source had when it was stored. Factors that
+already exist are not taken again, so the summary counts those whose source
+moves.
+
+**4. Undo.** `epigraph-operator reverse-document-factors --manifest <file>`
+(dry run; `--apply --reason "<why>"` to do it) retracts the run's rows, newest
+first, each as its signer, and refolds each claim. The rows stay, retracted, so
+a later run does not store them again. A refold gives the belief the remaining
+rows support: a claim whose belief was out of date before the run does not
+return to that value. Such claims are counted, and the manifest holds their
+earlier values.
+
 ### The operator CLI at a glance
 
 Every verb runs on `EPIGRAPH_OPERATOR_MAINTENANCE_DSN`. Writes are audited,
@@ -4196,7 +4360,8 @@ the flags.
 
 **Exit codes: 3 means "not all of it".** `restrict-claims`, `reown-claims` and
 `reown-linked` exit 3 under `--apply` when they held a claim or left an
-eligible one unmoved (a `--max-batches` stop included). What they moved is
+eligible one unmoved (a `--max-batches` stop included), and
+`wire-document-factors` when it left a planned factor. What they moved is
 committed and in the manifest; read the held lines, then run again for the
 rest. A script that runs them under `set -e` must expect it.
 
@@ -4222,7 +4387,7 @@ when they refuse a listed line, and nothing is written then.
 | Passkeys and elevation | `passkey-enroll`, `list-passkeys`, `revoke-passkey`, `end-elevation`, `list-elevations`, `verify-confirmations` |
 | OAuth clients and scopes | `approve-client`, `grant-client-scope`, `revoke-client-scope`, `grant-authority-scope`, `revoke-authority-scope`, `register-team-authority-reader`, `revoke-team-authority-reader`, `suspend-client`, `revoke-client`, `sweep-dcr-clients`, `list-dcr-clients`, `arm-admin-scopes`, `disarm-admin-scopes`, `reown-oauth-clients` (and its `--reverse`) |
 | Prompt history | `backfill-snapshot-groups` (no reversal) |
-| Data hygiene | `delete-frames`, `retire-repeated-edges` (reversed by `reverse-repeated-edges`) |
+| Data hygiene | `delete-frames`, `retire-repeated-edges` (reversed by `reverse-repeated-edges`), `wire-document-factors` (reversed by `reverse-document-factors`), `retirement-drift` (read-only; exits 3 when a retirement record disagrees with the pointers and edges its act wrote) |
 
 **`retire-repeated-edges`: deploy first.** Before the first `--apply`, the API,
 the MCP server and every ingest binary must run a build that contains this verb.
@@ -5884,6 +6049,19 @@ here. Each migration's header is authoritative and holds its full undo.
 | 471 | A resolution of a challenge or a conflict is a claim (`claim_resolutions`, its definers, triggers on `claims`, `challenges` and `claim_encryption`). Apply BEFORE a binary built with it serves: that binary settles challenges, lists them, and answers `get_claim` through the new functions and table; without them the API still boots, and those paths error and write nothing. Install the `epigraph-operator` of the same build before the next restrict, regroup or re-own batch: it takes a claim's resolutions along, where an older one meets rows its census does not know and rolls the batch back. An older serving binary keeps working on the migrated database; it settles as before, writes no resolution claim, and is refused (`RSV04`) only on a challenge that a resolution claim already answers. Undo: `docs/runbooks/471-undo.sql`, binary first, export the table first. |
 | 472 | `analyses` carries the tenancy of the claims it concludes on (`concluded_claim_ids`, `owner_group_id`, `visibility`) under FORCEd row security, and follows them when they are re-tenanted; an edge onto an analysis and a ledger row about one take the analysis's own pair. Apply as the maintenance role or a superuser (`ANL01` otherwise, when the table holds rows), in a write-quiet window: it holds ACCESS EXCLUSIVE on `analyses` and SHARE ROW EXCLUSIVE on `claims` through the backfill (`lock_timeout` 3s; re-run on a timeout). **Measure first:** `SELECT count(*) FROM analyses` and how many have neither a `concludes` nor a `provides_evidence` edge onto a claim (those become readable to their agent's personal group only); `epigraph_node_tenancy` must still have 426's body and `epigraph_provenance_record_tenancy` 421's (`55000` otherwise, nothing changed). **Migrate, then restart on the binary built with it without a pause:** that binary lists the table in `FORCE_PROTECTED_SET` and writes the new column; an older binary's `POST /api/v1/analyses` is refused, an analysis its experiment loop records stays readable to its writer's own group only, and an older operator CLI rolls back a batch over a claim with analyses. See [An analysis recorded between 472 and its binary](#an-analysis-recorded-between-472-and-its-binary). Undo: `docs/runbooks/472-undo.sql` after rolling the binary back, and before 470's, 426's and 421's undos. |
 | 475 | A guard on which `agents` rows may be given to a group (`AGN01`, `AGN02`, 42501), their edges following in the same statement, and 406's and 368's edge followers re-stated over `epigraph_node_tenancy`. **No order against the binaries**; `epigraph-operator scope-authors` needs it. **Precondition** (`55000`, nothing changed): `md5(prosrc)` of `epigraph_paper_edges_follow()` is `6f2f9aa5b0997857eeeb1c38f9c357df` and of `epigraph_workflow_edges_follow()` `464606f1a5c70c667be59d108f0d5182`, and no INVALID or different index stands under one of its six index names (the error names it and the `DROP INDEX CONCURRENTLY` to run). No row is changed. **Build the indexes first** on a database with a large `claims`, `edges` or `mass_functions` table: run the six `CREATE INDEX` statements of the file's section 0 by hand as `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, one at a time and outside a transaction, and check that each is valid (`SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid`); the migration keeps them and takes no lock on those tables. Otherwise it builds them itself, and writes to those tables wait for the scans and until it commits; a transaction that writes two of them meanwhile can deadlock with it (`40P01`: one side is rolled back, the writer or the migration), so run it at a quiet moment. Creating the triggers takes a brief lock against writes on `agents` and gives up after 3 s (retry at a quiet moment). Undo: `docs/runbooks/475-undo.sql`, before 470's, 406's, 405's and 368's (which refuse, `55000`, while 475 stands). |
+| 476 | Publicizing or sharing claims takes their author records along: widened in place, or merged into the target scope's record with the same recorded ORCID (`agent_merges`, `agent_kept_distinct`, `epigraph_widen_act_authors`, the redirect, the named merge and the revert). **Migrate before the binary**: its `get_agent` and `GET /api/v1/agents/:id` call `epigraph_agent_merged_into`, and answer an error without it. An older serving binary keeps working on the migrated database; its two acts already move the authors, and only their answer does not list them. **Needs 475** (its principal rule). **Measure first** (maintenance connection): public ORCIDs recorded on more than one public author record, expected 0, since a merge needs one survivor. **Precondition** (`55000`, nothing changed): `epigraph_widen_act_papers` still has 406's body (`md5(prosrc)` `b3d09bdaa2877f37bcd445eb1f7eb615`). Takes no table lock that blocks reads (`lock_timeout` 3s; re-run on a timeout). A merge is taken back with `epigraph_revert_agent_merge(merge id, reason)`, and two records are joined by a person with `epigraph-operator merge-authors`. Undo: `docs/runbooks/476-undo.sql`, binary first, then 479's undo, then this one, before the undos of 475 (which refuses while 476 stands), 472, 470, 456, 455, 406, 405 and 368. It refuses while 479 is in place, and while a merge is not reverted or a pair is marked as kept distinct. |
+| 478 | Objects that a table older than migration 001 can lack: the column `edges.prov_type`, the CHECK `evidence_signature_requires_signer`, and an `epigraph_agent_principal_reason` that answers whatever columns `source_artifacts` has. **Apply BEFORE a binary that compares `edges.prov_type`** (a supersession and `epigraph-operator retire-repeated-edges` do; they fail with `42703` without it). An older binary does not read the column. **Precondition** (`55000`, nothing changed): the function holds 475's `source_artifacts` arm once. **Measure first:** `SELECT count(*) FROM evidence WHERE (signature IS NULL) <> (signer_id IS NULL)`, expected 0: a row it counts can no longer be updated (`23514`) until its signature and signer agree; and `SELECT has_table_privilege('epigraph_maintenance', 'public.source_artifacts', 'SELECT')`, expected true: the function runs as that role and otherwise fails with `42501`. Where the column or the CHECK is missing it takes ACCESS EXCLUSIVE on `evidence` and `edges` until it commits, for catalog changes only (no scan, no rewrite), and gives up after waiting 3 s for a lock (retry at a quiet moment); otherwise it locks no table. No row is changed. The CHECK is added NOT VALID; `ALTER TABLE evidence VALIDATE CONSTRAINT evidence_signature_requires_signer` may be run later by hand. Undo: `docs/runbooks/478-undo.sql`, which leaves the column. |
+| 479 | A row attached to a claim by a member of its group (`evidence`, `mass_functions`, `reasoning_traces`, `challenges`, `claim_frames`), and a share of a claim, take the claim row lock a narrowing or a publicize takes, first and in id order. **Order:** deploy it with, or after, the binaries of #1495, in which re-assessment locks the claim first. The binary calls `epigraph_lock_claims_for_share` before a share where the function exists, so either may go first; until both are in place a share and another write to the same claims can stop each other, which ends in a retry. **Precondition** (`55000`, nothing changed): `md5(prosrc)` of `epigraph_attach_writer_owner()` is `9c3d9eea0cef6a2cf580ca30518064aa` and of the four-argument `epigraph_share_claims_with_team` `70eca50dbb3eea0accd0fc683c73fef7`. It needs 476 (same refusal without it). No row is changed. Creating the trigger takes a brief lock against writes on `claim_frames` and gives up after 3 s (retry at a quiet moment). Afterwards an attach waits for a transaction that holds its claim, and a share for one that holds a claim it is joined to by an edge, or a public claim that one of its authors is credited on. Undo: `docs/runbooks/479-undo.sql`, before 476's (whose functions the share calls while 479 stands; then 475's), and before 469's and 456's (which refuse, `55000`, while 479 stands). |
+| 480 | A claim an UPDATE makes embeddable again without a vector (current again, `telemetry` or `properties.event` removed) queues one embedding job in the same transaction, as 375 does for an insert. **No order against the binaries**; the drain's provider must own `claims.embedding`, as for 375. Its index build blocks writes to `jobs`, and so claim inserts, for one scan: on a large `jobs`, first run by hand, as a superuser, the file's `CREATE FUNCTION public.epigraph_embedding_job_claim_id`, then its `CREATE INDEX` as `CREATE INDEX CONCURRENTLY`, and check that the index is valid; 480 then keeps it and takes no lock on `jobs`. It refuses (`55000`, nothing changed) an index named `jobs_pending_claim_embedding_idx` that is INVALID or has another definition: `DROP INDEX CONCURRENTLY` it and re-run. The runner must be a superuser (`LKP03`, 42501), as for 335. `lock_timeout` 3s: a busy table fails it with nothing changed; re-run. Claims that came back before it get no job: run `embed_backfill`. 476 to 479 are other changes' numbers. |
+| 482 | An edge between two public claims is owned by the group that owns its source claim; a session that does not write for that group is refused (`LNK01`, 42501). A world-owned source keeps the writer's group, and edges with an evidence or workflow end are unchanged. **Migrate first, then every binary in the same window**: a 482 binary's privatization apply and revert need `epigraph_edge_claim_source_owner`, and some workflow edits `epigraph_add_plan_claim_link` or `epigraph_remove_plan_step_link` (`42883` without them, nothing written), and an older binary fails a whole document ingest that links from another group's claim, where a 482 binary writes the rest and lists the link. **Precondition** (`55000`, nothing changed): `epigraph_edges_tenancy` is 413's body (`aab630ac54ca790bd6609a088ba5e572`) and `epigraph_publicize_claims` 455's (`e3a6c51fe83deecafe08e774fe401b8d`). No row is changed. Afterwards `decompose_claims --as-agent` skips a parent another group owns (`skipped_parent_not_written`); the maintenance run covers it. A workflow edit that links from a plan claim its caller does not write for goes through the new definer `epigraph_add_plan_claim_link` (same authority as the plan's `executes` edge; one `workflows.plan_claim_link_write` audit row per link), and a step inserted between two others takes out the `step_follows` link it replaces through `epigraph_remove_plan_step_link` (one `workflows.plan_step_link_remove` row per link), so an older binary's `claims:admin` `add_step` on a team's public plan is refused until it is replaced. Undo: `docs/runbooks/482-undo.sql`. |
+| 483 | `analyses.input_evidence_ids` is dropped; an analysis's inputs are its `interpreted_by` edges. **At least one deploy AFTER the binaries that stopped using the column, never with them:** an older API or `experiment` CLI names it whenever it files or reads an analysis, and each of those statements then fails (`42703`). `epigraph-migrate` applies every pending file, so keep 483 out of the release that carries the code change. Check that every running binary is newer before applying, and **update every installed `experiment` CLI too**: it is not a service, and an old one fails on `analyze`. **Save the arrays first**, `id, input_evidence_ids` of every analysis whose array is not empty, to a private file: the undo does not bring them back. Run as a superuser or a maintenance login that owns the table (`42501` otherwise). **Precondition** (`55000`, nothing changed): no array names an existing evidence or claim row that has no `interpreted_by` edge onto its analysis; write the missing edge, or remove the id if it was never an input, and run it again. **Measure first** with the query in the migration's guard; references to rows that no longer exist go with the column and are counted in a NOTICE. It holds ACCESS EXCLUSIVE on `analyses` for the check and the drop (`lock_timeout` 3s; run it again on a timeout). Undo: `docs/runbooks/483-undo.sql`, BEFORE rolling back to a binary that names the column; the column comes back empty. |
+| 484 | A row an operated agent attaches to a claim of a team its operator writes (the five tables of 479) takes the same claim row lock, first. **Order:** after 479, so with, or after, the binaries of #1495 as 479 says; none of its own. **Precondition** (`55000`, nothing changed): `md5(prosrc)` of `epigraph_attach_writer_owner()` is `18a52556785554d98d57116e3a726e1d` and of `epigraph_claim_frame_attach_lock()` `defbd21ec1e8168273e06c4eb8448096`. No row is changed and no table is locked. Afterwards such an attach waits for a transaction that holds its claim. Undo: `docs/runbooks/484-undo.sql`, before 479's (which refuses, `55000`, while 484 stands). |
+| 485 | `tasks` becomes maintenance-only: FORCEd row security with one bypass-only policy, and the application role loses INSERT, UPDATE and DELETE on it (it keeps SELECT and reads no row). No row changes. An application session can no longer insert or update an edge with a `task` end (`23503`, the answer for an endpoint it cannot read). **Migrate before, or with,** the API binary that lists the table in `FORCE_PROTECTED_SET`: that binary refuses to serve where the table is not FORCEd. An older binary keeps serving; one that still has the task routes lists no task and is refused every write to one. **Precondition** (`55000`, nothing changed): the table carries no other policy and no tenancy column. `ACCESS EXCLUSIVE` on this table for an instant under `lock_timeout = '3s'`; re-run on a timeout. **Measure first:** the table's rows (`SELECT count(*), max(updated_at) FROM tasks`), the edges with a `task` end, and that nothing outside this repository uses the table on the application login. Undo: `docs/runbooks/485-undo.sql` after rolling the binary back. |
+| 486 | A record of each new `decomposes_to` or `derived_from` link between a public claim and a group's claim, in `public_restatement_log`, readable on the maintenance DSN only. It refuses nothing. **No order** against the binaries or other migrations. `CREATE TRIGGER` on `edges` waits for open writers (`lock_timeout` 3s; re-run on a timeout). How to read it: `docs/tenancy.md`, "The restatement log". Undo: `docs/runbooks/486-undo.sql`, in any order; it keeps the table. |
+| 488 | When a community membership ends, the community's stored scoped beliefs that counted the perspective are deleted by a trigger on `community_members`, whichever group owns the claim. **Apply before the binary built with it,** which leaves that cleanup to the trigger; an older binary keeps working on the migrated database. No row is changed; it takes SHARE ROW EXCLUSIVE on `community_members` for an instant (`lock_timeout` 3s; re-run on a timeout). Undo: `docs/runbooks/488-undo.sql`, binary first. |
+| 489 | The retirement record gains a cause, the operator the retirer acted for, and whether it was written live or afterwards. **Apply before the binary built with it**: that binary names `retired_cause` in every supersession and reads it in `get_claim`, so without the column both fail (`42703`, nothing written). An older binary keeps working on the migrated database; its retirements get the operator and `live`, and no cause. **Install the `epigraph-operator` of the same build before the next `type-retirements --apply`**: an older one leaves `retired_provenance` NULL. A precondition refuses (`55000`, nothing changed) unless `md5(prosrc)` of `epigraph_claims_retirement_record_guard()` is `b3b142bc66326542d82afe69bfa8044c`, of `epigraph_claims_retirement_record_integrity()` `6262188c53ea42eed520eed35b17b8f8` and of `epigraph_claims_reopen_audit()` `0e40f4ef18734a114152066a7a46124e`. Takes ACCESS EXCLUSIVE on `claims` for catalog changes only (no scan, no rewrite) and gives up after 3 s; re-run at a quiet moment. Undo: `docs/runbooks/489-undo.sql` after rolling the binary back, and before `446-undo.sql`, `440-undo.sql` and `398-undo.sql`. |
+| 494 | The run columns of `experiments`, `hypothesis_id` nullable, and a guarded ledger row per recorded revision (`RUN01` to `RUN08`). **Migrate before the binary**: it reads the new columns. An older binary runs unchanged on a migrated database while no run without a hypothesis exists. **Precondition** (`55000`, nothing changed): `md5(prosrc)` of `epigraph_experiment_inherit_tenancy()` is `20522b2892c8b3627b0f9bc5aa190fb0`, of `epigraph_provenance_record_tenancy(text, uuid)` `aaffabe02d6907082ed7c9ae507a6a9b` and of `epigraph_agent_principal_reason(uuid)` `758b406d78f92be6584e5e31a602e19f`. **Check first** that `SELECT count(*) FROM provenance_log WHERE record_type = 'experiment'` is 0: no earlier code writes such a row, and the new unique index reads a revision number from each. No row is changed. Takes `ACCESS EXCLUSIVE` on `experiments` and `SHARE ROW EXCLUSIVE` on `agents` and `provenance_log` (writers wait) for one scan of `experiments` and one of `provenance_log`: run it at a quiet moment when the ledger is large. A lock not taken within 3 s aborts it with nothing changed; run it again. Undo: `docs/runbooks/494-undo.sql`, after rolling the binary back and before the undos of 475, 472, 457, 426 and 421; it refuses while a run without a hypothesis exists. |
+| 496 | `edges` gets back two CHECKs of migration 001 that a table older than 001 can lack: `edges_no_self_loop` and `edges_relationship_not_empty`, each only where it is missing. **No order against the binaries.** No row is read or changed: they are added `NOT VALID`, so old rows that break a rule stay, but can then only be deleted, not updated (`23514`, also when only `valid_to` is set). **Before it**, list them and retire those that should be retired: `SELECT id, source_type, source_id, relationship, valid_to FROM edges WHERE (source_id = target_id AND source_type = target_type) OR length(trim(relationship)) = 0`. **Locks:** none where both stand; otherwise `ACCESS EXCLUSIVE` on `edges` for a catalog change whose time does not depend on the table's size. Reads and writes of `edges` queue behind it while it waits for running transactions, at most 3 s, after which it fails with nothing changed (retry at a quiet moment). **After it**, once no row breaks a rule: `ALTER TABLE edges VALIDATE CONSTRAINT <name>`, which scans the table under `SHARE UPDATE EXCLUSIVE` and blocks no read or write. Undo: `docs/runbooks/496-undo.sql`, in any order. |
 
 The md5 values above are copied from the migrations' own preconditions. They
 are properties of the public function bodies, not of any deployment.
@@ -6111,6 +6289,7 @@ change is a new migration.
 | `074-undo.sql` | 074 | — | 074 is a one-way door. Read this before applying 074 to anything you cannot rebuild. |
 | `079-undo.sql` | FORCE on every protected relation (the kill switch) | — | Run the copy from the tree you are rolling back to, and finish with its VERIFY query. A stale copy leaves a partially FORCEd set, and the API then refuses to boot. |
 | `084-undo.sql` | 084 (recreates the EMPTY shape of `ownership` only) | — | 084 is a one-way door. |
+| `489-undo.sql` | 489 (restores 440's guard body, 446's two bodies and 398's and 446's triggers; drops the three columns and their CHECKs) | `446-undo.sql`, `440-undo.sql`, `398-undo.sql` | Roll back the binary built with 489 first: it names a dropped column. Discards every recorded cause, operator and provenance. Refuses while a later body of any of the three is in place. |
 | `440-undo.sql` | 440 (restores 439's claims trigger body, 398's retirement record guard and 432's act-edge guard; drops the reader of the borrow record) | `439-undo.sql`, `432-undo.sql`, `398-undo.sql`, `389-undo.sql` | Roll back the binaries that call the reader first, but keep the HTTP MCP server stopped until this has run if the one going back does not record its borrows ([Releasing 439 and 440](#releasing-439-and-440)). Refuses while a later body of any of the three is in place. |
 | `439-undo.sql` | 439 (restores 389's trigger body and 398's deferral definer; drops the borrow recorder, `admin_borrow_acts` and its audit policy) | `398-undo.sql`, `389-undo.sql` | Refuses while 440 is in place, or while a later body of either function is. Roll back the binary that records the `claims:admin` borrow first. Narrows `system_agents_role_known` back only while no 'mcp-server' row is registered. |
 | `389-undo.sql` | 389 (restores 185's body) | `185-undo.sql` | |
@@ -6134,11 +6313,14 @@ change is a new migration.
 | `254-undo.sql` | 254 (drops `epigraph_edges_reach`) | — | Roll back every binary built against 254 first: it refuses each cycle-checked `link_hierarchical` call (`42883`) without the function. Afterwards the cycle guard is per viewer again. |
 | `455-undo.sql` | 455 (restores 430's share, 413's publicize and 396's narrow) | `430-undo.sql`, `413-undo.sql`, `396-undo.sql` | Refuses over any other body. Share, publicize and narrow then ask what 430, 413 and 396 asked. |
 | `456-undo.sql` | 456 (restores 455's share, drops the four-argument form) | `455-undo.sql` | Roll back the binary built with 456 first: its shares call the dropped form. Refuses over any other body. Shares already made keep the revisions they moved. |
+| `482-undo.sql` | 482 (restores 413's edge tenancy and 455's publicize, drops the `LNK01` guard) | `455-undo.sql`, `413-undo.sql` | Roll back every binary built with 482 first: its privatization apply and revert, and some workflow edits, call the dropped functions. Refuses over any other body. Edges written while 482 stood keep their owner. |
+| `486-undo.sql` | 486 (drops the restatement log's triggers and function) | — | Keeps `public_restatement_log` and its rows. |
 | `edge-relationship-casefold-undo.sql` | the case-fold data runbook | — | Does not undo 175, and does not need to. |
 
 Chains to keep in order:
 
 - **440 → 439 → 389 → 185 → 153 → 123**, with **130** (and 131 before it) also before 123.
+- **482 → 455 → 413** (and 456 before 455).
 - **180 → 166.**
 - **169 → 129 → 128 → 127.**
 - **The elevation stack:** 132 → 131 → 130 → 129 → 128 → 127 → 126 → 125 → 124.

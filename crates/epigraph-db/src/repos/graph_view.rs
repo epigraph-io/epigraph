@@ -379,7 +379,20 @@ pub enum GqlColumn {
     /// is not one, as in [`GraphViewRepository::subgraph_claims`].
     Confidence,
     /// `properties->>'<name>'`; `name` must be ASCII alphanumeric or `_`.
+    /// Against a number it is read as [`Self::Confidence`] is, and a value that
+    /// is no finite number matches nothing. Against a boolean only `=` is
+    /// defined, and matches the text `true` or `false`.
     Property(String),
+}
+
+/// `properties->>'<name>'` as a finite `float8`, NULL when it is not one. `name`
+/// is written into the statement, so the caller has checked its characters.
+fn finite_number_property(name: &str) -> String {
+    let text = format!("properties->>'{name}'");
+    format!(
+        "CASE WHEN NOT pg_input_is_valid({text}, 'float8') THEN NULL \
+         WHEN abs(({text})::float8) < 'Infinity' THEN ({text})::float8 END"
+    )
 }
 
 /// A graph-query comparison operator.
@@ -1007,6 +1020,10 @@ impl GraphViewRepository {
     /// atom from the response, and its absence would tell the viewer a hidden
     /// edge exists.
     ///
+    /// The two probes also require the claim at the edge's other end to be
+    /// readable: a compound the viewer cannot read is not served, so its atom
+    /// is served as standalone rather than not at all.
+    ///
     /// `frame_id` is the lowest of the claim's frames whose `claim_frames` row
     /// the viewer can read, as in [`Self::theme_neighborhoods`].
     ///
@@ -1040,8 +1057,8 @@ impl GraphViewRepository {
             standalone_nodes AS (
                 SELECT a.claim_id AS id
                 FROM atoms a
-                WHERE NOT EXISTS (SELECT 1 FROM edges e WHERE e.target_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */)
-                  AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.source_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */)
+                WHERE NOT EXISTS (SELECT 1 FROM edges e JOIN claims pc ON pc.id = e.source_id WHERE e.target_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:pc} */)
+                  AND NOT EXISTS (SELECT 1 FROM edges e JOIN claims cc ON cc.id = e.target_id WHERE e.source_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cc} */)
             )
             SELECT c.id, COALESCE(c.content, c.id::text) AS label, 'compound'::text AS kind,
                    cn.atom_count, c.pignistic_prob,
@@ -1213,8 +1230,8 @@ impl GraphViewRepository {
     /// [`Self::neighborhood_compound_nodes`] makes, so it is written the same
     /// way: the same `atoms` CTE, a compound is the source of a readable
     /// `decomposes_to` edge onto a readable atom, and a standalone is a readable
-    /// atom with no readable `decomposes_to` edge either way (the predicate
-    /// sits INSIDE each `NOT EXISTS`, per the module doc). Classified over
+    /// atom with no readable `decomposes_to` edge to a readable claim either way
+    /// (both predicates sit INSIDE each `NOT EXISTS`, per the module doc). Classified over
     /// unfiltered `edges`, an atom whose only parent edge is hidden was a
     /// standalone in `nodes` but in neither set here, so its readable edges
     /// were dropped and their absence disclosed the hidden parent.
@@ -1254,8 +1271,8 @@ impl GraphViewRepository {
             neighborhood_standalones AS (
                 SELECT a.claim_id AS id
                 FROM atoms a
-                WHERE NOT EXISTS (SELECT 1 FROM edges p WHERE p.target_id = a.claim_id AND p.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:p} */)
-                  AND NOT EXISTS (SELECT 1 FROM edges ch WHERE ch.source_id = a.claim_id AND ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */)
+                WHERE NOT EXISTS (SELECT 1 FROM edges p JOIN claims pc ON pc.id = p.source_id WHERE p.target_id = a.claim_id AND p.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:p} */ /* {VISIBILITY:pc} */)
+                  AND NOT EXISTS (SELECT 1 FROM edges ch JOIN claims cc ON cc.id = ch.target_id WHERE ch.source_id = a.claim_id AND ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */)
             ),
             compound_universe AS (
                 SELECT id FROM neighborhood_compounds UNION SELECT id FROM neighborhood_standalones
@@ -1724,7 +1741,9 @@ impl GraphViewRepository {
     /// can read. Both markers bind the same group array.
     ///
     /// # Errors
-    /// `DbError::InvalidData` for a property name outside `[A-Za-z0-9_]`;
+    /// `DbError::InvalidData` for a property name outside `[A-Za-z0-9_]`, or a
+    /// comparison [`GqlColumn`] does not define (a number column with text or a
+    /// boolean, an order over booleans, `truth_value` off the claims table);
     /// `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer, conditions))]
     pub async fn graph_query_node_ids<'e, E: sqlx::PgExecutor<'e>>(
@@ -1742,14 +1761,20 @@ impl GraphViewRepository {
         let mut binds: Vec<Bind<'_>> = Vec::new();
         let mut filters = String::new();
         for c in conditions {
+            let number = matches!(c.value, GqlValue::Number(_));
             let column = match &c.column {
-                GqlColumn::TruthValue => "truth_value".to_string(),
-                GqlColumn::Confidence => {
-                    "CASE WHEN NOT pg_input_is_valid(properties->>'confidence', 'float8') THEN NULL \
-                     WHEN abs((properties->>'confidence')::float8) < 'Infinity' \
-                     THEN (properties->>'confidence')::float8 END"
-                        .to_string()
+                GqlColumn::TruthValue | GqlColumn::Confidence if !number => {
+                    return Err(DbError::InvalidData {
+                        reason: "truth_value and confidence compare with a number only".to_string(),
+                    });
                 }
+                GqlColumn::TruthValue if !matches!(table, GqlNodeTable::Claims) => {
+                    return Err(DbError::InvalidData {
+                        reason: "truth_value is a property of claim nodes only".to_string(),
+                    });
+                }
+                GqlColumn::TruthValue => "truth_value".to_string(),
+                GqlColumn::Confidence => finite_number_property("confidence"),
                 GqlColumn::Property(name) => {
                     if name.is_empty()
                         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -1758,7 +1783,15 @@ impl GraphViewRepository {
                             reason: format!("invalid graph-query property name: {name}"),
                         });
                     }
-                    format!("properties->>'{name}'")
+                    match c.value {
+                        GqlValue::Number(_) => finite_number_property(name),
+                        GqlValue::Bool(_) if c.op != GqlOp::Eq => {
+                            return Err(DbError::InvalidData {
+                                reason: format!("{name} compares with true or false by = only"),
+                            });
+                        }
+                        GqlValue::Bool(_) | GqlValue::Text(_) => format!("properties->>'{name}'"),
+                    }
                 }
             };
             let op = match c.op {
@@ -1777,7 +1810,7 @@ impl GraphViewRepository {
                     binds.push(Bind::Text(t));
                     format!("${}", binds.len())
                 }
-                GqlValue::Bool(b) => b.to_string(),
+                GqlValue::Bool(b) => format!("'{b}'"),
             };
             filters.push_str(&format!(" AND {column} {op} {rhs}"));
         }

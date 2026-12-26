@@ -5,6 +5,7 @@
 //! - `PUT /api/v1/evidence/:id` — Update evidence (raw_content backfill)
 //! - `POST /api/v1/reasoning-traces` — Create reasoning trace
 //! - `POST /api/v1/analyses` — Create analysis record
+//! - `GET /api/v1/analyses/:id` — One analysis
 //! - `POST /api/v1/clusters` — Upsert cluster assignment
 //! - `POST /api/v1/frames/:id/assign-claim` — Assign claim to frame
 //!
@@ -907,7 +908,8 @@ pub struct CreateAnalysisResponse {
 /// the caller's own group only.
 ///
 /// # Errors
-/// `404` for a concluded claim the caller cannot read, as for a missing one;
+/// `404` for a concluded claim or an input evidence the caller cannot read, as
+/// for a missing one;
 /// `403` when a concluded claim is private to a group the caller does not
 /// write.
 #[cfg(feature = "db")]
@@ -966,6 +968,22 @@ pub async fn create_analysis(
     let mut tx = state.write_as(&viewer, "create_analysis").await?;
     for claim_id in &claim_ids {
         require_readable_claim(&mut tx, &viewer, *claim_id).await?;
+    }
+    let readable = epigraph_db::EvidenceRepository::visible_ids(
+        &mut *tx,
+        &viewer,
+        &request.input_evidence_ids,
+    )
+    .await?;
+    if let Some(id) = request
+        .input_evidence_ids
+        .iter()
+        .find(|id| !readable.contains(id))
+    {
+        return Err(ApiError::NotFound {
+            entity: "Evidence".to_string(),
+            id: id.to_string(),
+        });
     }
     let analysis_id = AnalysisRepository::persist_bundle(
         &mut tx,
@@ -1029,6 +1047,47 @@ pub async fn create_analysis(
     Err(ApiError::ServiceUnavailable {
         service: "Analysis creation requires database".to_string(),
     })
+}
+
+/// An analysis read by id.
+#[cfg(feature = "db")]
+#[derive(Debug, Serialize)]
+pub struct AnalysisDetailResponse {
+    /// The analysis, with the inputs the caller can see.
+    #[serde(flatten)]
+    pub analysis: epigraph_db::AnalysisRecord,
+    /// The claims it concludes on that the caller can see.
+    pub claim_ids: Vec<Uuid>,
+}
+
+/// One analysis by id.
+///
+/// GET /api/v1/analyses/:id
+///
+/// # Errors
+/// 404 when no analysis has this id or the caller cannot read it, the same
+/// answer for both.
+#[cfg(feature = "db")]
+pub async fn get_analysis(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    Path(analysis_id): Path<Uuid>,
+) -> Result<Json<AnalysisDetailResponse>, ApiError> {
+    use epigraph_db::AnalysisRepository;
+    let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_analysis").await?;
+    let analysis = AnalysisRepository::get_visible(&mut *read, &viewer, analysis_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound {
+            entity: "analysis".to_string(),
+            id: analysis_id.to_string(),
+        })?;
+    let claims =
+        AnalysisRepository::get_claims_for_analysis(&mut *read, &viewer, analysis_id).await?;
+    crate::routes::finish_scoped_read(read, "get_analysis").await?;
+    Ok(Json(AnalysisDetailResponse {
+        analysis,
+        claim_ids: claims.into_iter().map(|c| c.id).collect(),
+    }))
 }
 
 // =============================================================================
@@ -1197,13 +1256,16 @@ pub async fn upsert_cluster(
 #[derive(Deserialize)]
 pub struct AssignClaimToFrameRequest {
     pub claim_id: Uuid,
-    /// Which hypothesis index this claim maps to (optional)
+    /// Which hypothesis index this claim maps to. Omitted (or `null`), an
+    /// existing assignment keeps the index it has.
     pub hypothesis_index: Option<i32>,
 }
 
 /// Assign a claim to a frame
 ///
 /// POST /api/v1/frames/:id/assign-claim
+///
+/// Answers with the `hypothesis_index` the assignment holds after the call.
 ///
 /// # Errors
 /// 404 for a frame or claim the caller cannot read; 403, with nothing written,
@@ -1235,7 +1297,7 @@ pub async fn assign_claim_to_frame(
         })?;
     require_readable_claim(&mut tx, &viewer, request.claim_id).await?;
 
-    FrameRepository::assign_claim(
+    let hypothesis_index = FrameRepository::assign_claim(
         &mut *tx,
         request.claim_id,
         frame_id,
@@ -1272,7 +1334,7 @@ pub async fn assign_claim_to_frame(
         Json(serde_json::json!({
             "claim_id": request.claim_id,
             "frame_id": frame_id,
-            "hypothesis_index": request.hypothesis_index,
+            "hypothesis_index": hypothesis_index,
             "assigned": true,
         })),
     ))

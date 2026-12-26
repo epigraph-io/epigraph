@@ -496,8 +496,11 @@ impl ClusterRunRepository {
     /// membership row and does not count toward a cluster's stored `size` and
     /// `mean_betp`, and its edges (skipped by the job for want of a node, and
     /// by the `cluster_edges` aggregate for want of a membership row) do not
-    /// connect clusters (backlog c6a964f8's review). Otherwise corpus-wide and
-    /// unfiltered by design: see the module doc.
+    /// connect clusters (backlog c6a964f8's review). A SEALED claim is not a
+    /// node either (backlog 06cdffaa): the seal takes it off the map
+    /// (`repos::seal_map_rows`), and the next run keeps it off until it is
+    /// unsealed. Otherwise corpus-wide and unfiltered by design: see the module
+    /// doc.
     ///
     /// # Errors
     /// The statement's error.
@@ -508,6 +511,7 @@ impl ClusterRunRepository {
              FROM claims c
              LEFT JOIN claim_frames cf ON cf.claim_id = c.id
              WHERE c.is_current
+               AND NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = c.id)
              ORDER BY c.id, cf.frame_id",
         )
         .fetch_all(pool)

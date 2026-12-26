@@ -174,10 +174,19 @@ pub async fn authorize_endpoint(
     Ok(Redirect::to(&auth_url).into_response())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct CallbackQuery {
     pub code: String,
     pub state: String,
+}
+
+impl std::fmt::Debug for CallbackQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackQuery")
+            .field("code", &"<redacted>")
+            .field("state", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Google redirects here (`GET /oauth/callback`). Recover the pending authorize session by
@@ -386,10 +395,19 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct ConsentForm {
     pub ticket: String,
     pub decision: String,
+}
+
+impl std::fmt::Debug for ConsentForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsentForm")
+            .field("ticket", &"<redacted>")
+            .field("decision", &self.decision)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `POST /oauth/authorize/consent`. Consumes the consent ticket (single-use), and on Allow
@@ -537,5 +555,36 @@ mod consent_scope_tests {
                 "{asked:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::{CallbackQuery, ConsentForm};
+
+    #[test]
+    fn debug_leaves_out_the_callback_code_and_state() {
+        let shown = format!(
+            "{:?}",
+            CallbackQuery {
+                code: "marker-value".into(),
+                state: "marker-value".into()
+            }
+        );
+        assert!(shown.contains("CallbackQuery"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_consent_ticket() {
+        let shown = format!(
+            "{:?}",
+            ConsentForm {
+                ticket: "marker-value".into(),
+                decision: "allow".into()
+            }
+        );
+        assert!(shown.contains("allow"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
     }
 }

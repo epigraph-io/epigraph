@@ -50,7 +50,12 @@ User=epigraph-maintenance
 Group=epigraph-maintenance
 EnvironmentFile=/etc/epigraph/cross-source.env
 Environment=RUST_LOG=info
-ExecStart=/usr/local/bin/epigraph-sweep-lock /usr/local/bin/cross_source_sweep --recent --window 1d --limit 25 --calibration ${CALIBRATION_PATH} --apply
+# --max-model-calls bounds the paid verifier calls of one run. A run that
+# reaches it exits 0, reports model_call_cap_reached, and leaves the claims it
+# did not finish due. A claim the model always declines takes about 10 calls,
+# however many candidates it has: keep the cap above 10, so that one run
+# finishes it and reaches the claims behind it.
+ExecStart=/usr/local/bin/epigraph-sweep-lock /usr/local/bin/cross_source_sweep --recent --window 1d --limit 25 --max-model-calls 50 --calibration ${CALIBRATION_PATH} --apply
 # A run that fails (the verifier or the embedder is down, say) leaves its
 # claims unscanned, and the next run takes them again.
 TimeoutStartSec=1h

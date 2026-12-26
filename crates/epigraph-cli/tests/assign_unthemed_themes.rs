@@ -511,3 +511,43 @@ async fn a_capped_run_takes_claims_in_id_order(pool: PgPool) {
     assert_ok(&rest, "the next capped apply");
     assert_eq!(theme_of(&pool, high).await, Some(theme_a), "the next id");
 }
+
+/// A claim that is not current is neither counted, previewed nor placed.
+/// `chk_deprecated_no_embedding` keeps such a row from holding a vector, so it
+/// is dropped here: the selection must not depend on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_is_not_current_is_not_placed(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::query("ALTER TABLE claims DROP CONSTRAINT chk_deprecated_no_embedding")
+        .execute(&pool)
+        .await
+        .expect("drop the constraint");
+    let retired = w.team_a[0];
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(retired)
+        .execute(&pool)
+        .await
+        .expect("retire");
+    assert_eq!(
+        unthemed_count(&pool).await,
+        7,
+        "CALIBRATION: it still has its vector and no theme"
+    );
+
+    let dry = run_deployed(&pool, &[]).await;
+    assert_ok(&dry, "the dry run");
+    assert_eq!(dry.summary()["unthemed_before"], 6);
+    let previewed: i64 = dry.summary()["would_assign"]
+        .as_array()
+        .expect("a preview per theme")
+        .iter()
+        .map(|t| t["claims"].as_i64().expect("a count"))
+        .sum();
+    assert_eq!(previewed, 6);
+
+    let r = run_deployed(&pool, &["--apply"]).await;
+    assert_ok(&r, "--apply");
+    assert_eq!(r.summary()["assigned"], 6);
+    assert_eq!(r.summary()["unthemed_after"], 0);
+    assert_eq!(theme_of(&pool, retired).await, None);
+}

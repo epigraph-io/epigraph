@@ -119,17 +119,15 @@ precomputed embedding-similarity snapshot from
 {"canonical_id": ...}`, the same act as MCP `mark_duplicate`: the duplicate is
 retired (`supersedes = canonical`, `is_current = false`, both embeddings
 nulled), gets its `same_as` identity edge carrying `properties.dedup` (so
-`unmark_duplicate` can reverse it and `label_dedup_index_view` reads it), and
-the administrative cascade moves its evidence, edges and mass functions onto
-the canonical with a revert record. The database connection is read-only; it
+`unmark_duplicate` can reverse it), and the administrative cascade moves its
+evidence, edges and mass functions onto the canonical with a revert record. The database connection is read-only; it
 only picks canonicals and skips retired members.
 
 Until 2026-10 the script marked with its own SQL (a raw `UPDATE claims` plus
 lossy re-pointing) and wrote no identity edge (rows carrying
 `properties->>'deduped_by' = 'fuzzy_dedup_claims'`). Once an operator's
 `backfill_dedup_identity_edges --apply` (epigraph-cli, dry run by default) has
-written the edge they are ordinary dedup records: the index view lists them,
-and `unmark_duplicate` makes the claim current again and restores nothing (that
+written the edge they are ordinary dedup records: `unmark_duplicate` makes the claim current again and restores nothing (that
 SQL kept no repair record; the answer says `legacy_mark`). A legacy mark the
 backfill cannot reconstruct is refused with the reason. An un-marked legacy
 claim keeps its `deduped` label; the script treats that label as a mark only
@@ -301,14 +299,19 @@ ingest loses a PR. A rebase-merged PR is ingested commit by commit
 fall back to the host's own `gh auth` token. Writes go to the localhost
 API, not GitHub — **no GitHub write scope is ever used**.
 
+**Identities:** where operator binding is armed, the token's service client and
+every git author need a one-time setup first, and a PR with an unlinked author
+fails with the list of authors to link: "Before the first live run" in
+[`docs/intro/03-walkthroughs.md`](../docs/intro/03-walkthroughs.md).
+
 **Install:**
 
 ```bash
 # 1. Copy the template into the state dir and edit it (repos, endpoint, bin path):
-sudo mkdir -p /var/lib/epiclaw/git-ingest
+sudo mkdir -p /var/lib/epigraph-git-ingest
 sudo cp scripts/git_ingest_reconciler.config.example.toml \
-        /var/lib/epiclaw/git-ingest/config.toml
-sudo $EDITOR /var/lib/epiclaw/git-ingest/config.toml
+        /var/lib/epigraph-git-ingest/config.toml
+sudo $EDITOR /var/lib/epigraph-git-ingest/config.toml
 
 # 2. Build the ingester this config points at (or use the deployed release path):
 cargo build --bin ingest_git   # → .cargo-target/debug/ingest_git
@@ -316,14 +319,14 @@ cargo build --bin ingest_git   # → .cargo-target/debug/ingest_git
 # 3. Dry-run first (no API writes; proves discovery + range + argv end to end):
 EPIGRAPH_GIT_INGEST_GITHUB_PAT=ghp_readonly... \
   python3 scripts/git_ingest_reconciler.py \
-    --config /var/lib/epiclaw/git-ingest/config.toml --dry-run
+    --config /var/lib/epigraph-git-ingest/config.toml --dry-run
 ```
 
 **Cron** (every 15 min; a `fcntl` lock in `state_dir/.lock` prevents
 overlapping runs):
 
 ```
-*/15 * * * *  EPIGRAPH_GIT_INGEST_GITHUB_PAT=... /usr/bin/python3 <checkout>/scripts/git_ingest_reconciler.py --config /var/lib/epiclaw/git-ingest/config.toml >> /var/log/git-ingest.log 2>&1
+*/15 * * * *  EPIGRAPH_GIT_INGEST_GITHUB_PAT=... /usr/bin/python3 <checkout>/scripts/git_ingest_reconciler.py --config /var/lib/epigraph-git-ingest/config.toml >> /var/log/git-ingest.log 2>&1
 ```
 
 **Hard rule — do NOT enable the cron until Plan 2.5 is in prod**

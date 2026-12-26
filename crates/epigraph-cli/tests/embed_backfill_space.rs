@@ -440,6 +440,8 @@ enum Change {
     Retire,
     Telemetry,
     OptOut,
+    /// Rewrites the text; the claim stays in the population.
+    Edit,
     /// Retires the space; the id is the space's.
     RetireSpace,
 }
@@ -484,6 +486,7 @@ impl EmbeddingService for ChangesClaims {
                     set(&self.pool, *claim, "labels = ARRAY['telemetry']").await;
                 }
                 Change::OptOut => opt_out(&self.pool, *claim).await,
+                Change::Edit => set(&self.pool, *claim, "content = 'edited'").await,
                 Change::RetireSpace => {
                     sqlx::query("UPDATE embedding_spaces SET retired_at = now() WHERE id = $1")
                         .bind(claim)
@@ -591,6 +594,33 @@ async fn a_claim_that_leaves_the_population_during_its_request_is_not_stored(poo
     let stored: Vec<Uuid> = world.stored().await.into_iter().map(|r| r.0).collect();
     assert_eq!(stored, [first]);
     assert_eq!((done.written, done.skipped, done.failed), (1, 4, 0));
+}
+
+/// A vector is stored only on the text it was made from: a claim edited during
+/// its own request keeps none, and the next run embeds the new text.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_edited_during_its_request_is_not_stored(pool: PgPool) {
+    let world = World::new(&pool, MODEL).await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "local-edit").await;
+    let kept = viewer_fixture::seed_group_claim(&pool, agent, group, "kept").await;
+    let edited = viewer_fixture::seed_group_claim(&pool, agent, group, "original").await;
+    let changes = vec![("original", Change::Edit, edited)];
+    let provider = ChangesClaims::new(&pool, group, changes);
+
+    let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+    let done = backfill_space(&pool, &viewer, &provider, world.space, 100)
+        .await
+        .expect("run");
+    assert_eq!(provider.sent(), ["kept", "original"]);
+    assert_eq!((done.written, done.skipped, done.failed), (1, 1, 0));
+    let stored: Vec<Uuid> = world.stored().await.into_iter().map(|r| r.0).collect();
+    assert_eq!(stored, [kept]);
+
+    let done = backfill_space(&pool, &viewer, &provider, world.space, 100)
+        .await
+        .expect("run again");
+    assert_eq!(provider.sent()[2..], ["edited"]);
+    assert_eq!((done.written, done.skipped, done.failed), (1, 0, 0));
 }
 
 /// Retiring the space ends the run before the next text is sent.

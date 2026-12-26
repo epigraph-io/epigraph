@@ -20,7 +20,8 @@
 //!
 //! # Prerequisites
 //!
-//! These tests require a PostgreSQL database with proper schema.
+//! None for the tests on the mock store. The `integration` module at the end
+//! runs the real route and needs `DATABASE_URL`.
 //!
 //! ## Running Tests
 //!
@@ -1612,69 +1613,78 @@ async fn test_lineage_node_includes_content() {
 }
 
 // ============================================================================
-// Integration Test Configuration
+// The real route on a real database
 // ============================================================================
 
-/// Marker for integration tests that require a real database
-///
-/// These tests are skipped by default and only run when the
-/// `integration` feature is enabled:
-/// ```
-/// cargo test --features integration
-/// ```
+#[cfg(feature = "integration")]
+#[path = "../common/mod.rs"]
+mod common;
+
+#[cfg(feature = "integration")]
+#[path = "../viewer_fixture.rs"]
+mod viewer_fixture;
+
+/// Built with `--features integration` (CI's `test-extra` job). A
+/// `#[sqlx::test]` fails when `DATABASE_URL` is unset or unreachable. How the
+/// walk's cost and size are bounded is in `tests/lineage_scoped_read.rs`.
 #[cfg(feature = "integration")]
 mod integration {
-    use super::*;
+    use super::{common, viewer_fixture};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use epigraph_api::{create_router, ApiConfig, AppState};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    use uuid::Uuid;
 
-    /// Test lineage endpoint against real PostgreSQL database
-    ///
-    /// Requires:
-    /// - DATABASE_URL environment variable
-    /// - Running PostgreSQL with proper schema
-    /// - Seeded test data
-    #[tokio::test]
-    async fn test_lineage_with_real_database() {
-        let database_url = match std::env::var("DATABASE_URL") {
-            Ok(url) => url,
-            Err(_) => {
-                eprintln!("Skipping integration test: DATABASE_URL not set");
-                return;
-            }
-        };
+    /// `GET /api/v1/lineage/:claim_id` walks the stored edges: from the middle
+    /// of a chain, `ancestors` serves what is above it, `descendants` what is
+    /// below, and neither an unconnected claim.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_route_walks_the_stored_chain_in_the_asked_direction(pool: sqlx::PgPool) {
+        let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "lineage-route").await;
+        let mut claims = Vec::new();
+        for text in ["grandparent", "parent", "middle", "child", "unconnected"] {
+            claims.push(viewer_fixture::seed_public_claim(&pool, agent, text).await);
+        }
+        for pair in claims[..4].windows(2) {
+            viewer_fixture::seed_edge(&pool, pair[0], pair[1]).await;
+        }
 
-        // This test will:
-        // 1. Connect to real PostgreSQL
-        // 2. Create test claims with edges
-        // 3. Query lineage via HTTP endpoint
-        // 4. Verify response matches expected structure
-        // 5. Clean up test data
-
-        eprintln!(
-            "Integration test ready for implementation. \
-             Requires epigraph-db integration."
-        );
-    }
-
-    /// Test recursive CTE performance with real database
-    #[tokio::test]
-    async fn test_lineage_cte_performance_real_database() {
-        let database_url = match std::env::var("DATABASE_URL") {
-            Ok(url) => url,
-            Err(_) => {
-                eprintln!("Skipping integration test: DATABASE_URL not set");
-                return;
-            }
-        };
-
-        // This test will:
-        // 1. Create large test graph (1000+ claims)
-        // 2. Measure query time for various depths
-        // 3. Verify performance meets requirements
-        // 4. Clean up test data
-
-        eprintln!(
-            "Performance integration test ready for implementation. \
-             Requires real PostgreSQL with test data."
-        );
+        let scoped = viewer_fixture::scoped_pool(&pool).await;
+        let router = create_router(AppState::with_scoped_pool(scoped, ApiConfig::default()));
+        let token = common::mint_token_with_agent(&["claims:read"], agent);
+        for (direction, want) in [
+            ("ancestors", &claims[0..3]),
+            ("descendants", &claims[2..4]),
+            ("both", &claims[0..4]),
+        ] {
+            let uri = format!("/api/v1/lineage/{}?direction={direction}", claims[2]);
+            let request = Request::get(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request");
+            let response = router.clone().oneshot(request).await.expect("answer");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, StatusCode::OK, "{direction}: {text}");
+            let answer: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            let mut got: Vec<Uuid> = answer["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .map(|n| n["claim_id"].as_str().expect("id").parse().expect("uuid"))
+                .collect();
+            got.sort_unstable();
+            let mut want = want.to_vec();
+            want.sort_unstable();
+            assert_eq!(got, want, "{direction}: {answer}");
+        }
     }
 }

@@ -1,9 +1,22 @@
-# Append into the VM Caddyfile (Caddy listens on :80; the VPC firewall
-# blocks direct container ports -- see memory feedback_caddy_proxy).
-# Assumes the nli container is reachable at nli:8000 (compose service name)
-# or 127.0.0.1:8000 (host-run). NLI_SERVICE_URL for the Rust client is then
-# http://<vm-host>/nli (or http://localhost/nli on-box).
+# Not needed when every client runs on the service's own host: point
+# NLI_SERVICE_URL at http://127.0.0.1:8000/nli and leave this out.
+#
+# For clients on other hosts, append the block into the Caddyfile, inside a
+# site served over TLS: each request carries the service's bearer token.
+# Assumes the container is published on the loopback (README.md, Run).
+# NLI_SERVICE_URL is then https://<host>/nli.
+#
+# Only POST /nli is published, so /health and the API docs are not. The
+# service checks the token itself (NLI_SERVICE_TOKEN) and refuses a body above
+# the same limit (app.py MAX_BODY_BYTES).
 
-handle_path /nli* {
+@nli {
+    method POST
+    path /nli
+}
+handle @nli {
+    request_body {
+        max_size 512KiB
+    }
     reverse_proxy 127.0.0.1:8000
 }

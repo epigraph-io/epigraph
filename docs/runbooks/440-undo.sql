@@ -20,6 +20,9 @@
 -- claim's retirer and credit it with a supersession it never made (migration
 -- 440's header, section 1).
 --
+-- Run `489-undo.sql` first when 489 is applied: it re-stated the guard this
+-- restores, and this script refuses over its body.
+--
 -- WHAT IT DOES
 --   * Restores 439's body of `epigraph_claims_require_operator_binding()`
 --     (md5 fd2cf2d66fc80c82bad7c9e881c67c65) and re-asserts its owner,

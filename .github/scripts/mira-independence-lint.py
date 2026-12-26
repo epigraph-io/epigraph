@@ -27,7 +27,8 @@ M2 does not (a CURIE prefix is case-sensitive, and "MIRA:" in prose is not one).
 
 Scanned (the shipped core): crates/ (the kernel, the API, the MCP server, the
 CLI, the jobs), migrations/, tests/engine-integration/ (a workspace member),
-.sqlx/ (the query cache built from crates/), the root Cargo.toml and
+.sqlx/ (the query cache built from crates/), ns/ (EpiGraph's own record
+vocabulary: its context, schema and shapes), the root Cargo.toml and
 Cargo.lock, where a dependency on the adapter would appear, and the root
 calibration.toml, the evidence-type and methodology vocabulary that
 epigraph-engine embeds with include_str! and so ships. Not scanned: the
@@ -54,7 +55,7 @@ PATTERNS = (
      re.compile(r"(?<![\w-])mira[-_]bridge", re.I)),
 )
 
-SCOPE_PREFIXES = ("crates/", "migrations/", "tests/engine-integration/", ".sqlx/")
+SCOPE_PREFIXES = ("crates/", "migrations/", "tests/engine-integration/", ".sqlx/", "ns/")
 # calibration.toml: epigraph-engine embeds it with include_str! (calibration.rs).
 SCOPE_FILES = {"Cargo.toml", "Cargo.lock", "calibration.toml"}
 WALK_SKIP_DIRS = {".git", "target", "node_modules", ".claude"}

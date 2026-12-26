@@ -616,3 +616,59 @@ async fn a_publicized_atom_is_not_judged_by_its_groups_private_rows(pool: PgPool
     assert!(!has(&labels(&pool, grp_edge).await));
     assert!(has(&labels(&pool, control).await));
 }
+
+/// `--json` on a path that is not a regular file is refused before the
+/// database is reached, so `--apply` cannot label atoms and then have nowhere
+/// to report them. The database URL here answers nothing.
+#[test]
+fn a_report_path_that_is_not_a_regular_file_is_refused_before_the_database() {
+    let dir = std::env::temp_dir().join(format!("atom_audit_{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).expect("scratch dir");
+    let target = dir.join("target.json");
+    std::fs::write(&target, "old").expect("target");
+    let link = dir.join("link.json");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let run = |json: &std::path::Path| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_atom_faithfulness_audit"))
+            .env_clear()
+            .env(
+                "MAINTENANCE_DATABASE_URL",
+                "postgres://nobody@127.0.0.1:1/none",
+            )
+            .env("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none")
+            .env("NLI_SERVICE_URL", "http://127.0.0.1:1")
+            .args(["--apply", "--json"])
+            .arg(json)
+            .current_dir(&dir)
+            .output()
+            .expect("run the audit");
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    for (path, why) in [
+        (link.as_path(), "is a symlink"),
+        (std::path::Path::new("/dev/null"), "is not a regular file"),
+        (dir.as_path(), "is not a regular file"),
+        (
+            &dir.join("absent/report.json"),
+            "cannot create a file beside it",
+        ),
+    ] {
+        let err = run(path);
+        assert!(err.contains(why), "{}: {err}", path.display());
+    }
+    assert_eq!(std::fs::read(&target).expect("read"), b"old");
+
+    // A usable path (a bare name, too) gets as far as the database and leaves
+    // nothing behind.
+    let err = run(std::path::Path::new("report.json"));
+    assert!(!err.contains("--json"), "{err}");
+    let mut left: Vec<_> = std::fs::read_dir(&dir)
+        .expect("list")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["link.json", "target.json"]);
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
