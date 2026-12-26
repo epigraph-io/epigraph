@@ -177,11 +177,39 @@ pub enum CheckedHost {
 /// A URL that parsed, has an allowed scheme, and whose host is not refused on
 /// its face. For a [`CheckedHost::Domain`] that is a necessary condition, not a
 /// sufficient one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CheckedUrl {
     url: url::Url,
     host: CheckedHost,
     port: u16,
+}
+
+/// The URL as [`url_for_log`] gives it: a receiver may keep a credential in
+/// the rest.
+impl std::fmt::Debug for CheckedUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { url, host, port } = self;
+        f.debug_struct("CheckedUrl")
+            .field("url", &url_for_log(url.as_str()))
+            .field("host", host)
+            .field("port", port)
+            .finish()
+    }
+}
+
+/// A webhook URL as a log line or a `Debug` output may show it: scheme, host
+/// and explicit port. Userinfo, path, query and fragment are left out, and a
+/// string that is no URL with a host is left out whole.
+#[must_use]
+pub fn url_for_log(raw: &str) -> String {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return "<redacted>".to_string();
+    };
+    let Some(host) = url.host_str() else {
+        return "<redacted>".to_string();
+    };
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{}://{host}{port}/<redacted>", url.scheme())
 }
 
 impl CheckedUrl {
@@ -830,6 +858,25 @@ fn ipv6_category(v6: Ipv6Addr) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_leaves_out_all_but_the_origin_of_a_webhook_url() {
+        let raw = "https://marker-value:marker-value@hook.example:8443/marker-value?t=marker-value#marker-value";
+        assert_eq!(url_for_log(raw), "https://hook.example:8443/<redacted>");
+        assert_eq!(url_for_log("marker-value"), "<redacted>");
+        assert_eq!(url_for_log("data:marker-value"), "<redacted>");
+
+        let checked = parse_and_classify(raw).unwrap();
+        let shown = format!(
+            "{:?}",
+            VettedTarget {
+                checked,
+                addrs: vec![]
+            }
+        );
+        assert!(shown.contains("hook.example"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     /// Backlog e4916d42: every one of these reaches loopback (or metadata), and
     /// the string-slicing extractor let each through. Parsing first means the

@@ -96,9 +96,9 @@ pub use label_validation::{
     check_label_bounds, reject_unexpanded_labels, MAX_LABELS_PER_CLAIM, MAX_LABEL_CHARS,
 };
 pub use pool::{
-    apply_statement_timeout, assert_maintenance_privilege, create_pool, create_pool_from_options,
-    create_pool_with_options, lower_local_statement_timeout, maintenance_database_url,
-    maintenance_verdict, probe_maintenance_privilege, probe_maintenance_privilege_conn,
+    apply_statement_timeout, assert_maintenance_privilege, create_pool, create_pool_with_options,
+    lower_local_statement_timeout, maintenance_database_url, maintenance_verdict,
+    probe_maintenance_privilege, probe_maintenance_privilege_conn,
     request_unit_maintenance_dsn_check, resolve_maintenance_url, stamp_transaction_as,
     MaintenanceConn, MaintenanceDsnSource, MaintenancePrivilege, MaintenanceSession,
     MaintenanceVerdict, ScopedConn, ScopedPool, ScopedPoolOptions, ScopedRead, ScopedTx,

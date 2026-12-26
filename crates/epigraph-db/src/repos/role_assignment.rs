@@ -105,7 +105,7 @@ impl RoleAssignmentRepository {
     /// longer a custodian) and `ELV09` (another kind, other args, another
     /// grantor).
     #[allow(clippy::too_many_arguments)]
-    #[instrument(skip(conn, reason))]
+    #[instrument(skip(conn, reason, admin_act))]
     pub async fn grant_on_act(
         conn: &mut sqlx::PgConnection,
         role: &str,
@@ -157,7 +157,7 @@ impl RoleAssignmentRepository {
     ///
     /// # Errors
     /// [`Self::end`]'s, plus `ELV08` / `ELV09` as for [`Self::grant_on_act`].
-    #[instrument(skip(conn, reason))]
+    #[instrument(skip(conn, reason, admin_act))]
     pub async fn end_on_act(
         conn: &mut sqlx::PgConnection,
         assignment: Uuid,
@@ -317,7 +317,7 @@ impl RoleAssignmentRepository {
     /// # Errors
     /// [`Self::record_custodial_act`]'s, plus `ELV08` / `ELV09`.
     #[allow(clippy::too_many_arguments)]
-    #[instrument(skip(conn, details))]
+    #[instrument(skip(conn, details, admin_act))]
     pub async fn record_custodial_act_on_act(
         conn: &mut sqlx::PgConnection,
         assignment: Uuid,

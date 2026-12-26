@@ -331,7 +331,7 @@ pub fn router(state: AppState, store: Arc<PreviewStore>) -> Router {
             security::security_headers,
         ))
         .layer(from_fn(mark_preview))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(crate::app::request_span))
         .with_state(state)
 }
 
