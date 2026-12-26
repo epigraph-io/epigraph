@@ -276,6 +276,9 @@
 //! * `hallucination-screen snowballs --viewer <agent>` — the `supports` chains
 //!   of three or more current claims the viewer can read whose ignorance
 //!   (plausibility minus belief) rises at every step; same output rules.
+//! * `hallucination-screen contradictions --viewer <agent>` — the pairs of
+//!   current claims of one paper that a `contradicts` or `refutes` edge joins
+//!   and that are both believed; same output rules.
 //!
 //! And a duplicate paper row (backlog ab6aa8f4; see [`merge_papers`]):
 //!

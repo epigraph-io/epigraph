@@ -92,6 +92,7 @@
 //! (85c03e90).
 
 pub mod admin_cascade;
+pub mod alternative_competition;
 pub mod atom_items;
 pub mod bayesian;
 pub mod bba;
@@ -151,15 +152,19 @@ pub mod voi;
 pub mod workflow_cohort;
 pub mod workflow_promotion;
 
+pub use alternative_competition::{
+    compute_cdst_cohomology_with_alternatives, contradicted_claims, EdgeCompetition,
+    NodeCompetition,
+};
 #[allow(deprecated)]
 pub use bayesian::BayesianUpdater;
 pub use belief_query::{get_belief, BeliefInterval, BeliefQueryError};
 pub use bp::{run_bp, BpConfig, BpResult, FactorPotential};
 pub use cdst_sheaf::{
-    build_cdst_sections, classify_obstruction, compute_cdst_cohomology,
-    compute_cdst_edge_inconsistency, compute_cdst_expected, compute_cdst_section,
-    CdstSheafCohomology, CdstSheafObstruction, CdstSheafSection, FrameEvidenceProposal,
-    NeighborRow, ObstructionKind,
+    build_cdst_sections, build_cdst_sections_with_alternatives, classify_obstruction,
+    compute_cdst_cohomology, compute_cdst_edge_inconsistency, compute_cdst_expected,
+    compute_cdst_section, CdstSheafCohomology, CdstSheafObstruction, CdstSheafSection,
+    FrameEvidenceProposal, NeighborRow, ObstructionKind,
 };
 pub use cospan::{
     compose_cdst_cospans, compose_cospans, BoundaryDetail, CdstCompositionResult,

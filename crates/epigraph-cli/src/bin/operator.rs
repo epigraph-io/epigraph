@@ -47,7 +47,7 @@
 //! * dedup repairs: `legacy-dedup-residue` / `reverse-legacy-dedup-residue`
 //!   (a conversion is reversed by `unmark_duplicate`),
 //!   `reconcile-hash-agent-duplicates`;
-//! * report-only screens: `hallucination-screen orphans|snowballs`,
+//! * report-only screens: `hallucination-screen orphans|snowballs|contradictions`,
 //!   `list-split-plans`, `retirement-drift`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|handover|seed|reverse`.
 //!
@@ -308,6 +308,7 @@
 //!         (exit 3: a line was HELD, changed since the run, or MISSING)
 //!     epigraph-operator hallucination-screen orphans --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator hallucination-screen snowballs --viewer <agent-uuid> [--run-date YYYY-MM-DD]
+//!     epigraph-operator hallucination-screen contradictions --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
 //!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
@@ -2897,6 +2898,21 @@ enum HallucinationCheck {
     /// edges as the VIEWER may read them. One chain per end claim, the
     /// longest. Deterministic JSON, as for `orphans`.
     Snowballs {
+        /// The agent whose read scope the screen applies (its live groups).
+        #[arg(long)]
+        viewer: Uuid,
+        /// The run date the report is labelled with (YYYY-MM-DD; default
+        /// today, UTC). A label only, as for `orphans`.
+        #[arg(long)]
+        run_date: Option<chrono::NaiveDate>,
+    },
+    /// Check 2, contradictions within one paper: pairs of current claims one
+    /// paper asserts, joined by an in-force `contradicts` or `refutes` edge,
+    /// whose BetPs add up to more than 1 (two claims that exclude each other
+    /// are both believed), as the VIEWER may read them. Reads recorded
+    /// contradictions only: it does not compare the claims' texts.
+    /// Deterministic JSON, as for `orphans`.
+    Contradictions {
         /// The agent whose read scope the screen applies (its live groups).
         #[arg(long)]
         viewer: Uuid,
@@ -6502,6 +6518,16 @@ async fn main_inner() -> anyhow::Result<i32> {
                     let date = run_date.unwrap_or(today);
                     hallucination_screen::print_snowballs(db.pool(), viewer, date, &mut stdout)
                         .await?;
+                }
+                HallucinationCheck::Contradictions { viewer, run_date } => {
+                    let date = run_date.unwrap_or(today);
+                    hallucination_screen::print_contradictions(
+                        db.pool(),
+                        viewer,
+                        date,
+                        &mut stdout,
+                    )
+                    .await?;
                 }
             }
             Ok(0)

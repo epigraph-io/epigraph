@@ -1,5 +1,5 @@
 //! `hallucination-screen`: report-only screens of stored claims for likely
-//! hallucinations (backlog a784836c). Two checks ship so far:
+//! hallucinations (backlog a784836c). Three checks ship so far:
 //!
 //! * `orphans` (check 5, cross-source corroboration orphans): every CURRENT
 //!   claim whose BetP (`claims.pignistic_prob`, the cached pignistic
@@ -16,6 +16,28 @@
 //!   at EVERY step. Each claim there is less well known than the premise
 //!   it rests on: the shape of an early error carried forward. See "Snowball
 //!   chains" below.
+//!
+//! * `contradictions` (check 2, contradictions within one paper): pairs of
+//!   claims of one paper that an in-force edge records as contradicting and
+//!   that are BOTH believed. See "Contradictions within one paper" below.
+//!
+//! # Contradictions within one paper
+//!
+//! * A pair is two CURRENT, non-compound claims (as in `orphans`) joined by an
+//!   in-force `contradicts` or `refutes` edge, in either direction and either
+//!   case. Several such edges between two claims are one pair;
+//!   `relationships` names each kind once, lower-cased.
+//! * Both claims are asserted by one paper: an in-force `asserts` edge from a
+//!   `papers` row to each. A document can have one row per scope, so the rows
+//!   are matched on the document key (`papers.doi`), not on the row's id.
+//! * Two claims that exclude each other cannot both be true, so their
+//!   probabilities may not add up to more than 1. The pair is listed when
+//!   `betp_a + betp_b - 1`, its `excess`, is above
+//!   [`CONTRADICTION_MIN_EXCESS`]. A paper that states a view and refutes it
+//!   leaves one of the two disbelieved, and is not listed.
+//! * The screen reads RECORDED contradictions. It does not compare texts, so
+//!   two claims that contradict each other with no edge between them are not
+//!   found, and an empty report does not say the paper is consistent.
 //!
 //! # Snowball chains
 //!
@@ -60,7 +82,8 @@
 //! The output is keyed by the run date (`--run-date`, default the current
 //! UTC date) and carries no timestamp of its own. `orphans` rows are ordered
 //! by BetP descending, then claim id; `snowballs` chains by total rise
-//! descending, then the end claim's id. So two runs on one unchanged corpus
+//! descending, then the end claim's id; `contradictions` pairs by excess
+//! descending, then the two claims' ids, lower id first. So two runs on one unchanged corpus
 //! on one date give byte-identical output, whatever order the rows are stored
 //! in.
 //!
@@ -97,6 +120,13 @@ pub const SNOWBALL_MIN_CLAIMS: usize = 3;
 /// exceeds its parent's by strictly more than this, so rounding noise between
 /// two folds is not a rise. A default, not calibrated.
 pub const SNOWBALL_MIN_STEP_RISE: f64 = 0.01;
+/// Check 2's edges, compared lower-cased: each says its two claims are not
+/// both true.
+pub const CONTRADICTION_RELATIONSHIPS: [&str; 2] = ["contradicts", "refutes"];
+/// Check 2's threshold: a pair is listed when its two BetPs add up to more
+/// than 1 by strictly more than this, so rounding is not a contradiction. A
+/// default, not calibrated.
+pub const CONTRADICTION_MIN_EXCESS: f64 = 0.01;
 /// At most this many characters of a claim's content are reported.
 pub const CONTENT_CHARS: usize = 200;
 
@@ -162,6 +192,34 @@ pub struct SnowballReport {
     pub min_step_rise_exclusive: f64,
     pub count: usize,
     pub chains: Vec<Snowball>,
+}
+
+/// Two believed claims of one paper that a stored edge says exclude each
+/// other.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Contradiction {
+    /// `betp_a + betp_b - 1`: the belief the two hold beyond what two claims
+    /// that exclude each other can share.
+    pub excess: f64,
+    /// `contradicts`, `refutes` or both, lower-cased and sorted.
+    pub relationships: Vec<String>,
+    /// The document keys (`papers.doi`) asserting both claims, sorted.
+    pub papers: Vec<String>,
+    /// The two claims, lower id first.
+    pub claims: [Orphan; 2],
+}
+
+/// The report `contradictions` prints, field order fixed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ContradictionReport {
+    pub screen: &'static str,
+    pub check: &'static str,
+    pub check_number: u8,
+    pub run_date: String,
+    pub viewer: Uuid,
+    pub min_excess_exclusive: f64,
+    pub count: usize,
+    pub pairs: Vec<Contradiction>,
 }
 
 /// A derivation step along which ignorance rises.
@@ -484,6 +542,150 @@ pub async fn print_snowballs(
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let report = snowballs(pool, viewer_agent, run_date).await?;
+    serde_json::to_writer(&mut *out, &report)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Run check 2 for `viewer` and return its report.
+///
+/// # Errors
+/// `viewer` is not an agent; a query fails.
+pub async fn contradictions(
+    pool: &PgPool,
+    viewer_agent: Uuid,
+    run_date: NaiveDate,
+) -> anyhow::Result<ContradictionReport> {
+    let (viewer, groups) = scoped_viewer(pool, viewer_agent).await?;
+    // The compound test walks the decomposition, so it runs on the few pairs
+    // left at the end, not on every edge. Postgres sorts NaN above every
+    // number, so a NaN BetP is refused by name.
+    let pair_sql = format!(
+        "WITH pairs AS MATERIALIZED ( \
+             SELECT LEAST(e.source_id, e.target_id) AS a, \
+                    GREATEST(e.source_id, e.target_id) AS b, \
+                    array_agg(DISTINCT lower(e.relationship)) AS relationships \
+               FROM edges e \
+               JOIN claims s ON s.id = e.source_id \
+               JOIN claims t ON t.id = e.target_id \
+              WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
+                AND e.source_id <> e.target_id \
+                AND lower(e.relationship) = ANY($1::text[]) \
+                AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                AND s.is_current AND t.is_current \
+                AND s.pignistic_prob <> 'NaN'::float8 \
+                AND t.pignistic_prob <> 'NaN'::float8 \
+                AND s.pignistic_prob + t.pignistic_prob - 1 > $2 \
+                {edge_pred} {source_pred} {target_pred} \
+              GROUP BY 1, 2 \
+         ), asserted AS MATERIALIZED ( \
+             SELECT DISTINCT e.target_id AS claim_id, p.doi \
+               FROM edges e \
+               JOIN papers p ON p.id = e.source_id \
+              WHERE e.source_type = 'paper' AND e.target_type = 'claim' \
+                AND lower(e.relationship) = 'asserts' \
+                AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                AND e.target_id IN (SELECT a FROM pairs UNION SELECT b FROM pairs) \
+                {edge_pred} {paper_pred} \
+         ) \
+         SELECT x.a, x.b, x.relationships, array_agg(pa.doi) AS papers \
+           FROM pairs x \
+           JOIN asserted pa ON pa.claim_id = x.a \
+           JOIN asserted pb ON pb.claim_id = x.b AND pb.doi = pa.doi \
+           JOIN claims ca ON ca.id = x.a \
+           JOIN claims cb ON cb.id = x.b \
+          WHERE NOT {a_compound} AND NOT {b_compound} \
+          GROUP BY x.a, x.b, x.relationships",
+        edge_pred = viewer.render_edge_predicate("e", 3),
+        source_pred = viewer.render_predicate("s", 3),
+        target_pred = viewer.render_predicate("t", 3),
+        paper_pred = viewer.render_predicate("p", 3),
+        a_compound = is_compound_sql("ca"),
+        b_compound = is_compound_sql("cb"),
+    );
+    let mut conn = pool.acquire().await?;
+    let mut tx = Connection::begin(&mut *conn).await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '60s'")
+        .execute(&mut *tx)
+        .await?;
+    let found: Vec<(Uuid, Uuid, Vec<String>, Vec<String>)> = sqlx::query_as(&pair_sql)
+        .bind(&CONTRADICTION_RELATIONSHIPS[..])
+        .bind(CONTRADICTION_MIN_EXCESS)
+        .bind(&groups)
+        .fetch_all(&mut *tx)
+        .await?;
+    let listed: BTreeSet<Uuid> = found.iter().flat_map(|(a, b, ..)| [*a, *b]).collect();
+    // Only ids the pair read above already found readable for the viewer.
+    let rows: Vec<(Uuid, f64, Uuid, DateTime<Utc>, String)> = sqlx::query_as(
+        "SELECT id, pignistic_prob, agent_id, created_at, content \
+           FROM claims WHERE id = ANY($1::uuid[])",
+    )
+    .bind(listed.into_iter().collect::<Vec<_>>())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    let rows: BTreeMap<Uuid, Orphan> = rows
+        .into_iter()
+        .map(|(claim_id, betp, agent_id, created_at, content)| {
+            let claim = Orphan {
+                claim_id,
+                betp,
+                agent_id,
+                created_at: created_at.to_rfc3339_opts(SecondsFormat::Micros, true),
+                content: truncate_chars(&content, CONTENT_CHARS),
+            };
+            (claim_id, claim)
+        })
+        .collect();
+    let claim = |id: Uuid| {
+        rows.get(&id)
+            .cloned()
+            .with_context(|| format!("claim {id} left the screen's own snapshot"))
+    };
+    let mut pairs = Vec::with_capacity(found.len());
+    for (a, b, mut relationships, mut papers) in found {
+        // Sorted here, not in SQL: a text sort there follows the database's
+        // collation.
+        relationships.sort();
+        papers.sort();
+        let claims = [claim(a)?, claim(b)?];
+        pairs.push(Contradiction {
+            excess: claims[0].betp + claims[1].betp - 1.0,
+            relationships,
+            papers,
+            claims,
+        });
+    }
+    pairs.sort_by(|x, y| {
+        let ids = |c: &Contradiction| [c.claims[0].claim_id, c.claims[1].claim_id];
+        y.excess.total_cmp(&x.excess).then(ids(x).cmp(&ids(y)))
+    });
+    Ok(ContradictionReport {
+        screen: "hallucination-screen",
+        check: "contradictions",
+        check_number: 2,
+        run_date: run_date.format("%Y-%m-%d").to_string(),
+        viewer: viewer_agent,
+        min_excess_exclusive: CONTRADICTION_MIN_EXCESS,
+        count: pairs.len(),
+        pairs,
+    })
+}
+
+/// [`contradictions`], printed as one line of JSON on `out`.
+///
+/// # Errors
+/// Every error of [`contradictions`]; the write to `out` fails.
+pub async fn print_contradictions(
+    pool: &PgPool,
+    viewer_agent: Uuid,
+    run_date: NaiveDate,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let report = contradictions(pool, viewer_agent, run_date).await?;
     serde_json::to_writer(&mut *out, &report)?;
     writeln!(out)?;
     Ok(())
