@@ -318,6 +318,7 @@ fn recall_params(query: &str) -> epigraph_mcp::types::RecallParams {
         agent_id: None,
         frame_id: None,
         perspective_id: None,
+        viewer_lens: None,
         include_workflows: false,
         exclude_contested: false,
         since: None,

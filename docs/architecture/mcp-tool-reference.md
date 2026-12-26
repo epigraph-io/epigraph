@@ -1448,6 +1448,12 @@ Use REST endpoint POST /api/v1/claims/:id/dedup for audit-trail provenance.
 readers accept today", which also covers `recall`, `list_themes`, `get_theme`
 and `find_workflow`. Omitting it changes nothing.
 
+**`viewer_lens`.** As on [recall](#recall): `true` adds your own fold to each
+hit as `lensed_belief`. A paragraph hit that was decomposed into atoms is a
+compound and has none; the atoms listed under it carry no lens either. This
+response has no `degraded` field, so a lens that could not be computed is an
+absent field too.
+
 **Candidate coverage.** `n_total_candidates` counts the well-matched
 candidates before the cut to `limit`: embedded claims you can read, inside
 `paper_doi_filter` and `since`, with similarity >= 0.40. `coverage_rate` is the
@@ -1966,6 +1972,20 @@ top_evicted_ids, saturated}`, outside `results`.
   unchanged by the flag. The audit row records the flag and the ids it
   disclosed.
 
+**viewer_lens.** `true` adds `lensed_belief` (`kind: "viewer"`) to each claim
+hit: that claim's belief folded on read from every input you may read, as
+[get_claim](#get_claim) with `viewer_lens` serves it. It can differ from
+`belief_score`, which folds only what every reader of the claim may read, so
+two callers can be served different values for one hit.
+
+- It annotates only. The hits, their order, `belief_score` and the
+  `min_truth` gate are those of the same call without the flag, and nothing
+  is stored.
+- The field is absent on a compound claim, a claim with no input you may
+  read, and a workflow hit: there is nothing to fold.
+- It is refused beside `frame_id` or `perspective_id`.
+- `POST /api/v1/recall` takes the same parameter.
+
 **open_challenge_count.** On a claim hit, how many open challenges it carries
 that you may read, as on [get_claim](#get_claim). Omitted when there is none
 and on workflow hits. It is counted after every filter and is separate from
@@ -1979,7 +1999,9 @@ failure of any other read fails the call.
 - `theme_leg`: the page is the similarity page (`route_used` says so).
 - `succession`: hits were not moved below their `shifted_to` successors.
 - `belief`: `belief_score` and the `min_truth` gate used `truth_value`.
-- `lens`: `lensed_belief` is null on at least one hit it was asked for.
+- `lens`: `lensed_belief` is null or absent on at least one hit whose lens could
+  not be computed. A hit with nothing for `viewer_lens` to fold is not a
+  failure and is not reported.
 - `dispute`: no hit carries a dispute annotation, so `exclude_contested`
   dropped nothing and no hit is grouped as contested.
 - `diversity`: `diversity_radius` was not applied.
