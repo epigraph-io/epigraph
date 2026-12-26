@@ -29,7 +29,7 @@ refuses to start with none of them (`scripts/maintenance_dsn.py`). A run that
 writes also refuses a login that row-level security narrows
 (`maintenance_dsn.require_maintenance_session`): a new script that writes calls
 it right after connecting, and `warn_unless_maintenance_session` in a mode that
-writes nothing. Four scripts differ:
+writes nothing. Five scripts differ:
 
 - `subcluster_outliers.py` is read-only and deliberately stays off the
   maintenance login: `--database-url` or `DATABASE_URL` only. Give it a
@@ -42,6 +42,9 @@ writes nothing. Four scripts differ:
 - `lib/tiered_enrichment.py --claim-id` takes `--database-url` only (not from
   the environment), so a privileged `DATABASE_URL` exported for another job is
   never used for it.
+- `schema_diff.py` reads two databases, `SCHEMA_DIFF_TARGET_DSN` and
+  `SCHEMA_DIFF_REFERENCE_DSN`, from the environment only, in read-only
+  sessions ("Check the schema, not only the ledger" in `docs/deploy.md`).
 - `run_assessment_worker.py` has no `--database-url`: it reads on
   `DATABASE_URL` and writes on `MAINTENANCE_DATABASE_URL`, else
   `DATABASE_ADMIN_URL`, and exits at startup unless both sides are set. Which jobs to schedule, and with what
@@ -300,8 +303,9 @@ fall back to the host's own `gh auth` token. Writes go to the localhost
 API, not GitHub — **no GitHub write scope is ever used**.
 
 **Identities:** where operator binding is armed, the token's service client and
-every git author need a one-time setup first, and a PR with an unlinked author
-fails with the list of authors to link: "Before the first live run" in
+every git author need a one-time setup first. A PR with an author the server
+would refuse fails before it writes anything, and the log lists those authors
+and why: "Before the first live run" in
 [`docs/intro/03-walkthroughs.md`](../docs/intro/03-walkthroughs.md).
 
 **Install:**

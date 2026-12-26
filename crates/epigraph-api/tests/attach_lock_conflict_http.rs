@@ -20,6 +20,9 @@ mod common;
 #[path = "../../epigraph-db/tests/support/deadlock_fixture.rs"]
 mod deadlock_fixture;
 
+#[path = "../../epigraph-db/tests/support/attach_lock_fault.rs"]
+mod attach_lock_fault;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -498,6 +501,49 @@ async fn every_attach_route_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool
             wrong.push(format!("{sqlstate} wrote rows: {before:?} -> {after:?}"));
         }
     }
+    for (method, route, path, body) in &calls {
+        let (status, got) = send(&app, agent, method, path, body).await;
+        if !(200..300).contains(&status) {
+            wrong.push(format!("CALIBRATION {method} {route}: {status} {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same answer when the attach loses at its lock step, before the row is
+/// written; nothing is written, and with the lock step back each request
+/// succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_attach_route_that_loses_at_its_lock_step_is_told_to_retry(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "alc-lock-step").await;
+    let calls = calls(&pool, &app, agent, group).await;
+    let before = rows(&pool).await;
+    let lock_step = attach_lock_fault::LockStep::read(&pool).await;
+    let mut wrong = Vec::new();
+    for (sqlstate, message) in [
+        ("40P01", "deadlock detected"),
+        ("55P03", "canceling statement due to lock timeout"),
+    ] {
+        lock_step.fail(&pool, sqlstate, message).await;
+        for (method, route, path, body) in &calls {
+            let (status, got) = send(&app, agent, method, path, body).await;
+            let own = sqlstate == "40P01" && OWN_DEADLOCK_ANSWER.contains(route);
+            let reason = if own {
+                DEADLOCK_RETRY
+            } else {
+                LOCK_CONFLICT_RETRY
+            };
+            if !is_retry(status, &got, reason) {
+                wrong.push(format!("{sqlstate} {method} {route}: {status} {got}"));
+            }
+        }
+        let after = rows(&pool).await;
+        if after != before {
+            wrong.push(format!("{sqlstate} wrote rows: {before:?} -> {after:?}"));
+        }
+    }
+    lock_step.restore(&pool).await;
     for (method, route, path, body) in &calls {
         let (status, got) = send(&app, agent, method, path, body).await;
         if !(200..300).contains(&status) {

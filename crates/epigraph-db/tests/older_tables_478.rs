@@ -85,6 +85,20 @@ async fn undo(pool: &PgPool) {
     exec(pool, &repo_file("docs/runbooks/478-undo.sql")).await;
 }
 
+/// The undo refuses with 55000. The file opens its own transaction, which the
+/// refusal leaves aborted.
+async fn undo_refuses(pool: &PgPool) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let err = sqlx::raw_sql(&repo_file("docs/runbooks/478-undo.sql"))
+        .execute(&mut *conn)
+        .await;
+    assert_eq!(code(err), "55000");
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *conn)
+        .await
+        .expect("rollback");
+}
+
 /// `edges.prov_type`: type, NOT NULL, has a default.
 async fn column(pool: &PgPool) -> Option<(String, bool, bool)> {
     sqlx::query_as(
@@ -347,23 +361,42 @@ async fn a_later_body_is_edited_and_an_unknown_one_refused(pool: PgPool) {
     let err = migrate_to(&pool, 478).await.expect_err("an unknown body");
     assert!(err.to_string().contains("478: "), "{err}");
     assert_eq!(function(&pool).await, before);
-    let mut conn = pool.acquire().await.expect("acquire");
-    let err = sqlx::raw_sql(&repo_file("docs/runbooks/478-undo.sql"))
-        .execute(&mut *conn)
-        .await;
-    assert_eq!(code(err), "55000");
-    // The file opened its own transaction, which the refusal left aborted.
-    sqlx::raw_sql("ROLLBACK")
-        .execute(&mut *conn)
-        .await
-        .expect("rollback");
-    drop(conn);
+    undo_refuses(&pool).await;
     assert_eq!(function(&pool).await, before);
 
     exec(&pool, &def.replace("'a role node'", "'a role''s node'")).await;
     migrate_to(&pool, 478).await.expect("478 applies");
     let (body, _) = function(&pool).await;
     assert!(body.contains("'a role''s node'") && body.contains(") absent"));
+    // The later body holds 478's arm, and is still not 478's to undo.
+    undo_refuses(&pool).await;
+    assert_eq!(function(&pool).await.0, body);
+}
+
+/// The undo refuses before it drops anything: on an older database, where 478
+/// made the CHECK, a later body of the function keeps both.
+#[sqlx::test(migrations = false)]
+async fn the_undo_leaves_a_later_body_and_the_check_alone(pool: PgPool) {
+    older_database(&pool, 478).await;
+    let body_478: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('public.epigraph_agent_principal_reason(uuid)'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("definition");
+    let later = body_478.replace("'a role node'", "'a role''s node'");
+    assert_ne!(later, body_478, "PREMISE: a later body");
+    exec(&pool, &later).await;
+    let node = plain_node(&pool).await;
+    let before = (function(&pool).await, rule(&pool).await);
+    undo_refuses(&pool).await;
+    assert_eq!((function(&pool).await, rule(&pool).await), before);
+    assert_eq!(reason(&pool, node).await.expect("still answers"), None);
+
+    // The later migration's undo returns 478's body; then the file runs.
+    exec(&pool, &body_478).await;
+    undo(&pool).await;
+    assert_eq!(rule(&pool).await, None);
 }
 
 /// Tables in use: 478 gives up after its 3 s `lock_timeout`, records and
@@ -384,4 +417,82 @@ async fn a_busy_table_fails_478_cleanly(pool: PgPool) {
     }
     migrate_to(&pool, 478).await.expect("free tables");
     assert!(column(&pool).await.is_some() && rule(&pool).await.is_some());
+}
+
+/// Every function, trigger, constraint, index and column of `public`, one line
+/// each. `edges.prov_type` is left out: 478's undo keeps it.
+async fn schema(pool: &PgPool) -> std::collections::BTreeSet<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT concat_ws('|', 'function', oid::regprocedure, md5(prosrc), prosecdef, \
+                provolatile, proleakproof, proowner::regrole, proacl::text, proconfig::text) \
+           FROM pg_proc WHERE pronamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT concat_ws('|', 'trigger', tgrelid::regclass, pg_get_triggerdef(oid), tgenabled) \
+           FROM pg_trigger WHERE NOT tgisinternal \
+         UNION ALL \
+         SELECT concat_ws('|', 'constraint', conrelid::regclass, conname, \
+                pg_get_constraintdef(oid)) \
+           FROM pg_constraint WHERE connamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT concat_ws('|', 'index', indexdef) FROM pg_indexes WHERE schemaname = 'public' \
+         UNION ALL \
+         SELECT concat_ws('|', 'column', attrelid::regclass, attname, \
+                format_type(atttypid, atttypmod), attnotnull) \
+           FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+          WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') \
+            AND attnum > 0 AND NOT attisdropped \
+            AND NOT (c.relname = 'edges' AND attname = 'prov_type')",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("the catalogs")
+    .into_iter()
+    .collect()
+}
+
+/// 476 to 484 apply in number order on a database built from 001,
+/// and their undos, run in the order their headers give (484 before 479 before
+/// 476), return the schema 475 left.
+#[sqlx::test(migrations = false)]
+async fn migrations_476_to_484_and_their_undos_run_on_a_new_database(pool: PgPool) {
+    migrate_to(&pool, 475).await.expect("migrate to 475");
+    apply_and_undo_476_to_484(&pool, "built from 001").await;
+}
+
+/// The same on an older database.
+#[sqlx::test(migrations = false)]
+async fn migrations_476_to_484_and_their_undos_run_on_an_older_database(pool: PgPool) {
+    older_database(&pool, 475).await;
+    apply_and_undo_476_to_484(&pool, "older").await;
+}
+
+async fn apply_and_undo_476_to_484(pool: &PgPool, shape: &str) {
+    let at_475 = schema(pool).await;
+    migrate_to(pool, 484).await.expect("476 to 484 apply");
+    let at_484 = schema(pool).await;
+    for added in [
+        "epigraph_widen_act_authors",
+        "epigraph_evidence_under_seal_guard",
+        "epigraph_lock_claims_for_share",
+        "epigraph_enqueue_claim_embedding_on_return",
+        "epigraph_lock_operator_claim_for_attach",
+    ] {
+        assert!(
+            at_484.iter().any(|l| l.contains(added)) && !at_475.iter().any(|l| l.contains(added)),
+            "PREMISE ({shape}): {added} is new"
+        );
+    }
+    for file in [
+        "docs/runbooks/484-undo.sql",
+        "docs/runbooks/480-undo.sql",
+        "docs/runbooks/479-undo.sql",
+        "docs/runbooks/478-undo.sql",
+        "docs/runbooks/477-undo.sql",
+        "docs/runbooks/476-undo.sql",
+    ] {
+        exec(pool, &repo_file(file)).await;
+    }
+    let after = schema(pool).await;
+    let left: Vec<_> = after.symmetric_difference(&at_475).collect();
+    assert!(left.is_empty(), "{shape}: {left:#?}");
 }

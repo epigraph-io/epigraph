@@ -1796,6 +1796,8 @@ async fn already_ingested_result(
     declared_parts: Option<(&'static str, Uuid)>,
     existing_id: Uuid,
 ) -> Result<Option<WorkflowIngestExecutionResult>, IngestExecutorError> {
+    // Plan order, which `reused_items` answers in. The edges of one ingest share
+    // one `created_at`, so the time only orders edges without the ordinal.
     let targets: Vec<Uuid> = sqlx::query_scalar(
         "SELECT target_id FROM edges \
          WHERE source_id = $1 AND source_type = 'workflow' AND relationship = 'executes' \

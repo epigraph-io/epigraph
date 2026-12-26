@@ -299,7 +299,9 @@ pub struct PaginatedPaperResponse {
 /// also behind a resolver prefix or with a trailing `/` (`doi:unknown`,
 /// `https://doi.org/unknown`, `unknown/`;
 /// [`epigraph_db::repos::paper::is_placeholder_document_key`]), is refused
-/// with 400 and writes nothing.
+/// with 400 and writes nothing. `title` may be left out for a document that is
+/// registered; for a new one it is refused with 400 where the `papers` table
+/// requires a title (`epigraph_db::PaperRepository::is_missing_title`).
 ///
 /// The row is owned by the caller's home group, and written on a transaction
 /// stamped from the caller (`AppState::begin_claim_write`): since migration
@@ -378,6 +380,12 @@ pub async fn create_paper(
     .map_err(|e| {
         if e.is_write_authority_refusal() {
             ApiError::from(e)
+        } else if epigraph_db::PaperRepository::is_missing_title(&e) {
+            ApiError::ValidationError {
+                field: "title".to_string(),
+                reason: "this document is not registered yet, and a new paper needs a title"
+                    .to_string(),
+            }
         } else {
             ApiError::DatabaseError {
                 message: format!("Failed to register paper: {e}"),
