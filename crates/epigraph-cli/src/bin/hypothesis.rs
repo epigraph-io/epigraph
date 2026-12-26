@@ -1,19 +1,34 @@
 //! Hypothesis lifecycle CLI.
 //!
-//! hypothesis create "statement" (--public | --group UUID) [--search-radius 0.3] [--agent-id UUID]
+//! hypothesis --agent-id UUID <command>:
+//!
+//! hypothesis create "statement" (--public | --group UUID) [--search-radius 0.3]
 //! hypothesis status <id>
 //! hypothesis promote <id>
 //!
 //! Each command runs `epigraph_engine::hypothesis_loop`, as the HTTP routes do
-//! (backlog 2e64b8a2), on the operator's maintenance connection.
+//! (backlog 2e64b8a2), as the agent it names, on a connection stamped with that
+//! agent's viewer ([`epigraph_cli::agent_session`], backlog d24cfff7).
 
 use clap::{Parser, Subcommand};
+use epigraph_cli::agent_session::{require_agent_id, Access, AgentSession};
+use epigraph_db::visibility::Viewer;
 use epigraph_engine::hypothesis_loop;
 use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(name = "hypothesis", about = "Manage epistemic hypotheses")]
 struct Cli {
+    /// The agent the command runs as (required). It reads what this agent may
+    /// read, writes what it may write, and authors what it writes.
+    #[arg(
+        long,
+        env = "EPIGRAPH_AGENT_ID",
+        hide_env_values = true,
+        global = true,
+        value_name = "UUID"
+    )]
+    agent_id: Option<Uuid>,
     #[command(subcommand)]
     command: Command,
 }
@@ -53,9 +68,6 @@ enum Command {
         /// Semantic search radius for neighborhood
         #[arg(long, default_value = "0.3", value_parser = epigraph_cli::float_args::non_negative)]
         search_radius: f64,
-        /// Agent UUID
-        #[arg(long, env = "EPIGRAPH_AGENT_ID", hide_env_values = true)]
-        agent_id: Uuid,
         /// Optional research question
         #[arg(long)]
         research_question: Option<String>,
@@ -81,40 +93,23 @@ async fn main() {
 
     let cli = Cli::parse();
 
-    // CLI maintenance bin: the operator is the authority and the work is
-    // corpus-wide. See `epigraph_cli::MaintenancePool` for why that earns a
-    // bypass and a request handler does not.
-    //
-    // Built AFTER clap has parsed: an argv error must be reported as an argv
-    // error, not as a connection failure. And `_maint_conn` is held for the
-    // whole run — the lease attests to THAT connection, and the pre-PR-15
-    // template dropped it while the viewer lived on.
-    let maint = epigraph_cli::MaintenancePool::connect("hypothesis")
-        .await
-        .expect("maintenance pool");
-    let session = maint
-        .viewer(epigraph_db::visibility::SystemReason::SchemaContractTest)
-        .await
-        .expect("maintenance viewer");
-    let viewer = session.viewer();
-    if let Err(e) = run(cli, maint.pool().clone(), viewer).await {
+    let agent = require_agent_id::<Cli>(cli.agent_id);
+    if let Err(e) = run(cli.command, agent).await {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
 }
 
-async fn run(
-    cli: Cli,
-    pool: sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match cli.command {
+async fn run(command: Command, agent: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+    // Connected AFTER clap has parsed: an argv error must be reported as an
+    // argv error, not as a connection failure.
+    let session = AgentSession::from_env(agent).await?;
+    match command {
         Command::Create {
             statement,
             public,
             group,
             search_radius,
-            agent_id,
             research_question,
         } => {
             // clap's ArgGroup guarantees exactly one of the two is present, so
@@ -132,34 +127,26 @@ async fn run(
             let embedder = epigraph_cli::embedding_service()
                 .ok_or("OPENAI_API_KEY not set — embeddings required for hypothesis creation")?;
             create(
-                &pool,
-                viewer,
+                &session,
                 embedder.as_ref(),
                 &statement,
                 tenancy,
                 search_radius,
-                agent_id,
                 research_question.as_deref(),
             )
             .await
         }
-        Command::Status { id } => status(&pool, viewer, id).await,
-        Command::Promote { id } => promote(&pool, viewer, id).await,
+        Command::Status { id } => status(&session, id).await,
+        Command::Promote { id } => promote(&session, id).await,
     }
 }
 
-// Eight parameters, one over clippy's default: the eighth is the maintenance
-// viewer the embedding write is spent under (backlog 832e89a8). Each is a
-// distinct CLI input or handle; a parameter struct would only rename them.
-#[allow(clippy::too_many_arguments)]
 async fn create(
-    pool: &sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
+    session: &AgentSession,
     embedder: &dyn epigraph_embeddings::EmbeddingService,
     statement: &str,
     tenancy: TenancyChoice,
     search_radius: f64,
-    agent_id: Uuid,
     research_question: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Embed the hypothesis
@@ -175,7 +162,8 @@ async fn create(
     // left a hypothesis claim with no frame, no prior or no score, and a
     // retry duplicated the claim. The embedding above is the one network
     // call, made before the transaction opens.
-    let mut tx = pool.begin().await?;
+    let mut tx = session.begin().await?;
+    let agent_id = session.agent();
 
     // Tenancy declaration (PR-16). `--public` owns the row with the AUTHOR's
     // personal group, not the world group: §8.2 A4 asserts no claim is
@@ -186,6 +174,28 @@ async fn create(
             epigraph_db::ClaimRepository::default_decl_for_author(&mut tx, agent_id).await?
         }
     };
+    // Declaring `--public` creates the agent's personal group the first time,
+    // so a viewer resolved before that is resolved again here, as the route
+    // does.
+    let writes = |v: &Viewer| {
+        decl.owner_group_bind()
+            .is_some_and(|g| v.writable_groups().contains(&g))
+    };
+    let renewed = if writes(session.viewer()) {
+        None
+    } else {
+        let v = Viewer::resolve_conn(&mut tx, agent_id).await?;
+        epigraph_db::stamp_transaction_as(&mut tx, &v).await?;
+        Some(v)
+    };
+    let viewer = renewed.as_ref().unwrap_or_else(|| session.viewer());
+    if !writes(viewer) {
+        return Err(format!(
+            "agent {agent_id} holds no admin or writer membership in the group that would own \
+             the hypothesis; nothing was written"
+        )
+        .into());
+    }
 
     let created = hypothesis_loop::create_hypothesis(
         &mut tx,
@@ -214,13 +224,9 @@ async fn create(
     Ok(())
 }
 
-async fn status(
-    pool: &sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
-    id: Uuid,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = pool.acquire().await?;
-    let status = hypothesis_loop::hypothesis_status(&mut conn, viewer, id).await?;
+async fn status(session: &AgentSession, id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+    let mut read = session.read().await?;
+    let status = hypothesis_loop::hypothesis_status(&mut read, session.viewer(), id).await?;
 
     println!("Hypothesis: {id}");
     println!("Status: {}", status.status.as_deref().unwrap_or("unknown"));
@@ -250,17 +256,16 @@ async fn status(
     Ok(())
 }
 
-async fn promote(
-    pool: &sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
-    id: Uuid,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn promote(session: &AgentSession, id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
     let status = {
-        let mut conn = pool.acquire().await?;
-        hypothesis_loop::hypothesis_status(&mut conn, viewer, id).await?
+        let mut read = session.read().await?;
+        session
+            .require_hypothesis(&mut read, id, Access::Write)
+            .await?;
+        hypothesis_loop::hypothesis_status(&mut read, session.viewer(), id).await?
     };
-    let mut tx = pool.begin().await?;
-    let frame_id = hypothesis_loop::promote(&mut tx, viewer, &status).await?;
+    let mut tx = session.begin().await?;
+    let frame_id = hypothesis_loop::promote(&mut tx, session.viewer(), &status).await?;
     tx.commit().await?;
 
     println!("Hypothesis {id} promoted to research_validity");
@@ -269,8 +274,7 @@ async fn promote(
     Ok(())
 }
 
-// The one canonical viewer fixture, for the tests below: a bypass viewer, as
-// the binary's maintenance session hands its claim writer. Declared at the
+// The one canonical viewer fixture, for the tests below. Declared at the
 // crate root because a `#[path]` inside an inline module resolves under a
 // directory named after that module, which does not exist.
 #[cfg(test)]
@@ -354,19 +358,103 @@ mod tests {
         tenancy: TenancyChoice,
         search_radius: f64,
     ) -> Result<(), String> {
-        let (_scoped, viewer) = viewer_fixture::bypass(pool).await;
+        run_create_on(
+            &viewer_fixture::database_url_for(pool).await,
+            agent,
+            statement,
+            tenancy,
+            search_radius,
+        )
+        .await
+    }
+
+    async fn run_create_on(
+        url: &str,
+        agent: Uuid,
+        statement: &str,
+        tenancy: TenancyChoice,
+        search_radius: f64,
+    ) -> Result<(), String> {
+        let session = AgentSession::connect(url, epigraph_db::SessionGucMode::Session, agent)
+            .await
+            .expect("the agent's session");
         create(
-            pool,
-            &viewer,
+            &session,
             &embedder(),
             statement,
             tenancy,
             search_radius,
-            agent,
             None,
         )
         .await
         .map_err(|e| e.to_string())
+    }
+
+    /// Backlog d24cfff7: on an application login, a new agent's first
+    /// `--public` create makes its personal group and owns the claim by it,
+    /// and `--group` takes only a group the agent may write: a stranger's and
+    /// a reader's create is refused and writes nothing.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn create_on_the_application_login_writes_only_the_agents_own_groups(pool: PgPool) {
+        let role = format!("hypcreate_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!(
+            "CREATE ROLE {role} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'probe-only' \
+             IN ROLE epigraph_app"
+        ))
+        .execute(&pool)
+        .await
+        .expect("create the login");
+        let base = viewer_fixture::database_url_for(&pool).await;
+        let (scheme, rest) = base.split_once("://").expect("a scheme");
+        let (_, host) = rest.split_once('@').expect("credentials");
+        let app = format!("{scheme}://{role}:probe-only@{host}");
+
+        hypothesis_frame(&pool).await;
+        let newcomer = author(&pool).await;
+        let (_, team) = viewer_fixture::seed_agent_with_group(&pool, "create-team").await;
+        let reader = author(&pool).await;
+        viewer_fixture::seed_membership(&pool, reader, team, "reader").await;
+        let writer = author(&pool).await;
+        viewer_fixture::seed_membership(&pool, writer, team, "writer").await;
+
+        let team_choice = TenancyChoice::Group(team);
+        let public = run_create_on(&app, newcomer, "first", TenancyChoice::Public, 0.3).await;
+        let stranger = run_create_on(&app, newcomer, "stranger", team_choice, 0.3).await;
+        let as_reader = run_create_on(&app, reader, "reader", team_choice, 0.3).await;
+        let as_writer = run_create_on(&app, writer, "writer", team_choice, 0.3).await;
+        let owner: Option<(String, Uuid)> = sqlx::query_as(
+            "SELECT visibility::text, owner_group_id FROM claims WHERE content = 'first'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .expect("read the owner");
+        let personal: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM groups WHERE did_key = 'did:epigraph:personal:' || $1::text",
+        )
+        .bind(newcomer)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the personal group");
+        // Roles are cluster-global: dropped before any assertion can fail. The
+        // sessions above are closed when their pools drop.
+        let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {role}"))
+            .execute(&pool)
+            .await;
+
+        assert_eq!(public, Ok(()));
+        assert_eq!(
+            owner,
+            personal.map(|g| ("public".to_string(), g)),
+            "a public hypothesis is owned by its author's personal group"
+        );
+        assert!(personal.is_some(), "which the first create made");
+        for (who, refused) in [("stranger", stranger), ("reader", as_reader)] {
+            let e = refused.expect_err("not a writer of the group");
+            assert!(e.contains("nothing was written"), "{who}: {e}");
+            assert_eq!(written(&pool, who).await, (0, 0, 0), "{who}");
+        }
+        assert_eq!(as_writer, Ok(()));
+        assert_eq!(written(&pool, "writer").await, (1, 1, 1));
     }
 
     /// Backlog 832e89a8: the hypothesis claim is created through
@@ -589,6 +677,9 @@ mod tests {
         let (agent, own) = viewer_fixture::seed_agent_with_group(&pool, "voi-own").await;
         let (other_agent, other) = viewer_fixture::seed_agent_with_group(&pool, "voi-other").await;
         hypothesis_frame(&pool).await;
+        // The author reads the other group too, so only the audience can keep
+        // that group's neighbour out.
+        viewer_fixture::seed_membership(&pool, agent, other, "reader").await;
 
         for (statement, tenancy, expected) in [
             (

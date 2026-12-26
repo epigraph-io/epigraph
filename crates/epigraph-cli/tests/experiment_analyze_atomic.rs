@@ -22,8 +22,9 @@ use viewer_fixture as fixture;
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_analyze_that_fails_part_way_writes_nothing(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "2e64b8a2-analyze").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "2e64b8a2 hypothesis analyzed").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "2e64b8a2-analyze").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "2e64b8a2 hypothesis analyzed").await;
     // No `hypothesis_assessment` frame: the analyze fails at the frame
     // lookup, after the analysis node and its edges.
     let experiment: Uuid = sqlx::query_scalar(

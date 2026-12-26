@@ -1,6 +1,8 @@
 //! Experiment lifecycle CLI.
 //!
-//! experiment create <hypothesis_id> --agent-id UUID [--method-ids id1,id2]
+//! experiment --agent-id UUID <command>:
+//!
+//! experiment create <hypothesis_id> [--method-ids id1,id2]
 //! experiment design <hypothesis_id> [--llm [--output PATH] [--overwrite]]
 //! experiment search-methods <hypothesis_id> [--gap "description"]
 //! experiment start <experiment_id>
@@ -9,17 +11,34 @@
 //! experiment analyze <result_id> --direction supports|refutes [--scope "limitation1,limitation2"]
 //!
 //! Every command that writes runs `epigraph_engine::hypothesis_loop`, as the
-//! HTTP routes do (backlog 2e64b8a2), in one transaction on the operator's
-//! maintenance connection. The edges are unsigned: an operator command holds no
-//! edge key.
+//! HTTP routes do (backlog 2e64b8a2), in one transaction. The edges are
+//! unsigned: an operator command holds no edge key.
+//!
+//! Every command runs as the agent it names, on a connection stamped with that
+//! agent's viewer ([`epigraph_cli::agent_session`], backlog d24cfff7), behind
+//! the routes' own gate: a hypothesis the agent cannot read is not found, and
+//! a write needs the hypothesis writable by the agent. `design --llm` and
+//! `search-methods` pass that gate and then run another program, which makes
+//! its own connection.
 
 use clap::{Parser, Subcommand};
+use epigraph_cli::agent_session::{require_agent_id, Access, AgentSession};
 use epigraph_engine::{hypothesis_loop, EvidenceDirection};
 use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(name = "experiment", about = "Manage experimental lifecycle")]
 struct Cli {
+    /// The agent the command runs as (required). It reads what this agent may
+    /// read, writes what it may write, and authors what it writes.
+    #[arg(
+        long,
+        env = "EPIGRAPH_AGENT_ID",
+        hide_env_values = true,
+        global = true,
+        value_name = "UUID"
+    )]
+    agent_id: Option<Uuid>,
     #[command(subcommand)]
     command: Command,
 }
@@ -30,9 +49,6 @@ enum Command {
     Create {
         /// Hypothesis claim UUID
         hypothesis_id: Uuid,
-        /// Agent UUID
-        #[arg(long, env = "EPIGRAPH_AGENT_ID", hide_env_values = true)]
-        agent_id: Uuid,
         /// Method UUIDs (comma-separated)
         #[arg(long, value_delimiter = ',')]
         method_ids: Vec<Uuid>,
@@ -91,9 +107,6 @@ enum Command {
         /// Evidence direction: `supports` or `refutes`
         #[arg(long)]
         direction: EvidenceDirection,
-        /// Agent UUID
-        #[arg(long, env = "EPIGRAPH_AGENT_ID", hide_env_values = true)]
-        agent_id: Uuid,
         /// Scope limitations (comma-separated)
         #[arg(long, value_delimiter = ',')]
         scope: Vec<String>,
@@ -112,37 +125,20 @@ async fn main() {
 
     let cli = Cli::parse();
 
-    // CLI maintenance bin: the operator is the authority and the work is
-    // corpus-wide. See `epigraph_cli::MaintenancePool` for why that earns a
-    // bypass and a request handler does not.
-    //
-    // Built AFTER clap has parsed: an argv error must be reported as an argv
-    // error, not as a connection failure. And `_maint_conn` is held for the
-    // whole run — the lease attests to THAT connection, and the pre-PR-15
-    // template dropped it while the viewer lived on.
-    let maint = epigraph_cli::MaintenancePool::connect("experiment")
-        .await
-        .expect("maintenance pool");
-    let session = maint
-        .viewer(epigraph_db::visibility::SystemReason::SchemaContractTest)
-        .await
-        .expect("maintenance viewer");
-    let viewer = session.viewer();
-    if let Err(e) = run(cli, maint.pool().clone(), viewer).await {
+    let agent = require_agent_id::<Cli>(cli.agent_id);
+    if let Err(e) = run(cli.command, agent).await {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
 }
 
-async fn run(
-    cli: Cli,
-    pool: sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match cli.command {
+async fn run(command: Command, agent: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+    // Connected AFTER clap has parsed: an argv error must be reported as an
+    // argv error, not as a connection failure.
+    let session = AgentSession::from_env(agent).await?;
+    match command {
         Command::Create {
             hypothesis_id,
-            agent_id,
             method_ids,
             protocol,
         } => {
@@ -151,12 +147,15 @@ async fn run(
             } else {
                 Some(method_ids)
             };
-            let mut tx = pool.begin().await?;
+            let mut tx = session.begin().await?;
+            session
+                .require_hypothesis(&mut tx, hypothesis_id, Access::Write)
+                .await?;
             let exp_id = hypothesis_loop::create_experiment(
                 &mut tx,
                 None,
                 hypothesis_id,
-                agent_id,
+                session.agent(),
                 method_ids_opt.as_deref(),
                 protocol.as_deref(),
             )
@@ -173,6 +172,12 @@ async fn run(
             overwrite,
         } => {
             if llm {
+                // It stores the protocol on the experiment.
+                let mut read = session.read().await?;
+                session
+                    .require_hypothesis(&mut read, hypothesis_id, Access::Write)
+                    .await?;
+                drop(read);
                 // Delegate to protocol_gen binary
                 let mut cmd = tokio::process::Command::new("protocol_gen");
                 cmd.arg(hypothesis_id.to_string())
@@ -189,11 +194,16 @@ async fn run(
                     return Err("protocol_gen failed".into());
                 }
             } else {
-                design_skeleton(&pool, viewer, hypothesis_id).await?;
+                design_skeleton(&session, hypothesis_id).await?;
             }
             Ok(())
         }
         Command::SearchMethods { hypothesis_id, gap } => {
+            let mut read = session.read().await?;
+            session
+                .require_hypothesis(&mut read, hypothesis_id, Access::Read)
+                .await?;
+            drop(read);
             // Delegate to method_search binary
             let mut cmd = tokio::process::Command::new("method_search");
             cmd.arg(hypothesis_id.to_string());
@@ -212,7 +222,8 @@ async fn run(
             }
         }
         Command::Start { experiment_id } => {
-            let mut tx = pool.begin().await?;
+            let mut tx = session.begin().await?;
+            session.require_experiment(&mut tx, experiment_id).await?;
             hypothesis_loop::start_experiment(&mut tx, experiment_id).await?;
             tx.commit().await?;
             println!("Experiment {experiment_id} started");
@@ -221,46 +232,37 @@ async fn run(
         Command::Submit {
             experiment_id,
             results_file,
-        } => submit_results(&pool, experiment_id, &results_file).await,
+        } => submit_results(&session, experiment_id, &results_file).await,
         Command::Add {
             result_id,
             measurements_file,
-        } => add_measurements(&pool, result_id, &measurements_file).await,
+        } => add_measurements(&session, result_id, &measurements_file).await,
         Command::Analyze {
             result_id,
             direction,
-            agent_id,
             scope,
             expected_value,
-        } => {
-            analyze(
-                &pool,
-                viewer,
-                result_id,
-                direction,
-                agent_id,
-                &scope,
-                expected_value,
-            )
-            .await
-        }
+        } => analyze(&session, result_id, direction, &scope, expected_value).await,
     }
 }
 
 /// `experiment design` without `--llm`: the hypothesis, its experiments, and
 /// each method with its evidence score. A failed read fails the command.
 async fn design_skeleton(
-    pool: &sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
+    session: &AgentSession,
     hypothesis_id: Uuid,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (statement,): (String,) = sqlx::query_as("SELECT content FROM claims WHERE id = $1")
-        .bind(hypothesis_id)
-        .fetch_one(pool)
-        .await?;
+    let mut read = session.read().await?;
+    let (statement, _properties) = epigraph_db::ClaimRepository::content_and_properties(
+        &mut *read,
+        session.viewer(),
+        hypothesis_id,
+    )
+    .await?
+    .ok_or_else(|| format!("hypothesis {hypothesis_id} not found"))?;
 
     let experiments =
-        epigraph_db::ExperimentRepository::get_for_hypothesis(pool, hypothesis_id).await?;
+        epigraph_db::ExperimentRepository::get_for_hypothesis(&mut *read, hypothesis_id).await?;
 
     println!("Hypothesis: {statement}");
     println!("Experiments: {}\n", experiments.len());
@@ -269,9 +271,11 @@ async fn design_skeleton(
         println!("Experiment: {} (status: {})", exp.id, exp.status);
         if let Some(method_ids) = &exp.method_ids {
             for mid in method_ids {
-                if let Some(method) = epigraph_db::MethodRepository::get(pool, *mid).await? {
+                if let Some(method) = epigraph_db::MethodRepository::get(&mut *read, *mid).await? {
                     let evidence = epigraph_db::MethodRepository::get_evidence_strength(
-                        pool, viewer, method.id,
+                        &mut *read,
+                        session.viewer(),
+                        method.id,
                     )
                     .await
                     // Reported, not scored: a 0 here would read as a gap in
@@ -306,7 +310,7 @@ async fn design_skeleton(
 }
 
 async fn submit_results(
-    pool: &sqlx::PgPool,
+    session: &AgentSession,
     experiment_id: Uuid,
     results_file: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -325,7 +329,8 @@ async fn submit_results(
         .and_then(|v| v.as_array())
         .ok_or("results.json must contain 'measurements' array")?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = session.begin().await?;
+    session.require_experiment(&mut tx, experiment_id).await?;
     let result_id =
         hypothesis_loop::submit_results(&mut tx, None, experiment_id, data_source, measurements)
             .await?;
@@ -337,7 +342,7 @@ async fn submit_results(
 }
 
 async fn add_measurements(
-    pool: &sqlx::PgPool,
+    session: &AgentSession,
     result_id: Uuid,
     measurements_file: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -346,7 +351,8 @@ async fn add_measurements(
     let new_measurements: Vec<serde_json::Value> = serde_json::from_str(&file_content)
         .map_err(|e| format!("Invalid JSON array in {measurements_file}: {e}"))?;
 
-    let mut tx = pool.begin().await?;
+    let mut tx = session.begin().await?;
+    session.require_result(&mut tx, result_id).await?;
     hypothesis_loop::add_measurements(&mut tx, result_id, &new_measurements).await?;
     tx.commit().await?;
 
@@ -358,39 +364,44 @@ async fn add_measurements(
 }
 
 async fn analyze(
-    pool: &sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
+    session: &AgentSession,
     result_id: Uuid,
     direction: EvidenceDirection,
-    agent_id: Uuid,
     scope_strs: &[String],
     expected_value: Option<f64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // One transaction: an analyze that fails part-way leaves nothing.
-    let mut tx = pool.begin().await?;
-    let result = epigraph_db::ExperimentResultRepository::get(&mut *tx, result_id)
-        .await?
-        .ok_or(format!("Result {result_id} not found"))?;
-    let experiment = epigraph_db::ExperimentRepository::get(&mut *tx, result.experiment_id)
-        .await?
-        .ok_or(format!("Experiment {} not found", result.experiment_id))?;
-    let hypothesis_id = experiment.hypothesis_id.ok_or(format!(
-        "Experiment {} has no hypothesis, so an analysis of its result has nothing to conclude on",
-        experiment.id
-    ))?;
+    let mut tx = session.begin().await?;
+    let (experiment_id, hypothesis_id) = session.require_result(&mut tx, result_id).await?;
+    // An analysis is stored with the claims it concludes on, which decide who
+    // may read it: a column migration 472 adds.
+    let stored: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+                         WHERE attrelid = 'public.analyses'::regclass \
+                           AND attname = 'concluded_claim_ids' AND NOT attisdropped)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !stored {
+        return Err(
+            "this database lacks migration 472 (analyses.concluded_claim_ids), which \
+                    `experiment analyze` needs: apply it first; nothing was written"
+                .into(),
+        );
+    }
     let scope_limitations: Vec<serde_json::Value> = scope_strs
         .iter()
         .map(|s| serde_json::json!({ "type": s }))
         .collect();
     let (analysis_id, mass) = hypothesis_loop::analyze(
         &mut tx,
-        viewer,
+        session.viewer(),
         None,
         &hypothesis_loop::AnalysisRequest {
             hypothesis_id,
-            experiment_id: experiment.id,
+            experiment_id,
             result_id,
-            author: agent_id,
+            author: session.agent(),
             direction,
             scope_limitations: &scope_limitations,
             expected_value,
@@ -452,9 +463,15 @@ mod tests {
         )
         .await
         .expect("seed the experiment");
-        let (_scoped, viewer) = viewer_fixture::bypass(&pool).await;
+        let session = AgentSession::connect(
+            &viewer_fixture::database_url_for(&pool).await,
+            epigraph_db::SessionGucMode::Session,
+            agent,
+        )
+        .await
+        .expect("the agent's session");
 
-        design_skeleton(&pool, &viewer, hypothesis)
+        design_skeleton(&session, hypothesis)
             .await
             .expect("the design of a readable plan");
 
@@ -463,7 +480,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("break the evidence read");
-        let refused = design_skeleton(&pool, &viewer, hypothesis)
+        let refused = design_skeleton(&session, hypothesis)
             .await
             .expect_err("a failed evidence read is not a score")
             .to_string();

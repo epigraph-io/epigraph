@@ -806,6 +806,32 @@ pub async fn seed_public_claim(pool: &PgPool, agent: Uuid, content: &str) -> Uui
     seed_claim(pool, agent, content, "public", world_group(pool).await).await
 }
 
+/// A `visibility = 'public'` claim owned by `group`, as production owns a
+/// public claim: everyone may read it, `group`'s writers may write it.
+/// [`seed_public_claim`]'s row is world-owned, which nobody may write.
+pub async fn seed_owned_public_claim(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    content: &str,
+) -> Uuid {
+    seed_claim(pool, agent, content, "public", group).await
+}
+
+/// Make `agent` a live member of `group` with `role`.
+pub async fn seed_membership(pool: &PgPool, agent: Uuid, group: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
 /// A `visibility = 'group'` claim owned by `group`.
 pub async fn seed_group_claim(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
     seed_claim(pool, agent, content, "group", group).await
