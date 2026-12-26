@@ -26,12 +26,17 @@ pub enum GateError {
     /// No such row, or one the agent cannot read: one answer for both.
     #[error("{entity} {id} not found")]
     NotFound { entity: &'static str, id: Uuid },
-    /// The agent may read the hypothesis and not write it.
+    /// The agent may read the hypothesis, or the experiment of a run without
+    /// one, and not write it.
     #[error(
-        "agent {agent} holds no admin or writer membership in the group that owns hypothesis \
-         {hypothesis}; nothing was written"
+        "agent {agent} holds no admin or writer membership in the group that owns {entity} \
+         {id}; nothing was written"
     )]
-    NotWritable { agent: Uuid, hypothesis: Uuid },
+    NotWritable {
+        agent: Uuid,
+        entity: &'static str,
+        id: Uuid,
+    },
     #[error(transparent)]
     Db(#[from] DbError),
 }
@@ -113,11 +118,17 @@ impl AgentSession {
         self.scoped.begin_as(&self.viewer).await
     }
 
-    fn admit(&self, hypothesis: Uuid, owner: Uuid, access: Access) -> Result<(), GateError> {
+    fn admit(
+        &self,
+        (entity, id): (&'static str, Uuid),
+        owner: Uuid,
+        access: Access,
+    ) -> Result<(), GateError> {
         if access == Access::Write && !self.viewer.writable_groups().contains(&owner) {
             return Err(GateError::NotWritable {
                 agent: self.agent,
-                hypothesis,
+                entity,
+                id,
             });
         }
         Ok(())
@@ -139,10 +150,11 @@ impl AgentSession {
                 entity: "hypothesis",
                 id,
             })?;
-        self.admit(id, owner, access)
+        self.admit(("hypothesis", id), owner, access)
     }
 
-    /// Admit a write to experiment `id`; returns its hypothesis.
+    /// Admit a write to experiment `id`; returns its hypothesis, `None` for a
+    /// run without one (migration 494), whose own group decides.
     ///
     /// # Errors
     /// [`GateError`]; an experiment on an unreadable hypothesis is not found.
@@ -150,7 +162,7 @@ impl AgentSession {
         &self,
         conn: &mut PgConnection,
         id: Uuid,
-    ) -> Result<Uuid, GateError> {
+    ) -> Result<Option<Uuid>, GateError> {
         let (hypothesis, owner) =
             ExperimentRepository::hypothesis_target_of(&mut *conn, &self.viewer, id, None)
                 .await?
@@ -158,11 +170,12 @@ impl AgentSession {
                     entity: "experiment",
                     id,
                 })?;
-        self.admit(hypothesis, owner, Access::Write)?;
+        self.admit(subject(hypothesis, ("experiment", id)), owner, Access::Write)?;
         Ok(hypothesis)
     }
 
-    /// Admit a write to result `id`; returns its experiment and hypothesis.
+    /// Admit a write to result `id`; returns its experiment and hypothesis
+    /// (`None` for a run without one).
     ///
     /// # Errors
     /// [`GateError`]; a result on an unreadable hypothesis is not found.
@@ -170,7 +183,7 @@ impl AgentSession {
         &self,
         conn: &mut PgConnection,
         id: Uuid,
-    ) -> Result<(Uuid, Uuid), GateError> {
+    ) -> Result<(Uuid, Option<Uuid>), GateError> {
         let missing = || GateError::NotFound {
             entity: "result",
             id,
@@ -187,9 +200,18 @@ impl AgentSession {
         )
         .await?
         .ok_or_else(missing)?;
-        self.admit(hypothesis, owner, Access::Write)?;
+        self.admit(
+            subject(hypothesis, ("experiment", experiment)),
+            owner,
+            Access::Write,
+        )?;
         Ok((experiment, hypothesis))
     }
+}
+
+/// What a refused write names: the hypothesis, or `run` when there is none.
+fn subject(hypothesis: Option<Uuid>, run: (&'static str, Uuid)) -> (&'static str, Uuid) {
+    hypothesis.map_or(run, |h| ("hypothesis", h))
 }
 
 /// The agent a command was told to run as.

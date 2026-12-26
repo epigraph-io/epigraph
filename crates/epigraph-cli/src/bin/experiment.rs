@@ -373,6 +373,9 @@ async fn analyze(
     // One transaction: an analyze that fails part-way leaves nothing.
     let mut tx = session.begin().await?;
     let (experiment_id, hypothesis_id) = session.require_result(&mut tx, result_id).await?;
+    let hypothesis_id = hypothesis_id.ok_or(format!(
+        "Experiment {experiment_id} has no hypothesis, so an analysis of its result has nothing to conclude on"
+    ))?;
     // An analysis is stored with the claims it concludes on, which decide who
     // may read it: a column migration 472 adds.
     let stored: bool = sqlx::query_scalar(
