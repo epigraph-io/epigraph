@@ -4453,6 +4453,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "atlas_map.rs",
+        "lock_all_maps_for_publish",
+        "NO TENANT ROW READ. Takes lock_map_for_publish's lock for every `groups` row that can \
+         have a map, for a seal on the maintenance connection; it returns nothing.",
+    ),
+    (
+        "atlas_map.rs",
         "lock_map_for_build",
         "NO ROW READ. Takes the session-level `pg_advisory_lock` on the same key as \
          lock_map_for_publish, so an operator build and the nightly's publish of one map \
@@ -4647,6 +4653,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          neighbourhood ids and counts. Called by `seal_claims_conn`, \
          bounded to the claims it sealed, and by `clear_sealed_conn`, both on the maintenance \
          connection. Which rows go depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_text_conn",
+        "WRITE, through `clear_atlas_runs`, plus the maps' `readable_set_epochs` counters; it \
+         returns a count. Called by `seal_claims_conn`, bounded to the runs that drew the claims it \
+         sealed, and by `clear_sealed_conn`, both on the maintenance connection. Which runs go \
+         depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_runs",
+        "WRITE. Private body of `clear_atlas_text_conn` and `clear_atlas_run_since_conn`: replaces \
+         sealed nodes' labels and every name in the `atlas_map_levels` documents, and the naming \
+         record in `atlas_map_runs.params`, of runs that drew a sealed claim; it returns owner ids. \
+         Which runs go depends on `claim_encryption`, not on who asks.",
     ),
     (
         "seal_map_rows.rs",
@@ -7619,6 +7641,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "pool::read_statement_timeout",
             "pool::restore_statement_timeout",
         ],
+    ),
+    // write: the publisher's own unpublished run, cleared in the transaction that publishes it, for
+    // the claims `claim_encryption` holds, whoever asks. It returns nothing to the caller. The
+    // counter read before it takes the viewer.
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_run_since_conn",
+        &["Self::clear_atlas_runs"],
     ),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     (

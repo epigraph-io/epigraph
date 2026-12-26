@@ -459,15 +459,19 @@ pub const MAP_ROWS_EVENT: &str = "operator.sealed_map_rows_cleared";
 /// The one-off pass of backlog 06cdffaa over the claim map: for every sealed
 /// claim, the stored labels of its clustering run and of its graph
 /// neighbourhoods become placeholders and its graph membership rows go; so do
-/// the cluster labels whose source members cannot be told
+/// the cluster labels whose source members cannot be told, and the text of
+/// sealed nodes and the names in stored Atlas runs that drew them
 /// ([`epigraph_db::repos::seal_map_rows`]). A dry run only READS; `apply`
 /// clears them and writes one [`MAP_ROWS_EVENT`] `security_events` row with the
 /// counts, the operator's origin and `reason`, in one transaction. Either way
 /// it returns the rows. Run `--apply` as the table owner, as the seal runs.
+/// Each applied run replaces every label of a run that holds a sealed claim,
+/// also one written since the last.
 ///
 /// # Errors
 /// A blank `reason` (before any statement), or a statement failed; nothing is
-/// written.
+/// written. The binary has refused any login but a maintenance one before
+/// (`refuse_non_maintenance`), so row security hides no row here.
 pub async fn clear_sealed_map_rows(
     conn: &mut PgConnection,
     apply: bool,
@@ -494,6 +498,7 @@ pub async fn clear_sealed_map_rows(
             .iter()
             .map(|(table, rows)| ((*table).to_string(), serde_json::json!(rows)))
             .collect::<serde_json::Map<_, _>>(),
+        "atlas_levels_cleared": cleared.atlas_levels,
         "reason": reason,
     });
     let (client_addr, _) = SecurityEventRepository::connection_origin_conn(&mut tx).await?;

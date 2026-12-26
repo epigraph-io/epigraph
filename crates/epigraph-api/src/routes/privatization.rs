@@ -423,7 +423,10 @@ pub const SEAL_BLANKS_RESOLUTIONS: &str = "every resolution claim about a sealed
 /// What a seal costs that a restrict does not.
 const SEAL_NOT_SERVER_REVERSIBLE: &str = "a seal is not server-reversible: the server holds no \
      key, so only a key-holding admin can unseal, and until every item is unsealed this plan \
-     cannot be reverted";
+     cannot be reverted. The stored cluster labels, graph neighbourhood names and Atlas map text \
+     made from a sealed claim are replaced with placeholders, with every name in the stored Atlas \
+     maps that drew it, which an unseal does not undo, and those maps and the group's are served \
+     again after their next nightly build";
 
 /// `counts` in the preview.
 #[derive(Serialize, Debug)]

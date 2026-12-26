@@ -590,7 +590,8 @@ def load_neighborhoods_with_samples(conn, run_id, limit=None):
         for nbr in cur.fetchall():
             cur.execute(
                 f"""
-                SELECT substring(c.content for 200) AS content,
+                SELECT c.id::text AS id,
+                       substring(c.content for 200) AS content,
                        COALESCE(a.display_name, 'unknown') AS agent,
                        COUNT(*) OVER () AS public_members
                 FROM claim_neighborhood_membership m
@@ -611,18 +612,34 @@ def load_neighborhoods_with_samples(conn, run_id, limit=None):
                 "current_label": nbr["label"] or "",
                 "claim_count": samples[0]["public_members"] if samples else 0,
                 "samples": [{"content": s["content"], "agent": s["agent"]} for s in samples],
+                "sample_ids": [s["id"] for s in samples],
             })
     return out
 
 
-def update_neighborhood(conn, neighborhood_id, label):
-    """Store a neighbourhood's label (admin-role UPDATE)."""
+def update_neighborhood(conn, nbr, label):
+    """Store the label of `nbr`, a load_neighborhoods_with_samples row
+    (admin-role UPDATE), and return whether it was stored. It is not when the
+    stored label is no longer the one read, or a sampled claim's text may no
+    longer be quoted: the model call takes time, and a claim may be restricted
+    or sealed meanwhile."""
     with conn.cursor() as cur:
         cur.execute(
-            "UPDATE graph_neighborhoods SET label = %s WHERE id = %s",
-            (label, neighborhood_id),
+            f"""
+            UPDATE graph_neighborhoods SET label = %s
+            WHERE id = %s AND COALESCE(label, '') = %s
+              AND (SELECT count(*) FROM claims c
+                   WHERE c.id = ANY(%s::uuid[])
+                     AND {theme_lib.public_label_source("c")}) = %s
+            """,
+            (label, nbr["id"], nbr["current_label"], nbr["sample_ids"],
+             len(nbr["sample_ids"])),
         )
+        stored = cur.rowcount == 1
     conn.commit()
+    if not stored:
+        print("  not stored: the neighbourhood changed since it was read", file=sys.stderr)
+    return stored
 
 
 def label_neighborhoods(conn, run_id, limit=None, relabel_all=False, dry_run=False,
@@ -643,8 +660,10 @@ def label_neighborhoods(conn, run_id, limit=None, relabel_all=False, dry_run=Fal
             if dry_run:
                 print(f"  [DRY RUN] Would store {NO_PUBLIC_MEMBER_LABEL}", file=sys.stderr)
                 continue
-            update_neighborhood(conn, nbr["id"], NO_PUBLIC_MEMBER_LABEL)
-            placeholders += 1
+            if update_neighborhood(conn, nbr, NO_PUBLIC_MEMBER_LABEL):
+                placeholders += 1
+            else:
+                skipped += 1
             continue
         prompt, result_path = build_prompt(nbr, kind="neighborhood")
         if dry_run:
@@ -655,9 +674,11 @@ def label_neighborhoods(conn, run_id, limit=None, relabel_all=False, dry_run=Fal
             os.remove(result_path)
         result = call_claude_cli(prompt, result_path, cwd=cli_cwd)
         if result:
-            update_neighborhood(conn, nbr["id"], result["label"])
-            print(f"  -> {result['label']}", file=sys.stderr)
-            labeled += 1
+            if update_neighborhood(conn, nbr, result["label"]):
+                print(f"  -> {result['label']}", file=sys.stderr)
+                labeled += 1
+            else:
+                skipped += 1
         else:
             print("  FAILED — no valid JSON result", file=sys.stderr)
             failed += 1

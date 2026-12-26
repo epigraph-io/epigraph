@@ -3052,7 +3052,12 @@ enum PrivatizationAction {
     /// of clustering runs that hold a sealed claim, the cluster labels whose
     /// source members cannot be told, and the names of sealed claims' graph
     /// neighbourhoods; and count (or delete) sealed claims' graph cluster and
-    /// neighbourhood membership rows. Run
+    /// neighbourhood membership rows and the stored Atlas documents that hold
+    /// a sealed claim's text, or a name in a run that drew one (`--apply` takes
+    /// both out; those maps are then served again after the next Atlas nightly,
+    /// which names them again). Each applied run replaces
+    /// every label of a run that holds a sealed claim, also a newer one:
+    /// relabel afterwards. The dry run needs the maintenance login; run
     /// `--apply` as the table owner. An applied run writes one
     /// `operator.sealed_map_rows_cleared` audit row.
     ClearSealedMapRows {
@@ -5349,6 +5354,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 for (table, n) in &rows.memberships {
                     println!("{verb} {n} {table} row(s)");
                 }
+                println!("{verb} {} Atlas document(s)", rows.atlas_levels);
                 Ok(0)
             }
         },
