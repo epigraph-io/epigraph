@@ -910,14 +910,14 @@ fn spawn_tenancy_sampler(state: &AppState, metrics: &Arc<Metrics>) -> JoinHandle
             // FINAL-PLAN §6.7's re-key backlog rides the same tick, for
             // the same reason the canary does: one interval for an
             // operator to keep in step, and no second pool of connections
-            // held for periodic work.
+            // held for periodic work. A failed count exports -1.
             if let Err(e) = sampler
                 .sample_reseal_required(&sampler_pool, &sampler_metrics)
                 .await
             {
                 tracing::warn!(
                     error = %e,
-                    "groups reseal-required sampler failed; gauge will go stale"
+                    "groups reseal-required sampler failed; exporting -1 (unmeasured)"
                 );
             }
             // Returns no error by design: a canary probe that fails must

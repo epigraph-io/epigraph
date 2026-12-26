@@ -2628,12 +2628,19 @@ pretending otherwise:
   to that epoch too. The exposure extends forward in time, not only backward
   over what was already sealed, which is why the window is meant to be short.
 - `epigraph_groups_reseal_required` counts groups whose debt is more than seven
-  days old. Zero is the healthy value; `-1` means the sampler has not run yet.
-  **In this release the series only ever rises.** Nothing clears
-  `reseal_required_at` — rotation deliberately does not, and the re-seal handler
-  that would is not built — so read it as "groups that have ever incurred an
-  unrotated removal older than seven days", not "groups currently owing one". An
-  alert wired to it will not clear when an admin remediates.
+  days old, over every group of the instance (migration 498's
+  `epigraph_groups_reseal_overdue()`, which returns that one number). Zero is the
+  healthy value; `-1` means not measured: the sampler has not run yet, or its
+  last sample took no count. One failed read shows `-1` until the next good
+  sample, so an alert on `< 0` should require several sample intervals.
+  Rotation does not clear `reseal_required_at`. `PrivatizationResealHandler`
+  does, in the `drain_jobs` run after a seal or unseal commit, once no ciphertext
+  row of the group is bound to an older epoch. The routes that enqueue that check
+  answer 501 on a server without a maintenance surface, which is every
+  `bin/server.rs`, so there the mark stays set and the series falls only when a
+  mark is cleared by hand. Read it as "groups with an unrotated removal older
+  than seven days that no re-seal check has cleared"; an alert on it does not
+  clear when an admin rotates.
 
 Nothing re-seals automatically, and that is deliberate. Re-sealing needs the
 group key, which the server does not have and by design will never have. The
@@ -2913,7 +2920,9 @@ As the previous section says, rotating a group key does not re-encrypt anything.
 Every `claim_encryption` row stays bound to the epoch it was sealed under, and
 `groups.reseal_required_at` is set on member removal to say so. Clearing it
 requires a key holder to run `epigraph-privatize reseal`, which unseals under the
-retired epochs' keys and re-seals under the active one. The server marks and
+retired epochs' keys and re-seals under the active one. That command uses the seal
+and unseal routes, which answer 501 on a server without a maintenance surface
+(every `bin/server.rs`). The server marks and
 measures; it cannot complete the ceremony, and a job that could only ever fail
 is deliberately not built.
 
