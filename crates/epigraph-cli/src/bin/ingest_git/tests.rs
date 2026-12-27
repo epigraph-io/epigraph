@@ -3734,68 +3734,118 @@ fn a_refs_line_is_read_wherever_the_commit_lint_accepts_it() {
 }
 
 #[test]
-fn only_addresses_are_taken_out_of_the_text_of_a_run_with_an_outside_contributor() {
+fn only_addresses_are_taken_out_of_the_text_of_a_run() {
     let own = [
         "ada@example.com",
         "ada@example.com.au",
         "éva@example.com",
         "cy@build",
+        "12345+Dee@users.noreply.github.com",
+        "o'neil@example.com",
         "root",
         "@",
         "x@",
-    ]
-    .map(String::from);
+    ];
     let filter = EmailFilter::new(&own).unwrap();
+    let nobody = EmailFilter::new(&[]).unwrap();
+    // Spellings that only the address of an author of the run is known in.
     for text in [
-        "ada@example.com",
-        "ADA@EXAMPLE.COM",
-        "ada@example.com.au",
-        "ÉVA@example.com",
-        "ada%40example.com",
-        "ada&#64;example.com",
-        "ada\\@example.com",
-        "ada\u{ff20}example.com",
         "ada @ example.com",
         "ada@\n  example.com",
         "ada at example.com",
-        "(cy@example.com)",
-        "( mailto:cy@example.com )",
+        "ada at example [dot] com",
+        "cy@build",
+        "cy @ build",
+        "o&#39;neil@example.com",
+        "12345&#43;dee@users.noreply.github.com",
+        "dee at users.noreply.github.com",
     ] {
         assert_eq!(
             filter.text(&format!("é {text}, é")),
             format!("é {EMAIL_WITHHELD}, é"),
             "{text}"
         );
+        assert_ne!(nobody.text(text), EMAIL_WITHHELD, "{text}");
+    }
+    // Those known of anyone's, also in a run by linked authors only.
+    for text in [
+        "ada@example.com",
+        "ADA@EXAMPLE.COM",
+        "ÉVA@example.com",
+        "cy@example.com",
+        "cy@mail.example.com.au",
+        "cy%40example.com",
+        "cy&#64;example.com",
+        "cy&#x40;example.com",
+        "cy&commat;example.com",
+        "cy\\@example.com",
+        "cy\u{ff20}example.com",
+        "cy[at]example.com",
+        "cy [at] example [dot] com",
+        "cy (at) example (dot) com",
+        "cy {at} example.com",
+        "cy[@]example[.]com",
+        "12345+Name@users.noreply.github.com",
+        "12345%2BName@users.noreply.github.com",
+        "o%27neil@example.com",
+        "Name@users.noreply.github.com",
+        "\"cy.x\"@example.com",
+        "cy@example.xn--p1ai",
+        "élan@exämple.com",
+    ] {
+        for filter in [&filter, &nobody] {
+            assert_eq!(
+                filter.text(&format!("é {text}, é")),
+                format!("é {EMAIL_WITHHELD}, é"),
+                "{text}"
+            );
+        }
     }
     for text in [
         "cy@example.com",
         " cy@example.com ",
         "mailto:cy@example.com",
+        "cy@localhost",
+        "git@example.com",
     ] {
         assert_eq!(
-            filter.text(&format!("a < b <{text}>")),
+            nobody.text(&format!("a < b <{text}>")),
             format!("a < b <{EMAIL_WITHHELD}>"),
             "{text}"
         );
     }
-    // Not addresses: a pinned action, a link, a type, a version, plain words.
-    // The last two are the limits the guide states.
+    assert_eq!(
+        nobody.text("<cy@example.com, dee@example.com> (cy@example.com dee@example.com)"),
+        "<(email withheld), (email withheld)> ((email withheld) (email withheld))"
+    );
+    // Not addresses: a pinned action, a link, a type, a version, a repository,
+    // a file, a unit, plain words. The last four are the limits the guide
+    // states: someone else's address with ` at `, without a dot in the host,
+    // with a space in a quoted user name, or with a hidden character.
     for text in [
         "uses actions/checkout@v4 (actions/checkout@v4.1) (serde@1.0.2)",
+        "pkg@1.2.3-rc.1 pkg@1.rc1",
         "<https://example.com/@ada>",
         "Vec<u8> <@ada> <open",
+        "git@example.com:owner/repo.git",
+        "icon@2x.png api@blue.service",
         "run as root, data at example.com",
         "look at the cy at build",
-        "reported by cy@example.com",
+        "reported by cy at example.com",
+        "reported by cy@localhost",
+        "\"cy x\"@example.com",
         "ada\u{200b}@example.com",
     ] {
         assert_eq!(filter.text(text), text);
     }
     assert_eq!(filter.name(" Ada Example "), Some("Ada Example"));
-    for name in ["", " ", "ada@home", "Ada at example.com"] {
+    for name in [
+        "",
+        " ",
+        "ada@home",
+        "Ada at example.com",
+        "cy [at] example.com",
+    ] {
         assert_eq!(filter.name(name), None, "{name:?}");
     }
-    // A run without an outside contributor stores its text as written.
-    let none = EmailFilter::new(&[]).unwrap();
-    assert_eq!(none.text("<cy@example.com>"), "<cy@example.com>");
 }

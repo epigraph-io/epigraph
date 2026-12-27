@@ -184,15 +184,26 @@ registers no agent for a git author.
   make the author anonymous: the claim names the commit, so whoever has the
   repository reads the address there, and the key then marks that author's other
   commits.
-- In a pull request with such a commit, `(email withheld)` replaces addresses in
-  the title, the body and the text of every commit, your own authors' included:
-  - the outside contributors' own addresses, in any case, also written with
-    `%40`, `&#64;`, `\@` or ` at `, or with spaces around the `@`;
-  - anyone's address alone in angle brackets (`Signed-off-by: Name <address>`)
-    or in round ones.
+- In every pull request run, also one by your own authors alone,
+  `(email withheld)` replaces email addresses in the title, the body and the text
+  of every commit. It knows these spellings:
+  - anyone's address in running text, also with `%40`, `&#64;`, `&commat;`, `\@`
+    or a bracketed `[at]` for the `@` and `[dot]` for a dot;
+  - anyone's address alone in angle brackets (`Signed-off-by: Name <address>`);
+  - the addresses of the pull request's git authors, also with ` at ` or with
+    spaces around the `@`, and a GitHub no-reply address with or without its
+    number.
 
-  Any other address in running text is kept, and other spellings of these may
-  be. A pull request without an outside contributor is stored as written.
+  Other spellings are kept: someone else's address with a plain ` at `, or with a
+  host that has no dot, for example, or one with a hidden character in it. Read a
+  pull request before you ingest it if that matters. `git@host`, a file such as
+  `icon@2x.png` and a unit such as `api@blue.service` are kept too. Text stored by
+  an earlier version stays as it is. A run without `--pr-ingest` stores its text
+  as written and prints the authors' addresses.
+- A pull request run prints no address to its error output, where an author is
+  named by the git name and the public key, and the reconciler logs neither the
+  title nor the body. A dry run given the author key file prints each address
+  beside its key, for the operator who has to tell them apart.
 - The claim's content ends with `(commit <first 12 digits of the sha>)`, so two
   contributors' commits with the same header stay two claims.
 - The run prints a `notice:` line for each such commit that is not stored yet,
@@ -404,6 +415,7 @@ Newest first.
   the git author as a property; see "Outside contributors". A commit that has a
   claim is not stored a second time under another author or token: the run
   repeats it or stops, and `--commit-claim` confirms a claim; see "Re-runs". A
+  pull request run takes email addresses out of what it stores and prints. A
   dry run given the author key file prints each author's public key. This
   `ingest_git` needs an API server at least as new: with an older one it
   refuses the run and writes nothing.

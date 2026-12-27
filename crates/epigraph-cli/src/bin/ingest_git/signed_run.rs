@@ -419,7 +419,17 @@ async fn refused_unwritten(pool: &PgPool, args: &Args) -> String {
     let err = run_pr_ingest(args).await.expect_err("the run is refused");
     assert!(err.contains("nothing was written"), "{err}");
     assert!(graph(pool).await == before, "the refused run wrote: {err}");
+    // A caller may keep the refusal in a log.
+    assert!(!err.contains('@'), "{err}");
     err
+}
+
+/// How a message names the agent of the git author `email`.
+fn key_of(email: &str) -> String {
+    format!(
+        "public_key {}",
+        hex::encode(test_keys().author(email).public_key())
+    )
 }
 
 const UNLINKED_AUTHOR: &str = "unlinked@example.com";
@@ -725,7 +735,7 @@ async fn a_token_bound_to_no_human_is_what_the_refusal_names(pool: PgPool) {
     let (endpoint, token) = serve(&pool, &fx).await;
     let err = refused_unwritten(&pool, &fx.args(endpoint, token)).await;
     assert!(err.contains("the agent this token acts as"), "{err}");
-    assert!(!err.contains(FIRST_AUTHOR), "{err}");
+    assert!(!err.contains(&key_of(FIRST_AUTHOR)), "{err}");
 }
 
 /// Where the binding is not armed, an orchestrator that does not exist and a
@@ -751,7 +761,7 @@ async fn an_unarmed_server_refuses_what_its_submit_would(pool: PgPool) {
     let err = refused_unwritten(&pool, &args).await;
     assert!(err.contains("1 of the 4 agents"), "{err}");
     assert!(
-        err.contains(UNLINKED_AUTHOR) && err.contains("does not write"),
+        err.contains(&key_of(UNLINKED_AUTHOR)) && err.contains("does not write"),
         "{err}"
     );
     fx.repo.git(&["reset", "-q", "--hard", "HEAD~1"]);
@@ -778,7 +788,7 @@ async fn an_author_whose_group_the_token_does_not_write_is_named_before_any_writ
     let err = refused_unwritten(&pool, &fx.args(endpoint, token)).await;
     assert!(err.contains("1 of the 4 agents"), "{err}");
     assert!(
-        err.contains(SECOND_AUTHOR) && err.contains("does not write"),
+        err.contains(&key_of(SECOND_AUTHOR)) && err.contains("does not write"),
         "{err}"
     );
 }
@@ -805,7 +815,7 @@ async fn a_retired_author_stops_a_new_pr_and_not_the_repeat_of_an_ingested_one(p
     fx.commit_by(SECOND_AUTHOR);
     let err = refused_unwritten(&pool, &args).await;
     assert!(
-        err.contains(SECOND_AUTHOR) && err.contains("retired, which is permanent"),
+        err.contains(&key_of(SECOND_AUTHOR)) && err.contains("retired, which is permanent"),
         "{err}"
     );
     assert!(
@@ -1092,6 +1102,56 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
     run_pr_ingest(&fx.args(endpoint, token))
         .await
         .expect("the repeat completes");
+    assert_eq!(credits(&pool).await, before);
+}
+
+/// A run by linked authors alone stores no address either, and knows its own
+/// claim again although the header it was made from quotes one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_of_linked_authors_stores_no_address_and_knows_its_claims_again(pool: PgPool) {
+    let mut fx = seed(&pool).await;
+    fx.commit_as(
+        "Second Author",
+        SECOND_AUTHOR,
+        "fix(cli): as cy@example.com asked\n\n**Evidence:**\n- by dee%40example.com\n\n\
+         Co-authored-by: Cy <cy@example.com>",
+    );
+    let body = "By 12345%2BEli@users.noreply.github.com.\n\nCo-authored-by: Cy <cy@example.com>";
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = |endpoint, token| Args {
+        pr_body: Some(body.into()),
+        ..fx.args(endpoint, token)
+    };
+    run_pr_ingest(&args(endpoint, token))
+        .await
+        .expect("the first run");
+    let (agent, content, by) = commit_claim(&pool, &fx.sha("HEAD")).await;
+    assert_eq!(
+        (agent, content.as_str(), by),
+        (
+            fx.second_author,
+            "[fix][cli] as (email withheld) asked",
+            None
+        )
+    );
+    assert_no_email(
+        &pool,
+        &[
+            "cy@example.com",
+            "dee%40example",
+            "Eli@users",
+            SECOND_AUTHOR,
+        ],
+    )
+    .await;
+    let before = credits(&pool).await;
+    use_another_client(&pool, &mut fx).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let again = Args {
+        pr_body: Some(body.into()),
+        ..fx.args(endpoint, token)
+    };
+    run_pr_ingest(&again).await.expect("the other client's run");
     assert_eq!(credits(&pool).await, before);
 }
 

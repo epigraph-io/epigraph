@@ -1789,8 +1789,19 @@ fn parse_commit_claim(value: &str) -> Result<(String, Uuid), String> {
         })
 }
 
-/// The git authors of `commits`, each with the packets of its commits.
-fn commit_authors(keys: &GitAuthorKeys, commits: &[ParsedCommit]) -> Vec<RunAgent> {
+/// A git author with the address, for the two outputs that say whose key is
+/// whose: a dry run's, and that of a run without `--pr-ingest`.
+fn name_and_address(c: &ParsedCommit) -> String {
+    format!("{} <{}>", c.author_name, c.author_email)
+}
+
+/// The git authors of `commits`, each with the packets of its commits, and
+/// named by `name`.
+fn commit_authors(
+    keys: &GitAuthorKeys,
+    commits: &[ParsedCommit],
+    name: impl Fn(&ParsedCommit) -> String,
+) -> Vec<RunAgent> {
     let mut authors: Vec<RunAgent> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     for c in commits {
@@ -1798,7 +1809,7 @@ fn commit_authors(keys: &GitAuthorKeys, commits: &[ParsedCommit]) -> Vec<RunAgen
             .entry(c.author_email.trim().to_ascii_lowercase())
             .or_insert_with(|| {
                 authors.push(RunAgent::keyed(
-                    format!("git author {} <{}>", c.author_name, c.author_email),
+                    format!("git author {}", name(c)),
                     &keys.author(&c.author_email),
                     Vec::new(),
                 ));
@@ -1857,7 +1868,8 @@ async fn check_run_authors(
         }
         retired |= answer.verdict == "retired";
         let id = match answer.agent_id {
-            Some(id) => format!("agent {id}"),
+            Some(id) if agent.param == "agent_id" => format!("agent {id}"),
+            Some(id) => format!("agent {id}, {} {}", agent.param, agent.value),
             None => format!("not registered, {} {}", agent.param, agent.value),
         };
         refused.push(format!(
@@ -1879,7 +1891,8 @@ async fn check_run_authors(
     };
     Err(format!(
         "nothing was written: {} of the {} agents this run writes as would be refused:\n{}\n\
-         What to do for each is in docs/intro/03-walkthroughs.md (\"Before the first live run\"). \
+         What to do for each is in docs/intro/03-walkthroughs.md (\"Before the first live run\"); \
+         a dry run with the author key file shows the address behind each public key. \
          Link an agent only to the human who runs it, never an outside contributor's: a pull \
          request's commits by those are credited to the system agent. A `notice:` line above names \
          each commit that would be: if its author is one of your people, link that agent too \
@@ -2137,28 +2150,51 @@ fn build_packet(
 /// What stands in stored text where an [`EmailFilter`] took an address out.
 const EMAIL_WITHHELD: &str = "(email withheld)";
 
-/// Takes email addresses out of the text of a pull request that has a commit by
-/// an outside contributor. It knows these spellings and no others:
+/// Takes email addresses out of what a pull request run stores and prints. It
+/// knows these spellings and no others:
 ///
-/// - the outside contributors' own addresses, in any case, also with `%40`,
-///   `&#64;`, `\@` or a full-width `＠`, with spaces or a line break around
-///   it, or with ` at ` for it;
-/// - anyone's address in angle brackets, as a `Signed-off-by: Name <address>`
-///   line has (such a line stays in the text when it is not in a trailer block
-///   of its own, [`split_trailers`]), or in round ones, with or without
-///   `mailto:`.
+/// - anyone's address in running text: `user@host.tld`, also with `%40`,
+///   `&#64;`, `&commat;`, `\@`, a full-width `＠` or a bracketed `[at]` for the
+///   `@`, and with `[dot]` for a dot. `git@host` stays, because it is how a
+///   repository is addressed, and so do a file and a unit name (`icon@2x.png`,
+///   `api@blue.service`);
+/// - anyone's address alone in angle brackets, also when its host has no dot;
+/// - the addresses of the run's own git authors, in any case, also with spaces
+///   or a line break around the `@`, with ` at ` for it, with `%2B` and the
+///   like for a character of the user name, and a GitHub no-reply address with
+///   or without its number.
 ///
-/// Other text with an `@` (`actions/checkout@v4`), and an address of someone
-/// else in running text, is kept.
-struct EmailFilter(Vec<(regex::Regex, String)>);
+/// Other text with an `@` (`actions/checkout@v4`) is kept.
+struct EmailFilter {
+    /// The addresses of the run's git authors, if it has any.
+    own: Option<regex::Regex>,
+    angled: regex::Regex,
+    anyone: regex::Regex,
+}
+
+/// One character of an address, as itself or written as a URL or HTML escape.
+fn spelled(c: char) -> String {
+    let itself = regex::escape(&c.to_string());
+    if c.is_alphanumeric() || !c.is_ascii() {
+        return itself;
+    }
+    let n = u32::from(c);
+    format!("(?:{itself}|%{n:02x}|&#0*{n};|&#x0*{n:x};)")
+}
+
+/// An `@` without space around it, and a bracketed one with or without.
+const AT_SIGN: &str = r"(?:\\?[@＠﹫]|%40|&#0*64;|&#x0*40;|&commat;)";
+const AT_WORD: &str = r"\s*(?:\[\s*(?:at|@)\s*\]|\(\s*(?:at|@)\s*\)|\{\s*(?:at|@)\s*\})\s*";
+const DOT: &str =
+    r"(?:\.|\s*(?:\[\s*(?:dot|\.)\s*\]|\(\s*(?:dot|\.)\s*\)|\{\s*(?:dot|\.)\s*\})\s*)";
+/// What follows the dot in `name@word.ending` that is a file or a unit.
+const NO_HOST_ENDINGS: [&str; 9] = [
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "service", "socket", "timer",
+];
 
 impl EmailFilter {
-    /// The filter of a run whose outside contributors have the addresses
-    /// `outside`. Without any, it changes nothing.
-    fn new(outside: &[String]) -> Result<Self, String> {
-        if outside.is_empty() {
-            return Ok(Self(Vec::new()));
-        }
+    /// The filter of a run whose git authors have the addresses `own`.
+    fn new(own: &[&str]) -> Result<Self, String> {
         let compile = |pattern: &str| {
             regex::RegexBuilder::new(pattern)
                 .case_insensitive(true)
@@ -2166,15 +2202,15 @@ impl EmailFilter {
                 .build()
                 .map_err(|e| {
                     format!(
-                        "nothing was written: the outside contributors' addresses cannot be \
-                         taken out of the text: {e}"
+                        "nothing was written: the email addresses cannot be taken out of the \
+                         text: {e}"
                     )
                 })
         };
         // A git email need not be an address: without text on both sides of the
         // `@` there is none to hide. The longest goes first, so that one that
         // begins like another is taken out whole.
-        let mut own: Vec<(&str, &str)> = outside
+        let mut own: Vec<(&str, &str)> = own
             .iter()
             .filter_map(|e| e.trim().rsplit_once('@'))
             .filter(|(user, host)| !user.is_empty() && !host.is_empty())
@@ -2184,8 +2220,24 @@ impl EmailFilter {
         let own: Vec<String> = own
             .iter()
             .map(|(user, host)| {
-                let (user, at_host) = (regex::escape(user), regex::escape(host));
-                let mut spellings = format!(r"{user}\s*(?:\\?[@＠]|%40|&#64;)\s*{at_host}");
+                let numbered = user
+                    .split_once('+')
+                    .filter(|(id, _)| id.bytes().all(|b| b.is_ascii_digit()));
+                let user = if host.eq_ignore_ascii_case("users.noreply.github.com") {
+                    let login = numbered.map_or(*user, |(_, login)| login);
+                    format!(
+                        r"(?:\d+{})?{}",
+                        spelled('+'),
+                        login.chars().map(spelled).collect::<String>()
+                    )
+                } else {
+                    user.chars().map(spelled).collect()
+                };
+                let at_host: String = host
+                    .chars()
+                    .map(|c| if c == '.' { DOT.into() } else { spelled(c) })
+                    .collect();
+                let mut spellings = format!(r"{user}(?:\s*{AT_SIGN}\s*|{AT_WORD}){at_host}");
                 // "look at home" is no address.
                 if host.contains('.') {
                     spellings.push_str(&format!(r"|\b{user}\s+at\s+{at_host}\b"));
@@ -2193,25 +2245,40 @@ impl EmailFilter {
                 spellings
             })
             .collect();
-        let mut filters = Vec::new();
-        if !own.is_empty() {
-            filters.push((compile(&own.join("|"))?, EMAIL_WITHHELD.to_string()));
-        }
-        filters.push((
-            compile(r"<\s*(?:mailto:)?[^\s<>:/@]+@[^\s<>:/]+\s*>")?,
-            format!("<{EMAIL_WITHHELD}>"),
-        ));
-        filters.push((
-            compile(r"\(\s*(?:mailto:)?[^\s()<>:/@]+@[^\s()<>:/@]*\.[a-z]{2,}\s*\)")?,
-            EMAIL_WITHHELD.to_string(),
-        ));
-        Ok(Self(filters))
+        Ok(Self {
+            own: match own.as_slice() {
+                [] => None,
+                own => Some(compile(&own.join("|"))?),
+            },
+            angled: compile(r"<\s*(?:mailto:)?[^\s<>:/@]+@[^\s<>:/]+\s*>")?,
+            anyone: compile(&format!(
+                r#"(?P<user>"[^"\s]+"|[\p{{L}}\p{{N}}_%+][\p{{L}}\p{{N}}._%+-]*)(?:{AT_SIGN}|{AT_WORD})(?P<host>[\p{{L}}\p{{N}}-]+(?:{DOT}[\p{{L}}\p{{N}}-]+)*){DOT}(?P<ending>xn--[a-z0-9-]+|\p{{L}}{{2,}})"#
+            ))?,
+        })
     }
 
     fn text(&self, text: &str) -> String {
-        self.0.iter().fold(text.to_string(), |text, (address, to)| {
-            address.replace_all(&text, regex::NoExpand(to)).into_owned()
-        })
+        let text = match &self.own {
+            Some(own) => own.replace_all(text, EMAIL_WITHHELD),
+            None => text.into(),
+        };
+        let text = self
+            .angled
+            .replace_all(&text, format!("<{EMAIL_WITHHELD}>").as_str());
+        self.anyone
+            .replace_all(&text, |found: &regex::Captures<'_>| {
+                let whole = found.get(0).map_or(0..0, |m| m.range());
+                // `pkg@1.rc1`: the ending goes on, so it is a version.
+                let version = text[whole.end..].starts_with(|c: char| c.is_ascii_digit());
+                let file = !found["host"].contains('.')
+                    && NO_HOST_ENDINGS.contains(&found["ending"].to_ascii_lowercase().as_str());
+                if version || file || &found["user"] == "git" {
+                    found[0].to_string()
+                } else {
+                    EMAIL_WITHHELD.to_string()
+                }
+            })
+            .into_owned()
     }
 
     /// `commit` with every text of it that [`build_packet`] stores filtered.
@@ -2226,6 +2293,11 @@ impl EmailFilter {
             files_changed: all(&commit.files_changed),
             ..commit.clone()
         }
+    }
+
+    /// A git author's name for a message.
+    fn shown_name<'a>(&self, commit: &'a ParsedCommit) -> &'a str {
+        self.name(&commit.author_name).unwrap_or("(name withheld)")
     }
 
     /// A git author's name as it may be stored or logged: `None` when it is
@@ -3179,7 +3251,7 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         // run credits an author without a linked agent to the system agent.
         match args.author_key_file.as_deref().map(GitAuthorKeys::load) {
             Some(Ok(keys)) => {
-                for author in commit_authors(&keys, &commits) {
+                for author in commit_authors(&keys, &commits, name_and_address) {
                     println!(
                         "[dry-run] {}: {} {}",
                         author.who, author.param, author.value
@@ -3235,6 +3307,13 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         );
     }
 
+    // What the run stores or prints goes through this filter, whoever wrote it:
+    // a caller may keep the output in a log.
+    let own_emails: Vec<&str> = commits.iter().map(|c| c.author_email.as_str()).collect();
+    let filter = EmailFilter::new(&own_emails)?;
+    meta.title = filter.text(&meta.title);
+    meta.body = filter.text(&meta.body);
+
     let mut system_agent = RunAgent::keyed(
         "the repository's system agent".to_string(),
         &author_keys.repo_root(),
@@ -3250,7 +3329,7 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     for (agent, answer) in ask_all(
         &client,
         &args.endpoint,
-        commit_authors(&author_keys, &commits),
+        commit_authors(&author_keys, &commits, |c| filter.shown_name(c).to_string()),
     )
     .await?
     {
@@ -3274,17 +3353,6 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         let key = author_keys.author(&commit.author_email).public_key();
         author_ids.get(&hex::encode(key)).copied()
     };
-
-    // Every text of the run is filtered, not only the outside contributors'
-    // own: the PR node and a colleague's commit may repeat their addresses.
-    let outside_emails: Vec<String> = commits
-        .iter()
-        .filter(|c| author_id_of(c).is_none())
-        .map(|c| c.author_email.clone())
-        .collect();
-    let filter = EmailFilter::new(&outside_emails)?;
-    meta.title = filter.text(&meta.title);
-    meta.body = filter.text(&meta.body);
 
     // Every agent the run writes as, checked before the first write.
     let run_agents = vec![
@@ -3363,14 +3431,11 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         .iter()
         .filter(|c| credited.contains(&commit_key(&c.hash)))
     {
-        // No email: a caller may keep this output in a log.
         eprintln!(
             "notice: commit {} is new and goes to the system agent for good once a run succeeds: \
              its git author {} (public_key {}) has no linked agent",
             prefix_on_char_boundary(&commit.hash, 12),
-            filter
-                .name(&commit.author_name)
-                .unwrap_or("(name withheld)"),
+            filter.shown_name(commit),
             hex::encode(author_keys.author(&commit.author_email).public_key()),
         );
     }
@@ -3606,7 +3671,7 @@ async fn main() {
     if primary_signer.is_none() && !args.dry_run {
         let client = build_http_client(args.token.as_deref());
         let check = async {
-            let authors = commit_authors(&author_keys, &commits);
+            let authors = commit_authors(&author_keys, &commits, name_and_address);
             let asked = ask_all(&client, &args.endpoint, authors).await?;
             check_run_authors(&client, &args.endpoint, &asked).await
         };
