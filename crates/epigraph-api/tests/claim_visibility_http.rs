@@ -829,8 +829,34 @@ async fn a_narrow_dry_run_names_the_authors_and_changes_nothing(pool: PgPool) {
 
     let hidden = json!([{"agent_id": node, "outcome": "hidden", "display_name": "Ada Invented"}]);
     let undo = json!({"claim_ids": [claim], "to": "group", "reason": "not ready"});
-    let mut dry = undo.clone();
-    dry["dry_run"] = json!(true);
+    let dry = json!({"claim_ids": [claim], "to": "group", "dry_run": true});
+    // Neither half of the rule, nor a field nobody knows, reaches the act.
+    let mut both = undo.clone();
+    both["dry_run"] = json!(true);
+    let neither = json!({"claim_ids": [claim], "to": "group"});
+    let mut unknown = undo.clone();
+    unknown["dryrun"] = json!(true);
+    for (sent, want, says) in [
+        (both, 400, "reason"),
+        (neither, 400, "reason"),
+        (unknown, 422, "dryrun"),
+    ] {
+        let (status, body) = send(
+            addr,
+            reqwest::Method::POST,
+            "/api/v1/claims/narrow",
+            h,
+            sent,
+        )
+        .await;
+        assert_eq!(status, want, "{body}");
+        assert!(body.to_string().contains(says), "{body}");
+        assert_eq!(
+            tenancy(&pool, claim).await,
+            ("public".to_string(), home),
+            "nothing changed"
+        );
+    }
     for (sent, dry_run, tenancy_after) in [(dry, true, "public"), (undo, false, "group")] {
         let (status, body) = send(
             addr,
@@ -855,6 +881,25 @@ async fn a_narrow_dry_run_names_the_authors_and_changes_nothing(pool: PgPool) {
                 .expect("scope");
         assert_eq!(scope, (!dry_run).then_some(home));
     }
+}
+
+/// The body of `POST /api/v1/claims/narrow` before `dry_run` existed, as every
+/// server of that time reads it: a rehearsal, which leaves the reason out, is
+/// refused there, and the same body with a reason would have been the act.
+#[test]
+fn a_server_without_dry_run_refuses_a_rehearsal() {
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct NarrowClaimsRequest {
+        claim_ids: Vec<Uuid>,
+        to: String,
+        reason: String,
+    }
+    let mut body = json!({"claim_ids": [Uuid::new_v4()], "to": "group", "dry_run": true});
+    let e = serde_json::from_value::<NarrowClaimsRequest>(body.clone()).expect_err("refused");
+    assert!(e.to_string().contains("missing field `reason`"), "{e}");
+    body["reason"] = json!("not ready");
+    serde_json::from_value::<NarrowClaimsRequest>(body).expect("CALIBRATION");
 }
 
 /// Both acts are a person's own (share-with-team ruling R1): an agent

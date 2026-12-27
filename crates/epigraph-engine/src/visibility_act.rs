@@ -280,8 +280,9 @@
 //! claims, so the names it had shown are hidden again (migration 516), unless
 //! something else still names them to that audience: another public (or team)
 //! claim, or the document, which stays public or the team's when the act moved
-//! it too. [`NarrowReport::authors`] lists them; a front end's dry run runs the
-//! same narrowing and rolls it back.
+//! it too. [`NarrowReport::authors`] lists them. A front end's dry run is
+//! [`NarrowRun::Rehearsal`]: the same narrowing without its lock on every
+//! edge write, rolled back.
 //!
 //! Nothing is refolded after it. For `to: group` (public to the owning group)
 //! a cached belief, scoped fold or Beta track built for the wider audience
@@ -301,7 +302,7 @@ use epigraph_db::{
     AuthorOutcome, ClaimRepository, DbError, EdgeRepository, EvidenceRepository,
     HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
 };
-pub use epigraph_db::{NarrowOutcome, NarrowTo};
+pub use epigraph_db::{NarrowOutcome, NarrowRun, NarrowTo};
 use uuid::Uuid;
 
 use crate::retraction_cascade::{self, Downstream, ShareToLock, WideningWalk};
@@ -436,15 +437,17 @@ pub async fn share_claims_with_team(
 /// (`AuthContext::is_persons_own_token`; no token is not one). The definer
 /// decides which narrowings take back a share or a publicize; without it such
 /// a one is refused here, as the act it reverses would be. The rest pass.
+///
+/// After a [`NarrowRun::Rehearsal`] the caller must roll the transaction back.
 pub async fn narrow_claims(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     claim_ids: &[Uuid],
     to: NarrowTo,
-    reason: &str,
+    run: NarrowRun<'_>,
     own_sign_in: bool,
 ) -> Result<NarrowReport, VisibilityActError> {
-    let results = ClaimRepository::narrow_conn(&mut *conn, claim_ids, to, reason).await?;
+    let results = ClaimRepository::narrow_conn(&mut *conn, claim_ids, to, run).await?;
     if !own_sign_in {
         if let Some(refused) =
             epigraph_db::repos::claim_visibility::undo_needs_own_sign_in(&results)

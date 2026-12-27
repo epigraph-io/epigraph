@@ -9,7 +9,8 @@
 //!   `{claim_ids | selection, dry_run?, hull?, group_id, reason}`:
 //!   private → a team the caller writes by its own membership, never by an
 //!   operated agent (migration 242);
-//! * `POST /api/v1/claims/narrow` `{claim_ids, to: group | private, dry_run?, reason}`:
+//! * `POST /api/v1/claims/narrow` `{claim_ids, to: group | private, reason}`, or
+//!   `{claim_ids, to, dry_run: true}` to rehearse:
 //!   a person takes claims back from public to their group, or from a team
 //!   to their home group, admitted when the claims are their own and no
 //!   current reader loses them, or inside the undo window of their own
@@ -50,7 +51,7 @@ use crate::errors::ApiError;
 use crate::state::AppState;
 use epigraph_db::{ClaimRepository, DefaultGroupSetting};
 use epigraph_engine::visibility_act::{
-    self, ActReport, ActTarget, NarrowTo, Selection, WideningAct,
+    self, ActReport, ActTarget, NarrowRun, NarrowTo, Selection, WideningAct,
 };
 
 const fn yes() -> bool {
@@ -105,8 +106,10 @@ pub struct ShareClaimsWithTeamRequest {
     pub reason: String,
 }
 
-/// `POST /api/v1/claims/narrow` (migration 396).
+/// `POST /api/v1/claims/narrow` (migration 396). An unknown field is refused, so
+/// that one this build does not know never turns a rehearsal into an act.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NarrowClaimsRequest {
     /// 1 to 500 of the caller's own claim ids. All or nothing.
     pub claim_ids: Vec<Uuid>,
@@ -117,8 +120,11 @@ pub struct NarrowClaimsRequest {
     /// included, and change nothing. `false`, the default, acts.
     #[serde(default)]
     pub dry_run: bool,
-    /// Required; recorded in the `claim.narrowed` audit event.
-    pub reason: String,
+    /// Why; recorded in the `claim.narrowed` audit event. Required to act, and
+    /// refused with `dry_run: true`: a server that does not know `dry_run`
+    /// requires a reason, and so refuses a rehearsal instead of acting.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// One narrowed claim.
@@ -444,18 +450,17 @@ pub async fn narrow_claims(
         field: "to".to_string(),
         reason: "\"group\" (leave public) or \"private\" (leave a team)".to_string(),
     })?;
+    let run = NarrowRun::requested(body.reason.as_deref(), body.dry_run).map_err(|reason| {
+        ApiError::ValidationError {
+            field: "reason".to_string(),
+            reason: reason.to_string(),
+        }
+    })?;
     let mut tx = state.write_as(&viewer, "narrow_claims").await?;
-    let report = visibility_act::narrow_claims(
-        &mut tx,
-        &viewer,
-        &body.claim_ids,
-        to,
-        &body.reason,
-        own_sign_in,
-    )
-    .await
-    .map_err(act_error)?;
-    // A dry run is the narrowing itself, rolled back.
+    let report =
+        visibility_act::narrow_claims(&mut tx, &viewer, &body.claim_ids, to, run, own_sign_in)
+            .await
+            .map_err(act_error)?;
     let done = if body.dry_run {
         tx.rollback().await
     } else {

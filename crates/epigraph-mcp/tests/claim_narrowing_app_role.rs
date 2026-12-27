@@ -218,7 +218,7 @@ async fn narrow_with(
         NarrowClaimsParams {
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             to: to.to_string(),
-            reason: "pulled back: not ready".to_string(),
+            reason: Some("pulled back: not ready".to_string()),
             dry_run: None,
         },
         auth,

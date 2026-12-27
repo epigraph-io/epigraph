@@ -920,14 +920,27 @@ security event carrying the caller's reason.
 **Author names.** The author records your publicize or share had made readable
 with these claims are hidden again, unless something else names them to the same
 readers: another public (or team) claim, or the document itself, which stays
-public (or the team's) when it was published or shared with its claims.
-`authors` lists each: `hidden`, or `kept` with `why` (`still_named`,
-`principal`, `declared_edge`).
+public (or the team's) when it was published or shared with its claims, another
+group's work even where only that group reads it, or a link to a person.
+`authors` lists each, those listed only on such a document included: `hidden`,
+or `kept` with `why`:
+
+- `still_named`: one of the things above names it. The answer does not say which,
+  for it may be another group's private matter.
+- `principal`: it has become a person's or an agent's record.
+- `origin_unknown`: an act of before migration 516 opened it over several groups
+  at once, and which of them it belongs to was not kept.
+
+A kept name is not looked at again when what named it goes. To hide it then,
+publicize the claim again and take it back; the claim is public in between.
 
 **Dry run.** `dry_run: true` answers what the call would do, the author names it
-would hide included, and changes nothing. Left out, the call acts, unlike
-`publicize_claims` and `share_claims_with_team`. `AGM12` asks for a retry: other
-writes were using the author records, and nothing was changed.
+would hide included, and changes nothing. It takes no `reason` and is refused
+with one; the act needs one. (A server from before `dry_run` requires a reason, so
+it refuses a dry run instead of acting.) Left out, the call acts, unlike
+`publicize_claims` and `share_claims_with_team`. An unknown field is refused.
+`AGM12` asks for a retry: other writes were using the author records, and nothing
+was changed.
 
 **Response.** `{dry_run, results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |

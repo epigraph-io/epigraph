@@ -681,7 +681,7 @@ async fn narrow(
             epigraph_mcp::types::NarrowClaimsParams {
                 claim_ids,
                 to: "group".to_string(),
-                reason: "not yet".to_string(),
+                reason: (dry_run != Some(true)).then(|| "not yet".to_string()),
                 dry_run,
             },
             Some(&token(person)),
@@ -690,4 +690,48 @@ async fn narrow(
         .map_err(|e| e.message.to_string())
         .unwrap_or_else(|e| panic!("narrow: {e}")),
     )
+}
+
+/// `narrow_claims`' parameters before `dry_run` existed, as every server of that
+/// time reads them: a rehearsal, which leaves the reason out, is refused there. This
+/// server refuses a rehearsal with a reason, an act without one, and a field it does
+/// not know, and nothing changes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rehearsal_leaves_the_reason_out(pool: PgPool) {
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Before {
+        claim_ids: Vec<String>,
+        to: String,
+        reason: String,
+    }
+    let (person, group) = fixture::seed_human_operator(&pool, "mcp-reh").await;
+    let claim = fixture::seed_group_claim(&pool, person, group, "early").await;
+    let args = serde_json::json!({"claim_ids": [claim], "to": "group", "dry_run": true});
+    let e = serde_json::from_value::<Before>(args.clone()).expect_err("refused");
+    assert!(e.to_string().contains("missing field `reason`"), "{e}");
+
+    let server = app_role_server(&pool).await;
+    let mut with_reason = args.clone();
+    with_reason["reason"] = serde_json::json!("not yet");
+    let mut neither = args.clone();
+    neither["dry_run"] = serde_json::json!(false);
+    for bad in [with_reason, neither] {
+        let params: epigraph_mcp::types::NarrowClaimsParams =
+            serde_json::from_value(bad).expect("known fields");
+        let e = tools::visibility::narrow_claims(
+            &server,
+            &viewer(&pool, person).await,
+            params,
+            Some(&token(person)),
+        )
+        .await
+        .expect_err("refused");
+        assert!(e.message.contains("reason"), "{}", e.message);
+    }
+    let mut unknown = args;
+    unknown["dryrun"] = serde_json::json!(true);
+    let e = serde_json::from_value::<epigraph_mcp::types::NarrowClaimsParams>(unknown)
+        .expect_err("unknown field");
+    assert!(e.to_string().contains("dryrun"), "{e}");
 }

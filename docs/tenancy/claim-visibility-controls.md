@@ -539,7 +539,9 @@ Share and publicize **preview by default** (MCP and REST alike): the act runs on
 * `revisions_left_behind`: revisions the caller reads and the new audience does not. After
   `narrow_claims`, those the wider audience still reads.
 
-`narrow_claims` acts by default; `dry_run: true` answers what it would do and changes nothing. Its
+`narrow_claims` acts by default and needs a `reason`; `dry_run: true` answers what it would do,
+changes nothing, and is refused with a `reason`, so that a server too old to know `dry_run`, which
+requires one, refuses it too. Its
 answer carries `authors`: the author names the caller's act had shown that are hidden again, and
 those that stay because something else names them (migration 516;
 `docs/tenancy/papers-tenancy-followup.md` section 8).

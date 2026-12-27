@@ -241,21 +241,16 @@ pub async fn narrow_claims(
             params.to
         ))
     })?;
+    let dry_run = params.dry_run.unwrap_or(false);
+    let run = visibility_act::NarrowRun::requested(params.reason.as_deref(), dry_run)
+        .map_err(|why| invalid_params(format!("reason: {why}")))?;
     let caller = server.write_identity(auth, viewer).await?;
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, caller, "narrow_claims").await?;
-    let report = visibility_act::narrow_claims(
-        &mut tx,
-        viewer,
-        &ids,
-        to,
-        &params.reason,
-        is_own_sign_in(auth),
-    )
-    .await
-    .map_err(act_error)?;
-    // A dry run is the narrowing itself, rolled back.
-    let dry_run = params.dry_run.unwrap_or(false);
+    let report =
+        visibility_act::narrow_claims(&mut tx, viewer, &ids, to, run, is_own_sign_in(auth))
+            .await
+            .map_err(act_error)?;
     if dry_run {
         tx.rollback().await.map_err(internal_error)?;
     } else {

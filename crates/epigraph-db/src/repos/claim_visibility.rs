@@ -236,8 +236,10 @@ pub struct AuthorOutcome {
     /// Why it was kept: `principal`, `organisation`, `conflicting_orcid`,
     /// `author_replacement`, `narrower_reference`, `name_match`,
     /// `kept_distinct`, `identity_held` or `declared_edge`; on a take-back
-    /// `still_named` (something else names it to that audience), `principal`
-    /// or `declared_edge`.
+    /// `still_named` (something else names it to that audience; no more is
+    /// said, for it may be another group's private matter), `principal`, or
+    /// `origin_unknown` (an act before migration 516 opened it, over several
+    /// groups, and which of them it belongs to was not kept).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// The other author record concerned, when the caller may read it.
@@ -298,6 +300,38 @@ impl NarrowTo {
             "group" => Some(Self::Group),
             "private" => Some(Self::Private),
             _ => None,
+        }
+    }
+}
+
+/// Whether [`ClaimRepository::narrow_conn`] acts, or rehearses (migration 516).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowRun<'a> {
+    /// The act, with the reason its audit event records.
+    Act { reason: &'a str },
+    /// A rehearsal: it takes no table lock, and the caller rolls it back. The
+    /// database refuses to commit one that concerned an author.
+    Rehearsal,
+}
+
+impl<'a> NarrowRun<'a> {
+    /// What a request asks for. An act needs its `reason`; a rehearsal has
+    /// none, and one that carries a reason is refused: every server from before
+    /// the rehearsal existed requires `reason`, so such a server refuses the
+    /// request instead of ignoring `dry_run` and acting.
+    ///
+    /// # Errors
+    /// What is wrong with the request, to be said about its `reason`.
+    pub const fn requested(reason: Option<&'a str>, dry_run: bool) -> Result<Self, &'static str> {
+        match (reason, dry_run) {
+            (Some(reason), false) => Ok(Self::Act { reason }),
+            (None, true) => Ok(Self::Rehearsal),
+            (Some(_), true) => Err(
+                "a dry run takes no reason: leave it out. (So that a server \
+                                    that does not know dry_run refuses the call and does not act.)",
+            ),
+            (None, false) => Err("required: why these claims are narrowed. (dry_run: true \
+                                  rehearses without one.)"),
         }
     }
 }
@@ -1352,7 +1386,9 @@ impl ClaimRepository {
     /// narrower audience has built on it since). A claim someone else wrote
     /// is admitted by that window alone, and only while no later act has
     /// replaced the caller's (migration 455).
-    /// All or nothing; one `claim.narrowed` audit row.
+    /// All or nothing; one `claim.narrowed` audit row. A
+    /// [`NarrowRun::Rehearsal`] is the same narrowing, for the caller to roll
+    /// back.
     ///
     /// Nothing is refolded: a cached belief folded for a wider audience leaks
     /// nothing to a narrower one, so no `epigraph_engine` step follows the
@@ -1374,8 +1410,16 @@ impl ClaimRepository {
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
         to: NarrowTo,
-        reason: &str,
+        run: NarrowRun<'_>,
     ) -> Result<Vec<NarrowOutcome>, DbError> {
+        let (reason, rehearsal) = match run {
+            NarrowRun::Act { reason } => (reason, "off"),
+            NarrowRun::Rehearsal => ("rehearsal", "on"),
+        };
+        sqlx::query("SELECT pg_catalog.set_config('epigraph.narrowing_rehearsal', $1, true)")
+            .bind(rehearsal)
+            .execute(&mut *conn)
+            .await?;
         let rows = sqlx::query_as::<_, (Uuid, String, Option<i64>, Option<String>)>(
             "SELECT claim_id, outcome, readers_losing, admitted_by \
                FROM public.epigraph_narrow_claims($1, $2, $3)",
