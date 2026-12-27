@@ -1065,6 +1065,119 @@ async fn an_admin_removed_while_their_request_waits_is_refused_as_a_non_admin(po
     }
 }
 
+/// An agent with a chosen id: rows of a roster are locked in agent order.
+async fn seed_agent_with_id(pool: &PgPool, id: u128) -> Uuid {
+    let id = Uuid::from_u128(id);
+    sqlx::query("INSERT INTO agents (id, public_key, display_name) VALUES ($1, $2, 'ordered')")
+        .bind(id)
+        .bind(blake3::hash(id.as_bytes()).as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .expect("seed agent");
+    id
+}
+
+/// Hold `agent`'s row of `group`, as a change to it under way does.
+async fn hold_row(
+    pool: &PgPool,
+    group: Uuid,
+    agent: Uuid,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM group_memberships WHERE group_id = $1 AND agent_id = $2 FOR UPDATE")
+        .bind(group)
+        .bind(agent)
+        .execute(&mut *tx)
+        .await
+        .expect("hold the row");
+    tx
+}
+
+/// A removal and a second request that wait for each other: the removal holds
+/// the members it saw when it began and wants one added since, the second
+/// request holds that one and wants the others. Returns the answers of the
+/// removal and of the second request.
+///
+/// PostgreSQL looks for a deadlock once per wait, `deadlock_timeout` (1 s)
+/// after it began, so the request whose wait closes the circle is the one it
+/// ends. `second_loses` picks which that is.
+async fn deadlocked_with_a_removal(
+    pool: &PgPool,
+    second: &'static str,
+    second_loses: bool,
+) -> ((StatusCode, Value), (StatusCode, Value)) {
+    let past_the_deadlock_check = std::time::Duration::from_millis(2500);
+    let added = seed_agent_with_id(pool, 1).await;
+    let also_added = seed_agent_with_id(pool, 2).await;
+    let admin = seed_agent_with_id(pool, 3).await;
+    let older = seed_agent_with_id(pool, 4).await;
+    let newcomer = seed_agent_with_id(pool, 5).await;
+    let group = seeded_group(pool, admin, second).await;
+    seed_member(pool, group, older, "reader").await;
+    name_an_escrow(pool, group).await;
+
+    let held_older = hold_row(pool, group, older).await;
+    let router = app_role_router(pool).await;
+    let uri = format!("/api/v1/groups/{group}/members/{added}");
+    let removal =
+        tokio::spawn(async move { send(router, Method::DELETE, &uri, admin, None).await });
+    until_waits(pool, "the removal", |(waiting, _)| waiting == 1).await;
+
+    seed_member(pool, group, added, "reader").await;
+    let mut roster = vec![added, admin, older];
+    let mut held_added = None;
+    if second_loses {
+        seed_member(pool, group, also_added, "reader").await;
+        roster.push(also_added);
+        held_added = Some(hold_row(pool, group, also_added).await);
+    }
+    let body = match second {
+        "members" => member_body(newcomer, "reader", second),
+        _ => rotation_body(&roster, 0),
+    };
+    let router = app_role_router(pool).await;
+    let uri = format!("/api/v1/groups/{group}/{second}");
+    let request =
+        tokio::spawn(async move { send(router, Method::POST, &uri, admin, Some(body)).await });
+    until_waits(pool, "the second request", |(waiting, _)| waiting == 2).await;
+    tokio::time::sleep(past_the_deadlock_check).await;
+
+    held_older.commit().await.expect("release the older row");
+    if let Some(held) = held_added {
+        until_waits(pool, "the removal, again", |(_, chained)| chained).await;
+        tokio::time::sleep(past_the_deadlock_check).await;
+        held.commit().await.expect("release the added row");
+    }
+    (answer(removal).await, answer(request).await)
+}
+
+fn assert_told_to_retry((status, body): &(StatusCode, Value)) {
+    assert_eq!(*status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["details"]["code"], "lock_conflict", "{body}");
+    assert_eq!(body["details"]["retryable"], true, "{body}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_removal_that_loses_a_deadlock_with_an_addition_is_told_to_retry(pool: PgPool) {
+    let (removal, addition) = deadlocked_with_a_removal(&pool, "members", false).await;
+    assert_told_to_retry(&removal);
+    assert_eq!(addition.0, StatusCode::CREATED, "{}", addition.1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_addition_that_loses_a_deadlock_with_a_removal_is_told_to_retry(pool: PgPool) {
+    let (removal, addition) = deadlocked_with_a_removal(&pool, "members", true).await;
+    assert_told_to_retry(&addition);
+    assert_eq!(removal.0, StatusCode::NO_CONTENT, "{}", removal.1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rotation_that_loses_a_deadlock_with_a_removal_is_told_to_retry(pool: PgPool) {
+    let (removal, rotation) = deadlocked_with_a_removal(&pool, "rotate", true).await;
+    assert_told_to_retry(&rotation);
+    assert_eq!(removal.0, StatusCode::NO_CONTENT, "{}", removal.1);
+}
+
 /// A lapsed ADMIN of a verb-made team group (its human's registration revoked,
 /// its admin row left unrevoked) is refused by every REST group admin route by
 /// the admin check itself, reads no group info, and changes nothing; the

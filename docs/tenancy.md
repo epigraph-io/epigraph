@@ -2699,6 +2699,15 @@ These two routes are the only ones that store a share a caller wrapped. The
 team-group verbs, invitations, operator links, personal groups and communities
 write an empty share, so they take no epoch.
 
+### Two changes of one roster at a time
+
+An addition, a removal and a rotation wait for each other. An admin who is removed
+while their own addition or rotation waits is answered `403`, and nothing is
+written. When the database stops one of them to resolve a deadlock, for example
+because a member was added while a removal waited, the answer is `409` with
+`details.code` = `lock_conflict` and `details.retryable` = `true`: nothing was
+changed, and the same request can be sent again.
+
 ### Rotation is refused when the outgoing key is unrecoverable
 
 `POST /api/v1/groups/:id/rotate` answers `409` unless the epoch it is about to

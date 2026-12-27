@@ -341,6 +341,9 @@ pub async fn create_group(
 /// 409 when that epoch is not the group's current one, naming both; nothing is
 /// written. Read the group again and wrap the current epoch's key.
 ///
+/// 409 with `code: lock_conflict` when the request gave way to a concurrent
+/// change of the same roster; nothing is written, and it can be sent again.
+///
 /// # Authorization
 /// `groups:admin` scope AND a live `role='admin'` membership in this group.
 /// Both, never either: the scope says the token class may manage groups, the
@@ -528,7 +531,7 @@ pub async fn add_member(
 /// way in and there is no break-glass path.
 ///
 /// Every refusal the DATABASE makes on this route is a 403, never a 500 (ruling
-/// R-56): see [`roster_db_error`].
+/// R-56), and a lost lock conflict a 409 to retry: see [`roster_db_error`].
 pub async fn remove_member(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
@@ -620,6 +623,12 @@ pub async fn remove_member(
 /// ([`epigraph_db::DbError::is_write_authority_refusal`]) keep their own
 /// mapping.
 ///
+/// A transaction PostgreSQL ended over a lock changed nothing either, and the
+/// same request can be sent again: the 409 with `code: lock_conflict` that a
+/// community's removal gives. The three routes lock a roster in one order, but
+/// a member added while one of them waits is not in the set it asked for, and
+/// the community and team definers take locks of their own.
+///
 /// Anything else is still a 500.
 ///
 /// A 403 is logged at `warn`, with the database's message (server-side only):
@@ -628,6 +637,14 @@ pub async fn remove_member(
 /// 403), and an operator alerting on warn must be able to tell that from a
 /// client denial.
 fn roster_db_error(e: epigraph_db::DbError, handler: &'static str, context: &str) -> ApiError {
+    if e.lost_to_concurrent_change() {
+        tracing::warn!(
+            error = %e,
+            handler,
+            "group change undone by a concurrent one"
+        );
+        return ApiError::from(epigraph_db::lock_conflict_refusal());
+    }
     if crate::errors::db_is_insufficient_privilege(&e) {
         tracing::warn!(
             target: "tenancy.scoped_write",
@@ -860,8 +877,9 @@ pub async fn get_group(
 ///
 /// # Errors
 /// `403` scope or membership; `400` a malformed share or a roster mismatch;
-/// `409` a stale `expected_epoch`, an unrecoverable retiring key or a group with
-/// no current epoch; `422` a body without `expected_epoch`;
+/// `409` a stale `expected_epoch`, an unrecoverable retiring key, a group with
+/// no current epoch, or (`code: lock_conflict`, to be sent again) a concurrent
+/// change of the same roster; `422` a body without `expected_epoch`;
 /// `500` a database fault or a process that was not built from a `ScopedPool`.
 pub async fn rotate_key(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,

@@ -344,10 +344,11 @@ impl GroupMembershipRepository {
     ///
     /// So the transaction OPENS by locking the group's ENTIRE live roster —
     /// `WHERE group_id = $1 AND revoked_at IS NULL ORDER BY agent_id
-    /// FOR UPDATE`. That set contains every row the guard subsequently touches:
-    /// the rows its `EXISTS` can match (the subquery only narrows the roster
-    /// further, with `agent_id <> $2` and `role = 'admin'`) AND the target row
-    /// the `UPDATE` writes. Any two concurrent removals in the same group
+    /// FOR UPDATE`. Of the members there when it began, that set contains every
+    /// row the guard subsequently touches: the rows its `EXISTS` can match (the
+    /// subquery only narrows the roster further, with `agent_id <> $2` and
+    /// `role = 'admin'`) AND the target row the `UPDATE` writes. (A member added
+    /// since is not in it; see the lock-order section.) Any two concurrent removals in the same group
     /// therefore ask for the same rows before either decides, so the second
     /// cannot reach the guard until the first commits. When it unblocks, READ
     /// COMMITTED re-applies the lock statement's own qual to the newly
@@ -450,19 +451,19 @@ impl GroupMembershipRepository {
     /// `add_member` twin DO take a `groups` row lock, but only AFTER the same
     /// roster lock, so the order is unchanged. Taking the `groups` mark before
     /// the guard `UPDATE` does not change it either: that `UPDATE` acquires no
-    /// new `group_memberships` lock (its target is in the roster already
-    /// held), so the acquisitions are still roster, then `groups`, then
+    /// new `group_memberships` lock when its target is in the roster already
+    /// held, so the acquisitions are still roster, then `groups`, then
     /// `group_key_epochs`. `GroupKeyEpochRepository::rotate_conn` takes the same
     /// two it needs in the same relative order — roster first, epoch row
     /// second — for exactly this reason: the reverse would let a rotation
     /// holding the epoch row wait on a removal holding the roster while the
     /// removal waited on the epoch row.
     ///
-    /// WITHIN `group_memberships`, EVERY row this transaction locks is acquired
-    /// by that one opening statement, and it selects the same rows in the same
+    /// WITHIN `group_memberships`, every row of a member who was there when that
+    /// one opening statement began is acquired by it, and it selects the same rows in the same
     /// order as `rotate_conn`'s roster lock: same table, same predicate, same
     /// `ORDER BY` (the two literals differ only in line breaks). The
-    /// guard `UPDATE`'s own row lock is not an additional acquisition: the
+    /// guard `UPDATE`'s own row lock is then not an additional acquisition: the
     /// target is already in the roster, so the `UPDATE` re-takes a lock the
     /// transaction holds. That is what makes the ordering argument true rather
     /// than merely plausible — a rotation and a removal on one group request
@@ -472,6 +473,15 @@ impl GroupMembershipRepository {
     /// above it. Two concurrent removals of DIFFERENT members of one group both
     /// still succeed; they serialise on the shared roster, and neither is
     /// refused.
+    ///
+    /// The exception is a target ADDED while the opening statement waited: it is
+    /// not in that statement's snapshot, so the `UPDATE` locks it last, after
+    /// rows that may sort above it. A rotation or an addition that began later
+    /// can hold that row and wait for the others, and PostgreSQL ends one of
+    /// the two (`40P01`) with nothing written. A lock of its own
+    /// per group would order these three functions, not the community and team
+    /// definers that lock the same rows, so the error stays possible and the
+    /// routes answer it as a refusal to retry ([`DbError::is_lock_conflict`]).
     ///
     /// [`Self::add_member_conn`] takes the same roster lock, so it queues with
     /// this function. `FOR UPDATE` does not prevent an `INSERT` by a path that
@@ -576,7 +586,8 @@ impl GroupMembershipRepository {
         // THE ROWS THE GUARD READS AND WRITES, LOCKED BEFORE IT READS THEM.
         // The `UPDATE` below locks only the row it writes; this locks the whole
         // live roster, which contains both that row and every row its `EXISTS`
-        // consults. The predicate and the `ORDER BY` are IDENTICAL to
+        // consults, except a member added while this statement waits (see the
+        // doc comment). The predicate and the `ORDER BY` are IDENTICAL to
         // `GroupKeyEpochRepository::rotate_conn`'s roster lock — same table,
         // same qual, same order — so the two functions request the same rows in
         // the same sequence. Keep them identical: this is the whole of the
