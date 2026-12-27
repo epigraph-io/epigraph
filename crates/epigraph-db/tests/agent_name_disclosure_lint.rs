@@ -160,6 +160,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          operator act",
     ),
     (
+        "epigraph-cli/src/operator/merge_authors.rs",
+        "evidence",
+        "operator merge-authors CLI on the maintenance DSN (spec 7.J): prints who wrote each \
+         credit that gives one of those two records its ORCID, so that the operator can judge the \
+         source; a privileged operator act, output to the operator's terminal only",
+    ),
+    (
         "epigraph-db/src/repos/claim_visibility.rs",
         "author_report",
         "only the ids migration 476's act reports as `widened`, which are author records of an \
