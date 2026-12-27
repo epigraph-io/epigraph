@@ -3755,6 +3755,7 @@ fn only_addresses_are_taken_out_of_the_text_of_a_run() {
         "ada@\n  example.com",
         "ada at example.com",
         "ada at example [dot] com",
+        "ada at example.com.au",
         "cy@build",
         "cy @ build",
         "o&#39;neil@example.com",
