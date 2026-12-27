@@ -8327,6 +8327,13 @@ the commit that closes it. No block is open.
   `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a
   throwaway database when written.**
 
+- **531**: `drop_same_source_papers` (backlog wave M1222-268). Drops 041's
+  `same_source_papers(uuid, uuid)`: nothing calls it, and its walk follows retired lateral edges
+  (`same_source` and the like), which the matcher's own
+  (`epigraph-engine::matching::source_key::derive_source_key`) does not. No CASCADE, so an object that depends on it refuses the drop (2BP01). Pinned by
+  `epigraph-db/tests/drop_same_source_papers_531.rs`. Undo: `docs/runbooks/531-undo.sql`. **Deploy
+  order:** none. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
