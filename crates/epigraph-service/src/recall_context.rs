@@ -2540,6 +2540,7 @@ pub async fn fetch_batched_context(
                     JOIN claims cb ON cb.id = e.target_id
                     WHERE e.source_id = ANY($1)
                       AND e.relationship != 'decomposes_to'
+                      AND (e.valid_to IS NULL OR e.valid_to > now())
                       AND (ca.properties->>'level')::int = 3
                       AND (cb.properties->>'level')::int = 3
                       AND cb.is_current
@@ -2557,6 +2558,7 @@ pub async fn fetch_batched_context(
                     JOIN claims cb ON cb.id = e.source_id
                     WHERE e.target_id = ANY($1)
                       AND e.relationship != 'decomposes_to'
+                      AND (e.valid_to IS NULL OR e.valid_to > now())
                       AND (ca.properties->>'level')::int = 3
                       AND (cb.properties->>'level')::int = 3
                       AND cb.is_current

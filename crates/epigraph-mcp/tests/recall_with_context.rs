@@ -2914,6 +2914,53 @@ async fn epistemic_edges_omit_retracted_edges(pool: PgPool) {
     );
 }
 
+/// The atom-atom bridge walks only edges in force, in each direction: a bridge
+/// retired through `valid_to` is not a link, one scheduled to end still is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn atom_atom_links_omit_retired_edges(pool: PgPool) {
+    let fx = fixture::build(&pool).await;
+    let ours = fx.shared_atom;
+    let mut far = Vec::new();
+    for (outgoing, offset) in [
+        (true, "-1 second"),
+        (true, "1 hour"),
+        (false, "-1 second"),
+        (false, "1 hour"),
+    ] {
+        let atom = Uuid::new_v4();
+        fixture::insert_claim(&pool, fx.agent_id, atom, "far atom", 3, None).await;
+        let (s, t) = if outgoing { (ours, atom) } else { (atom, ours) };
+        fixture::insert_edge(&pool, s, "claim", t, "claim", "supports", None).await;
+        set_edge_valid_to(&pool, s, t, "supports", offset).await;
+        far.push(atom);
+    }
+
+    let ctx = fetch_batched_context(
+        &pool,
+        &viewerfx::public_viewer(&pool).await,
+        &[fx.paragraphs[0]],
+        8,
+        4,
+        4,
+    )
+    .await
+    .expect("fetch_batched_context");
+    let linked: Vec<Uuid> = ctx.atom_atom_links_by_atom[&ours]
+        .iter()
+        .map(|(atom, _)| *atom)
+        .collect();
+    let seen: Vec<bool> = far.iter().map(|a| linked.contains(a)).collect();
+    assert_eq!(
+        seen,
+        [false, true, false, true],
+        "outgoing retired, outgoing scheduled, incoming retired, incoming scheduled"
+    );
+    assert!(
+        linked.contains(&fx.paper_b_atom),
+        "the fixture's live bridge is still a link"
+    );
+}
+
 /// A superseded neighbour (`is_current = false`) is not live argument;
 /// `dispute_batch` already joins `src.is_current` for the same page.
 #[sqlx::test(migrations = "../../migrations")]

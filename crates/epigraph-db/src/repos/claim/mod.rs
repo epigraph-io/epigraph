@@ -4295,6 +4295,7 @@ impl ClaimRepository {
                   AND e.relationship IN ('CORROBORATES', 'corroborates', 'supports',
                                          'refines', 'continues_argument',
                                          'contradicts')
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
                   /* {{VISIBILITY:c}} */ /* {{EDGE_VISIBILITY:e}} */
                 ORDER BY c.{embedding_col} <=> $1::vector
                 LIMIT 50
@@ -10119,8 +10120,8 @@ impl ClaimRepository {
             .collect())
     }
 
-    /// In-degree of epistemic-relationship edges (the full `link_epistemic`
-    /// allowlist: supports/corroborates/elaborates/generalizes/specializes/
+    /// In-degree of in-force epistemic-relationship edges (the full
+    /// `link_epistemic` allowlist: supports/corroborates/elaborates/generalizes/specializes/
     /// contradicts/refutes) targeting each of `claim_ids`, batched in one
     /// round-trip. Claims with no such incoming edges are simply absent from
     /// the returned map (degree 0) rather than present with a zero — callers
@@ -10153,6 +10154,7 @@ impl ClaimRepository {
             WHERE target_id = ANY($1)
               AND source_type = 'claim' AND target_type = 'claim'
               AND relationship = ANY($2)
+              AND (valid_to IS NULL OR valid_to > now())
               AND ($3::bool OR visibility = 'public'
                    OR (owner_group_id = ANY($4::uuid[])
                        AND (co_owner_group_id IS NULL
@@ -10175,10 +10177,13 @@ impl ClaimRepository {
     ///
     /// Deliberately narrower than [`Self::in_epistemic_degree_batch`], which
     /// counts the whole `EPISTEMIC_RELATIONSHIPS` allowlist: only
-    /// `contradicts`/`refutes` constitute dispute, and only from a contester
-    /// that is still `is_current`. A superseded challenger is not live
-    /// counter-evidence — without that filter a retracted contester would mark
-    /// its target contested permanently.
+    /// `contradicts`/`refutes` constitute dispute, and only over an edge that
+    /// is in force ([`EDGE_IN_FORCE`]: `valid_to` unset or still ahead) from a
+    /// contester that is still `is_current`. Neither a retired edge nor a
+    /// superseded challenger is live counter-evidence — without both filters a
+    /// withdrawn dispute would mark its target contested permanently.
+    ///
+    /// [`EDGE_IN_FORCE`]: crate::repos::edge::EDGE_IN_FORCE
     ///
     /// Claims with no live dispute are ABSENT from the returned map rather
     /// than present with a zero (same contract as
@@ -10216,6 +10221,7 @@ impl ClaimRepository {
             WHERE e.target_id = ANY($1)
               AND e.source_type = 'claim' AND e.target_type = 'claim'
               AND e.relationship IN ('contradicts', 'refutes')
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND ($2::bool OR e.visibility = 'public'
                    OR (e.owner_group_id = ANY($3::uuid[])
                        AND (e.co_owner_group_id IS NULL
@@ -10249,8 +10255,8 @@ impl ClaimRepository {
 /// [`ClaimRepository::dispute_batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimDispute {
-    /// Total number of `is_current` claims contesting this one via
-    /// `contradicts`/`refutes`. Uncapped.
+    /// Total number of in-force `contradicts`/`refutes` edges into this claim
+    /// from `is_current` claims. Uncapped.
     pub dispute_count: i64,
     /// The three strongest contesters (by their own `truth_value` DESC).
     pub contesting_claim_ids: Vec<Uuid>,
