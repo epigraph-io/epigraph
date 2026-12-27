@@ -341,10 +341,12 @@ async fn a_rejected_link_keeps_its_reason_and_stays_out_of_belief(pool: PgPool) 
             Some(w.colleague)
         )
     );
-    // The caller's record, as every edge write route leaves it.
+    // The caller's record, as every edge write route leaves it (the claims
+    // above left theirs).
     let calls: Vec<(String, Option<Uuid>)> = sqlx::query_as(
         "SELECT payload->>'tool', actor_id FROM events \
-          WHERE event_type = 'tool.invoked' ORDER BY graph_version",
+          WHERE event_type = 'tool.invoked' AND payload->>'tool' LIKE '%edge%' \
+          ORDER BY graph_version",
     )
     .fetch_all(&pool)
     .await
@@ -712,6 +714,25 @@ async fn readers_mark_what_is_not_committed(pool: PgPool) {
         assert_eq!(mark(rows, staged), json!("candidate"));
         assert_eq!(mark(rows, live), Value::Null);
     }
+    for (link, state) in [(staged, json!("candidate")), (live, Value::Null)] {
+        let one = read(format!("/api/v1/edges/{link}")).await;
+        assert_eq!(mark(&json!([one]), link), state);
+    }
+
+    // The decision itself left the record every write call leaves.
+    w.decide("edges", w.colleague, "commit", &[staged]).await;
+    let calls: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT payload->>'tool', actor_id FROM events \
+          WHERE event_type = 'tool.invoked' AND payload->>'tool' LIKE 'decide%' ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("call records");
+    let by = Some(w.colleague);
+    assert_eq!(
+        calls,
+        [("decide_claims".into(), by), ("decide_edges".into(), by)]
+    );
 }
 
 /// A candidate that waits for another group's review does not stop a live
@@ -729,12 +750,22 @@ async fn a_live_write_does_not_wait_for_another_groups_review(pool: PgPool) {
     ] {
         let mut ends = Vec::new();
         for end in ["source", "target"] {
+            // The world's claims: from one anybody may state a link of their
+            // own, where an owned one takes links only from its owner
+            // (migration 482).
             let text = format!("the {end} for {relationship} {dedup}");
-            let (status, out) = w
-                .post("/api/v1/claims", w.author, public(text, w.author))
-                .await;
-            assert_eq!(status, 200, "{out}");
-            ends.push(id(&out));
+            let claim: Uuid = sqlx::query_scalar(
+                "INSERT INTO claims (content, content_hash, truth_value, agent_id, visibility, \
+                                     owner_group_id) \
+                 VALUES ($1, sha256(convert_to($1, 'UTF8')), 0.6, $2, 'public', $3) RETURNING id",
+            )
+            .bind(&text)
+            .bind(w.author)
+            .bind(Uuid::nil())
+            .fetch_one(&pool)
+            .await
+            .expect("seed a claim of the world's");
+            ends.push(claim);
         }
         pairs.push((relationship, dedup, ends[0], ends[1]));
     }

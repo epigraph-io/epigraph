@@ -85,13 +85,16 @@ impl World {
         .expect("seed a claim")
     }
 
+    /// The writer's claim, and one of the world's, from which anybody may
+    /// state a link of their own (migration 482).
     async fn pair(&self) -> (Uuid, Uuid) {
-        let mut ends = Vec::new();
-        for _ in 0..2 {
-            let text = format!("an end {}", Uuid::new_v4());
-            ends.push(self.claim(&text, self.writer.1, "committed").await);
-        }
-        (ends[0], ends[1])
+        let text = |end| format!("{end} {}", Uuid::new_v4());
+        (
+            self.claim(&text("the writer's"), self.writer.1, "committed")
+                .await,
+            self.claim(&text("the world's"), Uuid::nil(), "committed")
+                .await,
+        )
     }
 
     /// `b -contradicts-> a`, staged by `agent` through the shipped writer.
@@ -118,6 +121,31 @@ impl World {
         tx.commit().await.expect("commit");
         assert_eq!(self.state("edges", id).await, "candidate");
         id
+    }
+
+    async fn make_private(&self, claim: Uuid) {
+        sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+            .bind(claim)
+            .execute(&self.pool)
+            .await
+            .expect("make it private");
+    }
+
+    /// `agent` rejects the candidate claim.
+    async fn reject(&self, agent: Uuid, claim: Uuid) {
+        let viewer = self.viewer(agent).await;
+        let mut tx = self.app.begin_as(&viewer).await.expect("begin");
+        let decided = CandidateStateRepository::decide_claims(
+            &mut tx,
+            &viewer,
+            &[claim],
+            CandidateDecision::Reject,
+            Some("no source"),
+        )
+        .await
+        .expect("reject the claim");
+        assert_eq!(decided, [claim]);
+        tx.commit().await.expect("commit");
     }
 
     async fn state(&self, table: &str, id: Uuid) -> String {
@@ -423,11 +451,7 @@ async fn a_live_twin_the_reviewer_cannot_read_is_not_named(pool: PgPool) {
     let w = world(pool).await;
     let text = "said in private too";
     let live = w.claim(text, w.writer.1, "committed").await;
-    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
-        .bind(live)
-        .execute(&w.pool)
-        .await
-        .expect("make it private");
+    w.make_private(live).await;
     let staged = w.claim(text, w.stranger.1, "candidate").await;
     assert_eq!(
         w.commit(w.stranger.0, CandidateKind::Claim, staged).await,
@@ -487,11 +511,7 @@ async fn a_documents_recorded_candidate_is_offered_only_to_who_could_decide_it(p
     let committed = w.claim("recorded, committed", group, "committed").await;
     // The twin is read only once it records one of the group's own private rows.
     let private = w.claim("recorded, private", group, "committed").await;
-    sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
-        .bind(private)
-        .execute(&w.pool)
-        .await
-        .expect("make it private");
+    w.make_private(private).await;
     let own = w.claim("recorded, own candidate", group, "candidate").await;
     let foreign = w
         .claim("recorded, another's candidate", w.stranger.1, "candidate")
@@ -534,4 +554,208 @@ async fn a_documents_recorded_candidate_is_offered_only_to_who_could_decide_it(p
         (ids(direct), ids(twin)),
         (expected.to_vec(), expected.to_vec())
     );
+}
+
+/// A claim saying `text` under a chosen id, as an ingest derives one.
+fn claim_with_id(id: Uuid, agent: Uuid, text: &str) -> Claim {
+    let mut claim = Claim::new(
+        text.to_string(),
+        AgentId::from_uuid(agent),
+        [0u8; 32],
+        TruthValue::new(0.6).expect("truth"),
+    );
+    claim.id = id.into();
+    claim
+}
+
+/// `claim` by the two writers that dedup on the text alone.
+async fn create_by_text(
+    w: &World,
+    viewer: &Viewer,
+    writer: &str,
+    claim: &Claim,
+    decl: TenancyDecl,
+) -> Answer {
+    let mut tx = w.app.begin_as(viewer).await.expect("begin");
+    let written = match writer {
+        "create" => {
+            ClaimRepository::create_signed_reporting_conn(&mut tx, claim, decl, None, None).await
+        }
+        "ingest" => {
+            ClaimRepository::create_signed_converging_conn(&mut tx, claim, decl, None, None).await
+        }
+        other => panic!("no writer {other}"),
+    };
+    let got = answer(written.map(|(c, new)| (c.id.into(), new)));
+    tx.commit().await.expect("commit");
+    got
+}
+
+/// A write that a committed row answers is not held up by a candidate, even
+/// one that is older, or that holds the id the write would take.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_committed_claim_answers_before_a_waiting_one(pool: PgPool) {
+    let w = world(pool).await;
+    let viewer = w.viewer(w.writer.0).await;
+    for name in ["create", "ingest", "create_or_get", "team_text"] {
+        let text = format!("waiting, then live, for {name}");
+        w.claim(&text, w.writer.1, "candidate").await;
+        let live = w.claim(&text, w.writer.1, "committed").await;
+        let mut tx = w.app.begin_as(&viewer).await.expect("begin");
+        let got = answer(write_claim(&mut tx, name, &viewer, w.writer, &text).await);
+        assert_eq!(got, Answer::Row(live, false), "{name}");
+    }
+    for name in ["create", "ingest"] {
+        let text = format!("waiting under the id, for {name}");
+        let staged = w.claim(&text, w.writer.1, "candidate").await;
+        let live = w.claim(&text, w.writer.1, "committed").await;
+        let claim = claim_with_id(staged, w.writer.0, &text);
+        let decl = TenancyDecl::public(w.writer.1);
+        assert_eq!(
+            create_by_text(&w, &viewer, name, &claim, decl).await,
+            Answer::Row(live, false),
+            "{name}"
+        );
+    }
+}
+
+/// An id derived from the text can be held by a row the write does not count:
+/// one that was rejected, or another group's candidate. The write goes in
+/// under an id of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_id_held_by_a_row_that_does_not_count_gives_a_fresh_live_row(pool: PgPool) {
+    let w = world(pool).await;
+    let viewer = w.viewer(w.writer.0).await;
+    for name in ["create", "ingest"] {
+        for held_by in ["rejected", "foreign"] {
+            let text = format!("{held_by} under the id, for {name}");
+            let held = if held_by == "rejected" {
+                let id = w.claim(&text, w.writer.1, "candidate").await;
+                w.reject(w.writer.0, id).await;
+                id
+            } else {
+                w.claim(&text, w.stranger.1, "candidate").await
+            };
+            let before = w.state("claims", held).await;
+            let claim = claim_with_id(held, w.writer.0, &text);
+            let decl = TenancyDecl::public(w.writer.1);
+            let Answer::Row(live, true) = create_by_text(&w, &viewer, name, &claim, decl).await
+            else {
+                panic!("{name}, {held_by}: the live claim was not written");
+            };
+            assert_ne!(live, held, "{name}, {held_by}");
+            assert_eq!(w.state("claims", live).await, "committed");
+            assert_eq!(w.state("claims", held).await, before);
+        }
+    }
+}
+
+/// A public write does not resolve to a private row, waiting or not; a write
+/// into the private row's own group does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_write_passes_its_writers_private_candidate(pool: PgPool) {
+    let w = world(pool).await;
+    let viewer = w.viewer(w.writer.0).await;
+    for name in ["create", "ingest"] {
+        let text = format!("waiting in private, for {name}");
+        let staged = w.claim(&text, w.writer.1, "candidate").await;
+        w.make_private(staged).await;
+        let claim = claim_with_id(Uuid::new_v4(), w.writer.0, &text);
+
+        let private = TenancyDecl::group(w.writer.1);
+        let expected = match name {
+            "ingest" => Answer::Row(staged, false),
+            _ => Answer::Waits(staged),
+        };
+        assert_eq!(
+            create_by_text(&w, &viewer, name, &claim, private).await,
+            expected,
+            "{name}"
+        );
+        let public = TenancyDecl::public(w.writer.1);
+        assert_eq!(
+            create_by_text(&w, &viewer, name, &claim, public).await,
+            Answer::Row(claim.id.into(), true),
+            "{name}"
+        );
+    }
+}
+
+/// An ingest locks the texts its creates will insert: one whose only row does
+/// not count for the write is locked, one a create resolves to is not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_text_is_locked_when_its_only_row_does_not_count(pool: PgPool) {
+    let w = world(pool).await;
+    let viewer = w.viewer(w.writer.0).await;
+    let rejected = w.claim("lock: rejected", w.writer.1, "candidate").await;
+    w.reject(w.writer.0, rejected).await;
+    w.claim("lock: foreign", w.stranger.1, "candidate").await;
+    w.claim("lock: own", w.writer.1, "candidate").await;
+    w.claim("lock: live", w.writer.1, "committed").await;
+    let private = w.claim("lock: private", w.writer.1, "candidate").await;
+    w.make_private(private).await;
+    for (text, locks) in [
+        ("lock: rejected", 1),
+        ("lock: foreign", 1),
+        ("lock: private", 1),
+        ("lock: own", 0),
+        ("lock: live", 0),
+    ] {
+        let pair = (ContentHasher::hash(text.as_bytes()).to_vec(), w.writer.0);
+        let mut tx = w.app.begin_as(&viewer).await.expect("begin");
+        let taken = ClaimRepository::lock_new_content_hash_agents(
+            &mut tx,
+            &[pair],
+            TenancyDecl::public(w.writer.1),
+        )
+        .await
+        .expect("lock");
+        assert_eq!(taken, locks, "{text}");
+    }
+}
+
+/// A workflow step whose id is held by a row its writer cannot read is linked
+/// to a row of the same text: a committed one, else a candidate the writer
+/// could decide, else a fresh one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unreadable_ids_twin_is_one_that_counts_for_the_writer(pool: PgPool) {
+    let w = world(pool).await;
+    let viewer = w.viewer(w.writer.0).await;
+    let held = w.claim("held elsewhere", w.stranger.1, "committed").await;
+    w.make_private(held).await;
+    let write = |text: &'static str| {
+        let (w, viewer) = (&w, &viewer);
+        async move {
+            let mut tx = w.app.begin_as(viewer).await.expect("begin");
+            let out = ClaimRepository::create_with_id_or_readable_twin_conn(
+                &mut tx,
+                held,
+                text,
+                &ContentHasher::hash(text.as_bytes()),
+                w.writer.0,
+                TruthValue::new(0.6).expect("truth"),
+                &[],
+                TenancyDecl::public(w.writer.1),
+                None,
+            )
+            .await
+            .expect("write");
+            tx.commit().await.expect("commit");
+            out
+        }
+    };
+
+    let foreign = w.claim("twin: foreign", w.stranger.1, "candidate").await;
+    let rejected = w.claim("twin: rejected", w.writer.1, "candidate").await;
+    w.reject(w.writer.0, rejected).await;
+    for (text, passed) in [("twin: foreign", foreign), ("twin: rejected", rejected)] {
+        let (id, inserted) = write(text).await;
+        assert!(inserted && id != passed && id != held, "{text}: {id}");
+        assert_eq!(w.state("claims", id).await, "committed", "{text}");
+    }
+
+    let own = w.claim("twin: own", w.writer.1, "candidate").await;
+    assert_eq!(write("twin: own").await, (own, false));
+    let live = w.claim("twin: own", w.writer.1, "committed").await;
+    assert_eq!(write("twin: own").await, (live, false));
 }

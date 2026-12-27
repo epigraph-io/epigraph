@@ -2507,6 +2507,41 @@ async fn a_theme_read_is_scoped_to_what_the_map_draws(pool: PgPool) {
     assert_eq!(filed(&got)["claim_count"], serde_json::json!(2));
 }
 
+/// A drawn claim that waits for review says so in the claims read, as in every
+/// other list of claims (migration 417).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_theme_read_marks_a_waiting_claim(pool: PgPool) {
+    let w = World::seed(&pool).await;
+    // The seed writes committed rows, and the guard lets none go back.
+    for sql in [
+        "ALTER TABLE claims DISABLE TRIGGER claims_candidate_state_guard",
+        "UPDATE claims SET candidate_state = 'candidate' WHERE content = 'alpha claim two'",
+        "ALTER TABLE claims ENABLE TRIGGER claims_candidate_state_guard",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect(sql);
+    }
+    let r = router(&pool).await;
+    let got = get(&r, &theme_path(w.team(), w.theme, "claims"), w.m).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    let mut marks: Vec<(Uuid, serde_json::Value)> = got.json()["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .map(|c| {
+            let id = c["id"].as_str().expect("id").parse().expect("uuid");
+            (id, c["candidate_state"].clone())
+        })
+        .collect();
+    marks.sort_by_key(|m| m.0);
+    let mut expected = vec![
+        (w.x1, serde_json::Value::Null),
+        (w.x2, serde_json::json!("candidate")),
+        (w.p, serde_json::Value::Null),
+    ];
+    expected.sort_by_key(|m| m.0);
+    assert_eq!(marks, expected);
+}
+
 /// The claims read pages by cursor, and a link between two pages arrives with
 /// its later end; a link to a claim the map does not draw never arrives.
 #[sqlx::test(migrations = "../../migrations")]
