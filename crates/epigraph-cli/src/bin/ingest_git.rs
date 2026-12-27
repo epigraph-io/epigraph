@@ -2397,7 +2397,7 @@ const EMAIL_WITHHELD: &str = "(email withheld)";
 /// - the addresses of the run's own git authors, in any case, also with spaces
 ///   or a line break around the `@`, with ` at ` for it, with `%2B` and the
 ///   like for a character of the user name, and a GitHub no-reply address with
-///   or without its number.
+///   or without its number. What precedes one in the same word goes with it.
 ///
 /// Other text with an `@` (`actions/checkout@v4`) is kept.
 struct EmailFilter {
@@ -2483,7 +2483,14 @@ impl EmailFilter {
         Ok(Self {
             own: match own.as_slice() {
                 [] => None,
-                own => Some(compile(&own.join("|"))?),
+                // With what stands before it in the same word: a longer address
+                // may end like an author's (`e@host` in `janedoe@host`), and its
+                // beginning is most of a name. As little as possible, so that
+                // the longest of the addresses still goes first.
+                own => Some(compile(&format!(
+                    r"[\p{{L}}\p{{N}}._%+'-]*?(?:{})",
+                    own.join("|")
+                ))?),
             },
             angled: compile(r"<\s*(?:mailto:)?[^\s<>:/@]+@[^\s<>:/]+\s*>")?,
             anyone: compile(&format!(
