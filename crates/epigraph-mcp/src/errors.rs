@@ -865,7 +865,8 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
 /// `IngestExecutorError::Repository`, take [`db_caller_error`]'s
 /// `INVALID_REQUEST`, as they do on every other tool, and so do 370's `AGS01`
 /// and 482's `LNK01`; `WFO08` (what the plan definers do not write) is its
-/// `INVALID_PARAMS`. Everything else stays
+/// `INVALID_PARAMS`, and a second `shifted_to` of a pair of claims an
+/// `INVALID_REQUEST` conflict. Everything else stays
 /// `INTERNAL_ERROR`, prefixed with `context`.
 ///
 /// The executor reaches the definer through `default_decl_for_author` (the
@@ -884,6 +885,11 @@ pub fn executor_caller_error(
                 || db.is_plan_shape_refusal() =>
         {
             db_caller_error(db)
+        }
+        epigraph_ingest_executor::IngestExecutorError::Repository(
+            epigraph_db::DbError::Refused { kind, message },
+        ) if message == epigraph_db::repos::edge::SHIFTED_TO_PAIR_REFUSAL => {
+            refused(kind, format!("{context}: {message}"))
         }
         // U032: the caller's payload plans a content-less generation. A caller
         // error, so an agent stops retrying (the retry loop minted the stubs).

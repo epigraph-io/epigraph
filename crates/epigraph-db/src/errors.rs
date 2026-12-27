@@ -682,13 +682,22 @@ impl DbError {
     }
 
     /// `true` for a plan definer's refusal of what it was asked to write
-    /// (`WFO08`, migrations 414, 435 and 482): the caller's payload to fix
+    /// (`WFO08`, migrations 414, 435, 482 and 505): the caller's payload to fix
     /// (HTTP 400, MCP `INVALID_PARAMS`).
     #[must_use]
     pub fn is_plan_shape_refusal(&self) -> bool {
         // Not `lookup_message`, as above: registered for 22023 alone.
         matches!(self, Self::Refused { message, .. }
             if refusal_codes::message_code(message) == Some(refusal_codes::PLAN_SHAPE_REFUSED))
+    }
+
+    /// `true` for the refusal of a second in-force `shifted_to` link of a pair
+    /// of claims (migration 358's index, `edge::SHIFTED_TO_PAIR_REFUSAL`): a
+    /// conflict with what is stored (HTTP 409, MCP `INVALID_REQUEST`).
+    #[must_use]
+    pub fn is_shifted_to_pair_refusal(&self) -> bool {
+        matches!(self, Self::Refused { message, .. }
+            if message == crate::repos::edge::SHIFTED_TO_PAIR_REFUSAL)
     }
 }
 
