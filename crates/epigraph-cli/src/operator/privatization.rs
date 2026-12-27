@@ -64,7 +64,9 @@
 //! exits 0. A plan in any other state that is not running is refused (exit 1).
 
 use anyhow::Context;
-use epigraph_db::repos::privatization::{PlanRow, PrivatizationRepository, SealedMemberCluster};
+use epigraph_db::repos::privatization::{
+    CentroidAboveItsMembers, PlanRow, PrivatizationRepository, SealedMemberCluster,
+};
 use epigraph_db::repos::seal_map_rows::{SealMapRowsRepository, SealedMapRows};
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use epigraph_jobs::privatization::{self as lifecycle, DispatchKind};
@@ -395,12 +397,15 @@ pub const PURGE_EVENT: &str = "operator.sealed_centroids_purged";
 pub struct SealedClusters {
     /// The clusters with a sealed member.
     pub clusters: Vec<SealedMemberCluster>,
+    /// The centroids of other clusters that stand for more claims than the
+    /// cluster has. Only the centroid goes.
+    pub above_members: Vec<CentroidAboveItsMembers>,
     /// The stored cluster labels replaced first. Only the label fields are set.
     pub labels: SealedMapRows,
 }
 
 impl SealedClusters {
-    /// `(centroid rows, membership rows)` over all clusters.
+    /// `(centroid rows, membership rows)` over the clusters with a sealed member.
     #[must_use]
     pub fn totals(&self) -> (i64, i64) {
         self.clusters
@@ -415,6 +420,10 @@ impl SealedClusters {
 /// DELETE grant); `apply` deletes them and writes one [`PURGE_EVENT`]
 /// `security_events` row naming the clusters and the rows deleted of each, the
 /// operator's origin and `reason`, in one transaction, and returns the same.
+///
+/// It takes the centroids whose cluster has fewer members than their
+/// `claim_count`, or none, as well: they are no longer the mean of their members.
+/// Run it before the run is assigned again, which sets `claim_count` anew.
 ///
 /// The memberships are how [`clear_sealed_map_rows`] finds the stored labels of
 /// a run that holds a sealed claim. This pass therefore replaces those labels
@@ -436,9 +445,18 @@ pub async fn purge_sealed_centroids(
         anyhow::bail!("--reason must say why (it is recorded in the audit row); nothing was done");
     }
     if !apply {
+        let clusters =
+            PrivatizationRepository::clusters_with_sealed_members_conn(conn, None).await?;
+        let mut above_members =
+            PrivatizationRepository::centroids_above_their_members_conn(conn).await?;
+        above_members.retain(|c| {
+            !clusters
+                .iter()
+                .any(|k| (k.cluster_run_id, k.cluster_id) == (c.cluster_run_id, c.cluster_id))
+        });
         return Ok(SealedClusters {
-            clusters: PrivatizationRepository::clusters_with_sealed_members_conn(conn, None)
-                .await?,
+            clusters,
+            above_members,
             labels: SealMapRowsRepository::find_sealed_labels_conn(conn).await?,
         });
     }
@@ -458,7 +476,13 @@ pub async fn purge_sealed_centroids(
             "deleting cluster_centroids and claim_clusters rows (a 42501 means this login holds \
              no DELETE on them: run --apply as the table owner)",
         )?;
-    let deleted = SealedClusters { clusters, labels };
+    let above_members =
+        PrivatizationRepository::delete_centroids_above_their_members_conn(&mut tx).await?;
+    let deleted = SealedClusters {
+        clusters,
+        above_members,
+        labels,
+    };
     let (centroids, memberships) = deleted.totals();
     let details = serde_json::json!({
         "command": "privatization purge-sealed-centroids",
@@ -470,6 +494,11 @@ pub async fn purge_sealed_centroids(
             "cluster_id": k.cluster_id,
             "centroids": k.centroids,
             "claim_clusters": k.memberships,
+        })).collect::<Vec<_>>(),
+        "above_members_deleted": deleted.above_members.iter().map(|c| serde_json::json!({
+            "cluster_run_id": c.cluster_run_id,
+            "cluster_id": c.cluster_id,
+            "claim_count": c.claim_count,
         })).collect::<Vec<_>>(),
         "labels_replaced": deleted.labels.labels.len(),
         "untraced_labels_replaced": deleted.labels.untraced_labels.len(),

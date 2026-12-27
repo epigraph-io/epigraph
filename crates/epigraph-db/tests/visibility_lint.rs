@@ -2208,6 +2208,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "centroids_above_their_members_conn",
+        "READ of `cluster_centroids` and a count of `claim_clusters`, projecting `(cluster_run_id, \
+         cluster_id, claim_count)`, no vector and no claim id. The count has to be of every \
+         member: a viewer-filtered one would report clusters that lost nobody. \
+         `cluster_centroids` carries no tenancy and no policy; its caller is the operator's \
+         one-off pass on the maintenance DSN.",
+    ),
+    (
+        "privatization.rs",
+        "delete_centroids_above_their_members_conn",
+        "WRITE: DELETEs the `cluster_centroids` rows `centroids_above_their_members_conn` reports, \
+         with the same condition text. Called by the operator's one-off pass under `--apply`.",
+    ),
+    (
+        "privatization.rs",
         "delete_clusters_with_sealed_members_conn",
         "WRITE: DELETEs the `cluster_centroids` and `claim_clusters` rows of the clusters \
          `clusters_with_sealed_members_conn` reports, with the same CTE text. Called by \

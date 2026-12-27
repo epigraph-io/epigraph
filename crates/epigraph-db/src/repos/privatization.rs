@@ -1426,6 +1426,26 @@ pub struct SealedMemberCluster {
     pub memberships: i64,
 }
 
+/// The condition of
+/// [`PrivatizationRepository::centroids_above_their_members_conn`] and its DELETE
+/// twin over `cluster_centroids cc`, ONE text so the dry run and the delete cannot
+/// disagree.
+const CENTROID_ABOVE_ITS_MEMBERS: &str = "\
+    (SELECT count(*) FROM public.claim_clusters m \
+      WHERE m.cluster_run_id = cc.cluster_run_id AND m.cluster_id = cc.cluster_id) \
+    < GREATEST(cc.claim_count, 1)";
+
+/// A stored k-means centroid that stands for more claims than its cluster has.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct CentroidAboveItsMembers {
+    /// The clustering run.
+    pub cluster_run_id: Uuid,
+    /// The cluster's id in that run.
+    pub cluster_id: i32,
+    /// `cluster_centroids.claim_count`, as the last assignment of the run set it.
+    pub claim_count: i32,
+}
+
 /// Derived tables whose rows are DELETED rather than encrypted on seal.
 ///
 /// §6.5.4's argument for deleting rather than encrypting: these are *derived*,
@@ -4884,10 +4904,8 @@ impl PrivatizationRepository {
     /// sealed claim has no embedding and gets none. Run it before
     /// `project_to_themes.py`, which reads the memberships.
     ///
-    /// Residual, not closed here: `claim_clusters` is `UNIQUE (claim_id)`, so a
-    /// claim's membership in an OLDER run was overwritten when a later run
-    /// assigned it: such a run's centroids are not linked to the sealed claim
-    /// and are not found.
+    /// This finds a cluster through its members as they are now. A centroid whose
+    /// members moved on is [`Self::centroids_above_their_members_conn`]'s.
     ///
     /// # Errors
     ///
@@ -4957,6 +4975,55 @@ impl PrivatizationRepository {
                FROM touched t ORDER BY t.cluster_run_id, t.cluster_id"
         ))
         .bind(claims)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// The `cluster_centroids` rows whose cluster has fewer `claim_clusters` rows
+    /// than `claim_count` says, or none, ordered. Reads only.
+    ///
+    /// An assignment sets `claim_count` to the memberships it wrote, and a claim
+    /// has one membership over all runs, so a lower count means that members
+    /// were moved to another cluster or run, or are gone, and the centroid is no
+    /// longer the mean of its members.
+    ///
+    /// Assigning the run again sets `claim_count` anew: look before that, not
+    /// after.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn centroids_above_their_members_conn(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<CentroidAboveItsMembers>, DbError> {
+        sqlx::query_as(&format!(
+            "SELECT cc.cluster_run_id, cc.cluster_id, cc.claim_count \
+               FROM public.cluster_centroids cc WHERE {CENTROID_ABOVE_ITS_MEMBERS} \
+              ORDER BY cc.cluster_run_id, cc.cluster_id"
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// DELETE the rows [`Self::centroids_above_their_members_conn`] reports, in
+    /// the caller's transaction, and return them, ordered. The memberships that
+    /// are left stay. Needs DELETE on `cluster_centroids`, as
+    /// [`Self::delete_clusters_with_sealed_members_conn`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault (`42501` without the DELETE grant).
+    pub async fn delete_centroids_above_their_members_conn(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<CentroidAboveItsMembers>, DbError> {
+        sqlx::query_as(&format!(
+            "WITH gone AS ( \
+                 DELETE FROM public.cluster_centroids cc WHERE {CENTROID_ABOVE_ITS_MEMBERS} \
+                 RETURNING cc.cluster_run_id, cc.cluster_id, cc.claim_count \
+             ) SELECT * FROM gone ORDER BY cluster_run_id, cluster_id"
+        ))
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })

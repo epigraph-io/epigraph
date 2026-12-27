@@ -382,8 +382,9 @@ const REASON: &str = "clear centroids an earlier seal left";
 /// `--apply` it only lists, and it does so on the maintenance login; on that
 /// login `--apply` is refused by the missing DELETE grant and writes nothing;
 /// a blank `--reason` is refused; as the table owner it deletes the centroid
-/// and both memberships of the cluster with a sealed member, and no other, and
-/// writes one audit row that counts them and holds the reason. It replaces the
+/// and both memberships of the cluster with a sealed member, and the centroid
+/// alone of a cluster with fewer members than it counted, or none, and writes one
+/// audit row that names them and holds the reason. It replaces the
 /// run's stored labels first, which are found through those memberships.
 ///
 /// Verified to fail: with the dry run routed to the delete, the row is gone
@@ -432,6 +433,36 @@ async fn the_centroid_pass_lists_by_default_and_deletes_only_as_the_table_owner(
     .execute(&pool)
     .await
     .expect("seed the labels");
+    // Two centroids whose members moved on: cluster 2 keeps one of the two it
+    // counted, cluster 3 none. Cluster 1 has every member it counted.
+    let left =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "left").await;
+    sqlx::query(
+        "INSERT INTO claim_clusters (claim_id, cluster_id, centroid_distance, \
+            second_centroid_dist, boundary_ratio, silhouette_score, cluster_run_id) \
+         VALUES ($1, 2, 0.1, 0.2, 0.5, 0.5, $2)",
+    )
+    .bind(left)
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("seed the membership");
+    sqlx::query(
+        "INSERT INTO cluster_centroids (cluster_run_id, cluster_id, umap_centroid, claim_count) \
+         SELECT $1, k, array_fill(0.5::real, ARRAY[32])::vector, n \
+           FROM (VALUES (2, 2), (3, 0)) AS t(k, n)",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("seed the centroids");
+    sqlx::query(
+        "UPDATE cluster_centroids SET claim_count = 1 WHERE cluster_run_id = $1 AND cluster_id = 1",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("count cluster 1");
     // (the claims still placed, the stored labels)
     let rows = || async {
         let members: Vec<Uuid> =
@@ -447,7 +478,7 @@ async fn the_centroid_pass_lists_by_default_and_deletes_only_as_the_table_owner(
         (members, labels)
     };
     let rows_before = rows().await;
-    assert_eq!(rows_before.0.len(), 3, "CALIBRATION");
+    assert_eq!(rows_before.0.len(), 4, "CALIBRATION");
     let clusters = || async {
         sqlx::query_scalar::<_, i32>(
             "SELECT cluster_id FROM cluster_centroids WHERE cluster_run_id = $1 \
@@ -486,7 +517,20 @@ async fn the_centroid_pass_lists_by_default_and_deletes_only_as_the_table_owner(
         "{}",
         listed.show()
     );
-    assert_eq!(clusters().await, vec![0, 1], "a dry run deletes nothing");
+    assert!(
+        listed.stdout.contains(&format!(
+            "CENTROID-ABOVE-ITS-MEMBERS\trun={run_id}\tcluster=2\tclaim_count=2"
+        )) && listed
+            .stdout
+            .contains("DRY RUN: found 2 other cluster centroid row(s)"),
+        "{}",
+        listed.show()
+    );
+    assert_eq!(
+        clusters().await,
+        vec![0, 1, 2, 3],
+        "a dry run deletes nothing"
+    );
 
     let refused = operator(
         &[
@@ -508,7 +552,7 @@ async fn the_centroid_pass_lists_by_default_and_deletes_only_as_the_table_owner(
         "{}",
         refused.show()
     );
-    assert_eq!(clusters().await, vec![0, 1]);
+    assert_eq!(clusters().await, vec![0, 1, 2, 3]);
     assert_eq!(
         rows().await,
         rows_before,
@@ -534,7 +578,7 @@ async fn the_centroid_pass_lists_by_default_and_deletes_only_as_the_table_owner(
     assert!(blank.stderr.contains("--reason"), "{}", blank.show());
     assert_eq!(
         clusters().await,
-        vec![0, 1],
+        vec![0, 1, 2, 3],
         "a blank reason deletes nothing"
     );
     assert_eq!(rows().await, rows_before);
@@ -560,10 +604,14 @@ async fn the_centroid_pass_lists_by_default_and_deletes_only_as_the_table_owner(
     assert_eq!(
         clusters().await,
         vec![1],
-        "only the centroid of the cluster with a sealed member goes"
+        "a centroid stays only where every member it counted is there and unsealed"
     );
     let (members, labels) = rows().await;
-    assert_eq!(members, vec![kept], "with both of its memberships");
+    assert_eq!(
+        members,
+        vec![kept, left],
+        "both memberships of the sealed member's cluster go, and no other"
+    );
     assert!(
         !labels.iter().any(|l| rows_before.1.contains(l)),
         "every label of the run was replaced: {labels:?}"
@@ -573,6 +621,13 @@ async fn the_centroid_pass_lists_by_default_and_deletes_only_as_the_table_owner(
     assert_eq!(events[0]["reason"], REASON);
     assert_eq!(events[0]["deleted_count"], 1);
     assert_eq!(events[0]["claim_clusters_deleted"], 2);
+    assert_eq!(
+        events[0]["above_members_deleted"],
+        serde_json::json!([
+            {"cluster_run_id": run_id, "cluster_id": 2, "claim_count": 2},
+            {"cluster_run_id": run_id, "cluster_id": 3, "claim_count": 0},
+        ])
+    );
     assert_eq!(events[0]["labels_replaced"], 2);
     assert_eq!(
         events[0]["deleted"][0]["cluster_run_id"],

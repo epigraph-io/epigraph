@@ -3040,6 +3040,9 @@ enum PrivatizationAction {
     /// before `project_to_themes.py`: `cluster_claims.py --assign-only --resume
     /// --run-id <run>`, which leaves the other memberships as they are. A run
     /// left with no centroid needs a new seed instead.
+    /// It takes the centroid, and only that, of every other cluster that has
+    /// fewer members than its `claim_count`, or none: run it before a run is
+    /// assigned again, which counts anew.
     /// `--apply` needs DELETE on both tables, which the maintenance role is not
     /// granted: run it as the table owner. An applied run writes one
     /// `operator.sealed_centroids_purged` audit row.
@@ -5337,6 +5340,21 @@ async fn main_inner() -> anyhow::Result<i32> {
                      of {} cluster(s) with a sealed member",
                     if apply { "deleted" } else { "DRY RUN: found" },
                     found.clusters.len()
+                );
+                for c in &found.above_members {
+                    println!(
+                        "{}CENTROID-ABOVE-ITS-MEMBERS\trun={}\tcluster={}\tclaim_count={}",
+                        if apply { "DELETED " } else { "" },
+                        c.cluster_run_id,
+                        c.cluster_id,
+                        c.claim_count
+                    );
+                }
+                println!(
+                    "{} {} other cluster centroid row(s) with fewer members than claim_count, or \
+                     none",
+                    if apply { "deleted" } else { "DRY RUN: found" },
+                    found.above_members.len()
                 );
                 println!(
                     "{} {} stored cluster label(s) of runs that hold a sealed claim, and {} whose \
