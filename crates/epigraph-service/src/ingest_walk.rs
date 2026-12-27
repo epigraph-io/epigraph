@@ -510,10 +510,10 @@ impl std::ops::DerefMut for IngestTx<'_> {
 }
 
 impl IngestTx<'_> {
-    async fn commit(self) -> Result<(), String> {
+    async fn commit(self) -> Result<(), ServiceError> {
         match self {
-            Self::Stamped(tx) => tx.commit().await.map_err(|e| e.to_string()),
-            Self::Privileged(tx) => tx.commit().await.map_err(|e| e.to_string()),
+            Self::Stamped(tx) => tx.commit().await.map_err(internal_error),
+            Self::Privileged(tx) => tx.commit().await.map_err(internal_error),
         }
     }
 
@@ -1437,7 +1437,7 @@ impl<'a> DsHalfRun<'a> {
             let batch = &atoms[done..done + len];
             let (frame_id, wired) =
                 ds_auto::auto_wire_ds_batch(&mut tx, viewer, batch, self.agent_id).await?;
-            tx.commit().await?;
+            tx.commit().await.map_err(|e| e.to_string())?;
             *half.atoms.get_or_insert(0) += wired;
             half.frame_id = Some(frame_id);
             done += len;
@@ -1457,7 +1457,7 @@ impl<'a> DsHalfRun<'a> {
                     for &i in &open[done..done + len] {
                         states.push((i, self.wire_edge(viewer, &mut tx, &self.edges[i]).await?));
                     }
-                    tx.commit().await?;
+                    tx.commit().await.map_err(|e| e.to_string())?;
                     for (i, state) in states {
                         wired_any |= state == FactorState::Wired;
                         self.states[i] = Some(state);
@@ -2876,6 +2876,10 @@ async fn walk_document(
     }
 
     tx.commit().await.map_err(|e| {
+        // A deadlock keeps its type: the document can be sent again.
+        if e.is_deadlock() {
+            return e;
+        }
         crate::errors::internal_error_logged(format!("{tool_name}: could not commit"), e)
     })?;
 

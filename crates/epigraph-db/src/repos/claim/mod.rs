@@ -7821,7 +7821,7 @@ impl ClaimRepository {
     /// their edges, the document's row, its authors. One of them and an ingest
     /// of the same document can therefore wait for each other. PostgreSQL then
     /// ends one of the two (`40P01`), which has written nothing: the caller sends
-    /// it again.
+    /// it again, and a queued ingest runs again by itself.
     ///
     /// # Two levels: the pair, or the whole agent
     ///

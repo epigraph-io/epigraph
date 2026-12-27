@@ -1768,6 +1768,69 @@ async fn publicize(pool: PgPool, agent: Uuid, claim: Uuid) -> Result<String, Str
     .await
 }
 
+/// A queued ingest that the server ends to resolve a deadlock is run again and
+/// lands; nobody is there to send it again. Mutation: `again_while_refused`
+/// repeats a refusal only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_queued_ingest_that_lost_a_deadlock_still_lands(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "queued-deadlock").await;
+    let doi = "10.9999/queued-deadlock";
+    ingest(&pool, &server, who, doi, json!([{"name": "Ada Quill"}])).await;
+    stop_ingests(&pool, Stop::AfterThePaperRow).await;
+    let gate = shut(&pool).await;
+    let answer = tools::ingestion::ingest_document_inline(
+        &server,
+        &Viewer::resolve(&pool, who).await.expect("viewer"),
+        IngestDocumentInlineParams {
+            extraction: doc(doi, json!([{"name": "Ada Quill"}, {"name": "Lena Orr"}])),
+            wait: Some(false),
+            visibility: Some("public".to_string()),
+            group_id: None,
+            workflow_id: None,
+            refuse_other_scope_copy: None,
+        },
+        Some(&caller_token(who)),
+    )
+    .await
+    .expect("queued");
+    assert_eq!(text(&answer)["status"], "queued");
+    at_the_gate(&pool).await;
+    // Another writer is creating the new author, and wants the paper's row. The
+    // one that looks for a deadlock first ends, so it looks late.
+    let mut writer = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL deadlock_timeout = '1min'")
+        .execute(&mut *writer)
+        .await
+        .expect("the ingest gives way");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended( \
+             'epigraph:ingest-author:public:name:lena_orr', 0))",
+    )
+    .execute(&mut *writer)
+    .await
+    .expect("the author's lock");
+    let wants_the_row = tokio::spawn(async move {
+        sqlx::query("UPDATE papers SET title = title WHERE doi = $1")
+            .bind(doi)
+            .execute(&mut *writer)
+            .await
+            .expect("the ingest gave way");
+        writer.commit().await.expect("commit");
+    });
+    waiting(&pool, 2, || false).await;
+    open(gate).await;
+    wants_the_row.await.expect("join");
+    assert_eq!(authors_of(&pool, doi).await.len(), 1, "nothing written yet");
+    for _ in 0..80 {
+        if authors_of(&pool, doi).await.len() == 2 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    panic!("the queued ingest never landed");
+}
+
 /// Author nodes from before the records, whose key is still called `ed25519`:
 /// the ingest finds the ones it made, for the same document and for the next,
 /// whether or not it signed their edges.
