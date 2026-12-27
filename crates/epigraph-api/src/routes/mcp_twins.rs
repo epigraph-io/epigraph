@@ -189,7 +189,7 @@ fn require_claims_read(
 /// may have caused must therefore convert it to `InvalidParams` or `Denied`
 /// with designed text before returning, or the two surfaces disagree. None of
 /// the cores these twins call returns a `Repository` error today.
-fn from_service(e: ServiceError) -> ApiError {
+pub(crate) fn from_service(e: ServiceError) -> ApiError {
     match (e.http_class(), e.message()) {
         (HttpClass::BadRequest, Some(m)) => ApiError::BadRequest {
             message: m.to_owned(),

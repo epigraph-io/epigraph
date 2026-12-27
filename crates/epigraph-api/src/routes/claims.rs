@@ -285,9 +285,17 @@ pub struct RetirementView {
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Why, within the kind: `correction`, `update` or `restatement` for a
     /// `revision`; `withdrawn`, `refuted`, `expired` or `deprecated` for a
-    /// `withdrawal`. Omitted when the act named none.
+    /// `withdrawal`. Omitted when none is recorded; `cause_not_given` says
+    /// whether that is because the act named none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// `true` on a `revision` recorded `live` without a cause, also when the
+    /// act takes none (step evolution, custodial supersession); a written
+    /// reason may still be on the `supersedes` edge. Omitted otherwise: with
+    /// no `cause` either, nothing is known about the cause (as for a claim
+    /// retired before causes were recorded).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cause_not_given: bool,
     /// `live`: written by the act that retired the claim. `backfilled`: typed
     /// afterwards from other records. Omitted when not recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -302,6 +310,7 @@ impl From<epigraph_db::repos::claim_retraction::RetirementRecord> for Retirement
             retired_into: r.retired_into,
             retired_at: r.retired_at,
             cause: r.cause,
+            cause_not_given: r.cause_not_given,
             provenance: r.provenance,
         }
     }

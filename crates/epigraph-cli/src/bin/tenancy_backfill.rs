@@ -3571,6 +3571,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // a non-member owner it sees no other group's rows, deletes nothing and
     // raises nothing (fails OPEN, silently: the stale community belief stays).
     ("epigraph_community_member_clear_folds", 488),
+    // 504: the instance count behind the `epigraph_groups_reseal_required`
+    // gauge. It answers only in a frame that reads every row of the FORCEd
+    // `groups`; under a non-member owner it returns NULL and the gauge shows
+    // -1, not measured (no request is affected).
+    ("epigraph_groups_reseal_overdue", 504),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5707,6 +5712,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_readable_set_bump(uuid[], uuid[])",
         false,
     ),
+    // 504: the API's gauge sampler calls it as the request DSN; without
+    // EXECUTE the gauge shows -1, not measured. It answers one number for the
+    // instance.
+    (
+        "epigraph_groups_reseal_overdue",
+        "public.epigraph_groups_reseal_overdue()",
+        true,
+    ),
 ];
 
 /// The registered signatures whose installing migration is not the one
@@ -6623,6 +6636,9 @@ mod definer_register_tests {
         "epigraph_merge_author_node",
         "epigraph_author_follow_merge",
         "epigraph_author_record_replay",
+        // 503: the reason codes of the author merge and its undo, read by the
+        // two definers, as `epigraph_maintenance`.
+        "epigraph_author_merge_reasons",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

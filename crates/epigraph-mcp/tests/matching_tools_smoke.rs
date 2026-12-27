@@ -583,7 +583,7 @@ async fn set_level(pool: &PgPool, claim: Uuid, level: serde_json::Value) {
 /// when the note lands on a row that was there before, with a verdict of its own
 /// or not. With a later verdict it is promoted with that verdict's edge.
 #[sqlx::test(migrations = "../../migrations")]
-async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool) {
+async fn decide_match_candidate_refuses_to_promote_a_declined_or_failed_pair(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     let server = build_server(pool.clone(), false).await;
     let agent = insert_agent(&pool).await;
@@ -595,7 +595,11 @@ async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool)
         };
         tools::matching::decide_match_candidate(&server, &viewer, params, None)
     };
-    for (existing, earlier) in [(false, None), (true, None), (true, Some("same"))] {
+    let rows = [(false, None), (true, None), (true, Some("same"))];
+    for (failed, (existing, earlier)) in [false, true]
+        .into_iter()
+        .flat_map(|f| rows.map(|row| (f, row)))
+    {
         let (x, y) = (
             insert_claim(&pool, agent).await,
             insert_claim(&pool, agent).await,
@@ -611,9 +615,18 @@ async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool)
                 .expect("earlier verdict");
         }
         let features = serde_json::json!({ "embed_cosine": 0.9 });
-        repo.note_declined((a, b), 0.9, features.clone(), Uuid::new_v4(), "digest")
-            .await
-            .expect("note");
+        let (pair, run) = ((a, b), Uuid::new_v4());
+        let code = if failed {
+            repo.note_failed(pair, 0.9, features.clone(), run, "digest")
+                .await
+                .expect("note");
+            "VERIFIER_FAILED"
+        } else {
+            repo.note_declined(pair, 0.9, features.clone(), run, "digest")
+                .await
+                .expect("note");
+            "VERIFIER_DECLINED"
+        };
         let cand: Uuid = sqlx::query_scalar(
             "SELECT id FROM match_candidates WHERE claim_a = $1 AND claim_b = $2",
         )
@@ -623,17 +636,21 @@ async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool)
         .await
         .expect("candidate");
 
-        let err = decide(cand, "promote").await.expect_err("declined");
+        let err = decide(cand, "promote").await.expect_err("no verdict");
         assert_eq!(
             err.data.as_ref().map(|d| &d["code"]),
-            Some(&serde_json::json!("VERIFIER_DECLINED")),
+            Some(&serde_json::json!(code)),
             "{err:?}"
         );
         assert!(edge_relationships(&pool, a, b).await.is_empty());
         let row = repo.get(cand).await.expect("row");
         assert_eq!(
-            (row.status.as_str(), row.verifier_declined),
-            ("pending", true)
+            (
+                row.status.as_str(),
+                row.verifier_declined,
+                row.verifier_failed
+            ),
+            ("pending", !failed, failed)
         );
         assert_eq!(row.verifier_verdict.as_deref(), earlier, "it is kept");
 
@@ -642,7 +659,10 @@ async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool)
                 .await
                 .expect("a rejection is allowed");
             let shown = serde_json::to_string(&out).expect("json");
-            assert!(shown.contains("verifier_declined"), "{shown}");
+            for (flag, value) in [("verifier_declined", !failed), ("verifier_failed", failed)] {
+                let shows = format!("{flag}\\\": {value}");
+                assert!(shown.contains(&shows), "{shown}");
+            }
             continue;
         }
         repo.upsert(
@@ -657,7 +677,8 @@ async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool)
         )
         .await
         .expect("a later verdict");
-        assert!(!repo.get(cand).await.expect("row").verifier_declined);
+        let row = repo.get(cand).await.expect("row");
+        assert!(!row.verifier_declined && !row.verifier_failed);
         decide(cand, "promote").await.expect("it has a verdict");
         assert_eq!(edge_relationships(&pool, a, b).await, vec!["contradicts"]);
     }

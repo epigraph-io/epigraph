@@ -3225,6 +3225,13 @@ pub async fn ingest_workflow(
         field: "relationships".to_string(),
         reason,
     })?;
+    // A relation the registry enforces between other types cannot join two
+    // claims (backlog 0bd0d926).
+    epigraph_ingest::common::schema::refuse_wrong_typed_relationships(&extraction.relationships)
+        .map_err(|reason| ApiError::ValidationError {
+            field: "relationships".to_string(),
+            reason,
+        })?;
     // A relationship path that names no phase, step or operation would be
     // skipped by the plan builder without a word (backlog cb063a98).
     epigraph_ingest::common::paths::refuse_unresolved_relationship_paths(
@@ -3749,7 +3756,10 @@ pub struct DeleteStepRequest {
 /// (`EmptyGeneration`, U032), blank claim content (`InvalidContent`), a step
 /// confidence outside 0.0-1.0 (`ConfidenceOutOfRange`) and a generation-0
 /// payload naming a parent (`GenerationZeroNamesParent`) are the caller's
-/// payload errors: 400. Everything else stays a 500.
+/// payload errors: 400, and so is a cross-reference the plan definers do not
+/// write (`WFO08`, whose text names the accepted relationships). An
+/// `alternative_of` or `shifted_to` that a pair index refuses is a 409.
+/// Everything else stays a 500.
 ///
 /// These routes write as the caller: the personal-group refusals are the
 /// caller's own default declaration's (its personal group, or its
@@ -3761,7 +3771,9 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
             if db.is_write_authority_refusal()
                 || db.is_agent_scope_refusal()
                 || db.is_source_claim_link_refusal()
-                || db.is_lock_conflict_refusal() =>
+                || db.is_lock_conflict_refusal()
+                || db.is_plan_shape_refusal()
+                || db.is_pair_link_refusal() =>
         {
             ApiError::from(db)
         }
@@ -3881,14 +3893,16 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> ApiError {
         E::Repo(db)
             if db.is_write_authority_refusal()
                 || db.is_agent_scope_refusal()
-                || db.is_source_claim_link_refusal() =>
+                || db.is_source_claim_link_refusal()
+                || db.is_plan_shape_refusal() =>
         {
             ApiError::from(db)
         }
         E::Executor(epigraph_ingest_executor::IngestExecutorError::Repository(db))
             if db.is_write_authority_refusal()
                 || db.is_agent_scope_refusal()
-                || db.is_source_claim_link_refusal() =>
+                || db.is_source_claim_link_refusal()
+                || db.is_plan_shape_refusal() =>
         {
             ApiError::from(db)
         }
@@ -6831,6 +6845,27 @@ mod tests {
             map_step_err(S::Executor(X::AgentCreation("preflight".into()))),
             ApiError::InternalError { .. }
         ));
+    }
+
+    /// A plan definer's refusal of what the payload asks for (`WFO08`) is a 400
+    /// with the refusal's own text at both step mapping sites, repo and
+    /// executor.
+    #[tokio::test]
+    async fn a_plan_shape_refusal_of_a_step_is_a_400_with_its_text() {
+        use epigraph_ingest_executor::{IngestExecutorError as X, StepOpError as S};
+        let refused = |message: &str| epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::Input,
+            message: message.to_string(),
+        };
+        let shape = "WFO08: the relationship is not one a workflow edit writes; use supports";
+        for (site, e) in [
+            ("repo", S::Repo(refused(shape))),
+            ("executor", S::Executor(X::Repository(refused(shape)))),
+        ] {
+            let (status, body) = rendered(map_step_err(e)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{site}: {body}");
+            assert!(body.to_string().contains(shape), "{site}: {body}");
+        }
     }
 
     /// Over HTTP the ingest records its caller as submitter (provenance), and

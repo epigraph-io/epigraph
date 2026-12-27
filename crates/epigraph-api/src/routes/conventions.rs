@@ -440,11 +440,30 @@ pub async fn forget_convention(
         a
     } else {
         let agent = epigraph_core::Agent::new(pub_key, Some(format!("principal:{principal_id}")));
-        epigraph_db::AgentRepository::create_conn(&mut tx, &agent)
+        // The agent stands for an OAuth client, so it takes that client's kind
+        // (backlog 9d4673a0): the plain create stores `'human'`, which is
+        // right for a person's client only. An owner whose client row is gone
+        // keeps that default, because nothing says it is software.
+        let software = if principal_id == auth.client_id {
+            auth.client_type != crate::middleware::bearer::ClientType::Human
+        } else {
+            epigraph_db::OAuthClientRepository::get_by_id_conn(&mut tx, principal_id)
+                .await?
+                .is_some_and(|c| c.client_type != "human")
+        };
+        let created = if software {
+            epigraph_db::AgentRepository::create_signer_conn(
+                &mut tx,
+                &agent,
+                epigraph_db::SignerAgentType::SoftwareAgent,
+            )
             .await
-            .map_err(|e| ApiError::InternalError {
-                message: e.to_string(),
-            })?
+        } else {
+            epigraph_db::AgentRepository::create_conn(&mut tx, &agent).await
+        };
+        created.map_err(|e| ApiError::InternalError {
+            message: e.to_string(),
+        })?
     };
     let agent_id = epigraph_core::AgentId::from_uuid(principal_agent.id.as_uuid());
     let evidence_text = "Convention explicitly forgotten/deprecated";

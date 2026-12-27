@@ -172,7 +172,7 @@ impl AdminActCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the query fails.
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, act))]
     pub async fn live_act(
         conn: &mut sqlx::PgConnection,
         act: Uuid,
@@ -192,7 +192,7 @@ impl AdminActCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the query fails.
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, act))]
     pub async fn passkeys(
         conn: &mut sqlx::PgConnection,
         act: Uuid,
@@ -214,7 +214,7 @@ impl AdminActCeremony {
     /// # Errors
     /// `DbError::QueryFailed` carrying `ELV08` (no such act), or the table's
     /// guard's refusal of a non-live act.
-    #[instrument(skip(conn, state))]
+    #[instrument(skip(conn, state, act))]
     pub async fn store_challenge(
         conn: &mut sqlx::PgConnection,
         act: Uuid,
@@ -234,7 +234,7 @@ impl AdminActCeremony {
     /// # Errors
     /// `DbError::QueryFailed` carrying `ELV08` (the act is not live and
     /// started).
-    #[instrument(skip(conn, asserted))]
+    #[instrument(skip(conn, asserted, act))]
     pub async fn confirm(
         conn: &mut sqlx::PgConnection,
         act: Uuid,

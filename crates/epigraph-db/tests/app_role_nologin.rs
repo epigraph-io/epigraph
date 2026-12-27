@@ -22,6 +22,10 @@
 //! migrations overlap these sessions. Each test leaves `epigraph_app` NOLOGIN
 //! with no password, which is the state migration 231 establishes anyway.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, Executor, PgConnection, PgPool};
@@ -66,12 +70,7 @@ fn report_embedded_head() {
 async fn migrate(pool: &PgPool, migrator: &Migrator) -> Result<(), MigrateError> {
     let mut conn = pool.acquire().await.expect("acquire");
     let out = migrator.run(&mut *conn).await;
-    // A failed `run` returns before releasing sqlx's session-level migration
-    // lock, and this connection goes back to the pool; release it here so the
-    // next run (on whichever connection) does not wait on it for ever.
-    conn.execute("SELECT pg_advisory_unlock_all()")
-        .await
-        .expect("release the migration lock");
+    release_migration_lock(&mut conn).await;
     conn.execute("RESET ALL").await.expect("RESET ALL");
     out
 }

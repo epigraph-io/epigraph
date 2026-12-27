@@ -100,7 +100,8 @@ apps as a login page. `/atlas` does the same, and its sign-in link keeps the
 A theme's panel offers **Sources** (papers with their authors and DOI link,
 agents that filed claims directly with the people they filed them for, web
 domains, each with the claims the viewer
-can read) and **Timeline** (the theme's current claims by filing date, ticks by year, quarter, month, week or day, and arcs from the earlier
+can read; when the people cannot be looked up in time, the list is shown
+without them and says so) and **Timeline** (the theme's current claims by filing date, ticks by year, quarter, month, week or day, and arcs from the earlier
 to the later of two linked claims, toned support or oppose by relationship).
 The Timeline zooms and pans with buttons, down to two days. Selecting a claim
 frames it with the claims it links to and writes a `#tc-…` link. Claims sit

@@ -23,6 +23,10 @@
 //! transaction, because the rows need dates in the past that the guards refuse
 //! to write. `group_role_membership.rs` covers the same rule through the verbs.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 use sqlx::migrate::Migrator;
 use sqlx::PgPool;
 use std::borrow::Cow;
@@ -859,6 +863,7 @@ fn below(version: i64) -> Migrator {
 async fn migrate(pool: &PgPool, migrator: &Migrator) -> Result<(), String> {
     let mut conn = pool.acquire().await.expect("acquire");
     let r = migrator.run(&mut *conn).await.map_err(|e| e.to_string());
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

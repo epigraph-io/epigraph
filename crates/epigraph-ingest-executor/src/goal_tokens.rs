@@ -1,18 +1,27 @@
 //! The tokens that make one workflow goal a different plan from another
-//! worded the same way: dates, numbers, versions and ids (backlog b8dfc935).
+//! worded the same way: dates, numbers with their units, versions and ids
+//! (backlog b8dfc935).
 //!
 //! An embedding hardly moves when only such a token changes, so
 //! [`crate::workflow_match`] compares them as text, beside the vectors.
 //!
 //! The comparison leans towards "different". Calling two goals the same folds
 //! a new plan, and every outcome reported on it, into another plan's lineage;
-//! calling them different only mints a second lineage. So a spelling is
-//! normalized only where the reading is unambiguous, and anything else is
-//! compared as written.
+//! calling them different only mints a second lineage. So two spellings are
+//! read as one only where that is unambiguous, and anything else is compared
+//! as written.
 
 /// Characters that hold one token together inside a word (`2026-10-29`,
 /// `1.4.2`, `ops/job_3`), and are punctuation at its ends.
 const CONNECTORS: [char; 6] = ['-', '.', '/', ':', '_', ','];
+
+/// Symbols that are part of the number they are written on (`$10`, `10%`).
+const NUMBER_SYMBOLS: [char; 5] = ['%', '$', '\u{20ac}', '\u{a3}', '\u{a5}'];
+
+/// Hyphens, dashes and minus signs read as `-`.
+const DASHES: [char; 6] = [
+    '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2212}', '\u{ff0d}',
+];
 
 const MONTHS: [&str; 12] = [
     "january",
@@ -29,25 +38,126 @@ const MONTHS: [&str; 12] = [
     "december",
 ];
 
-const WEEKDAYS: [&str; 7] = [
-    "monday",
-    "tuesday",
-    "wednesday",
-    "thursday",
-    "friday",
-    "saturday",
-    "sunday",
+/// Words that are a token by themselves, and what each is compared as.
+const TOKEN_WORDS: &[(&str, &str)] = &[
+    // Weekdays.
+    ("monday", "monday"),
+    ("mon", "monday"),
+    ("tuesday", "tuesday"),
+    ("tue", "tuesday"),
+    ("tues", "tuesday"),
+    ("wednesday", "wednesday"),
+    ("wed", "wednesday"),
+    ("thursday", "thursday"),
+    ("thu", "thursday"),
+    ("thur", "thursday"),
+    ("thurs", "thursday"),
+    ("friday", "friday"),
+    ("fri", "friday"),
+    ("saturday", "saturday"),
+    ("sat", "saturday"),
+    ("sunday", "sunday"),
+    ("sun", "sunday"),
+    // Numbers.
+    ("zero", "0"),
+    ("one", "1"),
+    ("two", "2"),
+    ("three", "3"),
+    ("four", "4"),
+    ("five", "5"),
+    ("six", "6"),
+    ("seven", "7"),
+    ("eight", "8"),
+    ("nine", "9"),
+    ("ten", "10"),
+    ("eleven", "11"),
+    ("twelve", "12"),
+    ("thirteen", "13"),
+    ("fourteen", "14"),
+    ("fifteen", "15"),
+    ("sixteen", "16"),
+    ("seventeen", "17"),
+    ("eighteen", "18"),
+    ("nineteen", "19"),
+    ("twenty", "20"),
+    ("thirty", "30"),
+    ("forty", "40"),
+    ("fifty", "50"),
+    ("sixty", "60"),
+    ("seventy", "70"),
+    ("eighty", "80"),
+    ("ninety", "90"),
+    // Ordinals.
+    ("first", "1st"),
+    ("second", "2nd"),
+    ("third", "3rd"),
+    ("fourth", "4th"),
+    ("fifth", "5th"),
+    ("sixth", "6th"),
+    ("seventh", "7th"),
+    ("eighth", "8th"),
+    ("ninth", "9th"),
+    ("tenth", "10th"),
+    ("eleventh", "11th"),
+    ("twelfth", "12th"),
 ];
 
-const TIME_UNITS: [&str; 7] = ["second", "minute", "hour", "day", "week", "month", "year"];
-
-/// Counts written as words, from 2. "One" is left out: it is a pronoun as
-/// often as a count.
-const NUMBER_WORDS: [&str; 11] = [
-    "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+/// Units and scales written as words, singular, and what each is compared
+/// as. Attached to a number before it; a token by themselves otherwise ("an
+/// hour" is not "a day").
+const UNIT_WORDS: &[(&str, &str)] = &[
+    ("millisecond", "ms"),
+    ("second", "second"),
+    ("sec", "second"),
+    ("minute", "minute"),
+    ("min", "minute"),
+    ("hour", "hour"),
+    ("hourly", "hour"),
+    ("hr", "hour"),
+    ("day", "day"),
+    ("daily", "day"),
+    ("week", "week"),
+    ("weekly", "week"),
+    ("month", "month"),
+    ("monthly", "month"),
+    ("quarter", "quarter"),
+    ("quarterly", "quarter"),
+    ("year", "year"),
+    ("yearly", "year"),
+    ("%", "%"),
+    ("percent", "%"),
+    ("byte", "byte"),
+    ("dollar", "dollar"),
+    ("euro", "euro"),
+    ("dozen", "dozen"),
+    ("hundred", "hundred"),
+    ("thousand", "thousand"),
+    ("million", "million"),
+    ("billion", "billion"),
+    ("alpha", "alpha"),
+    ("beta", "beta"),
+    ("rc", "rc"),
 ];
 
-/// Whether two goals carry the same distinguishing tokens, in any order.
+/// Unit symbols of two letters or more, compared in the case they are written
+/// in ("Mb" is not "MB"). Only after a number: "am" is also a verb.
+const UNIT_SYMBOLS: &[&str] = &[
+    "am", "pm", "ms", "us", "\u{b5}s", "ns", "kb", "mb", "gb", "tb", "pb", "kib", "mib", "gib",
+    "tib", "bps", "kbps", "mbps", "gbps", "hz", "khz", "mhz", "ghz", "rps", "qps", "rpm", "nm",
+    "um", "\u{b5}m", "mm", "cm", "km", "ug", "\u{b5}g", "mg", "kg", "ml", "mw", "kw", "kwh", "usd",
+    "eur", "gbp",
+];
+
+/// The longest goal, in bytes, that is compared. A goal is a sentence or two;
+/// a longer text matches nothing, so the work per goal is bounded.
+pub const MAX_GOAL_BYTES: usize = 4096;
+
+/// The most units joined to one number ("5 GB/s" has two). Any further ones go
+/// into tokens of their own, so they still count.
+const MAX_UNITS: usize = 4;
+
+/// The distinguishing tokens of one goal. Two goals agree when these are
+/// equal.
 ///
 /// # A token on one side only is a difference
 ///
@@ -64,75 +174,132 @@ const NUMBER_WORDS: [&str; 11] = [
 ///
 /// # What it does not see
 ///
-/// Order ("from 15 to 16" and "from 16 to 15" carry the same tokens), and any
-/// difference that is not one of these tokens: a name, an environment, a
-/// single letter or roman numeral ("track A", "phase II").
-pub(crate) fn same_distinguishing_tokens(a: &str, b: &str) -> bool {
-    distinguishing_tokens(a) == distinguishing_tokens(b)
-}
+/// * Order, and so which thing a number belongs to: "from 15 to 16" and "from
+///   16 to 15" carry the same tokens, as do "3 nodes, 5 disks" and "5 nodes,
+///   3 disks".
+/// * The word beside a number, unless it is a listed unit: "PR 12" and "issue
+///   12", "5 lbs" and "5 oz".
+/// * A comparison sign ("<5", ">5"), and the case of an id.
+/// * Any difference that is not one of these tokens: a name, an environment,
+///   a season, "half", a letter or roman numeral ("track A", "phase II").
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GoalTokens(Vec<String>);
 
-/// The distinguishing tokens of `goal`, normalized and sorted, repeats kept.
-///
-/// * a date, in the forms [`date_at`] reads, as ISO 8601 (`2026-10-29`,
-///   `2026-10`, and `--10-29` or `--10` without a year);
-/// * a weekday name;
-/// * a word holding a digit, lower-cased: without the `v` of a version or the
-///   `PR` of a pull request number, without thousands separators, and with
-///   the time unit it counts, if any (`30 days`, `30-day`);
-/// * a count written as a word, two to twelve, as its digits;
-/// * a word of eight or more hex letters (an id prefix that has no digit).
-fn distinguishing_tokens(goal: &str) -> Vec<String> {
-    let words = words(goal);
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < words.len() {
-        if let Some((date, used)) = date_at(&words[i..]) {
-            tokens.push(date);
-            i += used;
-            continue;
+impl GoalTokens {
+    /// The tokens of `goal`, normalized and sorted, repeats kept:
+    ///
+    /// * a date, in the forms [`date_at`] reads, as ISO 8601 (`2026-10-29`,
+    ///   `2026-10`, and `--10-29` or `--10` without a year);
+    /// * a weekday, a number or an ordinal written as a word;
+    /// * a word holding a digit, in lower case: without the `v` of a version
+    ///   or the `PR` of a pull request number, and without thousands
+    ///   separators;
+    /// * the units that follow a number, joined to it (`30-day` and `30
+    ///   days`, `5 GB/s`), or a time or scale word on its own;
+    /// * a word of eight or more hex letters (an id prefix with no digit).
+    ///
+    /// `None` for a goal longer than [`MAX_GOAL_BYTES`]: it is not compared,
+    /// and so agrees with no other.
+    pub(crate) fn of(goal: &str) -> Option<Self> {
+        if goal.len() > MAX_GOAL_BYTES {
+            return None;
         }
-        if let Some(mut token) = word_token(&words[i]) {
-            if is_integer(&token) {
-                if let Some(unit) = words.get(i + 1).and_then(|w| time_unit(w)) {
-                    token = format!("{token} {unit}");
+        let words = words(goal);
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            if let Some((date, used)) = date_at(&words[i..]) {
+                tokens.push(date);
+                i += used;
+                continue;
+            }
+            let token = word_token(&words[i]);
+            i += 1;
+            let Some(mut token) = token else { continue };
+            if is_number(&token) {
+                let mut joined = 0;
+                while let Some(unit) = words.get(i).and_then(|w| unit(w)) {
+                    if joined == MAX_UNITS {
+                        tokens.push(std::mem::take(&mut token));
+                        joined = 0;
+                    }
+                    token.push(' ');
+                    token.push_str(&unit);
+                    joined += 1;
                     i += 1;
                 }
             }
             tokens.push(token);
         }
-        i += 1;
+        tokens.sort_unstable();
+        Some(Self(tokens))
     }
-    tokens.sort_unstable();
-    tokens
 }
 
-/// `goal` cut into words, connectors kept inside a word and dropped at its
-/// ends (but for the sign of a negative number). `10,000` becomes `10000`;
-/// any other comma separates words.
+/// `goal` cut into words. Connectors stay inside a word that holds a digit
+/// and part any other (`mid-October`, `three-node`), and a number is parted
+/// from the units written on it (`30-day`, `5GB/s`, `10%`).
 fn words(goal: &str) -> Vec<String> {
+    let goal = goal.replace(DASHES, "-");
     let mut out = Vec::new();
-    for raw in goal.split(|c: char| !c.is_alphanumeric() && !CONNECTORS.contains(&c)) {
-        let word = raw.trim_matches(CONNECTORS);
-        let negative = raw
-            .strip_prefix('-')
-            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
-        let sign = if negative { "-" } else { "" };
-        if is_grouped_integer(word) {
-            out.push(format!("{sign}{}", word.replace(',', "")));
+    for raw in goal.split(|c: char| {
+        !c.is_alphanumeric() && !CONNECTORS.contains(&c) && !NUMBER_SYMBOLS.contains(&c)
+    }) {
+        let word = trimmed(raw);
+        if is_grouped_integer(&word) {
+            out.push(word.replace(',', ""));
             continue;
         }
-        for (n, part) in word.split(',').enumerate() {
-            let part = part.trim_matches(CONNECTORS);
-            if !part.is_empty() {
-                out.push(format!("{}{part}", if n == 0 { sign } else { "" }));
+        for part in word.split(',').map(trimmed) {
+            if !part.contains(char::is_numeric) {
+                match part.to_lowercase().as_str() {
+                    "a.m" => out.push("am".to_string()),
+                    "p.m" => out.push("pm".to_string()),
+                    _ => out.extend(pieces(&part).map(str::to_string)),
+                }
+                continue;
+            }
+            let units_at = part
+                .find(|c: char| c.is_alphabetic() || c == '%')
+                .unwrap_or(part.len());
+            let (number, units) = part.split_at(units_at);
+            let number = number.trim_end_matches(CONNECTORS);
+            if !number.is_empty() && pieces(units).all(|u| unit(u).is_some()) {
+                out.push(number.to_string());
+                out.extend(pieces(units).map(str::to_string));
+            } else {
+                out.push(part);
             }
         }
     }
     out
 }
 
-/// `1,000`, `12,345,678`: digits grouped in threes.
+fn pieces(word: &str) -> impl Iterator<Item = &str> {
+    word.split(CONNECTORS).filter(|p| !p.is_empty())
+}
+
+/// `raw` without the connectors at its ends, but for the sign and the leading
+/// point of a number: `-5`, and `.5` as `0.5`.
+fn trimmed(raw: &str) -> String {
+    let word = raw.trim_matches(CONNECTORS);
+    let lead = &raw[..raw.len() - raw.trim_start_matches(CONNECTORS).len()];
+    let sign = match lead {
+        "-" => "-",
+        "." => "0.",
+        "-." => "-0.",
+        _ => "",
+    };
+    if word.starts_with(|c: char| c.is_numeric() || NUMBER_SYMBOLS.contains(&c)) {
+        format!("{sign}{word}")
+    } else {
+        word.to_string()
+    }
+}
+
+/// `1,000`, `-12,345,678`, `$1,000`: digits grouped in threes.
 fn is_grouped_integer(word: &str) -> bool {
+    let word = word.trim_start_matches(|c: char| c == '-' || NUMBER_SYMBOLS.contains(&c));
     let mut groups = word.split(',');
     let first = groups.next().unwrap_or_default();
     let rest: Vec<&str> = groups.collect();
@@ -146,11 +313,43 @@ fn is_integer(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Anything that counts: `5`, `-1.5`, `10:30`, `5-10`, `$10`.
+fn is_number(token: &str) -> bool {
+    token.contains(char::is_numeric) && !token.contains(char::is_alphabetic)
+}
+
+/// The unit `word` is, right after a number: a listed one, or any single
+/// letter but the article "a", in the case it is written in.
+fn unit(word: &str) -> Option<String> {
+    let known = match word {
+        "s" => Some("second"),
+        "h" => Some("hour"),
+        "d" => Some("day"),
+        "w" => Some("week"),
+        _ => listed(UNIT_WORDS, word),
+    };
+    if let Some(known) = known {
+        return Some(known.to_string());
+    }
+    let letter = word != "a" && word.chars().count() == 1 && word.chars().all(char::is_alphabetic);
+    (letter || UNIT_SYMBOLS.contains(&word.to_lowercase().as_str())).then(|| word.to_string())
+}
+
+/// What `word`, singular or plural, is compared as.
+fn listed(table: &[(&'static str, &'static str)], word: &str) -> Option<&'static str> {
+    let lower = word.to_lowercase();
+    let find = |w: &str| table.iter().find(|(from, _)| *from == w).map(|(_, to)| *to);
+    find(&lower).or_else(|| find(lower.strip_suffix('s')?))
+}
+
 /// The date `words` starts with, and how many words it takes: `2026-10-29`,
 /// `2026/10/29`, `29-Oct-2026`, `2026-10`, `29 October 2026`, `29th of
 /// October`, `Oct 29, 2026`, `October 2026`, `October`. A numeric date that
 /// does not start with its year (`10/11/2026`) can be read two ways, so it is
 /// left to be compared as written.
+///
+/// "May" and "march" are always months here: taking the verb for a month only
+/// misses a match.
 fn date_at(words: &[String]) -> Option<(String, usize)> {
     let word = |n: usize| words.get(n).map_or("", String::as_str);
     if let Some(date) = date_in_one_word(word(0)) {
@@ -178,10 +377,7 @@ fn date_at(words: &[String]) -> Option<(String, usize)> {
     if let Some(y) = year(word(1)) {
         return Some((format!("{y}-{m:02}"), 2));
     }
-    // With no number beside it, "may" and "march" are verbs unless written
-    // as names.
-    let verb = matches!(word(0), "may" | "march" | "mar");
-    (!verb).then(|| (format!("--{m:02}"), 1))
+    Some((format!("--{m:02}"), 1))
 }
 
 fn date_in_one_word(word: &str) -> Option<String> {
@@ -239,22 +435,12 @@ fn month(word: &str) -> Option<u32> {
     u32::try_from(at + 1).ok()
 }
 
-fn time_unit(word: &str) -> Option<&'static str> {
-    let lower = word.to_lowercase();
-    let singular = lower.strip_suffix('s').unwrap_or(&lower);
-    TIME_UNITS.into_iter().find(|u| *u == singular)
-}
-
 /// The token one word is, or `None` for an ordinary word.
 fn word_token(word: &str) -> Option<String> {
+    if let Some(token) = listed(TOKEN_WORDS, word).or_else(|| listed(UNIT_WORDS, word)) {
+        return Some(token.to_string());
+    }
     let lower = word.to_lowercase();
-    let singular = lower.strip_suffix('s').unwrap_or(&lower);
-    if WEEKDAYS.contains(&singular) {
-        return Some(singular.to_string());
-    }
-    if let Some(n) = NUMBER_WORDS.iter().position(|n| *n == lower) {
-        return Some((n + 2).to_string());
-    }
     if !lower.contains(char::is_numeric) {
         let hex_id = lower.len() >= 8 && lower.bytes().all(|b| b.is_ascii_hexdigit());
         return hex_id.then_some(lower);
@@ -267,17 +453,16 @@ fn word_token(word: &str) -> Option<String> {
         .map(|r| r.strip_prefix('-').unwrap_or(r))
         .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
         .unwrap_or(&lower);
-    if let Some((count, unit)) = bare.split_once('-') {
-        if let (true, Some(unit)) = (is_integer(count), time_unit(unit)) {
-            return Some(format!("{count} {unit}"));
-        }
-    }
     Some(bare.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{distinguishing_tokens, same_distinguishing_tokens};
+    use super::{MAX_GOAL_BYTES, MAX_UNITS};
+
+    fn tokens(goal: &str) -> Vec<String> {
+        super::GoalTokens::of(goal).expect("within the bound").0
+    }
 
     /// Each pair is one plan worded twice.
     #[test]
@@ -300,6 +485,14 @@ mod tests {
             ("Import 10,000 rows", "Import 10000 rows"),
             ("Keep three replicas", "Keep 3 replicas"),
             ("Keep logs for 30 days", "Apply a 30-day log retention"),
+            ("Set up a three-node cluster", "Cluster of 3 nodes, set up"),
+            ("Write the two-week plan", "Write the plan for 2 weeks"),
+            ("Raise the limit to .5", "Raise the limit to 0.5"),
+            ("Shift by -5", "Shift by \u{2212}5"),
+            ("Free 5 GB/s", "Free 5GB/s"),
+            ("Run at 3 pm", "Run at 3 p.m."),
+            ("Cut cost by 10%", "Cut cost by 10 percent"),
+            ("The daily sweep", "Sweep every day"),
             ("Compact shards 4 and 9", "Compact shards 9, 4"),
             // Versions and ids.
             ("Deploy v1.4.2", "Deploy version 1.4.2."),
@@ -308,10 +501,10 @@ mod tests {
             ("Close item 3FA9C1D2", "Close item 3fa9c1d2"),
         ] {
             assert!(
-                same_distinguishing_tokens(a, b) && same_distinguishing_tokens(b, a),
+                tokens(a) == tokens(b),
                 "{a:?} {:?} / {b:?} {:?}",
-                distinguishing_tokens(a),
-                distinguishing_tokens(b)
+                tokens(a),
+                tokens(b)
             );
         }
     }
@@ -344,17 +537,77 @@ mod tests {
             ("Close item deadbeef", "Close item cafebabe"),
             ("Plan for Q3", "Plan for H3"),
             ("Build ABC-12", "Build XYZ-12"),
+            // The review's pairs: parts of a hyphenated or slashed word,
+            ("Run a three-node cluster", "Run a five-node cluster"),
+            ("Write the two-week plan", "Write the six-week plan"),
+            (
+                "Send the mid-October report",
+                "Send the mid-November report",
+            ),
+            (
+                "Close the October/November books",
+                "Close the January/February books",
+            ),
+            (
+                "Cover the Monday-Tuesday shift",
+                "Cover the Thursday-Friday shift",
+            ),
+            // units and symbols,
+            ("Run the backup at 3 am", "Run the backup at 3 pm"),
+            ("Run the backup at 3am", "Run the backup at 3 pm"),
+            ("Wait 1.5 hours", "Wait 1.5 days"),
+            ("Wait 30 ms", "Wait 30 s"),
+            ("Allow 5 GB per user", "Allow 5 TB per user"),
+            ("Allow 5 Mb per user", "Allow 5 MB per user"),
+            ("Allow 5 GB/s", "Allow 5 GB/min"),
+            ("Heat it to 90 C", "Heat it to 90 F"),
+            ("Cut cost by 10%", "Cut cost by $10"),
+            ("Cut cost by 10%", "Cut cost by 10"),
+            ("Move 5 to 10 days out", "Move 5 to 10 weeks out"),
+            ("Take 5-10 days", "Take 5-10 weeks"),
+            // points and signs,
+            ("Set the limit to .5", "Set the limit to 5"),
+            ("Shift by \u{2212}5", "Shift by 5"),
+            ("Book -$5", "Book $5"),
+            // and numbers and dates as words.
+            ("Seat fifteen guests", "Seat twenty guests"),
+            ("Seat a hundred guests", "Seat a thousand guests"),
+            ("Keep one replica", "Keep two replicas"),
+            ("Finish within an hour", "Finish within a day"),
+            ("Plan the first quarter", "Plan the third quarter"),
+            ("Report for tue", "Report for thu"),
+            ("report for may", "report for march"),
+            ("Release 1.4.2 beta", "Release 1.4.2 rc"),
+            (
+                "Move 3 thousand and 5 million",
+                "Move 5 thousand and 3 million",
+            ),
             // One side only.
             ("Publish the notes", "Publish the notes for 1.4.2"),
             ("Report for October 2026", "Report for 29 October 2026"),
             ("Report for 29 October", "Report for 29 October 2026"),
         ] {
             assert!(
-                !same_distinguishing_tokens(a, b) && !same_distinguishing_tokens(b, a),
+                tokens(a) != tokens(b),
                 "{a:?} {:?} / {b:?} {:?}",
-                distinguishing_tokens(a),
-                distinguishing_tokens(b)
+                tokens(a),
+                tokens(b)
             );
+        }
+    }
+
+    /// What the rule is documented not to see. A pair that starts to differ
+    /// belongs in the list above, and out of the documentation.
+    #[test]
+    fn the_documented_limits_hold() {
+        for (a, b) in [
+            ("Migrate from 15 to 16", "Migrate from 16 to 15"),
+            ("Add 3 nodes and 5 disks", "Add 5 nodes and 3 disks"),
+            ("Fix PR 12", "Fix issue 12"),
+            ("Keep over >5 copies", "Keep under <5 copies"),
+            ("Run track A", "Run track B"),
+        ] {
+            assert_eq!(tokens(a), tokens(b), "{a:?} / {b:?}");
         }
     }
 
@@ -362,17 +615,35 @@ mod tests {
     #[test]
     fn ordinary_words_carry_no_token() {
         for goal in [
-            "Retry jobs that may fail and march on",
-            "Step-by-step setup and/or repair, e.g. of one cache",
+            "Retry jobs that might fail and carry on",
+            "Step-by-step setup and/or repair, e.g. of a cache",
+            "I am in $HOME; as is the team",
             "The facade faded; add a decade",
             "",
             " - , . / ",
         ] {
-            assert_eq!(
-                distinguishing_tokens(goal),
-                Vec::<String>::new(),
-                "{goal:?}"
-            );
+            assert!(tokens(goal).is_empty(), "{goal:?} {:?}", tokens(goal));
         }
+    }
+
+    /// A long run of units is cut into short tokens, and none of it is lost.
+    #[test]
+    fn a_long_run_of_units_stays_in_short_tokens() {
+        let units = (MAX_GOAL_BYTES - 1) / 2;
+        let found = tokens(&format!("5{}", " C".repeat(units)));
+        assert_eq!(found.len(), units.div_ceil(MAX_UNITS));
+        let joined = |t: &String| t.matches('C').count();
+        assert!(found.iter().all(|t| joined(t) <= MAX_UNITS));
+        assert_eq!(found.iter().map(joined).sum::<usize>(), units);
+
+        let run = format!("Wait 5{}", " C".repeat(MAX_UNITS));
+        assert_ne!(tokens(&format!("{run} GB")), tokens(&format!("{run} TB")));
+    }
+
+    #[test]
+    fn a_goal_over_the_length_bound_has_no_tokens_to_compare() {
+        let at = "x".repeat(MAX_GOAL_BYTES);
+        assert!(super::GoalTokens::of(&at).is_some());
+        assert!(super::GoalTokens::of(&format!("{at}x")).is_none());
     }
 }

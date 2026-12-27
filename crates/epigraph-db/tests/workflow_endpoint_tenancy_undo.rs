@@ -18,6 +18,10 @@
 //! the function holds exactly the body it was written against. Without that,
 //! whichever re-statement applied later would silently revert the other.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 
@@ -190,6 +194,7 @@ async fn migration_219_refuses_over_a_restated_propagation_body(pool: PgPool) {
         .run(&mut *conn)
         .await
         .expect_err("219 refuses over a body it was not written against");
+    release_migration_lock(&mut conn).await;
     drop(conn);
     let text = format!("{err:?}");
     assert!(

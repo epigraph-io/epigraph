@@ -1900,6 +1900,34 @@ async fn register_system_agent_registers_the_mcp_server_agent(pool: PgPool) {
     assert_eq!(system_audit_rows(&pool).await, 1);
 }
 
+/// `--create-agent` stores the agent it makes as software (backlog 9d4673a0),
+/// not as the `human` the column defaults to.
+#[sqlx::test(migrations = "../../migrations")]
+async fn register_system_agent_creates_a_software_agent(pool: PgPool) {
+    let r = run_op(
+        &pool,
+        &[
+            "register-system-agent",
+            "--role",
+            "legacy-ingest",
+            "--create-agent",
+            "--reason",
+            "x",
+            "--apply",
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{}", r.show());
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT a.agent_type::text FROM agents a JOIN system_agents s ON s.agent_id = a.id \
+          WHERE s.role = 'legacy-ingest'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the created agent");
+    assert_eq!(kinds, ["software_agent"]);
+}
+
 /// A typo in `--role` is refused by the tool, BEFORE any connection, naming
 /// the valid roles. Kills: the client-side vocabulary check removed (the
 /// table's CHECK would then answer 23514 after connecting, also writing

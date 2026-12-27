@@ -14,12 +14,13 @@ use std::process::{Command, Output};
 use uuid::Uuid;
 use viewer_fixture as fixture;
 
-/// Run `experiment` with `path` as its whole `PATH` (where it looks for
-/// `method_search`).
-fn experiment(url: &str, path: &Path, args: &[&str]) -> Output {
+/// Run `experiment` as `agent` with `path` as its whole `PATH` (where it looks
+/// for `method_search`).
+fn experiment(url: &str, agent: Uuid, path: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_experiment"))
         .args(args)
         .env("PATH", path)
+        .env("EPIGRAPH_AGENT_ID", agent.to_string())
         .env("DATABASE_URL", url)
         .env("MAINTENANCE_DATABASE_URL", url)
         .env("CLAUDE_CODE_OAUTH_TOKEN", "")
@@ -57,11 +58,18 @@ async fn seed_experiment(pool: &PgPool, agent: Uuid, claim: Uuid, status: &str) 
 /// is a success, and one that cannot be read is a failure, not a gap.
 #[sqlx::test(migrations = "../../migrations")]
 async fn search_methods_runs_method_search(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "search-methods").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "a hypothesis with no experiment").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "search-methods").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "a hypothesis with no experiment")
+            .await;
     let url = fixture::database_url_for(&pool).await;
 
-    let out = experiment(&url, built_bins(), &["search-methods", &claim.to_string()]);
+    let out = experiment(
+        &url,
+        agent,
+        built_bins(),
+        &["search-methods", &claim.to_string()],
+    );
     assert!(out.status.success(), "no gap is success: {}", stderr(&out));
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("No evidence gaps found"),
@@ -70,13 +78,14 @@ async fn search_methods_runs_method_search(pool: PgPool) {
 
     let out = experiment(
         &url,
+        agent,
         built_bins(),
         &["search-methods", &Uuid::new_v4().to_string()],
     );
     assert!(!out.status.success(), "an unknown hypothesis is an error");
     assert!(
-        stderr(&out).contains("method_search failed") && !stderr(&out).contains("remaining gaps"),
-        "a failed run is not reported as a gap: {}",
+        stderr(&out).contains("not found") && !stderr(&out).contains("remaining gaps"),
+        "an unknown hypothesis is not reported as a gap: {}",
         stderr(&out)
     );
 }
@@ -87,6 +96,8 @@ async fn search_methods_runs_method_search(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn search_methods_tells_a_gap_from_a_failure(pool: PgPool) {
     use std::os::unix::fs::PermissionsExt;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "stub").await;
+    let claim = fixture::seed_owned_public_claim(&pool, agent, group, "a stubbed one").await;
     let url = fixture::database_url_for(&pool).await;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("stub-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("stub dir");
@@ -94,7 +105,7 @@ async fn search_methods_tells_a_gap_from_a_failure(pool: PgPool) {
         let stub = dir.join("method_search");
         std::fs::write(&stub, format!("#!/bin/sh\nexit {code}\n")).expect("write stub");
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let out = experiment(&url, &dir, &["search-methods", &Uuid::new_v4().to_string()]);
+        let out = experiment(&url, agent, &dir, &["search-methods", &claim.to_string()]);
         assert!(!out.status.success(), "exit {code} is not success");
         assert_eq!(
             stderr(&out).contains("remaining gaps"),
@@ -116,8 +127,10 @@ async fn search_methods_tells_a_gap_from_a_failure(pool: PgPool) {
 /// spelling is refused and nothing is written.
 #[sqlx::test(migrations = "../../migrations")]
 async fn analyze_refuses_a_direction_it_does_not_know(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "direction").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "a hypothesis with a direction").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "direction").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "a hypothesis with a direction")
+            .await;
     sqlx::query(
         "INSERT INTO frames (name, hypotheses) \
          VALUES ('hypothesis_assessment', ARRAY['true','false']::text[]) ON CONFLICT DO NOTHING",
@@ -139,6 +152,7 @@ async fn analyze_refuses_a_direction_it_does_not_know(pool: PgPool) {
     let analyze = |direction: &str| {
         experiment(
             &url,
+            agent,
             built_bins(),
             &[
                 "analyze",
@@ -190,10 +204,11 @@ async fn analyze_refuses_a_direction_it_does_not_know(pool: PgPool) {
 /// running are refused, and the row is left as it was.
 #[sqlx::test(migrations = "../../migrations")]
 async fn start_refuses_what_it_cannot_start(pool: PgPool) {
-    let (agent, _group) = fixture::seed_agent_with_group(&pool, "start").await;
-    let claim = fixture::seed_public_claim(&pool, agent, "a hypothesis to start on").await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "start").await;
+    let claim =
+        fixture::seed_owned_public_claim(&pool, agent, group, "a hypothesis to start on").await;
     let url = fixture::database_url_for(&pool).await;
-    let start = |id: Uuid| experiment(&url, built_bins(), &["start", &id.to_string()]);
+    let start = |id: Uuid| experiment(&url, agent, built_bins(), &["start", &id.to_string()]);
     let row = |id: Uuid| {
         let pool = pool.clone();
         async move {
@@ -241,16 +256,18 @@ async fn start_refuses_what_it_cannot_start(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn design_passes_overwrite_on_only_when_given(pool: PgPool) {
     use std::os::unix::fs::PermissionsExt;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "stub").await;
+    let claim = fixture::seed_owned_public_claim(&pool, agent, group, "a stubbed one").await;
     let url = fixture::database_url_for(&pool).await;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("stub-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("stub dir");
     let stub = dir.join("protocol_gen");
     std::fs::write(&stub, "#!/bin/sh\necho \"$@\"\n").expect("write stub");
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let id = Uuid::new_v4().to_string();
+    let id = claim.to_string();
     let design = ["design", id.as_str(), "--llm", "--output", "p.md"];
     for extra in [&[][..], &["--overwrite"][..]] {
-        let out = experiment(&url, &dir, &[&design[..], extra].concat());
+        let out = experiment(&url, agent, &dir, &[&design[..], extra].concat());
         assert!(out.status.success(), "{}", stderr(&out));
         let mut expected = vec![id.as_str(), "--output", "p.md"];
         expected.extend(extra);

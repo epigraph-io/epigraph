@@ -17,6 +17,10 @@
 //! property whatever the application exports. Each one was RED on 439: the
 //! doc comment of each test says what landed.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -918,6 +922,7 @@ async fn migrate_below(pool: &PgPool, version: i64) -> Result<(), String> {
     };
     let mut conn = pool.acquire().await.expect("acquire");
     let r = migrator.run(&mut *conn).await.map_err(|e| e.to_string());
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

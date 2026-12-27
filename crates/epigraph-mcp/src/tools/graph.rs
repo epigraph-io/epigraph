@@ -10,7 +10,8 @@ use crate::types::*;
 
 use epigraph_core::ClaimId;
 use epigraph_db::{
-    ClaimRepository, EdgeEnd, EdgeRepository, EdgeRow, IncidentEdges, PaperRepository,
+    AgentRepository, ClaimRepository, EdgeEnd, EdgeRepository, EdgeRow, IncidentEdges,
+    PaperRepository,
 };
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
@@ -29,12 +30,16 @@ pub async fn get_neighborhood(
     let direction = params.direction.as_deref().unwrap_or("both");
 
     let mut read = server.read_as(viewer, "get_neighborhood").await?;
-    // A merged paper's old id answers for the paper it was merged into
-    // (backlog 34864fb5), for a caller who may read both rows; for anyone else
-    // it stays an id with no edges, like an unknown one.
+    // The old id of a merged paper or author record answers for the one it was
+    // merged into (backlog 34864fb5), for a caller who may read both rows; for
+    // anyone else it stays an id with no edges, like an unknown one.
     let node_id = PaperRepository::resolve_merged_conn(&mut read, asked_id)
         .await
         .map_err(internal_error)?;
+    let node_id = AgentRepository::merged_into(&mut *read, node_id)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or(node_id);
 
     // The node's REAL endpoint type(s), read from the viewer-filtered edges
     // (backlog cdd8d097). The repo reads below key on `(id, type)`, and this
@@ -167,10 +172,14 @@ pub async fn traverse(
     // read it also aborted the transaction the rest of the walk runs in.
     let mut read = server.read_as(viewer, "traverse").await?;
     // As in `get_neighborhood`. Only the start node needs it: a merge moves the
-    // old paper's edges to the surviving one, so the walk meets the new id.
+    // old row's edges to the surviving one, so the walk meets the new id.
     let start_id = PaperRepository::resolve_merged_conn(&mut read, asked_id)
         .await
         .map_err(internal_error)?;
+    let start_id = AgentRepository::merged_into(&mut *read, start_id)
+        .await
+        .map_err(internal_error)?
+        .unwrap_or(start_id);
     let start_types = EdgeRepository::endpoint_types(&mut *read, viewer, start_id)
         .await
         .map_err(internal_error)?;

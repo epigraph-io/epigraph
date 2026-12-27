@@ -158,7 +158,7 @@ async fn a_merged_authors_id_answers_the_record_it_became(pool: PgPool) {
     let (_, before) = get(&state, member, &uri).await;
     assert_eq!(before["id"], merged.to_string(), "{before}");
 
-    sqlx::query("SELECT public.epigraph_merge_authors($1, $2, 'one person')")
+    sqlx::query("SELECT public.epigraph_merge_authors($1, $2, 'author_confirmed')")
         .bind(canonical)
         .bind(merged)
         .execute(&pool)
