@@ -89,7 +89,7 @@ fn create_test_router(pool: PgPool) -> Router {
 
 /// Mint a Bearer token carrying `agents:write` so it clears the `create_agent`
 /// scope gate (the generic `submit` token lacks `agents:write` → 403). The
-/// secret matches `default_jwt_config()`'s fallback so no env setup is needed.
+/// secret is the one `AppState::with_dev_jwt_fallback` installs.
 fn agents_write_bearer_token() -> String {
     use epigraph_api::oauth::JwtConfig;
     let jwt_config = JwtConfig::from_secret(b"epigraph-dev-secret-change-in-production!!");

@@ -156,7 +156,7 @@ impl std::fmt::Debug for ExchangedToken {
 ///
 /// Call this ONLY at binary boot, gated behind an opt-out env var for dev/CI.
 /// Do NOT call it inside `JwtConfig::from_secret` or any state/builder
-/// constructor — those are exercised by the test suite with the dev fallback.
+/// constructor — the test suite builds those with [`DEV_JWT_SECRET`].
 pub fn assert_production_secret(secret: &[u8]) -> Result<(), String> {
     if secret.is_empty() {
         return Err("EPIGRAPH_JWT_SECRET is empty".to_string());

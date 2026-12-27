@@ -272,7 +272,8 @@ fn tree_migration_head() -> i64 {
 }
 
 /// Returns a real signed JWT that the production bearer_auth_middleware will accept.
-/// Uses the same secret-fallback logic as `AppState::default_jwt_config`.
+/// Signs with `EPIGRAPH_JWT_SECRET`, else the dev secret: the key a state built with
+/// `AppState::with_dev_jwt_fallback` holds.
 #[allow(
     dead_code,
     reason = "shared integration-test fixture: `tests/common/mod.rs` is compiled into every `epigraph-api` integration-test binary, and each binary uses only the subset of helpers it needs, so `dead_code` fires in the others"

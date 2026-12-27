@@ -486,7 +486,8 @@ pub struct AppState {
     ///
     /// Every constructor fills it from the environment
     /// (`Self::default_jwt_config`); [`Self::with_jwt_config`] replaces it
-    /// with the one the boot gates built.
+    /// with the one the boot gates built. With no key in the environment it
+    /// signs nothing and admits no token.
     pub jwt_config: Arc<crate::oauth::JwtConfig>,
     /// The MAC key of `POST /api/v1/search/semantic`'s key cursors. Every
     /// constructor draws one at random, so a cursor walks only on this state
@@ -2463,14 +2464,15 @@ impl AppState {
     /// Default JWT config from the environment
     /// ([`epigraph_auth::JwtConfig::from_kernel_env`]): EdDSA when
     /// `EPIGRAPH_JWT_SIGNING_KEY` is set (with `EPIGRAPH_JWT_SECRET`, if set,
-    /// as the accept-only HS256 window), else HS256 from the secret or the
-    /// dev fallback. When `EPIGRAPH_ENV` is set to anything but a known
-    /// non-production name the dev fallback is refused; see
-    /// [`jwt_config_from_env_values`].
+    /// as the accept-only HS256 window), else HS256 from the secret. With
+    /// neither there is no key: no token is signed or admitted, and when
+    /// `EPIGRAPH_ENV` is set to anything but a known non-production name the
+    /// constructor panics; see [`jwt_config_from_env_values`].
     ///
     /// `bin/server.rs` does not serve with this config: it replaces it with
     /// the one the boot gates built ([`Self::with_jwt_config`]). It stands for
-    /// a library caller that installs none, and for the tests.
+    /// a library caller that installs none. A test that needs tokens asks for
+    /// the development secret with [`Self::with_dev_jwt_fallback`].
     fn default_jwt_config() -> Arc<crate::oauth::JwtConfig> {
         jwt_config_from_lookup(|name| std::env::var(name).ok())
     }
@@ -3743,13 +3745,13 @@ pub fn jwt_key_refusal(reason: &str) -> String {
 /// Fail closed on every value that is SET: anything but a known
 /// non-production name ([`crate::oauth::providers::env_is_production`]'s
 /// allowlist: `development`, `dev`, `test`, `testing`, `local`, `ci`) is
-/// production, so `prod`, `staging` or a typo of `production` refuses the
-/// dev fallback rather than signing with the published dev secret (standing
-/// decision Q4, the rule `env_is_production` documents).
+/// production, so `prod`, `staging` or a typo of `production` refuses to
+/// build a state without a real key (standing decision Q4, the rule
+/// `env_is_production` documents).
 ///
 /// The one difference from `env_is_production`: an UNSET, empty or
-/// whitespace-only value keeps the dev fallback, because every test and
-/// builder constructor runs with `EPIGRAPH_ENV` unset and relies on it. The
+/// whitespace-only value is not refused, because every test and builder
+/// constructor runs with `EPIGRAPH_ENV` unset. Such a state holds no key. The
 /// server binary does not depend on this predicate; `bin/server.rs::main`
 /// runs [`epigraph_auth::check_kernel_jwt_keys`] in every environment before
 /// any state is built.
@@ -3784,11 +3786,13 @@ fn jwt_config_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Arc<crate:
 /// (see [`jwt_env_is_production`]) the keys must pass
 /// [`epigraph_auth::check_kernel_jwt_keys`] (the binary's boot gate), so an
 /// embedder that builds `AppState` in production with no key, or with only
-/// the dev secret, gets a panic rather than a config that signs with the
-/// published dev secret. `allow_insecure`
-/// (`EPIGRAPH_ALLOW_INSECURE_SECRET`) opts out exactly as it does for the
-/// binary. With `EPIGRAPH_ENV` unset, empty or non-production the dev
-/// fallback stands.
+/// the dev secret, gets a panic at startup. `allow_insecure`
+/// (`EPIGRAPH_ALLOW_INSECURE_SECRET`) skips that check.
+///
+/// Where the check does not apply and neither variable holds a key, the
+/// config is [`epigraph_auth::JwtConfig::without_keys`]: the published dev
+/// secret is never a default. A caller that wants it asks with
+/// [`AppState::with_dev_jwt_fallback`].
 ///
 /// # Panics
 /// With [`jwt_key_refusal`]'s text when production refuses the keys, and with
@@ -3806,6 +3810,11 @@ pub fn jwt_config_from_env_values(
         {
             panic!("{}", jwt_key_refusal(&reason));
         }
+    }
+    let is_set = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    // `from_kernel_env` would sign with the dev secret here.
+    if !is_set(signing_key) && secret.is_none_or(str::is_empty) {
+        return Arc::new(crate::oauth::JwtConfig::without_keys());
     }
     let config = crate::oauth::JwtConfig::from_kernel_env(signing_key, secret)
         .unwrap_or_else(|reason| panic!("FATAL: {reason}"));
@@ -3987,17 +3996,18 @@ mod default_jwt_config_tests {
         assert_eq!(cfg.signing_algorithm(), Some(Algorithm::HS256));
     }
 
+    /// The opt-out skips the refusal; it does not bring the dev secret back.
     #[test]
-    fn production_with_the_insecure_opt_out_keeps_the_dev_fallback() {
+    fn production_with_the_insecure_opt_out_and_no_key_holds_no_key() {
         let cfg = jwt_config_from_env_values(None, None, Some("production"), true);
-        assert_eq!(cfg.signing_algorithm(), Some(Algorithm::HS256));
+        assert!(cfg.holds_no_key());
     }
 
-    /// Dev and test behaviour is unchanged: unset, empty and the known
-    /// non-production names keep the dev fallback (the whole suite runs with
-    /// `EPIGRAPH_ENV` unset, and the served tests set `test`).
+    /// Unset, empty and the known non-production names are not refused, and
+    /// the state they build holds no key: not the dev secret, which anyone
+    /// can sign with. An empty variable counts as unset.
     #[test]
-    fn non_production_keeps_the_dev_fallback() {
+    fn non_production_with_no_key_holds_no_key() {
         for env in [
             None,
             Some(""),
@@ -4009,18 +4019,26 @@ mod default_jwt_config_tests {
             Some("local"),
             Some("CI"),
         ] {
-            let cfg = jwt_config_from_env_values(None, None, env, false);
-            assert_eq!(
-                cfg.signing_algorithm(),
-                Some(Algorithm::HS256),
-                "env={env:?}"
-            );
+            for (key, secret) in [(None, None), (Some(" "), Some(""))] {
+                let cfg = jwt_config_from_env_values(key, secret, env, false);
+                assert!(cfg.holds_no_key(), "env={env:?} key={key:?}");
+            }
+        }
+    }
+
+    /// Outside production a configured secret is used as given, the dev
+    /// literal included: naming it in the environment is asking for it.
+    #[test]
+    fn non_production_with_a_secret_signs_with_it() {
+        for secret in [REAL_SECRET, dev_secret()] {
+            let cfg = jwt_config_from_env_values(None, Some(secret), None, false);
+            assert_eq!(cfg.signing_algorithm(), Some(Algorithm::HS256));
         }
     }
 
     /// Fail closed: a SET value that is not a known non-production name is
     /// production, so a deployment that spells it `prod` or `staging` does
-    /// not sign with the published dev secret.
+    /// not start without a real key.
     #[test]
     fn an_unrecognised_env_value_is_production() {
         for env in ["prod", "staging", "prd", "productoin"] {
@@ -4028,7 +4046,7 @@ mod default_jwt_config_tests {
                 jwt_config_from_env_values(None, None, Some(env), false)
             });
             let Err(payload) = outcome else {
-                panic!("EPIGRAPH_ENV={env:?} with no key must refuse the dev fallback");
+                panic!("EPIGRAPH_ENV={env:?} with no key must be refused");
             };
             let text = payload
                 .downcast_ref::<String>()
@@ -4052,7 +4070,7 @@ mod default_jwt_config_tests {
         });
         assert!(
             refused.is_err(),
-            "EPIGRAPH_ENV=production with no key must refuse the dev fallback"
+            "EPIGRAPH_ENV=production with no key must be refused"
         );
 
         let opted_out = jwt_config_from_lookup(|name| match name {
@@ -4060,7 +4078,7 @@ mod default_jwt_config_tests {
             "EPIGRAPH_ALLOW_INSECURE_SECRET" => Some("1".into()),
             _ => None,
         });
-        assert_eq!(opted_out.signing_algorithm(), Some(Algorithm::HS256));
+        assert!(opted_out.holds_no_key());
     }
 
     /// The wiring: the signing key and the secret are read by their names.

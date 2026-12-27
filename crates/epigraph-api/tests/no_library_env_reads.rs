@@ -97,8 +97,8 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     // The constructors' JWT default (backlog 70a92fc5). bin/server.rs serves
     // with `boot::check_env_gates`' config instead; this read stands for a
-    // library caller that installs none, and carries the refusal of the dev
-    // secret under a production EPIGRAPH_ENV.
+    // library caller that installs none: no key without a configured one, and
+    // a refusal under a production EPIGRAPH_ENV.
     (
         "state.rs",
         "default_jwt_config",
@@ -495,4 +495,38 @@ fn the_boot_installs_the_gates_jwt_config_and_cursor_key() {
             "boot/start.rs must call `{call}` once"
         );
     }
+}
+
+/// The development secret is public, so a library path that asked for it would
+/// admit tokens anyone can sign (backlog 70a92fc5). Outside test modules only
+/// the `build_app_for_tests*` fixtures in `lib.rs` call the opt-in.
+#[test]
+fn only_the_test_fixtures_ask_for_the_dev_secret() {
+    let root = src_root();
+    let mut files = Vec::new();
+    collect(&root, &mut files);
+    files.sort();
+    let mut callers = Vec::new();
+    for path in files {
+        let src = std::fs::read_to_string(&path).expect("read source");
+        let lines: Vec<&str> = src.lines().collect();
+        let keep = non_test_lines(&lines);
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim_start();
+            if !keep[i] || t.starts_with("//") || !t.contains(".with_dev_jwt_fallback(") {
+                continue;
+            }
+            let func = enclosing_fn(&lines[..i], indent(line)).unwrap_or("<not in a fn>");
+            let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy();
+            callers.push(format!("{rel}: {func}"));
+        }
+    }
+    assert!(
+        !callers.is_empty()
+            && callers
+                .iter()
+                .all(|c| c.starts_with("lib.rs: build_app_for_tests")),
+        "library code outside the lib.rs test fixtures installs the development secret: \
+         {callers:#?}\nInstall a real config with `with_jwt_config` instead."
+    );
 }
