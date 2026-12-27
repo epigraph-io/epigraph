@@ -883,6 +883,91 @@ async fn reset(pool: &PgPool, seeds: &[Uuid]) {
         .expect("stamps");
 }
 
+/// Makes everything recorded so far `minutes` older.
+async fn minutes_pass(pool: &PgPool, minutes: i32) {
+    for sql in [
+        "UPDATE claims SET created_at = created_at - make_interval(mins => $1), \
+            last_match_scan_at = last_match_scan_at - make_interval(mins => $1)",
+        "UPDATE match_candidates SET features = jsonb_set(features, '{failed_basis,at}', \
+            to_jsonb((features #>> '{failed_basis,at}')::timestamptz - make_interval(mins => $1))) \
+         WHERE features #>> '{failed_basis,at}' IS NOT NULL",
+    ] {
+        sqlx::query(sql)
+            .bind(minutes)
+            .execute(pool)
+            .await
+            .expect("time");
+    }
+}
+
+const HOUR: i32 = 60;
+
+/// Trouble with one claim that lasts for three quick runs parks nothing. Once its
+/// calls work again, every pair gets its verdict, those that were never asked
+/// about on their own included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_short_outage_parks_no_pair(pool: PgPool) {
+    let [claim, _] = a_claim_with_many_matches(&pool, 32).await;
+    for _ in 0..3 {
+        let seeds = due(&pool).await;
+        let (outcome, _) = sweep_without(&pool, &seeds, &[claim], true, 50).await;
+        if let Err(e) = outcome {
+            assert!(e.is::<NoUsableVerdict>(), "{e}");
+        }
+    }
+    assert_eq!(recorded(&pool, claim).await, (0, 1), "CALIBRATION");
+    assert_eq!(due(&pool).await, vec![claim]);
+    minutes_pass(&pool, HOUR + 1).await;
+    let (outcome, asked) = sweep_without(&pool, &[claim], &[], true, 50).await;
+    outcome.expect("the calls work");
+    assert_eq!(asked.concat().len(), 32, "{asked:?}");
+    assert_eq!(recorded(&pool, claim).await, (32, 1));
+    assert!(due(&pool).await.is_empty());
+}
+
+/// Pairs parked by trouble that lasted for hours are asked about again after a
+/// week, although `--recent` had finished their claim and it is older than the
+/// window. A claim scanned since is left alone, whatever the note says.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_parked_pair_is_asked_about_again_after_a_week(pool: PgPool) {
+    let [claim, _] = a_claim_with_many_matches(&pool, 32).await;
+    let mut runs = 0;
+    while !due(&pool).await.is_empty() {
+        runs += 1;
+        assert!(runs < 10);
+        let seeds = due(&pool).await;
+        let (outcome, _) = sweep_without(&pool, &seeds, &[claim], true, 50).await;
+        if let Err(e) = outcome {
+            assert!(e.is::<NoUsableVerdict>(), "{e}");
+        }
+        minutes_pass(&pool, HOUR + 1).await;
+    }
+    assert_eq!(recorded(&pool, claim).await, (0, 1), "all 32 are parked");
+
+    minutes_pass(&pool, 6 * 24 * HOUR).await;
+    assert!(due(&pool).await.is_empty());
+    minutes_pass(&pool, 24 * HOUR).await;
+    assert!(due(&pool).await.contains(&claim));
+    let by_default = select_due_seeds(&pool, 200).await.expect("select");
+    assert!(by_default.contains(&claim));
+
+    sqlx::query("UPDATE claims SET last_match_scan_at = now()")
+        .execute(&pool)
+        .await
+        .expect("scanned");
+    assert!(due(&pool).await.is_empty(), "scanned, the notes remain");
+    minutes_pass(&pool, 7 * 24 * HOUR + 1).await;
+
+    // Its matches are due as well. As seeds they would bring pairs of their own.
+    assert!(due(&pool).await.contains(&claim));
+    let (outcome, asked) = sweep_without(&pool, &[claim], &[], true, 50).await;
+    outcome.expect("the calls work");
+    assert_eq!(asked.concat().len(), 32, "{asked:?}");
+    assert_eq!(recorded(&pool, claim).await, (32, 1));
+    minutes_pass(&pool, 8 * 24 * HOUR).await;
+    assert!(due(&pool).await.is_empty(), "no note is left");
+}
+
 /// One pair whose call always fails, in a batch with others: they get their
 /// verdicts, in one run or in as many as a low cap takes. The pair is reported,
 /// gets no verdict, and its seed stays due until the pair is parked.
@@ -913,6 +998,7 @@ async fn a_pair_whose_call_fails_leaves_the_others_their_verdicts(pool: PgPool) 
     }
     assert_eq!(due(&pool).await, vec![claim]);
 
+    minutes_pass(&pool, HOUR + 1).await;
     let (outcome, asked) = sweep_without(&pool, &[claim], &[failing], true, 50).await;
     let report = outcome.expect("the model works, and stored verdicts were used");
     assert_eq!(
@@ -981,7 +1067,8 @@ async fn a_claim_along(pool: &PgPool, axis: usize, minutes_old: usize, stamped: 
 
 /// More recent claims than one run takes, all matching one claim whose calls
 /// always fail, do not keep a newer claim from its turn: the timer's own
-/// selection reaches it, and every claim is finished in the end.
+/// selection reaches it while they wait for the hour to pass, and every claim is
+/// finished in the end.
 #[sqlx::test(migrations = "../../migrations")]
 async fn claims_beside_a_failing_one_do_not_keep_the_others_waiting(pool: PgPool) {
     let failing = a_claim_along(&pool, 0, 60, true).await;
@@ -1006,13 +1093,16 @@ async fn claims_beside_a_failing_one_do_not_keep_the_others_waiting(pool: PgPool
         if good_after.is_none() && !due(&pool).await.contains(&good) {
             good_after = Some(runs);
         }
+        if good_after.is_some() {
+            minutes_pass(&pool, HOUR + 1).await;
+        }
     }
     assert!(good_after.is_some_and(|n| n <= 8), "{good_after:?}");
     assert!(due(&pool).await.is_empty(), "still due after {runs} runs");
 }
 
-/// Sweeps the due claims until none is left, at most 40 times: the number of
-/// runs, and of those that do not exit 0.
+/// Sweeps the due claims once an hour until none is left, at most 40 times: the
+/// number of runs, and of those that do not exit 0.
 async fn sweep_until_done(pool: &PgPool, failing: Uuid, cap: usize) -> (usize, usize) {
     let (mut runs, mut not_zero) = (0, 0);
     loop {
@@ -1024,6 +1114,7 @@ async fn sweep_until_done(pool: &PgPool, failing: Uuid, cap: usize) -> (usize, u
         let (outcome, _) = sweep_without(pool, &seeds, &[failing], true, cap).await;
         let fine = outcome.is_ok_and(|report| report.attention().is_empty());
         not_zero += usize::from(!fine);
+        minutes_pass(pool, HOUR + 1).await;
     }
 }
 

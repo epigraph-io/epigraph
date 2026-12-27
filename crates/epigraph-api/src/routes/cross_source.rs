@@ -60,7 +60,7 @@ pub struct PendingCandidate {
     pub features: serde_json::Value,
     /// The verifier was last asked about the pair and gave no verdict.
     pub verifier_declined: bool,
-    /// The last call to the verifier about the pair failed.
+    /// The last call to the verifier about the pair or one of its claims failed.
     pub verifier_failed: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
@@ -220,7 +220,7 @@ pub struct PendingCandidateOut {
     pub score: f32,
     /// The verifier was last asked about the pair and gave no verdict.
     pub verifier_declined: bool,
-    /// The last call to the verifier about the pair failed.
+    /// The last call to the verifier about the pair or one of its claims failed.
     pub verifier_failed: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
@@ -360,7 +360,8 @@ pub struct DecideCandidateRequest {
 /// `decide_match_candidate` answers in its `data.code`. A promote of a
 /// candidate that the verifier declined when it was last asked is a 422
 /// `VerifierDeclined`, `details` `{"code": "VERIFIER_DECLINED"}`, and of one
-/// whose last call to it failed a 422 `VerifierFailed`, code `VERIFIER_FAILED`.
+/// where the last call to it, about the pair or one of its claims, failed a 422
+/// `VerifierFailed`, code `VERIFIER_FAILED`.
 #[cfg(feature = "db")]
 fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<(), ApiError> {
     match outcome {
@@ -413,7 +414,7 @@ fn refuse_if_lost_race(id: Uuid, outcome: epigraph_db::DecideOutcome) -> Result<
             "VerifierFailed",
             format!(
                 "cannot promote candidate {id}: the last call to the verifier about this pair \
-                 failed, so how the claims relate is not known; nothing was written. Reject it, \
+                 or one of its claims failed, so how the claims relate is not known; nothing was written. Reject it, \
                  or promote it once it has a new verdict."
             ),
             serde_json::json!({

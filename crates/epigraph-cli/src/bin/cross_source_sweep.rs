@@ -81,7 +81,10 @@ struct Args {
     /// scanned (`last_match_scan_at IS NULL`), were created within `--window`,
     /// have an embedding, carry no status label (`status` or `telemetry`) and
     /// pass the matcher's eligibility gate (`[matcher.eligibility]`), oldest
-    /// first. Same matcher, verifier, policy and stamping as the default sweep.
+    /// first. After them, claims of any age with a pair whose verifier call
+    /// failed, when that pair may be asked about again and the claim was not
+    /// scanned for 7 days. Same matcher, verifier, policy and stamping as the
+    /// default sweep.
     #[arg(long)]
     recent: bool,
 
@@ -343,10 +346,12 @@ async fn main() -> anyhow::Result<ExitCode> {
             // earlier run settled that way, which were not asked about.
             "unanswered":      report.unanswered_pairs.len(),
             "failed_pairs":    report.failed_pairs,
-            // Of the failed ones, those this run was the last to ask about, and
-            // the pairs earlier runs parked. They are not compared.
+            // Of the failed ones, those now parked for a week, and the pairs
+            // earlier runs parked. They are not compared. Then the pairs not
+            // asked about because their call failed within the last hour.
             "parked_pairs":    report.parked_pairs,
             "parked_before":   report.parked_before,
+            "waiting":         report.waiting_pairs.len(),
             "given_up":        report.given_up_pairs.len(),
             "declined_before": report.declined_before,
             // Verdicts the model gave in this run, stored ones not included.

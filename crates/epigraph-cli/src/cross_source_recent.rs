@@ -26,6 +26,20 @@
 //! stamps them. A claim that ages out of the window unscanned still has a NULL
 //! stamp, so the default sweep (NULL or older than 7 days) picks it up.
 //!
+//! # Pairs whose call failed
+//!
+//! A claim older than the window is taken again when a pair of it may be asked
+//! about again after a failed call (`MatchCandidateRepo::note_failed`: an hour
+//! later, or a week later once the pair is parked) and it has not been scanned for
+//! 7 days, which is when the default sweep may take it too. Only the timer of
+//! this mode is shipped, and the default sweep takes the newest claims first, so
+//! neither the stamp nor the window may be the end of a parked pair. The scan
+//! stamps the claim, so one whose pair no longer comes up is taken once a week and
+//! not by every run.
+//!
+//! Claims with a failed pair come after all others: they stay due for hours, and
+//! more of them than the cap would leave no place for a new claim.
+//!
 //! The last two criteria keep the cap for claims the matcher can score. A
 //! claim the eligibility gate drops would only cost stance-probe embedding
 //! calls before every pair it yields is discarded, and then be stamped. A
@@ -46,6 +60,7 @@ use std::time::Duration;
 use epigraph_core::labels::STATUS_CLAIM_LABELS;
 use epigraph_db::repos::corpus_stats::CROSS_SOURCE_SEED_RULE;
 use epigraph_db::repos::match_candidate::STRUCTURAL_LEVELS;
+use epigraph_db::MatchCandidateRepo;
 use epigraph_embeddings::EmbeddingService;
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
 use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs, RunReport};
@@ -105,7 +120,9 @@ pub fn parse_window(s: &str) -> Result<Duration, String> {
 
 /// The `--recent` seed selection: current, never-scanned, embedded,
 /// non-status claims created within `window` that pass the matcher's
-/// `eligibility` gate, oldest first, at most `cap`.
+/// `eligibility` gate, oldest first, at most `cap`. After them come the claims
+/// with a pair whose call failed, those of any age included that are to be
+/// scanned again for it (module docs).
 ///
 /// `eligibility` must be the `MatcherConfig` the run uses, so the drain and
 /// the matcher agree on what is matchable.
@@ -124,18 +141,34 @@ pub async fn select_recent_seeds(
     // the labels AND any `properties->>'event'` claim. Mirror that exactly.
     let matcher_gate = !eligibility.exclude_labels.is_empty();
     excluded.extend(eligibility.exclude_labels.iter().cloned());
+    let with_failures = MatchCandidateRepo::new(pool.clone())
+        .claims_with_failures()
+        .await?;
+    let ask_again: Vec<Uuid> = with_failures
+        .iter()
+        .filter_map(|&(id, again)| again.then_some(id))
+        .collect();
+    let with_failures: Vec<Uuid> = with_failures.into_iter().map(|(id, _)| id).collect();
     // `labels` is `text[] NOT NULL DEFAULT '{}'` (migration 001), so `&&`
     // never yields NULL here and an unlabelled claim is kept.
     sqlx::query_scalar(
         "SELECT id FROM claims
-         WHERE is_current
-           AND last_match_scan_at IS NULL
-           AND created_at > now() - make_interval(secs => $1)
+         WHERE id IN (
+               SELECT id FROM claims
+               WHERE is_current
+                 AND last_match_scan_at IS NULL
+                 AND created_at > now() - make_interval(secs => $1)
+               UNION
+               SELECT id FROM claims
+               WHERE id = ANY($6)
+                 AND (last_match_scan_at IS NULL
+                      OR last_match_scan_at < now() - INTERVAL '7 days'))
+           AND is_current
            AND embedding IS NOT NULL
            AND NOT (labels && $2::text[])
            AND (NOT $4 OR (properties->>'event') IS NULL)
            AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($5::text[]))
-         ORDER BY created_at ASC, id ASC
+         ORDER BY id = ANY($7), NOT (id = ANY($6)), created_at ASC, id ASC
          LIMIT $3",
     )
     .bind(window.as_secs_f64())
@@ -143,6 +176,8 @@ pub async fn select_recent_seeds(
     .bind(cap)
     .bind(matcher_gate)
     .bind(&STRUCTURAL_LEVELS[..])
+    .bind(&ask_again)
+    .bind(&with_failures)
     .fetch_all(pool)
     .await
 }
@@ -210,11 +245,12 @@ pub struct SweepInputs {
 /// next sweep moves forward. An error returns before the stamp, so a run that
 /// failed, or in which the model gave no usable verdict at all
 /// (`NoUsableVerdict`), leaves every seed due. A stamp drops a claim from
-/// `--recent` for good and from the default sweep for 7 days, so these seeds of
-/// a run that succeeds stay due as well:
+/// `--recent` for good, unless a parked pair of it is to be asked about again,
+/// and from the default sweep for 7 days, so these seeds of a run that succeeds
+/// stay due as well:
 ///
-/// - a seed of a pair whose model call failed or that the run did not reach,
-///   until the pair is parked;
+/// - a seed of a pair whose model call failed, in this run or in the last hour,
+///   or that the run did not reach, until the pair is parked;
 /// - a seed with a pair the model declined in this run
 ///   (`RunReport::given_up_pairs`) and no verdict on any other pair. The next
 ///   run does not ask about that pair again and finishes the seed;
@@ -252,7 +288,12 @@ pub async fn sweep_seeds(
         .copied()
         .collect();
     let mut unfinished: HashSet<Uuid> = HashSet::new();
-    for &(a, b) in report.unanswered_pairs.iter().chain(&report.unasked_pairs) {
+    for &(a, b) in report
+        .unanswered_pairs
+        .iter()
+        .chain(&report.unasked_pairs)
+        .chain(&report.waiting_pairs)
+    {
         let settled = done_with.contains(&(a, b));
         unfinished.extend(
             [a, b]

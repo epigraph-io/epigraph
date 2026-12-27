@@ -673,18 +673,35 @@ A call that fails (an HTTP error, or a rate limit on both tries) says nothing
 about its pairs. If the control question is answered, the batch is asked
 about again in parts, after the other batches, until the failing pair stands
 alone. The others get their verdicts, and that pair is listed in `failed_pairs`.
-Its seed stays due and is asked about by the next run. Three failed calls in a row
+Its seed stays due (when the pair is asked about again is said below). Three failed calls in a row
 lead to the control question again, and a run on a model that no longer answers it
 stops there. A claim whose calls all fail is found by the same question as a
 declined one (below), and its other pairs fail with it.
 
 A failure is counted on the pair's `match_candidates` row when the model is known
 to have worked after it. If no verdict followed, the control question is asked once
-more at the end of the run, and when it is not answered nothing is counted. The
-third counted run **parks** the pair (`parked_pairs`): it is not asked about again
-(`parked_before`). A seed is finished at once when another of its pairs has a
-verdict, otherwise by the next run. The pair has no verdict and counts as compared
-nowhere.
+more at the end of the run, and when it is not answered nothing is counted. After a
+counted failure the pair rests for an hour, however often the sweep runs
+(`waiting`), so trouble of a few minutes counts once. The third counted failure
+**parks** the pair (`parked_pairs`): it rests for seven days (`parked_before`). A
+seed is finished at once when another of its pairs has a verdict, otherwise by the
+next run. The pair has no verdict and counts as compared nowhere.
+
+A parked pair comes back in one of two ways, and in both only when a sweep takes one
+of its claims again:
+
+- **After seven days** it is asked about once more. A verdict ends the matter; one
+  more failure parks it for another seven days. `--recent` takes a claim of such a
+  pair again, however old the claim is, once it has not been scanned for seven days.
+  So does the default sweep, newest claims first.
+- **When either claim's text, the model or the prompt changes**, the old failures no
+  longer count and it is asked about like a new pair. That change alone makes no
+  sweep take the claim: `--recent` takes it only after the seven days above, the
+  default sweep when the claim was not scanned for seven days.
+
+There is no command that brings a parked pair back sooner. In `--recent`, claims with
+a failed pair come after all others, so they take only the places that new claims
+leave under `--limit`.
 
 A run that ended normally exits 3 instead of 0 when somebody should look at it. It
 stamped the seeds it finished, and `attention` in its report and a line on stderr
@@ -697,9 +714,8 @@ say why:
 | `pairs_parked` | Pairs were parked in this run. |
 
 One pair whose call always fails makes at most three runs exit nonzero (1 or 3),
-the ones that count it, and none after that until a text, the model or the prompt
-changes. With an alert command that holds a unit's repeats back for six hours
-(step 2 above), a timer that runs every few minutes sends one message. Each new claim that matches a claim
+the ones that count it, at least an hour apart, and after that one a week. With an alert command that holds a unit's repeats back for six hours
+(step 2 above), a timer that runs every few minutes sends one message for the three. Each new claim that matches a claim
 whose calls always fail is a new pair and starts its own count. This holds for a
 cap of 20 model calls and up; under a lower one a run may end before the failing
 pair stands alone. Give a scheduled run at least 20, and more where several such
@@ -708,9 +724,11 @@ claims can be due at once.
 A noted pair is `pending`, never rejected. It shows in the review queue with
 `verifier_declined: true`, and cannot be promoted until it has a new verdict (422,
 `VERIFIER_DECLINED`): one from before the note does not count. It can be rejected.
-A pair whose last call failed, parked or not, shows `verifier_failed: true` and is
-refused the same way (`VERIFIER_FAILED`).
-It is asked about again when either claim's text, the model or the prompt changes.
+A pair shows `verifier_failed: true`, parked or not, when the last call about it or
+about one of its claims failed, and is refused the same way (`VERIFIER_FAILED`).
+A declined pair is asked about again when either claim's text, the model or the prompt
+changes and a sweep takes one of its claims again: the default sweep does, seven days
+after the last scan, and `--recent` does not.
 
 After three declined pairs of a claim that has no verdict in the run, the model is
 asked about that claim beside a fixed text, a second time if the reply cannot be
