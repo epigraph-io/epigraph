@@ -8,7 +8,7 @@
 
 mod viewer_fixture;
 
-use epigraph_db::ClaimRepository;
+use epigraph_db::{ClaimRepository, GraphViewRepository};
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -129,5 +129,25 @@ async fn semantic_neighbors_skip_a_retired_edge(pool: PgPool) {
         .expect("semantic_graph_neighbors");
         let got: BTreeSet<Uuid> = rows.iter().map(|r| r.neighbor_id).collect();
         assert_eq!(got, star.in_force(), "outgoing={outgoing}");
+    }
+}
+
+/// The walk behind `POST /api/v1/graph/compose` does not cross a retired edge,
+/// so a claim reachable only through one is outside the neighbourhood.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neighborhood_walk_does_not_cross_a_retired_edge(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for outgoing in [true, false] {
+        let star = Star::seed(&pool, "contradicts", outgoing).await;
+        let ids = GraphViewRepository::claim_neighborhood_ids(&pool, &viewer, star.centre, 2)
+            .await
+            .expect("claim_neighborhood_ids");
+        let mut want = star.in_force();
+        want.insert(star.centre);
+        assert_eq!(
+            ids.into_iter().collect::<BTreeSet<_>>(),
+            want,
+            "outgoing={outgoing}"
+        );
     }
 }

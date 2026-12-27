@@ -1905,7 +1905,8 @@ impl GraphViewRepository {
     /// viewer, so the counts and the boundary inconsistency it fed were
     /// computed over other groups' claims and edges. Each hop now:
     ///
-    /// * crosses only an edge the viewer can read (`{EDGE_VISIBILITY:e}`);
+    /// * crosses only an edge that is in force and that the viewer can read
+    ///   (`{EDGE_VISIBILITY:e}`);
     /// * steps only ONTO a claim the viewer can read (`{VISIBILITY:t}`), which
     ///   the edge predicate alone does not give: an edge's own tenancy columns
     ///   can be public while an endpoint is not;
@@ -1940,6 +1941,7 @@ impl GraphViewRepository {
                     AND e.relationship IN ('supports', 'refutes', 'contradicts', \
                                            'corroborates', 'elaborates', 'specializes', \
                                            'generalizes') \
+                    AND (e.valid_to IS NULL OR e.valid_to > now()) \
                     /* {EDGE_VISIBILITY:e} */ \
                     AND EXISTS (SELECT 1 FROM claims f \
                                  WHERE f.id = n.node_id /* {VISIBILITY:f} */) \
