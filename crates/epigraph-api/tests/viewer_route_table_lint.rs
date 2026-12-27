@@ -129,10 +129,9 @@ use std::path::{Path, PathBuf};
 ///
 /// Read "4 → 0" as **all four COUNTED statements**, which is the only thing
 /// this lint measures. `measure_inline_claim_content_reads` matches the
-/// `tier_a` *claim-content* column set and nothing else, so inline reads survive
-/// in `edges.rs::claim_provenance` that it has never counted and still does not:
-/// two `SELECT target_id FROM edges …` projections, which are edge columns and
-/// no content.
+/// `tier_a` *claim-content* column set and nothing else. The edge reads of
+/// `claim_provenance` and `get_evidence`, which it never counted, are in
+/// `EvidenceRepository` too (`cited_evidence_ids`, `linked_claim_id`).
 ///
 /// **A fourth statement in the same file, enumerated so this paragraph does not
 /// under-count its own subject.** `edges.rs::propagate_to_dependents` runs
@@ -653,7 +652,8 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     // and `PUT /api/v1/evidence/:id/embedding` (`generate_claim_embedding`,
     // `generate_evidence_embedding`) were deleted.
     ("reasoning.rs", 2),
-    ("revoke_signature.rs", 1),
+    // 1 -> 0, key removed (backlog 02962931): the signature clear is migration
+    // 498's `epigraph_revoke_claim_signature`, called on the caller's stamp.
     // The `sqlx::query!` macro write is not counted — see the note above.
     // 4 -> 2 (backlog 1e2315a9): `submit_packet`'s post-commit claim and
     // figure-evidence `UPDATE ... SET embedding` moved onto a transaction
@@ -711,18 +711,6 @@ const ROUTE_LAYER_CLAIM_WRITE_CLASSES: &[(&str, &str, usize, &str)] = &[
         DOCUMENTED_EXCEPTION,
     ),
     ("reasoning.rs", "cleanup", 1, TEST_CODE),
-    // Clearing a claim's signature is an operator scope act
-    // (`claims:revoke-signature`), audited in `claim_signature_revocations`,
-    // and deliberately not a claim-control act: the revoker is not asked to
-    // write the owning group. It runs on an unstamped transaction on the
-    // application pool, so row security, not the route, decides which rows it
-    // reaches (unverified on the application role; see the module doc).
-    (
-        "revoke_signature.rs",
-        "revoke_claim_signature",
-        1,
-        DOCUMENTED_EXCEPTION,
-    ),
     // `properties` and `labels` on the claim this packet created
     // (`if was_created`). The uncounted `sqlx::query!` macro write in the same
     // function (`UPDATE claims SET trace_id`, see the note on

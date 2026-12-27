@@ -21,6 +21,9 @@
 //!   from a `(source_id uuid, target_id uuid)` table — used by `bridge_component`
 //!   and `bridge_sweep` to avoid the O(N²) global join.
 //!
+//! In both modes a candidate is a pair of public, current claims; a pair of
+//! the table with any other end is not evaluated.
+//!
 //! # Feature gate
 //!
 //! Requires the `genai` feature (implies `db`). Will not compile without it.
@@ -28,7 +31,7 @@
 //! unless `--provider mock`. Prefers OAuth when both are set.
 
 use epigraph_cli::rerank::{
-    rerank_candidates_table, rerank_global_join, RerankConfig, RerankSummary,
+    rerank_candidates_table, rerank_global_join, ClaimScope, RerankConfig, RerankSummary,
 };
 
 // =============================================================================
@@ -37,6 +40,8 @@ use epigraph_cli::rerank::{
 
 const USAGE: &str = r#"
 rerank_bridges — LLM re-ranker for semantic similarity validation
+
+Candidates are pairs of public, current claims, whichever way they are chosen.
 
 USAGE:
   rerank_bridges [OPTIONS]
@@ -54,6 +59,12 @@ OPTIONS:
   --model <NAME>             Model override [default: ENRICHMENT_MODEL or claude-sonnet-5-6]
   -n, --dry-run              Evaluate and report, don't create edges
   -h, --help                 Show this message
+
+EXIT STATUS:
+  1 when the run failed, or, after the summary, when a batch was lost or an
+  accepted edge could not be written. A batch is lost when its model call failed,
+  its answer held no usable verdict, or an entry in it names no pair of the batch.
+  One pair left out of a usable answer is counted under Errors and exits 0.
 
 ENVIRONMENT:
   DATABASE_URL               PostgreSQL connection string (required)
@@ -216,6 +227,7 @@ impl Args {
             provider: self.provider.clone(),
             model: self.model.clone(),
             dry_run: self.dry_run,
+            scope: ClaimScope::PublicCurrent,
             limit: self.limit,
             verbose: true,
         }
@@ -308,6 +320,11 @@ async fn main() {
     };
 
     print_summary(&summary, args.dry_run);
+
+    if !summary.is_complete() {
+        eprintln!("ERROR: the run is incomplete: a batch or an edge was lost (see above)");
+        std::process::exit(1);
+    }
 }
 
 // =============================================================================
@@ -315,6 +332,12 @@ async fn main() {
 // =============================================================================
 
 fn print_summary(summary: &RerankSummary, dry_run: bool) {
+    if summary.out_of_scope > 0 {
+        println!(
+            "Pairs left out, no longer public and current: {}",
+            summary.out_of_scope
+        );
+    }
     if summary.candidates_evaluated == 0 {
         println!("No candidate pairs found above threshold. Nothing to do.");
         return;
@@ -328,6 +351,18 @@ fn print_summary(summary: &RerankSummary, dry_run: bool) {
         println!("Dry run — no edges created");
     } else {
         println!("Edges created:        {}", summary.edges_created);
+    }
+    if summary.edge_failures > 0 {
+        println!("Edges failed:         {}", summary.edge_failures);
+    }
+    if summary.edges_withheld > 0 {
+        println!(
+            "Edges not written, a claim no longer public and current: {}",
+            summary.edges_withheld
+        );
+    }
+    if summary.batches_lost > 0 {
+        println!("Batches lost:         {}", summary.batches_lost);
     }
     if summary.errors > 0 {
         println!("Errors:               {}", summary.errors);

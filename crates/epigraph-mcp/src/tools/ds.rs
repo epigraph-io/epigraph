@@ -2,7 +2,7 @@
 
 use rmcp::model::*;
 
-use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
+use crate::errors::{from_service, internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
 
@@ -547,6 +547,21 @@ pub async fn submit_ds_evidence(
              POST /api/v1/claims/:id/assess; choose another perspective",
         ));
     }
+    // One writer of this claim's belief at a time, from before the first read
+    // to the commit (backlog a9fb90d0).
+    MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, claim_id)
+        .await
+        .map_err(internal_error)?;
+    // The claim as this caller reads it NOW: the lock may have waited for an
+    // act that narrowed its audience.
+    epigraph_db::ClaimRepository::get_by_id(
+        &mut *tx,
+        viewer,
+        epigraph_core::ClaimId::from_uuid(claim_id),
+    )
+    .await
+    .map_err(internal_error)?
+    .ok_or_else(|| invalid_params(format!("claim {claim_id} not found")))?;
     // The claim's index on the frame BEFORE this call assigns it: the index a
     // BBA this call replaces was counted with on the Beta track, and so the
     // one its increment is withdrawn at (backlog 862d8404).
@@ -595,6 +610,16 @@ pub async fn submit_ds_evidence(
             BbaWriteOutcome::Replaced,
             epigraph_engine::ds_divergence::replaced_increments(row, &frame, prior_index),
         ),
+    };
+    // The BBA about to be overwritten, if this caller may read it: taken now,
+    // because the upsert below reuses its row (backlog 5d0f3d49).
+    let replaced_bba = match prior_for(&rows, Some(agent_id), perspective_id) {
+        Some(prior) if write_outcome == BbaWriteOutcome::Replaced => {
+            epigraph_service::claim_bbas::replaced_bba(&mut tx, viewer, auth, prior)
+                .await
+                .map_err(internal_error)?
+        }
+        _ => None,
     };
     match write_outcome {
         BbaWriteOutcome::Unchanged => warnings.push(
@@ -900,6 +925,7 @@ pub async fn submit_ds_evidence(
         method_used: method_name,
         write_outcome: write_outcome.as_str().to_string(),
         deduplicated: write_outcome.deduplicated(),
+        replaced_bba,
         warnings,
         unknown_keys,
         unknown_locality_tag,
@@ -1314,6 +1340,24 @@ fn compare_rules_error(e: epigraph_engine::rule_comparison::CompareRulesError) -
         }
         CompareRulesError::Internal(inner) => internal_error(inner),
     }
+}
+
+/// MCP `list_claim_bbas`: the claim's stored BBAs on one frame, from
+/// [`epigraph_service::claim_bbas::list_claim_bbas_on`] (its REST twin,
+/// `GET /api/v1/claims/:id/bbas`, calls the same function).
+pub async fn list_claim_bbas(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: ListClaimBbasParams,
+) -> Result<CallToolResult, McpError> {
+    let mut read = server.read_as(viewer, "list_claim_bbas").await?;
+    let page = epigraph_service::claim_bbas::list_claim_bbas_on(&mut read, viewer, &params)
+        .await
+        .map_err(from_service)?;
+    read.commit().await.map_err(internal_error)?;
+    let page =
+        page.ok_or_else(|| invalid_params(format!("claim {} not found", params.claim_id)))?;
+    success_json(&page)
 }
 
 pub async fn scoped_belief(

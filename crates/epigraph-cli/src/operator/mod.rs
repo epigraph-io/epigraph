@@ -147,6 +147,8 @@
 //!   class, HAND rows left for a person), batched, with a manifest and an
 //!   audit row (`operator.retirements_typed`); `reverse-retirement-types`
 //!   clears exactly what a manifest's run wrote.
+//! * `retirement-drift`: a read-only check that each typed record agrees with
+//!   the pointers and edges its act wrote (see [`retirement_drift`]).
 //!
 //! And a frame's belief tier (backlog 8773a687; see [`frame_belief_profile`]):
 //!
@@ -226,6 +228,8 @@
 //!   table owner with `--apply`, delete and audit) the cluster centroids of
 //!   clusters whose members are all sealed, left by a seal before the seal
 //!   cleared them.
+//! * `privatization clear-sealed-map-rows --reason TEXT` — the same for the
+//!   stored labels of sealed claims' clusters and their graph membership rows.
 //!
 //! And an edge repair (backlog 9f9c96a2; see [`reciprocal_edges`]):
 //!
@@ -236,6 +240,13 @@
 //!   the pair's factor is re-keyed to the kept edge ([`factor_rekey`]);
 //!   `reverse-reciprocal-edges` puts exactly those edges and keys back.
 //!
+//! And its twin for one direction (backlog 54ae8f50; see [`repeated_edges`]):
+//!
+//! * `retire-repeated-edges --relationship <name>...` — keep one in-force edge
+//!   of each fact and retire the rows that repeat it, from a reviewed list; a
+//!   row that says anything more is listed and left; `reverse-repeated-edges`
+//!   puts exactly those edges back.
+//!
 //! And a paper repair (backlog 4ef74e83; see [`split_paper`]):
 //!
 //! * `split-paper --paper <id>` — split a placeholder-keyed paper that merged
@@ -243,6 +254,17 @@
 //!   subtrees grouped by a reviewed works file the dry run proposes from
 //!   ingest provenance), re-pointing each work's `asserts` edges and ingest
 //!   records with their markers kept; `reverse-split-paper` undoes it.
+//!
+//! And the belief factors older document ingests left out (see
+//! [`document_factors`]):
+//!
+//! * `wire-document-factors --out <file>`: every claim-to-claim belief edge of
+//!   an ingested paper that has no factor, what storing it would do to each
+//!   claim's belief, and the edges left alone with the reason; read-only.
+//!   `--apply` with the dry run's two counts stores them in the ingest's own
+//!   order, signed by each document's ingesting agent
+//!   ([`document_factors_apply`]); `reverse-document-factors` retracts what a
+//!   manifest's run stored.
 //!
 //! And report-only data-quality screens (backlog a784836c; see
 //! [`hallucination_screen`]):
@@ -330,6 +352,7 @@ pub mod arm;
 pub mod author_orcid_report;
 pub mod authority_scope;
 pub mod backfill_markers;
+pub mod backfill_snapshot_groups;
 pub mod bind;
 pub mod binding_client;
 pub mod clear_belief_cache;
@@ -341,6 +364,8 @@ pub mod dcr_sweep;
 mod declared;
 pub mod default_group;
 pub mod delete_frames;
+pub mod document_factors;
+pub mod document_factors_apply;
 pub mod elevation;
 pub mod evidence_edges;
 pub mod evidence_strip;
@@ -366,11 +391,14 @@ pub mod reciprocal_edges;
 pub mod regroup;
 pub mod reown;
 pub mod reown_linked;
+pub mod reown_oauth_clients;
 pub mod reown_seed;
 pub mod reown_workflows;
+pub mod repeated_edges;
 pub mod resolutions;
 pub mod restrict;
 pub mod retire_link;
+pub mod retirement_drift;
 pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;

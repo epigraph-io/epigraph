@@ -4,7 +4,7 @@
 
 use crate::errors::DbError;
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -33,9 +33,9 @@ impl ContextRepository {
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[allow(clippy::too_many_arguments)]
-    #[instrument(skip(pool))]
-    pub async fn create(
-        pool: &PgPool,
+    #[instrument(skip(executor))]
+    pub async fn create<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         name: &str,
         context_type: &str,
         description: Option<&str>,
@@ -71,7 +71,7 @@ impl ContextRepository {
         // `TenancyDecl::instance_wide`.
         .bind(epigraph_core::TenancyDecl::instance_wide().visibility_bind())
         .bind(epigraph_core::TenancyDecl::instance_wide().owner_group_bind())
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
 
         Ok(row)

@@ -94,7 +94,8 @@ pub async fn protected_resource_metadata(State(state): State<AppState>) -> Json<
         // Advertise exactly the /mcp scopes a connector authorizing through THIS AS
         // can both obtain and use: the tool scope table's codomain
         // (`epigraph_service::catalog::SCOPE_MAP`: claims:read, claims:write,
-        // groups:read, groups:write, claims:admin) less the admin-only scopes
+        // edges:write, evidence:write, groups:read, groups:write,
+        // claims:admin) less the admin-only scopes
         // and groups:write (withheld from connectors: see the AS doc above). A
         // connector asks for what this list names and the consent grants only
         // that, so a tool scope missing here (groups:read was) is one no connector
@@ -105,7 +106,10 @@ pub async fn protected_resource_metadata(State(state): State<AppState>) -> Json<
         // coherence (the AS doc's scopes_supported omits claims:admin). No MCP
         // tool requires analysis:belief. Pinned by
         // tests/oauth_authorization_code.rs.
-        "scopes_supported": ["claims:read", "claims:write", "groups:read"],
+        "scopes_supported": [
+            "claims:read", "claims:write", "edges:write", "evidence:write",
+            "groups:read"
+        ],
         "bearer_methods_supported": ["header"]
     }))
 }

@@ -1,6 +1,7 @@
 """A judge call that fails is not a verdict: anchor_papers_to_themes must leave
 the claim unmarked, so a later run judges it again, and a run in which every
-judge call failed must not exit 0 (backlog 5f24b68d).
+judge call failed must not exit 0 (backlog 5f24b68d). Nor may a run in which a
+claim's worker raised, on a refused edge or `anchored_at` write for example.
 
 The judge is the real `judge_via_claude` against a stub `claude` first on PATH.
 The candidate queries, the connection and the API client are replaced, so there
@@ -159,3 +160,44 @@ def test_exit_code_is_nonzero_only_when_every_judge_call_failed(
     failed = sum(label.startswith("OUTAGE") for label in labels)
     assert (f"{failed} of {len(labels)} judge calls failed" in capsys.readouterr().err) \
         == bool(failed)
+
+
+class Refused:
+    status_code = 403
+
+    def raise_for_status(self):
+        raise RuntimeError("403 Forbidden")
+
+
+@pytest.mark.parametrize("refuse, code", [
+    ((), 0),
+    (("post",), 1),
+    (("patch",), 1),
+    # One claim fails, the other is anchored: still not a clean run.
+    (("patch claim-2",), 1),
+])
+def test_exit_code_is_nonzero_when_a_claims_worker_raised(
+        candidates, monkeypatch, capsys, refuse, code):
+    candidates("MATCH")
+
+    class RefusingApi(Api):
+        def post(self, path, json):
+            return Refused() if "post" in refuse else super().post(path, json)
+
+        def patch(self, path, json):
+            if "patch" in refuse or f"patch {path.rsplit('/', 1)[1]}" in refuse:
+                return Refused()
+            return super().patch(path, json)
+
+    api = RefusingApi()
+    monkeypatch.setattr(A, "EpiGraphClient", lambda *a, **k: api)
+    monkeypatch.setattr(A.psycopg2, "connect", lambda *a, **k: Conn())
+    monkeypatch.setattr(A, "fetch_paper_claims",
+                        lambda *a, **k: [CLAIM, {**CLAIM, "id": "claim-2"}])
+    monkeypatch.setattr(sys, "argv", ["anchor", "--database-url", "unused",
+                                      "--layer", "textbook"])
+    assert A.main() == code
+    err = capsys.readouterr().err
+    fatal = err.count("[fatal]")
+    assert sorted(api.marked) == ["claim-1", "claim-2"][:2 - fatal]
+    assert (f"{fatal} of 2 claims ended in an error" in err) == bool(code)

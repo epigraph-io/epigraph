@@ -14,13 +14,18 @@
 //!   (`Sec-Fetch-Dest: iframe`, i.e. the Notion embed) gets a page with a
 //!   button that opens the popup instead, because the AS cannot be framed.
 //! - `GET /auth/callback` checks `state` and the binding, redeems the code at
-//!   once (upstream codes live 60 s), and creates the session. Page mode sets
+//!   once (upstream codes live 60 s), and creates the session. Page mode ends
+//!   the session the browser presented, whose tokens are then revoked, sets
 //!   the first-party cookie and 303s to `return_to`; popup mode renders a page
 //!   that hands a single-use code to the opening iframe (`static/embed.js`).
 //! - `POST /auth/redeem` (Origin-checked) swaps that code for the
-//!   `SameSite=None; Partitioned` cookie the iframe can hold.
-//! - `POST /auth/logout` (Origin-checked) revokes the refresh token upstream,
-//!   drops the session and clears both cookies.
+//!   `SameSite=None; Partitioned` cookie the iframe can hold, and ends the
+//!   session the iframe presented, if that was another one. The popup's
+//!   callback ends none: the cookie it sees may be in use in another tab.
+//!   Housekeeping ends a popup session whose cookie no request presents.
+//! - `POST /auth/logout` (Origin-checked) ends the session, revokes its tokens
+//!   upstream (`end.rs`) and clears both cookies. It waits at most
+//!   [`SIGN_OUT_WAIT`] for the revocation, which goes on without it.
 //! - `GET /auth/step-up?return_to=` (the ruling form, operator ruling
 //!   2026-12-07, and the claim actions, operator answer 2026-12-22) runs the
 //!   same code flow for an EXISTING session, asking for `claims:write` alone ([`oauth::STEP_UP_SCOPE`]). Its callback
@@ -30,6 +35,8 @@
 //!   session's; revokes the new refresh token at once; and attaches the
 //!   access token beside the read pair as a [`WriteGrant`] with a fresh CSRF
 //!   token. Browsing keeps using the read pair.
+
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -44,12 +51,14 @@ use crate::error::AppError;
 use crate::state::AppState;
 use crate::view::render;
 
+pub mod end;
 pub mod extract;
 pub mod flow;
 pub mod oauth;
 pub mod refresh;
 pub mod session;
 
+pub use end::{end_session, settle_revocations, settle_sessions};
 pub use extract::{resolve_auth, Caller, PageCtx, RequestAuth, SignedIn, PRODUCT_NAME};
 pub use refresh::{refresh_session, RefreshError};
 pub use session::{
@@ -59,6 +68,10 @@ pub use session::{
 };
 
 use flow::{Handoff, PendingLogin, HANDOFF_TTL, MAX_PENDING_LOGINS, PENDING_LOGIN_TTL};
+
+/// The longest a sign-out waits for its tokens to be revoked before it answers
+/// the browser. The session has ended by then, and the revocation continues.
+const SIGN_OUT_WAIT: Duration = Duration::from_secs(2);
 
 /// `/auth/*`. Merged into the app router by `app::build_app`.
 pub fn routes() -> Router<AppState> {
@@ -130,7 +143,7 @@ const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 /// sign-in link.
 fn page_ctx(state: &AppState, headers: &HeaderMap, current_path: String) -> PageCtx {
     let signed_in = read_session_cookie(&state.config, headers)
-        .is_some_and(|id| state.sessions.get(&id).is_some());
+        .is_some_and(|id| state.sessions.present(&id).is_some());
     PageCtx::new(state.links.clone(), current_path, signed_in)
 }
 
@@ -297,8 +310,8 @@ async fn step_up(
         ));
     };
     let return_to = flow::safe_return_to(&state.links, q.return_to.as_deref());
-    let session_id =
-        read_session_cookie(&state.config, &headers).filter(|id| state.sessions.get(id).is_some());
+    let session_id = read_session_cookie(&state.config, &headers)
+        .filter(|id| state.sessions.present(id).is_some());
     let Some(session_id) = session_id else {
         return see_other(&state.links.login(Some(&return_to)), &[]);
     };
@@ -365,7 +378,7 @@ async fn finish_step_up(
     // The browser must still present the session that asked.
     let session = read_session_cookie(&state.config, headers)
         .filter(|id| id == asked)
-        .and_then(|id| state.sessions.get(&id));
+        .and_then(|id| state.sessions.present(&id));
     let refusal = match &session {
         None => Some((
             StatusCode::BAD_REQUEST,
@@ -518,6 +531,8 @@ async fn callback(
     );
 
     if pending.popup {
+        // No cookie names this session until the code is redeemed.
+        state.sessions.await_cookie(&session_id);
         let code = random_token(32);
         state.auth_flow.handoffs.insert(
             code.clone(),
@@ -539,7 +554,8 @@ async fn callback(
     // A fresh id on every sign-in (no fixation); the browser's previous
     // session, if any, is replaced rather than left in the store.
     if let Some(old) = read_session_cookie(&state.config, &headers) {
-        state.sessions.remove(&old);
+        // Revoked in the background: the sign-in does not wait for it.
+        end_session(&state, &old);
     }
     see_other(
         &pending.return_to,
@@ -605,12 +621,20 @@ async fn redeem(
     let handoff = code
         .filter(|c| flow::is_token_shaped(c))
         .and_then(|c| state.auth_flow.handoffs.take(&c))
-        .filter(|h| state.sessions.get(&h.session_id).is_some());
+        // The browser may refuse the cookie: the wait for it starts again.
+        .filter(|h| state.sessions.await_cookie(&h.session_id));
     let Some(handoff) = handoff else {
         return Err(AppError::BadRequest(
             "This sign-in code has expired or was already used. Sign in again.".into(),
         ));
     };
+
+    // As at a page-mode sign-in, the session this cookie replaces ends, and is
+    // revoked in the background.
+    let replaced = read_session_cookie(&state.config, &headers);
+    if let Some(old) = replaced.filter(|id| *id != handoff.session_id) {
+        end_session(&state, &old);
+    }
 
     let mut resp = StatusCode::NO_CONTENT.into_response();
     let h = resp.headers_mut();
@@ -628,22 +652,14 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     require_same_origin(&state, &headers)?;
 
     if let Some(id) = read_session_cookie(&state.config, &headers) {
-        // Wait out an in-flight refresh so the token revoked below is the
-        // latest rotation, not one that was replaced a moment later.
-        let lock = state.sessions.refresh_lock(&id);
-        let _guard = match &lock {
-            Some(l) => Some(l.lock().await),
-            None => None,
-        };
-        if let Some(session) = state.sessions.remove(&id) {
-            if let Some(grant) = session.write.as_ref() {
-                oauth::revoke_write_grant_quietly(&state, grant).await;
-            }
-            if !session.refresh_token.is_empty() {
-                // Best effort: the local session is gone either way.
-                if let Err(e) = oauth::revoke_refresh_token(&state, &session.refresh_token).await {
-                    tracing::warn!(error = %e, "refresh-token revocation failed at logout");
-                }
+        if let Some(revoked) = end_session(&state, &id) {
+            // Best effort: the browser is signed out either way. Dropping the
+            // handle does not stop the revocation, and housekeeping repeats
+            // one upstream did not answer.
+            match tokio::time::timeout(SIGN_OUT_WAIT, revoked).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e, "token revocation failed at logout"),
+                Err(_) => tracing::warn!("token revocation goes on after the logout answered"),
             }
         }
     }

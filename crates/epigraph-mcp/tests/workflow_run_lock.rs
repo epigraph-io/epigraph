@@ -23,6 +23,9 @@
 //!   with no run, or under another of the caller's runs) is refused with
 //!   nothing written and the named run left unconsumed; a replay without a
 //!   run, or naming the stored run, answers the STORED run.
+//! * `a_plan_without_a_digest_starts_a_run_that_locks_no_digest`: a plan none
+//!   of whose edges has a `plan_index` is handed back with its reconstructed
+//!   reading, the run stores a NULL `wfd1`, and a report under it is recorded.
 //!
 //! # Verified to fail
 //!
@@ -458,4 +461,92 @@ async fn a_replay_answers_its_stored_run(pool: PgPool) {
         .expect("B's first report");
     assert_eq!(out["run_id"], b.as_str(), "{out}");
     assert_eq!(written(&pool, g0).await, (3, 3, 3));
+}
+
+/// A phase and a step under it, neither edge with a `plan_index`: the tool and
+/// the run return the reconstructed reading, and nothing takes it for a
+/// digest. The run starts with a NULL `wfd1` and its report is recorded.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_without_a_digest_starts_a_run_that_locks_no_digest(pool: PgPool) {
+    let scopes = ["claims:read", "claims:write"];
+    let (submitter, auth, view) = seed_caller(&pool, &scopes).await;
+    let group = personal_group_of(&pool, submitter).await;
+    let wf = generation_of(&pool, "no-digest", 0, submitter, group).await;
+    let step: Uuid = sqlx::query_scalar(
+        "UPDATE edges SET properties = '{\"level\": 2}' \
+          WHERE source_id = $1 AND relationship = 'executes' RETURNING target_id",
+    )
+    .bind(wf)
+    .fetch_one(&pool)
+    .await
+    .expect("harness: strip plan_index");
+    let phase = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, properties) \
+         VALUES ($1, 'the phase', $2, 0.8, $3, true, 'public', $4, '{\"level\": 1}'::jsonb)",
+    )
+    .bind(phase)
+    .bind(phase.as_bytes().repeat(2))
+    .bind(submitter)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("phase claim");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES ($1, 'workflow', $2, 'claim', 'executes', '{\"level\": 1}'::jsonb), \
+                ($2, 'claim', $3, 'claim', 'decomposes_to', '{}'::jsonb)",
+    )
+    .bind(wf)
+    .bind(phase)
+    .bind(step)
+    .execute(&pool)
+    .await
+    .expect("phase edges");
+    let server = app_role_server(&pool).await;
+
+    let run = start(&server, &view, Some(wf), None)
+        .await
+        .expect("a plan without a digest still starts a run");
+    let plan = first_text(
+        &epigraph_mcp::tools::workflow_plan::get_workflow_plan(
+            &server,
+            &view,
+            GetWorkflowPlanParams {
+                workflow_id: wf.to_string(),
+            },
+        )
+        .await
+        .expect("get_workflow_plan"),
+    );
+    assert_eq!(run["plan"], plan, "one payload");
+    assert_eq!(plan["items"], serde_json::json!([]), "{plan}");
+    assert_eq!(plan["digest_echo"], serde_json::Value::Null);
+    let read = &plan["reconstructed"];
+    assert_eq!(read["resolved"], true, "{plan}");
+    let ids: Vec<&str> = read["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| i["claim_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, [phase.to_string(), step.to_string()]);
+
+    assert_eq!(run["wfd1"], serde_json::Value::Null, "{run}");
+    let run_id = run["run_id"].as_str().expect("run_id");
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT wfd1 FROM workflow_runs WHERE id = $1::text::uuid")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the run row");
+    assert_eq!(stored, None, "no digest is locked");
+
+    let out = report(&server, &view, &auth, wf, Some(run_id), None)
+        .await
+        .expect("a report under the run");
+    assert_eq!(out["run_id"], run_id, "{out}");
+    assert_eq!(written(&pool, wf).await, (1, 1, 1));
 }

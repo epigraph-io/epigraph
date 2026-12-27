@@ -283,6 +283,15 @@ pub struct RetirementView {
     /// for some claims retired before typed records existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why, within the kind: `correction`, `update` or `restatement` for a
+    /// `revision`; `withdrawn`, `refuted`, `expired` or `deprecated` for a
+    /// `withdrawal`. Omitted when the act named none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// `live`: written by the act that retired the claim. `backfilled`: typed
+    /// afterwards from other records. Omitted when not recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
 }
 
 #[cfg(feature = "db")]
@@ -292,6 +301,8 @@ impl From<epigraph_db::repos::claim_retraction::RetirementRecord> for Retirement
             kind: r.kind,
             retired_into: r.retired_into,
             retired_at: r.retired_at,
+            cause: r.cause,
+            provenance: r.provenance,
         }
     }
 }
@@ -785,6 +796,7 @@ pub(crate) async fn create_claim_core(
         });
     };
     crate::middleware::scopes::check_scopes(ctx, &["claims:write"])?;
+    crate::middleware::provenance::record_write_call(state, viewer, ctx, "create_claim").await;
 
     // The privacy tier first: a retired `fully_private` request is refused
     // before anything else is read or written (backlog 900c2cb0).
@@ -1079,7 +1091,7 @@ pub(crate) async fn create_claim_core(
         // claims accumulated, bug c11c1295) and migration 150 drops it
         // everywhere (backlog 00f1a517), so create_strict silently INSERTs
         // duplicates. The contract is re-asserted here at the app layer:
-        // lock_content_hash_agent, then a find, refusing a duplicate up front
+        // lock_claim_create, then a find, refusing a duplicate up front
         // with the same 409 the constraint would have produced.
         let agent_uuid: Uuid = claim.agent_id.into();
         let dup_conflict = || {
@@ -1093,7 +1105,7 @@ pub(crate) async fn create_claim_core(
         // two branches serialize against each other too) is held on `tx` until
         // this handler commits, so a racer's find runs after this row is
         // visible and answers 409 (backlog 00f1a517).
-        ClaimRepository::lock_content_hash_agent(&mut tx, content_digest.as_slice(), agent_uuid)
+        ClaimRepository::lock_claim_create(&mut tx, content_digest.as_slice(), agent_uuid, decl)
             .await?;
         if ClaimRepository::find_by_content_hash_and_agent(
             &mut tx,
@@ -1205,6 +1217,14 @@ pub(crate) async fn create_claim_core(
             | epigraph_db::DerivationEvidence::AlreadyPresent
             | epigraph_db::DerivationEvidence::SelfReference => {}
         }
+    }
+
+    // The chain-of-custody row, on the claim's own transaction and best-effort
+    // (`WriteRecord`, which MCP's claim tools use too, backlog 49efaec1). Only
+    // for a row this call created: on an `if_not_exists` dedup hit nothing was.
+    if was_created {
+        let actor = crate::middleware::provenance::write_actor(ctx);
+        epigraph_db::WriteRecord::claim_created(&mut tx, &actor, claim_uuid, &content_digest).await;
     }
 
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
@@ -1340,54 +1360,18 @@ pub(crate) async fn create_claim_core(
                 ));
             }
         }
-        // A group-visible claim (the team / private default,
-        // docs/tenancy/claim-visibility-controls.md) is invisible to the
-        // unstamped pool, so the edge trigger's reference check refuses these
-        // inserts there and the `let _` below would drop them silently. Write
-        // them as the caller that just wrote the claim, one transaction per
-        // edge so one bad reference does not take the others with it (the
-        // same best-effort contract as the public path).
-        //
-        // A dedup hit's row is the one the author wrote EARLIER, whose
-        // visibility need not be the one this request asked for (a public
-        // resubmit can match the author's private claim), so that arm always
-        // writes as the caller: the author can see and reference its own row.
-        let group_visible =
-            resubmitted_by_author || resolved.decl.visibility_bind() == Some("group");
+        // Written as the caller that just wrote the claim: a group-visible
+        // claim (docs/tenancy/claim-visibility-controls.md) or evidence row is
+        // invisible to an unstamped session, whose edge trigger would refuse
+        // the reference. One transaction per edge, so one bad reference does
+        // not take the others with it; best-effort, and logged.
         for (source, source_type, target, target_type, relationship, properties) in structural {
-            if group_visible {
-                let written = async {
-                    let mut etx = state
-                        .begin_claim_write(viewer, "create_claim_edges")
-                        .await?;
-                    epigraph_db::EdgeRepository::create_signed_conn(
-                        &mut etx,
-                        state.edge_signing_key(),
-                        source,
-                        source_type,
-                        target,
-                        target_type,
-                        relationship,
-                        properties,
-                        None,
-                        None,
-                    )
+            let written = async {
+                let mut etx = state
+                    .begin_claim_write(viewer, "create_claim_edges")
                     .await?;
-                    etx.commit().await?;
-                    Ok::<(), ApiError>(())
-                }
-                .await;
-                if let Err(e) = written {
-                    tracing::warn!(
-                        claim_id = %claim_uuid,
-                        relationship,
-                        error = ?e,
-                        "could not write a group-visible claim's structural edge"
-                    );
-                }
-            } else {
-                let _ = epigraph_db::EdgeRepository::create_signed(
-                    &state.db_pool,
+                epigraph_db::EdgeRepository::create_signed_conn(
+                    &mut etx,
                     state.edge_signing_key(),
                     source,
                     source_type,
@@ -1398,7 +1382,18 @@ pub(crate) async fn create_claim_core(
                     None,
                     None,
                 )
-                .await;
+                .await?;
+                etx.commit().await?;
+                Ok::<(), ApiError>(())
+            }
+            .await;
+            if let Err(e) = written {
+                tracing::warn!(
+                    claim_id = %claim_uuid,
+                    relationship,
+                    error = ?e,
+                    "could not write a claim's structural edge"
+                );
             }
         }
     }
@@ -1437,42 +1432,6 @@ pub(crate) async fn create_claim_core(
                 response.owner_group_id = r.decl.owner_group_bind();
                 response.visibility_note = r.note.clone();
             }
-        }
-    }
-
-    // Record provenance chain of custody. Unconditional on the caller (`ctx`
-    // is bound by the guard at the top of this function), but only for a row
-    // this call created: the action recorded is "create", and on an
-    // `if_not_exists` dedup hit nothing was.
-    if was_created {
-        // Content hash for provenance: BLAKE3 of the submitted content,
-        // computed above (`content_digest`: the stored content is the
-        // submitted content).
-        // `provenance_log.provenance_sig` is the AGENT's signature over its
-        // request body. An HTTP caller authenticates with a bearer token and
-        // signs no body, so it is empty. The row-level attestation is a
-        // different thing: the server's signature on the claim row itself
-        // (`claims.signature` / `signer_id`, above, when the API has a key).
-        let provenance_sig: &[u8] = &[];
-
-        if let Err(e) = crate::middleware::provenance::record_provenance(
-            state,
-            viewer,
-            ctx,
-            "claim",
-            claim_uuid,
-            "create",
-            &content_digest,
-            provenance_sig,
-            None,
-        )
-        .await
-        {
-            tracing::warn!(
-                claim_id = %claim_uuid,
-                error = %e,
-                "Failed to record provenance for claim creation"
-            );
         }
     }
 
@@ -2249,6 +2208,7 @@ pub async fn update_claim(
         })?
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "update_claim").await;
 
     let claim_id = ClaimId::from_uuid(id);
 
@@ -2480,9 +2440,6 @@ pub async fn patch_claim(
     Path(id): Path<Uuid>,
     Json(request): Json<PatchClaimRequest>,
 ) -> Result<Json<ClaimResponse>, ApiError> {
-    use epigraph_db::repos::provenance::AUTO_POLICY_AUTHORIZER_ID;
-    use epigraph_db::ProvenanceRepository;
-
     // ── 1. Require authentication ────────────────────────────────────────────
     let auth = match auth_ctx {
         Some(axum::Extension(ref a)) => a.clone(),
@@ -2495,6 +2452,8 @@ pub async fn patch_claim(
 
     // ── 2. Scope check ───────────────────────────────────────────────────────
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
+
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "patch_claim").await;
 
     // ── 3. Validate request — nothing to patch → 400 ────────────────────────
     if request.is_empty() {
@@ -2585,43 +2544,31 @@ pub async fn patch_claim(
     let admin_path = grant.takes_admin_path();
 
     // ── 6 & 7. Fetch before-state and apply mutations atomically ─────────────
-    let (before_labels, after_labels, before_props, after_props, before_trace, after_trace) =
-        if admin_path {
-            let w = ClaimRepository::admin_patch_claim_conn(
-                &mut tx,
-                epigraph_db::AdminToken {
-                    client_id: auth.client_id,
-                    jti: auth.jti,
-                },
-                id,
-                epigraph_db::AdminClaimAction::PatchClaim,
-                request.add_labels.as_deref().unwrap_or_default(),
-                request.remove_labels.as_deref().unwrap_or_default(),
-                request.properties.as_ref(),
-                request.trace_id,
-            )
-            .await
-            .map_err(|e| admin_patch_error(e, id))?;
-            (
-                w.before_labels,
-                w.labels,
-                w.before_properties,
-                w.properties,
-                w.before_trace_id,
-                w.trace_id,
-            )
-        } else {
-            let patch_input = epigraph_db::PatchClaimInput {
-                trace_id: request.trace_id,
-                properties: request.properties.clone(),
-                add_labels: request.add_labels.clone().unwrap_or_default(),
-                remove_labels: request.remove_labels.clone().unwrap_or_default(),
-            };
-            let diff = epigraph_db::ClaimRepository::patch_claim_atomic_conn(
-                &mut tx,
-                claim_id,
-                &patch_input,
-            )
+    let diff: epigraph_db::PatchClaimDiff = if admin_path {
+        ClaimRepository::admin_patch_claim_conn(
+            &mut tx,
+            epigraph_db::AdminToken {
+                client_id: auth.client_id,
+                jti: auth.jti,
+            },
+            id,
+            epigraph_db::AdminClaimAction::PatchClaim,
+            request.add_labels.as_deref().unwrap_or_default(),
+            request.remove_labels.as_deref().unwrap_or_default(),
+            request.properties.as_ref(),
+            request.trace_id,
+        )
+        .await
+        .map_err(|e| admin_patch_error(e, id))?
+        .into()
+    } else {
+        let patch_input = epigraph_db::PatchClaimInput {
+            trace_id: request.trace_id,
+            properties: request.properties.clone(),
+            add_labels: request.add_labels.clone().unwrap_or_default(),
+            remove_labels: request.remove_labels.clone().unwrap_or_default(),
+        };
+        epigraph_db::ClaimRepository::patch_claim_atomic_conn(&mut tx, claim_id, &patch_input)
             .await
             .map_err(|e| match e {
                 epigraph_db::DbError::NotFound { id: eid, .. } => ApiError::NotFound {
@@ -2652,16 +2599,8 @@ pub async fn patch_claim(
                 other => ApiError::DatabaseError {
                     message: other.to_string(),
                 },
-            })?;
-            (
-                diff.before_labels,
-                diff.after_labels,
-                diff.before_props,
-                diff.after_props,
-                diff.before_trace,
-                diff.after_trace,
-            )
-        };
+            })?
+    };
 
     // ── 8. Re-fetch updated claim (for response) ─────────────────────────────
     let updated_claim = ClaimRepository::get_by_id_conn(&mut tx, &viewer, claim_id)
@@ -2674,69 +2613,17 @@ pub async fn patch_claim(
             id: id.to_string(),
         })?;
 
-    // ── 9. Compute field-level diff ──────────────────────────────────────────
-    let mut diff: Vec<serde_json::Value> = Vec::new();
+    // ── 9. Append provenance: fail hard, inside the transaction ──────────────
+    // The row MCP `patch_claim` leaves (`WriteRecord`, backlog 49efaec1). Here a
+    // refused row refuses the patch: the two commit together or not at all.
+    let actor = crate::middleware::provenance::write_actor(&auth);
+    epigraph_db::WriteRecord::claim_patched(&mut tx, &actor, id, &diff)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to record provenance: {e}"),
+        })?;
 
-    if request.trace_id.is_some() && after_trace != before_trace {
-        diff.push(serde_json::json!({
-            "field": "trace_id",
-            "before": before_trace,
-            "after": after_trace,
-        }));
-    }
-
-    if request.properties.is_some() && after_props != before_props {
-        diff.push(serde_json::json!({
-            "field": "properties",
-            "before": before_props,
-            "after": after_props,
-        }));
-    }
-
-    let labels_changed = request.add_labels.is_some() || request.remove_labels.is_some();
-    if labels_changed {
-        let mut before_sorted = before_labels.clone();
-        let mut after_sorted = after_labels.clone();
-        before_sorted.sort();
-        after_sorted.sort();
-        if before_sorted != after_sorted {
-            diff.push(serde_json::json!({
-                "field": "labels",
-                "before": before_sorted,
-                "after": after_sorted,
-            }));
-        }
-    }
-
-    let diff_value = serde_json::Value::Array(diff);
-
-    // ── 10. Compute content_hash = BLAKE3(serialized diff) ──────────────────
-    let diff_bytes = serde_json::to_vec(&diff_value).unwrap_or_default();
-    let content_hash = blake3::hash(&diff_bytes);
-
-    // ── 11. Append provenance — fail hard, inside transaction ────────────────
-    let principal_id = auth.owner_id.unwrap_or(auth.client_id);
-    ProvenanceRepository::append_conn(
-        &mut tx,
-        "claim",
-        id,
-        "patch",
-        auth.client_id,
-        principal_id,
-        &[AUTO_POLICY_AUTHORIZER_ID],
-        "auto_policy",
-        content_hash.as_bytes(),
-        &[],
-        auth.jti,
-        &auth.scopes,
-        Some(&diff_value),
-    )
-    .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("Failed to record provenance: {e}"),
-    })?;
-
-    // ── 12. Commit ───────────────────────────────────────────────────────────
+    // ── 10. Commit ───────────────────────────────────────────────────────────
     tx.commit().await.map_err(|e| ApiError::InternalError {
         message: format!("Failed to commit transaction: {e}"),
     })?;
@@ -2851,6 +2738,7 @@ pub async fn update_labels(
         })?
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "update_labels").await;
 
     if body.add.is_empty() && body.remove.is_empty() {
         return Err(ApiError::BadRequest {
@@ -3499,33 +3387,8 @@ mod db_tests {
     use axum::routing::patch;
     use axum::Extension;
     use axum::Router;
-    use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
     use uuid::Uuid;
-
-    async fn try_test_pool() -> Option<epigraph_db::PgPool> {
-        let url = std::env::var("DATABASE_URL").ok()?;
-        let pool = PgPoolOptions::new()
-            .max_connections(3)
-            .connect(&url)
-            .await
-            .ok()?;
-        // Run migrations so all tables exist before tests touch the DB.
-        sqlx::migrate!("../../migrations").run(&pool).await.ok()?;
-        Some(pool)
-    }
-
-    macro_rules! test_pool_or_skip {
-        () => {{
-            match try_test_pool().await {
-                Some(p) => p,
-                None => {
-                    eprintln!("Skipping DB test: DATABASE_URL not set or unreachable");
-                    return;
-                }
-            }
-        }};
-    }
 
     /// Insert a minimal agent + claim directly for test setup.
     ///
@@ -3615,20 +3478,13 @@ mod db_tests {
     /// REFUSES (500) on a state built with `AppState::with_db`: that state has
     /// no `ScopedPool`, and a fallback to the raw pool would be an unstamped
     /// read. The server binary and `tests/common` build their state this way
-    /// for the same reason. The pool the tests seed with stays the plain
-    /// `try_test_pool` one; both connect to `DATABASE_URL`.
-    async fn scoped_test_state() -> AppState {
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL (the pool connected)");
-        let scoped = epigraph_db::ScopedPool::connect_with_options(
-            &url,
+    /// for the same reason. It is on the test's own private database, over the
+    /// seeding pool's connect options.
+    fn scoped_test_state(pool: &epigraph_db::PgPool) -> AppState {
+        let scoped = epigraph_db::ScopedPool::connect_lazy_for_tests(
+            (*pool.connect_options()).clone(),
             epigraph_db::SessionGucMode::Session,
-            epigraph_db::ScopedPoolOptions {
-                max_connections: 3,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("scoped pool connect");
+        );
         AppState::with_scoped_pool(
             scoped,
             ApiConfig {
@@ -3676,9 +3532,8 @@ mod db_tests {
     // TEST 1: Properties are merged, not replaced
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_properties_merges() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_properties_merges(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -3692,7 +3547,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -3719,9 +3574,8 @@ mod db_tests {
     // TEST 2: Patch key overwrites, other keys preserved
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_properties_overwrites_key() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_properties_overwrites_key(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -3735,7 +3589,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -3765,15 +3619,14 @@ mod db_tests {
     // TEST 3: truth_value in body is ignored (field removed from PatchClaimRequest)
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_truth_value_ignored() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_truth_value_ignored(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
         insert_test_claim(&pool, claim_id, client_id, 0.5, serde_json::json!({}), &[]).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         // Sending truth_value alongside a real patchable field: truth_value is silently dropped,
@@ -3818,9 +3671,8 @@ mod db_tests {
     // TEST 4: Labels add/remove semantics
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_labels_add_remove() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_labels_add_remove(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -3834,7 +3686,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -3865,15 +3717,14 @@ mod db_tests {
     // TEST 5: Multiple fields → diff has exactly N entries
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_multi_field_diff_entries() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_multi_field_diff_entries(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
         insert_test_claim(&pool, claim_id, client_id, 0.5, serde_json::json!({}), &[]).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         // Patch two fields at once
@@ -3904,9 +3755,8 @@ mod db_tests {
     // TEST 6: No-op patch still records provenance with empty diff
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_noop_still_records_provenance() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_noop_still_records_provenance(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -3920,7 +3770,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         // Patch properties with a value that is already set → no actual change
@@ -3950,15 +3800,14 @@ mod db_tests {
     // TEST 7: Empty request → 400
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_empty_request_400() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_empty_request_400(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
         insert_test_claim(&pool, claim_id, client_id, 0.7, serde_json::json!({}), &[]).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -3972,14 +3821,12 @@ mod db_tests {
     // TEST 8: No auth → 401
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_requires_auth_401() {
-        // Only the skip matters here: the request is refused before any read.
-        let _pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_requires_auth_401(pool: epigraph_db::PgPool) {
         let claim_id = Uuid::new_v4();
 
         // Router WITHOUT injected AuthContext extension
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = Router::new()
             .route("/api/v1/claims/:id", patch(patch_claim))
             .with_state(state);
@@ -3998,9 +3845,8 @@ mod db_tests {
     // TEST 9: Auth present but wrong scope → 403
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_missing_scope_403() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_missing_scope_403(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
@@ -4021,7 +3867,7 @@ mod db_tests {
             delegated_by: None,
         };
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth);
 
         let resp = router
@@ -4038,15 +3884,14 @@ mod db_tests {
     // TEST 10: truth_value in body is silently ignored; request with only truth_value → 400
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_truth_value_only_is_400() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_truth_value_only_is_400(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
         let claim_id = Uuid::new_v4();
         insert_test_claim(&pool, claim_id, client_id, 0.7, serde_json::json!({}), &[]).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         // truth_value is an unknown field; after deserialization nothing to patch → 400
@@ -4064,13 +3909,12 @@ mod db_tests {
     // TEST 11: Unknown claim → 404
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_unknown_claim_404() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_unknown_claim_404(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
         insert_oauth_client(&pool, client_id).await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
         let router = test_router(state, auth_ctx(client_id));
 
         let resp = router
@@ -4087,9 +3931,8 @@ mod db_tests {
     // TEST 12: Provenance failure rolls back — claim unchanged, no prov row
     // ────────────────────────────────────────────────────────────────────────
 
-    #[tokio::test]
-    async fn test_patch_provenance_failure_rolls_back() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_patch_provenance_failure_rolls_back(pool: epigraph_db::PgPool) {
         // Use a client_id that does NOT exist in oauth_clients → provenance FK fails
         let bad_client_id = Uuid::new_v4(); // NOT inserted into oauth_clients
         let claim_id = Uuid::new_v4();
@@ -4103,7 +3946,7 @@ mod db_tests {
         )
         .await;
 
-        let state = scoped_test_state().await;
+        let state = scoped_test_state(&pool);
 
         // Calibration: this state serves the route's scoped read, so the 500
         // asserted below comes from a later step. On a state with no
@@ -4180,9 +4023,8 @@ mod db_tests {
     /// `create_claim` entirely, so it fails if the check is hoisted out of
     /// the core and left only in the handler (every other caller of the core,
     /// including a future batch-item path, would then write unchecked).
-    #[tokio::test]
-    async fn test_create_claim_core_missing_scope_403() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_create_claim_core_missing_scope_403(pool: epigraph_db::PgPool) {
         let client_id = Uuid::new_v4();
 
         // No `oauth_clients` row and no `AgentRepository::ensure_for_client`
@@ -4289,9 +4131,8 @@ mod db_tests {
     /// WHERE content = ..` read-back would add a second scalar read to this
     /// module's `TEST_ONLY_INLINE_READS` register in
     /// `tests/viewer_route_table_lint.rs` for no extra evidence.
-    #[tokio::test]
-    async fn test_create_claim_core_without_auth_ctx_is_401() {
-        let pool = test_pool_or_skip!();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_create_claim_core_without_auth_ctx_is_401(pool: epigraph_db::PgPool) {
         let principal = Uuid::new_v4();
         let viewer = epigraph_db::visibility::Viewer::resolve(&pool, principal)
             .await

@@ -29,6 +29,7 @@
 //!
 //! `#[sqlx::test]` hands every test a fresh database migrated from empty.
 
+mod split_state;
 mod viewer_fixture;
 
 use axum::extract::{Query, State};
@@ -36,60 +37,17 @@ use axum::Json;
 use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::routes::conflicts::{scan_conflicts, ScanConflictsQuery};
 use epigraph_api::routes::embeddings::{neighborhood_density, NeighborhoodDensityRequest};
-use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_api::state::AppState;
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
+use split_state::split_state;
 use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
 use viewer_fixture::{
-    downgraded_pool, scoped_pool, seed_agent_with_group, seed_group_claim, seed_public_claim,
-    set_claim_embedding,
+    seed_agent_with_group, seed_group_claim, seed_public_claim, set_claim_embedding,
 };
 
 // ── The instrument ──
-
-/// `scoped` is stamped but superuser, and `db_pool` is filtered but unstamped.
-/// Copied from `dense_routes_scoped_read.rs::split_state`, whose doc explains
-/// why the asymmetry is the instrument and why each calibration is needed.
-async fn split_state(pool: &PgPool) -> AppState {
-    let raw = downgraded_pool(pool, "epigraph_app").await;
-    let scoped = scoped_pool(pool).await;
-
-    let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(scoped);
-
-    let raw_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(&state.db_pool)
-        .await
-        .expect("current_user on the raw pool");
-    assert_eq!(
-        raw_user, "epigraph_app",
-        "CALIBRATION: AppState.db_pool must be DOWNGRADED, or reverting a converted \
-         site to it is invisible"
-    );
-    let raw_is_privileged: bool = sqlx::query_scalar(
-        "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
-    )
-    .fetch_one(&state.db_pool)
-    .await
-    .expect("role privileges on the raw pool");
-    assert!(
-        !raw_is_privileged,
-        "CALIBRATION: the raw pool's role must be subject to RLS"
-    );
-    let scoped_is_privileged: bool = sqlx::query_scalar(
-        "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
-    )
-    .fetch_one(state.scoped.as_ref().expect("scoped").inner())
-    .await
-    .expect("role privileges on the scoped pool");
-    assert!(
-        scoped_is_privileged,
-        "CALIBRATION: the scoped pool must bypass RLS, so that only the in-query \
-         predicate can hide a row from a stranger"
-    );
-    state
-}
 
 async fn viewer_for(pool: &PgPool, agent: Uuid) -> epigraph_db::visibility::Viewer {
     epigraph_db::visibility::Viewer::resolve(pool, agent)

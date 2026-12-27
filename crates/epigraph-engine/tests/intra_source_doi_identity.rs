@@ -141,3 +141,51 @@ async fn equal_placeholders_are_not_one_source(pool: PgPool) {
         "a paper and evidence that both say `unknown` are not the same document"
     );
 }
+
+/// Add an `asserts` edge from the paper keyed `doi` whose `valid_to` is
+/// `now() + valid_to_offset`.
+async fn assert_until(pool: &PgPool, target: Uuid, doi: &str, valid_to_offset: &str) {
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            valid_from, valid_to) \
+         SELECT id, 'paper', $1, 'claim', 'asserts', now() - interval '2 hours', \
+                now() + $3::text::interval \
+           FROM papers WHERE doi = $2",
+    )
+    .bind(target)
+    .bind(doi)
+    .bind(valid_to_offset)
+    .execute(pool)
+    .await
+    .expect("dated asserts edge");
+}
+
+/// Only an `asserts` edge in force makes the paper the target's own. (Mutation:
+/// drop the `valid_to` filter and the retracted case reads as intra-source.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_an_asserts_edge_in_force_names_the_targets_paper(pool: PgPool) {
+    let author = agent(&pool).await;
+    let doi = "10.5555/retracted.link";
+    // `asserted_target` makes the paper; its own target is the in-force control.
+    let asserted = asserted_target(&pool, author, doi).await;
+    let source = citing_source(&pool, author, doi).await;
+    assert!(is_intra(&pool, source, asserted).await, "calibration");
+
+    let retracted = claim(&pool, author).await;
+    assert_until(&pool, retracted, doi, "-1 hour").await;
+    assert!(
+        !is_intra(&pool, source, retracted).await,
+        "the paper no longer asserts the target"
+    );
+
+    let not_yet_ended = claim(&pool, author).await;
+    assert_until(&pool, not_yet_ended, doi, "1 hour").await;
+    assert!(
+        is_intra(&pool, source, not_yet_ended).await,
+        "an edge whose end is in the future is in force"
+    );
+
+    // One retracted edge beside one in force: still the target's paper.
+    assert_until(&pool, asserted, doi, "-1 hour").await;
+    assert!(is_intra(&pool, source, asserted).await);
+}

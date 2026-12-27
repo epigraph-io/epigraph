@@ -32,9 +32,7 @@
 //!
 //! # The instrument
 //!
-//! [`split_state`] is the seventh-or-so hand copy of the body
-//! `dense_routes_scoped_read.rs` and `shard7_routes_scoped_read.rs` carry, and
-//! it is copied rather than shared for the reason recorded there. It gives
+//! [`split_state`], the crate's one definition (`split_state/mod.rs`), gives
 //! `AppState.db_pool` a pool whose every connection is
 //! `SET SESSION AUTHORIZATION epigraph_app`, while `AppState.scoped` holds an
 //! ordinary `ScopedPool`. `#[sqlx::test]` hands out a `epigraph` superuser
@@ -49,6 +47,7 @@
 //! group-private claim IS served — the over-suppression direction, which is
 //! what a reversion to the raw unstamped pool actually produces.
 
+mod split_state;
 mod viewer_fixture;
 
 use axum::extract::{Path, Query, State};
@@ -58,57 +57,14 @@ use epigraph_api::routes::graph_neighborhood::{
     claim_compound_neighborhood, expand as neighborhood_expand, CompoundNeighborhoodParams,
     ExpandParams as NeighborhoodExpandParams, NeighborhoodExpandResponse,
 };
-use epigraph_api::state::{ApiConfig, AppState};
+use split_state::split_state;
 use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture::{
-    downgraded_pool, scoped_pool, seed_agent_with_group, seed_edge_owned_by, seed_group_claim,
-    seed_public_claim, world_group,
+    seed_agent_with_group, seed_edge_owned_by, seed_group_claim, seed_public_claim, world_group,
 };
 
 // ── the instrument ──
-
-/// An `AppState` whose `scoped` pool is stamped-but-superuser and whose raw
-/// `db_pool` is filtered-but-unstamped.
-async fn split_state(pool: &PgPool) -> AppState {
-    let raw = downgraded_pool(pool, "epigraph_app").await;
-    let scoped = scoped_pool(pool).await;
-
-    let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(scoped);
-
-    assert!(
-        state.scoped.is_some(),
-        "CALIBRATION: AppState.scoped must be populated, or read_as refuses and the \
-         handler cannot serve at all"
-    );
-    let raw_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(&state.db_pool)
-        .await
-        .expect("current_user on the raw pool");
-    assert_eq!(
-        raw_user, "epigraph_app",
-        "CALIBRATION: AppState.db_pool must be DOWNGRADED, or reverting a converted \
-         site to it is invisible and the mutation proof is vacuous"
-    );
-    // Role IDENTITY is not role PRIVILEGE, and only the second makes this
-    // instrument work: if `epigraph_app` were ever granted BYPASSRLS or
-    // superuser the raw arm would stop being filtered, every negative arm here
-    // would pass while proving nothing, and no other assertion would notice.
-    let raw_is_privileged: bool = sqlx::query_scalar(
-        "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
-    )
-    .fetch_one(&state.db_pool)
-    .await
-    .expect("role privileges on the raw pool");
-    assert!(
-        !raw_is_privileged,
-        "CALIBRATION: the raw pool's role must be subject to RLS — neither superuser \
-         nor BYPASSRLS"
-    );
-
-    state
-}
 
 /// Resolved on the SUPERUSER pool, which is the simpler of two arms that both
 /// work: `Viewer::resolve` reads through `public.epigraph_live_memberships`,
@@ -372,6 +328,40 @@ async fn communities_expand_omits_a_stranger_claim_and_serves_the_viewers_own(po
         "`total_size` counts the members the viewer can read, not the stored \
          `graph_clusters.size` of 3, which counts the stranger's claim"
     );
+}
+
+/// `truncated` says the budget left out a member the viewer can read: a budget
+/// equal to the readable members is a complete answer, whatever else the
+/// cluster holds, and one below it is not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn communities_expand_is_truncated_only_when_the_budget_cuts(pool: PgPool) {
+    let (viewer_agent, _) = seed_agent_with_group(&pool, "gx-fit-mine").await;
+    let (stranger, stranger_group) = seed_agent_with_group(&pool, "gx-fit-theirs").await;
+    let run = seed_run(&pool, 4).await;
+    for i in 0..3 {
+        let claim = seed_public_claim(&pool, viewer_agent, &format!("gx fit: member {i}")).await;
+        join_cluster(&pool, &run, claim).await;
+    }
+    let theirs = seed_group_claim(&pool, stranger, stranger_group, "gx fit: theirs").await;
+    join_cluster(&pool, &run, theirs).await;
+
+    for (budget, returned, truncated) in [(4, 3, false), (3, 3, false), (2, 2, true)] {
+        let out = communities_expand(
+            ViewerExtractor(viewer_for(&pool, viewer_agent).await),
+            State(split_state(&pool).await),
+            Path(run.cluster_id),
+            Query(ExpandParams {
+                budget,
+                relationships: None,
+            }),
+        )
+        .await
+        .expect("three members are public")
+        .0;
+        assert_eq!(out.nodes.len(), returned, "budget {budget}");
+        assert_eq!(out.total_size, 3, "budget {budget}");
+        assert_eq!(out.truncated, truncated, "budget {budget}");
+    }
 }
 
 /// An edge private to a stranger's group between two members the viewer can
@@ -1042,6 +1032,66 @@ async fn neighborhoods_expand_direct_edges_describe_the_graph_its_nodes_do(pool:
         3,
         "exactly the three readable edges; got {direct:?}"
     );
+}
+
+/// A readable member is served as standalone when the claim at the other end of
+/// its readable `decomposes_to` edge is not readable, so a neighbourhood with a
+/// readable member never expands to no nodes, and `direct_edges` keeps that
+/// member's edges. `child` has an unreadable parent, `parent` an unreadable
+/// child; every edge is public, so only the claim predicate can act.
+///
+/// `mine` (its parent private to the viewer's own group) is the calibration
+/// partner: it is served through its compound, not as standalone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neighborhoods_expand_serves_a_member_whose_parent_claim_is_unreadable(pool: PgPool) {
+    let (viewer_agent, viewer_group) = seed_agent_with_group(&pool, "gx-up-mine").await;
+    let (stranger, stranger_group) = seed_agent_with_group(&pool, "gx-up-theirs").await;
+    let world = world_group(&pool).await;
+
+    let child = seed_public_claim(&pool, viewer_agent, "gx up: member, unreadable parent").await;
+    let p = seed_group_claim(&pool, stranger, stranger_group, "gx up: the parent").await;
+    let parent = seed_public_claim(&pool, viewer_agent, "gx up: member, unreadable child").await;
+    let z = seed_group_claim(&pool, stranger, stranger_group, "gx up: the child").await;
+    let mine = seed_public_claim(&pool, viewer_agent, "gx up: member, readable parent").await;
+    let q = seed_group_claim(&pool, viewer_agent, viewer_group, "gx up: own parent").await;
+    for (source, target, relationship) in [
+        (p, child, "decomposes_to"),
+        (parent, z, "decomposes_to"),
+        (q, mine, "decomposes_to"),
+        (child, parent, "supports"),
+    ] {
+        edge_owned(&pool, source, target, relationship, "public", world).await;
+    }
+
+    // Alone in its neighbourhood: the whole answer is that one node.
+    let run = seed_run(&pool, 1).await;
+    join_neighborhood(&pool, &run, child).await;
+    let out = compound_expand(&pool, viewer_agent, run.neighborhood_id).await;
+    let nodes: Vec<(Uuid, &str)> = out.nodes.iter().map(|n| (n.id, n.kind.as_str())).collect();
+    assert_eq!(nodes, vec![(child, "standalone")]);
+
+    for member in [parent, mine] {
+        join_neighborhood(&pool, &run, member).await;
+    }
+    let out = compound_expand(&pool, viewer_agent, run.neighborhood_id).await;
+    let nodes: std::collections::BTreeSet<(Uuid, &str)> =
+        out.nodes.iter().map(|n| (n.id, n.kind.as_str())).collect();
+    assert_eq!(
+        nodes,
+        [
+            (child, "standalone"),
+            (parent, "standalone"),
+            (q, "compound")
+        ]
+        .into_iter()
+        .collect()
+    );
+    let direct: Vec<(Uuid, Uuid, &str)> = out
+        .direct_edges
+        .iter()
+        .map(|e| (e.source, e.target, e.relationship.as_str()))
+        .collect();
+    assert_eq!(direct, vec![(child, parent, "supports")]);
 }
 
 /// `induced_edges` and `structural_edges` aggregate only edges the viewer can

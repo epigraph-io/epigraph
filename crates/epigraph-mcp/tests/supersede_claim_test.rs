@@ -24,6 +24,7 @@ async fn supersede_claim_marks_old_and_links_new(pool: PgPool) {
             content: "v2".into(),
             truth_value: 0.7,
             reason: "newer evidence".into(),
+            cause: None,
         },
         Some(&auth),
     )
@@ -117,6 +118,7 @@ async fn supersede_claim_nulls_embedding_on_superseded_claim(pool: PgPool) {
             content: "mcp-supersede-embedding-test-v2".into(),
             truth_value: 0.8,
             reason: "regression test for chk_deprecated_no_embedding".into(),
+            cause: None,
         },
         Some(&auth),
     )
@@ -184,6 +186,7 @@ async fn supersede_claim_does_not_carry_the_near_duplicate_flag(pool: PgPool) {
             content: "v2".into(),
             truth_value: 0.7,
             reason: "newer evidence".into(),
+            cause: None,
         },
         Some(&auth),
     )
@@ -238,6 +241,7 @@ async fn supersede_claim_the_database_refuses_to_retire_is_a_denial(pool: PgPool
             content: "unretirable v2".into(),
             truth_value: 0.7,
             reason: "unretirable".into(),
+            cause: None,
         },
         Some(&auth),
     )

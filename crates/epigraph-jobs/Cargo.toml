@@ -24,7 +24,7 @@ url = { workspace = true }  # WHATWG URL parsing for the webhook egress guard (a
 # The one sanctioned webhook HTTP client construction (`egress::pinned_client`),
 # used by epigraph-api's delivery dispatcher. Same spec as epigraph-api's, so it
 # adds a dependency edge and no new TLS stack.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }  # literal, not workspace: rustls only (the workspace entry keeps native-tls on)
+reqwest = { workspace = true, features = ["rustls-tls"] }  # rustls only: no "default" feature, which is native-tls
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }

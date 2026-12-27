@@ -189,6 +189,9 @@ pub enum DeltaOutcome {
     /// No BBA survives on the binary frame, but one does on another frame:
     /// the cache is kept as it is.
     KeptOtherFrame,
+    /// The claim is a compound: the cascade never writes its cache (backlog
+    /// 34ce3bac), so it is kept as it is.
+    KeptCompound,
     /// Nothing survives and there was no cache to clear.
     NoCache,
     /// BBAs survive on the binary frame but the derivation scope rule admits
@@ -222,6 +225,7 @@ pub struct DeltaTotals {
     pub recomputed: usize,
     pub unbacked: usize,
     pub kept_other_frame: usize,
+    pub kept_compound: usize,
     pub no_cache: usize,
     pub vacate_possible: usize,
     pub moved_over_0_10: usize,
@@ -738,7 +742,12 @@ async fn delta_block(
             }
             None => 0,
         };
-        let (outcome, new) = if let (Some(f), true) = (frame_id, on_frame > 0) {
+        let compound = crate::compound_write_guard::is_compound(&mut *conn, id)
+            .await
+            .map_err(|e| format!("read {id}'s role: {e}"))?;
+        let (outcome, new) = if compound {
+            (DeltaOutcome::KeptCompound, Some(old))
+        } else if let (Some(f), true) = (frame_id, on_frame > 0) {
             let preview = crate::edge_factor::preview_claim_belief_on_frame_adjusted(
                 &mut *conn,
                 viewer,
@@ -847,6 +856,7 @@ fn totals(claims: &[ClaimDelta], top: usize) -> DeltaTotals {
             DeltaOutcome::Recomputed => t.recomputed += 1,
             DeltaOutcome::Unbacked => t.unbacked += 1,
             DeltaOutcome::KeptOtherFrame => t.kept_other_frame += 1,
+            DeltaOutcome::KeptCompound => t.kept_compound += 1,
             DeltaOutcome::NoCache => t.no_cache += 1,
             DeltaOutcome::VacatePossible => t.vacate_possible += 1,
         }

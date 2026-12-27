@@ -80,7 +80,8 @@ async fn public_claim_in(pool: &PgPool, agent: Uuid, group: Uuid, content: &str)
 }
 
 /// The outsider (holder of `token`) files a challenge on `claim` through the
-/// real tool; returns its id.
+/// real tool, each in words of its own (an exact repeat of an open one is
+/// refused); returns its id.
 async fn outsiders_challenge(
     server: &EpiGraphMcpFull,
     viewer: &Viewer,
@@ -93,7 +94,10 @@ async fn outsiders_challenge(
         ChallengeclaimParams {
             claim_id: claim.to_string(),
             challenge_type: "factual_error".to_string(),
-            explanation: "the cited figure contradicts its own source".to_string(),
+            explanation: format!(
+                "the cited figure contradicts its own source {}",
+                Uuid::new_v4()
+            ),
         },
         Some(token),
     )
@@ -535,8 +539,11 @@ async fn a_deadlock_is_answered_as_retry(pool: PgPool) {
         assert_eq!(e.code, ErrorCode::INVALID_REQUEST, "{what}: {e:?}");
         assert!(e.message.contains("retry"), "{what}: {e:?}");
         assert_eq!(
-            e.data.as_ref().map(|d| d["retryable"].clone()),
-            Some(serde_json::json!(true)),
+            e.data,
+            Some(serde_json::json!({
+                "error": "deadlock", "kind": "conflict", "code": "lock_conflict",
+                "retryable": true, "challenge_id": id
+            })),
             "{what}: {e:?}"
         );
     }

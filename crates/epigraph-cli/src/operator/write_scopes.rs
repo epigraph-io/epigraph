@@ -187,7 +187,7 @@ pub struct Outcome {
 
 /// The operator facts recorded in each audit row (the database records
 /// `session_user` itself).
-fn operator_json(op: &Operator) -> Value {
+pub(super) fn operator_json(op: &Operator) -> Value {
     json!({
         "os_user": op.os_user,
         "os_user_source": "environment (SUDO_USER, USER, LOGNAME): advisory, settable by the \

@@ -141,21 +141,22 @@ fn assert_refused(what: &str, (status, body): (StatusCode, String)) {
     );
 }
 
-/// `POST /api/v1/contexts` with `access` and a body the handler itself
-/// refuses (an empty `context_type`): a route that resolves NO viewer (no
-/// `ViewerExtractor`; it gates on `claims:write` alone), where reaching the
-/// handler shows as its own 400 and nothing is written. A route that resolves
-/// a viewer would not show that the MIDDLEWARE, not the extractor, refuses.
+/// `POST /api/v1/ingest/structure-source` with `access` and a body the handler
+/// itself refuses (an unknown `format`): a route that resolves NO viewer (no
+/// `ViewerExtractor` and no pool; it gates on `claims:read` alone), where
+/// reaching the handler shows as its own 400. A route that resolves a viewer
+/// would not show that the MIDDLEWARE, not the extractor, refuses.
 async fn submit_viewerless(state: &AppState, access: &str) -> (StatusCode, String) {
     let body = serde_json::json!({
-        "name": "delegated viewerless probe",
-        "context_type": "",
+        "text": "delegated viewerless probe",
+        "source": { "title": "probe" },
+        "format": "no-such-format",
     });
     let resp = create_router(state.clone())
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/api/v1/contexts")
+                .uri("/api/v1/ingest/structure-source")
                 .header(header::AUTHORIZATION, format!("Bearer {access}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
@@ -170,9 +171,10 @@ async fn submit_viewerless(state: &AppState, access: &str) -> (StatusCode, Strin
 
 /// The delegation is checked on EVERY request that carries `dlg`, in the
 /// bearer middleware, not only where a viewer is resolved. `POST
-/// /api/v1/contexts` resolves none: a live delegation reaches its handler
-/// (which refuses the body itself, 400), and the same token is refused there
-/// with the switch off and on the next request after the link retires.
+/// /api/v1/ingest/structure-source` resolves none: a live delegation reaches
+/// its handler (which refuses the body itself, 400), and the same token is
+/// refused there with the switch off and on the next request after the link
+/// retires.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_dead_delegation_is_refused_at_a_route_that_resolves_no_viewer(pool: PgPool) {
     let d = delegation::live_delegation(&pool, "viewerless").await;
@@ -186,7 +188,7 @@ async fn a_dead_delegation_is_refused_at_a_route_that_resolves_no_viewer(pool: P
     );
     let (status, body) = submit_viewerless(&st, &access).await;
     assert!(
-        status == StatusCode::BAD_REQUEST && body.contains("context_type"),
+        status == StatusCode::BAD_REQUEST && body.contains("no-such-format"),
         "CALIBRATION: a live delegation reaches the handler, which refuses the body: \
          {status} {body}"
     );
@@ -785,7 +787,7 @@ async fn no_code_path_branches_on_the_client_type_of_sub_for_a_dlg_token(pool: P
         assert_admitted(&format!("sub = {row}: the viewer route"), viewer.clone());
         let (status, body) = submit_viewerless(&st, &access).await;
         assert!(
-            status == StatusCode::BAD_REQUEST && body.contains("context_type"),
+            status == StatusCode::BAD_REQUEST && body.contains("no-such-format"),
             "sub = {row}: the route without a viewer reaches its handler: {status} {body}"
         );
         answers.push((row, viewer.0, status));

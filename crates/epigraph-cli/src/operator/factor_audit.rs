@@ -185,7 +185,7 @@ use epigraph_db::repos::factor::bp_readable_factor_sql;
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -782,16 +782,12 @@ struct ManifestFile {
 
 impl ManifestFile {
     fn create(path: &Path) -> anyhow::Result<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .with_context(|| {
-                format!(
-                    "creating manifest {} (it must not exist: a manifest is never overwritten)",
-                    path.display()
-                )
-            })?;
+        let file = super::create_private(path).with_context(|| {
+            format!(
+                "creating manifest {} (it must not exist: a manifest is never overwritten)",
+                path.display()
+            )
+        })?;
         Ok(Self { file })
     }
 
@@ -1682,6 +1678,17 @@ pub async fn reverse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Owner-only whatever the umask: the file names rows of every group.
+    #[test]
+    fn the_manifest_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("op-factor-audit-{}.jsonl", Uuid::new_v4()));
+        ManifestFile::create(&path).expect("create");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn classes_parse_by_letter_or_name_and_never_x_or_ok() {

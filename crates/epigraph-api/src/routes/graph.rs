@@ -605,12 +605,13 @@ pub async fn expand(
         .collect();
     let filtered_edge_count = i64::try_from(hidden_by_type.len()).unwrap_or(i64::MAX);
 
-    // PR-07: `truncated` means "the budget cut this response short", so it is
-    // derived from the budget. Both it and `total_size` are viewer-scoped, so
-    // neither tells the caller about a member it cannot read.
+    // PR-07: `truncated` means "the budget cut this response short": there are
+    // members the caller can read beyond the returned `nodes`. A cluster that
+    // exactly fills the budget is complete. Both it and `total_size` are
+    // viewer-scoped, so neither tells the caller about a member it cannot read.
     Ok(Json(ExpandResponse {
         cluster_id,
-        truncated: nodes.len() as i64 >= budget,
+        truncated: total_size > nodes.len() as i64,
         total_size,
         nodes,
         edges,
@@ -746,6 +747,7 @@ pub struct NeighborhoodEdgeOut {
 #[derive(Debug, Serialize)]
 pub struct ThemeExpandResponse {
     pub theme_id: Uuid,
+    /// The budget left out a neighbourhood the caller can read.
     pub truncated: bool,
     pub neighborhoods: Vec<NeighborhoodOut>,
     pub neighborhood_edges: Vec<NeighborhoodEdgeOut>,
@@ -805,19 +807,29 @@ pub async fn themes_expand(
     };
 
     let budget = params.budget.max(1);
-    let neighborhoods: Vec<NeighborhoodOut> =
-        GraphViewRepository::theme_neighborhoods(&mut *read, &viewer, run_id, theme_id, budget)
-            .await
-            .map_err(internal_db)?
-            .into_iter()
-            .map(|n| NeighborhoodOut {
-                id: n.id,
-                label: n.label,
-                size: n.size,
-                mean_betp: n.mean_betp,
-                dominant_frame_id: n.dominant_frame_id,
-            })
-            .collect();
+    // One row past the budget distinguishes "cut" from "exactly fit".
+    let mut rows = GraphViewRepository::theme_neighborhoods(
+        &mut *read,
+        &viewer,
+        run_id,
+        theme_id,
+        budget.saturating_add(1),
+    )
+    .await
+    .map_err(internal_db)?;
+    let kept = usize::try_from(budget).unwrap_or(usize::MAX);
+    let truncated = rows.len() > kept;
+    rows.truncate(kept);
+    let neighborhoods: Vec<NeighborhoodOut> = rows
+        .into_iter()
+        .map(|n| NeighborhoodOut {
+            id: n.id,
+            label: n.label,
+            size: n.size,
+            mean_betp: n.mean_betp,
+            dominant_frame_id: n.dominant_frame_id,
+        })
+        .collect();
 
     if neighborhoods.is_empty() {
         return Ok(Json(synthesize_pre_run_response(theme_id, &theme)));
@@ -838,7 +850,7 @@ pub async fn themes_expand(
 
     Ok(Json(ThemeExpandResponse {
         theme_id,
-        truncated: false,
+        truncated,
         neighborhoods,
         neighborhood_edges: edges,
     }))

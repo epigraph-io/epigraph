@@ -1066,36 +1066,50 @@ impl AgentRepository {
     /// registered. Re-marking an existing row is an operator task; a
     /// declaration that finds a row of another kind logs a warning naming it.
     ///
+    /// Runs on the caller's connection, usually its transaction: the INSERT is
+    /// in a SAVEPOINT, so a lost race leaves that transaction usable for the
+    /// re-find.
+    ///
     /// # Errors
     /// As [`Self::create_or_get`].
-    pub async fn create_or_get_declaring(
-        pool: &PgPool,
+    pub async fn create_or_get_declaring_conn(
+        conn: &mut sqlx::PgConnection,
         agent: &Agent,
         seed_derived: bool,
     ) -> Result<(Agent, bool), DbError> {
-        if !seed_derived {
-            return Self::create_or_get(pool, agent).await;
-        }
-        if let Some(existing) = Self::get_by_public_key(pool, &agent.public_key).await? {
-            // Ignored, but never silently: an author registered before
-            // `seed-derived` existed is still a live signer, and only the
-            // operator repair (re-mark, revoke its client) closes it.
-            let kind = Self::key_kind_of_public_key(pool, &agent.public_key).await?;
-            if kind.as_deref() != Some(KEY_KIND_SEED_DERIVED) {
-                tracing::warn!(
-                    agent_id = %existing.id.as_uuid(),
-                    stored_key_kind = kind.as_deref().unwrap_or("?"),
-                    "seed-derived declaration NOT applied: the key is already registered under \
-                     another key_kind; re-marking it is an operator task (backlog 57943a39)"
-                );
+        use sqlx::Acquire;
+        if let Some(existing) = Self::get_by_public_key(&mut *conn, &agent.public_key).await? {
+            if seed_derived {
+                // Ignored, but never silently: an author registered before
+                // `seed-derived` existed is still a live signer, and only the
+                // operator repair (re-mark, revoke its client) closes it.
+                let kind = Self::key_kind_of_public_key(&mut *conn, &agent.public_key).await?;
+                if kind.as_deref() != Some(KEY_KIND_SEED_DERIVED) {
+                    tracing::warn!(
+                        agent_id = %existing.id.as_uuid(),
+                        stored_key_kind = kind.as_deref().unwrap_or("?"),
+                        "seed-derived declaration NOT applied: the key is already registered \
+                         under another key_kind; re-marking it is an operator task (backlog \
+                         57943a39)"
+                    );
+                }
             }
             return Ok((existing, false));
         }
-        let mut conn = pool.acquire().await?;
-        match Self::create_seed_derived_conn(&mut conn, agent).await {
-            Ok(created) => Ok((created, true)),
+        let mut sp = conn.begin().await?;
+        let inserted = if seed_derived {
+            Self::create_seed_derived_conn(&mut sp, agent).await
+        } else {
+            Self::create_conn(&mut sp, agent).await
+        };
+        match inserted {
+            Ok(created) => {
+                sp.commit().await?;
+                Ok((created, true))
+            }
             Err(DbError::DuplicateKey { .. }) => {
                 // Lost a concurrent registration race: re-find.
+                sp.rollback().await?;
                 match Self::get_by_public_key(&mut *conn, &agent.public_key).await? {
                     Some(existing) => Ok((existing, false)),
                     None => Err(DbError::InvalidData {

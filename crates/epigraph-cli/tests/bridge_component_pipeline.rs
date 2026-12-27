@@ -13,7 +13,9 @@ use uuid::Uuid;
 async fn pipeline_dry_run_with_isolated_components(pool: PgPool) {
     use epigraph_cli::bridge::candidates::{build_candidate_table, CandidateTableLifetime};
     use epigraph_cli::bridge::components::compute_components;
-    use epigraph_cli::rerank::{find_candidates_from_table, rerank_candidates, RerankConfig};
+    use epigraph_cli::rerank::{
+        find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig,
+    };
 
     // Seed: agent + 2 disconnected components, each with one level=3 atom
     // that has a 1536d embedding.
@@ -38,8 +40,9 @@ async fn pipeline_dry_run_with_isolated_components(pool: PgPool) {
         zeros[0] = mag.to_string();
         let pgvec = format!("[{}]", zeros.join(","));
         sqlx::query(
-            "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, properties, embedding) \
-             VALUES ($1, $2, $3, $4, 0.5, jsonb_build_object('level', 3), $5::vector)",
+            "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, properties, embedding, visibility, owner_group_id) \
+             VALUES ($1, $2, $3, $4, 0.5, jsonb_build_object('level', 3), $5::vector, 'public', \
+             (SELECT id FROM groups WHERE kind = 'world' LIMIT 1))",
         )
         .bind(id)
         .bind(format!("a-{id}"))
@@ -85,6 +88,7 @@ async fn pipeline_dry_run_with_isolated_components(pool: PgPool) {
         model: None,
         dry_run: true, // dry-run: no edge creation
         limit: None,
+        scope: ClaimScope::PublicCurrent,
         verbose: false,
     };
     let candidates = find_candidates_from_table(&mut tx, &table, &config)

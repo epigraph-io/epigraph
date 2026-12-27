@@ -163,7 +163,12 @@ pub async fn derive_source_key(pool: &PgPool, claim_id: Uuid) -> Result<SourceKe
     // it withdraws a claim-to-claim assertion. Applying it to structural
     // provenance would make a claim's own source unresolvable, which is a
     // different and much worse failure than the one retraction exists to fix.
-    // No code path retracts an `asserts` edge.
+    // `edge_factor::edge_source_is_intra` asks a narrower question and DOES
+    // read only edges in force: there a stale paper wrongly discounts an
+    // independent source, while here it only withholds a match candidate, and
+    // a missing one lets a paper corroborate itself. `merge-papers` closes a
+    // paper's `asserts` edge only beside one in force on the same paper row,
+    // so there the two readings agree.
     //
     // DECOMPOSITION ANCESTRY. An atom that `decompose_claims` splits out of a
     // paper-asserted compound gets the parent's `agent_id` and a

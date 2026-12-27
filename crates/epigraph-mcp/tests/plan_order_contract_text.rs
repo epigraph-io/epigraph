@@ -159,6 +159,30 @@ fn get_workflow_plan_names_chain_order_outside_the_digest() {
     );
 }
 
+/// `get_workflow_plan` says when it answers with a reconstructed order, that
+/// the order has no digest, and what the run and marker tools do with such a
+/// plan; `start_workflow_run` says its `wfd1` can be null.
+#[test]
+fn a_reconstructed_order_is_described_as_no_frozen_plan() {
+    let d = description("get_workflow_plan");
+    for needle in [
+        "When no executes edge you see has a plan_index and you can read a live target, items is \
+         empty and reconstructed holds",
+        "unresolved_reasons and no items when those edges do not fix one order",
+        "It is not the frozen plan, has no digest",
+        "start_workflow_run on it starts a run with wfd1 null",
+        "a report under that run is accepted",
+        "set_workflow_portability refuses to mark it",
+        "It can differ from chain_order: an outcome report's step_index is the position in \
+         chain_order, not in reconstructed",
+    ] {
+        assert!(d.contains(needle), "missing {needle:?}; got: {d}");
+    }
+    let d = description("start_workflow_run");
+    let needle = "wfd1 is null when the plan has no digest";
+    assert!(d.contains(needle), "missing {needle:?}; got: {d}");
+}
+
 /// `get_workflow_plan` names the row's `owner_group_id` (the group that owns
 /// the generation) and says it is outside the digest, as `chain_order` is.
 #[test]

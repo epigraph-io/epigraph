@@ -11,7 +11,9 @@
 //! one registry; they are re-exported here under their old paths. The
 //! coverage tests stay here because they need the tool router
 //! (`EpiGraphMcpFull::all_tools_json`), which is this crate's. **Adding a new
-//! tool?** Add its row to `crates/epigraph-service/src/catalog.rs`.
+//! tool?** Add its row to `crates/epigraph-service/src/catalog.rs`, and its
+//! HTTP twin's scope to `tests/support/scope_twins.rs`: `tests/scope_parity.rs`
+//! fails when a tool has no row there or asks for another scope than its twin.
 
 pub use epigraph_service::catalog::{required_scope, CLAIMS_ADMIN, SCOPE_MAP};
 
@@ -218,33 +220,39 @@ mod tests {
     fn claim_acts_are_write_scoped() {
         assert_eq!(required_scope("supersede_claim"), Some("claims:write"));
         assert_eq!(required_scope("mark_duplicate"), Some("claims:write"));
-        assert_eq!(required_scope("apply_label_dedup"), Some("claims:write"));
         assert_eq!(required_scope("unmark_duplicate"), Some("claims:write"));
-        assert_eq!(required_scope("revert_label_dedup"), Some("claims:write"));
         // The claim owner's resolution of a challenge (R-3/R-13): the tool
         // tests call it directly, past the router's scope check.
         assert_eq!(required_scope("resolve_challenge"), Some("claims:write"));
         // The challenger's withdrawal: the scope that files a challenge, and
         // the HTTP twin's (`POST /api/v1/challenges/:id/withdraw`).
         assert_eq!(required_scope("withdraw_challenge"), Some("claims:write"));
-        // Retracting one BBA (R-79): the tool tests call it directly too.
-        assert_eq!(required_scope("retract_bba"), Some("claims:write"));
-        // Un-retracting one BBA (R-103): called directly by its tests too.
-        assert_eq!(required_scope("unretract_bba"), Some("claims:write"));
     }
 
-    /// Plan and probe only read, so a `claims:read` bearer reaches them; apply
-    /// writes (above). Asserted by name: the label-dedup tool tests call the
-    /// tool functions directly and never pass through the router's scope
-    /// check, and the coverage test passes for any mapping.
+    /// Backlog c2dbcf27: the edge writers ask for `edges:write`,
+    /// and the tools that write or withdraw belief evidence for
+    /// `evidence:write`. Asserted by name, because their tool tests call the
+    /// functions directly, past the router's scope check, and the coverage
+    /// test passes for any mapping.
     #[test]
-    fn label_dedup_reads_are_read_scoped() {
-        assert_eq!(required_scope("plan_label_dedup"), Some("claims:read"));
-        assert_eq!(required_scope("probe_label_dedup"), Some("claims:read"));
-        assert_eq!(
-            required_scope("label_dedup_index_view"),
-            Some("claims:read")
-        );
+    fn edge_and_evidence_writers_ask_for_their_own_scopes() {
+        for tool in [
+            "batch_link_epistemic",
+            "link_alternative",
+            "link_epistemic",
+            "link_hierarchical",
+            "patch_edge",
+        ] {
+            assert_eq!(required_scope(tool), Some("edges:write"), "{tool}");
+        }
+        for tool in [
+            "retract_bba",
+            "submit_ds_evidence",
+            "unretract_bba",
+            "update_with_evidence",
+        ] {
+            assert_eq!(required_scope(tool), Some("evidence:write"), "{tool}");
+        }
     }
 
     /// The three maintenance tools act across every tenant on a bypass viewer,

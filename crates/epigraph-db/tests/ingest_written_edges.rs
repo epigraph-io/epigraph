@@ -782,6 +782,77 @@ async fn a_retracted_or_unmarked_row_still_stops_the_write(pool: PgPool) {
     }
 }
 
+/// One REPEAT of a fact was retired (`epigraph-operator
+/// retire-repeated-edges`), not the fact: while an identical row is in force
+/// the retired one stops no other principal's ingest. Once that row is
+/// retracted too, the fact is withdrawn and the write stops as before; and a
+/// row with other properties is no copy.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_repeat_stops_no_other_ingest_while_its_copy_is_in_force(pool: PgPool) {
+    let scoped = app_pool(&pool).await;
+    let (first, _) = fixture::seed_agent_with_group(&pool, "ingest-runner-one").await;
+    let (second, _) = fixture::seed_agent_with_group(&pool, "ingest-runner-two").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "Philippa Oakhanger").await;
+    for (doi, change, close_copy, writes) in [
+        ("10.9999/marker.repeat.copy", "{}", false, true),
+        (
+            "10.9999/marker.repeat.other",
+            "{\"position\": 7}",
+            false,
+            false,
+        ),
+        ("10.9999/marker.repeat.withdrawn", "{}", true, false),
+    ] {
+        let p = paper(&pool, doi).await;
+        let (a, _) = walk_write(
+            &pool,
+            &scoped,
+            first,
+            (author, "agent"),
+            (p, "paper"),
+            "authored",
+        )
+        .await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config($1, 'on', true)")
+            .bind(SETTING)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let copy: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                properties, labels) \
+             SELECT source_id, source_type, target_id, target_type, relationship, \
+                    properties || $2::jsonb, labels FROM edges WHERE id = $1 RETURNING id",
+        )
+        .bind(a.id)
+        .bind(change)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the copy");
+        tx.commit().await.unwrap();
+        let mut closed = vec![a.id];
+        if close_copy {
+            closed.push(copy);
+        }
+        sqlx::query("UPDATE edges SET valid_to = now() - interval '1 second' WHERE id = ANY($1)")
+            .bind(&closed)
+            .execute(&pool)
+            .await
+            .expect("retire");
+        let (_, created) = walk_write(
+            &pool,
+            &scoped,
+            second,
+            (author, "agent"),
+            (p, "paper"),
+            "authored",
+        )
+        .await;
+        assert_eq!(created, writes, "{doi}");
+    }
+}
+
 /// 198 installs the guard BEFORE it strips the pre-existing markers. In the
 /// other order an application insert carrying the key could commit between
 /// the strip and the trigger (the strip's UPDATE does not block an INSERT)

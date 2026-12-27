@@ -3,7 +3,10 @@
 
 Phase 1b of issue #197. Run AFTER migration 045 is applied via Phase 1a deploy.
 
-Populates `mass_functions.locality_tag` for the ~279 894 BBAs written before the
+There is NO undo. Do a dry run first (the default), and take a backup before
+`--execute`.
+
+Populates `mass_functions.locality_tag` for the BBAs written before the
 column existed, using the same intra-source-evidence heuristic that
 `backfill_intra_source_evidence_discount.py` uses to decide which claims to
 discount. Unlike that script, this one does NOT mutate numeric reliability;
@@ -12,7 +15,9 @@ the tag and computes effective source_strength dynamically.
 
 Tags emitted:
   * `intra`   — claim has ≥1 evidence row whose `properties->>'doi'` matches
-                the DOI of the paper asserting the claim.
+                the DOI of the paper asserting the claim, over `asserts`
+                edges in force (`intra_source.intra_exists_sql`, which also
+                states how DOIs are compared and what it misses).
   * `cross`   — claim has evidence rows, but none of them are intra-source.
   * `unknown` — claim has no evidence rows (or whatever the default was);
                 left as-is, the column's default.
@@ -23,7 +28,8 @@ its BBAs, even the ones derived from cross-source evidence. The long-term fix
 is per-BBA provenance (`mass_functions.evidence_id` — Phase 3 in the plan).
 
 Idempotency: every UPDATE has a `WHERE locality_tag = 'unknown'` guard, so
-already-tagged rows are skipped. A re-run finds zero candidates. The forward
+already-tagged rows are skipped. A re-run finds zero candidates. Retracted
+rows are skipped too, and counted. The forward
 write path (Phase 1a) also emits tags directly, so newly-written BBAs are
 naturally excluded.
 
@@ -50,32 +56,17 @@ import sys
 
 import psycopg2
 
+from intra_source import intra_exists_sql
 from maintenance_dsn import (
     maintenance_dsn,
     require_maintenance_session,
     warn_unless_maintenance_session,
 )
 
-
-
 # Predicate fragments. The "intra" predicate matches BBAs whose claim has at
 # least one evidence row whose DOI matches the paper asserting the claim. The
 # "any-evidence" predicate matches BBAs whose claim has any evidence row.
-INTRA_EXISTS_SQL = """
-EXISTS (
-    SELECT 1
-      FROM evidence e
-      JOIN edges ed
-        ON ed.target_id = e.claim_id
-       AND ed.relationship = 'asserts'
-       AND ed.source_type = 'paper'
-      JOIN papers p
-        ON p.id = ed.source_id
-       AND p.doi = e.properties->>'doi'
-     WHERE e.claim_id = mf.claim_id
-       AND e.properties ? 'doi'
-)
-"""
+INTRA_EXISTS_SQL = intra_exists_sql()
 
 ANY_EVIDENCE_EXISTS_SQL = """
 EXISTS (
@@ -89,6 +80,7 @@ UPDATE_INTRA_SQL = f"""
 UPDATE mass_functions mf
    SET locality_tag = 'intra'
  WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NULL
    AND {INTRA_EXISTS_SQL}
 """
 
@@ -96,6 +88,7 @@ UPDATE_CROSS_SQL = f"""
 UPDATE mass_functions mf
    SET locality_tag = 'cross'
  WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NULL
    AND {ANY_EVIDENCE_EXISTS_SQL}
 """
 
@@ -106,19 +99,31 @@ UPDATE mass_functions mf
 DELTA_INTRA_SQL = f"""
 SELECT COUNT(*) FROM mass_functions mf
  WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NULL
    AND {INTRA_EXISTS_SQL}
 """
 
 DELTA_CROSS_SQL = f"""
 SELECT COUNT(*) FROM mass_functions mf
  WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NULL
    AND NOT {INTRA_EXISTS_SQL}
+   AND {ANY_EVIDENCE_EXISTS_SQL}
+"""
+
+# A retracted row is kept for audit and migration 184 refuses a rewrite of its
+# tag, so one in scope would abort the whole run. It is skipped and counted.
+RETRACTED_SKIPPED_SQL = f"""
+SELECT COUNT(*) FROM mass_functions mf
+ WHERE mf.locality_tag = 'unknown'
+   AND mf.retracted_at IS NOT NULL
    AND {ANY_EVIDENCE_EXISTS_SQL}
 """
 
 BUCKET_COUNTS_SQL = """
 SELECT locality_tag, COUNT(*)
   FROM mass_functions
+ WHERE retracted_at IS NULL
  GROUP BY locality_tag
 """
 
@@ -135,7 +140,7 @@ def column_exists(conn) -> bool:
 
 
 def current_bucket_counts(conn) -> dict[str, int]:
-    """Return {tag: count} for every distinct locality_tag value present."""
+    """Return {tag: live rows} for every distinct locality_tag value present."""
     with conn.cursor() as cur:
         cur.execute(BUCKET_COUNTS_SQL)
         rows = cur.fetchall()
@@ -193,7 +198,10 @@ def execute_backfill(conn) -> tuple[int, int]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n", 1)[0],
+        epilog="There is no undo: do a dry run first (the default), without --execute.",
+    )
     parser.add_argument(
         "--database-url",
         default=None,
@@ -201,7 +209,7 @@ def main() -> int:
     parser.add_argument(
         "--execute",
         action="store_true",
-        help="Commit the UPDATEs. Default is dry-run (no writes).",
+        help="Commit the UPDATEs; they cannot be undone. Default is dry-run (no writes).",
     )
     args = parser.parse_args()
     # No built-in default (backlog 62bdae04): with no flag and no
@@ -228,6 +236,7 @@ def main() -> int:
         return 2
 
     before = current_bucket_counts(conn)
+    print(f"retracted rows skipped (not in the tables below): {scalar(conn, RETRACTED_SKIPPED_SQL)}")
 
     if not args.execute:
         # Compute deltas WITHOUT writing. The cross delta mirrors the

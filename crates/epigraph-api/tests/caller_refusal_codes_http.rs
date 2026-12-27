@@ -123,7 +123,9 @@ async fn a_registered_system_key_answers_409_with_agk01_over_http(pool: PgPool) 
     .await
     .expect("seed the caller");
 
-    let app = create_router(AppState::with_db(pool.clone(), ApiConfig::default()));
+    let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+    state.scoped = Some(fixture::scoped_pool(&pool).await);
+    let app = create_router(state);
     let request = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/agents")

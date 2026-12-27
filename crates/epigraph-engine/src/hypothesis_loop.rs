@@ -26,10 +26,10 @@ use epigraph_core::{AgentId, ClaimId, Evidence, EvidenceType, TenancyDecl, Truth
 use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AnalysisRecord, AnalysisRepository, BbaSlot, ClaimRepository, DbError, EdgeRepository,
-    EvidenceEdge, EvidenceRepository, ExperimentRepository, ExperimentResultRepository,
-    ExperimentResultRow, FactorRepository, FrameRepository, HypothesisRepository,
-    MassFunctionRepository, PromotionStanding,
+    AnalysisRepository, BbaSlot, ClaimRepository, DbError, EdgeRepository, EvidenceEdge,
+    EvidenceRepository, ExperimentRepository, ExperimentResultRepository, ExperimentResultRow,
+    FactorRepository, FrameRepository, HypothesisRepository, MassFunctionRepository, NewAnalysis,
+    PromotionStanding,
 };
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -741,7 +741,7 @@ pub async fn analyze(
 
     let analysis_id = AnalysisRepository::insert(
         &mut *conn,
-        &AnalysisRecord {
+        &NewAnalysis {
             id: Uuid::new_v4(),
             analysis_type: "automated".to_string(),
             method_description: "Error-derived mass function from experimental measurements"
@@ -749,8 +749,6 @@ pub async fn analyze(
             inference_path: "novel".to_string(),
             constraints: None,
             coverage_context: serde_json::json!({}),
-            // The input is the `interpreted_by` edge; the array is legacy.
-            input_evidence_ids: Vec::new(),
             agent_id: author,
             properties: serde_json::json!({
                 "scope_limitations": request.scope_limitations,
@@ -828,6 +826,10 @@ pub async fn analyze(
         .await
         .map_err(reading("Failed to read the hypothesis's status"))?;
     let frame_id = frame_named(&mut *conn, viewer, frame_name).await?;
+    // Before the store, as every BBA writer that refolds takes it.
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, hypothesis_id)
+        .await
+        .map_err(writing("Failed to lock the hypothesis"))?;
     MassFunctionRepository::store_in_slot(
         &mut *conn,
         hypothesis_id,

@@ -396,7 +396,7 @@ def main() -> int:
     print(f"Anchoring {len(claims)} paper L{args.level} claims (layer={args.layer}). "
           f"Concurrency: {args.concurrency}")
 
-    judged = failed = 0
+    judged = failed = fatal = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as ex:
         futures = {ex.submit(anchor_worker, c, args, api): c for c in claims}
         for fut in concurrent.futures.as_completed(futures):
@@ -405,14 +405,20 @@ def main() -> int:
                 judged += claim_judged
                 failed += claim_failed
             except Exception as e:
+                fatal += 1
                 cid = str(futures[fut].get("id", "?"))
                 print(f"[fatal] {cid}: {e}", file=sys.stderr)
 
     if failed:
         print(f"{failed} of {judged} judge calls failed; the claims they belong to "
               "are not marked and the next run judges them again.", file=sys.stderr)
-    # No verdict at all means the judge is unavailable, not that nothing matched.
-    return 1 if judged and failed == judged else 0
+    if fatal:
+        print(f"{fatal} of {len(claims)} claims ended in an error; each is named above, "
+              "is not marked, and the next run takes it again.", file=sys.stderr)
+    # A claim whose worker raised (a refused write, a lost connection) was not
+    # anchored, so the run fails. No verdict at all means the judge is
+    # unavailable, not that nothing matched.
+    return 1 if fatal or (judged and failed == judged) else 0
 
 
 if __name__ == "__main__":

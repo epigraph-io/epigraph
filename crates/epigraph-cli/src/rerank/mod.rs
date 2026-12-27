@@ -12,11 +12,11 @@
 pub mod candidates;
 pub mod core;
 pub mod errors;
-mod prompt;
+pub(crate) mod prompt;
 
 pub use candidates::DiscardReason;
 pub use core::{
     find_candidates_from_table, rerank_candidates, rerank_candidates_table, rerank_global_join,
-    PerPairDiscard, PerPairVerdict, RerankConfig, RerankSummary,
+    ClaimScope, PerPairDiscard, PerPairVerdict, RerankConfig, RerankReport, RerankSummary,
 };
 pub use errors::RerankError;

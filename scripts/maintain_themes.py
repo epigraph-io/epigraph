@@ -35,6 +35,10 @@ Phase 3 recomputes nothing. A centroid averages every member claim, private
         recompute_theme_centroids            # dry run: counts per theme
         recompute_theme_centroids --apply
 
+    Run it whatever this script returned, and report this script's exit code
+    afterwards. Exit 1 means that a reassignment was refused or failed; the other
+    changes are written, so the centroids need the recompute all the same.
+
 Usage:
     python3 scripts/maintain_themes.py [--dry-run] [--api-url URL]
 
@@ -323,7 +327,8 @@ def main():
         f"  -> Checked {misplaced_stats['checked']}, "
         f"reassigned {misplaced_stats['reassigned']}, "
         f"unthemed {misplaced_stats['unthemed']}, "
-        f"kept {misplaced_stats['kept']}",
+        f"kept {misplaced_stats['kept']}, "
+        f"errors {misplaced_stats['errors']}",
         file=sys.stderr,
     )
 
@@ -364,19 +369,19 @@ def main():
     else:
         print("  -> No new theme candidates detected", file=sys.stderr)
 
-    # Output structured results
+    # Output structured results. No centroid or theme count here: this script
+    # recomputes neither (step 3), recompute_theme_centroids reports them.
     result = {
         "assigned": assigned,
         "phase_1_5_misplaced": misplaced_stats,
         "splits": total_splits,
         "split_candidates": splits[:10] if splits else [],
-        "centroids_updated": updated,
-        "total_themes": len(themes) if themes else 0,
         "new_theme_candidates": new_themes[:10] if new_themes else [],
-        "top_themes": [{"id": t["id"], "label": t["label"], "count": t["claim_count"]} for t in (themes or [])[:10]],
     }
     print(json.dumps(result, indent=2))
-    return 0
+    # A refused reassignment must not look like a healthy run to a chain or a
+    # timer. The other phases have run; a rerun evaluates the same claims again.
+    return 1 if misplaced_stats["errors"] else 0
 
 
 if __name__ == "__main__":

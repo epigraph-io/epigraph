@@ -729,7 +729,7 @@ if want review_http; then
   VP1=$(seed "Review victim public one $LABEL" public "$(personal_group "$V")" "$V")
   VP2=$(seed "Review victim public two $LABEL" public "$(personal_group "$V")" "$V")
   VE=$(q "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) VALUES ('$VP1','claim','$VP2','claim','decomposes_to','{}'::jsonb) RETURNING id" | head -1)
-  as_bearer "$(q "SELECT gen_random_uuid()")" "$ATK" claims:read,claims:write
+  as_bearer "$(q "SELECT gen_random_uuid()")" "$ATK" claims:read,claims:write,edges:write
   R=$(tool patch_edge "{\"edge_id\":\"$VE\",\"valid_to\":\"2020-01-01T00:00:00Z\"}")
   echo "   patch_edge stranger on the victim's edge (owner_group=$(q "SELECT owner_group_id FROM edges WHERE id='$VE'" | cut -c1-8)) (expect ERR): $(verdict "$R") | valid_to=$(q "SELECT COALESCE(valid_to::text,'open') FROM edges WHERE id='$VE'")"
 

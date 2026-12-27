@@ -29,6 +29,26 @@ pub struct DivergenceRow {
 pub struct DivergenceRepository;
 
 impl DivergenceRepository {
+    /// Delete every record of `claim_id`; returns how many. Each compares the
+    /// claim's fold as it was, so one whose inputs were replaced goes, and its
+    /// next evidence write records another.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the statement fails.
+    #[instrument(skip(executor))]
+    pub async fn delete_for_claim<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        claim_id: Uuid,
+    ) -> Result<u64, DbError> {
+        Ok(
+            sqlx::query("DELETE FROM ds_bayesian_divergence WHERE claim_id = $1")
+                .bind(claim_id)
+                .execute(executor)
+                .await?
+                .rows_affected(),
+        )
+    }
+
     /// Store a divergence measurement.
     ///
     /// `pignistic_prob` is clamped to [0, 1] and NaN is mapped to 0.0 before

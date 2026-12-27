@@ -37,7 +37,7 @@
 //!    embedding sits well inside the 0.05 band and each run silently collapsed
 //!    into the PRIOR run's claim, destroying the time series the report exists
 //!    to build (backlog `a3e63a12` weekly backfill report, `0a97ba24`
-//!    norcal-rfp generator status). Hatch 1 was the documented workaround and
+//!    weekly generator status). Hatch 1 was the documented workaround and
 //!    it did not hold: it has to be re-asserted at every call site.
 //!
 //!    A labelled status claim gets the SAME semantics as
@@ -109,7 +109,7 @@ pub const DEFAULT_NOVELTY_THRESHOLD: f64 = 0.05;
 
 /// Labels that mark a claim as a templated per-run status or telemetry report,
 /// exempt from novelty suppression (see the module docs' escape hatch 2).
-/// Defined in `epigraph-core`, which documents each entry, so the CLI's
+/// Defined in `epigraph-core`, which documents both entries, so the CLI's
 /// `cross_source_sweep --recent` drain shares the list without naming this
 /// crate (crate layering, backlog 93e01896).
 pub use epigraph_core::labels::STATUS_CLAIM_LABELS;
@@ -860,6 +860,10 @@ pub async fn corroborate(
     }
 
     let edge_key = server.edge_signing_key().await?;
+    // Before the first write, as `update_with_evidence` takes it.
+    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, existing_id)
+        .await
+        .map_err(internal_error)?;
     match EvidenceRepository::create_with_source_url(
         &mut *tx,
         ev.evidence,
@@ -1249,13 +1253,11 @@ mod tests {
         for lookalike in [
             "telemetry-design",
             "Telemetry",
-            "norcal-rfp-gen-status-v2",
-            "rfp-gen-status",
+            "status-v2",
+            // A reporter's own `*-status` label exempts nothing: the reporter
+            // adds `status` (backlog f90ae7fe).
             "per-exit-status",
-            // The journal's topic label stays armed; only its status label is
-            // exempt (backlog ea5fdd7f).
             "daily-journal",
-            "journal",
         ] {
             assert!(
                 !is_status_claim(&[lookalike.to_string()]),
@@ -1268,9 +1270,9 @@ mod tests {
     /// exempt labels in their `novelty_threshold` descriptions. Those strings
     /// are hand-written, so this pins them to [`STATUS_CLAIM_LABELS`]: adding a
     /// label to the constant without updating both descriptions fails here.
-    /// Whole-token match, not substring: `gen-status` is a substring of
-    /// `norcal-rfp-gen-status`, so `contains` would not notice the bare form
-    /// going missing.
+    /// Whole-token match, not substring, so a longer word containing a label
+    /// does not hide the label going missing. The descriptions name no other
+    /// label: the text between `labelled` and the parenthesis is the list.
     #[test]
     fn tool_schema_descriptions_list_every_status_label() {
         fn novelty_threshold_description(schema: schemars::Schema, tool: &str) -> String {
@@ -1310,18 +1312,19 @@ mod tests {
             }
             // `status` is also an ordinary word of the text ("recurring status
             // reports"), so the token check cannot see the label go missing
-            // from the list. Pin the list's head instead: the generic labels
-            // first, before the legacy product labels (backlog 093a17b1).
+            // from the list. Pin the whole list instead, which also fails on a
+            // label the constant does not hold (backlog f90ae7fe).
             let (_, list) = description
                 .split_once(" labelled ")
                 .unwrap_or_else(|| panic!("{tool}: the label list opens with `labelled`"));
-            assert!(
-                list.starts_with(
-                    "status or telemetry, the generic status labels, or with one \
-                                  of the legacy product labels gen-status,"
-                ),
-                "{tool}'s novelty_threshold description lists `status` and `telemetry` first \
-                 and calls the rest legacy: {description}"
+            let (list, _) = list
+                .split_once(" (")
+                .unwrap_or_else(|| panic!("{tool}: the label list ends at a parenthesis"));
+            assert_eq!(
+                list,
+                STATUS_CLAIM_LABELS.join(" or "),
+                "{tool}'s novelty_threshold description names exactly the exempt labels: \
+                 {description}"
             );
         }
     }
@@ -1331,7 +1334,7 @@ mod tests {
     /// the caller's value through untouched.
     #[test]
     fn status_label_overrides_any_caller_supplied_threshold() {
-        let status = vec!["grant-gen-status".to_string()];
+        let status = vec!["status".to_string()];
         assert!(effective_threshold(DEFAULT_NOVELTY_THRESHOLD, &status).abs() < f64::EPSILON);
         assert!(effective_threshold(0.9, &status).abs() < f64::EPSILON);
         let plain = vec!["backlog".to_string()];

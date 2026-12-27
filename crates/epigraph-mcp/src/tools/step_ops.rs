@@ -72,9 +72,27 @@ fn success_json<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
     )]))
 }
 
+/// [`epigraph_db::DbError::is_deadlock`] for a driver error the executor did
+/// not wrap.
+fn is_deadlock(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .as_deref()
+        == Some("40P01")
+}
+
 fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> McpError {
+    use epigraph_ingest_executor::IngestExecutorError as X;
     use epigraph_ingest_executor::StepOpError as E;
     match e {
+        // The call gave way to another change of the same plan or steps:
+        // nothing was written, and it says so with `retryable: true`.
+        E::Repo(db) | E::Executor(X::Repository(db)) if db.is_deadlock() => {
+            crate::errors::deadlock_retry()
+        }
+        E::Db(db) | E::Executor(X::Database(db)) if is_deadlock(&db) => {
+            crate::errors::deadlock_retry()
+        }
         E::Invalid(msg) => invalid_params(msg),
         // A missing workflow or step: INVALID_PARAMS as before, kind
         // `not_found` (the bare canonical name a `WorkflowNotFound` carries

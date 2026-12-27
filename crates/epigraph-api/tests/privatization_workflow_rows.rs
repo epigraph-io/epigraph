@@ -22,6 +22,9 @@
 //! policies and 183's visibility guard on `workflows` are exercised rather
 //! than bypassed by the superuser.
 
+#[allow(dead_code)]
+mod common;
+
 #[path = "privatization_fixture.rs"]
 mod fx;
 
@@ -790,4 +793,154 @@ async fn the_last_step_of_a_revert_checks_the_dispatcher(pool: PgPool) {
     }
     assert_eq!(row(&pool, workflow).await.0, "group");
     assert_eq!(fx::plan_state(&pool, plan).await, "failed");
+}
+
+/// Whether a backend of this test's database waits for a lock while it runs a
+/// statement that contains `statement`, polled until one does or `task`
+/// finishes (deadline 30 s).
+async fn waits_in<T>(pool: &PgPool, statement: &str, task: &tokio::task::JoinHandle<T>) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND strpos(query, $1) > 0)",
+        )
+        .bind(statement)
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting {
+            return true;
+        }
+        if task.is_finished() {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// `POST /api/v1/workflows/steps/:step/evolve` as `agent`, on the application
+/// role.
+async fn evolve_step(
+    pool: &PgPool,
+    agent: Uuid,
+    step: Uuid,
+) -> tokio::task::JoinHandle<axum::http::StatusCode> {
+    use tower::ServiceExt;
+    let scoped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &viewer_fixture::database_url_for(pool).await,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
+    let state = epigraph_api::AppState::with_scoped_pool(scoped, Default::default());
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+    let router = epigraph_api::routes::create_router(state);
+    let token = common::mint_token_with_agent(&["claims:read", "claims:write"], agent);
+    let body = serde_json::json!({
+        "parent_id": step, "content": "the step, revised", "edge_type": "revises",
+    });
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/workflows/steps/{step}/evolve"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("request");
+    tokio::spawn(async move { router.oneshot(request).await.expect("router").status() })
+}
+
+/// An apply batch and an `evolve_step` of a step of the plan it moves take the
+/// plan first and the claims after, so whichever arrives second waits at the
+/// plan. In both orders the job finishes, the claim and the plan have moved,
+/// and the evolve succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_batch_and_an_evolve_of_its_plan_wait_for_each_other(pool: PgPool) {
+    const PLANS: &str = "FROM public.workflows w";
+    const CLAIMS: &str = "ORDER BY c.id FOR NO KEY UPDATE OF c";
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    for batch_first in [true, false] {
+        let name = format!("raced-plan-{batch_first}");
+        let step = structural_claim(&pool, &world, &format!("{name} step"), 2).await;
+        sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+            .bind(step)
+            .bind(world.target_group)
+            .execute(&pool)
+            .await
+            .expect("a step its author's group owns");
+        let wf = workflow_row(&pool, &name, "public", world.target_group).await;
+        executes(&pool, wf, step, 2).await;
+        let (plan, _) = fx::create_plan(&pool, &world, &[step]).await;
+        let correlation = fx::dispatch(&pool, &world, plan, "applying").await;
+        let apply = || {
+            let (scoped, job) = (
+                Arc::clone(&scoped),
+                fx::apply_job(plan, world.actor, &correlation),
+            );
+            tokio::spawn(async move { fx::run_apply(&scoped, &job, 50).await })
+        };
+
+        // Whichever starts first stops at the step's row, held here. The
+        // batch waits at most 3 s for a lock, so the hold ends as soon as the
+        // second one waits.
+        let mut hold = pool.begin().await.expect("the holder's transaction");
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+            .bind(step)
+            .execute(&mut *hold)
+            .await
+            .expect("hold the step's row");
+        let (applying, evolving, first, second);
+        if batch_first {
+            applying = apply();
+            first = waits_in(&pool, CLAIMS, &applying).await;
+            evolving = evolve_step(&pool, world.actor, step).await;
+            second = waits_in(&pool, "epigraph_workflow_lock_readable", &evolving).await;
+        } else {
+            evolving = evolve_step(&pool, world.actor, step).await;
+            first = waits_in(&pool, "COALESCE(c.step_lineage_id, c.id)", &evolving).await;
+            applying = apply();
+            second = waits_in(&pool, PLANS, &applying).await;
+        }
+        hold.commit().await.expect("release the step's row");
+        let applied = applying.await.expect("the apply task");
+        let status = evolving.await.expect("the evolve task");
+
+        applied.unwrap_or_else(|e| panic!("batch_first={batch_first}: the job failed: {e:?}"));
+        // An evolve that committed first left a public successor the preview
+        // never saw, which the finished job reports as drift. One that ran
+        // after the batch wrote its successor in the target group.
+        let state = if batch_first {
+            "applied"
+        } else {
+            "applied_with_drift"
+        };
+        assert_eq!(
+            fx::plan_state(&pool, plan).await,
+            state,
+            "batch_first={batch_first}"
+        );
+        assert_eq!(status, 200, "batch_first={batch_first}: the evolve");
+        assert!(first, "batch_first={batch_first}: the first never waited");
+        assert!(
+            second,
+            "batch_first={batch_first}: the second did not wait on the plan"
+        );
+        assert_eq!(
+            fx::tenancy(&pool, step).await,
+            ("group".to_string(), world.target_group),
+            "batch_first={batch_first}: the step moved"
+        );
+        assert_eq!(
+            row(&pool, wf).await,
+            ("group".to_string(), world.target_group),
+            "batch_first={batch_first}: the plan moved with its step"
+        );
+    }
 }

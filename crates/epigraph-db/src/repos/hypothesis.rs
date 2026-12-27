@@ -76,6 +76,34 @@ impl HypothesisRepository {
         Ok(())
     }
 
+    /// Remove the cached VOI score from each of `claim_ids` that carries one,
+    /// and return how many did. The score is computed for the readers a
+    /// hypothesis is created for ([`Self::set_voi_score_conn`]), so an act that
+    /// gives a claim another audience drops it in the same transaction.
+    ///
+    /// Only rows whose group `viewer` writes (`{WRITABLE:claims}`): the caller
+    /// has already refused a claim it cannot write.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the update fails.
+    #[instrument(skip(conn, viewer))]
+    pub async fn clear_voi_scores_conn(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        claim_ids: &[Uuid],
+    ) -> Result<u64, DbError> {
+        let sql = viewer.splice_write(
+            "UPDATE claims SET properties = properties - 'voi_score' \
+              WHERE id = ANY($1) AND properties ? 'voi_score' /* {WRITABLE:claims} */",
+            2,
+        );
+        let mut q = sqlx::query(&sql).bind(claim_ids);
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        Ok(q.execute(&mut *conn).await?.rows_affected())
+    }
+
     /// Mark the hypothesis promoted unless it already is, and return how many
     /// rows changed.
     ///

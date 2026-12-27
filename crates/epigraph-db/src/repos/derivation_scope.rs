@@ -106,6 +106,23 @@ const VIEWER_DERIVED_PREDICATE: &str = "(mf.evidence_id IS NULL \
                                        WHERE s.id = ed.source_id \
                                          /* {VISIBILITY:s} */))))";
 
+/// A cached belief as [`DerivationScopeRepository::cache_to_judge`] reads it:
+/// the columns a fold writes, and the frames it may be a fold on.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct CacheToJudge {
+    pub belief: Option<f64>,
+    pub plausibility: Option<f64>,
+    pub pignistic_prob: Option<f64>,
+    pub mass_on_empty: Option<f64>,
+    pub mass_on_missing: Option<f64>,
+    pub open_world_mass: Option<f64>,
+    pub classification: Option<String>,
+    /// The frame the cache records. When it records none: for a current
+    /// non-compound, every frame a live row of it sits on; for a compound or a retired
+    /// claim, none.
+    pub frames: Vec<Uuid>,
+}
+
 /// Repository for derivation-scoped belief reads.
 pub struct DerivationScopeRepository;
 
@@ -140,6 +157,36 @@ impl DerivationScopeRepository {
             .fetch_all(executor)
             .await?;
         Ok(ids.into_iter().collect())
+    }
+
+    /// Whether the edge factor of `edge_id` on `target_id`, were it stored now
+    /// with the tenancy of its target claim (what an ordinary writer's row
+    /// gets), could enter that claim's cached belief: the rule
+    /// [`Self::cache_admissible`] applies to the stored row, asked before
+    /// there is one. Read-only; for a dry run that predicts a wire.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn edge_factor_would_be_admissible<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        edge_id: Uuid,
+        target_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM claims c \
+               CROSS JOIN LATERAL (SELECT NULL::timestamptz AS retracted_at, \
+                      c.visibility, c.owner_group_id, NULL::uuid AS evidence_id, \
+                      'edge_factor'::text AS combination_method, \
+                      NULL::uuid AS perspective_id, 'edge'::text AS slot_kind, \
+                      $1::uuid AS slot_id) mf \
+              WHERE c.id = $2 AND {admissible})",
+            admissible = cache_admissible_predicate("mf", "c"),
+        );
+        Ok(sqlx::query_scalar(&sql)
+            .bind(edge_id)
+            .bind(target_id)
+            .fetch_one(executor)
+            .await?)
     }
 
     /// The tenancy (`is public`, owner group) of each claim among `ids` that
@@ -279,10 +326,12 @@ impl DerivationScopeRepository {
 
     /// Whether `claim_id`, as `viewer` reads it, is a NON-compound claim with
     /// a cached belief (any of `belief`, `plausibility`, `pignistic_prob`
-    /// set): a cache that is a fold of the claim's own BBAs. A compound's
-    /// cache is not (its belief is a query over its leaves, and the cache
-    /// owner rule never refolds it), so it is never a fold cache here. A claim
-    /// the viewer cannot read has none.
+    /// set): a cache the recomputes keep as a fold of the claim's own BBAs. A
+    /// compound's is not one (its belief is a query over its leaves, and the
+    /// cache owner rule never refolds it, though `update_with_evidence` writes
+    /// it as a fold of the compound's own BBAs), so it is never a fold cache
+    /// here; [`Self::cache_to_judge`] reads it. A claim the viewer cannot read
+    /// has none.
     ///
     /// The compound role is read with definer rights, through migration 193's
     /// [`IS_COMPOUND_DEFINER_CALL`] (the cache owner rule's own test): role is
@@ -378,53 +427,128 @@ impl DerivationScopeRepository {
         Ok(q.fetch_one(executor).await?)
     }
 
-    /// [`Self::cache_could_have_folded`] for a COMPOUND: whether `claim_id`,
-    /// as `viewer` reads it, is a compound holding a cached belief written at
-    /// an unknown time or no earlier than one of `row_ids` was first stored.
+    /// Whether the cached belief of `claim_id` MAY HAVE BEEN WRITTEN SINCE
+    /// `since`, OR FOR ANOTHER AUDIENCE THAN THE CLAIM HAS NOW, as far as the
+    /// record shows. One of:
     ///
-    /// A compound has no cache-owner frame, so no owner-rule recompute ever
-    /// refolds its cache, yet `update_with_evidence` writes that cache (and
-    /// `truth_value`) as a fold of the compound's own BBAs. A widening act asks
-    /// this to find such a cache that may carry an input (`row_ids`, the ones
-    /// it found inadmissible) the new audience may not read. Whatever frame
-    /// the cache records: a cache on no recorded frame is answered as one on
-    /// a frame. The role is read with definer rights, as in
-    /// [`Self::claim_has_fold_cache`].
+    /// * its fold time (`claims.belief_folded_at`, migration 415) is `since` or
+    ///   later, or unknown (NULL), or the interval is certain (Bel 1 or Pl 0):
+    ///   the fold time moves only with a changed value, and further input
+    ///   leaves a certain interval as it is while the mass on the empty set
+    ///   changes;
+    /// * a publicize or a share moved the claim, at any time
+    ///   (`security_events`, `details.claim_ids`: every claim the act moved,
+    ///   the revisions a share brought along included), so the value may have
+    ///   been folded for the audience of before;
+    /// * a privatization plan moved it from one group into another or back to
+    ///   where it was (`privatization_audit`), at any time.
+    ///
+    /// The fold time is the moment of the write (`clock_timestamp()`), and a
+    /// fold reads its input before it writes, so a value dated before `since`
+    /// was read before `since`. A move's record bears the time its transaction
+    /// BEGAN, and nothing stored says when it ended, so no comparison of that
+    /// time with `since` or with the fold time tells which came first: a
+    /// recorded move counts whenever it was. The answer errs towards `true`,
+    /// also for a claim that was folded again after its move.
+    ///
+    /// Not seen: a move whose record does not name its claims. The operator
+    /// commands that move claims between groups, or reverse a restriction, name
+    /// them in a manifest file only. A narrowing adds no reader and is left out.
+    ///
+    /// Asked of a compound's cache only: an atom's is refolded, not judged, so
+    /// the answer for a claim that is no compound is `true`, as it is for a
+    /// claim the viewer cannot read. Maintenance connection only:
+    /// row security hides both audit tables from any other session, which
+    /// would be answered from the claim row alone.
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
-    pub async fn compound_cache_could_have_folded<'e, E: sqlx::PgExecutor<'e>>(
+    pub async fn cache_may_be_written_since<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &Viewer,
         claim_id: Uuid,
-        row_ids: &[Uuid],
+        since: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, DbError> {
+        // belief-profile: allow-literal (rounding tolerance for a certain interval)
         let sql = viewer.splice(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM claims c \
+                "SELECT NOT EXISTS (SELECT 1 FROM claims c \
                      WHERE c.id = $1 \
-                       AND (c.belief IS NOT NULL OR c.plausibility IS NOT NULL \
-                            OR c.pignistic_prob IS NOT NULL) \
                        AND (SELECT {is_compound}) \
-                       AND (c.belief_folded_at IS NULL \
-                            OR EXISTS (SELECT 1 FROM mass_functions mf \
-                                        WHERE mf.id = ANY($2) \
-                                          AND mf.claim_id = c.id \
-                                          AND {not_retracted} \
-                                          AND mf.first_stored_at <= c.belief_folded_at)) \
+                       AND c.belief_folded_at < $2 \
+                       AND COALESCE(c.belief, 0) < 1 - 1e-9 \
+                       AND COALESCE(c.plausibility, 1) > 1e-9 \
+                       AND NOT EXISTS (SELECT 1 FROM security_events e \
+                             WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
+                               AND e.success \
+                               AND (e.details->'claim_ids') @> jsonb_build_array(c.id)) \
+                       AND NOT EXISTS (SELECT 1 FROM privatization_audit a \
+                             WHERE a.entity_id = c.id AND a.kind = 'claim' \
+                               AND a.action IN ('item.reassign', 'item.revert')) \
                        /* {{VISIBILITY:c}} */)",
+                // Named in code, as in `cache_to_judge`, so the role-blind
+                // belief-read lint sees the role dispatch.
+                is_compound = IS_COMPOUND_DEFINER_CALL,
+            ),
+            3,
+        );
+        let mut q = sqlx::query_scalar(&sql).bind(claim_id).bind(since);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(executor).await?)
+    }
+
+    /// The cached belief of `claim_id`, as `viewer` reads it, with what a
+    /// widening act needs to judge it when it cannot refold it. `None` for a
+    /// claim with no cache (none of `belief`, `plausibility`, `pignistic_prob`)
+    /// and for one the viewer cannot read. Whatever the claim's role now: a
+    /// claim that was a compound when its cache was kept answers like one that
+    /// still is.
+    ///
+    /// Nothing here says where the value came from, because nothing stored does:
+    /// a propagation writes the value columns and leaves the recorded frame, a
+    /// fold's input can be deleted, and a row the viewer cannot read is not
+    /// seen. Compare the value with a fold instead. The compound role is read
+    /// with definer rights, as in [`Self::claim_has_fold_cache`].
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn cache_to_judge<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<CacheToJudge>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "SELECT c.belief, c.plausibility, c.pignistic_prob, c.mass_on_empty, \
+                        c.mass_on_missing, c.open_world_mass, c.classification, \
+                        CASE WHEN c.belief_frame_id IS NOT NULL \
+                                 THEN ARRAY[c.belief_frame_id] \
+                             WHEN c.is_current AND NOT (SELECT {is_compound}) \
+                                 THEN ARRAY(SELECT DISTINCT mf.frame_id \
+                                              FROM mass_functions mf \
+                                             WHERE mf.claim_id = c.id \
+                                               AND {not_retracted} \
+                                             ORDER BY mf.frame_id) \
+                             ELSE ARRAY[]::uuid[] END AS frames \
+                   FROM claims c \
+                  WHERE c.id = $1 \
+                    AND (c.belief IS NOT NULL OR c.plausibility IS NOT NULL \
+                         OR c.pignistic_prob IS NOT NULL) \
+                    /* {{VISIBILITY:c}} */",
                 // Named in code, as in `claim_has_fold_cache`, so the
                 // role-blind belief-read lint sees the role dispatch.
                 is_compound = IS_COMPOUND_DEFINER_CALL,
                 not_retracted = not_retracted_predicate("mf."),
             ),
-            3,
+            2,
         );
-        let mut q = sqlx::query_scalar(&sql).bind(claim_id).bind(row_ids);
+        let mut q = sqlx::query_as(&sql).bind(claim_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_one(executor).await?)
+        Ok(q.fetch_optional(executor).await?)
     }
 
     /// Whether the scope row `scope_id` of `scope_type` (`community` or

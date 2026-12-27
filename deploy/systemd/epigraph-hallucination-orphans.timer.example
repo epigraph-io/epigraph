@@ -1,0 +1,17 @@
+# Runs epigraph-hallucination-orphans.service once a week. A TEMPLATE: see the
+# service file and docs/deploy.md step 10. Install it without the `.example`
+# suffix, as /etc/systemd/system/epigraph-hallucination-orphans.timer.
+#
+# Monday 05:40 local is a default: pick a quiet slot.
+
+[Unit]
+Description=Run the EpiGraph corroboration-orphan screen every week
+
+[Timer]
+OnCalendar=Mon *-*-* 05:40:00
+Persistent=true
+AccuracySec=1min
+Unit=epigraph-hallucination-orphans.service
+
+[Install]
+WantedBy=timers.target

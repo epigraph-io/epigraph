@@ -303,7 +303,7 @@ fn close(a: Option<f64>, b: Option<f64>) -> bool {
 /// * `unbacked`: Bel, Pl and BetP are the explicit vacuous value the
 ///   measurement predicts (0, 1, 0.5: the cache was vacated, backlog
 ///   75726018);
-/// * `kept_other_frame`, `no_cache`: the cache is exactly what it was.
+/// * `kept_other_frame`, `kept_compound`, `no_cache`: the cache is exactly what it was.
 #[must_use]
 pub fn check_predictions(
     plan: &K10RetroReport,
@@ -325,7 +325,9 @@ pub fn check_predictions(
                     && close(got.plausibility, n.plausibility)
                     && close(got.pignistic_prob, n.betp)
             }),
-            DeltaOutcome::KeptOtherFrame | DeltaOutcome::NoCache => before.get(&c.id) == Some(got),
+            DeltaOutcome::KeptOtherFrame | DeltaOutcome::KeptCompound | DeltaOutcome::NoCache => {
+                before.get(&c.id) == Some(got)
+            }
             DeltaOutcome::VacatePossible => false,
         };
         if !ok {

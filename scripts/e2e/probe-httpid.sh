@@ -173,7 +173,7 @@ new_client() {  # $1 agent, $2 client_type -> oauth_clients.id
   [ "$2" = service ] && { le="'httpid probe'"; lc="'probe@example.invalid'"; }
   q "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, granted_scopes, status, agent_id, legal_entity_name, legal_contact_email)
      VALUES (gen_random_uuid(), 'httpid-'||gen_random_uuid(), 'httpid $2 $LABEL', '$2',
-             ARRAY['claims:read','claims:write'], ARRAY['claims:read','claims:write'], 'active', '$1', $le, $lc) RETURNING id" | head -1
+             ARRAY['claims:read','claims:write','evidence:write'], ARRAY['claims:read','claims:write','evidence:write'], 'active', '$1', $le, $lc) RETURNING id" | head -1
 }
 personal_group() { q "SELECT id FROM groups WHERE did_key = 'did:epigraph:personal:$1'"; }
 # A per-run seed, so an agent that a previous run link-retired is never reused
@@ -234,7 +234,7 @@ HUMAN_ITEM=""
 if want oauth; then
   echo
   echo "=== oauth: a HUMAN principal over authenticated HTTP (expect: authored by HUMAN, owned by HUMAN-GROUP, signed by SIGNER) ==="
-  BEARER="$(mint_as "$HC" "$HU" claims:read,claims:write human)"
+  BEARER="$(mint_as "$HC" "$HU" claims:read,claims:write,evidence:write human)"
   start_server auth "$E2E_AGENT_KEY" || { echo "FAIL: auth listener"; tail -20 "$LOG"; exit 1; }
   writes oauth
   e2e_check "submit_claim: authored by the human, owned by its group, signed by the listener" "$HU $HG $SIG" \
@@ -313,11 +313,11 @@ if want retired; then
   OLD_KEY=$(run_seed old); NEW_KEY=$(run_seed new)
   SV=$(new_agent service); SVC=$(new_client "$SV" service)
   # Two principals through the OLD key: the shared-signer fingerprint.
-  BEARER="$(mint_as "$HC" "$HU" claims:read,claims:write human)"
+  BEARER="$(mint_as "$HC" "$HU" claims:read,claims:write,evidence:write human)"
   start_server auth "$OLD_KEY" || { echo "FAIL: old-key listener"; tail -20 "$LOG"; exit 1; }
   tool query_claims '{"limit":1}' >/dev/null
   stop_server
-  BEARER="$(mint_as "$SVC" "$SV" claims:read,claims:write service)"
+  BEARER="$(mint_as "$SVC" "$SV" claims:read,claims:write,evidence:write service)"
   start_server auth "$OLD_KEY" || { echo "FAIL: old-key listener"; tail -20 "$LOG"; exit 1; }
   tool query_claims '{"limit":1}' >/dev/null
   stop_server
@@ -332,7 +332,7 @@ if want retired; then
   I3=$(q "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, labels, visibility, owner_group_id) VALUES (gen_random_uuid(), 'httpid former-signer item resolve $LABEL', decode(md5(random()::text)||md5(random()::text),'hex'), 0.6, '$OLD', ARRAY['backlog'], 'public', '$OG') RETURNING id" | head -1)
 
   echo "--- before any link: the human's bearer on the former signer's item (expect: ERR, not the author, no operator)"
-  BEARER="$(mint_as "$HC" "$HU" claims:read,claims:write human)"
+  BEARER="$(mint_as "$HC" "$HU" claims:read,claims:write,evidence:write human)"
   start_server auth "$NEW_KEY" || { echo "FAIL: new-key listener"; tail -20 "$LOG"; exit 1; }
   R=$(tool update_labels "{\"claim_id\":\"$I1\",\"add\":[\"resolved\"]}")
   echo "   update_labels +resolved: $(verdict "$R") | labelled=$(q "SELECT count(*) FROM claims WHERE id='$I1' AND 'resolved'=ANY(labels)")"
@@ -420,7 +420,7 @@ if want startup; then
     OLD_KEY=$(run_seed solo)
     # The signer's agent row is written on its first authenticated call, not at
     # start-up, so make one, as the `retired` arm does.
-    BEARER="$(mint_as "$HC" "$HU" claims:read,claims:write human)"
+    BEARER="$(mint_as "$HC" "$HU" claims:read,claims:write,evidence:write human)"
     start_server auth "$OLD_KEY" || { echo "FAIL: solo listener"; tail -20 "$LOG"; exit 1; }
     tool query_claims '{"limit":1}' >/dev/null
     stop_server

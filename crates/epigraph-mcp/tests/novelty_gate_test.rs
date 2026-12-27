@@ -53,7 +53,6 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-#[macro_use]
 mod common;
 
 use common::*;
@@ -121,9 +120,8 @@ fn submit_params(
 /// Does NOT prove the gate-after-hash-check ordering is load-bearing — the
 /// embedder is mocked in every MCP test server in this crate, so the gate
 /// never fires here regardless of check order. See the module doc comment.
-#[tokio::test]
-async fn exact_resubmit_still_dedups_with_novelty_threshold_param_present() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn exact_resubmit_still_dedups_with_novelty_threshold_param_present(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
     let server = build_test_server(pool.clone(), [0x61u8; 32]).await;
@@ -180,9 +178,8 @@ async fn exact_resubmit_still_dedups_with_novelty_threshold_param_present() {
 /// for genuinely new (non-duplicate) content, at ANY `novelty_threshold`
 /// value, including the nominal "always suppress near-dupes" default. The
 /// gate must never turn an embedder outage into a blocked write.
-#[tokio::test]
-async fn distinct_content_inserts_normally_when_embedder_unavailable() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn distinct_content_inserts_normally_when_embedder_unavailable(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
     let server = build_test_server(pool.clone(), [0x62u8; 32]).await;
@@ -233,9 +230,8 @@ async fn distinct_content_inserts_normally_when_embedder_unavailable() {
 
 /// Same guarantee as above, through `memorize` instead of `submit_claim` —
 /// Step 4 of the backlog task ("apply the same gate to memorize").
-#[tokio::test]
-async fn memorize_distinct_content_inserts_normally_when_embedder_unavailable() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn memorize_distinct_content_inserts_normally_when_embedder_unavailable(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
     let server = build_test_server(pool.clone(), [0x63u8; 32]).await;
@@ -268,9 +264,8 @@ async fn memorize_distinct_content_inserts_normally_when_embedder_unavailable() 
 /// Each `batch_submit_claims` entry carries its own `gate_skipped`, and an
 /// exact resubmit (which skips the gate on purpose, by the content-hash probe)
 /// does NOT: `gate_skipped` reports a failure of the gate, not its absence.
-#[tokio::test]
-async fn batch_entries_report_a_skipped_gate_and_an_exact_resubmit_does_not() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn batch_entries_report_a_skipped_gate_and_an_exact_resubmit_does_not(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
     let server = build_test_server(pool.clone(), [0x64u8; 32]).await;

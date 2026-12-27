@@ -394,17 +394,27 @@ impl SystemReason {
 /// Proof that the caller holds a maintenance-role connection.
 ///
 /// Minted ONLY by `ScopedPool::unscoped_for_maintenance` (PR-04). Not `Clone`,
-/// not `Copy`, and its single field is `pub(crate)`, so no code outside
+/// not `Copy`, and its single field is private, so no code outside
 /// `epigraph-db` can construct one — which is the whole mechanism behind
 /// [`Viewer::system`].
-pub struct MaintenanceLease(pub(crate) ());
+///
+/// It OWNS the unrestricted viewer, built with it under the reason the
+/// connection was asked for, and [`Viewer::system`] only lends it: the viewer
+/// cannot outlive the lease (backlog `3e1402ad`).
+pub struct MaintenanceLease {
+    viewer: Viewer,
+}
 
 impl MaintenanceLease {
     /// Mint a lease. Crate-private: [`crate::pool::ScopedPool::unscoped_for_maintenance`]
     /// is the only caller, and it mints one only after handing out a connection
     /// on the maintenance role.
-    pub(crate) const fn new() -> Self {
-        MaintenanceLease(())
+    pub(crate) const fn new(reason: SystemReason) -> Self {
+        MaintenanceLease {
+            viewer: Viewer {
+                shape: ViewerShape::Bypass { reason },
+            },
+        }
     }
 }
 
@@ -643,13 +653,48 @@ impl Viewer {
         }))
     }
 
-    /// Build the unrestricted viewer. Requires a [`MaintenanceLease`], which
-    /// only a maintenance-role connection can produce.
+    /// The unrestricted viewer, BORROWED from the [`MaintenanceLease`] that
+    /// only a maintenance-role connection can produce. Its
+    /// [`Self::bypass_reason`] is the one the lease was issued (and logged)
+    /// under.
+    ///
+    /// Production code asks for a [`crate::MaintenanceSession`] instead, which
+    /// also ties the viewer to the CONNECTION; a lease is a separate value from
+    /// the `MaintenanceConn` it was handed out with.
+    ///
+    /// # The viewer cannot outlive its lease
+    ///
+    /// The block is pinned to `E0505`, not to "does not compile", so a typo in
+    /// it cannot pass for the guarantee:
+    ///
+    /// ```compile_fail,E0505
+    /// # async fn f(scoped: &epigraph_db::ScopedPool) -> Result<(), epigraph_db::DbError> {
+    /// use epigraph_db::visibility::{SystemReason, Viewer};
+    /// let (_conn, lease) = scoped
+    ///     .unscoped_for_maintenance(SystemReason::EmbeddingBackfill)
+    ///     .await?;
+    /// let viewer = Viewer::system(&lease);
+    /// drop(lease);
+    /// let _ = viewer.bypass_bind(); // the viewer is still borrowed. E0505.
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The same lines in the legitimate order compile:
+    ///
+    /// ```
+    /// # async fn f(scoped: &epigraph_db::ScopedPool) -> Result<(), epigraph_db::DbError> {
+    /// use epigraph_db::visibility::{SystemReason, Viewer};
+    /// let (_conn, lease) = scoped
+    ///     .unscoped_for_maintenance(SystemReason::EmbeddingBackfill)
+    ///     .await?;
+    /// let viewer = Viewer::system(&lease);
+    /// let _ = viewer.bypass_bind();
+    /// drop(lease);
+    /// # Ok(()) }
+    /// ```
     #[must_use]
-    pub const fn system(_lease: &MaintenanceLease, reason: SystemReason) -> Self {
-        Viewer {
-            shape: ViewerShape::Bypass { reason },
-        }
+    pub const fn system(lease: &MaintenanceLease) -> &Self {
+        &lease.viewer
     }
 
     /// An OWNED copy of this viewer's scoped read authority, for a task that
@@ -1413,8 +1458,8 @@ mod tests {
 
     #[test]
     fn bypass_viewer_has_no_principal_and_no_bind() {
-        let lease = MaintenanceLease::new();
-        let v = Viewer::system(&lease, SystemReason::EmbeddingBackfill);
+        let lease = MaintenanceLease::new(SystemReason::EmbeddingBackfill);
+        let v = Viewer::system(&lease);
 
         assert_eq!(v.principal(), None);
         assert_eq!(v.group_bind(), None);
@@ -1430,8 +1475,6 @@ mod tests {
     /// match for migration 077's `USING` clause on every path.
     #[test]
     fn predicate_fragment_has_exactly_two_distinct_values() {
-        let lease = MaintenanceLease::new();
-
         let mut seen = std::collections::HashSet::new();
         seen.insert(Viewer::test_scoped(Uuid::new_v4(), vec![]).predicate_fragment());
         seen.insert(
@@ -1439,7 +1482,7 @@ mod tests {
                 .predicate_fragment(),
         );
         for reason in SystemReason::ALL {
-            seen.insert(Viewer::system(&lease, *reason).predicate_fragment());
+            seen.insert(Viewer::system(&MaintenanceLease::new(*reason)).predicate_fragment());
         }
 
         assert_eq!(
@@ -1455,15 +1498,15 @@ mod tests {
     /// two-value guarantee above still holds with it in the set.
     #[test]
     fn the_elevated_shape_renders_the_bypass_read_fragments_and_the_scoped_write_one() {
-        let lease = MaintenanceLease::new();
+        let lease = MaintenanceLease::new(SystemReason::DedupSweep);
         let elevated = Viewer::test_elevated(Uuid::new_v4(), vec![Uuid::new_v4()]);
         let scoped = Viewer::test_scoped(Uuid::new_v4(), vec![Uuid::new_v4()]);
-        let bypass = Viewer::system(&lease, SystemReason::DedupSweep);
+        let bypass = Viewer::system(&lease);
 
         assert_eq!(elevated.predicate_fragment(), " ");
         assert_eq!(elevated.edge_predicate_fragment(), " ");
         let mut read = std::collections::HashSet::new();
-        for v in [&elevated, &scoped, &bypass] {
+        for v in [&elevated, &scoped, bypass] {
             read.insert(v.predicate_fragment());
             read.insert(v.edge_predicate_fragment());
         }
@@ -1522,14 +1565,12 @@ mod tests {
         assert_eq!(v.writable_groups(), &[g][..]);
 
         // And the other two shapes carry no elevation.
-        let lease = MaintenanceLease::new();
+        let lease = MaintenanceLease::new(SystemReason::DedupSweep);
         assert!(!Viewer::test_scoped(principal, vec![g]).is_elevated());
         assert!(Viewer::test_scoped(principal, vec![g])
             .elevation()
             .is_none());
-        assert!(Viewer::system(&lease, SystemReason::DedupSweep)
-            .elevation()
-            .is_none());
+        assert!(Viewer::system(&lease).elevation().is_none());
         assert!(!Viewer::test_scoped(principal, vec![g]).bypass_bind());
     }
 
@@ -1560,8 +1601,8 @@ mod tests {
 
     #[test]
     fn bypass_fragment_is_a_separator_not_an_empty_string() {
-        let lease = MaintenanceLease::new();
-        let frag = Viewer::system(&lease, SystemReason::DedupSweep).predicate_fragment();
+        let lease = MaintenanceLease::new(SystemReason::DedupSweep);
+        let frag = Viewer::system(&lease).predicate_fragment();
         assert_eq!(frag, " ");
         assert!(
             !frag.is_empty(),
@@ -1627,8 +1668,6 @@ mod tests {
     /// prevent.
     #[test]
     fn edge_predicate_fragment_has_exactly_two_distinct_values() {
-        let lease = MaintenanceLease::new();
-
         let mut seen = std::collections::HashSet::new();
         seen.insert(Viewer::test_scoped(Uuid::new_v4(), vec![]).edge_predicate_fragment());
         seen.insert(
@@ -1636,7 +1675,7 @@ mod tests {
                 .edge_predicate_fragment(),
         );
         for reason in SystemReason::ALL {
-            seen.insert(Viewer::system(&lease, *reason).edge_predicate_fragment());
+            seen.insert(Viewer::system(&MaintenanceLease::new(*reason)).edge_predicate_fragment());
         }
 
         assert_eq!(
@@ -1737,8 +1776,8 @@ mod tests {
         assert!(!v.predicate_fragment().contains("co_owner_group_id"));
 
         // The two shapes still agree on Bypass: one space, both fragments.
-        let lease = MaintenanceLease::new();
-        let b = Viewer::system(&lease, SystemReason::DedupSweep);
+        let lease = MaintenanceLease::new(SystemReason::DedupSweep);
+        let b = Viewer::system(&lease);
         assert_eq!(b.predicate_fragment(), " ");
         assert_eq!(b.edge_predicate_fragment(), " ");
     }
@@ -1798,8 +1837,8 @@ mod tests {
 
     #[test]
     fn a_bypass_edge_splice_leaves_no_bind_and_no_placeholder() {
-        let lease = MaintenanceLease::new();
-        let v = Viewer::system(&lease, SystemReason::SchemaContractTest);
+        let lease = MaintenanceLease::new(SystemReason::SchemaContractTest);
+        let v = Viewer::system(&lease);
         let sql = "SELECT 1 FROM edges e WHERE true /* {EDGE_VISIBILITY:e} */ AND true";
         let out = v.splice(sql, 4);
 
@@ -1851,8 +1890,8 @@ mod tests {
 
     #[test]
     fn a_bypass_splice_leaves_no_bind_and_no_placeholder() {
-        let lease = MaintenanceLease::new();
-        let v = Viewer::system(&lease, SystemReason::SchemaContractTest);
+        let lease = MaintenanceLease::new(SystemReason::SchemaContractTest);
+        let v = Viewer::system(&lease);
         let sql = "SELECT 1 FROM claims c WHERE c.is_current /* {VISIBILITY:c} */ AND true";
         let out = v.splice(sql, 4);
 
@@ -1874,8 +1913,8 @@ mod tests {
 
     #[test]
     fn bypass_bind_tracks_the_shape() {
-        let lease = MaintenanceLease::new();
-        assert!(Viewer::system(&lease, SystemReason::DedupSweep).bypass_bind());
+        let lease = MaintenanceLease::new(SystemReason::DedupSweep);
+        assert!(Viewer::system(&lease).bypass_bind());
         assert!(!Viewer::test_scoped(Uuid::new_v4(), vec![]).bypass_bind());
     }
 
@@ -1900,8 +1939,8 @@ mod tests {
     #[test]
     fn writable_fragment_has_exactly_two_distinct_values() {
         let scoped = Viewer::test_scoped(Uuid::new_v4(), vec![Uuid::new_v4()]);
-        let lease = MaintenanceLease::new();
-        let bypass = Viewer::system(&lease, SystemReason::DedupSweep);
+        let lease = MaintenanceLease::new(SystemReason::DedupSweep);
+        let bypass = Viewer::system(&lease);
 
         // Same shape ⇒ same &'static str, regardless of the group set. The
         // fragment is a property of the SHAPE, so a per-viewer fragment (the
@@ -1984,8 +2023,8 @@ mod tests {
 
     #[test]
     fn a_bypass_write_splice_leaves_no_bind_and_no_placeholder() {
-        let lease = MaintenanceLease::new();
-        let v = Viewer::system(&lease, SystemReason::PrivatizationApply);
+        let lease = MaintenanceLease::new(SystemReason::PrivatizationApply);
+        let v = Viewer::system(&lease);
         let out = v.splice_write(
             "DELETE FROM evidence e WHERE e.id = $1 /* {WRITABLE:e} */",
             2,

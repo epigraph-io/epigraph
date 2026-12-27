@@ -29,8 +29,9 @@ regexes = [
   # Idempotency-key fixture in epigraph-api submit_packet tests.
   '''^unique_idempotency_key_12345$''',
   # A synthetic procurement-style identifier in its normalized form (uppercase
-  # alphanumerics), the comparison key of the label-dedup engine's id tests
-  # (crates/epigraph-engine/tests/label_dedup/ids.rs). Not a credential.
+  # alphanumerics), a fixture of the removed label-dedup engine's id tests
+  # (crates/epigraph-engine/tests/label_dedup/ids.rs, in git history). Not a
+  # credential.
   '''^ACSDFACLCPFY29317$''',
   # A themes-overview keyset cursor (`t1.<member count>.<theme id, 32 hex>`)
   # in claim_theme.rs's round-trip unit test: a count and a fixture UUID, an
@@ -45,6 +46,10 @@ regexes = [
   # MCP citation resolver (crates/epigraph-mcp/src/tools/claim_ids.rs): an
   # example UUID prefix, not a credential.
   '''^30d8b667-face$''',
+  # A function name in crates/epigraph-api/src/oauth/token.rs, listed beside
+  # its file name in crates/epigraph-api/tests/raw_pool_register.rs; the word
+  # "token" before it makes the pair read as a key. Not a credential.
+  '''^record_v1_assertion$''',
 ]
 
 [[allowlists]]

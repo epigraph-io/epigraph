@@ -922,6 +922,24 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 503 undo applies at head");
+    // 484 re-states 479's attach trigger, so its undo runs next.
+    let undo_484 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/484-undo.sql"),
+    )
+    .expect("484-undo.sql");
+    sqlx::raw_sql(&undo_484)
+        .execute(&pool)
+        .await
+        .expect("the 484 undo applies at head");
+    // 479 re-states 456's share, so its undo runs next.
+    let undo_479 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/479-undo.sql"),
+    )
+    .expect("479-undo.sql");
+    sqlx::raw_sql(&undo_479)
+        .execute(&pool)
+        .await
+        .expect("the 479 undo applies at head");
     // 476 re-states 406's paper step, so its undo runs next.
     let undo_476 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/476-undo.sql"),
@@ -940,6 +958,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 456 undo applies next");
+    // 482 re-states 413's edge tenancy and 455's publicize, so its undo runs
+    // before theirs (its runbook's ORDER note).
+    let undo_482 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/482-undo.sql"),
+    )
+    .expect("482-undo.sql");
+    sqlx::raw_sql(&undo_482)
+        .execute(&pool)
+        .await
+        .expect("the 482 undo applies at head");
     // 455 re-states 430's share, 413's publicize and 396's narrow, so its undo
     // runs before theirs (its runbook's ORDER note).
     let undo_455 = std::fs::read_to_string(
@@ -961,6 +989,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 430 undo applies next");
+    // 494 re-states 426's stamp, 472's record oracle and 475's principal rule,
+    // so its undo runs before theirs.
+    let undo_494 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/494-undo.sql"),
+    )
+    .expect("494-undo.sql");
+    sqlx::raw_sql(&undo_494)
+        .execute(&pool)
+        .await
+        .expect("the 494 undo applies at head");
     // 475 re-states 406's and 368's edge followers, and its triggers name columns
     // that 405's undo drops, so its undo runs before theirs and 470's.
     let undo_475 = std::fs::read_to_string(
@@ -1031,6 +1069,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 449 undo applies at head");
+    // 491 re-states 420's propagation, whose body 420's undo checks, so its
+    // undo runs first.
+    let undo_491 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/491-undo.sql"),
+    )
+    .expect("491-undo.sql");
+    sqlx::raw_sql(&undo_491)
+        .execute(&pool)
+        .await
+        .expect("the 491 undo applies at head");
     // 420 re-states 405's propagation (the vector store in its derived
     // list), whose body 405's undo checks, so its undo runs first.
     let undo_420 = std::fs::read_to_string(

@@ -17,13 +17,11 @@
 //! content token, same `truth_value` — so ranking, tags, `since` and tenancy
 //! cannot separate them. Only the DS cache can.
 //!
-//! ## Shared-database discipline
+//! ## Database
 //!
-//! Same as `recall_theme_scope.rs`: `test_pool_or_skip!` shares one DB across
-//! the crate, so every fixture uses a run-unique content token, asserts only on
-//! its own ids, and deletes its rows on the way out.
+//! Each test has a private `#[sqlx::test]` database. Every fixture uses a
+//! run-unique content token and asserts only on its own ids.
 
-#[macro_use]
 mod common;
 
 #[path = "viewer_fixture.rs"]
@@ -140,9 +138,8 @@ fn row_for(body: &Value, claim: Uuid) -> Option<&Value> {
 ///
 /// Pre-fix this fails on the first assertion: the gate read `truth_value` 1.0
 /// for both, so the refuted claim came back.
-#[tokio::test]
-async fn a_ds_refuted_claim_is_dropped_by_min_truth_though_its_truth_value_passes() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_ds_refuted_claim_is_dropped_by_min_truth_though_its_truth_value_passes(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let agent = seed_agent(&pool).await;
@@ -203,9 +200,8 @@ async fn a_ds_refuted_claim_is_dropped_by_min_truth_though_its_truth_value_passe
 /// `truth_value` keeps reporting the authored scalar; `belief_score` reports
 /// what the gate compared against. A caller must be able to see the divergence
 /// — that is what makes the drop above auditable instead of mysterious.
-#[tokio::test]
-async fn each_hit_reports_both_the_authored_truth_value_and_the_gated_belief() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_hit_reports_both_the_authored_truth_value_and_the_gated_belief(pool: PgPool) {
     let server = common::build_test_server(pool.clone());
     let viewer = fixture::public_viewer(&pool).await;
     let agent = seed_agent(&pool).await;

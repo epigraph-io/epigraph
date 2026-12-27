@@ -1,0 +1,45 @@
+-- ===================================================================
+-- 485-undo.sql: take migration 485 (`tasks` is maintenance-only; backlog
+-- f4d3d65f) back out, in ONE transaction, on the migration (superuser or
+-- table-owner) DSN.
+--
+-- ROLL THE BINARY BACK FIRST. A binary built with 485 lists `tasks` in
+-- `FORCE_PROTECTED_SET` and refuses to serve where the table exists un-FORCEd.
+--
+-- WHAT GOES: the one policy and both row-security flags; and the application
+-- role gets INSERT, UPDATE and DELETE back. EVERY application session can then
+-- read and write every row again, as before 485, including any row a
+-- maintenance session wrote while 485 was in force. If the table holds rows
+-- (`SELECT count(*) FROM tasks` on the maintenance DSN), decide that
+-- deliberately first.
+--
+-- WHAT IT LEAVES: every row; 485's `_sqlx_migrations` row (re-introducing the
+-- posture is a NEW migration); the table's name in `docs/runbooks/079-undo.sql`,
+-- where `NO FORCE` on a table that is not FORCEd is a no-op.
+--
+-- Refuses (55000, nothing changed) when the table carries a policy that is not
+-- 485's: a later migration reclassified it, and its undo runs first.
+--
+-- Idempotent.
+-- ===================================================================
+BEGIN;
+SET LOCAL lock_timeout = '3s';
+LOCK TABLE public.tasks IN ACCESS EXCLUSIVE MODE;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_policy
+                WHERE polrelid = 'public.tasks'::regclass
+                  AND polname <> 'tasks_bypass_only') THEN
+        RAISE EXCEPTION '485-undo: public.tasks carries a policy that is not 485''s. Undo the '
+                        'later migration first; nothing was changed'
+              USING ERRCODE = '55000';
+    END IF;
+END $$;
+DROP POLICY IF EXISTS tasks_bypass_only ON public.tasks;
+ALTER TABLE public.tasks NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.tasks DISABLE ROW LEVEL SECURITY;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
+        EXECUTE 'GRANT INSERT, UPDATE, DELETE ON public.tasks TO epigraph_app';
+    END IF;
+END $$;
+COMMIT;

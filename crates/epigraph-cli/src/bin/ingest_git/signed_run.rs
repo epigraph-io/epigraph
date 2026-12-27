@@ -1,0 +1,598 @@
+//! A whole `--pr-ingest` run against the REAL API router with packet
+//! signatures required (backlog 7d9e60c6).
+//!
+//! The stub tests in `tests.rs` pin what `run_pr_ingest` sends. These pin that
+//! the server takes it: the router is served over HTTP as `bin/server.rs`
+//! builds it (bearer tokens, the application role `epigraph_app`, the API edge
+//! signer) with `require_packet_signatures` on, on a `#[sqlx::test]` database
+//! migrated from empty with the operator binding armed. The identities are set up as
+//! `docs/tenancy.md` has an operator do it: the caller is the agent of a
+//! service client allowed to write for one human ("Non-interactive service
+//! filer") and a writer of that human's one team, and every agent the run
+//! writes as (repo root, orchestrator, git authors) is linked to that human.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use epigraph_api::edge_signer::{self, ApiEdgeSigner};
+use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_db::{AgentRepository, ScopedPool, SessionGucMode};
+use sqlx::PgPool;
+
+use super::*;
+use crate::viewer_fixture as fixture;
+
+/// The author `ScratchRepo` commits as, and the author of the commit [`seed`]
+/// adds.
+const FIRST_AUTHOR: &str = "probe@example.com";
+const SECOND_AUTHOR: &str = "second@example.com";
+
+struct Fx {
+    repo: ScratchRepo,
+    human: Uuid,
+    /// The service client the API token is for, and its agent, which authors
+    /// nothing in the run.
+    client: Uuid,
+    caller: Uuid,
+    /// The human's team, where every node of the run belongs.
+    team: Uuid,
+    repo_root: Uuid,
+    orchestrator: Uuid,
+    first_author: Uuid,
+    second_author: Uuid,
+    /// A claim the PR body says the PR resolves.
+    resolved: Uuid,
+}
+
+async fn link(pool: &PgPool, agent: Uuid, human: Uuid) {
+    sqlx::query("SELECT * FROM epigraph_link_operator($1, $2)")
+        .bind(agent)
+        .bind(human)
+        .execute(pool)
+        .await
+        .expect("link the agent to the human");
+}
+
+/// Register the public key of `signer` and link the agent to `human`.
+async fn linked_signer(pool: &PgPool, signer: &AgentSigner, name: &str, human: Uuid) -> Uuid {
+    let agent = epigraph_core::Agent::new(signer.public_key(), Some(name.to_string()));
+    let id: Uuid = AgentRepository::create(pool, &agent)
+        .await
+        .expect("register the agent")
+        .id
+        .into();
+    link(pool, id, human).await;
+    id
+}
+
+async fn arm(pool: &PgPool) {
+    sqlx::query("SELECT * FROM epigraph_arm_operator_binding()")
+        .execute(pool)
+        .await
+        .expect("arm the operator binding");
+}
+
+async fn seed(pool: &PgPool) -> Fx {
+    let fx = seed_unarmed(pool).await;
+    arm(pool).await;
+    fx
+}
+
+async fn seed_unarmed(pool: &PgPool) -> Fx {
+    let (human, _) = fixture::seed_human_operator(pool, "human").await;
+    let team = fixture::verb_team_group(pool, "history", human).await;
+    let (caller, _) = fixture::seed_agent_with_group(pool, "ingester").await;
+    let client: Uuid = sqlx::query_scalar(
+        "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, \
+                                    status, agent_id, legal_entity_name, legal_contact_email) \
+         VALUES ('ingester', 'ingester', 'service', ARRAY['claims:write'], 'active', $1, \
+                 'Fixture Org', 'fixture@example.invalid') RETURNING id",
+    )
+    .bind(caller)
+    .fetch_one(pool)
+    .await
+    .expect("the service client");
+    sqlx::query("SELECT * FROM epigraph_allow_author_binding_client($1, $2, 'test')")
+        .bind(client)
+        .bind(human)
+        .execute(pool)
+        .await
+        .expect("allow the service client");
+    fixture::verb_team_group_add(pool, team, caller, "writer").await;
+    let keys = test_keys();
+    let repo_root = linked_signer(pool, &keys.repo_root(), "repo root", human).await;
+    let orchestrator =
+        linked_signer(pool, &test_orchestrator_signer(), "orchestrator", human).await;
+    let first_author = linked_signer(pool, &keys.author(FIRST_AUTHOR), "first", human).await;
+    let second_author = linked_signer(pool, &keys.author(SECOND_AUTHOR), "second", human).await;
+    let resolved = fixture::seed_group_claim(pool, human, team, "an open backlog item").await;
+
+    // A third commit by another author, with every protocol section, so the
+    // range covers a packet with evidence and one without.
+    let repo = ScratchRepo::new();
+    std::fs::write(repo.0.join("c.txt"), "c").unwrap();
+    repo.git(&["add", "c.txt"]);
+    repo.git(&[
+        "commit",
+        "-q",
+        "--author",
+        &format!("Second Author <{SECOND_AUTHOR}>"),
+        "-m",
+        "feat(cli): third change\n\n**Evidence:**\n- a measured 0.1 + 0.2\n\n\
+         **Reasoning:**\n- naïve text, beyond ASCII\n\n**Verification:**\n- cargo test",
+    ]);
+
+    Fx {
+        repo,
+        human,
+        client,
+        caller,
+        team,
+        repo_root,
+        orchestrator,
+        first_author,
+        second_author,
+        resolved,
+    }
+}
+
+impl Fx {
+    /// The arguments of a run for the last two of the three commits.
+    fn args(&self, endpoint: String, token: String) -> Args {
+        Args {
+            token: Some(token),
+            rev_range: Some("HEAD~2..HEAD".into()),
+            pr_body: Some(format!("Resolves claim {}.", self.resolved)),
+            ..pr_ingest_args(&self.repo, endpoint, self.orchestrator)
+        }
+    }
+
+    /// Add a commit by `email` on top of the seeded three.
+    fn commit_by(&self, email: &str) {
+        std::fs::write(self.repo.0.join(email), "x").unwrap();
+        self.repo.git(&["add", email]);
+        self.repo.git(&[
+            "commit",
+            "-q",
+            "--author",
+            &format!("Another Author <{email}>"),
+            "-m",
+            &format!("feat(cli): change by {email}"),
+        ]);
+    }
+
+    fn sha(&self, rev: &str) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.repo.0)
+            .args(["rev-parse", rev])
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git rev-parse {rev}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+}
+
+/// Serve the router with signatures required, as a server process that has
+/// just started; returns its address and a token of the service client.
+async fn serve(pool: &PgPool, fx: &Fx) -> (String, String) {
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let signer = AgentSigner::generate();
+    let signer_id = edge_signer::resolve_signer_agent(pool, &signer)
+        .await
+        .expect("resolve the API signer agent");
+    let config = ApiConfig {
+        require_packet_signatures: true,
+        ..ApiConfig::default()
+    };
+    let mut state = AppState::with_db(raw, config)
+        .with_edge_signer(Some(Arc::new(ApiEdgeSigner::new(signer, signer_id))));
+    state.scoped = Some(scoped);
+    state
+        .load_entity_type_cache()
+        .await
+        .expect("load the entity-type cache");
+    let (token, _) = state
+        .jwt_config
+        .issue_access_token(
+            fx.client,
+            ["claims:read", "claims:write", "edges:write", "agents:write"]
+                .map(String::from)
+                .to_vec(),
+            "service",
+            None,
+            Some(fx.caller),
+            chrono::Duration::minutes(30),
+            epigraph_auth::AccessTokenBinding::NONE,
+        )
+        .expect("mint");
+    let app = epigraph_api::routes::create_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap();
+    });
+    (endpoint, token)
+}
+
+/// `(id, author, commit hash)` of the claims labelled `node:<kind>`.
+async fn nodes(pool: &PgPool, kind: &str) -> Vec<(Uuid, Uuid, Option<String>)> {
+    sqlx::query_as(
+        "SELECT id, agent_id, properties->>'commit_hash' FROM claims \
+         WHERE labels @> ARRAY['source:git-history', 'node:' || $1, 'repo:epigraph-io/epigraph']",
+    )
+    .bind(kind)
+    .fetch_all(pool)
+    .await
+    .expect("read the nodes")
+}
+
+/// Every row of the tables a run writes to, whole, so that a second run that
+/// adds, removes or changes one shows.
+async fn graph(pool: &PgPool) -> Vec<(&'static str, BTreeSet<String>)> {
+    let mut tables = Vec::new();
+    for table in [
+        "agents",
+        "claims",
+        "evidence",
+        "reasoning_traces",
+        "edges",
+        "submit_idempotency_records",
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(&format!("SELECT t::text FROM {table} t"))
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|e| panic!("read {table}: {e}"));
+        tables.push((table, rows.into_iter().collect()));
+    }
+    tables
+}
+
+/// The recorded criterion of 7d9e60c6: a full run completes with signatures
+/// required, and running it again, against a server that has restarted, changes
+/// no row of the graph.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pr_ingest_completes_with_signatures_required_and_repeats_as_a_no_op(pool: PgPool) {
+    let fx = seed(&pool).await;
+
+    let (endpoint, token) = serve(&pool, &fx).await;
+    run_pr_ingest(&fx.args(endpoint, token))
+        .await
+        .expect("the run completes with signatures required");
+
+    let repo = nodes(&pool, "repo").await;
+    assert_eq!(repo.len(), 1, "one repository node: {repo:?}");
+    assert_eq!(repo[0].1, fx.repo_root);
+    let pr = nodes(&pool, "pr").await;
+    assert_eq!(pr.len(), 1, "one PR node: {pr:?}");
+    assert_eq!(pr[0].1, fx.orchestrator);
+    let commits = nodes(&pool, "commit").await;
+    assert_eq!(commits.len(), 2, "one node per commit: {commits:?}");
+    let landed: BTreeSet<(Uuid, Option<String>)> =
+        commits.iter().map(|(_, a, h)| (*a, h.clone())).collect();
+    assert_eq!(
+        landed,
+        BTreeSet::from([
+            (fx.first_author, Some(fx.sha("HEAD~1"))),
+            (fx.second_author, Some(fx.sha("HEAD"))),
+        ]),
+        "each commit of the range, by its own author"
+    );
+
+    let owners: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT owner_group_id FROM claims WHERE labels @> ARRAY['source:git-history']",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the owners");
+    assert_eq!(owners, vec![fx.team], "every node belongs to the team");
+
+    let (repo_id, pr_id) = (repo[0].0, pr[0].0);
+    let edges: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT source_id, target_id, relationship FROM edges \
+         WHERE properties->>'source' = 'git-history'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the edges");
+    let mut expected = BTreeSet::from([
+        (repo_id, pr_id, "decomposes_to".to_string()),
+        (fx.resolved, pr_id, "RESOLVED_BY".to_string()),
+    ]);
+    expected.extend(
+        commits
+            .iter()
+            .map(|(id, ..)| (pr_id, *id, "decomposes_to".to_string())),
+    );
+    assert_eq!(edges.len(), expected.len(), "no edge twice: {edges:?}");
+    assert_eq!(edges.into_iter().collect::<BTreeSet<_>>(), expected);
+
+    // A new state and router: nothing the first server held in memory. The
+    // snapshot is taken once it runs, because it registers its own signer.
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let before = graph(&pool).await;
+    run_pr_ingest(&fx.args(endpoint, token))
+        .await
+        .expect("the second run completes");
+    for ((table, before), (_, after)) in before.iter().zip(&graph(&pool).await) {
+        let changed: Vec<&String> = before.symmetric_difference(after).collect();
+        assert!(
+            changed.is_empty(),
+            "the second run changed {table}: {changed:?}"
+        );
+    }
+}
+
+/// The control: the same run without the orchestrator's key is refused at the
+/// PR node for its signature, so the run above passed a server that enforces
+/// them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pr_ingest_without_the_orchestrator_key_stops_at_the_unsigned_pr_node(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = Args {
+        orchestrator_key_file: None,
+        ..fx.args(endpoint, token)
+    };
+    let err = run_pr_ingest(&args)
+        .await
+        .expect_err("an unsigned PR node is refused");
+    assert!(
+        err.contains("401") && err.contains("SignatureError"),
+        "refused for its signature: {err}"
+    );
+    assert_eq!(nodes(&pool, "repo").await.len(), 1);
+    assert_eq!(nodes(&pool, "pr").await, vec![]);
+    assert_eq!(nodes(&pool, "commit").await, vec![]);
+}
+
+/// Backlog 010b9007: a commit cites the claims its `Refs:` line names, and only
+/// those the caller may read. An id of another group's private claim, whole or
+/// short, is left out as an id of nothing is; the run completes, and a second
+/// one adds nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refs_line_cites_only_claims_the_caller_may_read(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (stranger, strangers) = fixture::seed_human_operator(&pool, "stranger").await;
+    let hidden = fixture::seed_group_claim(&pool, stranger, strangers, "theirs").await;
+    let hidden_too = fixture::seed_group_claim(&pool, stranger, strangers, "theirs too").await;
+    let public = fixture::seed_public_claim(&pool, stranger, "a public ruling").await;
+    let short = |id: Uuid| id.to_string()[..8].to_string();
+    std::fs::write(fx.repo.0.join("d.txt"), "d").unwrap();
+    fx.repo.git(&["add", "d.txt"]);
+    fx.repo.git(&[
+        "commit",
+        "-q",
+        "--author",
+        &format!("Second Author <{SECOND_AUTHOR}>"),
+        "-m",
+        &format!(
+            "fix(cli): fourth change\n\nRefs: backlog {}, {public}, {hidden}, {}, {}, #12\n\n\
+             Co-Authored-By: Someone <someone@example.com>",
+            short(fx.resolved),
+            short(hidden_too),
+            Uuid::new_v4(),
+        ),
+    ]);
+
+    let cites = |pool: PgPool| async move {
+        sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT source_id, target_id FROM edges WHERE relationship = 'cites'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read the cites edges")
+    };
+    let (endpoint, token) = serve(&pool, &fx).await;
+    for run in ["first", "second"] {
+        let args = Args {
+            rev_range: Some("HEAD~1..HEAD".into()),
+            pr_body: None,
+            ..fx.args(endpoint.clone(), token.clone())
+        };
+        run_pr_ingest(&args)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run completes: {e}"));
+        let commits = nodes(&pool, "commit").await;
+        assert_eq!(commits.len(), 1, "{run}: {commits:?}");
+        let commit = commits[0].0;
+        let edges = cites(pool.clone()).await;
+        assert_eq!(edges.len(), 2, "{run}: no edge twice: {edges:?}");
+        assert_eq!(
+            edges.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([(commit, fx.resolved), (commit, public)]),
+            "{run}"
+        );
+    }
+}
+
+/// Assert that `args` is refused before anything is written, and return why.
+async fn refused_unwritten(pool: &PgPool, args: &Args) -> String {
+    let before = graph(pool).await;
+    let err = run_pr_ingest(args).await.expect_err("the run is refused");
+    assert!(err.contains("nothing was written"), "{err}");
+    assert!(graph(pool).await == before, "the refused run wrote: {err}");
+    err
+}
+
+const UNLINKED_AUTHOR: &str = "unlinked@example.com";
+const UNKNOWN_AUTHOR: &str = "unknown@example.com";
+
+/// The recorded criterion of 95e46610: a range whose first commits are by
+/// linked authors and whose last two are not is refused before its first
+/// write (no agent is registered either), naming exactly those two; once they
+/// are linked the same run completes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_names_every_unlinked_author_before_its_first_write(pool: PgPool) {
+    let fx = seed(&pool).await;
+    fx.commit_by(UNLINKED_AUTHOR);
+    fx.commit_by(UNKNOWN_AUTHOR);
+    let keys = test_keys();
+    let unlinked: Uuid = AgentRepository::create(
+        &pool,
+        &epigraph_core::Agent::new(keys.author(UNLINKED_AUTHOR).public_key(), None),
+    )
+    .await
+    .expect("register the agent")
+    .id
+    .into();
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = Args {
+        rev_range: Some("HEAD~4..HEAD".into()),
+        ..fx.args(endpoint, token)
+    };
+
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("2 of the 6 agents"), "{err}");
+    let listed: Vec<&str> = err.lines().filter(|l| l.starts_with("  - ")).collect();
+    assert_eq!(listed.len(), 2, "{err}");
+    assert!(
+        listed[0].contains(UNLINKED_AUTHOR) && listed[0].contains(&unlinked.to_string()),
+        "a registered author by its agent id: {err}"
+    );
+    assert!(
+        listed[1].contains(UNKNOWN_AUTHOR)
+            && listed[1].contains(&hex::encode(keys.author(UNKNOWN_AUTHOR).public_key())),
+        "an unregistered author by the key to register: {err}"
+    );
+
+    link(&pool, unlinked, fx.human).await;
+    linked_signer(&pool, &keys.author(UNKNOWN_AUTHOR), "unknown", fx.human).await;
+    run_pr_ingest(&args)
+        .await
+        .expect("the run completes once its authors are linked");
+    assert_eq!(nodes(&pool, "commit").await.len(), 4);
+}
+
+/// The two agents that are not git authors are checked too: the PR node comes
+/// after the repository node, so an unlinked orchestrator also stopped a run
+/// part-way.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unlinked_system_agent_or_orchestrator_is_named_before_any_write(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "stranger").await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+
+    let args = Args {
+        orchestrator_id: Some(stranger),
+        orchestrator_key_file: None,
+        ..fx.args(endpoint.clone(), token.clone())
+    };
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("1 of the 4 agents"), "{err}");
+    assert!(
+        err.contains(&format!("the PR's orchestrator: agent {stranger}")),
+        "{err}"
+    );
+
+    // Another author key file: every agent it derives is a new one.
+    let args = Args {
+        author_key_file: Some(fx.repo.key_file("other.key", &"b6".repeat(32))),
+        ..fx.args(endpoint, token)
+    };
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("3 of the 4 agents"), "{err}");
+    assert!(err.contains("the repository's system agent"), "{err}");
+}
+
+/// A token whose own agent is bound to no human can name no author. The
+/// refusal says that, and does not list linked authors as unlinked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_token_bound_to_no_human_is_what_the_refusal_names(pool: PgPool) {
+    let mut fx = seed(&pool).await;
+    (fx.caller, _) = fixture::seed_agent_with_group(&pool, "unbound caller").await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let err = refused_unwritten(&pool, &fx.args(endpoint, token)).await;
+    assert!(err.contains("the agent this token acts as"), "{err}");
+    assert!(!err.contains(FIRST_AUTHOR), "{err}");
+}
+
+/// Where the binding is not armed, an orchestrator that does not exist and an
+/// author whose claims would go to its own group are refused before the
+/// repository node too; the ordinary run completes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unarmed_server_refuses_what_its_submit_would(pool: PgPool) {
+    let fx = seed_unarmed(&pool).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+
+    let args = Args {
+        orchestrator_id: Some(Uuid::new_v4()),
+        orchestrator_key_file: None,
+        ..fx.args(endpoint.clone(), token.clone())
+    };
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("no such agent"), "{err}");
+
+    fx.commit_by(UNKNOWN_AUTHOR);
+    let args = fx.args(endpoint.clone(), token.clone());
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(err.contains("1 of the 4 agents"), "{err}");
+    assert!(
+        err.contains(UNKNOWN_AUTHOR) && err.contains("does not write"),
+        "{err}"
+    );
+    fx.repo.git(&["reset", "-q", "--hard", "HEAD~1"]);
+
+    run_pr_ingest(&fx.args(endpoint, token))
+        .await
+        .expect("the run completes on an unarmed server");
+    assert_eq!(nodes(&pool, "commit").await.len(), 2);
+}
+
+/// A linked author whose claims are private by default: the submit refuses
+/// the group, not the author, and the run names the author before it writes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_whose_group_the_token_does_not_write_is_named_before_any_write(pool: PgPool) {
+    let fx = seed(&pool).await;
+    sqlx::query("UPDATE agents SET default_private = true WHERE id = $1")
+        .bind(fx.second_author)
+        .execute(&pool)
+        .await
+        .expect("a private default");
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let err = refused_unwritten(&pool, &fx.args(endpoint, token)).await;
+    assert!(err.contains("1 of the 4 agents"), "{err}");
+    assert!(
+        err.contains(SECOND_AUTHOR) && err.contains("does not write"),
+        "{err}"
+    );
+}
+
+/// Retiring an author's link does not turn the repeat of an ingested PR into a
+/// failure: it still succeeds and changes nothing. A PR with a new commit by
+/// that author is refused, and is not told to link the agent again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_author_stops_a_new_pr_and_not_the_repeat_of_an_ingested_one(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = fx.args(endpoint, token);
+    run_pr_ingest(&args).await.expect("the first run");
+    sqlx::query("SELECT * FROM public.epigraph_retire_operator_link($1, 'test', true)")
+        .bind(fx.second_author)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+
+    let before = graph(&pool).await;
+    run_pr_ingest(&args).await.expect("the repeat succeeds");
+    assert!(graph(&pool).await == before, "the repeat changed the graph");
+
+    fx.commit_by(SECOND_AUTHOR);
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(
+        err.contains(SECOND_AUTHOR) && err.contains("retired, which is permanent"),
+        "{err}"
+    );
+    assert!(
+        err.contains("`epigraph-operator link` leaves it retired")
+            && err.contains("new author key"),
+        "{err}"
+    );
+}

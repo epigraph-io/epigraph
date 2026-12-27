@@ -150,7 +150,8 @@ async fn post(w: &World, agent: Uuid, scopes: &[&str], path: &str, body: Value) 
     (status, resp.text().await.expect("body"))
 }
 
-/// `challenger` files a challenge on `claim` through the real route.
+/// `challenger` files a challenge on `claim` through the real route, each in
+/// words of its own: an exact repeat of an open one is refused.
 async fn file(w: &World, challenger: Uuid, claim: Uuid) -> Uuid {
     let (status, text) = post(
         w,
@@ -159,7 +160,7 @@ async fn file(w: &World, challenger: Uuid, claim: Uuid) -> Uuid {
         &format!("/api/v1/claims/{claim}/challenge"),
         json!({
             "challenge_type": "factual_error",
-            "explanation": "the cited figure contradicts its own source",
+            "explanation": format!("the cited figure contradicts its own source {}", Uuid::new_v4()),
         }),
     )
     .await;

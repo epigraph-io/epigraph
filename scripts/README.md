@@ -29,7 +29,7 @@ refuses to start with none of them (`scripts/maintenance_dsn.py`). A run that
 writes also refuses a login that row-level security narrows
 (`maintenance_dsn.require_maintenance_session`): a new script that writes calls
 it right after connecting, and `warn_unless_maintenance_session` in a mode that
-writes nothing. Four scripts differ:
+writes nothing. Five scripts differ:
 
 - `subcluster_outliers.py` is read-only and deliberately stays off the
   maintenance login: `--database-url` or `DATABASE_URL` only. Give it a
@@ -42,6 +42,9 @@ writes nothing. Four scripts differ:
 - `lib/tiered_enrichment.py --claim-id` takes `--database-url` only (not from
   the environment), so a privileged `DATABASE_URL` exported for another job is
   never used for it.
+- `schema_diff.py` reads two databases, `SCHEMA_DIFF_TARGET_DSN` and
+  `SCHEMA_DIFF_REFERENCE_DSN`, from the environment only, in read-only
+  sessions ("Check the schema, not only the ledger" in `docs/deploy.md`).
 - `run_assessment_worker.py` has no `--database-url`: it reads on
   `DATABASE_URL` and writes on `MAINTENANCE_DATABASE_URL`, else
   `DATABASE_ADMIN_URL`, and exits at startup unless both sides are set. Which jobs to schedule, and with what
@@ -119,17 +122,15 @@ precomputed embedding-similarity snapshot from
 {"canonical_id": ...}`, the same act as MCP `mark_duplicate`: the duplicate is
 retired (`supersedes = canonical`, `is_current = false`, both embeddings
 nulled), gets its `same_as` identity edge carrying `properties.dedup` (so
-`unmark_duplicate` can reverse it and `label_dedup_index_view` reads it), and
-the administrative cascade moves its evidence, edges and mass functions onto
-the canonical with a revert record. The database connection is read-only; it
+`unmark_duplicate` can reverse it), and the administrative cascade moves its
+evidence, edges and mass functions onto the canonical with a revert record. The database connection is read-only; it
 only picks canonicals and skips retired members.
 
 Until 2026-10 the script marked with its own SQL (a raw `UPDATE claims` plus
 lossy re-pointing) and wrote no identity edge (rows carrying
 `properties->>'deduped_by' = 'fuzzy_dedup_claims'`). Once an operator's
 `backfill_dedup_identity_edges --apply` (epigraph-cli, dry run by default) has
-written the edge they are ordinary dedup records: the index view lists them,
-and `unmark_duplicate` makes the claim current again and restores nothing (that
+written the edge they are ordinary dedup records: `unmark_duplicate` makes the claim current again and restores nothing (that
 SQL kept no repair record; the answer says `legacy_mark`). A legacy mark the
 backfill cannot reconstruct is refused with the reason. An un-marked legacy
 claim keeps its `deduped` label; the script treats that label as a mark only
@@ -147,6 +148,18 @@ never the canonical; as a duplicate it is skipped and reported as
 `duplicates_skipped_already_superseded` (also when it is the cluster's only
 other member), unless it is already marked onto this cluster's canonical by an
 earlier run, which is passed over silently.
+
+A snapshot group is a connected component, so two of its members may be linked
+only through others. Each member's own embedding is therefore compared with the
+chosen canonical's, at the snapshot's `threshold`; one that is not that close,
+or cannot be compared, stays current and is reported as
+`duplicates_skipped_not_similar`.
+
+Right before each mark the script reads both claims again and marks only when
+both are public and current, whatever the snapshot says. A pair that is not
+public is left alone and reported as `duplicates_skipped_not_public`. The
+snapshot must be built by this version of `compute_semantic_dedup.py` before
+`--execute`.
 
 This is the **S3 fuzzy** layer. It is *not* the S2 content-hash-keyed
 backfill that gates migration 107 (`UNIQUE (content_hash, agent_id)`).
@@ -173,56 +186,51 @@ embedding-similarity snapshot the GUI uses to collapse semantically
 equivalent claims at viz time, and that `fuzzy_dedup_claims.py`
 consumes for backend dedup.
 
-Walks every embedded claim, pulls its top-k nearest neighbours via the
-`idx_claims_embedding_hnsw_cosine` HNSW index, filters to cosine
+The snapshot holds public claims only.
+
+Walks every embedded public claim, pulls its top-k nearest public neighbours via the
+`idx_claims_embedding_hnsw` HNSW index (an iterative scan, which needs
+pgvector 0.8.0 or later), filters to cosine
 similarity ≥ threshold, builds connected components via union-find,
 and writes the snapshot atomically.
 
 ```bash
-# Full refresh (writes to GUI's public/ by default):
-python3 scripts/compute_semantic_dedup.py
+# Full refresh (--output is required):
+python3 scripts/compute_semantic_dedup.py --output semantic-dedup.json
 
 # Tighter threshold + larger k:
-python3 scripts/compute_semantic_dedup.py --threshold 0.92 --top-k 10
+python3 scripts/compute_semantic_dedup.py --threshold 0.92 --top-k 10 --output semantic-dedup.json
 
 # Smoke test on a slice, alternative output:
 python3 scripts/compute_semantic_dedup.py --limit 5000 --output /tmp/quick.json
 ```
 
-Reproduces the exact JSON shape (`threshold`, `top_k`, `computed_at`,
-`n_claims`, `n_groups_with_dupes`, `n_dup_claims`, `groups[]`) so
-nothing on the consumer side needs to change.
+Reproduces the JSON shape consumers read (`threshold`, `top_k`, `computed_at`,
+`n_claims`, `n_groups_with_dupes`, `n_dup_claims`, `groups[]`) and adds
+`n_short_walks`: the claims whose neighbour search ended at its bound. That
+count is a hint, not a measure of what was missed: most of those claims may have
+no duplicate, and a search that is not counted can still have passed over one.
 
 Throughput is ~20 claims/sec at HNSW defaults — full 389k corpus runs
 in 5–6 h. Read-only against the database.
 
 ## backfill_source_strength.py
 
-One-shot backfill for `mass_functions.source_strength` rows that
-predate the evidence-type-weighted writer. The discount path treats
-NULL as 1.0 (no discount); under undiscounted Dempster combination
-even mid-confidence supporters can drive a target's BetP toward 1.0.
-
-For each NULL row:
-- If the claim has ≥1 evidence row: take the **highest** evidence-type
-  weight from the calibration file (with the DB-vocab aliases applied —
-  and a hardcoded fallback if the alias section is absent). Best-evidence
-  wins. The file is `--calibration` if given, else `$CALIBRATION_PATH`
-  when set (the file the engine serves), else the repo-root
-  `calibration.toml`; the run prints which one it used.
-- Otherwise: fall back to the agent-only / `conversational` tier (0.3).
+A read-only report of the `mass_functions` rows whose `source_strength` is
+NULL. It used to fill them; it writes nothing now, because no NULL row can be
+shown to need a value. Retracted, `class_weight_baked` and typed rows are
+counted. The rest are `undecidable`: `submit_ds_evidence` stores NULL on
+purpose, and the evidence auto-wire's rows from before the column was filled
+already carry the evidence weight in their masses, so a strength written now
+would apply it twice.
 
 ```bash
-# Preview the resolved weight distribution:
+# Counts per class and per label, and the first undecidable rows:
 python3 scripts/backfill_source_strength.py
 
-# Commit:
-python3 scripts/backfill_source_strength.py --execute
+# All undecidable rows (id, claim, label) to a file:
+python3 scripts/backfill_source_strength.py --undecidable-out rows.tsv
 ```
-
-After --execute, run `reconcile_sheaf` (or wait for the next nightly
-graph-integrity task) so beliefs re-aggregate against the new
-discount weights. Idempotent — re-runs only touch rows still NULL.
 
 ## recall_route_ab.py
 
@@ -294,14 +302,20 @@ ingest loses a PR. A rebase-merged PR is ingested commit by commit
 fall back to the host's own `gh auth` token. Writes go to the localhost
 API, not GitHub — **no GitHub write scope is ever used**.
 
+**Identities:** where operator binding is armed, the token's service client and
+every git author need a one-time setup first. A PR with an author the server
+would refuse fails before it writes anything, and the log lists those authors
+and why: "Before the first live run" in
+[`docs/intro/03-walkthroughs.md`](../docs/intro/03-walkthroughs.md).
+
 **Install:**
 
 ```bash
 # 1. Copy the template into the state dir and edit it (repos, endpoint, bin path):
-sudo mkdir -p /var/lib/epiclaw/git-ingest
+sudo mkdir -p /var/lib/epigraph-git-ingest
 sudo cp scripts/git_ingest_reconciler.config.example.toml \
-        /var/lib/epiclaw/git-ingest/config.toml
-sudo $EDITOR /var/lib/epiclaw/git-ingest/config.toml
+        /var/lib/epigraph-git-ingest/config.toml
+sudo $EDITOR /var/lib/epigraph-git-ingest/config.toml
 
 # 2. Build the ingester this config points at (or use the deployed release path):
 cargo build --bin ingest_git   # → .cargo-target/debug/ingest_git
@@ -309,14 +323,14 @@ cargo build --bin ingest_git   # → .cargo-target/debug/ingest_git
 # 3. Dry-run first (no API writes; proves discovery + range + argv end to end):
 EPIGRAPH_GIT_INGEST_GITHUB_PAT=ghp_readonly... \
   python3 scripts/git_ingest_reconciler.py \
-    --config /var/lib/epiclaw/git-ingest/config.toml --dry-run
+    --config /var/lib/epigraph-git-ingest/config.toml --dry-run
 ```
 
 **Cron** (every 15 min; a `fcntl` lock in `state_dir/.lock` prevents
 overlapping runs):
 
 ```
-*/15 * * * *  EPIGRAPH_GIT_INGEST_GITHUB_PAT=... /usr/bin/python3 <checkout>/scripts/git_ingest_reconciler.py --config /var/lib/epiclaw/git-ingest/config.toml >> /var/log/git-ingest.log 2>&1
+*/15 * * * *  EPIGRAPH_GIT_INGEST_GITHUB_PAT=... /usr/bin/python3 <checkout>/scripts/git_ingest_reconciler.py --config /var/lib/epigraph-git-ingest/config.toml >> /var/log/git-ingest.log 2>&1
 ```
 
 **Hard rule — do NOT enable the cron until Plan 2.5 is in prod**

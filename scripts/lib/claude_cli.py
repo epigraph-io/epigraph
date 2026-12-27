@@ -78,10 +78,17 @@ def _result_text(stdout: str, stderr: str, returncode: int | None) -> str:
         raise RuntimeError(f"claude CLI produced no output (exit {returncode})")
 
     envelope = json.loads(output)
+    if not isinstance(envelope, dict):
+        raise RuntimeError("claude CLI output is not a result envelope")
     if envelope.get("is_error"):
         raise RuntimeError(f"claude CLI error: {envelope.get('result', 'unknown')}")
 
-    result_text = envelope.get("result", "")
+    # A null result is no answer, as a missing one is.
+    result_text = envelope.get("result")
+    if result_text is None:
+        result_text = ""
+    if not isinstance(result_text, str):
+        raise RuntimeError(f"claude CLI result is a {type(result_text).__name__}, not text")
     if result_text.startswith("```"):
         result_text = re.sub(r"^```(?:json)?\n?", "", result_text)
         result_text = re.sub(r"\n?```$", "", result_text)

@@ -411,12 +411,7 @@ pub fn deadlock_as_retry(e: DbError) -> DbError {
 /// The refusal of [`deadlock_as_retry`].
 #[must_use]
 pub fn deadlock_refusal() -> DbError {
-    DbError::Refused {
-        kind: RefusalKind::State,
-        message: "another change to the same claims was running at the same time, so the \
-                  database stopped this one; nothing was changed: retry the call"
-            .to_string(),
-    }
+    crate::errors::lock_conflict_refusal()
 }
 
 /// Whether a widening act's refusal is about the claim's STATE (a conflict the
@@ -895,6 +890,28 @@ impl ClaimRepository {
         .await?)
     }
 
+    /// Whether row security lets this session insert a claim owned by `group`:
+    /// `claims_tenancy`'s `WITH CHECK` (a group the stamp writes), or a session
+    /// row security does not hold (a server on a superuser DSN, as in the
+    /// quickstart). `None` stands for a group no session writes yet, that of an
+    /// agent not registered yet. The claims trigger is not asked.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` on a read fault.
+    pub async fn session_may_own_in(
+        conn: &mut PgConnection,
+        group: Option<Uuid>,
+    ) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT NOT pg_catalog.row_security_active('public.claims') \
+                 OR public.epigraph_bypass() \
+                 OR COALESCE($1 = ANY(public.epigraph_writable_groups()::uuid[]), false)",
+        )
+        .bind(group)
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
     /// Resolve a caller-facing write's [`VisibilityChoice`] for `agent`.
     ///
     /// * `Public`: `('public', home)`, today's answer, byte for byte.
@@ -1172,6 +1189,40 @@ impl ClaimRepository {
         outcomes_or_refusal("publicize_claims", rows, &["publicized", "already_public"])
     }
 
+    /// Take the transaction's lock for a share that brings saved revisions
+    /// along: one such share at a time per home group (migration 456). The
+    /// share's definer takes the same lock, by the same key; a caller that
+    /// locks claims before it calls the definer calls this first, so the
+    /// group's lock always comes before any claim's.
+    ///
+    /// It locks the one group the definer acts from, resolved as the definer
+    /// resolves it: the personal group of the session principal's operator, or
+    /// the principal's own. A session that does not read that group, or has
+    /// none, takes no lock; the definer then refuses the act. It decides
+    /// nothing about authority.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the lock cannot be taken; a deadlock as
+    /// [`deadlock_as_retry`] answers it.
+    pub async fn lock_share_home_group_conn(conn: &mut PgConnection) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended( \
+                        'epigraph.share_hull:' || home.id::text, 0)) \
+               FROM (SELECT COALESCE( \
+                        (SELECT a.operator_group_id \
+                           FROM public.epigraph_operator_actor(public.epigraph_principal_id()) a), \
+                        (SELECT g.id FROM groups g \
+                          WHERE g.did_key = 'did:epigraph:personal:' \
+                                            || public.epigraph_principal_id()::text \
+                            AND g.kind = 'personal')) AS id) home \
+              WHERE home.id = ANY(public.epigraph_session_groups())",
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(map_vis_error)?;
+        Ok(())
+    }
+
     /// Move private claims (`('group', home)`) into a team the session principal
     /// writes. All or nothing. One `claim.shared_with_team` audit row is written
     /// (migration 206 section 5). With `hull` (migration 456) their saved
@@ -1202,6 +1253,45 @@ impl ClaimRepository {
         .await
         .map_err(map_vis_error)?;
         outcomes_or_refusal("share_claims_with_team", rows, &["shared"])
+    }
+
+    /// Lock, in one id-ordered statement, every claim that
+    /// [`Self::share_with_team_conn`] with these arguments locks and those of
+    /// `also` the session reads (migration 479,
+    /// `epigraph_lock_claims_for_share`). Call it before anything in the
+    /// transaction locks a claim. For a call the act would refuse as a whole
+    /// it locks nothing; the act then says why.
+    ///
+    /// On a database without 479 it does nothing: that share locks its own
+    /// claims only.
+    ///
+    /// # Errors
+    /// As [`Self::share_with_team_conn`]: `State` for `VIS04` (retry), `Input`
+    /// for `VIS03`.
+    pub async fn lock_for_share_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+        group_id: Uuid,
+        hull: bool,
+        also: &[Uuid],
+    ) -> Result<(), DbError> {
+        let there: bool = sqlx::query_scalar(
+            "SELECT to_regprocedure(\
+               'public.epigraph_lock_claims_for_share(uuid[], uuid, boolean, uuid[])') IS NOT NULL",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if there {
+            sqlx::query("SELECT public.epigraph_lock_claims_for_share($1, $2, $3, $4)")
+                .bind(claim_ids)
+                .bind(group_id)
+                .bind(hull)
+                .bind(also)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_vis_error)?;
+        }
+        Ok(())
     }
 
     /// Narrow the caller's own claims, or take back the caller's own act

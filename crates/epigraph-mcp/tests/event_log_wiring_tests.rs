@@ -11,7 +11,6 @@
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-#[macro_use]
 mod common;
 
 use common::*;
@@ -67,9 +66,8 @@ fn count_events_of_type(body: &serde_json::Value, event_type: &str) -> usize {
 /// Submitting a claim must produce a `claim.created` event visible via
 /// MCP `list_events(event_type="claim.created")`. Pre-fix, this assertion
 /// failed because no persistence path called `EventRepository::insert`.
-#[tokio::test]
-async fn submit_claim_emits_claim_created_event() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn submit_claim_emits_claim_created_event(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
     drop_unique_constraint(&pool).await;
 
@@ -167,9 +165,8 @@ async fn submit_claim_emits_claim_created_event() {
 ///
 /// Operates on whichever fixture state the DB is in (pre-107 or post-107):
 /// the dedup happens inside `ClaimRepository::create_or_get` regardless.
-#[tokio::test]
-async fn resubmit_does_not_emit_duplicate_claim_created() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn resubmit_does_not_emit_duplicate_claim_created(pool: PgPool) {
     let viewer = fixture::public_viewer(&pool).await;
 
     let signer_seed = [0xC2u8; 32];
@@ -248,9 +245,8 @@ async fn resubmit_does_not_emit_duplicate_claim_created() {
 /// `ingest_paper_url` bypass entirely — so those paths never emitted
 /// `claim.created`. This test calls `ClaimRepository::create` directly
 /// (the smallest reproduction of the bug) and asserts the event surfaces.
-#[tokio::test]
-async fn claim_repo_create_emits_claim_created_event() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn claim_repo_create_emits_claim_created_event(pool: PgPool) {
     let server = build_test_server(pool.clone(), [0xC5u8; 32]).await;
 
     // Insert a fresh agent so the FK is satisfied.
@@ -317,9 +313,8 @@ async fn claim_repo_create_emits_claim_created_event() {
 /// uses `ClaimRepository::create_with_id_if_absent`. Verify that path also
 /// emits exactly once, and that re-running with the same id does NOT
 /// double-emit (idempotent re-runs must not pollute the audit log).
-#[tokio::test]
-async fn claim_repo_create_with_id_if_absent_emits_once() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn claim_repo_create_with_id_if_absent_emits_once(pool: PgPool) {
     let server = build_test_server(pool.clone(), [0xC6u8; 32]).await;
 
     let agent_id = Uuid::new_v4();
@@ -405,10 +400,8 @@ async fn claim_repo_create_with_id_if_absent_emits_once() {
 
 /// Creating an agent via `AgentRepository::create` must emit an
 /// `agent.registered` event visible via MCP `list_events`.
-#[tokio::test]
-async fn create_agent_emits_agent_registered_event() {
-    let pool = test_pool_or_skip!();
-
+#[sqlx::test(migrations = "../../migrations")]
+async fn create_agent_emits_agent_registered_event(pool: PgPool) {
     // Build a server only so we can call `list_events`. The agent we're
     // testing is freshly minted below.
     let server = build_test_server(pool.clone(), [0xC3u8; 32]).await;
@@ -490,9 +483,8 @@ async fn create_agent_emits_agent_registered_event() {
 /// pointing at this test and noting the coupling, so a refactor that
 /// removes the line is at least visibly tied to its observability
 /// guarantee.
-#[tokio::test]
-async fn tool_dispatch_emits_tool_invoked_event() {
-    let pool = test_pool_or_skip!();
+#[sqlx::test(migrations = "../../migrations")]
+async fn tool_dispatch_emits_tool_invoked_event(pool: PgPool) {
     let server = build_test_server(pool.clone(), [0xC4u8; 32]).await;
 
     let before = chrono::Utc::now();

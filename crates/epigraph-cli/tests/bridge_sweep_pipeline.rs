@@ -10,7 +10,9 @@ use uuid::Uuid;
 use epigraph_cli::bridge::candidates::{build_candidate_table, CandidateTableLifetime};
 use epigraph_cli::bridge::components::{compute_components, ComponentSummary};
 use epigraph_cli::bridge::spine::compute_spine_destination;
-use epigraph_cli::rerank::{find_candidates_from_table, rerank_candidates, RerankConfig};
+use epigraph_cli::rerank::{
+    find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig,
+};
 
 async fn seed_agent(pool: &PgPool) -> Uuid {
     let id = Uuid::new_v4();
@@ -36,8 +38,9 @@ async fn seed_atom(pool: &PgPool, agent: Uuid, mag: f64) -> Uuid {
     zeros[0] = mag.to_string();
     let pgvec = format!("[{}]", zeros.join(","));
     sqlx::query(
-        "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, properties, embedding) \
-         VALUES ($1, $2, $3, $4, 0.5, jsonb_build_object('level', 3), $5::vector)",
+        "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, properties, embedding, visibility, owner_group_id) \
+         VALUES ($1, $2, $3, $4, 0.5, jsonb_build_object('level', 3), $5::vector, 'public', \
+         (SELECT id FROM groups WHERE kind = 'world' LIMIT 1))",
     )
     .bind(id)
     .bind(format!("a-{id}"))
@@ -181,6 +184,7 @@ async fn sweep_dry_run_with_two_small_components(pool: PgPool) {
             model: None,
             dry_run: true, // dry-run
             limit: None,
+            scope: ClaimScope::PublicCurrent,
             verbose: false,
         };
         let candidates = find_candidates_from_table(&mut tx, &table, &config)

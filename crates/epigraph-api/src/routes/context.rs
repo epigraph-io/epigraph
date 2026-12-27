@@ -6,7 +6,7 @@
 //! - `GET /api/v1/contexts/active` — list currently active contexts
 //! - `GET /api/v1/frames/:id/contexts` — list contexts applicable to a frame
 //!
-//! # Tenancy: 4 of this file's 5 raw-pool sites are converted
+//! # Tenancy: every handler runs on a viewer-stamped connection
 //!
 //! Conversion shard 5. `list_contexts`, `get_context`, `list_active_contexts`
 //! and `frame_contexts` each read through one viewer-stamped connection taken
@@ -14,17 +14,14 @@
 //! into every one of those statements, so what changed is which connection
 //! carries the session GUCs the RLS policy on `contexts` reads.
 //!
-//! `create_context` is NOT converted: it WRITES, `read_as` is documented
-//! read-only, and `ContextRepository::create` takes no `Viewer`. Its owner is
-//! `ScopedPool::begin_as` plus `Viewer::splice_write`.
+//! `create_context` writes on one [`AppState::write_as`] transaction (never
+//! `read_as`, which is documented read-only).
 //!
-//! These four sites carry no new behavioural assertion of their own.
-//! `crates/epigraph-db/tests/viewer_fixture.rs` has no `contexts` seeder, and
-//! authoring one was outside this shard's shape; the shard's mutation proof is
-//! carried by the then `routes/structural.rs` (since deleted), over relations the fixture can already
-//! reach. Recorded rather than glossed.
+//! The four read sites carry no behavioural assertion of their own:
+//! `crates/epigraph-db/tests/viewer_fixture.rs` has no `contexts` seeder.
 //!
 //! [`AppState::read_as`]: crate::AppState::read_as
+//! [`AppState::write_as`]: crate::AppState::write_as
 //!
 //! Protected (POST):
 //! - `POST /api/v1/contexts` — create a context
@@ -124,9 +121,17 @@ fn context_to_response(row: epigraph_db::ContextRow) -> ContextResponse {
 /// `POST /api/v1/contexts`
 #[cfg(feature = "db")]
 pub async fn create_context(
-    // `claims:write`, checked before the body is parsed (backlog f00d75ab).
-    _scope: crate::middleware::bearer::RequireScopeWrite,
+    // `claims:admin`, checked before the body is parsed. A context modifier is
+    // stored instance-wide and is applied to every matching caller's evidence
+    // before its mass is stored (`routes/belief.rs`), so a `filter` with an
+    // empty `keep_indices` makes every submission's mass vacuous. Creating one
+    // is therefore an administrative act, not a `claims:write` one; a
+    // per-owner scoping that would let a plain writer create a context only
+    // over their own group's claims is the follow-up (it needs an owner column
+    // and row security on `contexts`).
+    _scope: crate::middleware::bearer::RequireScopeAdmin,
     State(state): State<AppState>,
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     Json(request): Json<CreateContextRequest>,
 ) -> Result<(StatusCode, Json<ContextResponse>), ApiError> {
     if request.name.is_empty() || request.name.len() > 200 {
@@ -149,6 +154,39 @@ pub async fn create_context(
             field: "context_type".to_string(),
             reason: format!("Must be one of: {}", valid_types.join(", ")),
         });
+    }
+
+    // The modifier type names the transform applied to a mass function in
+    // `epigraph_ds::combination::apply_context_modifier`. Reject an unknown
+    // one here rather than let every evidence submission silently skip it.
+    let valid_modifiers = ["filter", "discount", "temporal_decay"];
+    if !valid_modifiers.contains(&request.modifier_type.as_str()) {
+        return Err(ApiError::ValidationError {
+            field: "modifier_type".to_string(),
+            reason: format!("Must be one of: {}", valid_modifiers.join(", ")),
+        });
+    }
+
+    // A `filter` whose `keep_indices` is absent or empty is reduced to a
+    // vacuous mass by `apply_context_modifier` (empty -> keep nothing), which
+    // would blank every submission the context matches. Require at least one
+    // retained hypothesis index so the modifier cannot erase belief wholesale.
+    if request.modifier_type == "filter" {
+        let keep_non_empty = request
+            .parameters
+            .as_ref()
+            .and_then(|p| p.get("keep_indices"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty());
+        if !keep_non_empty {
+            return Err(ApiError::ValidationError {
+                field: "parameters.keep_indices".to_string(),
+                reason: "A 'filter' context must keep at least one hypothesis \
+                         index; an empty or missing keep_indices would blank \
+                         every matching submission's mass"
+                    .to_string(),
+            });
+        }
     }
 
     let valid_from = request
@@ -177,9 +215,9 @@ pub async fn create_context(
         })
         .transpose()?;
 
-    let pool = &state.db_pool;
+    let mut tx = state.write_as(&viewer, "create_context").await?;
     let row = epigraph_db::ContextRepository::create(
-        pool,
+        &mut *tx,
         &request.name,
         &request.context_type,
         request.description.as_deref(),
@@ -190,6 +228,7 @@ pub async fn create_context(
         Some(&request.modifier_type),
     )
     .await?;
+    tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(context_to_response(row))))
 }

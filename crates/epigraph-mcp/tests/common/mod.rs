@@ -1,12 +1,13 @@
 //! Shared test helpers for epigraph-mcp integration tests. Mirrors
-//! crates/epigraph-db/tests/claim_repo_helpers.rs — same try_test_pool,
-//! pre-107/post-107 fixture toggling, agent insert, claim builder.
+//! crates/epigraph-db/tests/claim_repo_helpers.rs: pre-107/post-107 fixture
+//! toggling, agent insert, claim builder. There is no pool constructor here:
+//! every database test takes a `#[sqlx::test]` pool on a private database
+//! (`epigraph-db/tests/shared_test_pool_ratchet.rs`).
 
 #![allow(dead_code)]
 
 use epigraph_auth::{AuthContext, ClientType};
 use epigraph_core::{AgentId, Claim, TruthValue};
-use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -28,112 +29,6 @@ pub fn admin_auth() -> AuthContext {
         admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
         delegated_by: None,
     }
-}
-
-/// Names these fixtures may mutate without an explicit opt-in.
-/// Mirrors `db_is_disposable` in
-/// `crates/epigraph-db/tests/claim_repo_helpers.rs` — see that file for the
-/// full rationale.
-pub fn db_is_disposable(name: &str) -> bool {
-    name.starts_with("_sqlx_test") || name.ends_with("_test")
-}
-
-/// Environment opt-in for running these fixtures against a
-/// non-disposable-looking database (set by CI, whose DB is named `epigraph`).
-pub const DESTRUCTIVE_OPT_IN: &str = "EPIGRAPH_TEST_DESTRUCTIVE_DB";
-
-/// Refuse to hand back a pool onto a database these fixtures must not touch.
-///
-/// Guards pool construction, not the individual helpers: `try_test_pool`
-/// itself runs `sqlx::migrate!` against whatever `DATABASE_URL` names, so a
-/// per-helper guard would leave that path unprotected. Panics rather than
-/// skips so a misdirected `DATABASE_URL` cannot masquerade as a green run.
-pub async fn assert_disposable_db(pool: &PgPool) {
-    let db: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(pool)
-        .await
-        .expect("query current_database()");
-
-    if db_is_disposable(&db) || std::env::var(DESTRUCTIVE_OPT_IN).as_deref() == Ok("1") {
-        return;
-    }
-
-    panic!(
-        "refusing to run destructive claim fixtures against database {db:?}.\n\
-         These tests DROP the uq_claims_content_hash_agent constraint and run a \
-         table-wide dedup DELETE on `claims`.\n\
-         Point DATABASE_URL at a fresh scratch database migrated from empty (a \
-         `*_test` name), or set {DESTRUCTIVE_OPT_IN}=1 if {db:?} really is disposable."
-    );
-}
-
-/// The `DATABASE_URL` pool, migrated to this tree's head, or `None` (skip)
-/// when `DATABASE_URL` is unset or unreachable.
-///
-/// A database that IS reachable but will not migrate is a panic, not a skip
-/// (backlog acffb2c4): a shared database left at a pre-tenancy version fails
-/// closed at migration 060, and swallowing that error turned every test
-/// using this pool into a silent skip.
-pub async fn try_test_pool() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    try_test_pool_at(&url).await
-}
-
-/// [`try_test_pool`] for an explicit `url`: `None` (skip) when it cannot be
-/// connected to; a panic carrying the migration error and
-/// [`stale_test_db_help`] when it connects but will not migrate to head.
-pub async fn try_test_pool_at(url: &str) -> Option<PgPool> {
-    let pool = PgPoolOptions::new()
-        .max_connections(3)
-        .connect(url)
-        .await
-        .ok()?;
-    assert_disposable_db(&pool).await;
-    if let Err(why) = migrate_test_db(&pool).await {
-        panic!("{why}");
-    }
-    Some(pool)
-}
-
-/// Migrate `pool`'s database to this tree's head; on failure, the migration
-/// error plus [`stale_test_db_help`].
-pub async fn migrate_test_db(pool: &PgPool) -> Result<(), String> {
-    let Err(e) = sqlx::migrate!("../../migrations").run(pool).await else {
-        return Ok(());
-    };
-    let db: String = sqlx::query_scalar("SELECT current_database()")
-        .fetch_one(pool)
-        .await
-        .unwrap_or_else(|_| "?".to_string());
-    Err(format!(
-        "test database {db:?} does not migrate to this tree's head: {e}\n{}",
-        stale_test_db_help()
-    ))
-}
-
-/// The procedure for a test database that is not at this tree's head.
-pub fn stale_test_db_help() -> &'static str {
-    "A database that was not migrated 001 -> head from empty (one left at a \
-     pre-tenancy version, or provisioned outside the public migration series) \
-     cannot run these suites and cannot be repaired in place. Do what CI does: \
-     create a FRESH database whose name ends in `_test` and migrate it from \
-     empty (`createdb <name>_test`, then `MIGRATION_DATABASE_URL=<its DSN> cargo \
-     run -p epigraph-api --bin epigraph-migrate`), and point DATABASE_URL at it. \
-     Never reuse a shared one. #[sqlx::test] suites are unaffected: each test \
-     gets a private database."
-}
-
-#[macro_export]
-macro_rules! test_pool_or_skip {
-    () => {{
-        match $crate::common::try_test_pool().await {
-            Some(p) => p,
-            None => {
-                eprintln!("Skipping DB test: DATABASE_URL not set or unreachable");
-                return;
-            }
-        }
-    }};
 }
 
 /// Drop the (content_hash, agent_id) UNIQUE constraint to exercise the

@@ -93,24 +93,31 @@ MAX_CROSS_SOURCE = 10
 
 # -- Database helpers ----------------------------------------------------------
 
+class DatabaseError(RuntimeError):
+    """A queue or claim statement failed; says nothing about what the rows hold."""
+
+
+class StatusWriteError(RuntimeError):
+    """A queue entry's status could not be written; the entry keeps the old one."""
+
+
 def psql_query(sql: str, params: tuple = (), database_url: str = DATABASE_RO_URL) -> list:
     """Run a parameterized SELECT, return rows as tuples of strings (psql-compatible shape).
 
     Values are coerced to str (or None) to preserve the legacy psql `-t -A` text output
-    contract the rest of this script was written against.
+    contract the rest of this script was written against. Raises DatabaseError when
+    the read fails: an empty list means the query ran and matched nothing.
     """
     try:
         conn = psycopg2.connect(database_url)
     except psycopg2.Error as e:
-        log.error("psycopg2 connect error: %s", e)
-        return []
+        raise DatabaseError(f"connect failed: {e}") from e
     try:
         with conn.cursor() as cur:
             cur.execute(sql, params)
             raw_rows = cur.fetchall()
     except psycopg2.Error as e:
-        log.error("psycopg2 query error: %s", e)
-        return []
+        raise DatabaseError(f"query failed: {e}") from e
     finally:
         conn.close()
 
@@ -121,7 +128,7 @@ def psql_query(sql: str, params: tuple = (), database_url: str = DATABASE_RO_URL
 
 
 def psql_exec(sql: str, params: tuple = ()) -> bool:
-    """Execute a parameterized write via epigraph_admin. Returns True on success."""
+    """Execute a parameterized write via epigraph_admin. True when it changed a row."""
     try:
         conn = psycopg2.connect(DATABASE_ADMIN_URL)
     except psycopg2.Error as e:
@@ -130,11 +137,15 @@ def psql_exec(sql: str, params: tuple = ()) -> bool:
     try:
         with conn.cursor() as cur:
             cur.execute(sql, params)
+            changed = cur.rowcount > 0
         conn.commit()
-        return True
+        if not changed:
+            log.error("the write matched no row (deleted, or hidden from this login)")
+        return changed
     except psycopg2.Error as e:
+        # No rollback(): close() discards the transaction, and rollback() raises
+        # when the connection is already lost.
         log.error("psycopg2 exec error: %s", e)
-        conn.rollback()
         return False
     finally:
         conn.close()
@@ -214,6 +225,7 @@ def get_surrounding_claims(claim_id: str) -> list:
         ELSE e.source_id::uuid END
     WHERE (e.source_id = %s OR e.target_id = %s)
       AND e.source_type = 'claim' AND e.target_type = 'claim'
+      AND (e.valid_to IS NULL OR e.valid_to > now())
       AND e.relationship IN ('supports', 'contradicts', 'refines', 'decomposes_to', 'continues_argument')
     LIMIT %s
     """
@@ -232,6 +244,7 @@ def get_cross_source_history(claim_id: str) -> list:
         ELSE e.source_id::uuid END
     WHERE (e.source_id = %s OR e.target_id = %s)
       AND e.source_type = 'claim' AND e.target_type = 'claim'
+      AND (e.valid_to IS NULL OR e.valid_to > now())
       AND e.relationship IN ('CORROBORATES', 'contradicts', 'CONTRADICTS')
     LIMIT %s
     """
@@ -243,11 +256,11 @@ def get_cross_source_history(claim_id: str) -> list:
 
 
 def get_ds_belief_state(claim_id: str) -> dict:
-    """Fetch the latest Dempster-Shafer mass function for a claim."""
+    """Fetch the latest live Dempster-Shafer mass function for a claim."""
     sql = """
     SELECT masses::text, conflict_k::text, combination_method
     FROM mass_functions
-    WHERE claim_id = %s::uuid
+    WHERE claim_id = %s::uuid AND retracted_at IS NULL
     ORDER BY created_at DESC
     LIMIT 1
     """
@@ -266,14 +279,18 @@ def get_ds_belief_state(claim_id: str) -> dict:
 
 # -- Queue status transitions --------------------------------------------------
 
-def set_assessment_status(queue_id: str, status: str) -> bool:
-    """Update assessment_queue status. Uses epigraph_admin role."""
+def set_assessment_status(queue_id: str, status: str) -> None:
+    """Update assessment_queue status. Uses epigraph_admin role.
+
+    Raises StatusWriteError when the status did not change.
+    """
     sql = """
     UPDATE assessment_queue
     SET status = %s
     WHERE id = %s::uuid
     """
-    return psql_exec(sql, (status, queue_id))
+    if not psql_exec(sql, (status, queue_id)):
+        raise StatusWriteError(f"could not set status={status}")
 
 
 # -- API interaction -----------------------------------------------------------
@@ -326,7 +343,13 @@ def add_claim_label(claim_id: str, tier: int, token: str) -> bool:
 # -- Core processing -----------------------------------------------------------
 
 async def process_entry(entry: dict, dry_run: bool, token) -> bool:
-    """Process a single assessment_queue entry. Returns True on success."""
+    """Process a single assessment_queue entry. Returns True on success.
+
+    Every read happens before the first status change, so a DatabaseError from
+    one leaves the entry's status as it was and the next run retries it. A failed
+    status write raises StatusWriteError. After the entry is 'assessing' no run
+    selects it again, so main() reports it by id.
+    """
     claim_id = entry["claim_id"]
     queue_id = entry["id"]
     conflict_k = entry["conflict_k"]
@@ -370,9 +393,7 @@ async def process_entry(entry: dict, dry_run: bool, token) -> bool:
         return True
 
     # Mark as 'assessing' before LLM call
-    if not set_assessment_status(queue_id, "assessing"):
-        log.error("Failed to set status=assessing for queue entry %s", queue_id[:8])
-        return False
+    set_assessment_status(queue_id, "assessing")
 
     # Run auto_tier with full context
     has_conflict = conflict_k >= CONFLICT_THRESHOLD
@@ -401,15 +422,18 @@ async def process_entry(entry: dict, dry_run: bool, token) -> bool:
         log.warning("Label add failed for %s -- still marking completed", claim_id[:8])
 
     # Mark queue entry as 'completed'
-    if not set_assessment_status(queue_id, "completed"):
-        log.error("Failed to set status=completed for queue entry %s", queue_id[:8])
-        return False
-
+    set_assessment_status(queue_id, "completed")
     return True
 
 
-async def main():
-    parser = argparse.ArgumentParser(description="Assessment queue worker with tiered enrichment")
+async def main() -> int:
+    """Run one batch. Returns the exit code: 1 when a database read or a status write failed."""
+    parser = argparse.ArgumentParser(
+        description="Assessment queue worker with tiered enrichment",
+        epilog="Exits 1 when a database read or a status write failed, and names each entry "
+        "whose status write failed. If the connection was lost during the commit, that write "
+        "may have landed: check the entry's status before you set it to 'pending'.",
+    )
     parser.add_argument("--limit", type=int, default=10, help="Max assessments to process per run")
     parser.add_argument("--dry-run", action="store_true", help="Show pending entries without processing")
     parser.add_argument("--retry-failed", action="store_true", help="Also retry previously failed entries")
@@ -427,11 +451,15 @@ async def main():
     # would otherwise fail the whole batch one claim at a time.
     routing_quantiles()
 
-    entries = get_pending_assessments(args.limit, include_failed=args.retry_failed)
+    try:
+        entries = get_pending_assessments(args.limit, include_failed=args.retry_failed)
+    except DatabaseError as e:
+        log.error("Could not read assessment_queue: %s", e)
+        return 1
 
     if not entries:
         print("TASK_SILENT")
-        return
+        return 0
 
     log.info(
         "Found %d assessment queue entries to process (retry_failed=%s)",
@@ -447,8 +475,20 @@ async def main():
 
     processed = 0
     failed = 0
+    unread = 0
+    unwritten = []
     for entry in entries:
-        success = await process_entry(entry, args.dry_run, token)
+        try:
+            success = await process_entry(entry, args.dry_run, token)
+        except DatabaseError as e:
+            log.error("Could not read claim %s, entry left as it was: %s",
+                      entry["claim_id"][:8], e)
+            unread += 1
+            continue
+        except StatusWriteError as e:
+            log.error("Queue entry %s: %s", entry["id"], e)
+            unwritten.append(entry["id"])
+            continue
         if success:
             processed += 1
         else:
@@ -459,9 +499,17 @@ async def main():
     else:
         log.info("Assessment worker complete: %d succeeded, %d failed", processed, failed)
 
-    if processed == 0 and failed == 0:
-        print("TASK_SILENT")
+    if unread:
+        log.error("%d entries not processed: their claims could not be read", unread)
+    if unwritten:
+        log.error(
+            "%d entries have a status that could not be written. No run picks up one "
+            "left at 'assessing'. A write cut off during its commit may have landed: check "
+            "the status, then set it to 'pending' to retry. Entry ids: %s",
+            len(unwritten), ", ".join(unwritten),
+        )
+    return 1 if unread or unwritten else 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

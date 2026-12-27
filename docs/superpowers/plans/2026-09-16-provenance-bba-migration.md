@@ -150,7 +150,9 @@ rollback returns the corpus bit-identical.
 *Exit criterion:* `--rollback` verified to restore exactly, with a row count match.
 
 **Phase 2 — batched apply.**
-`--execute --limit N --offset M`, smallest source class first. Every run appends to
+`--execute --limit N`, repeated, smallest source class first. No `--offset`: a
+written pair is no longer eligible, and pairs with a vacuous seed (truth_value
+0.5) do not count toward the limit. Every run appends to
 a manifest JSONL. Stop after the first batch and re-read the census before
 continuing.
 *Exit criterion:* manifest line count equals reported writes for every batch.

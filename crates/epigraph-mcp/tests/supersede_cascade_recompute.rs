@@ -124,6 +124,7 @@ async fn supersede(
             content: format!("replacement for {old}"),
             truth_value: 0.5,
             reason: "retracted by cascade regression fixture".to_string(),
+            cause: None,
         },
         Some(&auth),
     )

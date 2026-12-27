@@ -2277,25 +2277,26 @@ struct ThemeLegTheme {
 /// (backlog 8c511f13), so a caller can tell "10 of 12" from "10 of 90" and
 /// decide whether to raise `limit`, page on with `offset`, or narrow the query.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct RecallCoverage {
+pub(crate) struct RecallCoverage {
     /// Well-matched candidates in the hybrid pool before `limit`/`offset`:
     /// every lexical match plus every dense candidate with similarity at least
     /// [`RECALL_MATCH_MIN_SIMILARITY`]. Bounded by the pool (each leg holds at
     /// most `HYBRID_CANDIDATE_POOL` rows), so it is a lower bound when
     /// `candidate_pool_saturated` is set.
-    n_total_candidates: i64,
+    pub(crate) n_total_candidates: i64,
     /// Returned well-matched claims divided by `n_total_candidates`, clamped
     /// to [0, 1]; 1.0 when the pool holds no well-matched candidate (nothing
-    /// was left out). With `offset`, it is this page's share of the pool.
-    coverage_rate: f64,
+    /// was left out). With `offset`, it is this page's share of the pool. An
+    /// upper bound when `candidate_pool_saturated` is set.
+    pub(crate) coverage_rate: f64,
     /// The true total may be higher than `n_total_candidates`: a leg's cap
     /// may have cut well-matched rows off, or the dense leg's exact retry
     /// timed out and the count comes from its possibly short first pass.
-    candidate_pool_saturated: bool,
+    pub(crate) candidate_pool_saturated: bool,
 }
 
 impl RecallCoverage {
-    fn new(returned_matched: usize, pool: epigraph_db::HybridCandidates) -> Self {
+    pub(crate) fn new(returned_matched: usize, pool: epigraph_db::HybridCandidates) -> Self {
         let total = pool.matched.max(0);
         let coverage_rate = if total == 0 {
             1.0

@@ -645,6 +645,10 @@ pub async fn auto_wire_ds_for_claim(
     let bba = build_binary_bba(&frame, confidence, supports)?;
     let masses_json = mass_to_json(&bba)?;
 
+    // The claim's row first, as every evidence writer takes it.
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| format!("lock claim: {e}"))?;
     // Assign claim to binary frame (hypothesis_index=0 → TRUE)
     FrameRepository::assign_claim(&mut *conn, claim_id, frame_id, Some(0))
         .await
@@ -869,6 +873,11 @@ pub async fn auto_wire_ds_update_filed_on(
     seed_truth_prior: bool,
     file_on: Option<Uuid>,
 ) -> Result<DsAutoResult, String> {
+    // Before anything is read: the prior, the clamp and the fold all belong to
+    // one writer of this claim at a time (backlog a9fb90d0).
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, claim_id)
+        .await
+        .map_err(|e| format!("lock claim: {e}"))?;
     if let Some(status_frame) = file_on {
         return wire_evidence_on_status_frame(
             conn,
@@ -1450,6 +1459,11 @@ async fn wire_single_batch_entry(
 
     let idx_i32 = i32::try_from(hypothesis_index)
         .map_err(|_| format!("hypothesis_index {hypothesis_index} out of range"))?;
+    // The claim's row first, as every evidence writer takes it (an ingest can
+    // re-wire a claim that already exists).
+    MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, entry.claim_id)
+        .await
+        .map_err(|e| format!("lock claim: {e}"))?;
     FrameRepository::assign_claim(&mut *conn, entry.claim_id, frame_id, Some(idx_i32))
         .await
         .map_err(|e| format!("assign_claim: {e}"))?;

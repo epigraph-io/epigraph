@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 /// Each must name one of [`DISCLOSURE_CALLS`] in its live SQL.
 const GATED: &[(&str, &str)] = &[
     ("epigraph-db/src/repos/sources.rs", "agents"),
+    ("epigraph-db/src/repos/sources.rs", "name_people"),
     ("epigraph-db/src/repos/paper.rs", "author_listing_columns"),
     ("epigraph-db/src/repos/agent.rs", "get_public_profile"),
     ("epigraph-db/src/repos/agent_lookup.rs", "author_nodes"),
@@ -98,6 +99,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "audit_edges",
         "operator audit CLI on the maintenance DSN (spec 7.J): a privileged operator act, which \
          the rule's privileged arm admits; its report is the operator's own",
+    ),
+    (
+        "epigraph-cli/src/model_dependence_census.rs",
+        "agent_models",
+        "read-only operator census on the maintenance DSN (the binary refuses without it): reads \
+         each assessing agent's type and model fields, never a name, for the operator's own \
+         owner-only findings file",
     ),
     (
         "epigraph-cli/src/operator/backfill_markers.rs",

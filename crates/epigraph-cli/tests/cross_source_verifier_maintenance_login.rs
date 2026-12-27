@@ -24,7 +24,9 @@
 mod viewer_fixture;
 
 use epigraph_cli::matching_client::RerankBridgesClient;
-use epigraph_cli::rerank::{find_candidates_from_table, rerank_candidates_table, RerankConfig};
+use epigraph_cli::rerank::{
+    find_candidates_from_table, rerank_candidates_table, ClaimScope, RerankConfig,
+};
 use epigraph_engine::matching::verifier::VerifierClient;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -106,10 +108,12 @@ async fn verify_runs_on_a_maintenance_login_without_create_on_public(pool: PgPoo
             maint.pool().clone(),
             RerankConfig {
                 provider: "mock".to_string(),
+                // The scope `RerankBridgesClient::new` gives the sweep.
+                scope: ClaimScope::Corpus,
                 ..RerankConfig::default()
             },
         );
-        client.verify(&[(a, b), (c, d)]).await
+        client.verify_reporting(&[(a, b), (c, d)]).await
     }
     .await;
 
@@ -119,17 +123,14 @@ async fn verify_runs_on_a_maintenance_login_without_create_on_public(pool: PgPoo
         .await
         .expect("drop role");
 
-    let err = outcome
-        .expect_err("the mock provider answers nothing, so verify must report an outage")
-        .to_string();
-    assert!(
-        !err.contains("permission denied"),
-        "the scratch table must not need CREATE on public: {err}"
-    );
-    assert!(
-        err.contains("sent 2 candidate pair(s)"),
+    // The mock provider answers nothing, so every pair sent is unanswered.
+    let report = outcome.expect("the scratch table must not need CREATE on public");
+    assert_eq!((report.model_calls, report.call_failed), (1, false));
+    assert_eq!(
+        report.unanswered.len(),
+        2,
         "the reranker must read back both scratch pairs, the group-private one \
-         included, in the session that wrote them: {err}"
+         included, in the session that wrote them: {report:?}"
     );
     assert_eq!(
         scratch_tables_left(&pool).await,

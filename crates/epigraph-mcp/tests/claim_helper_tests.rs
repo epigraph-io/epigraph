@@ -18,7 +18,7 @@
 //!
 //! `#[sqlx::test]` gives each arm its own database, so the schema change is
 //! scoped to the arm that made it and the assertions are unchanged. The
-//! `test_pool_or_skip!` construction is dropped with the shared pool: it built a
+//! shared-pool construction is dropped: it built a
 //! pool from the ambient `DATABASE_URL` and silently RETURNED — a green,
 //! vacuous pass — when that variable was unset.
 //!

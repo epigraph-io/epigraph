@@ -11,6 +11,7 @@
 //! `AppState::read_as` carries the caller's groups, so a handler put back on
 //! the raw pool loses the caller's own private members and fails too.
 
+mod split_state;
 mod viewer_fixture;
 
 use axum::extract::{Path, Query, State};
@@ -19,60 +20,19 @@ use epigraph_api::middleware::bearer::ViewerExtractor;
 use epigraph_api::routes::graph::{
     expand, overview, ExpandParams, OverviewParams, OverviewResponse,
 };
-use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_api::state::AppState;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_jobs::cluster_graph::runner::{run_clustering, RunConfig};
 use serde_json::{json, Value};
+use split_state::split_state;
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 use viewer_fixture::{
-    all_released, downgraded_pool, in_transaction, one_connection_pool, scoped_pool,
-    seed_agent_with_group, seed_group_claim, seed_public_claim, DroppedAfter,
+    all_released, in_transaction, one_connection_pool, seed_agent_with_group, seed_group_claim,
+    seed_public_claim, DroppedAfter,
 };
-
-/// `scoped` is stamped-but-superuser and the raw `db_pool` is
-/// filtered-but-unstamped.
-async fn split_state(pool: &PgPool) -> AppState {
-    let raw = downgraded_pool(pool, "epigraph_app").await;
-    let scoped = scoped_pool(pool).await;
-
-    let mut state = AppState::with_db(raw, ApiConfig::default());
-    state.scoped = Some(scoped);
-
-    assert!(
-        state.scoped.is_some(),
-        "CALIBRATION: AppState.scoped must be populated, or read_as refuses and the \
-         handler cannot serve at all"
-    );
-    let raw_user: String = sqlx::query_scalar("SELECT current_user")
-        .fetch_one(&state.db_pool)
-        .await
-        .expect("current_user on the raw pool");
-    assert_eq!(
-        raw_user, "epigraph_app",
-        "CALIBRATION: AppState.db_pool must be DOWNGRADED, or reverting a converted \
-         site to it is invisible and the mutation proof is vacuous"
-    );
-    // Role IDENTITY is not role PRIVILEGE, and only the second makes this
-    // instrument work: if `epigraph_app` were ever granted BYPASSRLS or
-    // superuser the raw arm would stop being filtered, every negative arm here
-    // would pass while proving nothing, and no other assertion would notice.
-    let raw_is_privileged: bool = sqlx::query_scalar(
-        "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
-    )
-    .fetch_one(&state.db_pool)
-    .await
-    .expect("role privileges on the raw pool");
-    assert!(
-        !raw_is_privileged,
-        "CALIBRATION: the raw pool's role must be subject to RLS — neither superuser \
-         nor BYPASSRLS"
-    );
-
-    state
-}
 
 /// An agent to resolve a fresh `Viewer` for: the handlers consume theirs.
 #[derive(Clone, Copy)]

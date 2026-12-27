@@ -506,6 +506,11 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
     assert_eq!(rows_for_key(&pool, DUPLICATE_KEY).await, vec![fx.canonical]);
     assert_eq!(rows_for_key(&pool, CANONICAL_KEY).await, vec![fx.canonical]);
     assert_eq!(events(&pool, "paper.merge").await, 1);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&manifest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the manifest is owner-only");
+    }
     let text = std::fs::read_to_string(&manifest).unwrap();
     assert!(text.lines().last().unwrap().contains("committed"), "{text}");
 

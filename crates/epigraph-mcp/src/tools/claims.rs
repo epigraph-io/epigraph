@@ -305,6 +305,16 @@ pub(crate) async fn submit_claim_response(
     let written = write_submission(&mut tx, server, viewer, &sub.to_write(), "submit_claim")
         .await
         .map_err(write_submission_error)?;
+    if written.was_created {
+        let recorded = crate::write_identity::write_actor(Some(sub.author.agent_id()), auth);
+        epigraph_db::WriteRecord::claim_created(
+            &mut tx,
+            &recorded,
+            written.claim.id.as_uuid(),
+            &sub.content_hash,
+        )
+        .await;
+    }
     // COMMIT. Everything after this line is post-commit and best-effort.
     tx.commit().await.map_err(internal_error)?;
     finish_submission(server, viewer, sub, written, "submit_claim").await
@@ -1286,6 +1296,7 @@ const DS_UPDATE_STEPS: &[&str] = &[
     "get_by_name",
     "get_for_claim_binary_frames",
     "intra_evidence_locality_factor",
+    "lock claim",
     "parse stored BBA",
     "serialize BBA",
     "store BBA",
@@ -1406,10 +1417,8 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     )
     .await
     .map_err(|e| {
-        // Logged as well as returned. The reply is designed text
-        // (`internal_error_text`, which does not log), so without this a
-        // dropped wire here would never reach the server log, and its cause
-        // reaches only the log. #497 added this warn so that one log query
+        // The reply is designed text and the cause reaches only the log.
+        // #497 added this warn so that one log query
         // ("ds auto-wire failed") finds every dropped wire, whichever tool
         // dropped it; `submit_claim`'s path emits the same prefix with the same
         // `claim_id`/`tool` fields. The wording differs because the outcome
@@ -1419,7 +1428,7 @@ pub(crate) async fn wire_attached_evidence_in_tx(
             tool,
             "ds auto-wire failed: {e}. Rolled back; nothing from this submission was stored"
         );
-        crate::errors::internal_error_text(ds_wire_failure_message(&e))
+        crate::errors::internal_error_logged(ds_wire_failure_message(&e), &e)
     })?;
 
     // The claim's Beta-Bernoulli track and its DS-vs-Bayesian divergence row
@@ -1502,6 +1511,19 @@ pub async fn update_with_evidence(
     params: UpdateWithEvidenceParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    // The claim ROW (its labels, its truth_value) is written under
+    // `claims:write`, as on REST (PATCH /api/v1/claims/:id and .../labels),
+    // over and above the tool's own `evidence:write`. Stdio carries no token
+    // and has no scope gate. Labels are refused here, before anything of the
+    // request is resolved or written; the truth_value write is left out and
+    // reported.
+    let may_write_claim = auth.is_none_or(|a| a.has_scope("claims:write"));
+    if !params.labels.is_empty() && !may_write_claim {
+        return Err(crate::errors::denied(
+            "Forbidden: tool 'update_with_evidence' requires scope 'claims:write' to add labels; \
+             nothing was written. Resubmit without `labels`, or with a token that has the scope.",
+        ));
+    }
     // Refused, not clamped, before the claim is resolved or anything written.
     let strength = crate::errors::unit_interval("strength", params.strength)?;
     // Two addressing modes, exactly one required: id-mode (`claim_id`) or
@@ -1613,6 +1635,13 @@ pub async fn update_with_evidence(
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, author, "update_with_evidence")
             .await?;
+
+    // One writer of this claim's belief at a time, from before the first read
+    // (`before`, the prior belief) to the commit: an overlapping submission
+    // waits here and then folds this one's BBA too (backlog a9fb90d0).
+    epigraph_db::MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, claim_id)
+        .await
+        .map_err(internal_error)?;
 
     // Read the claim through the caller's viewer on THIS stamped transaction,
     // before anything is written, as `submit_ds_evidence` does. Not on
@@ -1772,12 +1801,14 @@ pub async fn update_with_evidence(
     // MIGRATION 114: on a public claim the caller does not own, neither update
     // runs (labels were refused above) and `truth_after` reports the unchanged
     // value. The recombined DS belief is still returned below.
-    let after_truth = if foreign_claim {
-        claim.truth_value
-    } else {
+    // A token without `claims:write` leaves the claim row alone the same way.
+    let truth_written = !foreign_claim && may_write_claim;
+    let after_truth = if truth_written {
         TruthValue::clamped(ds.pignistic_prob)
+    } else {
+        claim.truth_value
     };
-    if foreign_claim {
+    if !truth_written {
         tx.commit().await.map_err(internal_error)?;
     } else {
         ClaimRepository::update_truth_value_conn(
@@ -1857,6 +1888,16 @@ pub async fn update_with_evidence(
             after_truth.value()
         ));
     }
+    if !foreign_claim && !truth_written {
+        warnings.push(
+            "truth_value was not written: that needs scope claims:write, which this token does \
+             not have. The evidence and its BBA are stored, and belief, plausibility and \
+             pignistic_prob in this response include them. Sending this evidence again is \
+             refused as a repeat and does not write truth_value; the next new evidence sent \
+             with claims:write writes it from the recombined belief."
+                .to_string(),
+        );
+    }
     // Migration 114: a non-owner refreshes a claim's cached belief only on the
     // frame the cache already carries, and seeds one only on `binary_truth`
     // when the claim has no cache at all. When that refused the write, the
@@ -1927,7 +1968,7 @@ pub async fn update_with_evidence(
         truth_before: before,
         pignistic_before: pre_pignistic,
         truth_after: after_truth.value(),
-        truth_written: !foreign_claim,
+        truth_written,
         evidence_owner: if foreign_claim {
             "writer"
         } else {
@@ -2416,11 +2457,11 @@ pub async fn resolve_backlog_item(
         // direction. This direction is a precondition for a future fix, not the
         // fix itself.
         //
-        // TENANCY. 070's trigger owns the edge by its endpoints: world-owned
-        // when both are public (the resolution claim is public), otherwise the
-        // private basis's group. A private basis is readable here only if it is
-        // this agent's own (the viewer check above), so its edge lands in a group
-        // this stamp can write.
+        // TENANCY. The trigger owns the edge by its endpoints: when both are
+        // public, the group that owns the basis (the source end, migration
+        // 482), otherwise the private endpoint's group. So a public basis of a
+        // group this agent does not write for is refused (`LNK01`) and the
+        // whole resolution rolls back.
         // Attested at INSERT by this server's key (R-49/R-50); a dedup hit
         // returns the existing edge unchanged.
         let (row, _was_created) = epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
@@ -2440,6 +2481,11 @@ pub async fn resolve_backlog_item(
         )
         .await
         .map_err(|e| {
+            // The basis is a public claim of a group this agent does not write
+            // for (`LNK01`): a denial, with the database's coded words.
+            if e.is_source_claim_link_refusal() {
+                return crate::errors::db_caller_error(e);
+            }
             crate::errors::internal_error_logged(
                 format!(
                     "resolve_backlog_item: could not record basis {basis_uuid}. Nothing was \
@@ -2496,6 +2542,16 @@ pub async fn resolve_backlog_item(
             })?
     };
 
+    if written.was_created {
+        let recorded = crate::write_identity::write_actor(Some(caller.agent_id()), auth);
+        epigraph_db::WriteRecord::claim_created(
+            &mut tx,
+            &recorded,
+            resolution_uuid,
+            &sub.content_hash,
+        )
+        .await;
+    }
     tx.commit().await.map_err(internal_error)?;
 
     // After COMMIT, best-effort: the resolution claim's embedding, exactly as
@@ -2601,12 +2657,21 @@ pub const EVIDENCE_DATA_ALREADY_ON_CLAIM_RULE: &str = "evidence_data_already_on_
 /// change. A dataset rides on its own evidence row, so it needs its own
 /// `evidence_data` too.
 fn evidence_data_already_on_claim(claim_id: Uuid) -> McpError {
-    let mut err = invalid_params(format!(
-        "claim {claim_id} already exists with this content and already holds this \
-         evidence_data, so the new evidence row duplicates one it has; nothing was written. \
-         To attach more evidence (a dataset included), give it its own evidence_data, \
-         e.g. a one-line description of the run"
-    ));
+    duplicate_evidence(
+        claim_id,
+        format!(
+            "claim {claim_id} already exists with this content and already holds this \
+             evidence_data, so the new evidence row duplicates one it has; nothing was written. \
+             To attach more evidence (a dataset included), give it its own evidence_data, \
+             e.g. a one-line description of the run"
+        ),
+    )
+}
+
+/// `INVALID_PARAMS` with `message` and the `duplicate_evidence` data every
+/// refusal of a repeated evidence body carries.
+fn duplicate_evidence(claim_id: Uuid, message: String) -> McpError {
+    let mut err = invalid_params(message);
     if let Some(serde_json::Value::Object(data)) = err.data.as_mut() {
         data.insert("error".into(), "duplicate_evidence".into());
         data.insert("rule".into(), EVIDENCE_DATA_ALREADY_ON_CLAIM_RULE.into());
@@ -2651,7 +2716,34 @@ fn evidence_attach_no_home_group(claim_id: Uuid) -> McpError {
     }
 }
 
-/// Map the error of `update_with_evidence`'s evidence INSERT: the uncoded
+/// The named refusal for an attach (`update_with_evidence`, a flat
+/// `report_workflow_outcome`) whose evidence body the claim already holds in
+/// the tenancy the new row would have: `EvidenceRepository`'s own
+/// de-duplication, `DbError::DuplicateKey` with no constraint. The same
+/// `data` as [`evidence_data_already_on_claim`]; `remedy` says what to change.
+/// `None` for any other error, a real unique violation included.
+pub(crate) fn repeated_evidence_refusal(
+    e: &epigraph_db::DbError,
+    claim_id: Uuid,
+    remedy: &str,
+) -> Option<McpError> {
+    if !matches!(
+        e,
+        epigraph_db::DbError::DuplicateKey {
+            constraint: None,
+            ..
+        }
+    ) {
+        return None;
+    }
+    Some(duplicate_evidence(
+        claim_id,
+        format!("claim {claim_id} already holds this evidence; nothing was written. {remedy}"),
+    ))
+}
+
+/// Map the error of `update_with_evidence`'s evidence INSERT: a body the claim
+/// already holds is [`repeated_evidence_refusal`]; the uncoded
 /// row-security refusal on `evidence` is [`evidence_not_writer`] on a claim
 /// that is not foreign-public, and [`evidence_attach_no_home_group`] on one
 /// that is (`foreign_claim`, measured on the same transaction before the
@@ -2674,15 +2766,19 @@ fn evidence_insert_error(e: epigraph_db::DbError, claim_id: Uuid, foreign_claim:
             evidence_not_writer(claim_id)
         };
     }
-    internal_error(e)
+    repeated_evidence_refusal(
+        &e,
+        claim_id,
+        "To attach more evidence, give it its own evidence_data",
+    )
+    .unwrap_or_else(|| internal_error(e))
 }
 
 /// The `data.rule` of [`label_not_writer`].
 pub const LABEL_NOT_WRITER_RULE: &str = "label_requires_claim_group_writer";
 
-/// The named refusal for a label write (`update_labels`, `patch_claim`, an
-/// `apply_label_dedup` unit) onto a claim whose owning group the write's stamp
-/// cannot write (backlog 3e7bfee3).
+/// The named refusal for a label write (`update_labels`, `patch_claim`) onto a
+/// claim whose owning group the write's stamp cannot write (backlog 3e7bfee3).
 ///
 /// Migration 077's `claims_tenancy` `WITH CHECK` refuses the `UPDATE claims`
 /// with `42501` when the claim's `owner_group_id` is not in the stamp's
@@ -2780,7 +2876,7 @@ pub async fn update_labels(
 
 /// What one label write through [`relabel_claim`] left on the claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RelabelOutcome {
+struct RelabelOutcome {
     /// The claim's labels after the write, as the statement returned them.
     pub labels: Vec<String>,
     /// Whether the write went through the audited admin path.
@@ -2791,12 +2887,9 @@ pub(crate) struct RelabelOutcome {
 /// itself, on a transaction the CALLER opened (stamped from `caller` by
 /// `begin_author_stamped_tx`) and commits.
 ///
-/// Shared so a tool that writes several claims in ONE transaction
-/// (`apply_label_dedup`'s write units) takes exactly `update_labels`' path per
-/// claim and adds no ungated label path of its own. A refusal returns before
-/// the write; the caller drops `tx`, which rolls back everything the
-/// transaction wrote, earlier claims included.
-pub(crate) async fn relabel_claim(
+/// A refusal returns before the write; the caller drops `tx`, which rolls back
+/// everything the transaction wrote.
+async fn relabel_claim(
     tx: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,
@@ -2921,8 +3014,8 @@ pub async fn patch_claim(
         )
         .await?;
     let admin_path = crate::tools::admin_write::takes_admin_path(grant, viewer, owner_group);
-    let (after_labels, after_props, after_trace) = if admin_path {
-        let w = crate::tools::admin_write::admin_patch(
+    let diff: epigraph_db::PatchClaimDiff = if admin_path {
+        crate::tools::admin_write::admin_patch(
             &mut tx,
             auth,
             id,
@@ -2932,10 +3025,10 @@ pub async fn patch_claim(
             params.properties.as_ref(),
             trace,
         )
-        .await?;
-        (w.labels, w.properties, w.trace_id)
+        .await?
+        .into()
     } else {
-        let diff = ClaimRepository::patch_claim_atomic_conn(
+        ClaimRepository::patch_claim_atomic_conn(
             &mut tx,
             ClaimId::from_uuid(id),
             &PatchClaimInput {
@@ -2946,15 +3039,20 @@ pub async fn patch_claim(
             },
         )
         .await
-        .map_err(|e| label_write_error(e, id, "patch"))?;
-        (diff.after_labels, diff.after_props, diff.after_trace)
+        .map_err(|e| label_write_error(e, id, "patch"))?
     };
+    // The row `PATCH /api/v1/claims/:id` leaves (backlog 49efaec1). Best-effort
+    // here, as every row an MCP write leaves: a refused one keeps the patch.
+    let recorded = crate::write_identity::write_actor(Some(caller.agent_id()), auth);
+    if let Err(e) = epigraph_db::WriteRecord::claim_patched(&mut tx, &recorded, id, &diff).await {
+        tracing::warn!(claim_id = %id, error = %e, "patch_claim: failed to record provenance");
+    }
     tx.commit().await.map_err(internal_error)?;
     success_json(&serde_json::json!({
         "claim_id": id,
-        "after_labels": after_labels,
-        "after_properties": after_props,
-        "after_trace": after_trace,
+        "after_labels": diff.after_labels,
+        "after_properties": diff.after_props,
+        "after_trace": diff.after_trace,
         "admin_path": admin_path,
     }))
 }
@@ -2976,6 +3074,33 @@ pub async fn query_undecomposed_claims(
 mod tests {
     // Nested in `tests` because `tests/no_inline_sql_in_tools.rs` requires the first
     // `#[cfg(test)]` in a tools file to introduce `mod tests` and be the last item.
+    mod repeated_evidence_tests {
+        use super::super::repeated_evidence_refusal;
+        use epigraph_db::DbError;
+        use uuid::Uuid;
+
+        fn duplicate_key(constraint: Option<&str>) -> DbError {
+            DbError::DuplicateKey {
+                entity: "Evidence".into(),
+                constraint: constraint.map(Into::into),
+            }
+        }
+
+        /// The repository's own de-duplication names no constraint and is the
+        /// caller's repeat. A unique violation the database raised names one:
+        /// it is not a repeated body, so it is left to the caller's mapping.
+        #[test]
+        fn only_the_repositorys_own_duplicate_is_a_repeated_body() {
+            let claim = Uuid::new_v4();
+            let refusal = repeated_evidence_refusal(&duplicate_key(None), claim, "remedy")
+                .expect("the repository's own de-duplication is named");
+            assert_eq!(refusal.data.expect("data")["error"], "duplicate_evidence");
+
+            let raised = duplicate_key(Some("evidence_pkey"));
+            assert!(repeated_evidence_refusal(&raised, claim, "remedy").is_none());
+        }
+    }
+
     mod dedup_block_tests {
         //! The lists `dedup_block` reports per path. Both arms are also measured
         //! end-to-end: the content-hash arm in `tests/dedup_response_signal.rs`,

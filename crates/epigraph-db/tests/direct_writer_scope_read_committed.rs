@@ -921,9 +921,13 @@ async fn writer_scope_catalog(
     .expect("catalog row")
 }
 
-/// After `docs/runbooks/475-undo.sql` (475 re-states 406's edge follower),
+/// After `docs/runbooks/484-undo.sql` (484 re-states 479's attach trigger),
+/// `docs/runbooks/479-undo.sql` (479 re-states 456's share),
+/// `docs/runbooks/476-undo.sql` (476 re-states 406's paper step),
+/// `docs/runbooks/475-undo.sql` (475 re-states 406's edge follower),
 /// `docs/runbooks/456-undo.sql` (456 re-states 455's share),
-/// `docs/runbooks/455-undo.sql` (455 re-states share, publicize and
+/// `docs/runbooks/482-undo.sql` (482 re-states 413's edge tenancy and 455's
+/// publicize), `docs/runbooks/455-undo.sql` (455 re-states share, publicize and
 /// narrow), `docs/runbooks/447-undo.sql` (447 moved
 /// the custodian answer's search path), `docs/runbooks/430-undo.sql` (430
 /// re-states 406's share), `docs/runbooks/413-undo.sql` (413 re-states publicize
@@ -945,10 +949,18 @@ async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("503's undo applies first (503 re-states 476's merge functions)");
+    sqlx::raw_sql(&repo_text("docs/runbooks/484-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("484's undo applies next (484 re-states 479's attach trigger)");
+    sqlx::raw_sql(&repo_text("docs/runbooks/479-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("479's undo applies first (479 re-states 456's share)");
     sqlx::raw_sql(&repo_text("docs/runbooks/476-undo.sql"))
         .execute(&pool)
         .await
-        .expect("then 476's undo (476 re-states 406's paper step)");
+        .expect("476's undo applies next (476 re-states 406's paper step)");
     sqlx::raw_sql(&repo_text("docs/runbooks/475-undo.sql"))
         .execute(&pool)
         .await
@@ -957,6 +969,10 @@ async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("456's undo applies next (456 re-states 455's share)");
+    sqlx::raw_sql(&repo_text("docs/runbooks/482-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("482's undo applies next (482 re-states 455's publicize)");
     sqlx::raw_sql(&repo_text("docs/runbooks/455-undo.sql"))
         .execute(&pool)
         .await

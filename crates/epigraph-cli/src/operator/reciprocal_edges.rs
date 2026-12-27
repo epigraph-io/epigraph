@@ -135,7 +135,7 @@ use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, Row};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -157,6 +157,37 @@ pub const PUBLICATION_DATE_KEYS: [&str; 4] = ["publication_date", "published", "
 pub const MAX_BATCH: usize = 10_000;
 /// The session advisory lock an applied run or reversal holds throughout.
 pub const LOCK_NAME: &str = "epigraph-operator:retract-reciprocal-edges";
+
+/// What tells one edge-retiring verb and its reversal from another: the
+/// manifest, lock and audit names. The reversal itself ([`reverse_with`]) is
+/// one, shared with `retire-repeated-edges`.
+pub(super) struct Spec {
+    /// The verb, and the manifest's `manifest` key.
+    pub operation: &'static str,
+    pub reverse_verb: &'static str,
+    pub version: i64,
+    pub lock_name: &'static str,
+    /// `security_events.event_type` of an applied reversal.
+    pub event_reverse: &'static str,
+    /// One audit row per reversal batch that restored something, else one per
+    /// reversal.
+    pub audit_each_batch: bool,
+    /// Each manifest line names the edge that states the retired one's fact
+    /// (`kept_edge_id`). The reversal then holds an edge whose kept edge is no
+    /// longer in force, and lists one it restores on a claim that is not
+    /// current.
+    pub names_kept_edge: bool,
+}
+
+const SPEC: Spec = Spec {
+    operation: OPERATION,
+    reverse_verb: "reverse-reciprocal-edges",
+    version: VERSION,
+    lock_name: LOCK_NAME,
+    event_reverse: EVENT_REVERSE,
+    audit_each_batch: false,
+    names_kept_edge: false,
+};
 
 /// A publication date at the precision the paper records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,23 +391,25 @@ pub fn claims_path(manifest: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-async fn try_lock(conn: &mut PgConnection) -> anyhow::Result<()> {
+pub(super) async fn try_lock(conn: &mut PgConnection, spec: &Spec) -> anyhow::Result<()> {
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
-        .bind(LOCK_NAME)
+        .bind(spec.lock_name)
         .fetch_one(&mut *conn)
         .await?;
     if !locked {
         bail!(
-            "refusing: another applied retract-reciprocal-edges or reverse-reciprocal-edges \
-             holds the advisory lock `{LOCK_NAME}`; nothing was written"
+            "refusing: another applied {} or {} holds the advisory lock `{}`; nothing was written",
+            spec.operation,
+            spec.reverse_verb,
+            spec.lock_name
         );
     }
     Ok(())
 }
 
-async fn unlock(conn: &mut PgConnection) {
+pub(super) async fn unlock(conn: &mut PgConnection, spec: &Spec) {
     let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
-        .bind(LOCK_NAME)
+        .bind(spec.lock_name)
         .execute(&mut *conn)
         .await;
 }
@@ -815,23 +848,19 @@ pub struct Report {
     pub batch_failure: Option<String>,
 }
 
-struct ManifestWriter {
+pub(super) struct ManifestWriter {
     file: File,
     path: PathBuf,
 }
 
 impl ManifestWriter {
-    fn create_new(path: &Path, header: &Value) -> anyhow::Result<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .with_context(|| {
-                format!(
-                    "creating manifest {} (it must not exist: a manifest is never overwritten)",
-                    path.display()
-                )
-            })?;
+    pub(super) fn create_new(path: &Path, header: &Value) -> anyhow::Result<Self> {
+        let file = super::create_private(path).with_context(|| {
+            format!(
+                "creating manifest {} (it must not exist: a manifest is never overwritten)",
+                path.display()
+            )
+        })?;
         let mut w = Self {
             file,
             path: path.to_path_buf(),
@@ -841,7 +870,7 @@ impl ManifestWriter {
         Ok(w)
     }
 
-    fn append(&mut self, lines: &[Value]) -> anyhow::Result<()> {
+    pub(super) fn append(&mut self, lines: &[Value]) -> anyhow::Result<()> {
         for v in lines {
             let mut line = serde_json::to_string(v)?;
             line.push('\n');
@@ -884,9 +913,9 @@ pub async fn run(
     if !o.apply {
         return run_locked(conn, o, session_user, out).await;
     }
-    try_lock(conn).await?;
+    try_lock(conn, &SPEC).await?;
     let result = run_locked(conn, o, session_user, out).await;
-    unlock(conn).await;
+    unlock(conn, &SPEC).await;
     result
 }
 
@@ -932,9 +961,9 @@ pub async fn apply_census(
     session_user: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<Report> {
-    try_lock(conn).await?;
+    try_lock(conn, &SPEC).await?;
     let result = apply_census_locked(conn, o, c, session_user, out).await;
-    unlock(conn).await;
+    unlock(conn, &SPEC).await;
     result
 }
 
@@ -1059,12 +1088,9 @@ async fn apply_census_locked(
     Ok(report)
 }
 
-fn write_claims(path: &Path, claims: &BTreeSet<Uuid>) -> anyhow::Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+pub(super) fn write_claims(path: &Path, claims: &BTreeSet<Uuid>) -> anyhow::Result<()> {
+    let mut f =
+        super::create_private(path).with_context(|| format!("creating {}", path.display()))?;
     for c in claims {
         writeln!(f, "{c}")?;
     }
@@ -1214,7 +1240,7 @@ async fn apply_batch<'c>(
 /// Re-key the factors keyed on the edges `retracted` (out of force already)
 /// to an in-force edge of their slot: `(old edge, re-key)` each, and how many
 /// had none to go to.
-async fn rekey_factors(
+pub(super) async fn rekey_factors(
     conn: &mut PgConnection,
     retracted: &[Uuid],
 ) -> anyhow::Result<(Vec<(Uuid, factor_rekey::Rekey)>, u64)> {
@@ -1252,12 +1278,14 @@ struct EdgeLine {
     target: Uuid,
     relationship: String,
     retracted_at: DateTime<Utc>,
+    /// Read under [`Spec::names_kept_edge`].
+    kept: Option<Uuid>,
     /// `(row before, row after)` of each factor re-keyed off this edge; empty
     /// in a manifest written before the re-key.
     rekeyed: Vec<(String, String)>,
 }
 
-fn read_manifest(path: &Path) -> anyhow::Result<Vec<EdgeLine>> {
+fn read_manifest(path: &Path, spec: &Spec) -> anyhow::Result<Vec<EdgeLine>> {
     let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut lines = BufReader::new(file).lines();
     let header: Value = serde_json::from_str(
@@ -1265,16 +1293,18 @@ fn read_manifest(path: &Path) -> anyhow::Result<Vec<EdgeLine>> {
             .next()
             .ok_or_else(|| anyhow!("{} is empty", path.display()))??,
     )?;
-    if header.get("manifest").and_then(Value::as_str) != Some(OPERATION) {
+    if header.get("manifest").and_then(Value::as_str) != Some(spec.operation) {
         bail!(
-            "{} is not a {OPERATION} manifest; nothing was done",
-            path.display()
+            "{} is not a {} manifest; nothing was done",
+            path.display(),
+            spec.operation
         );
     }
-    if header.get("version").and_then(Value::as_i64) != Some(VERSION) {
+    if header.get("version").and_then(Value::as_i64) != Some(spec.version) {
         bail!(
-            "{} is not a version {VERSION} manifest; nothing was done",
-            path.display()
+            "{} is not a version {} manifest; nothing was done",
+            path.display(),
+            spec.version
         );
     }
     let mut out = Vec::new();
@@ -1303,6 +1333,10 @@ fn read_manifest(path: &Path) -> anyhow::Result<Vec<EdgeLine>> {
             retracted_at: DateTime::parse_from_rfc3339(s("retracted_at")?)
                 .with_context(|| format!("retracted_at in {line}"))?
                 .with_timezone(&Utc),
+            kept: spec
+                .names_kept_edge
+                .then(|| id("kept_edge_id"))
+                .transpose()?,
             rekeyed: v
                 .get("rekeyed_factors")
                 .and_then(Value::as_array)
@@ -1337,6 +1371,11 @@ pub struct ReverseReport {
     /// Recorded edges whose return would duplicate an in-force row under a
     /// unique index: left retracted.
     pub held_duplicate: u64,
+    /// Recorded edges whose kept edge was withdrawn or deleted since the run:
+    /// left retracted, so the reversal does not state a withdrawn fact again.
+    pub held_kept_withdrawn: u64,
+    /// Restored edges with an end on a claim that is no longer current.
+    pub on_retired_claim: u64,
     /// Factors put back on the restored edge they were keyed on.
     pub factors_restored: u64,
     /// Factors of a restored edge deleted since the run: inserted again.
@@ -1358,6 +1397,7 @@ impl ReverseReport {
         if self.not_matched
             + self.changed_since
             + self.held_duplicate
+            + self.held_kept_withdrawn
             + self.factors_gone
             + self.factors_changed
             > 0
@@ -1382,12 +1422,37 @@ pub async fn reverse(
     session_user: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<ReverseReport> {
+    reverse_with(
+        conn,
+        &SPEC,
+        manifest,
+        apply,
+        lock_timeout,
+        session_user,
+        out,
+    )
+    .await
+}
+
+/// [`reverse`] for the verb `spec` names.
+///
+/// # Errors
+/// As [`reverse`].
+pub(super) async fn reverse_with(
+    conn: &mut PgConnection,
+    spec: &Spec,
+    manifest: &Path,
+    apply: bool,
+    lock_timeout: &str,
+    session_user: &str,
+    out: &mut impl Write,
+) -> anyhow::Result<ReverseReport> {
     if !apply {
-        return reverse_locked(conn, manifest, apply, lock_timeout, session_user, out).await;
+        return reverse_locked(conn, spec, manifest, apply, lock_timeout, session_user, out).await;
     }
-    try_lock(conn).await?;
-    let result = reverse_locked(conn, manifest, apply, lock_timeout, session_user, out).await;
-    unlock(conn).await;
+    try_lock(conn, spec).await?;
+    let result = reverse_locked(conn, spec, manifest, apply, lock_timeout, session_user, out).await;
+    unlock(conn, spec).await;
     result
 }
 
@@ -1398,15 +1463,59 @@ const fn is_unique_violation(e: &epigraph_db::DbError) -> bool {
     matches!(e, epigraph_db::DbError::DuplicateKey { .. })
 }
 
+/// Whether edge `id` is in force, its row locked against a retirement.
+async fn in_force_locked(conn: &mut PgConnection, id: Uuid) -> anyhow::Result<bool> {
+    let live: Option<bool> = sqlx::query_scalar(
+        "SELECT valid_to IS NULL OR valid_to > now() FROM public.edges WHERE id = $1 FOR SHARE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(live.unwrap_or(false))
+}
+
+/// The printed line for a restored `edge` with an end on a claim that is no
+/// longer current, naming where its `kept` edge is now; `None` for any other.
+async fn on_retired_claim(
+    conn: &mut PgConnection,
+    edge: Uuid,
+    kept: Uuid,
+) -> anyhow::Result<Option<String>> {
+    let retired: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.id FROM public.edges e JOIN public.claims c \
+             ON (e.source_type = 'claim' AND c.id = e.source_id) \
+             OR (e.target_type = 'claim' AND c.id = e.target_id) \
+          WHERE e.id = $1 AND NOT COALESCE(c.is_current, true) ORDER BY c.id",
+    )
+    .bind(edge)
+    .fetch_all(&mut *conn)
+    .await?;
+    if retired.is_empty() {
+        return Ok(None);
+    }
+    let (source, target): (Uuid, Uuid) =
+        sqlx::query_as("SELECT source_id, target_id FROM public.edges WHERE id = $1")
+            .bind(kept)
+            .fetch_one(&mut *conn)
+            .await?;
+    let ids: Vec<String> = retired.iter().map(Uuid::to_string).collect();
+    Ok(Some(format!(
+        "restored {edge} on a claim that is no longer current ({}); its kept edge {kept} is now \
+         {source} -> {target}",
+        ids.join(", ")
+    )))
+}
+
 async fn reverse_locked(
     conn: &mut PgConnection,
+    spec: &Spec,
     manifest: &Path,
     apply: bool,
     lock_timeout: &str,
     session_user: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<ReverseReport> {
-    let lines = read_manifest(manifest)?;
+    let lines = read_manifest(manifest, spec)?;
     let mut r = ReverseReport {
         recorded: lines.len() as u64,
         ..ReverseReport::default()
@@ -1420,17 +1529,34 @@ async fn reverse_locked(
             .await?;
         let mut restored_here = 0u64;
         for l in chunk {
-            let row: Option<(Uuid, Uuid, String)> = sqlx::query_as(
-                "SELECT source_id, target_id, relationship::text FROM public.edges \
-                  WHERE id = $1 AND source_type = 'claim' AND target_type = 'claim' \
-                  FOR UPDATE",
+            let row: Option<(Uuid, Uuid, String, bool, bool)> = sqlx::query_as(
+                "SELECT source_id, target_id, relationship::text, \
+                        source_type = 'claim' AND target_type = 'claim', \
+                        COALESCE(valid_to = $2, false) \
+                   FROM public.edges WHERE id = $1 FOR UPDATE",
             )
             .bind(l.edge)
+            .bind(l.retracted_at)
             .fetch_optional(&mut *tx)
             .await?;
-            if row != Some((l.source, l.target, l.relationship.clone())) {
+            let Some((claims, stamped)) = row.and_then(|(source, target, rel, claims, stamped)| {
+                ((source, target) == (l.source, l.target) && rel == l.relationship)
+                    .then_some((claims, stamped))
+            }) else {
                 r.not_matched += 1;
                 continue;
+            };
+            if let Some(kept) = l.kept.filter(|_| stamped) {
+                if !in_force_locked(&mut tx, kept).await? {
+                    writeln!(
+                        out,
+                        "HELD {}: its kept edge {kept} was withdrawn or deleted since the run; \
+                         restoring it would state that fact again",
+                        l.edge
+                    )?;
+                    r.held_kept_withdrawn += 1;
+                    continue;
+                }
             }
             let mut sp = tx.begin().await?;
             match EdgeRepository::unretract_at_stamp_conn(&mut sp, l.edge, l.retracted_at).await {
@@ -1442,8 +1568,16 @@ async fn reverse_locked(
                     r.factors_gone += back.gone;
                     r.factors_changed += back.changed;
                     restored_here += 1;
-                    r.touched_claims.insert(l.source);
-                    r.touched_claims.insert(l.target);
+                    if let Some(kept) = l.kept {
+                        if let Some(line) = on_retired_claim(&mut tx, l.edge, kept).await? {
+                            writeln!(out, "{line}")?;
+                            r.on_retired_claim += 1;
+                        }
+                    }
+                    if claims {
+                        r.touched_claims.insert(l.source);
+                        r.touched_claims.insert(l.target);
+                    }
                 }
                 Ok(false) => {
                     sp.commit().await?;
@@ -1458,15 +1592,16 @@ async fn reverse_locked(
         }
         r.restored += restored_here;
         if apply {
-            if !audited && restored_here > 0 {
+            if (spec.audit_each_batch || !audited) && restored_here > 0 {
                 sqlx::query(
                     "INSERT INTO public.security_events (event_type, agent_id, success, details) \
                      VALUES ($1, NULL, true, $2)",
                 )
-                .bind(EVENT_REVERSE)
+                .bind(spec.event_reverse)
                 .bind(json!({
                     "manifest": manifest.display().to_string(),
                     "session_user": session_user,
+                    "restored": restored_here,
                 }))
                 .execute(&mut *tx)
                 .await?;
@@ -1494,6 +1629,14 @@ async fn reverse_locked(
         r.held_duplicate,
         r.touched_claims.len()
     )?;
+    if spec.names_kept_edge {
+        writeln!(
+            out,
+            "held (the kept edge was withdrawn since the run): {}; restored on a claim that is \
+             no longer current: {}",
+            r.held_kept_withdrawn, r.on_retired_claim
+        )?;
+    }
     writeln!(
         out,
         "factors put back on their restored edge: {}; deleted since the run and inserted again: \

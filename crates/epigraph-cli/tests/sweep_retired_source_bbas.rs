@@ -204,7 +204,7 @@ struct World {
     /// The author of every fixture edge.
     agent: Uuid,
     public: Viewer,
-    bypass: Viewer,
+    bypass: fixture::BypassViewer,
     owner: Uuid,
     /// Refuted by the retired claim AND supported by a current one: re-folded.
     refuted: Uuid,

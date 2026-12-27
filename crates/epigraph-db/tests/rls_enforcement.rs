@@ -591,6 +591,8 @@ const PROTECTED: &[&str] = &[
     // Migration 442 (backlog 15fc940e): maintenance-only, one bypass-only policy
     // for every command.
     "experiment_entities",
+    // Migration 485 (backlog f4d3d65f): 442's posture.
+    "tasks",
     // Migration 449 (backlog 770e32e0): a vector carries its evidence row's
     // tenancy.
     "evidence_embeddings",
@@ -2477,6 +2479,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          the epigraph-operator follow check only",
     ),
     (
+        "public_restatement_log",
+        "migration 486 (backlog 8c1cd095): the restatement links written between a public claim \
+         and a group's claim, by id; REVOKE ALL from epigraph_app, written by the edges AFTER \
+         triggers' definer and read on the maintenance DSN only",
+    ),
+    (
         "team_authority_readers",
         "migration 431 (backlog 2e2c3ec3): which service clients' agents may read a team's \
          authority answer; REVOKE ALL from epigraph_app, so it cannot register itself, \
@@ -2690,11 +2698,21 @@ fn guard_subquery_sites_are_enumerated() {
         drain.contains("source != epigraph_db::MaintenanceDsnSource::Configured"),
         "drain_jobs must refuse the fallback to the application DSN"
     );
-    let server = include_str!("../../epigraph-api/src/bin/server.rs");
-    assert!(
-        !server.contains("PostgresJobQueue::new("),
-        "bin/server.rs builds a job queue again; under D9 the queue is the drain timer's"
-    );
+    for (file, src) in [
+        (
+            "bin/server.rs",
+            include_str!("../../epigraph-api/src/bin/server.rs"),
+        ),
+        (
+            "boot/start.rs",
+            include_str!("../../epigraph-api/src/boot/start.rs"),
+        ),
+    ] {
+        assert!(
+            !src.contains("PostgresJobQueue::new("),
+            "{file} builds a job queue again; under D9 the queue is the drain timer's"
+        );
+    }
 }
 
 // ===========================================================================

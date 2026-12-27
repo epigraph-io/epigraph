@@ -1,3 +1,5 @@
+#[cfg(feature = "db")]
+pub mod attach_conflict;
 pub mod bearer;
 #[cfg(feature = "db")]
 pub mod elevated_access;
@@ -5,6 +7,7 @@ pub mod elevated_access;
 pub mod group_authz;
 #[cfg(feature = "db")]
 pub mod instance_authz;
+pub mod nul_body;
 #[cfg(feature = "db")]
 pub mod provenance;
 pub mod rate_limit;

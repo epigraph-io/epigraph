@@ -72,7 +72,7 @@ fn l2_betp(r: f64) -> f64 {
 
 struct World {
     _scoped: epigraph_db::ScopedPool,
-    viewer: Viewer,
+    viewer: fixture::BypassViewer,
     /// S = E: written under the empty vocabulary. L1.
     l1: Uuid,
     /// S = F: already fresh. L3.
@@ -679,7 +679,7 @@ async fn chunked_and_repeated_runs_measure_the_same_thing(pool: PgPool) {
 /// world's hand-counted totals stay as they are.
 struct Edges {
     _scoped: epigraph_db::ScopedPool,
-    viewer: Viewer,
+    viewer: fixture::BypassViewer,
     /// Its only owner row cites a group-private evidence row; cache planted.
     vacate: Uuid,
     /// The same inadmissible input, no cache.

@@ -160,6 +160,26 @@ use epigraph_db::{Control, ControlVerb};
 /// `epigraph_retire_plan_members` re-checks the same level in the database.
 pub(crate) const DELETE_STEP_NEEDS: Control = Control::Admin;
 
+/// The scope an edge with a workflow at either end asks for, over and above
+/// `edges:write`: it changes what a workflow runs or references, so it takes
+/// the scope of `add_step` and `evolve_step`. Asked before anything of the
+/// request is resolved or written.
+/// Stdio carries no token and has no scope gate.
+pub(crate) fn require_workflow_edge_scope(
+    auth: Option<&epigraph_auth::AuthContext>,
+    tool: &str,
+    end_types: [&str; 2],
+) -> Result<(), McpError> {
+    let may_change_workflows = auth.is_none_or(|a| a.has_scope("claims:write"));
+    if end_types.contains(&"workflow") && !may_change_workflows {
+        return Err(crate::errors::denied(format!(
+            "Forbidden: tool '{tool}' requires scope 'claims:write' to link a workflow; nothing \
+             was written."
+        )));
+    }
+    Ok(())
+}
+
 /// Which arm of [`require_workflow_authority`] admitted the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkflowArm {

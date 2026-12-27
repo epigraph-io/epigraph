@@ -155,6 +155,7 @@ async fn supersede_claim_still_writes_its_lineage_edge(pool: PgPool) {
             content: "the restated claim".to_string(),
             truth_value: 0.6,
             reason: "k12a lineage pin".to_string(),
+            cause: None,
         },
         None,
     )

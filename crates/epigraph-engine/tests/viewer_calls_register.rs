@@ -179,6 +179,28 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_belief",
         ],
     ),
+    // maintenance: the widening replay's failure, progress and belief audit
+    // rows. The walk itself (`replay_widening`) is handed the viewer, and the
+    // act's caller is told nothing of it.
+    (
+        "admin_cascade.rs",
+        "apply_after_widening",
+        &["failed", "failed", "record_belief"],
+    ),
+    (
+        "admin_cascade.rs",
+        "walk_once",
+        &[
+            "audit::bound_lock_waits",
+            "audit::open_writers",
+            "audit::open_writers",
+            "audit::still_open",
+            "audit::widening_progress",
+            "record_progress",
+            "record_progress",
+            "record_progress",
+        ],
+    ),
     // maintenance: the un-mark's revert record and open
     // cascades, and the caller's precondition (`UnmarkPrecondition::check`,
     // the re-checked audit row of a `claims:admin` borrow), on the maintenance
@@ -196,7 +218,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // maintenance: the deferred-cascade replay (operator CLI
-    // `replay_deferred_cascades`) and the withdrawn-edge sweep.
+    // `replay_deferred_cascades`), with the widening acts it has not followed
+    // up, and the withdrawn-edge sweep.
     (
         "admin_cascade.rs",
         "replay_deferred",
@@ -204,6 +227,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "apply_after_consolidate",
             "audit::pending_replays",
             "audit::stuck_replays",
+            "audit::unwalked_widening_acts",
+            "audit::waiting_widening_acts",
+            "audit::waiting_widening_acts",
         ],
     ),
     (
@@ -295,10 +321,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "compute_combined_belief",
         &["fold_profile"],
     ),
+    // The discount-and-combine half of the fn below, which the preview shares.
+    ("edge_factor.rs", "combine_admitted_rows", &["fold_profile"]),
     (
         "edge_factor.rs",
         "compute_combined_belief_over",
-        &["derivation_scope::retain_for_cache", "fold_profile"],
+        &["derivation_scope::retain_for_cache"],
+    ),
+    // narrows: the claim's stored rows, read through the viewer, to those its
+    // cache may hold.
+    (
+        "edge_factor.rs",
+        "preview_claim_belief_with_prospective",
+        &["derivation_scope::retain_for_cache"],
     ),
     // write: the canonical binary frame, created once.
     (
@@ -316,13 +351,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "MassFunctionRepository::update_claim_belief",
             "MassFunctionRepository::update_claim_classification",
         ],
-    ),
-    // narrows: the cache admissibility of the combine inputs the fn read
-    // through its viewer (`combine_input_ids_for_claim`), on a widening act.
-    (
-        "edge_factor.rs",
-        "recompute_widened_compound_cache",
-        &["DerivationScopeRepository::cache_admissible"],
     ),
     // write
     (
@@ -442,7 +470,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "retraction_cascade.rs",
         "invalidate_and_rewire",
-        &["MassFunctionRepository::delete_for_edge"],
+        &[
+            "EdgeRepository::lock_in_force",
+            "MassFunctionRepository::delete_for_edge",
+        ],
     ),
     (
         "retraction_cascade.rs",
@@ -452,22 +483,91 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "delete_exact_edge_rows",
         ],
     ),
+    // keyed: locks edges whose BBA its callers (`lock_downstream`,
+    // `lock_replay_pass`) just read through their viewer. The answer (in force
+    // or not) is not used.
+    (
+        "retraction_cascade.rs",
+        "lock_claims_then_edges",
+        &["EdgeRepository::lock_in_force"],
+    ),
+    // keyed: the share's lock (migration 479) decides by the session's own
+    // rights and answers nothing.
+    (
+        "retraction_cascade.rs",
+        "lock_downstream",
+        &["ClaimRepository::lock_for_share_conn"],
+    ),
     (
         "retraction_cascade.rs",
         "mark_duplicate_with_cascade",
         &["ClaimRepository::mark_duplicate_with_repair_conn"],
     ),
     // keyed: whether the claim (whose BBAs the fn just read through its
-    // viewer) holds a cache to vacate; the vacate itself is handed the viewer.
+    // viewer) holds a cache to vacate, and the write guard's whole-graph
+    // compound check (migration 193); the vacate itself is handed the viewer.
     (
         "retraction_cascade.rs",
         "mark_unbacked_if_evidence_free",
-        &["claim_holds_belief_cache"],
+        &["claim_holds_belief_cache", "is_compound_target"],
+    ),
+    // keyed: the compound check of a source and of a holder of the edge BBAs
+    // a widening replaces.
+    (
+        "retraction_cascade.rs",
+        "rederive_edges_of",
+        &["is_compound_target"],
+    ),
+    (
+        "retraction_cascade.rs",
+        "settle_target",
+        &["is_compound_target"],
+    ),
+    // keyed: the same check of a claim the replay settles.
+    (
+        "retraction_cascade.rs",
+        "settle_rederived",
+        &["is_compound_target"],
+    ),
+    // maintenance: the act's own audit row (which claims it moved, and when),
+    // read by the replay on the maintenance connection.
+    (
+        "retraction_cascade.rs",
+        "replay_widening",
+        &[
+            "DivergenceRepository::delete_for_claim",
+            "ScopedBeliefRepository::delete_folds_of_claim",
+            "admin_cascade::widening_act",
+        ],
+    ),
+    // keyed: the write guard's whole-graph compound check (migration 193).
+    (
+        "retraction_cascade.rs",
+        "refold_repair_target",
+        &["is_compound_target"],
+    ),
+    // keyed: the same check of the claim whose edges the dedup re-derives.
+    (
+        "retraction_cascade.rs",
+        "refresh_edge_source",
+        &["is_compound_target"],
     ),
     (
         "retraction_cascade.rs",
         "repair_one",
         &["claim_holds_belief_cache"],
+    ),
+    // keyed: whether a kept claim holds a cache, for the report.
+    (
+        "retraction_cascade.rs",
+        "report_kept",
+        &["claim_holds_belief_cache"],
+    ),
+    // keyed: the compound check of an un-marked duplicate.
+    (
+        "retraction_cascade.rs",
+        "restore_unmarked_compound",
+        &["is_compound_target"],
     ),
     // narrows
     (
@@ -498,11 +598,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "bba_sources_for_rows",
         &["AgentRepository::humans_of"],
     ),
-    // privileged: the supersede dry-run delta and its K10/R-131/R-173 blocks.
+    // privileged: the supersede dry-run delta and its K10/R-131/R-173 blocks,
+    // with the cascade's own compound check.
     (
         "supersede_delta.rs",
         "delta_block",
-        &["SupersedeDeltaRepository::claim_cache_rows"],
+        &[
+            "SupersedeDeltaRepository::claim_cache_rows",
+            "compound_write_guard::is_compound",
+        ],
     ),
     (
         "supersede_delta.rs",
@@ -626,12 +730,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "refold_moved",
         &["ClaimRepository::claims_not_writable_on_session"],
     ),
-    // write, after the act's own preview names the revisions it will take
+    // write, after the lock of the caller's own home group (it reads no claim)
+    // and after the act's own preview names the revisions it will take
     // (their scoped keys are read through the viewer before it runs).
     (
         "visibility_act.rs",
         "share_claims_with_team",
         &[
+            "ClaimRepository::lock_share_home_group_conn",
             "ClaimRepository::preview_share_with_team_conn",
             "ClaimRepository::share_with_team_conn",
         ],

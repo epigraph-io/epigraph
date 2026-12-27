@@ -159,7 +159,7 @@ struct Cli {
     #[arg(long)]
     disk_path: Option<PathBuf>,
     /// Free space (GB) that must remain after each batch's projected writes.
-    #[arg(long, default_value_t = 20.0)]
+    #[arg(long, default_value_t = 20.0, value_parser = epigraph_cli::float_args::free_space_gb)]
     min_free_gb: f64,
     /// Projected write volume per claim, in bytes: WAL and archive, plus the
     /// wave file's and sidecar's records when they are on the measured volume.
@@ -594,7 +594,7 @@ async fn run_real(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let gate = DiskGate {
         path: cli.disk_path.clone().expect("validated"),
-        min_free_bytes: (cli.min_free_gb.max(0.0) * 1e9) as u64,
+        min_free_bytes: (cli.min_free_gb * 1e9) as u64,
         projected_bytes_per_claim: cli.projected_bytes_per_claim,
         check_cmd: cli.disk_check_cmd.clone(),
     };
@@ -823,5 +823,28 @@ async fn run_vacate_batches(
     match errors {
         0 => Ok(()),
         n => Err(RunError::ClaimErrors(n)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_free_space_floor_that_is_no_amount_is_refused_at_the_command_line() {
+        let parse = |v: &str| {
+            let floor = format!("--min-free-gb={v}");
+            Cli::try_parse_from(["recompute_betp", "--dry-run", floor.as_str()])
+        };
+        for bad in ["nan", "NaN", "-nan", "inf", "-inf", "1e999", "-20", "-0.5"] {
+            let err = parse(bad).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains("0 or more"), "`{bad}` gave: {err}");
+        }
+        // CALIBRATION: the same line with a number parses, and is the floor.
+        assert_eq!(parse("12.5").expect("a number parses").min_free_gb, 12.5);
+        assert_eq!(
+            parse("0").expect("no floor, said explicitly").min_free_gb,
+            0.0
+        );
     }
 }

@@ -37,9 +37,8 @@ async-trait = { workspace = true }  # embed: the EmbeddingService impl; llm: the
 # providers (`src/llm.rs`). `reqwest` is optional so a build without `llm`
 # (every build of the MCP server, which depends on this crate unconditionally)
 # keeps the feature graph it had.
-# Literal, not `workspace = true`: rustls only. The workspace entry turns
-# reqwest's default features (native-tls) on, and a member cannot turn them off.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+# rustls only: no "default" feature, which is native-tls.
+reqwest = { workspace = true, features = ["json", "rustls-tls"], optional = true }
 
 [dev-dependencies]
 # This crate's own `test-support` (`Ctx::seed_agent_id_for_tests`) for its
@@ -51,6 +50,10 @@ epigraph-db = { workspace = true, features = ["test-support"] }
 # `llm::tests::messages_api`: a local mock of the Anthropic Messages API (the
 # version epigraph-api and epigraph-cli already use).
 wiremock = "0.6"
+# `embed::tests`: what the best-effort embed logs (as epigraph-api and epigraph-mcp).
+tracing-test = { version = "0.2", features = ["no-env-filter"] }
+# `test-util`: `llm::tests::messages_api` pauses the clock to reach the timeout.
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 # `Ctx::seed_agent_id_for_tests`: lets a test fill the resolved-agent cell

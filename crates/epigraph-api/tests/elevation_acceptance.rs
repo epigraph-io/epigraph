@@ -924,6 +924,17 @@ async fn p_after_sudo_reads_bs_canaries_and_b_reads_every_access(pool: PgPool) {
         0,
         "C reads none"
     );
+
+    // A NUL in a field name is refused before the recorder keeps that name.
+    let (status, body) = s
+        .post(
+            "/api/v1/claims/batch-get",
+            Some(&elevated),
+            &json!({"ids": [], "x\u{0}": Uuid::new_v4()}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("NUL character"), "{body}");
 }
 
 // =====================================================================

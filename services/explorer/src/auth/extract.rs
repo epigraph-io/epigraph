@@ -171,7 +171,7 @@ impl PageCtx {
 /// dev bearer, then to anonymous.
 pub async fn resolve_auth(state: &AppState, headers: &HeaderMap) -> RequestAuth {
     if let Some(id) = read_session_cookie(&state.config, headers) {
-        if let Some(session) = state.sessions.get(&id) {
+        if let Some(session) = state.sessions.present(&id) {
             let now = Utc::now();
             if session.expires_at - now > PROACTIVE_REFRESH_WINDOW {
                 return RequestAuth::Session {
@@ -192,7 +192,7 @@ pub async fn resolve_auth(state: &AppState, headers: &HeaderMap) -> RequestAuth 
                 // credential is dead, so end the session.
                 Err(e @ (RefreshError::Rejected(_) | RefreshError::NoSession)) => {
                     tracing::info!(error = %e, "session token expired and refresh was rejected; ending session");
-                    state.sessions.remove(&id);
+                    super::end_session(state, &id);
                 }
                 // The refresh could not reach `/oauth/token` (transport,
                 // timeout, 5xx). An API restart must not sign everyone out,

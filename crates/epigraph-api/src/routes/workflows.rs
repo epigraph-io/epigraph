@@ -150,10 +150,11 @@ pub struct StoreWorkflowRequest {
     /// Mint a new generation-0 lineage even when an existing hierarchical
     /// workflow has a near-identical goal (default false). Without it, a goal
     /// whose embedding is at least 0.90 cosine-similar to a live workflow's
-    /// goal under a DIFFERENT canonical_name, in exactly the tenancy this
-    /// store would use, stores nothing and answers with the head of that
-    /// workflow's lineage, `matched_existing: true`, its `similarity` and a
-    /// `hint` (backlog 51d599a9; the rule MCP `store_workflow` applies).
+    /// goal, with the same dates, numbers, versions and ids, under a DIFFERENT
+    /// canonical_name, in exactly the tenancy this store would use, stores
+    /// nothing and answers with the head of that workflow's lineage,
+    /// `matched_existing: true`, its `similarity` and a `hint` (backlog
+    /// 51d599a9; the rule MCP `store_workflow` applies).
     #[serde(default)]
     pub force_new: Option<bool>,
 }
@@ -401,6 +402,11 @@ pub struct HierarchicalWorkflowResult {
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_steps: Option<Vec<ResolvedStepResult>>,
+    /// `resolve_to_latest` only: how much of the plan behind `resolved_steps`
+    /// the caller is not shown. Absent when the caller sees none of the plan's
+    /// `executes` edges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_gaps: Option<PlanGapsResult>,
     /// `resolve_to_latest` only: this row is its lineage's head, the highest
     /// `generation` of its `canonical_name` (what `improve_workflow_hierarchy`
     /// builds on). The head of every matched lineage is always returned.
@@ -414,6 +420,20 @@ pub struct HierarchicalWorkflowResult {
     /// whatever its `truth_value`. It is returned anyway, so this says so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineage_head_deprecated: Option<bool>,
+}
+
+/// Counts within [`HierarchicalWorkflowResult`] of what `resolved_steps` may
+/// lack, equal to the same-named counts of `GET /api/v1/workflows/:id/plan`.
+/// All zero does not prove the list complete.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct PlanGapsResult {
+    /// Plan items whose claim the caller cannot read.
+    pub hidden_count: u64,
+    /// Indices missing from the plan's `plan_index` sequence, at any level. A
+    /// removed step leaves one too: see `retracted_edges`.
+    pub plan_index_gaps: u64,
+    /// Plan items removed from the plan.
+    pub retracted_edges: u64,
 }
 
 /// Per-step resolution result within [`HierarchicalWorkflowResult`].
@@ -538,8 +558,11 @@ pub async fn store_workflow(
                 &viewer,
                 caller,
                 declared,
-                &canonical_name,
-                qvec,
+                epigraph_ingest_executor::WorkflowGoalQuery {
+                    canonical_name: &canonical_name,
+                    goal: &request.goal,
+                    qvec,
+                },
             )
             .await;
             // Read-only: roll back whatever the read left.
@@ -654,6 +677,29 @@ pub async fn store_workflow(
     .await?;
     refuse_unreadable_reingest(&mut tx, &viewer, &extraction, &result).await?;
     let embed_opt_out = record_api_embed_opt_out(&mut tx, &result, false).await?;
+    // Emit event, best-effort in a savepoint of the workflow's transaction.
+    // `events` has no row security: every reader of the event stream sees a
+    // row's payload. So the event announces only a workflow this call CREATED
+    // as PUBLIC; a group-private plan's goal and id stay with its group.
+    let created_public = result.row_created
+        && result
+            .decl
+            .is_some_and(|d| d.visibility_bind() == Some("public"));
+    if created_public {
+        let _ = epigraph_db::EventRepository::publish_or_log_conn(
+            &mut tx,
+            "workflow.created",
+            None,
+            &serde_json::json!({
+                "workflow_id": result.workflow_id,
+                "canonical_name": result.canonical_name,
+                "goal": request.goal,
+                "step_count": request.steps.len(),
+                "already_ingested": result.already_ingested,
+            }),
+        )
+        .await;
+    }
     tx.commit().await.map_err(|e| ApiError::InternalError {
         message: format!("workflow ingest: could not commit: {e}"),
     })?;
@@ -705,14 +751,6 @@ pub async fn store_workflow(
         }
     }
 
-    // Emit event
-    let event = serde_json::json!({
-        "workflow_id": result.workflow_id,
-        "canonical_name": result.canonical_name,
-        "goal": request.goal,
-        "step_count": request.steps.len(),
-        "already_ingested": result.already_ingested,
-    });
     let mut body = serde_json::json!({
         "workflow_id": result.workflow_id,
         "canonical_name": result.canonical_name,
@@ -724,18 +762,6 @@ pub async fn store_workflow(
         "matched_existing": false,
     });
     report_workflow_tenancy(&mut body, &result);
-    // `events` has no row security: every reader of the event stream sees a
-    // row's payload. So the event announces only a workflow this call CREATED
-    // as PUBLIC; a group-private plan's goal and id stay with its group.
-    let created_public = result.row_created
-        && result
-            .decl
-            .is_some_and(|d| d.visibility_bind() == Some("public"));
-    if created_public {
-        let _ =
-            epigraph_db::EventRepository::insert(&state.db_pool, "workflow.created", None, &event)
-                .await;
-    }
 
     Ok(Json(body))
 }
@@ -1216,6 +1242,13 @@ pub async fn get_workflow(
 /// outcome reports' `step_index` use (ruling R-81). It is outside the digest
 /// and never orders `items`; `FrozenPlan::chain_order` says where it differs
 /// from the items' step order and where there is no single chain.
+///
+/// When no visible `executes` edge carries a `plan_index` (and at least one
+/// live target is readable), `items` is empty, there is no digest, and
+/// `reconstructed` carries the order read from the plan's structure edges, or
+/// the reasons there is none
+/// (`epigraph_ingest::workflow::reconstructed_plan`). It is never digested and
+/// can differ from `chain_order`.
 ///
 /// 404 when the row does not exist and when the caller can see none of its
 /// `executes` edges (a non-member of a group-private plan); see
@@ -1747,6 +1780,7 @@ pub async fn find_workflow_hierarchical(
                 truth_value: r.truth_value,
                 retired_at: r.retired_at,
                 resolved_steps: None,
+                plan_gaps: None,
             }
         })
         .collect();
@@ -1763,7 +1797,20 @@ pub async fn find_workflow_hierarchical(
             .map_err(|e| ApiError::InternalError {
                 message: format!("resolve_to_latest failed: {e}"),
             })?;
+        let mut gaps_by_workflow =
+            epigraph_ingest_executor::workflow_plan::plan_gaps(&mut read, &viewer, &workflow_ids)
+                .await
+                .map_err(|e| ApiError::InternalError {
+                    message: format!("resolve_to_latest failed: {e}"),
+                })?;
         for w in &mut workflows {
+            w.plan_gaps = gaps_by_workflow
+                .remove(&w.workflow_id)
+                .map(|g| PlanGapsResult {
+                    hidden_count: g.hidden_count,
+                    plan_index_gaps: g.plan_index_gaps,
+                    retracted_edges: g.retracted_edges,
+                });
             let resolved = resolved_by_workflow
                 .remove(&w.workflow_id)
                 .unwrap_or_default();
@@ -2234,9 +2281,10 @@ pub struct EvolveStepResponse {
 /// Refusals write nothing: 400 for a `level` other than 2 or 3, blank
 /// `content` or an `edge_type` other than `supersedes` / `revises`; 404 for a
 /// parent that does not exist or that the caller cannot see; 409 for
-/// `supersedes` on a parent that is no longer current (`revises` may still
-/// branch from it); 403 for a `supersedes` whose retire of the parent changed
-/// no row.
+/// `supersedes` on a parent that is no longer current or is sealed (`SEAL01`)
+/// (`revises` may still branch from either), and for a call that gave way to
+/// another change of the same steps (the text says to retry); 403 for a
+/// `supersedes` whose retire of the parent changed no row.
 #[cfg(feature = "db")]
 #[utoipa::path(
     post,
@@ -2306,26 +2354,34 @@ pub async fn evolve_step(
     // step lineage, checked for the SAME principal the step is authored as,
     // on the act's own transaction and before it, so a refusal writes nothing.
     //
-    // AUTHORITY, THEN THE LOCK, THEN AUTHORITY AGAIN (backlog bf2e9aa6), as
+    // AUTHORITY, THEN THE LOCKS, THEN AUTHORITY AGAIN (backlog bf2e9aa6), as
     // `deprecate_workflow` orders it. The first pass refuses a caller with no
-    // authority before it takes or queues for any lock. The lock (the parent's
+    // authority before it takes or queues for any lock. The plan locks are the
+    // ones `add_step` and `delete_step` take, and come first because those two
+    // take them first (`lock_plans_for_evolve`). The lineage lock (the parent's
     // row, then its lineage's advisory lock, which every `executes` writer
     // takes in share mode) serializes the evolve against an `executes` edge
     // into the lineage that is in flight: the set read before it could miss
     // such an edge, and the evolve would then change what that workflow runs
     // without authority over it. Only the second pass's grants, decided with
     // the set re-read under the lock, admit the act and drive its records.
-    require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
+    let first = require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
+    let plans: Vec<Uuid> = first.iter().map(|(w, _)| *w).collect();
+    epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &plans)
+        .await
+        .map_err(|e| step_write_err("evolve_step: could not lock the step's plans", e))?;
     epigraph_db::WorkflowRepository::lock_step_lineage_for_evolve(&mut tx, parent_id)
         .await
-        .map_err(|e| ApiError::InternalError {
-            message: format!("evolve_step: could not lock the step's lineage: {e}"),
-        })?;
+        .map_err(|e| step_write_err("evolve_step: could not lock the step's lineage", e))?;
     let grants = require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
+    let executing: Vec<Uuid> = grants.iter().map(|(w, _)| *w).collect();
+    // A plan that attached since the first pass is locked too.
+    epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &executing)
+        .await
+        .map_err(|e| step_write_err("evolve_step: could not lock the step's plans", e))?;
     // The embed opt-out (migration 382) of every workflow executing the
     // lineage, the set the locked pass above decided on: any one of them opted
     // out, or one this stamp cannot read, and the new step is not embedded.
-    let executing: Vec<Uuid> = grants.iter().map(|(w, _)| *w).collect();
     let embed_opt_out = epigraph_db::WorkflowRepository::embed_opt_out_any(&mut *tx, &executing)
         .await
         .map_err(|e| ApiError::InternalError {
@@ -2360,6 +2416,8 @@ pub async fn evolve_step(
         e @ (epigraph_db::DbError::InvalidData { .. } | epigraph_db::DbError::Conflict { .. }) => {
             ApiError::from(e)
         }
+        // `supersedes` on a sealed step (SEAL01): a 409 with its reason.
+        e @ epigraph_db::DbError::Refused { .. } => ApiError::from(e),
         // A `supersedes` parent whose retire changed no row (backlog
         // d34f5096): a denial, 403 as `From<DbError>` maps it, not a server
         // fault. Defensive: the claims tenancy policy refuses an unwritable
@@ -2380,9 +2438,7 @@ pub async fn evolve_step(
             );
             crate::errors::write_refused("step")
         }
-        other => ApiError::InternalError {
-            message: other.to_string(),
-        },
+        other => step_write_err("evolve_step", other),
     })?;
     record_api_lineage_writes(
         &mut tx,
@@ -2744,16 +2800,12 @@ pub async fn deprecate_workflow(
         }
     }
 
-    tx.commit().await.map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to commit the deprecation: {e}"),
-    })?;
-
     // As for `workflow.created`, the event announces only a PUBLIC workflow, and
     // counts only the public ones a cascade retired; a group's own retirement,
     // its id and its reason stay with the group.
     if public_ids.contains(&workflow_id) {
-        let _ = epigraph_db::EventRepository::insert(
-            &state.db_pool,
+        let _ = epigraph_db::EventRepository::publish_or_log_conn(
+            &mut tx,
             "workflow.deprecated",
             None,
             &serde_json::json!({
@@ -2765,6 +2817,9 @@ pub async fn deprecate_workflow(
         )
         .await;
     }
+    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+        message: format!("Failed to commit the deprecation: {e}"),
+    })?;
 
     Ok(Json(serde_json::json!({
         "deprecated_ids": ids_to_deprecate,
@@ -2936,11 +2991,11 @@ pub async fn record_behavioral_execution(
 ///   workflow has a near-identical goal (default `false`). Without it, an
 ///   ingest that would start a new lineage (no `parent_canonical_name`, and a
 ///   `canonical_name` that names no workflow yet) whose goal embedding is at
-///   least 0.90 cosine-similar to a live workflow's goal under a DIFFERENT
-///   canonical_name, in exactly the tenancy this ingest would use, stores
-///   nothing and answers with the head of that workflow's lineage,
-///   `matched_existing: true`, its `similarity` and a `hint` (backlog
-///   1e56802f; the rule `POST /api/v1/workflows` and MCP `store_workflow` /
+///   least 0.90 cosine-similar to a live workflow's goal, with the same
+///   dates, numbers, versions and ids, under a DIFFERENT canonical_name, in
+///   exactly the tenancy this ingest would use, stores nothing and answers
+///   with the head of that workflow's lineage, `matched_existing: true`, its
+///   `similarity` and a `hint` (backlog 1e56802f; the rule `POST /api/v1/workflows` and MCP `store_workflow` /
 ///   `ingest_workflow` apply).
 #[cfg(feature = "db")]
 #[derive(Debug, Deserialize)]
@@ -3034,8 +3089,11 @@ async fn ingest_goal_match(
         viewer,
         caller,
         declared,
-        canonical_name,
-        &qvec,
+        epigraph_ingest_executor::WorkflowGoalQuery {
+            canonical_name,
+            goal: &extraction.source.goal,
+            qvec: &qvec,
+        },
     )
     .await;
     // Read-only: roll back whatever the read left.
@@ -3095,7 +3153,7 @@ async fn ingest_goal_match(
     request_body = serde_json::Value,
     responses(
         (status = 200, body = serde_json::Value),
-        (status = 400, description = "EmptyGeneration: a step-less generation > 0 or a claim-less plan; GenerationZeroNamesParent: generation 0 with a parent_canonical_name (generation 0 links no parent); InvalidContent: blank thesis, phase, step or operation content; ConfidenceOutOfRange: a step confidence outside 0.0-1.0; or a source.authors[].agent_id: the shared AuthorEntry schema lists it for document ingest, but workflow authors are resolved by name only and an agent_id is refused"),
+        (status = 400, description = "EmptyGeneration: a step-less generation > 0 or a claim-less plan; GenerationZeroNamesParent: generation 0 with a parent_canonical_name (generation 0 links no parent); InvalidContent: blank thesis, phase, step or operation content; ConfidenceOutOfRange: a step confidence outside 0.0-1.0; RepeatedItem: two items with the same text where an edge would join them (a step or phase repeated in a row, a step with its phase's text); or a source.authors[].agent_id: the shared AuthorEntry schema lists it for document ingest, but workflow authors are resolved by name only and an agent_id is refused"),
         (status = 401, description = "no authenticated caller"),
         (status = 403, description = "the token lacks claims:write, or a declared or inherited group the caller does not write, or no principal to write as"),
         (status = 500),
@@ -3670,7 +3728,9 @@ pub struct DeleteStepRequest {
 fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> ApiError {
     match e {
         epigraph_ingest_executor::IngestExecutorError::Repository(db)
-            if db.is_write_authority_refusal() || db.is_agent_scope_refusal() =>
+            if db.is_write_authority_refusal()
+                || db.is_agent_scope_refusal()
+                || db.is_source_claim_link_refusal() =>
         {
             ApiError::from(db)
         }
@@ -3692,6 +3752,12 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
         // A step confidence outside [0.0, 1.0], refused by the pre-flight:
         // 400 naming the field (backlog f489f694).
         e @ epigraph_ingest_executor::IngestExecutorError::ConfidenceOutOfRange(_) => {
+            ApiError::BadRequest {
+                message: format!("workflow ingest: {e}"),
+            }
+        }
+        // Two items with the same text where an edge would join them.
+        e @ epigraph_ingest_executor::IngestExecutorError::RepeatedItem { .. } => {
             ApiError::BadRequest {
                 message: format!("workflow ingest: {e}"),
             }
@@ -3734,9 +3800,28 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
     }
 }
 
+/// The answer for a step write the database did not complete. One that
+/// PostgreSQL ended because it and another transaction waited for each other
+/// wrote nothing and can be sent again: 409 with
+/// [`epigraph_db::DEADLOCK_RETRY`], as `routes/challenge.rs` answers it, naming
+/// neither the plan nor the claims. Anything else is a 500 that opens with
+/// `context`.
+#[cfg(feature = "db")]
+fn step_write_err(context: &str, e: epigraph_db::DbError) -> ApiError {
+    if e.is_deadlock() {
+        return ApiError::Conflict {
+            reason: epigraph_db::DEADLOCK_RETRY.to_string(),
+        };
+    }
+    ApiError::InternalError {
+        message: format!("{context}: {e}"),
+    }
+}
+
 /// Map executor's StepOpError to ApiError. WorkflowNotFound + StepNotFound
 /// are 404; Invalid is 400; migration 105's personal-group refusal is 403;
-/// Db/Executor are otherwise 500.
+/// Db/Repo/Executor are otherwise [`step_write_err`]'s: a retryable 409 for a
+/// deadlock, else 500.
 #[cfg(feature = "db")]
 fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> ApiError {
     use epigraph_ingest_executor::StepOpError as E;
@@ -3759,23 +3844,31 @@ fn map_step_err(e: epigraph_ingest_executor::StepOpError) -> ApiError {
         | E::PlanMemberRefused { .. }) => ApiError::Forbidden {
             reason: e.to_string(),
         },
-        E::Repo(db) if db.is_write_authority_refusal() || db.is_agent_scope_refusal() => {
+        E::Repo(db)
+            if db.is_write_authority_refusal()
+                || db.is_agent_scope_refusal()
+                || db.is_source_claim_link_refusal() =>
+        {
             ApiError::from(db)
         }
         E::Executor(epigraph_ingest_executor::IngestExecutorError::Repository(db))
-            if db.is_write_authority_refusal() || db.is_agent_scope_refusal() =>
+            if db.is_write_authority_refusal()
+                || db.is_agent_scope_refusal()
+                || db.is_source_claim_link_refusal() =>
         {
             ApiError::from(db)
         }
         E::Executor(epigraph_ingest_executor::IngestExecutorError::SystemAgentUnregistered {
             role,
         }) => system_agent_unregistered(role),
-        E::Db(e) => ApiError::InternalError {
-            message: format!("db: {e}"),
-        },
-        E::Repo(e) => ApiError::InternalError {
-            message: format!("repo: {e}"),
-        },
+        E::Db(e) => step_write_err("db", e.into()),
+        E::Repo(e) => step_write_err("repo", e),
+        E::Executor(epigraph_ingest_executor::IngestExecutorError::Database(e)) => {
+            step_write_err("executor: database error", e.into())
+        }
+        E::Executor(epigraph_ingest_executor::IngestExecutorError::Repository(e)) => {
+            step_write_err("executor: repository error", e)
+        }
         E::Executor(e) => ApiError::InternalError {
             message: format!("executor: {e}"),
         },
@@ -6595,7 +6688,7 @@ mod tests {
     /// spellings read the SAME pool here and reverting the handler to
     /// `&state.db_pool` changes not one observable row in the arm below. The
     /// instrument that DOES observe it is
-    /// `crates/epigraph-api/tests/shard7_routes_scoped_read.rs::split_state`,
+    /// `crates/epigraph-api/tests/split_state/mod.rs::split_state`,
     /// which gives `db_pool` a separate downgraded pool.
     ///
     /// `DATABASE_URL` is read again rather than taken from `state.db_pool` on

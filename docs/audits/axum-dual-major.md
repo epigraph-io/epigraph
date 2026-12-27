@@ -7,6 +7,10 @@ file, which also moves the shared third-party pins into
 `[workspace.dependencies]` (backlog 013f9bd6) and the LLM client factory into
 `epigraph_service::llm` (backlog 365f85a4).
 
+**Update 2026-12-24:** the two independent parts of section 4 have landed: the
+API's `tower-http` is on 0.6 (one version in `Cargo.lock`) and `axum-test` is
+gone. The measurements below are from before that and are left as written.
+
 ## 1. Who links which major
 
 | Major | Direct dependents | Why |

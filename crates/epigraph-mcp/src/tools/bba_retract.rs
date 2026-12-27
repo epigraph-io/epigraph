@@ -197,6 +197,9 @@ pub async fn unretract_bba(
     let author = server.write_identity(auth, viewer).await?;
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, author, "unretract_bba").await?;
+    epigraph_engine::bba_retract::lock_claim_of_bba(&mut tx, viewer, id)
+        .await
+        .map_err(internal_error)?;
     let out = MassFunctionRepository::unretract_conn(&mut tx, id, &params.reason, admin)
         .await
         .map_err(|e| match e {

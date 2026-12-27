@@ -5,6 +5,7 @@
 //! - `PUT /api/v1/evidence/:id` — Update evidence (raw_content backfill)
 //! - `POST /api/v1/reasoning-traces` — Create reasoning trace
 //! - `POST /api/v1/analyses` — Create analysis record
+//! - `GET /api/v1/analyses/:id` — One analysis
 //! - `POST /api/v1/clusters` — Upsert cluster assignment
 //! - `POST /api/v1/frames/:id/assign-claim` — Assign claim to frame
 //!
@@ -683,9 +684,10 @@ pub struct ReasoningTraceResponse {
 /// (`AppState::write_as`), so the database decides the trace's owner from the
 /// caller's writable groups.
 ///
-/// The claim is read as the caller on that transaction first: a claim the
-/// caller cannot read gets the same `404` as one that does not exist, so the
-/// route is no existence oracle (as `belief.rs::submit_evidence` step 5a). A
+/// The claim, and every claim `inputs` cites, is read as the caller on that
+/// transaction first: a claim the caller cannot read gets the same `404` as one
+/// that does not exist, so the route is no existence oracle (as
+/// `belief.rs::submit_evidence` step 5a and `submit.rs` step 2b). A
 /// readable claim the database refuses the trace on is `403` with nothing
 /// written. The edge stays best-effort, as it was, under a savepoint so a
 /// refused edge does not roll the trace back.
@@ -756,14 +758,20 @@ pub async fn create_reasoning_trace(
     };
     let mut tx = state.write_as(&viewer, "create_reasoning_trace").await?;
 
-    // The claim, read as the caller. Unreadable and nonexistent answer alike.
+    // The claim and every claim the inputs cite, read as the caller.
+    // Unreadable and nonexistent answer alike.
+    let named: Vec<Uuid> = std::iter::once(request.claim_id)
+        .chain(inputs.iter().filter_map(|input| match input {
+            TraceInput::Claim { id } => Some(id.as_uuid()),
+            TraceInput::Evidence { .. } => None,
+        }))
+        .collect();
     let readable =
-        epigraph_db::ClaimRepository::visible_claim_ids(&mut *tx, &viewer, &[request.claim_id])
-            .await?;
-    if !readable.contains(&request.claim_id) {
+        epigraph_db::ClaimRepository::visible_claim_ids(&mut *tx, &viewer, &named).await?;
+    if let Some(unknown) = named.iter().find(|id| !readable.contains(id)) {
         return Err(ApiError::NotFound {
             entity: "claim".to_string(),
-            id: request.claim_id.to_string(),
+            id: unknown.to_string(),
         });
     }
 
@@ -884,6 +892,8 @@ pub struct CreateAnalysisResponse {
     pub id: Uuid,
     pub analysis_type: String,
     pub agent_id: Uuid,
+    /// How many evidence rows the analysis is linked to as its inputs, of
+    /// those links the caller can see
     pub input_evidence_count: usize,
     pub claim_count: usize,
     pub created_at: String,
@@ -898,7 +908,8 @@ pub struct CreateAnalysisResponse {
 /// the caller's own group only.
 ///
 /// # Errors
-/// `404` for a concluded claim the caller cannot read, as for a missing one;
+/// `404` for a concluded claim or an input evidence the caller cannot read, as
+/// for a missing one;
 /// `403` when a concluded claim is private to a group the caller does not
 /// write.
 #[cfg(feature = "db")]
@@ -926,14 +937,13 @@ pub async fn create_analysis(
     }
 
     let now = chrono::Utc::now();
-    let analysis = epigraph_db::AnalysisRecord {
+    let analysis = epigraph_db::NewAnalysis {
         id: Uuid::new_v4(),
         analysis_type: request.analysis_type.clone(),
         method_description: request.method_description,
         inference_path: request.inference_path,
         constraints: request.constraints,
         coverage_context: request.coverage_context.unwrap_or(serde_json::json!({})),
-        input_evidence_ids: request.input_evidence_ids.clone(),
         agent_id: request.agent_id,
         properties: request.properties.unwrap_or(serde_json::json!({})),
         created_at: now,
@@ -959,6 +969,22 @@ pub async fn create_analysis(
     for claim_id in &claim_ids {
         require_readable_claim(&mut tx, &viewer, *claim_id).await?;
     }
+    let readable = epigraph_db::EvidenceRepository::visible_ids(
+        &mut *tx,
+        &viewer,
+        &request.input_evidence_ids,
+    )
+    .await?;
+    if let Some(id) = request
+        .input_evidence_ids
+        .iter()
+        .find(|id| !readable.contains(id))
+    {
+        return Err(ApiError::NotFound {
+            entity: "Evidence".to_string(),
+            id: id.to_string(),
+        });
+    }
     let analysis_id = AnalysisRepository::persist_bundle(
         &mut tx,
         state.edge_signing_key(),
@@ -977,6 +1003,7 @@ pub async fn create_analysis(
     {
         return Err(crate::errors::write_refused("analysis"));
     }
+    let inputs = AnalysisRepository::visible_input_ids(&mut *tx, &viewer, analysis_id).await?;
     tx.commit().await.map_err(failed)?;
 
     // Record provenance
@@ -1005,7 +1032,7 @@ pub async fn create_analysis(
             id: analysis_id,
             analysis_type: request.analysis_type,
             agent_id: request.agent_id,
-            input_evidence_count: request.input_evidence_ids.len(),
+            input_evidence_count: inputs.len(),
             claim_count: claim_ids.len(),
             created_at: now.to_rfc3339(),
         }),
@@ -1020,6 +1047,47 @@ pub async fn create_analysis(
     Err(ApiError::ServiceUnavailable {
         service: "Analysis creation requires database".to_string(),
     })
+}
+
+/// An analysis read by id.
+#[cfg(feature = "db")]
+#[derive(Debug, Serialize)]
+pub struct AnalysisDetailResponse {
+    /// The analysis, with the inputs the caller can see.
+    #[serde(flatten)]
+    pub analysis: epigraph_db::AnalysisRecord,
+    /// The claims it concludes on that the caller can see.
+    pub claim_ids: Vec<Uuid>,
+}
+
+/// One analysis by id.
+///
+/// GET /api/v1/analyses/:id
+///
+/// # Errors
+/// 404 when no analysis has this id or the caller cannot read it, the same
+/// answer for both.
+#[cfg(feature = "db")]
+pub async fn get_analysis(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    Path(analysis_id): Path<Uuid>,
+) -> Result<Json<AnalysisDetailResponse>, ApiError> {
+    use epigraph_db::AnalysisRepository;
+    let mut read = crate::routes::open_scoped_read(&state, &viewer, "get_analysis").await?;
+    let analysis = AnalysisRepository::get_visible(&mut *read, &viewer, analysis_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound {
+            entity: "analysis".to_string(),
+            id: analysis_id.to_string(),
+        })?;
+    let claims =
+        AnalysisRepository::get_claims_for_analysis(&mut *read, &viewer, analysis_id).await?;
+    crate::routes::finish_scoped_read(read, "get_analysis").await?;
+    Ok(Json(AnalysisDetailResponse {
+        analysis,
+        claim_ids: claims.into_iter().map(|c| c.id).collect(),
+    }))
 }
 
 // =============================================================================
@@ -1188,13 +1256,16 @@ pub async fn upsert_cluster(
 #[derive(Deserialize)]
 pub struct AssignClaimToFrameRequest {
     pub claim_id: Uuid,
-    /// Which hypothesis index this claim maps to (optional)
+    /// Which hypothesis index this claim maps to. Omitted (or `null`), an
+    /// existing assignment keeps the index it has.
     pub hypothesis_index: Option<i32>,
 }
 
 /// Assign a claim to a frame
 ///
 /// POST /api/v1/frames/:id/assign-claim
+///
+/// Answers with the `hypothesis_index` the assignment holds after the call.
 ///
 /// # Errors
 /// 404 for a frame or claim the caller cannot read; 403, with nothing written,
@@ -1226,7 +1297,7 @@ pub async fn assign_claim_to_frame(
         })?;
     require_readable_claim(&mut tx, &viewer, request.claim_id).await?;
 
-    FrameRepository::assign_claim(
+    let hypothesis_index = FrameRepository::assign_claim(
         &mut *tx,
         request.claim_id,
         frame_id,
@@ -1263,7 +1334,7 @@ pub async fn assign_claim_to_frame(
         Json(serde_json::json!({
             "claim_id": request.claim_id,
             "frame_id": frame_id,
-            "hypothesis_index": request.hypothesis_index,
+            "hypothesis_index": hypothesis_index,
             "assigned": true,
         })),
     ))

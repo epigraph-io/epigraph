@@ -44,7 +44,7 @@ use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 use epigraph_jobs::{JobQueue as _, PostgresJobQueue};
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "enqueue_job",
     about = "Validate a job as an EpiGraphJob and enqueue it for drain_jobs, on the \

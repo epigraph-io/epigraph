@@ -44,6 +44,7 @@ pub mod claim_ingest;
 pub mod claim_retraction;
 pub mod claim_role;
 pub mod claim_shift;
+pub mod claim_signature_revocation;
 pub mod claim_theme;
 pub mod claim_version;
 pub mod claim_visibility;
@@ -111,7 +112,9 @@ pub mod resolution;
 pub mod revoked_access_token;
 pub mod role_assignment;
 pub mod rulings_docket;
+pub mod run;
 pub mod scoped_belief;
+pub mod seal_map_rows;
 pub mod security_event;
 pub mod seed_posture;
 pub mod semantic_link;
@@ -163,7 +166,7 @@ pub use agent_lookup::{
 };
 pub use agent_profile::{AgentClaimProfileRow, AgentProfileRepository, EvidenceTypeCount};
 pub use alternative_set::{AlternativePairRow, AlternativeSetRepository};
-pub use analysis::{AnalysisRecord, AnalysisRepository, ClaimSummary};
+pub use analysis::{AnalysisRecord, AnalysisRepository, ClaimSummary, NewAnalysis};
 pub use atlas_flow::{AtlasFlowRepository, EvidenceMassRow, FlowInputs};
 pub use atlas_layout::{
     AtlasLayoutRepository, DetailPart, LayoutBuild, LayoutLinkCursor, LayoutLinkOut, LayoutLinkRow,
@@ -202,16 +205,17 @@ pub use claim::{
     ClaimEmbeddingHit, ClaimListFilter, ClaimNeighbor, ClaimPairDistance, ClaimRepository,
     ClaimSortField, ClaimSortOrder, ConsolidateEdgeMigration, ConsolidateMode, ConsolidateResult,
     CreatedWindow, DedupRepair, DedupReversal, DedupRevert, DuplicateProvenance, EdgeTenancy,
-    EmbeddingSeedScope, EvolveStepResult, FlatPage, FlatRanking, FrameClaimBeliefHit,
-    GraphExpansionHit, GroundedNeighbor, HybridCandidates, HybridHit, HybridPage, LabelFamilyRow,
-    LabelQuery, LevelAndSourceType, LineageHead, MarkedDuplicateRow, MarkedDuplicates, MovedBba,
-    NearestClaimHit, PatchClaimDiff, PatchClaimInput, PromotionStanding, SemanticFlatPage,
-    SemanticSelectedClaim, SortDirection, SupersedeActor, SupersedeEdgeMigration, SupersedeTool,
-    SweepCandidate, UnmarkedDuplicate, CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES,
-    DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY,
-    DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM,
-    RESERVED_EDGE_PROPERTIES, SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY,
-    SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
+    EmbeddingPage, EmbeddingSeedScope, EvolveStepResult, FlatPage, FlatRanking,
+    FrameClaimBeliefHit, GraphExpansionHit, GroundedNeighbor, HybridCandidates, HybridHit,
+    HybridPage, LabelQuery, LevelAndSourceType, LineageHead, MarkedDuplicateRow, MarkedDuplicates,
+    MovedBba, NearestClaimHit, PatchClaimDiff, PatchClaimInput, PromotionStanding,
+    SemanticFlatPage, SemanticSelectedClaim, SortDirection, SupersedeActor, SupersedeCause,
+    SupersedeEdgeMigration, SupersedeTool, SweepCandidate, UnmarkedDuplicate,
+    CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES, DEDUP_IDENTITY_KEY_RESERVED,
+    DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
+    EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM, RESERVED_EDGE_PROPERTIES,
+    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
+    TEXT_LOCK_HOLDER,
 };
 pub use claim_context::{
     ClaimContextRepository, ContextClaimRow, ContextEdgeRow, ContextEdgeTally, ContextPage,
@@ -236,6 +240,9 @@ pub use claim_retraction::{
     Retraction, RETIRED_KIND_RETRACTION, RETRACTED_BY_RELATIONSHIP, RETRACTION_PROPERTY,
 };
 pub use claim_shift::ShiftedPair;
+pub use claim_signature_revocation::{
+    ClaimSignatureRevocationRepository, PriorRevocation, RevokeSignature, SignatureRevocation,
+};
 pub use claim_theme::{
     centroid_columns_for_dim, BoundaryClaimRow, ClaimThemeRepository, ClaimThemeRow,
     DistantClaimsRow, NeighbourhoodThemeCoverage, RecomputedThemeRow, SealEmptiedThemes,
@@ -275,18 +282,22 @@ pub use embedding_space::{
 };
 pub use entity::{EntityRepository, EntityRow};
 pub use entity_type::{EntityTypeEntry, EntityTypeRepository, TenancyPrecondition};
-pub use event::{EventCursor, EventQuery, EventRepository, EventRow};
+pub use event::{
+    EventAfter, EventCursor, EventLogCursor, EventPage, EventQuery, EventRepository, EventRow,
+};
+pub use evidence::{evidence_embedding_text, EMBEDDED_EVIDENCE_TYPE};
 pub use evidence::{
     DatasetEvidence, DerivationEvidence, EmbeddingSpace, EvidenceAtTimeRow, EvidenceClaimLink,
     EvidenceDetailRow, EvidenceDirection, EvidenceEdge, EvidenceEdgeRow, EvidenceListFilter,
-    EvidenceListRow, EvidenceRepository, EvidenceSearchResult, EvidenceTenancy,
+    EvidenceListRow, EvidenceRepository, EvidenceSearchResult, EvidenceTenancy, EvidenceToEmbed,
     FigureClaimSearchResult,
 };
 pub use experiment::{
     ExperimentRepository, ExperimentResultRepository, ExperimentResultRow, ExperimentRow,
 };
 pub use external_identity::{
-    ClaimImport, ExternalIdMatch, ExternalIdentityRepository, ExternalImport, ExternalRef,
+    ClaimImport, EdgeImport, ExternalEdgeImport, ExternalIdMatch, ExternalIdentityRepository,
+    ExternalImport, ExternalPaperImport, ExternalRef, PaperImport, IMPORTABLE_EDGE_RELATIONSHIPS,
     MAX_EXTERNAL_ID_CHARS, MAX_EXTERNAL_VERSION_CHARS,
 };
 pub use factor::FactorRepository;
@@ -334,13 +345,18 @@ pub use recall_event::{
     PRUNABLE_EVENT_TYPES,
 };
 pub use resolution::{ResolutionPlan, ResolutionRepository, ResolutionSubject, ResolutionView};
-pub use scoped_belief::{CommunityFoldsCleared, ScopedBeliefRepository};
+pub use run::{
+    CreatedRun, NewRun, RevisedRun, RunFields, RunRecording, RunRepository, RunRevision, RunRow,
+    RUN_KINDS,
+};
+pub use scoped_belief::ScopedBeliefRepository;
 pub use semantic_link::SemanticLinkRepository;
 pub use sheaf::{ClaimNeighborBetpRow, EpistemicEdgePairRow, SheafRepository};
 pub use sources::{
     SourceAuthor, SourceCursor, SourceDetail, SourceEntry, SourceKind, SourceOverviewRepository,
-    SourcePage, SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX,
-    SOURCE_AUTHORS_MAX,
+    SourcePage, SourcePeople, SourcePerson, SourceQuery, SourceScope,
+    SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX, SOURCE_AUTHORS_MAX,
+    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX,
 };
 pub use submit_idempotency::SubmitIdempotencyRepository;
 pub use trace::{ReasoningTraceRepository, TraceProvenanceStep};
@@ -350,9 +366,9 @@ pub use workflow::{
     hierarchical_outcome_variance, validate_outcome_idempotency_key, validate_outcome_metrics,
     ExecutedClaim, FlatWorkflowClaim, FrozenPlanEdgeRow, FrozenPlanRead, FrozenPlanRow,
     HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
-    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, ReporterStanding, ResolvedStep,
-    ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow, WorkflowRecallResult,
-    WorkflowReferenceRow, WorkflowRepository,
+    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, PlanStructureEdgeRow, ReporterStanding,
+    ResolvedStep, ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
+    WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository,
 };
 
 // Privacy / encryption repositories

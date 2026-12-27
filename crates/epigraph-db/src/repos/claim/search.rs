@@ -73,6 +73,38 @@ impl HybridCandidates {
     }
 }
 
+/// One page of [`ClaimRepository::search_by_embedding_page_conn`], the
+/// dense-only kNN.
+#[derive(Debug, Clone)]
+pub struct EmbeddingPage {
+    /// Nearest first.
+    pub hits: Vec<ClaimEmbeddingHit>,
+    /// The first pass came back short and the exact retry timed out, so rows
+    /// may be missing from `hits`.
+    pub exact_retry_timed_out: bool,
+}
+
+impl EmbeddingPage {
+    /// The page read as a candidate pool of `candidate_pool` rows, counted by
+    /// the dense-leg rule of [`HybridCandidates`]; there is no lexical leg. A
+    /// row is well matched when its similarity is at least
+    /// `match_min_similarity`, which NaN never is. `candidate_pool` must be the
+    /// `limit` the page was fetched with.
+    #[must_use]
+    pub fn candidates(&self, candidate_pool: i64, match_min_similarity: f64) -> HybridCandidates {
+        let matched = self
+            .hits
+            .iter()
+            .filter(|h| h.similarity >= match_min_similarity)
+            .count();
+        let full = self.hits.len() as i64 >= candidate_pool;
+        HybridCandidates {
+            matched: matched as i64,
+            pool_saturated: (full && matched == self.hits.len()) || self.exact_retry_timed_out,
+        }
+    }
+}
+
 impl ClaimRepository {
     /// Hybrid retrieval over current claims: RRF-fuse a dense
     /// (`claims.embedding`, HNSW) leg and a lexical (`content_tsv`, GIN) leg in

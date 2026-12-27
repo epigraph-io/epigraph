@@ -9,9 +9,14 @@
 
 mod viewer_fixture;
 
+use epigraph_auth::{AuthContext, ClientType};
+use epigraph_core::VisibilityChoice;
 use epigraph_crypto::did_key::did_key_for_author;
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{AgentRepository, INGEST_WRITTEN_SETTING};
+use epigraph_db::{AgentRepository, ScopedPool, SessionGucMode, INGEST_WRITTEN_SETTING};
+use epigraph_mcp::embed::McpEmbedder;
+use epigraph_mcp::server::EpiGraphMcpFull;
+use epigraph_mcp::tools::ingestion::do_ingest_document;
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1325,4 +1330,384 @@ async fn an_author_credited_only_on_claims_is_narrowed_and_restored(pool: PgPool
     assert_eq!(node(&pool, asserted).await, before);
     assert!(reads(&pool, stranger, "agents", asserted).await);
     drop_login(&pool, &role).await;
+}
+
+// =====================================================================
+// The group's next ingest, by ORCID
+// =====================================================================
+
+/// The MCP server's document ingest on the application role.
+async fn ingest_server(pool: &PgPool) -> EpiGraphMcpFull {
+    fixture::papers_default_to_an_open_licence(pool).await;
+    let url = fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let plain = fixture::downgraded_pool(pool, "epigraph_app").await;
+    let embedder = McpEmbedder::new(plain.clone(), None).with_scoped_pool(scoped.clone());
+    EpiGraphMcpFull::new(
+        plain,
+        epigraph_crypto::AgentSigner::generate(),
+        embedder,
+        false,
+    )
+    .with_scoped_pool(scoped)
+}
+
+/// Ingest the document `doi`, by the one author `entry`, as `who`; the report
+/// on that author.
+async fn ingest(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    who: Uuid,
+    doi: &str,
+    entry: serde_json::Value,
+    choice: VisibilityChoice,
+) -> serde_json::Value {
+    let extraction = serde_json::from_value(serde_json::json!({
+        "source": {"title": format!("Scoped author {doi}"), "doi": doi,
+                   "source_type": "Paper", "authors": [entry]},
+        "thesis": format!("Thesis of {doi}"),
+        "thesis_derivation": "TopDown",
+        "sections": [{"title": "S", "paragraphs": [{
+            "text": format!("Paragraph of {doi}."),
+            "atoms": [format!("Atom of {doi}.")],
+            "generality": [3], "confidence": 0.8
+        }]}],
+        "relationships": []
+    }))
+    .expect("extraction parses");
+    let token = AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(who),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: ClientType::Agent,
+        scopes: vec!["claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    };
+    let viewer = Viewer::resolve(pool, who).await.expect("viewer");
+    let out = do_ingest_document(server, &viewer, &extraction, Some(&token), choice)
+        .await
+        .unwrap_or_else(|e| panic!("{doi}: {}", e.message));
+    let text = out.content.first().expect("content").as_text();
+    let out: serde_json::Value =
+        serde_json::from_str(&text.expect("text").text).expect("JSON response");
+    out["authors"][0].clone()
+}
+
+fn author_node(report: &serde_json::Value) -> Uuid {
+    report["agent_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an author node: {report}"))
+        .parse()
+        .expect("uuid")
+}
+
+/// The agents, and the PUBLIC agents, papers, claims and edges.
+async fn sizes(pool: &PgPool) -> (i64, [i64; 4]) {
+    let (all, a, p, c, e) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM agents), \
+                (SELECT count(*) FROM agents WHERE scope_group_id IS NULL), \
+                (SELECT count(*) FROM papers WHERE visibility = 'public'), \
+                (SELECT count(*) FROM claims WHERE visibility = 'public'), \
+                (SELECT count(*) FROM edges WHERE visibility = 'public')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("sizes");
+    (all, [a, p, c, e])
+}
+
+/// Every author the document lists.
+async fn authors_of(pool: &PgPool, doi: &str) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.source_id FROM edges e JOIN papers p ON p.id = e.target_id \
+          WHERE e.source_type = 'agent' AND e.relationship = 'authored' AND p.doi = $1 \
+            AND (e.valid_to IS NULL OR e.valid_to > now()) ORDER BY 1",
+    )
+    .bind(doi)
+    .fetch_all(pool)
+    .await
+    .expect("authors")
+}
+
+/// The edges of `agent`, each with its tenancy.
+async fn edges_of(pool: &PgPool, agent: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT id || relationship || visibility || owner_group_id \
+                || coalesce(co_owner_group_id::text, '-') FROM edges \
+          WHERE source_id = $1 OR target_id = $1 ORDER BY 1",
+    )
+    .bind(agent)
+    .fetch_all(pool)
+    .await
+    .expect("edges")
+}
+
+const SCOPED_NAME: &str = "Ada Quill";
+const SCOPED_DOI: &str = "10.5555/scoped-first";
+
+fn with_orcid(name: &str) -> serde_json::Value {
+    serde_json::json!({ "name": name, "orcid": format!("https://orcid.org/{ORCID}") })
+}
+
+/// A PUBLIC node recorded under [`ORCID`] and credited only on `member`'s
+/// private paper [`SCOPED_DOI`], as an ingest from before migration 405 left
+/// it: the paper, its claims and the credits are the ingest's own.
+async fn public_orcid_author(pool: &PgPool, server: &EpiGraphMcpFull, member: Uuid) -> Uuid {
+    let first = ingest(
+        pool,
+        server,
+        member,
+        SCOPED_DOI,
+        with_orcid(SCOPED_NAME),
+        VisibilityChoice::Private,
+    )
+    .await;
+    let id = author_node(&first);
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+        .execute(&mut *tx)
+        .await
+        .expect("no triggers");
+    sqlx::query("UPDATE agents SET scope_group_id = NULL, scoped_name_key = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .expect("an older node");
+    tx.commit().await.expect("commit");
+    assert_eq!(node(pool, id).await.0, None, "fixture: public");
+    id
+}
+
+/// Give `group` the one node its rows credit, through the binary.
+async fn scope_one(pool: &PgPool, group: Uuid) {
+    let (role, dsn) = maintenance_login(pool).await;
+    let group = group.to_string();
+    let read = digest(&group, "10", &dsn);
+    let manifest = scratch("orcid.jsonl");
+    let r = run_with(&apply_args(&group, "1", &read, &manifest), &dsn);
+    assert_eq!(r.code, 0, "{}", r.show());
+    drop_login(pool, &role).await;
+}
+
+/// The dry run names an author known by an ORCID by its node, without its
+/// name, and changes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_dry_run_names_an_orcid_author_and_changes_nothing(pool: PgPool) {
+    let (member, g) = fixture::seed_agent_with_group(&pool, "orcid-dry").await;
+    let server = ingest_server(&pool).await;
+    let scoped = public_orcid_author(&pool, &server, member).await;
+    let before = (state(&pool).await, sizes(&pool).await);
+    let (role, dsn) = maintenance_login(&pool).await;
+    let r = run_with(&["scope-authors", "--group", &g.to_string()], &dsn);
+    assert_eq!(r.code, 0, "{}", r.show());
+    assert!(
+        r.stdout.contains(&format!("narrow: node {scoped}\n")),
+        "{}",
+        r.show()
+    );
+    assert!(r.stdout.contains("to_narrow: 1 node(s)"), "{}", r.show());
+    assert!(!r.show().contains(SCOPED_NAME), "{}", r.show());
+    assert_eq!((state(&pool).await, sizes(&pool).await), before);
+    drop_login(&pool, &role).await;
+}
+
+/// After the run, the group's ingest of another private paper with the same
+/// ORCID credits the scoped node, under whatever spelling, and makes no second
+/// node and nothing public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_groups_next_ingest_of_the_orcid_credits_the_scoped_author(pool: PgPool) {
+    let (member, g) = fixture::seed_agent_with_group(&pool, "orcid-next").await;
+    let server = ingest_server(&pool).await;
+    let scoped = public_orcid_author(&pool, &server, member).await;
+    scope_one(&pool, g).await;
+    assert_eq!(node(&pool, scoped).await.0, Some(g), "scoped");
+    let before = sizes(&pool).await;
+    for (doi, name) in [
+        ("10.5555/scoped-same", SCOPED_NAME),
+        ("10.5555/scoped-respelled", "QUILL, A. B."),
+        // The document the node came from, ingested again.
+        (SCOPED_DOI, "A. Quill"),
+    ] {
+        let r = ingest(
+            &pool,
+            &server,
+            member,
+            doi,
+            with_orcid(name),
+            VisibilityChoice::Private,
+        )
+        .await;
+        assert_eq!(author_node(&r), scoped, "{doi}: {r}");
+        assert_eq!(r["action"], "reused_orcid", "{doi}: {r}");
+        assert_eq!(authors_of(&pool, doi).await, [scoped], "{doi}");
+        let asserted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges e JOIN claims c ON c.id = e.target_id \
+              WHERE e.source_id = $1 AND e.relationship = 'asserts' \
+                AND c.content = $2 AND e.visibility = 'group' AND e.owner_group_id = $3",
+        )
+        .bind(scoped)
+        .bind(format!("Atom of {doi}."))
+        .bind(g)
+        .fetch_one(&pool)
+        .await
+        .expect("credits");
+        assert_eq!(asserted, 1, "{doi}: the scoped author asserts the atom");
+        assert_eq!(sizes(&pool).await, before, "{doi}: no node, nothing public");
+    }
+}
+
+/// A name alone is not matched onto a node known by an ORCID: a further paper
+/// that omits the ORCID gets the group's own name-only node, one for all such
+/// papers. The document that gave the ORCID keeps its author.
+#[sqlx::test(migrations = "../../migrations")]
+async fn without_the_orcid_the_groups_next_paper_gets_a_name_only_author(pool: PgPool) {
+    let (member, g) = fixture::seed_agent_with_group(&pool, "orcid-less").await;
+    let server = ingest_server(&pool).await;
+    let scoped = public_orcid_author(&pool, &server, member).await;
+    scope_one(&pool, g).await;
+    let (all, public) = sizes(&pool).await;
+    let had = edges_of(&pool, scoped).await;
+    let mut named = Vec::new();
+    for (doi, action) in [
+        ("10.5555/scoped-nameless-1", "created_name_key"),
+        ("10.5555/scoped-nameless-2", "reused_name_key"),
+    ] {
+        let r = ingest(
+            &pool,
+            &server,
+            member,
+            doi,
+            serde_json::json!({ "name": SCOPED_NAME }),
+            VisibilityChoice::Private,
+        )
+        .await;
+        let id = author_node(&r);
+        assert_ne!(id, scoped, "{doi}: {r}");
+        assert_eq!(r["action"], action, "{doi}: {r}");
+        assert_eq!(node(&pool, id).await.0, Some(g), "{doi}: the group's own");
+        assert_eq!(authors_of(&pool, doi).await, [id], "{doi}");
+        named.push(id);
+    }
+    assert_eq!(named[0], named[1], "one name-only node in the group");
+    assert_eq!(sizes(&pool).await, (all + 1, public), "nothing public");
+    assert_eq!(
+        edges_of(&pool, scoped).await,
+        had,
+        "the ORCID's author gets none"
+    );
+
+    let r = ingest(
+        &pool,
+        &server,
+        member,
+        SCOPED_DOI,
+        serde_json::json!({ "name": SCOPED_NAME }),
+        VisibilityChoice::Private,
+    )
+    .await;
+    assert_eq!(author_node(&r), scoped, "{r}");
+    assert_eq!(r["action"], "kept_orcid", "{r}");
+    assert_eq!(authors_of(&pool, SCOPED_DOI).await, [scoped]);
+}
+
+/// Another group's ingest of the ORCID gets a node of its own; it is not told
+/// of the first group's, and its members cannot read that one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_groups_ingest_of_the_orcid_does_not_meet_the_scoped_author(pool: PgPool) {
+    let (member, g) = fixture::seed_agent_with_group(&pool, "orcid-own").await;
+    let (other, h) = fixture::seed_agent_with_group(&pool, "orcid-other").await;
+    let server = ingest_server(&pool).await;
+    let scoped = public_orcid_author(&pool, &server, member).await;
+    assert!(reads(&pool, other, "agents", scoped).await, "public before");
+    scope_one(&pool, g).await;
+    let before = (node(&pool, scoped).await, edges_of(&pool, scoped).await);
+    let doi = "10.5555/scoped-other-group";
+    let r = ingest(
+        &pool,
+        &server,
+        other,
+        doi,
+        with_orcid(SCOPED_NAME),
+        VisibilityChoice::Private,
+    )
+    .await;
+    let theirs = author_node(&r);
+    assert_ne!(theirs, scoped);
+    assert_eq!(r["action"], "created_orcid", "{r}");
+    assert!(!r.to_string().contains(&scoped.to_string()), "{r}");
+    assert_eq!(node(&pool, theirs).await.0, Some(h));
+    assert_eq!(authors_of(&pool, doi).await, [theirs]);
+    assert!(!reads(&pool, other, "agents", scoped).await);
+    assert!(reads(&pool, member, "agents", scoped).await);
+    assert!(!reads(&pool, member, "agents", theirs).await);
+    assert_eq!(
+        (node(&pool, scoped).await, edges_of(&pool, scoped).await),
+        before
+    );
+}
+
+/// A public ingest of the ORCID makes a public node, also when a member of the
+/// group runs it, and later public ingests find that one. The group's own
+/// ingests keep the scoped node.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_ingest_of_the_orcid_makes_a_public_author_beside_the_scoped_one(pool: PgPool) {
+    let (member, g) = fixture::seed_agent_with_group(&pool, "orcid-pub").await;
+    let (other, _) = fixture::seed_agent_with_group(&pool, "orcid-pub-other").await;
+    let server = ingest_server(&pool).await;
+    let scoped = public_orcid_author(&pool, &server, member).await;
+    scope_one(&pool, g).await;
+    let before = (node(&pool, scoped).await, edges_of(&pool, scoped).await);
+    let mut public = Vec::new();
+    for (doi, who, name, action) in [
+        (
+            "10.5555/scoped-public-1",
+            member,
+            SCOPED_NAME,
+            "created_orcid",
+        ),
+        ("10.5555/scoped-public-2", other, "A. Quill", "reused_orcid"),
+    ] {
+        let r = ingest(
+            &pool,
+            &server,
+            who,
+            doi,
+            with_orcid(name),
+            VisibilityChoice::Public,
+        )
+        .await;
+        let id = author_node(&r);
+        assert_eq!(r["action"], action, "{doi}: {r}");
+        assert!(!r.to_string().contains(&scoped.to_string()), "{doi}: {r}");
+        assert_eq!(node(&pool, id).await.0, None, "{doi}: a public node");
+        assert_eq!(authors_of(&pool, doi).await, [id], "{doi}");
+        public.push(id);
+    }
+    assert_eq!(public[0], public[1], "one public author for the ORCID");
+    assert_ne!(public[0], scoped);
+    assert_eq!(
+        (node(&pool, scoped).await, edges_of(&pool, scoped).await),
+        before
+    );
+
+    let doi = "10.5555/scoped-after-public";
+    let r = ingest(
+        &pool,
+        &server,
+        member,
+        doi,
+        with_orcid(SCOPED_NAME),
+        VisibilityChoice::Private,
+    )
+    .await;
+    assert_eq!(author_node(&r), scoped, "{r}");
+    assert_eq!(authors_of(&pool, doi).await, [scoped]);
 }

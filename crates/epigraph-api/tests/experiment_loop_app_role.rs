@@ -829,6 +829,60 @@ async fn an_analysis_is_filed_under_the_claim_it_concludes_on(pool: PgPool) {
     }
 }
 
+/// The answer to `POST /api/v1/analyses` counts the evidence the analysis is
+/// linked to, not the ids the request lists: an id listed twice is one input
+/// (backlog 93184de6).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_analysis_answers_with_the_inputs_it_is_linked_to(pool: PgPool) {
+    let (author, group) = viewer_fixture::seed_agent_with_group(&pool, "93184de6-author").await;
+    let (other, theirs) = viewer_fixture::seed_agent_with_group(&pool, "93184de6-other").await;
+    let claim = public_claim_in(&pool, author, group, "93184de6 conclusion").await;
+    let private = viewer_fixture::seed_group_claim(&pool, author, group, "93184de6 source").await;
+    let sealed = viewer_fixture::seed_group_claim(&pool, other, theirs, "93184de6 hidden").await;
+    let one = viewer_fixture::seed_evidence(&pool, claim, "document").await;
+    let two = viewer_fixture::seed_evidence(&pool, private, "document").await;
+    let unseen = viewer_fixture::seed_evidence(&pool, sealed, "document").await;
+    let (addr, _shutdown) = spawn_app_role(&pool).await;
+    let file = |inputs: Vec<Uuid>| {
+        post(
+            addr,
+            author,
+            "/api/v1/analyses",
+            json!({
+                "analysis_type": "statistical",
+                "method_description": "93184de6 method",
+                "inference_path": "a -> b",
+                "agent_id": author,
+                "input_evidence_ids": inputs,
+                "claim_ids": [claim],
+            }),
+        )
+    };
+    for (inputs, want) in [(vec![one, two, one], 2), (vec![], 0)] {
+        let (status, answer) = file(inputs).await;
+        assert_eq!(status, 201, "{answer}");
+        assert_eq!(answer["input_evidence_count"], json!(want), "{answer}");
+    }
+    // Evidence the caller cannot read is a 404 that names the id asked for,
+    // exactly as an id that names nothing, and leaves no analysis behind.
+    let nowhere = Uuid::new_v4();
+    let mut answers = Vec::new();
+    for id in [unseen, nowhere] {
+        let (status, answer) = file(vec![one, id]).await;
+        assert_eq!(status, 404, "{answer}");
+        let text = answer.to_string();
+        assert!(text.contains(&id.to_string()), "{text}");
+        assert!(!text.contains(&one.to_string()), "{text}");
+        answers.push(text.replace(&id.to_string(), "<id>"));
+    }
+    assert_eq!(answers[0], answers[1], "the two refusals are the same");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM analyses")
+        .fetch_one(&pool)
+        .await
+        .expect("count analyses");
+    assert_eq!(kept, 2, "a refused analysis leaves no row");
+}
+
 /// Regression pin: the method catalog's write and search run on the caller's
 /// stamped connection on the application role. Not a defect proof (see the
 /// module doc).

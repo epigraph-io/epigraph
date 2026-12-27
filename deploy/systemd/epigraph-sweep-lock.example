@@ -1,0 +1,47 @@
+#!/bin/sh
+# Run one cross-source sweep under the lock every scheduled sweep shares.
+#
+# A TEMPLATE: install it by hand, mode 0755, as
+# /usr/local/bin/epigraph-sweep-lock (docs/deploy.md, step 10).
+#
+#   epigraph-sweep-lock [--lock-file PATH] COMMAND [ARGUMENT...]
+#
+# When another sweep holds the lock, COMMAND does not run: one line says that
+# the run was skipped, and the exit status is 0. Otherwise the exit status is
+# COMMAND's. The lock lasts until COMMAND ends, however it ends.
+#
+# The lock file must exist and is never created here: a run that made its own
+# would share it with nobody. Put every scheduled cross_source_sweep behind
+# this script and leave --lock-file out, so that they all use the same file.
+set -eu
+
+lock=/var/lib/epigraph-sweep/lock
+
+fail() {
+    echo "epigraph-sweep-lock: $*" >&2
+    exit 1
+}
+
+if [ "${1:-}" = --lock-file ]; then
+    [ $# -ge 2 ] || fail "--lock-file needs a value"
+    lock=$2
+    shift 2
+fi
+[ $# -gt 0 ] || fail "no command to run"
+if [ ! -f "$lock" ] || [ ! -r "$lock" ]; then
+    fail "the lock file $lock is missing or not readable; nothing was run"
+fi
+
+# COMMAND inherits descriptor 9, and the lock with it.
+exec 9<"$lock"
+rc=0
+flock --nonblock --conflict-exit-code 75 9 || rc=$?
+case $rc in
+0) ;;
+75)
+    echo "epigraph-sweep-lock: another sweep is running; this run was skipped"
+    exit 0
+    ;;
+*) fail "cannot take the lock (flock exit $rc); nothing was run" ;;
+esac
+exec "$@"

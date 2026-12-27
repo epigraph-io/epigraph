@@ -202,6 +202,53 @@ impl ChallengeRepository {
             }))
     }
 
+    /// The open challenge a new one would repeat: the same challenger, claim,
+    /// type and explanation, still `pending` or `under_review`. A settled or
+    /// withdrawn challenge is not repeated by filing its words again, and any
+    /// other wording is another challenge.
+    ///
+    /// Takes a transaction-scoped lock on the (claim, challenger) pair first,
+    /// so of two identical requests at once the second waits and sees the
+    /// first's row. Run it on the transaction the INSERT will use. Not part of
+    /// [`Self::create`]: a resolution files fixed words on every resolution it
+    /// competes with (`epigraph_service::resolutions`).
+    pub async fn open_duplicate_of(
+        conn: &mut PgConnection,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        challenger_id: Uuid,
+        challenge_type: &str,
+        explanation: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('epigraph.challenge_dedup'), \
+                                          hashtext($1::uuid::text || $2::uuid::text))",
+        )
+        .bind(claim_id)
+        .bind(challenger_id)
+        .execute(&mut *conn)
+        .await?;
+        let sql = viewer.splice(
+            "SELECT id FROM challenges \
+             WHERE claim_id = $1 AND challenger_id = $2 AND challenge_type = $3 \
+               AND explanation = $4 AND state IN ('pending', 'under_review') \
+               /* {VISIBILITY:challenges} */ \
+               AND EXISTS (SELECT 1 FROM claims c WHERE c.id = challenges.claim_id \
+                           /* {VISIBILITY:c} */) \
+             ORDER BY created_at, id LIMIT 1",
+            5,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(claim_id)
+            .bind(challenger_id)
+            .bind(challenge_type)
+            .bind(explanation);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        q.fetch_optional(&mut *conn).await.map_err(DbError::from)
+    }
+
     /// Get a single challenge by ID.
     ///
     /// `challenges.explanation` is free prose about a claim's weaknesses and is

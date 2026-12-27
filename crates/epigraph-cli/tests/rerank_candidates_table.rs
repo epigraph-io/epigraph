@@ -6,7 +6,7 @@
 
 #![cfg(feature = "genai")]
 
-use epigraph_cli::rerank::{rerank_candidates_table, RerankConfig};
+use epigraph_cli::rerank::{rerank_candidates_table, ClaimScope, RerankConfig};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -38,8 +38,9 @@ async fn candidates_table_with_mock_provider_returns_summary(pool: PgPool) {
             .take(32)
             .collect();
         sqlx::query(
-            "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, properties, embedding) \
-             VALUES ($1, $2, $3, $4, 0.5, jsonb_build_object('level', 3), $5::vector)",
+            "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, properties, embedding, visibility, owner_group_id) \
+             VALUES ($1, $2, $3, $4, 0.5, jsonb_build_object('level', 3), $5::vector, 'public', \
+             (SELECT id FROM groups WHERE kind = 'world' LIMIT 1))",
         )
         .bind(id)
         .bind(format!("c{i}"))
@@ -74,6 +75,7 @@ async fn candidates_table_with_mock_provider_returns_summary(pool: PgPool) {
         model: None,
         dry_run: true,
         limit: None,
+        scope: ClaimScope::PublicCurrent,
         verbose: false,
     };
 
@@ -114,6 +116,7 @@ async fn candidates_table_rejects_unsafe_identifier(pool: PgPool) {
         model: None,
         dry_run: true,
         limit: None,
+        scope: ClaimScope::PublicCurrent,
         verbose: false,
     };
 

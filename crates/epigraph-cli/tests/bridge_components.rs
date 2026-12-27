@@ -147,6 +147,43 @@ async fn lowercase_corroborates_unifies_components(pool: PgPool) {
     }
 }
 
+/// A retracted structural edge joins nothing; one whose `valid_to` is still
+/// ahead is in force and joins.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_edges_in_force_join_components(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let a = seed_claim(&pool, agent, 3).await;
+    let b = seed_claim(&pool, agent, 3).await;
+    let c = seed_claim(&pool, agent, 3).await;
+    seed_edge(&pool, a, "claim", b, "claim", "CORROBORATES").await;
+    seed_edge(&pool, b, "claim", c, "claim", "CORROBORATES").await;
+    for (source, offset) in [(a, "-1 hour"), (b, "1 day")] {
+        // `valid_from` moves too, so a past end is never before its start.
+        let ended = sqlx::query(
+            "UPDATE edges SET valid_from = now() - interval '2 hours', \
+                              valid_to = now() + $2::interval \
+              WHERE source_id = $1",
+        )
+        .bind(source)
+        .bind(offset)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ended.rows_affected(), 1);
+    }
+
+    let mut members: Vec<Vec<Uuid>> = compute_components(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.claim_ids)
+        .collect();
+    members.sort_by_key(Vec::len);
+    let mut joined = vec![b, c];
+    joined.sort_unstable();
+    assert_eq!(members, vec![vec![a], joined]);
+}
+
 #[test]
 fn structural_relationships_includes_all_five() {
     let names: Vec<&str> = STRUCTURAL_RELATIONSHIPS.to_vec();

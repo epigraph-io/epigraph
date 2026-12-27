@@ -29,6 +29,9 @@
 //!   too;
 //! * `--visibility public --group-id <uuid>`: refused before any connection,
 //!   as the MCP tools refuse it.
+//!
+//! Also here, for its driver: under the default log filter a redacted failure
+//! leaves its cause on stderr, without the text of the claim it failed on.
 
 mod viewer_fixture;
 
@@ -185,12 +188,12 @@ async fn run_cli_with(pool: &PgPool, configure: impl FnOnce(&mut Command)) -> Ru
     let mut cmd = Command::new(BIN);
     cmd.arg("--file")
         .arg(&file)
-        .env_remove("EPIGRAPH_INGEST_AGENT_KEY");
+        .env_remove("EPIGRAPH_INGEST_AGENT_KEY")
+        .env("RUST_LOG", "warn");
     configure(&mut cmd);
     let out = cmd
         .env("DATABASE_URL", &url)
         .env("MAINTENANCE_DATABASE_URL", &url)
-        .env("RUST_LOG", "warn")
         .env_remove("OPENAI_API_KEY")
         .output()
         .expect("spawn ingest-document");
@@ -582,4 +585,62 @@ async fn a_teamless_key_from_env_or_file_lands_private_and_says_so(pool: PgPool)
             Some("no visibility was named and you may write no team, so this is PRIVATE"),
         );
     }
+}
+
+/// With no `RUST_LOG`, a failure whose printed text is redacted logs its cause
+/// (target `mcp.internal_error`), so the operator can see what failed. The
+/// database's DETAIL, which can quote the row, is not logged.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_redacted_failure_logs_its_cause_under_the_default_filter(pool: PgPool) {
+    for statement in [
+        "CREATE FUNCTION public.probe_claim_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+            RAISE EXCEPTION 'the probe trigger stopped the insert' USING DETAIL = NEW.content; \
+         END $$",
+        "CREATE TRIGGER probe_claim_insert BEFORE INSERT ON claims \
+         FOR EACH ROW EXECUTE FUNCTION public.probe_claim_insert()",
+    ] {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("install the probe trigger");
+    }
+    let (_, key) = cli_agent(&pool, 0x5e).await;
+
+    // Away from the repository, so no `.env` supplies a filter.
+    let run = run_cli_with(&pool, |cmd| {
+        cmd.arg("--agent-key")
+            .arg(&key)
+            .env_remove("RUST_LOG")
+            .current_dir(std::env::temp_dir());
+    })
+    .await;
+
+    assert_ne!(run.code, Some(0), "{}", run.show());
+    let logged = run
+        .stderr
+        .lines()
+        .find(|l| l.contains("mcp.internal_error"))
+        .unwrap_or_else(|| panic!("no cause was logged\n{}", run.show()));
+    assert!(
+        logged.contains("ERROR") && logged.contains("the probe trigger stopped the insert"),
+        "{logged}"
+    );
+    let reply = run
+        .stderr
+        .lines()
+        .find(|l| l.contains("ingest_document failed"))
+        .unwrap_or_else(|| panic!("no failure was printed\n{}", run.show()));
+    assert!(
+        !reply.contains("probe trigger"),
+        "the printed failure stays redacted: {reply}"
+    );
+    for text in ["Ingested papers default to", "A default ingest is never"] {
+        assert!(
+            !run.stderr.contains(text) && !run.stdout.contains(text),
+            "claim text was logged: {}",
+            run.show()
+        );
+    }
+    assert!(!run.stderr.contains(&key), "the signing key was logged");
 }

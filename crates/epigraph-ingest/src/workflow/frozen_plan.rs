@@ -29,6 +29,17 @@
 //! published, different when it is not, and a resolver decides on its own
 //! recomputation, never on the echo.
 //!
+//! # A plan with no `plan_index` at all
+//!
+//! When no visible `executes` edge carries a `plan_index` (and at least one live
+//! target is readable), every live readable edge is counted unindexed and
+//! `items` is empty, as above. [`FrozenPlan::reconstructed`] then carries the
+//! order [`super::reconstructed_plan`] reads from the plan's structure edges.
+//! It is not a frozen plan: its entries have no `plan_index`, it never enters
+//! [`wfd1`], and `digest_echo` stays absent. It can differ from `chain_order`,
+//! which is what an outcome report's `step_index` counts. A plan with even one
+//! indexed edge has no such field.
+//!
 //! # `chain_order` is not digested
 //!
 //! [`FrozenPlan::chain_order`] carries the plan's steps in the `step_follows`
@@ -52,6 +63,9 @@ use uuid::Uuid;
 use crate::common::ids::content_hash;
 use crate::document::stored_content_hash_is_canonical_name_scoped;
 use crate::workflow::builder::canonical_name_scoped_hash_matches;
+use crate::workflow::reconstructed_plan::{
+    is_wholly_unindexed, reconstruct, ReconstructedPlan, StructureEdge,
+};
 
 /// The domain-separation prefix of [`wfd1`].
 pub const WFD1_DOMAIN: &[u8] = b"epigraph-wf-v1\n";
@@ -181,6 +195,9 @@ pub struct FrozenPlanInput {
     /// The level-2 steps in `step_follows` chain order, as read. Copied to
     /// [`FrozenPlan::chain_order`]; nothing here reads it.
     pub chain_order: Vec<Uuid>,
+    /// The structure edges among the live readable targets. Read, and used,
+    /// only for a plan [`is_wholly_unindexed`] accepts; empty otherwise.
+    pub structure: Vec<StructureEdge>,
 }
 
 /// One item of a [`FrozenPlan`] (SPEC §2.13).
@@ -279,18 +296,25 @@ pub struct FrozenPlan {
     /// a slot here can name a step those reports leave unresolved.
     #[serde(default)]
     pub chain_order: Vec<Uuid>,
+    /// Present only when no visible `executes` edge carries a `plan_index` and
+    /// at least one live target is readable: the order read from the plan's
+    /// structure edges, or why there is none.
+    /// Not a frozen plan, never digested, and never merged into `items` (see
+    /// the module docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconstructed: Option<ReconstructedPlan>,
 }
 
 /// A JSON integer `>= 0` that fits `u32`. A string, a float (`1.0`), a
 /// negative or larger number, `null` or an absent key is `None`.
-fn json_u32(v: Option<&serde_json::Value>) -> Option<u32> {
+pub(super) fn json_u32(v: Option<&serde_json::Value>) -> Option<u32> {
     match v? {
         serde_json::Value::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()),
         _ => None,
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes
         .iter()
@@ -300,27 +324,84 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
+/// The counts that say a step list read through a plan's `executes` edges may
+/// lack an item: three of [`FrozenPlan`]'s integrity counts, under the same
+/// names and the same rule ([`assemble`] takes them from here), for the
+/// readers that list a plan's steps without its `plan_index` values.
+///
+/// They are counts over the edges the caller sees, never ids or positions, and
+/// they say no more than the plan read does. Like there, all zero does not
+/// prove the list complete: an item whose edge the caller cannot see moves no
+/// count when it is unindexed or at the end of the plan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanGaps {
+    /// [`FrozenPlan::hidden_count`].
+    pub hidden_count: u64,
+    /// [`FrozenPlan::plan_index_gaps`]. An index is counted whatever the level
+    /// of the item that held it, and a retracted edge's index counts too.
+    pub plan_index_gaps: u64,
+    /// [`FrozenPlan::retracted_edges`]: what tells a removed step's gap from
+    /// an item the caller cannot see.
+    pub retracted_edges: u64,
+}
+
+impl PlanGaps {
+    /// Count over a plan's visible `executes` edges, each given as
+    /// `(properties, retracted, target readable)`.
+    pub fn count<'a>(edges: impl IntoIterator<Item = (&'a serde_json::Value, bool, bool)>) -> Self {
+        let mut gaps = Self::default();
+        let mut indices = BTreeSet::new();
+        for (properties, retracted, readable) in edges {
+            if retracted {
+                gaps.retracted_edges += 1;
+            } else if !readable {
+                gaps.hidden_count += 1;
+            } else if let Some((plan_index, _)) = indexed(properties) {
+                indices.insert(plan_index);
+            }
+        }
+        gaps.plan_index_gaps = indices
+            .last()
+            .map_or(0, |max| u64::from(*max) + 1 - indices.len() as u64);
+        gaps
+    }
+}
+
+/// An edge's `(plan_index, level)`, when both are usable; `None` is an
+/// unindexed edge.
+fn indexed(properties: &serde_json::Value) -> Option<(u32, u32)> {
+    Some((
+        json_u32(properties.get("plan_index"))?,
+        json_u32(properties.get("level"))?,
+    ))
+}
+
 /// Build the [`FrozenPlan`] from the row and the caller's visible edges.
 #[must_use]
 pub fn assemble(input: FrozenPlanInput) -> FrozenPlan {
-    let mut hidden_count = 0_u64;
+    let PlanGaps {
+        hidden_count,
+        plan_index_gaps,
+        retracted_edges,
+    } = PlanGaps::count(
+        input
+            .edges
+            .iter()
+            .map(|e| (&e.properties, e.retracted, e.target.is_some())),
+    );
     let mut unindexed_edges = 0_u64;
-    let mut retracted_edges = 0_u64;
     let mut items = Vec::with_capacity(input.edges.len());
+    let reconstructed = is_wholly_unindexed(&input.edges)
+        .then(|| reconstruct(&input.canonical_name, &input.edges, &input.structure));
 
     for edge in input.edges {
         if edge.retracted {
-            retracted_edges += 1;
             continue;
         }
         let Some(claim) = edge.target else {
-            hidden_count += 1;
             continue;
         };
-        let (Some(plan_index), Some(level)) = (
-            json_u32(edge.properties.get("plan_index")),
-            json_u32(edge.properties.get("level")),
-        ) else {
+        let Some((plan_index, level)) = indexed(&edge.properties) else {
             unindexed_edges += 1;
             continue;
         };
@@ -348,11 +429,7 @@ pub fn assemble(input: FrozenPlanInput) -> FrozenPlan {
     // The stored order; the claim id only makes ties deterministic.
     items.sort_by_key(|i| (i.plan_index, i.claim_id));
     let distinct: BTreeSet<u32> = items.iter().map(|i| i.plan_index).collect();
-    let distinct_len = distinct.len() as u64;
-    let duplicate_plan_indices = items.len() as u64 - distinct_len;
-    let plan_index_gaps = distinct
-        .last()
-        .map_or(0, |max| u64::from(*max) + 1 - distinct_len);
+    let duplicate_plan_indices = (items.len() - distinct.len()) as u64;
 
     let well_formed = !items.is_empty()
         && hidden_count == 0
@@ -390,6 +467,7 @@ pub fn assemble(input: FrozenPlanInput) -> FrozenPlan {
         retracted_edges,
         digest_echo,
         chain_order: input.chain_order,
+        reconstructed,
     }
 }
 

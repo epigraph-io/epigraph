@@ -80,7 +80,7 @@ epigraph-ds = { workspace = true }  # Dempster-Shafer math for belief endpoints
 epigraph-events = { workspace = true }  # Event bus for pub/sub messaging
 hmac = "0.12"  # HMAC signing for webhook payloads
 sha2 = { workspace = true }  # SHA-256 for webhook HMAC signatures
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }  # HTTP client for webhook delivery; literal, not workspace: rustls only (the workspace entry keeps native-tls on)
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }  # HTTP client for webhook delivery; rustls only: no "default" feature, which is native-tls
 
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "tls-rustls"], optional = true }
 
@@ -123,7 +123,6 @@ url = { workspace = true }  # Safe redirect-URL construction (percent-encodes at
 [dev-dependencies]
 # Atlas W10 route tests: check_level_body, check_not_found and the worst-case fixtures.
 epigraph-atlas-contract = { workspace = true, features = ["check"] }
-axum-test = "14"  # Testing utilities for Axum
 tokio-test = "0.4"  # Async test utilities
 # futures moved to [dependencies] (used in handler, not just tests)
 hex = { workspace = true }  # Hex decoding for signature tests

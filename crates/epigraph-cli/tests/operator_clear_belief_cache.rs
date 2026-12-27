@@ -220,7 +220,7 @@ struct World {
     linker_group: Uuid,
     linker_viewer: Viewer,
     scoped: ScopedPool,
-    bypass: Viewer,
+    bypass: fixture::BypassViewer,
     _bypass_pool: ScopedPool,
 }
 

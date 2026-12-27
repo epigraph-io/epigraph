@@ -1,0 +1,40 @@
+#!/bin/sh
+# Run the backup health check as root and record its verdict in a file any user
+# may read, for jobs whose own user cannot run the check
+# (epigraph-backup-check reads it).
+#
+# A TEMPLATE: install it by hand, mode 0755, as
+# /usr/local/bin/epigraph-backup-status (docs/deploy.md, step 10). Run by
+# epigraph-backup-status.service.
+#
+#   EPIGRAPH_BACKUP_HEALTH_CMD      a shell command that exits 0 ONLY when the
+#                                   last backup succeeded, is recent enough and
+#                                   WAL archiving works
+#   EPIGRAPH_BACKUP_HEALTH_TIMEOUT  seconds it may take, default 300
+#   EPIGRAPH_BACKUP_STATUS_FILE     default /var/lib/epigraph-backup-status/status
+#
+# Exits 0 when healthy and 1 when not, after writing the file either way. The
+# file holds a verdict and a time, nothing the command printed.
+set -eu
+umask 077
+
+file=${EPIGRAPH_BACKUP_STATUS_FILE:-/var/lib/epigraph-backup-status/status}
+limit=${EPIGRAPH_BACKUP_HEALTH_TIMEOUT:-300}
+# Taken before the check, so a slow check does not look fresher than it is.
+now=$(date +%s)
+
+state=unhealthy
+if [ -z "${EPIGRAPH_BACKUP_HEALTH_CMD:-}" ]; then
+    echo "epigraph-backup-status: EPIGRAPH_BACKUP_HEALTH_CMD is not set" >&2
+elif timeout -k 10 "$limit" sh -c "$EPIGRAPH_BACKUP_HEALTH_CMD"; then
+    state=healthy
+else
+    echo "epigraph-backup-status: the backup health check failed (exit $?)" >&2
+fi
+
+tmp=$(mktemp "$file.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+printf 'epigraph-backup-status 1\nstate=%s\nchecked_at=%s\n' "$state" "$now" >"$tmp"
+chmod 0644 -- "$tmp"
+mv -f -- "$tmp" "$file"
+[ "$state" = healthy ]

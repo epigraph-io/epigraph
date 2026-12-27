@@ -65,6 +65,25 @@ fn challenge_no_writer_group(claim_id: uuid::Uuid) -> McpError {
     }
 }
 
+/// The challenger's own challenge with this type and explanation is still open
+/// on the claim (`ChallengeRepository::open_duplicate_of`), so filing it again
+/// would only repeat it. Names the open one.
+fn duplicate_challenge(claim_id: uuid::Uuid, existing: uuid::Uuid) -> McpError {
+    McpError {
+        code: ErrorCode::INVALID_REQUEST,
+        message: std::borrow::Cow::from(format!(
+            "the challenger already has an open challenge on claim {claim_id} with this type \
+             and explanation: {existing}; nothing was written"
+        )),
+        data: Some(serde_json::json!({
+            "error": "duplicate_challenge",
+            "claim_id": claim_id,
+            "challenge_id": existing,
+            "retryable": false,
+        })),
+    }
+}
+
 /// A `42501` from the challenge INSERT AFTER [`challenge_claim`]'s preflight
 /// admitted the challenger. That is not the caller's denial (the preflight
 /// already answers that by name): it is a membership revoked in between, or a
@@ -194,6 +213,20 @@ pub async fn challenge_claim(
         ChallengeAdmission::Insider | ChallengeAdmission::Outsider { .. } => {}
         ChallengeAdmission::NotWriter => return Err(challenge_not_writer(claim_id)),
         ChallengeAdmission::NoWriterGroup => return Err(challenge_no_writer_group(claim_id)),
+    }
+
+    if let Some(existing) = ChallengeRepository::open_duplicate_of(
+        &mut tx,
+        viewer,
+        claim_id,
+        agent_id,
+        &params.challenge_type,
+        &params.explanation,
+    )
+    .await
+    .map_err(internal_error)?
+    {
+        return Err(duplicate_challenge(claim_id, existing));
     }
 
     let challenge_id = ChallengeRepository::create(
@@ -488,16 +521,19 @@ pub async fn resolve_challenge(
 /// [`challenge_settled`].
 pub const CHALLENGE_WITHDRAWAL_RULE: &str = "challenge_withdrawal_is_the_challengers_own_act";
 
-/// The one answer here that is worth sending again.
+/// The one answer here that is worth sending again, with the code of every
+/// lost lock conflict.
 fn challenge_deadlock(challenge_id: uuid::Uuid) -> McpError {
+    let mut data = serde_json::Map::new();
+    data.insert("error".into(), "deadlock".into());
+    let kind = crate::errors::McpErrorKind::Conflict;
+    data.insert("kind".into(), kind.as_str().into());
+    data.insert("challenge_id".into(), challenge_id.to_string().into());
+    epigraph_core::lock_conflict::mark(epigraph_db::DEADLOCK_RETRY, &mut data);
     McpError {
         code: ErrorCode::INVALID_REQUEST,
         message: std::borrow::Cow::from(epigraph_db::DEADLOCK_RETRY),
-        data: Some(serde_json::json!({
-            "error": "deadlock",
-            "challenge_id": challenge_id,
-            "retryable": true,
-        })),
+        data: Some(data.into()),
     }
 }
 

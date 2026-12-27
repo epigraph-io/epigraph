@@ -1217,3 +1217,489 @@ async fn an_app_role_executes_writer_keys_on_the_lineage_or_is_refused(pool: PgP
         "the writer's edge landed"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The plan lock `add_step` and `delete_step` take
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Whether a backend of this test's database waits for a lock while it runs a
+/// statement that contains `statement`, polled until one does or `task`
+/// finishes (deadline 30 s).
+async fn waits_in<T>(pool: &PgPool, statement: &str, task: &tokio::task::JoinHandle<T>) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                AND strpos(query, $1) > 0)",
+        )
+        .bind(statement)
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting {
+            return true;
+        }
+        if task.is_finished() {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// The statement that takes the plan's row in
+/// `WorkflowRepository::lock_for_plan_edit`.
+const PLAN_LOCK: &str = "epigraph_workflow_lock_readable";
+
+/// The one that takes its advisory lock (and the lineage's).
+const ADVISORY_LOCK: &str = "pg_advisory_xact_lock(hashtext";
+
+/// The statement that takes the parent's row in
+/// `WorkflowRepository::lock_step_lineage_for_evolve`.
+const PARENT_LOCK: &str = "COALESCE(c.step_lineage_id, c.id)";
+
+/// Whether no other transaction holds a lock on `table`'s row `id`.
+async fn is_free(pool: &PgPool, table: &str, id: Uuid) -> bool {
+    let row: Option<i32> = sqlx::query_scalar(&format!(
+        "SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .expect("probe the row's lock");
+    row.is_some()
+}
+
+/// The REST evolve takes the plan lock `delete_step` takes, in both orders
+/// against a delete of ANOTHER step of the plan on a second connection. The
+/// MCP twin is `step_rewire_app_role.rs`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_and_a_delete_in_one_plan_wait_for_each_other(pool: PgPool) {
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-plan-lock").await;
+    let api = Api::prod_shaped(&pool).await;
+    let name = "acme-evolve-plan-lock";
+    let wf = api
+        .ingest(&token(curator), &public_in(extraction(name, 4), g))
+        .await;
+    let mut conn = pool.acquire().await.expect("conn");
+    let steps = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, wf)
+        .await
+        .expect("order");
+    drop(conn);
+    assert_eq!(steps.len(), 4);
+    let mut lineages = Vec::new();
+    for s in &steps {
+        let l: Uuid = sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE id = $1")
+            .bind(s)
+            .fetch_one(&pool)
+            .await
+            .expect("the step's lineage");
+        lineages.push(l);
+    }
+    let evolve = |parent: Uuid, content: &'static str| {
+        let (api, token) = (api.clone(), token(curator));
+        tokio::spawn(async move { api.evolve(&token, parent, content, "supersedes").await })
+    };
+
+    // The delete first, not yet committed: the evolve waits on the plan.
+    let mut delete = pool.begin().await.expect("the delete's transaction");
+    epigraph_ingest_executor::delete_step(&mut delete, None, name, lineages[1])
+        .await
+        .expect("delete the second step");
+    let task = evolve(steps[3], "the last step, revised");
+    let waited = waits_in(&pool, PLAN_LOCK, &task).await;
+    // It waits there before it takes the step, not on the way back to a plan
+    // it had not locked.
+    let step_free = is_free(&pool, "claims", steps[3]).await;
+    delete.commit().await.expect("commit the delete");
+    let (status, body) = task.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(waited, "the evolve did not wait on the plan");
+    assert!(step_free, "the evolve locked the step before the plan");
+
+    // The evolve first, stopped at the parent's row by a third connection: it
+    // already holds the plan, so the delete waits.
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(steps[0])
+        .execute(&mut *hold)
+        .await
+        .expect("hold the parent's row");
+    let evolving = evolve(steps[0], "the first step, revised");
+    assert!(
+        waits_in(&pool, "COALESCE(c.step_lineage_id, c.id)", &evolving).await,
+        "the evolve never reached the parent's row"
+    );
+    let (deleter, lineage) = (pool.clone(), lineages[2]);
+    let deleting = tokio::spawn(async move {
+        let mut tx = deleter.begin().await.expect("the delete's transaction");
+        epigraph_ingest_executor::delete_step(&mut tx, None, name, lineage)
+            .await
+            .expect("delete the third step");
+        tx.commit().await.expect("commit the delete");
+    });
+    let waited = waits_in(&pool, PLAN_LOCK, &deleting).await;
+    hold.commit().await.expect("release the parent's row");
+    let (status, body) = evolving.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    deleting.await.expect("the delete task");
+    assert!(waited, "the delete did not wait on the plan");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    let left = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, wf)
+        .await
+        .expect("order");
+    assert_eq!(left.len(), 2, "both deletes landed: {left:?}");
+}
+
+/// A plan that attaches to the lineage after the evolve read the set, and
+/// before the evolve holds the lineage, is locked too: the evolve waits for an
+/// edit of that plan before it writes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_also_locks_a_plan_that_attached_while_it_waited(pool: PgPool) {
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-late-plan").await;
+    let api = Api::prod_shaped(&pool).await;
+    let ingest = |name: &'static str| {
+        let (api, token) = (api.clone(), token(curator));
+        async move { api.ingest(&token, &public_in(extraction(name, 1), g)).await }
+    };
+    let wf = ingest("acme-evolve-late-plan-a").await;
+    let late = ingest("acme-evolve-late-plan-b").await;
+    let (step, _) = first_step(&pool, wf).await;
+
+    // The evolve holds its first plan and is stopped at the parent's row.
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(step)
+        .execute(&mut *hold)
+        .await
+        .expect("hold the parent's row");
+    let (evolver, curator_token) = (api.clone(), token(curator));
+    let evolving = tokio::spawn(async move {
+        evolver
+            .evolve(&curator_token, step, "the shared step, revised", "revises")
+            .await
+    });
+    assert!(
+        waits_in(&pool, PARENT_LOCK, &evolving).await,
+        "the evolve never reached the parent's row"
+    );
+    // The second plan is being edited, and attaches to the step.
+    let mut edit = pool.begin().await.expect("the edit's transaction");
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(late)
+        .execute(&mut *edit)
+        .await
+        .expect("hold the late plan");
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES (gen_random_uuid(), $1, 'workflow', $2, 'claim', 'executes', \
+                 '{\"level\": 2, \"plan_index\": 7}')",
+    )
+    .bind(late)
+    .bind(step)
+    .execute(&mut *hold)
+    .await
+    .expect("attach the late plan");
+    hold.commit().await.expect("commit the attachment");
+
+    let waited = waits_in(&pool, PLAN_LOCK, &evolving).await;
+    edit.commit().await.expect("end the edit");
+    let (status, body) = evolving.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(waited, "the evolve did not wait on the late plan");
+    assert_eq!(
+        evolve_rows(&pool, CALLER_WRITE).await.len(),
+        2,
+        "one record per plan"
+    );
+}
+
+/// The plans are taken in id order, whatever order the ids arrive in: while
+/// the smallest is held, a larger one named first is still free.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_evolve_takes_its_plans_in_id_order(pool: PgPool) {
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-plan-order").await;
+    let api = Api::prod_shaped(&pool).await;
+    let mut plans = Vec::new();
+    for name in ["acme-evolve-order-a", "acme-evolve-order-b"] {
+        plans.push(
+            api.ingest(&token(curator), &public_in(extraction(name, 1), g))
+                .await,
+        );
+    }
+    plans.sort();
+    let (small, large) = (plans[0], plans[1]);
+
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+        .bind(small)
+        .execute(&mut *hold)
+        .await
+        .expect("hold the smaller plan");
+    let locker = pool.clone();
+    let locking = tokio::spawn(async move {
+        let mut tx = locker.begin().await.expect("the locker's transaction");
+        epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &[large, small])
+            .await
+            .expect("lock both plans");
+        let held = !is_free(&locker, "workflows", large).await;
+        tx.commit().await.expect("release both plans");
+        held
+    });
+    let waited = waits_in(&pool, PLAN_LOCK, &locking).await;
+    let large_free = is_free(&pool, "workflows", large).await;
+    hold.commit().await.expect("release the smaller plan");
+    assert!(
+        locking.await.expect("the locking task"),
+        "CALIBRATION: the larger plan is locked in the end"
+    );
+    assert!(waited, "nothing waited on the smaller plan");
+    assert!(large_free, "the larger plan was taken first");
+}
+
+/// Record `client` as an active `claims:admin` client of `agent`, and mint its
+/// token.
+async fn admin_token(pool: &PgPool, agent: Uuid) -> String {
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, agent_id) \
+         VALUES ($1, $2, 'test admin', 'human', ARRAY['claims:admin'], ARRAY['claims:admin'], \
+                 'active', $3)",
+    )
+    .bind(client)
+    .bind(format!("test-admin-{client}"))
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("the admin's client record");
+    token_for_client(
+        client,
+        agent,
+        &["claims:read", "claims:write", "claims:admin"],
+    )
+}
+
+/// An admin that writes the step's group evolves a step whose plan is private
+/// to a group it does not read. The evolve and an edit of that plan still run
+/// one after the other, in both orders, and the answer names no plan.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admins_evolve_and_an_edit_of_a_plan_it_cannot_read_wait_for_each_other(pool: PgPool) {
+    let name = "acme-evolve-unread-plan";
+    let p = private_plan(&pool, name).await;
+    let (_, elsewhere) = fixture::seed_agent_with_group(&pool, "evolve-unread-owner").await;
+    sqlx::query("UPDATE workflows SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(p.workflow_id)
+        .bind(elsewhere)
+        .execute(&pool)
+        .await
+        .expect("the plan in a group the admin is not in");
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "evolve-unread-admin").await;
+    add_writer(&pool, p.g, admin).await;
+    let admin_token = admin_token(&pool, admin).await;
+    let scoped = ScopedPool::connect_downgraded_for_tests(
+        &fixture::database_url_for(&pool).await,
+        SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
+    let viewer = epigraph_db::Viewer::resolve(&pool, admin)
+        .await
+        .expect("the admin's viewer");
+    let mut tx = scoped.begin_as(&viewer).await.expect("the admin's stamp");
+    let reads: i64 = sqlx::query_scalar("SELECT count(*) FROM workflows WHERE id = $1")
+        .bind(p.workflow_id)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read as the admin");
+    drop(tx);
+    assert_eq!(reads, 0, "CALIBRATION: the admin does not read the plan");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    let steps = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, p.workflow_id)
+        .await
+        .expect("order");
+    drop(conn);
+    assert_eq!(steps.len(), 3);
+    let mut lineages = Vec::new();
+    for s in &steps {
+        let l: Uuid = sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE id = $1")
+            .bind(s)
+            .fetch_one(&pool)
+            .await
+            .expect("the step's lineage");
+        lineages.push(l);
+    }
+    let evolve = |content: &'static str| {
+        let (api, token, step) = (p.api.clone(), admin_token.clone(), steps[0]);
+        tokio::spawn(async move { api.evolve(&token, step, content, "revises").await })
+    };
+    let names_no_plan = |body: &Value| {
+        let text = body.to_string();
+        assert!(
+            !text.contains(&p.workflow_id.to_string()) && !text.contains(name),
+            "the answer names the plan: {text}"
+        );
+    };
+
+    // The edit first, not yet committed.
+    let mut delete = pool.begin().await.expect("the delete's transaction");
+    epigraph_ingest_executor::delete_step(&mut delete, None, name, lineages[2])
+        .await
+        .expect("delete the last step");
+    let task = evolve("the first step, revised by the admin");
+    let waited = waits_in(&pool, ADVISORY_LOCK, &task).await;
+    let step_free = is_free(&pool, "claims", steps[0]).await;
+    delete.commit().await.expect("commit the delete");
+    let (status, body) = task.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    names_no_plan(&body);
+    assert!(waited, "the evolve did not wait on the plan");
+    assert!(step_free, "the evolve locked the step before the plan");
+
+    // The evolve first, stopped at the parent's row.
+    let mut hold = pool.begin().await.expect("the holder's transaction");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(steps[0])
+        .execute(&mut *hold)
+        .await
+        .expect("hold the parent's row");
+    let evolving = evolve("the first step, revised again");
+    assert!(
+        waits_in(&pool, PARENT_LOCK, &evolving).await,
+        "the evolve never reached the parent's row"
+    );
+    let (deleter, lineage) = (pool.clone(), lineages[1]);
+    let deleting = tokio::spawn(async move {
+        let mut tx = deleter.begin().await.expect("the delete's transaction");
+        epigraph_ingest_executor::delete_step(&mut tx, None, name, lineage)
+            .await
+            .expect("delete the second step");
+        tx.commit().await.expect("commit the delete");
+    });
+    let waited = waits_in(&pool, ADVISORY_LOCK, &deleting).await;
+    hold.commit().await.expect("release the parent's row");
+    let (status, body) = evolving.await.expect("the evolve task");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    names_no_plan(&body);
+    deleting.await.expect("the delete task");
+    assert!(waited, "the delete did not wait on the plan");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A call PostgreSQL ends because it and another waited for each other
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Make every later session of this test's database look for a deadlock only
+/// after 5 s of waiting. [`closes_a_cycle`]'s own session never looks, so the
+/// call under test is the one PostgreSQL ends.
+async fn slow_deadlock_checks(pool: &PgPool) {
+    let db: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(pool)
+        .await
+        .expect("current_database");
+    sqlx::query(&format!(
+        "ALTER DATABASE \"{db}\" SET deadlock_timeout = '5s'"
+    ))
+    .execute(pool)
+    .await
+    .expect("set deadlock_timeout");
+}
+
+/// Hold `table`'s row `held`, start `call`, and once it waits for that row
+/// (in `statement`) ask for the plan it already holds. PostgreSQL ends the
+/// call; its answer is returned.
+async fn closes_a_cycle(
+    pool: &PgPool,
+    (table, held): (&str, Uuid),
+    statement: &str,
+    plan: Uuid,
+    call: impl std::future::Future<Output = (StatusCode, Value)> + Send + 'static,
+) -> (StatusCode, Value) {
+    let mut other = pool.begin().await.expect("the other transaction");
+    sqlx::query("SET LOCAL deadlock_timeout = '120s'")
+        .execute(&mut *other)
+        .await
+        .expect("the other session never looks for a deadlock");
+    sqlx::query(&format!("SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE"))
+        .bind(held)
+        .execute(&mut *other)
+        .await
+        .expect("hold the row");
+    let task = tokio::spawn(call);
+    assert!(
+        waits_in(pool, statement, &task).await,
+        "the call never reached the held row"
+    );
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+        .bind(plan)
+        .execute(&mut *other)
+        .await
+        .expect("the other transaction gets the plan when the call gives way");
+    other.rollback().await.expect("rollback");
+    task.await.expect("the call")
+}
+
+/// `evolve_step` and `delete_step` answer a deadlock with a 409 that says to
+/// retry, names no row and wrote nothing; the same call then succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_write_ended_by_a_deadlock_answers_a_retryable_409(pool: PgPool) {
+    slow_deadlock_checks(&pool).await;
+    let (curator, g) = fixture::seed_agent_with_group(&pool, "evolve-deadlock").await;
+    let api = Api::prod_shaped(&pool).await;
+    let name = "acme-evolve-deadlock";
+    let wf = api
+        .ingest(&token(curator), &public_in(extraction(name, 2), g))
+        .await;
+    let (step, executes) = first_step(&pool, wf).await;
+    let lineage: Uuid = sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE id = $1")
+        .bind(step)
+        .fetch_one(&pool)
+        .await
+        .expect("the step's lineage");
+    let retryable = |(status, body): (StatusCode, Value)| {
+        let text = body.to_string();
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert!(text.contains(epigraph_db::DEADLOCK_RETRY), "{text}");
+        assert!(!text.contains(&wf.to_string()), "names the plan: {text}");
+    };
+
+    let content = "the first step, revised after a retry";
+    let evolve = || {
+        let (api, token) = (api.clone(), token(curator));
+        async move { api.evolve(&token, step, content, "revises").await }
+    };
+    retryable(closes_a_cycle(&pool, ("claims", step), PARENT_LOCK, wf, evolve()).await);
+    assert_eq!(claims_with_content(&pool, content).await, 0, "no claim");
+    let (status, body) = evolve().await;
+    assert_eq!(status, StatusCode::OK, "the retry: {body}");
+
+    let delete = || {
+        let (api, token) = (api.clone(), token(curator));
+        async move {
+            api.call(
+                Method::POST,
+                "/api/v1/workflows/steps/delete",
+                &token,
+                Some(&json!({"canonical_name": name, "step_lineage_id": lineage})),
+            )
+            .await
+        }
+    };
+    retryable(
+        closes_a_cycle(
+            &pool,
+            ("edges", executes),
+            "epigraph_retire_plan_members",
+            wf,
+            delete(),
+        )
+        .await,
+    );
+    let (status, body) = delete().await;
+    assert_eq!(status, StatusCode::OK, "the retry: {body}");
+}

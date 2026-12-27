@@ -12,16 +12,15 @@
 //! within a single crate, so it set no precedent for the pattern declined here;
 //! that crate has since been deleted, backlog 3caeb71f.)
 //!
-//! **`F-PR28-viewer-fixture-duplication` is that same decision and is assigned
-//! to a different batch.** Inventing an answer here would either be undone or
-//! contradicted by it. So this batch takes the minimum that keeps its own lints
-//! honest — one file, one public function, zero dependencies, byte-identical
-//! logic — and leaves the shape of cross-crate test reuse to the batch that owns
-//! it. When that decision lands, this file and its `epigraph-api` twin collapse
-//! into it with no callers to rewrite.
+//! `F-PR28-viewer-fixture-duplication`, now closed, answered that question for
+//! `viewer_fixture.rs` alone: one body in `epigraph-db/tests/`, which the other
+//! crates `#[path]`-include. It did not cover the strippers. This file is the
+//! minimum that keeps its own lints honest — one file, one public function, zero
+//! dependencies, byte-identical logic — so the same move can fold it and its
+//! `epigraph-api` twin together with no callers to rewrite.
 //!
 //! `epigraph-db/tests` already carries its own `strip_line_comments` copies and
-//! belongs to the same future decision; this batch does not touch them.
+//! would belong to the same move; this batch does not touch them.
 //! `epigraph-db/tests/lint_text/mod.rs` is NOT a copy of this module: it holds
 //! `spend_views`, the spend-marker pass, which this crate's
 //! `tool_viewer_is_spent.rs` also carries — see the note on [`strip_comments`]

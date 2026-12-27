@@ -84,7 +84,7 @@ async fn a_bypass_recall_on_an_application_pool_is_refused_not_unaudited(pool: P
         .unscoped_for_maintenance(SystemReason::SchemaContractTest)
         .await
         .expect("maintenance lease from the app pool");
-    let viewer = epigraph_db::Viewer::system(&lease, SystemReason::SchemaContractTest);
+    let viewer = epigraph_db::Viewer::system(&lease);
     assert!(viewer.is_bypass(), "precondition: a Bypass viewer");
     let bypass_ok: bool = sqlx::query_scalar("SELECT epigraph_bypass()")
         .fetch_one(app)
@@ -96,8 +96,7 @@ async fn a_bypass_recall_on_an_application_pool_is_refused_not_unaudited(pool: P
     );
 
     let got =
-        epigraph_engine::recall::recall(app, &scoped, &viewer, &provider, "orlivand", 10, 0.0)
-            .await;
+        epigraph_engine::recall::recall(app, &scoped, viewer, &provider, "orlivand", 10, 0.0).await;
     let err = match got {
         Ok(results) => panic!(
             "a Bypass viewer on an application pool must be refused, not served with its \

@@ -375,10 +375,13 @@ pub async fn add_member(
     Path(community_id): Path<Uuid>,
     Json(request): Json<AddMemberRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let pool = &state.db_pool;
+    // One transaction stamped from the caller's viewer: the two existence
+    // checks see what the caller sees, a perspective private to its own group
+    // included.
+    let mut tx = membership_tx(&state, &viewer, "community::add_member").await?;
 
     // Verify community exists
-    epigraph_db::CommunityRepository::get_by_id(pool, &viewer, community_id)
+    epigraph_db::CommunityRepository::get_by_id(&mut *tx, &viewer, community_id)
         .await?
         .ok_or(ApiError::NotFound {
             entity: "community".to_string(),
@@ -386,7 +389,7 @@ pub async fn add_member(
         })?;
 
     // Verify perspective exists
-    epigraph_db::PerspectiveRepository::get_by_id(pool, &viewer, request.perspective_id)
+    epigraph_db::PerspectiveRepository::get_by_id(&mut *tx, &viewer, request.perspective_id)
         .await?
         .ok_or(ApiError::NotFound {
             entity: "perspective".to_string(),
@@ -409,7 +412,6 @@ pub async fn add_member(
     // Batch F: the rule and the write are ONE statement in a SECURITY DEFINER
     // function, on a transaction stamped from the caller's viewer, so the actor
     // the function trusts is the stamped principal (see migration 106).
-    let mut tx = membership_tx(&state, &viewer, "community::add_member").await?;
     let outcome = epigraph_db::CommunityRepository::add_member(
         &mut *tx,
         viewer.principal(),
@@ -440,24 +442,40 @@ pub async fn add_member(
         }
         epigraph_db::MembershipOutcome::Applied | epigraph_db::MembershipOutcome::NotFound => {}
     }
+
+    // Materialize MEMBER_OF edge (perspective → community), best-effort in a
+    // SAVEPOINT of the membership transaction.
+    let edge = async {
+        use sqlx::Acquire as _;
+        let mut sp = (*tx).begin().await?;
+        epigraph_db::EdgeRepository::create_signed_conn(
+            &mut sp,
+            state.edge_signing_key(),
+            request.perspective_id,
+            "perspective",
+            community_id,
+            "community",
+            "MEMBER_OF",
+            None,
+            None,
+            None,
+        )
+        .await?;
+        sp.commit().await?;
+        Ok::<(), epigraph_db::DbError>(())
+    }
+    .await;
+    if let Err(e) = edge {
+        tracing::warn!(
+            %community_id,
+            perspective_id = %request.perspective_id,
+            error = %e,
+            "community::add_member: could not write the MEMBER_OF edge"
+        );
+    }
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the membership change: {e}"),
     })?;
-
-    // Materialize MEMBER_OF edge (perspective → community)
-    let _ = epigraph_db::EdgeRepository::create_signed(
-        pool,
-        state.edge_signing_key(),
-        request.perspective_id,
-        "perspective",
-        community_id,
-        "community",
-        "MEMBER_OF",
-        None,
-        None,
-        None,
-    )
-    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -503,6 +521,10 @@ pub async fn remove_member(
     // Batch F: decided and written in ONE statement under the roster lock, on a
     // transaction stamped from the caller's viewer (migration 106). Only an
     // admin evicts, a member may leave, and the last admin is never removed.
+    //
+    // The community's stored scoped beliefs that counted this perspective go
+    // with the membership row (migration 488's trigger on `community_members`),
+    // whichever group owns the claim.
     let mut tx = membership_tx(&state, &viewer, "community::remove_member").await?;
     let outcome = epigraph_db::CommunityRepository::remove_member(
         &mut *tx,
@@ -511,9 +533,6 @@ pub async fn remove_member(
         perspective_id,
     )
     .await?;
-    if outcome == epigraph_db::MembershipOutcome::Applied {
-        clear_stale_community_folds(&mut tx, community_id, perspective_id).await?;
-    }
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the membership change: {e}"),
     })?;
@@ -535,71 +554,6 @@ pub async fn remove_member(
             id: format!("{community_id}/{perspective_id}"),
         }),
     }
-}
-
-/// Delete the community's stored scoped beliefs (`ds_combined_beliefs`,
-/// `scope_type = 'community'`) that folded the removed perspective's BBAs, on
-/// the removal's own transaction, so they go with the membership.
-///
-/// Step 17 of `submit_evidence` reaches a community only through the
-/// SUBMITTING perspective's memberships, so nothing else would ever rewrite
-/// such a row once its member is gone: it would keep serving the removed
-/// member's BBAs. See
-/// [`epigraph_db::ScopedBeliefRepository::clear_community_folds_of_member`].
-///
-/// Best-effort under a SAVEPOINT: a failed delete is logged and rolled back,
-/// and never fails the revocation. Row security leaves a row on a claim owned
-/// by a group the caller cannot write; that count is logged, not an error.
-///
-/// # Errors
-/// Only when the savepoint cannot be opened or closed (the transaction is then
-/// unusable).
-#[cfg(feature = "db")]
-async fn clear_stale_community_folds(
-    tx: &mut epigraph_db::ScopedTx<'_>,
-    community_id: Uuid,
-    perspective_id: Uuid,
-) -> Result<(), ApiError> {
-    use sqlx::Acquire as _;
-    let mut sp = (**tx).begin().await.map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to open a savepoint: {e}"),
-    })?;
-    let cleared = epigraph_db::ScopedBeliefRepository::clear_community_folds_of_member(
-        &mut *sp,
-        community_id,
-        perspective_id,
-    )
-    .await;
-    let closed = match cleared {
-        Ok(c) => {
-            if c.left() > 0 {
-                tracing::warn!(
-                    %community_id, %perspective_id,
-                    deleted = c.deleted,
-                    left = c.left(),
-                    "community::remove_member: stale community scoped beliefs on claims \
-                     owned by a group the caller cannot write were left in place"
-                );
-            } else if c.deleted > 0 {
-                tracing::debug!(
-                    %community_id, %perspective_id,
-                    deleted = c.deleted,
-                    "community::remove_member: cleared stale community scoped beliefs"
-                );
-            }
-            sp.commit().await
-        }
-        Err(e) => {
-            tracing::warn!(
-                %community_id, %perspective_id,
-                "community::remove_member: stale community scoped beliefs not cleared: {e}"
-            );
-            sp.rollback().await
-        }
-    };
-    closed.map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to close a savepoint: {e}"),
-    })
 }
 
 /// A transaction stamped from `viewer`, for the two membership writes.
