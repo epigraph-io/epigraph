@@ -1579,6 +1579,10 @@ async fn revoking_foreign_writes_keeps_a_groups_last_admin_and_marks_the_rest(po
     let (human, _) = fixture::seed_agent_with_group(&pool, "human").await;
     make_human(&pool, human).await;
     let (peer, _) = fixture::seed_agent_with_group(&pool, "peer").await;
+    // These groups are in the team verbs' namespace, where only a registered
+    // human is a live admin (migration 164): the peer has to be one to count
+    // as the other admin.
+    make_human(&pool, peer).await;
     let human_s = human.to_string();
     for verb in ["link", "allow-author-binding-client"] {
         let (agent, _) = fixture::seed_agent_with_group(&pool, verb).await;
