@@ -12,6 +12,8 @@
 //! * a step inserted between two others, or put back after its removal, leaves
 //!   one unbroken chain, whoever owns the link it replaces;
 //! * a caller the gate refuses writes nothing;
+//! * a second team's generation orders and nests its plan around the first
+//!   team's reused claims, and states nothing else out of them (523);
 //! * `link_hierarchical` and `link_epistemic` between the same claims, by the
 //!   same admin, are refused `LNK01`.
 //!
@@ -753,6 +755,12 @@ async fn a_new_generation_states_alternatives_and_successions(pool: PgPool) {
     }
     let stored = pair_links(c.links().await);
     assert_eq!(stored.len(), 2, "PREMISE: {stored:?}");
+    // The generation is the admin's own group's; the statements are recorded
+    // under the admin act that opened them.
+    let act = ("admin".to_string(), Some(c.admin.client_id.to_string()));
+    for relationship in ["alternative_of", "shifted_to"] {
+        assert_eq!(c.link_acts(relationship).await, std::slice::from_ref(&act));
+    }
 
     let steps = [steps[0], steps[1], steps[2], "A fourth step"];
     improve(&steps, &[(1, 0, "alternative_of"), (0, 1, "shifted_to")])
@@ -773,4 +781,394 @@ async fn a_new_generation_states_alternatives_and_successions(pool: PgPool) {
         "{refused:?}"
     );
     assert_eq!(c.rows().await, rows, "nothing written");
+}
+
+/// `e` with a further phase per title, each of one step.
+fn with_phases(
+    mut e: epigraph_ingest::workflow::WorkflowExtraction,
+    titles: &[&str],
+) -> epigraph_ingest::workflow::WorkflowExtraction {
+    for title in titles {
+        e.phases.push(
+            serde_json::from_value(json!({
+                "title": title, "summary": title,
+                "steps": [{"compound": format!("{title}, its step"), "rationale": "r",
+                           "operations": [], "generality": [], "confidence": 0.8}],
+            }))
+            .expect("phase"),
+        );
+    }
+    e
+}
+
+/// A second team, `(team, its writer, its admin)`, that owns the plan's newest
+/// generation, which reuses every claim of the first team's.
+async fn second_team(
+    c: &Cast,
+    extraction: epigraph_ingest::workflow::WorkflowExtraction,
+) -> (Uuid, Uuid, Uuid) {
+    let (lead, _) = fixture::seed_human_operator(&c.pool, "m523-lead").await;
+    let (writer, _) = fixture::seed_human_operator(&c.pool, "m523-writer").await;
+    let team = fixture::verb_team_group(&c.pool, "m523 plan team", lead).await;
+    fixture::verb_team_group_add(&c.pool, team, writer, "writer").await;
+    tools::workflow_ingest::improve_workflow_hierarchy(
+        &c.server,
+        &c.admin_viewer,
+        ImproveWorkflowHierarchyParams {
+            parent_canonical_name: NAME.to_string(),
+            extraction,
+        },
+        Some(&c.admin),
+    )
+    .await
+    .expect("PREMISE: the admin makes the next generation");
+    let moved = sqlx::query(
+        "WITH g AS (UPDATE workflows SET owner_group_id = $1 \
+                     WHERE canonical_name = $2 \
+                       AND generation = (SELECT max(generation) FROM workflows \
+                                          WHERE canonical_name = $2) \
+                    RETURNING id) \
+         UPDATE edges e SET owner_group_id = $1 FROM g \
+          WHERE e.source_id = g.id AND e.source_type = 'workflow'",
+    )
+    .bind(team)
+    .bind(NAME)
+    .execute(&c.pool)
+    .await
+    .expect("the second team owns it")
+    .rows_affected();
+    assert!(moved >= 4, "PREMISE: thesis, phase and two steps: {moved}");
+    (team, writer, lead)
+}
+
+impl Cast {
+    async fn improve(
+        &self,
+        agent: Uuid,
+        extraction: epigraph_ingest::workflow::WorkflowExtraction,
+    ) -> Result<CallToolResult, McpError> {
+        self.improve_with(&token(agent), extraction).await
+    }
+
+    async fn improve_with(
+        &self,
+        auth: &AuthContext,
+        extraction: epigraph_ingest::workflow::WorkflowExtraction,
+    ) -> Result<CallToolResult, McpError> {
+        let agent = auth.agent_id.expect("an agent's token");
+        let viewer = Viewer::resolve(&self.pool, agent).await.expect("viewer");
+        tools::workflow_ingest::improve_workflow_hierarchy(
+            &self.server,
+            &viewer,
+            ImproveWorkflowHierarchyParams {
+                parent_canonical_name: NAME.to_string(),
+                extraction,
+            },
+            Some(auth),
+        )
+        .await
+    }
+
+    /// The `(arm, client id)` each plan link of `relationship` is recorded under.
+    async fn link_acts(&self, relationship: &str) -> Vec<(String, Option<String>)> {
+        sqlx::query_as(
+            "SELECT details->>'arm', details->>'client_id' FROM security_events \
+              WHERE event_type = 'workflows.plan_claim_link_write' \
+                AND details->>'relationship' = $1",
+        )
+        .bind(relationship)
+        .fetch_all(&self.pool)
+        .await
+        .expect("audit rows")
+    }
+
+    async fn admin_writes(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM security_events WHERE event_type = 'workflows.admin_write'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .expect("admin writes")
+    }
+}
+
+/// The second team appends and inserts after the first team's steps, takes a
+/// step of its own out (the link that closes the gap starts at a reused step),
+/// and adds a phase after the reused one. The links are the first team's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_teams_generation_keeps_its_plan_in_order(pool: PgPool) {
+    let c = cast(pool).await;
+    let (team, writer, lead) =
+        second_team(&c, extraction(&["The first step", "The second step"], 0)).await;
+    let before = c.links().await;
+    c.add(Some(writer), "Appended").await.expect("append");
+    c.add(Some(writer), "Last").await.expect("append again");
+    assert_eq!(c.owner("Appended").await, team, "PREMISE: its own step");
+    assert_eq!(
+        c.new_links(&before).await,
+        [
+            written("decomposes_to", "The one phase", c.team),
+            written("decomposes_to", "The one phase", c.team),
+            written("step_follows", "Appended", team),
+            written("step_follows", "The second step", c.team),
+        ]
+    );
+    c.add_at(Some(writer), "Between", Some(2))
+        .await
+        .expect("insert after a reused step");
+    assert_eq!(
+        c.chain().await,
+        [
+            "The first step",
+            "The second step",
+            "Between",
+            "Appended",
+            "Last"
+        ]
+    );
+
+    let before = c.links().await;
+    let lineage: Uuid =
+        sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE content = 'Between'")
+            .fetch_one(&c.pool)
+            .await
+            .expect("lineage");
+    let viewer = Viewer::resolve(&c.pool, lead).await.expect("viewer");
+    tools::step_ops::delete_step(
+        &c.server,
+        &viewer,
+        tools::step_ops::DeleteStepParams {
+            canonical_name: NAME.to_string(),
+            step_lineage_id: lineage.to_string(),
+        },
+        Some(&token(lead)),
+    )
+    .await
+    .expect("the second team's admin takes its step out");
+    assert_eq!(
+        c.new_links(&before).await,
+        [written("step_follows", "The second step", c.team)],
+        "the gap is closed out of the reused step"
+    );
+
+    let before = c.links().await;
+    c.improve(
+        writer,
+        with_phases(
+            extraction(&["The first step", "The second step"], 0),
+            &["A new phase"],
+        ),
+    )
+    .await
+    .expect("a new phase after the reused one");
+    let new = c.new_links(&before).await;
+    assert!(
+        new.contains(&written("phase_follows", "The one phase", c.team)),
+        "{new:?}"
+    );
+}
+
+/// The second team's new generation is refused as a whole, with the code and
+/// nothing written, where it gives a reused step an operation, states a
+/// relationship out of one, or turns the first team's steps or phases round.
+/// Repeating what the first team wrote is no new link.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_teams_generation_states_nothing_out_of_a_reused_step(pool: PgPool) {
+    let c = cast(pool).await;
+    // The first team's own plan has two phases and an operation.
+    let steps = ["The first step", "The second step"];
+    let plan = || {
+        let mut e = with_phases(extraction(&steps, 0), &["The other phase"]);
+        e.phases[0].steps[0].operations = vec!["The team's operation".to_string()];
+        e.phases[0].steps[0].generality = vec![0];
+        e
+    };
+    c.improve(c.writer, plan())
+        .await
+        .expect("PREMISE: the first team's next generation");
+    let (_, writer, _) = second_team(&c, plan()).await;
+
+    let operation = {
+        let mut e = plan();
+        e.phases[0].steps[1].operations = vec!["Another operation".to_string()];
+        e.phases[0].steps[1].generality = vec![0];
+        e
+    };
+    let turned_steps = {
+        let mut e = plan();
+        e.phases[0].steps.reverse();
+        e
+    };
+    let turned_phases = {
+        let mut e = plan();
+        e.phases.reverse();
+        e
+    };
+    let before = c.rows().await;
+    for (what, extraction) in [
+        ("an operation", operation),
+        ("a statement", cross_reference(plan(), 0, 1, "supports")),
+        (
+            "an alternative",
+            cross_reference(plan(), 0, 1, "alternative_of"),
+        ),
+        (
+            "an order with a rationale",
+            cross_reference(plan(), 1, 0, "step_follows"),
+        ),
+        ("the steps turned round", turned_steps),
+        ("the phases turned round", turned_phases),
+    ] {
+        let refused = c.improve(writer, extraction).await.expect_err(what);
+        assert_eq!(
+            refused.code,
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            "{what}: {refused:?}"
+        );
+        assert!(refused.message.contains("LNK01"), "{what}: {refused:?}");
+        assert!(
+            !refused.message.contains(&c.team.to_string()),
+            "{what}: {refused:?}"
+        );
+        assert_eq!(c.rows().await, before, "{what}: nothing written");
+    }
+    let compound: bool = sqlx::query_scalar("SELECT public.epigraph_claim_is_compound($1)")
+        .bind(c.claim("The second step").await)
+        .fetch_one(&c.pool)
+        .await
+        .expect("compound?");
+    assert!(!compound, "the reused step's belief is still its own");
+
+    c.improve(writer, plan())
+        .await
+        .expect("the plan as the first team wrote it, repeated");
+}
+
+/// A team writer's cross-reference out of a step the admin arm added, which
+/// the admin's own group owns, is refused; the step is still built on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_writer_states_nothing_out_of_a_step_another_group_owns(pool: PgPool) {
+    let c = cast(pool).await;
+    c.add(None, "X").await.expect("the admin appends");
+    assert_ne!(c.owner("X").await, c.team, "PREMISE");
+    let steps = ["The first step", "The second step", "X"];
+    let before = c.rows().await;
+    let refused = c
+        .improve(
+            c.writer,
+            cross_reference(extraction(&steps, 0), 2, 0, "supports"),
+        )
+        .await
+        .expect_err("X is not the team's");
+    assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+    assert!(refused.message.contains("LNK01"), "{refused:?}");
+    assert_eq!(c.rows().await, before, "nothing written");
+    c.improve(
+        c.writer,
+        cross_reference(
+            extraction(&[steps[0], steps[1], steps[2], "Y"], 0),
+            0,
+            2,
+            "supports",
+        ),
+    )
+    .await
+    .expect("a step after X, and a statement out of the team's own step");
+}
+
+/// A writer of the second team that also holds a live `claims:admin` token
+/// states a link out of the first team's reused step by that arm, asked for
+/// the link itself: writing for the second team never stands in for it, and a
+/// token that does not pass the workflow gate's admin checks is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_generations_writer_links_out_of_a_reused_step_by_the_admin_arm_alone(pool: PgPool) {
+    use epigraph_auth::{AdminScopePosture, ElevationRef};
+    let c = cast(pool).await;
+    let steps = ["The first step", "The second step"];
+    let (second, writer, _) = second_team(&c, extraction(&steps, 0)).await;
+    let (agent, _) = fixture::seed_human_operator(&c.pool, "m523-admin").await;
+    fixture::verb_team_group_add(&c.pool, second, agent, "writer").await;
+    let mut granted = token(agent);
+    granted.scopes.push("claims:admin".to_string());
+    common::seed_admin_grant(&c.pool, &granted).await;
+    let next = |third: &str| {
+        cross_reference(
+            extraction(&[steps[0], steps[1], third], 0),
+            0,
+            1,
+            "supports",
+        )
+    };
+    let admin = |change: &dyn Fn(&mut AuthContext)| {
+        let mut auth = granted.clone();
+        change(&mut auth);
+        auth
+    };
+    let refused = [
+        ("a plain writer of the second team", token(writer)),
+        (
+            "the admin, by a token without the scope",
+            admin(&|a| a.scopes.retain(|s| s != "claims:admin")),
+        ),
+        (
+            "the admin, by a client record that grants nothing",
+            admin(&|a| a.client_id = Uuid::new_v4()),
+        ),
+        (
+            "the admin, not elevated under the armed switch",
+            admin(&|a| a.admin_scopes = AdminScopePosture::Armed),
+        ),
+        // No write transaction is elevated, so the armed gate admits no admin
+        // write, whatever the request says of itself.
+        (
+            "the admin, on a transaction the database does not hold elevated",
+            admin(&|a| {
+                a.admin_scopes = AdminScopePosture::Armed;
+                a.elevation = Some(ElevationRef {
+                    session_id: Uuid::new_v4(),
+                    family_id: Uuid::new_v4(),
+                });
+            }),
+        ),
+    ];
+    let before = c.rows().await;
+    let admin_writes = c.admin_writes().await;
+    for (who, auth) in &refused {
+        let answer = c
+            .improve_with(auth, next("A third step"))
+            .await
+            .expect_err(who);
+        assert_eq!(
+            answer.code,
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            "{who}: {answer:?}"
+        );
+        assert!(answer.message.contains("LNK01"), "{who}: {answer:?}");
+        assert_eq!(c.rows().await, before, "{who}: nothing written");
+        assert!(c.link_acts("supports").await.is_empty(), "{who}");
+    }
+
+    c.improve_with(&granted, next("A third step"))
+        .await
+        .expect("the admin arm, for the link");
+    let act = ("admin".to_string(), Some(granted.client_id.to_string()));
+    assert_eq!(c.link_acts("supports").await, [act], "one audited act");
+    assert_eq!(
+        c.admin_writes().await,
+        admin_writes,
+        "the workflow gate admitted a writer of the second team"
+    );
+    let owner: Uuid =
+        sqlx::query_scalar("SELECT owner_group_id FROM edges WHERE relationship = 'supports'")
+            .fetch_one(&c.pool)
+            .await
+            .expect("the link");
+    assert_eq!(owner, c.team, "the first team's, as its claim is");
+
+    // The checks close the statement alone: the plan's own order stays open.
+    for (who, auth) in &refused {
+        c.improve_with(auth, extraction(&[steps[0], steps[1], who], 0))
+            .await
+            .unwrap_or_else(|e| panic!("{who}: a step of its own: {e:?}"));
+    }
 }

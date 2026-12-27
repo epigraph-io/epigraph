@@ -8226,6 +8226,20 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/plan_claim_link_relationships_505.rs` and `workflow_plan_claim_link_482.rs`.
   **No order against the binaries.** Undo: `docs/runbooks/505-undo.sql`, BEFORE `482-undo.sql`.
   **Validated on throwaway databases only.**
+- **523**: `plan_claim_link_source_team` (follow-up to 482 and 505, backlog 63018764). Re-states
+  505's `epigraph_add_plan_claim_link` alone, md5-guarded (55000). The plan's own order and nesting
+  (thesis over phase, phase over step, phase after phase, step after step, no properties), judged by
+  the level and kind of both claims and their level in this plan, are written on the plan's
+  authority as before. Every other new link out of a plan claim, and an ordering link that turns
+  round one a live generation of the source's team runs, takes a live writer of the team that owns
+  the source claim or the audited `claims:admin` arm; anyone else is refused `LNK01` (HTTP 403),
+  nothing written. Who owns a link, the stored link as the answer, the accepted relationships and
+  the audit row are 505's. No table lock, no row change. Pinned by
+  `epigraph-db/tests/plan_claim_link_source_team_523.rs`, `workflow_plan_claim_link_482.rs` and
+  `epigraph-mcp/tests/workflow_plan_links_app_role.rs`. **No order against the binaries**, but one
+  built before 523 does not name the admin act for a NEW generation, so a `claims:admin` caller's is
+  refused where it states such a link out of a reused claim. Undo: `docs/runbooks/523-undo.sql`,
+  BEFORE `505-undo.sql`. **Validated on throwaway databases only.**
 
 
 

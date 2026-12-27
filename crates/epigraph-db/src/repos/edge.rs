@@ -1165,6 +1165,8 @@ impl EdgeRepository {
     /// principal's live workflow authority (a writer of the plan's owner
     /// group, or, with `admin`, the audited `claims:admin` arm) and that the
     /// source is the plan's own claim, and stamps the source claim's group.
+    /// That authority covers the plan's order and nesting; any other link takes
+    /// a writer of the source claim's group, or the admin arm (523).
     ///
     /// For the workflow tools' own plan edits only, after the workflow gate and
     /// after both ends' `executes` edges are written. Never for a link tool,
@@ -1176,7 +1178,9 @@ impl EdgeRepository {
     ///
     /// # Errors
     /// `DbError::QueryFailed` carrying the definer's refusal (`WFO07`: no live
-    /// workflow authority; `LNK01`: the source is not the plan's own claim;
+    /// workflow authority; `LNK01`: the source is not the plan's own claim,
+    /// or the link is not the plan's structure and the caller does not write
+    /// for the source's group;
     /// `WFO08`: an end outside the plan; `WFO01` / `WFO09` / `AGS01`), nothing
     /// written; otherwise as [`Self::create_signed_conn`].
     #[allow(clippy::too_many_arguments)]

@@ -2310,8 +2310,8 @@ or thesis no other workflow executes and somebody besides the caller put in the
 plan), writes only a chain, hierarchy or claim-to-claim relationship from its
 list (505 adds `alternative_of` and `shifted_to`), stamps the source claim's group and records the act in `security_events`
 (`workflows.plan_claim_link_write`). A public link already stored between the
-two claims is answered as it is, in any relationship and with nothing written
-(505), so a new generation may repeat every link its reused steps have. A stored
+two claims is answered as it is, in any relationship, whoever may write a new one,
+and with nothing written (505), so a new generation may repeat every link its reused steps have. A stored
 `alternative_of` answers either direction, because a pair of claims holds one;
 the reverse of a stored `shifted_to` contradicts it and is refused (HTTP 409, MCP
 `INVALID_REQUEST`). What the
@@ -2333,12 +2333,25 @@ works. No link tool or route calls either function; retiring such a link any
 other way stays its owner's act, and `link_alternative` or `link_epistemic` out of
 another group's public claim stay `LNK01`.
 
-Known limit: both functions ask for authority over the generation the edit
-names, by that generation's owner group, not over the groups that own earlier
-generations. Where an admin has made a generation that another group owns, that
-group's writers edit it, links out of the steps it reuses included. Such a link
-belongs to the group that owns the step, which can retire it, and
-`security_events` records each one.
+The authority over the generation the edit names covers that plan's structure:
+thesis over phase and phase over step (`decomposes_to`), phase after phase
+(`phase_follows`) and step after step (`step_follows`), without properties. Both
+claims are judged by their level and kind and by their level in this plan, not by
+the relationship's name. Every other new link out of a claim, a step's link to an
+operation and an extraction's cross-reference included, says something about that
+claim. Its caller is a live writer of the group that owns the claim, or acts by
+the audited `claims:admin` arm (523). An ingest asks that arm for the link
+itself, by the workflow gate's own checks (the token's `claims:admin` under the
+admin-scope switch, and its client record's live grant), whichever arm admitted
+the caller over the workflow; writing for the group that owns the generation
+does not stand in for it, and a link it opens is audited as `admin`. With the
+switch armed no write transaction is elevated, so the arm is closed there as it
+is for every admin write. The same is asked for an ordering link the other way
+round from one in force between two claims that a live generation of that group
+executes. Anyone else is refused `LNK01` with nothing written, a whole new
+generation included. A generation that another group owns therefore goes on
+adding, inserting and removing its own steps and phases around the ones it
+reuses. Whichever kind it is, the link belongs to the source claim's group.
 
 **An edge with a workflow end: its source end's group (413).**
 

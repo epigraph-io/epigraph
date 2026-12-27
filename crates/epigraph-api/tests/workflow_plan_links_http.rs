@@ -32,6 +32,10 @@ struct Cast {
     /// no team.
     writer: String,
     admin: String,
+    /// The same admin agent, by a token without the scope, and by one whose
+    /// client record grants nothing.
+    admin_unscoped: String,
+    admin_ungranted: String,
 }
 
 fn token(state: &AppState, client: Uuid, agent: Uuid, scopes: &[&str]) -> String {
@@ -82,7 +86,8 @@ async fn cast(pool: PgPool) -> Cast {
     )
     .await
     .expect("app-role ScopedPool");
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+        .with_admin_scope_arming_ttl(std::time::Duration::ZERO);
     state
         .load_entity_type_cache()
         .await
@@ -111,6 +116,8 @@ async fn cast(pool: PgPool) -> Cast {
         router: epigraph_api::routes::create_router(state.clone()),
         writer: token(&state, Uuid::new_v4(), writer, &write),
         admin: token(&state, client, z, &admin),
+        admin_unscoped: token(&state, client, z, &write),
+        admin_ungranted: token(&state, Uuid::new_v4(), z, &admin),
         pool,
         team,
         outsider,
@@ -276,6 +283,41 @@ async fn a_link_the_rule_refuses_is_a_403_with_its_code(pool: PgPool) {
     }
 }
 
+/// The MCP twin's `a_team_writer_states_nothing_out_of_a_step_another_group_owns`:
+/// a 403 with `LNK01`, nothing written, no group named; the step is still built
+/// on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_statement_out_of_another_groups_step_is_a_403(pool: PgPool) {
+    let c = cast(pool).await;
+    c.stepped(&c.admin, "X", None).await;
+    let linked = |steps: &[&str], source: usize, target: usize| {
+        let mut plan = extraction(steps, 1);
+        plan["relationships"] = json!([{
+            "source_path": format!("phases/0/steps/{source}"),
+            "target_path": format!("phases/0/steps/{target}"),
+            "relationship": "supports",
+        }]);
+        plan
+    };
+    let uri = "/api/v1/workflows/ingest";
+    let before = c.rows().await;
+    let (status, body) = c
+        .post(uri, &c.writer, &linked(&["First", "Second", "X"], 2, 0))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("LNK01"), "{body}");
+    assert!(!body.contains(&c.team.to_string()), "{body}");
+    assert_eq!(c.rows().await, before, "nothing written");
+    let (status, body) = c
+        .post(
+            uri,
+            &c.writer,
+            &linked(&["First", "Second", "X", "Y"], 0, 2),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "a step after X: {body}");
+}
+
 /// The MCP twin's `a_new_generation_repeats_a_stored_cross_reference`: the
 /// repeat is a 200, a new link in that relationship a 400 whose text names it
 /// and the accepted ones, nothing written.
@@ -373,4 +415,58 @@ async fn a_new_generation_states_alternatives_and_successions(pool: PgPool) {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.contains("shifted_to"), "{body}");
     assert_eq!(c.rows().await, before, "nothing written");
+}
+
+/// Over a generation its own group owns, the admin states a link out of the
+/// team's reused step by the audited admin arm, asked for the link itself (523).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admins_own_generation_links_out_of_a_reused_step_by_the_admin_arm_alone(pool: PgPool) {
+    let c = cast(pool).await;
+    let uri = "/api/v1/workflows/ingest";
+    let (status, body) = c
+        .post(uri, &c.admin, &extraction(&["First", "Second"], 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "PREMISE: its generation: {body}");
+    let mut plan = extraction(&["First", "Second", "Third"], 2);
+    plan["relationships"] = json!([{
+        "source_path": "phases/0/steps/0",
+        "target_path": "phases/0/steps/1",
+        "relationship": "supports",
+    }]);
+    let acts = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT details->>'arm' FROM security_events \
+              WHERE event_type = 'workflows.plan_claim_link_write' \
+                AND details->>'relationship' = 'supports'",
+        )
+        .fetch_all(&c.pool)
+        .await
+        .expect("audit rows")
+    };
+    let arm = |on: bool| {
+        sqlx::query("SELECT * FROM public.epigraph_set_admin_scope_enforcement($1, 'w260')")
+            .bind(on)
+            .execute(&c.pool)
+    };
+    let before = c.rows().await;
+    for (who, token, armed) in [
+        ("no scope", &c.admin_unscoped, false),
+        ("no grant", &c.admin_ungranted, false),
+        ("not elevated", &c.admin, true),
+    ] {
+        arm(armed).await.expect("set the switch");
+        let (status, body) = c.post(uri, token, &plan).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {body}");
+        assert!(body.contains("LNK01"), "{who}: {body}");
+        assert_eq!(c.rows().await, before, "{who}: nothing written");
+        assert!(acts().await.is_empty(), "{who}");
+    }
+    arm(false).await.expect("set the switch");
+    let (status, body) = c.post(uri, &c.admin, &plan).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the admin arm, for the link: {body}"
+    );
+    assert_eq!(acts().await, ["admin"], "one audited act");
 }

@@ -197,7 +197,9 @@ pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
 
 /// `LNK01: ` as `42501` (migration 482): a session inserted a link between two
 /// public claims whose SOURCE claim belongs to a group it does not write (the
-/// link would be that group's). Raised by a trigger any edge INSERT can reach,
+/// link would be that group's), or a workflow edit asked for one that is not
+/// the plan's own order or nesting (migration 523's body of the plan link
+/// definer). Raised by a trigger any edge INSERT can reach,
 /// so it is answered for every caller as an authority refusal
 /// ([`Answer::Guard`]); [`DbError::is_source_claim_link_refusal`] names it for
 /// a batch writer that leaves out the one link and goes on.

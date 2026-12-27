@@ -620,8 +620,9 @@ pub async fn execute_workflow_ingest_plan(
 /// go through migration 414's definer, in one call, with the any-state dedup,
 /// which re-checks the caller's live workflow authority and stamps the plan's
 /// group (operator ruling 2026-12-06, option 1). `admin` is the audited
-/// `claims:admin` act when the entry point admitted the caller over the row
-/// through its admin arm (`None` otherwise); the definer re-checks it. A
+/// `claims:admin` act when the caller passes the entry point's admin arm
+/// (`None` otherwise); the definer re-checks it, and only for a row no writer
+/// arm admits. A
 /// refusal there is [`IngestExecutorError::PlanMemberRefused`]. No other edge
 /// goes through it: a `variant_of` from such a row stays an ordinary INSERT.
 ///
@@ -1677,7 +1678,8 @@ async fn execute_plan(
     let mut inserted_edges: Vec<InsertedPlanEdge> = Vec::new();
     // A plan claim reused from another group (an earlier generation's step, say)
     // is a link source this session does not write for: its links go through
-    // migration 482's definer, on the caller's workflow authority.
+    // migration 482's definer: the plan's order and nesting on the caller's
+    // workflow authority, any other link on the source's group's (523).
     let link_sources: Vec<Uuid> = plan.claims.iter().map(|c| c.id).collect();
     let foreign_sources =
         EdgeRepository::link_sources_not_written(&mut *conn, &link_sources).await?;
