@@ -10,9 +10,9 @@ mod viewer_fixture;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AgentProfileRepository, AlternativeSetRepository, ClaimRepository, EdgeRepository,
-    EvidenceRepository, ExperimentRepository, FactorRepository, GqlColumn, GqlCondition,
-    GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphViewRepository,
+    AgentProfileRepository, AlternativeSetRepository, AnalysisRepository, ClaimRepository,
+    EdgeRepository, EvidenceRepository, ExperimentRepository, FactorRepository, GqlColumn,
+    GqlCondition, GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphViewRepository,
     HypothesisRepository, MatchCandidateRepo,
 };
 use sqlx::PgPool;
@@ -1137,4 +1137,40 @@ async fn attributed_claims_skip_a_retired_link(pool: PgPool) {
         .await
         .expect("count_claims_attributed_to");
     assert_eq!(count, 2);
+}
+
+/// The claims an analysis reports as its conclusions.
+#[sqlx::test(migrations = "../../migrations")]
+async fn analysis_conclusions_skip_a_retired_link(pool: PgPool) {
+    let agent = agent(&pool).await;
+    // An analysis is its author's group's, and so are its edges.
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    let analysis: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses (analysis_type, method_description, inference_path, agent_id) \
+         VALUES ('automated', 'fixture', 'fixture', $1) RETURNING id",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("seed analysis");
+    let mut want = BTreeSet::new();
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let claim = seed_public_claim(&pool, agent, name).await;
+        typed_edge(
+            &pool,
+            (analysis, "analysis"),
+            (claim, "claim"),
+            "concludes",
+            offset,
+        )
+        .await;
+        if offset != RETIRED {
+            want.insert(claim);
+        }
+    }
+    let rows = AnalysisRepository::get_claims_for_analysis(&pool, &viewer, analysis)
+        .await
+        .expect("get_claims_for_analysis");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(got, want);
 }
