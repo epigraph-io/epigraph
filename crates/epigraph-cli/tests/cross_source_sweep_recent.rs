@@ -297,6 +297,32 @@ async fn recent_drain_finds_a_fresh_contradiction_then_stamps_it(pool: PgPool) {
     assert!(again.is_empty(), "the next pass has nothing due: {again:?}");
 }
 
+/// The three places that state which claims the sweep takes each leave out a
+/// claim that waits for review or was rejected: the default selection, the
+/// `--recent` selection, and the never-scanned count of `system_stats`. Each is
+/// compared with the one committed claim, not with the others, so a rule they
+/// share cannot lose the filter unseen.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_sweep_selection_or_count_takes_an_uncommitted_claim(pool: PgPool) {
+    let a = insert_agent(&pool).await;
+    let committed = insert_claim(&pool, Claim::fresh(a)).await;
+    uncommitted_claims(&pool, a).await;
+
+    let due = select_due_seeds(&pool, 200).await.expect("select due");
+    assert_eq!(due, vec![committed], "the default selection");
+    let recent = select_recent_seeds(&pool, DAY, 200, &served_config().eligibility)
+        .await
+        .expect("select recent");
+    assert_eq!(recent, vec![committed], "the --recent selection");
+    let viewer = viewer_fixture::public_viewer(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let status =
+        epigraph_db::CorpusStatsRepository::cross_source_sweep_status_conn(&mut conn, &viewer)
+            .await
+            .expect("sweep status");
+    assert_eq!(status.never_scanned, 1, "the never-scanned count");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn recent_selection_skips_status_scanned_superseded_and_old_claims(pool: PgPool) {
     let a = insert_agent(&pool).await;
