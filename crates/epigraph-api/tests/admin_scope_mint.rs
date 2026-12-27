@@ -103,6 +103,7 @@ async fn app_role_pool(pool: &PgPool) -> PgPool {
 /// disarm mid-run.
 async fn state(pool: &PgPool) -> AppState {
     AppState::with_db(app_role_pool(pool).await, config())
+        .with_dev_jwt_fallback()
         .with_admin_scope_arming_ttl(std::time::Duration::ZERO)
 }
 
@@ -929,6 +930,7 @@ async fn approval_refuses_admin_scopes_and_otherwise_answers_moved(pool: PgPool)
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_approve_route_approves_nothing_even_on_a_privileged_dsn(pool: PgPool) {
     let st = AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
         .with_admin_scope_arming_ttl(std::time::Duration::ZERO);
     let jwt = st.jwt_config.clone();
     let app = create_router(st);

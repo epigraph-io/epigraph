@@ -87,7 +87,7 @@ async fn app_state(pool: &PgPool, max: u32) -> AppState {
         warm.push(app_pool.acquire().await.expect("warm connection"));
     }
     drop(warm);
-    AppState::with_db(app_pool, config())
+    AppState::with_db(app_pool, config()).with_dev_jwt_fallback()
 }
 
 async fn post_token(app: axum::Router, body: Value) -> (StatusCode, Value) {

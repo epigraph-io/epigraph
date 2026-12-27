@@ -59,7 +59,9 @@ fn config() -> ApiConfig {
 }
 
 fn state(pool: &PgPool, run_tokens: RunTokens) -> AppState {
-    AppState::with_db(pool.clone(), config()).with_run_tokens(run_tokens)
+    AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
+        .with_run_tokens(run_tokens)
 }
 
 /// An `agent`-type access token for `principal`, `sub` = `client`, carrying
@@ -194,7 +196,11 @@ async fn a_dead_delegation_is_refused_at_a_route_that_resolves_no_viewer(pool: P
     );
     assert_refused(
         "switch off",
-        submit_viewerless(&AppState::with_db(pool.clone(), config()), &access).await,
+        submit_viewerless(
+            &AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback(),
+            &access,
+        )
+        .await,
     );
     delegation::retire_link(&pool, d.principal).await;
     assert_refused(
@@ -257,7 +263,11 @@ async fn a_dlg_token_is_refused_when_the_switch_is_off(pool: PgPool) {
     assert_admitted("CALIBRATION: switch on", read(&on, &access).await);
     assert_refused(
         "switch off",
-        read(&AppState::with_db(pool.clone(), config()), &access).await,
+        read(
+            &AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback(),
+            &access,
+        )
+        .await,
     );
 }
 
@@ -828,7 +838,9 @@ async fn app_role_state(pool: &PgPool, run_tokens: RunTokens) -> AppState {
     .await
     .expect("app-role ScopedPool");
     let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default()).with_run_tokens(run_tokens);
+    let mut state = AppState::with_db(raw, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_run_tokens(run_tokens);
     state.scoped = Some(scoped);
     state
         .load_entity_type_cache()
@@ -1077,8 +1089,11 @@ async fn introspection_reports_a_delegated_token_inactive_once_its_delegation_en
     );
 
     // The switch off: the API refuses every delegated token, so does introspection.
-    let (status, active, body) =
-        introspect(&AppState::with_db(pool.clone(), config()), &access).await;
+    let (status, active, body) = introspect(
+        &AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback(),
+        &access,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(active, Some(false), "switch off: {body}");
     assert!(

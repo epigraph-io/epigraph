@@ -223,7 +223,7 @@ fn create_test_app() -> axum::Router {
         public_base_url: "http://localhost:8080".to_string(),
         ..ApiConfig::default()
     };
-    let state = AppState::new(config);
+    let state = AppState::new(config).with_dev_jwt_fallback();
     create_router(state)
 }
 
@@ -238,7 +238,7 @@ fn create_test_app_no_sig() -> axum::Router {
         public_base_url: "http://localhost:8080".to_string(),
         ..ApiConfig::default()
     };
-    let state = AppState::new(config);
+    let state = AppState::new(config).with_dev_jwt_fallback();
     create_router(state)
 }
 

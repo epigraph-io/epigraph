@@ -285,6 +285,7 @@ async fn registration_without_a_key_is_refused_503_and_stores_nothing() {
     // The server's shape with no key configured: no `WebhookSecretKey` layer.
     let app = epigraph_api::routes::create_router(
         epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_webhook_egress(epigraph_api::test_webhook_egress()),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

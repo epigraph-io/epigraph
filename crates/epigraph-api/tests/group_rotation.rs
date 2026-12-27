@@ -51,10 +51,13 @@ mod viewer_fixture;
 // =============================================================================
 
 async fn app(pool: &PgPool) -> axum::Router {
-    create_router(AppState::with_scoped_pool(
-        viewer_fixture::scoped_pool(pool).await,
-        ApiConfig::default(),
-    ))
+    create_router(
+        AppState::with_scoped_pool(
+            viewer_fixture::scoped_pool(pool).await,
+            ApiConfig::default(),
+        )
+        .with_dev_jwt_fallback(),
+    )
 }
 
 async fn seed_agent(pool: &PgPool, name: &str) -> Uuid {

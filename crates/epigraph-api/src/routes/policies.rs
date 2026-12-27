@@ -267,7 +267,7 @@ mod tests {
 
     /// Build a minimal AppState backed by the given pool.
     fn test_state(pool: PgPool) -> AppState {
-        AppState::with_db(pool, ApiConfig::default())
+        AppState::with_db(pool, ApiConfig::default()).with_dev_jwt_fallback()
     }
 
     /// Build a router exposing the policy routes under test.

@@ -534,6 +534,7 @@ async fn analyze_refuses_a_request_with_no_auth_context(pool: PgPool) {
             viewer_fixture::scoped_pool(&pool).await,
             ApiConfig::default(),
         )
+        .with_dev_jwt_fallback()
     };
 
     // Non-vacuity: with the owner's AuthContext the same call is served and

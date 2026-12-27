@@ -743,7 +743,8 @@ async fn delete_webhook_refuses_when_no_auth_context_reaches_the_handler() {
         .connect_lazy("postgres://nobody:nobody@127.0.0.1:1/nobody")
         .expect("lazy pool");
     let state =
-        epigraph_api::state::AppState::with_db(pool, epigraph_api::state::ApiConfig::default());
+        epigraph_api::state::AppState::with_db(pool, epigraph_api::state::ApiConfig::default())
+            .with_dev_jwt_fallback();
 
     let victim = unreachable_sub(Some(Uuid::new_v4()));
     let victim_id = victim.id;

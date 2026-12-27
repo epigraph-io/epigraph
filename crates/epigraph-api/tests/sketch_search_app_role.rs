@@ -63,7 +63,8 @@ async fn app_declared(
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("epigraph_app ScopedPool");
-    let mut state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let mut state =
+        AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback();
     let (user, privileged): (String, bool) = sqlx::query_as(
         "SELECT current_user::text, rolsuper OR rolbypassrls \
            FROM pg_roles WHERE rolname = current_user",

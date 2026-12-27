@@ -1136,7 +1136,7 @@ mod viewer_extractor_tests {
             .max_connections(1)
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .expect("lazy pool construction does not connect");
-        AppState::with_db(pool, crate::state::ApiConfig::default())
+        AppState::with_db(pool, crate::state::ApiConfig::default()).with_dev_jwt_fallback()
     }
 
     #[tokio::test]

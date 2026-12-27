@@ -76,7 +76,9 @@ async fn spawn_app_with(
             .await
             .expect("app-role ScopedPool");
     let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default()).with_run_tokens(run_tokens);
+    let mut state = AppState::with_db(raw, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_run_tokens(run_tokens);
     state.scoped = Some(scoped);
     let jwt = Arc::clone(&state.jwt_config);
     state

@@ -170,10 +170,10 @@ async fn legacy_chain(pool: &PgPool, client: Uuid) -> String {
 
 /// `POST /oauth/token` with `body`: `(status, body)`.
 async fn token(pool: &PgPool, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
-    let app = epigraph_api::create_router(epigraph_api::AppState::with_db(
-        pool.clone(),
-        epigraph_api::ApiConfig::default(),
-    ));
+    let app = epigraph_api::create_router(
+        epigraph_api::AppState::with_db(pool.clone(), epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback(),
+    );
     let resp = app
         .oneshot(
             Request::builder()

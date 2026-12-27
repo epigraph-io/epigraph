@@ -6703,7 +6703,7 @@ mod tests {
         let scoped = epigraph_db::ScopedPool::connect(&url, epigraph_db::SessionGucMode::Session)
             .await
             .expect("connect a scoped pool");
-        AppState::with_scoped_pool(scoped, ApiConfig::default())
+        AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback()
     }
 
     #[sqlx::test(migrations = "../../migrations")]

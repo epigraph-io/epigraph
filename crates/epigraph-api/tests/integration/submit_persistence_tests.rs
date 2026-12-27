@@ -257,7 +257,7 @@ fn create_test_router(pool: PgPool) -> Router {
         public_base_url: "http://localhost:8080".to_string(),
         ..ApiConfig::default()
     };
-    let state = AppState::with_db(pool, config);
+    let state = AppState::with_db(pool, config).with_dev_jwt_fallback();
     create_router(state)
 }
 

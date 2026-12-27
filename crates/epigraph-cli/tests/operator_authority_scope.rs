@@ -516,7 +516,9 @@ async fn api(pool: &PgPool) -> AppState {
         allow_all_identities: true,
         ..ApiConfig::default()
     };
-    let mut state = AppState::with_db(raw, config).with_providers(Arc::new(providers));
+    let mut state = AppState::with_db(raw, config)
+        .with_dev_jwt_fallback()
+        .with_providers(Arc::new(providers));
     state.scoped = Some(scoped);
     state
 }

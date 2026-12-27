@@ -73,7 +73,7 @@ async fn app_router(pool: &PgPool) -> axum::Router {
         .connect(&url_for(pool).await)
         .await
         .expect("application-role pool");
-    create_router(AppState::with_db(app_pool, config()))
+    create_router(AppState::with_db(app_pool, config()).with_dev_jwt_fallback())
 }
 
 /// An active human client plus one authorization code for it.

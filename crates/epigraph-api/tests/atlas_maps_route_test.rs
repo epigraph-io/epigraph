@@ -84,7 +84,7 @@ async fn router_in(pool: &PgPool, mode: SessionGucMode) -> Router {
         role, "epigraph_app",
         "the kernel must read as the application role"
     );
-    create_router(AppState::with_scoped_pool(scoped, ApiConfig::default()))
+    create_router(AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback())
 }
 
 fn token(agent: Uuid) -> String {

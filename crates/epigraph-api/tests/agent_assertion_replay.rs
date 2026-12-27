@@ -222,7 +222,7 @@ fn refresh_token_of(body: &Value) -> String {
 async fn a_replayed_client_credentials_assertion_is_refused(pool: PgPool) {
     let key = SigningKey::from_bytes(&rand::random());
     let client_id = active_agent_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     let nonce = Uuid::new_v4().into_bytes();
     let captured = assertion_with(&key, nonce);
@@ -278,7 +278,7 @@ async fn a_replayed_client_credentials_assertion_is_refused(pool: PgPool) {
 async fn a_replayed_assertion_is_refused_on_the_refresh_grant(pool: PgPool) {
     let key = SigningKey::from_bytes(&rand::random());
     let client_id = active_agent_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     let minted_with = fresh_assertion(&key);
     let (status, body) = post_token(&app, credentials_grant(&client_id, &minted_with)).await;
@@ -347,7 +347,7 @@ async fn an_assertion_spent_on_one_spelling_of_a_key_is_refused_on_another(pool:
     .execute(&pool)
     .await
     .expect("the uppercase spelling of the same key as a second active client");
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     // Calibration: the uppercase row authenticates on its own.
     let (status, body) = post_token(&app, credentials_grant(&upper, &fresh_assertion(&key))).await;
@@ -386,7 +386,7 @@ async fn a_seed_derived_agent_key_cannot_authenticate(pool: PgPool) {
     let seed = blake3::hash(b"10.0000/example.0001:Ada Example");
     let key = SigningKey::from_bytes(seed.as_bytes());
     let client_id = active_agent_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     let (status, body) =
         post_token(&app, credentials_grant(&client_id, &fresh_assertion(&key))).await;
@@ -438,7 +438,7 @@ async fn a_derived_agent_key_cannot_authenticate(pool: PgPool) {
     let seed = blake3::hash(b"llm-agent:example-model:0000");
     let key = SigningKey::from_bytes(seed.as_bytes());
     let client_id = active_agent_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     let (status, body) =
         post_token(&app, credentials_grant(&client_id, &fresh_assertion(&key))).await;
@@ -485,7 +485,7 @@ async fn an_agent_client_whose_key_no_agent_holds_still_authenticates(pool: PgPo
         .execute(&pool)
         .await
         .expect("drop agent row");
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     let (status, body) =
         post_token(&app, credentials_grant(&client_id, &fresh_assertion(&key))).await;
@@ -504,7 +504,7 @@ async fn an_agent_client_whose_key_no_agent_holds_still_authenticates(pool: PgPo
 async fn a_v2_assertion_mints_once_and_its_replay_is_refused(pool: PgPool) {
     let key = SigningKey::from_bytes(&rand::random());
     let client_id = active_agent_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     let captured = v2_assertion_for(&key, ISSUER);
     let (status, body) = post_token(&app, credentials_grant(&client_id, &captured)).await;
@@ -553,7 +553,7 @@ async fn a_v2_assertion_mints_once_and_its_replay_is_refused(pool: PgPool) {
 async fn a_v2_assertion_for_another_issuer_is_refused(pool: PgPool) {
     let key = SigningKey::from_bytes(&rand::random());
     let client_id = active_agent_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     for other in [
         "https://other.example",
@@ -594,7 +594,7 @@ async fn a_v2_assertion_for_another_issuer_is_refused(pool: PgPool) {
 async fn a_v1_assertion_is_accepted_and_counted_by_default(pool: PgPool) {
     let key = SigningKey::from_bytes(&rand::random());
     let client_id = active_agent_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
     assert_eq!(v1_accepted_rows(&pool, &client_id).await, 0);
 
     let captured = fresh_assertion(&key);
@@ -635,6 +635,7 @@ async fn a_v1_assertion_is_refused_under_refuse(pool: PgPool) {
     let client_id = active_agent_client(&pool, &key).await;
     let app = create_router(
         AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
             .with_assertion_v1(epigraph_api::oauth::assertion::AssertionV1Policy::Refuse),
     );
 
@@ -722,7 +723,9 @@ async fn app_role_pool(pool: &PgPool) -> PgPool {
 async fn the_v1_count_row_is_written_as_the_application_role(pool: PgPool) {
     let key = SigningKey::from_bytes(&rand::random());
     let client_id = active_agent_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(app_role_pool(&pool).await, config()));
+    let app = create_router(
+        AppState::with_db(app_role_pool(&pool).await, config()).with_dev_jwt_fallback(),
+    );
 
     let (status, body) =
         post_token(&app, credentials_grant(&client_id, &fresh_assertion(&key))).await;

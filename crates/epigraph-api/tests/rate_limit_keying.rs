@@ -54,7 +54,11 @@ fn anonymous_router(limiter: AgentRateLimiter) -> Router {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://ratelimit:unused@127.0.0.1:1/unused")
         .expect("lazy pool");
-    create_router(AppState::with_db(pool, ApiConfig::default()).with_rate_limiter(limiter))
+    create_router(
+        AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
+            .with_rate_limiter(limiter),
+    )
 }
 
 /// One anonymous discovery request, as `axum::serve` with
@@ -180,7 +184,9 @@ async fn a_refused_flood_records_one_event_per_client_per_window() {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://ratelimit:unused@127.0.0.1:1/unused")
         .expect("lazy pool");
-    let state = AppState::with_db(pool, ApiConfig::default()).with_rate_limiter(limiter());
+    let state = AppState::with_db(pool, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_rate_limiter(limiter());
     let router = create_router(state.clone());
     let mut refused = 0;
     for _ in 0..(LIMIT + 20) {
@@ -214,7 +220,9 @@ fn db_router(limiter: AgentRateLimiter) -> (Router, AppState) {
         .acquire_timeout(std::time::Duration::from_secs(10))
         .connect_lazy(&url)
         .expect("lazy pool");
-    let state = AppState::with_db(pool, ApiConfig::default()).with_rate_limiter(limiter);
+    let state = AppState::with_db(pool, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_rate_limiter(limiter);
     (create_router(state.clone()), state)
 }
 
@@ -334,7 +342,9 @@ async fn the_address_limiter_counts_401s_and_unknown_paths_before_authentication
         .connect_lazy("postgres://ratelimit:unused@127.0.0.1:1/unused")
         .expect("lazy pool");
     let router = create_router(
-        AppState::with_db(pool, ApiConfig::default()).with_address_rate_limiter(limiter()),
+        AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
+            .with_address_rate_limiter(limiter()),
     );
 
     // A junk bearer on a protected route: refused 401 by the bearer layer.
@@ -404,6 +414,7 @@ async fn the_address_limiter_keeps_the_principal_limiters_headers() {
     });
     let router = create_router(
         AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_rate_limiter(principal)
             .with_address_rate_limiter(limiter()),
     );
@@ -443,7 +454,9 @@ fn address_only_router(limiter: AgentRateLimiter) -> (Router, AppState) {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://ratelimit:unused@127.0.0.1:1/unused")
         .expect("lazy pool");
-    let state = AppState::with_db(pool, ApiConfig::default()).with_address_rate_limiter(limiter);
+    let state = AppState::with_db(pool, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_address_rate_limiter(limiter);
     (create_router(state.clone()), state)
 }
 

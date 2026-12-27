@@ -27,7 +27,7 @@ async fn create_test_router(pool: PgPool) -> Router {
     )
     .await
     .expect("ScopedPool over the test database");
-    let mut state = AppState::with_db(pool, config);
+    let mut state = AppState::with_db(pool, config).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     create_router(state)
 }
@@ -340,7 +340,9 @@ async fn decide_state(pool: PgPool, admin: bool) -> AppState {
     } else {
         scoped
     };
-    AppState::with_scoped_pool(scoped, ApiConfig::default()).with_admin_cascade(admin)
+    AppState::with_scoped_pool(scoped, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_admin_cascade(admin)
 }
 
 async fn post_decide(
@@ -998,7 +1000,9 @@ async fn app_role_state(pool: &PgPool, admin: bool) -> AppState {
     } else {
         scoped
     };
-    AppState::with_scoped_pool(scoped, ApiConfig::default()).with_admin_cascade(admin)
+    AppState::with_scoped_pool(scoped, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_admin_cascade(admin)
 }
 
 /// A public claim owned by `group`, authored by `agent`.

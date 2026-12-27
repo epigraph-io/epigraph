@@ -108,6 +108,7 @@ async fn spawn_with(pool: &PgPool, max_connections: u32) -> Server {
     let scoped = recording_pool(pool, max_connections).await;
     let state =
         epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_passkeys(Some(Arc::new(software())));
     let jwt = state.jwt_config.clone();
     let app = epigraph_api::create_router(state);
@@ -1072,7 +1073,8 @@ async fn an_elevated_request_attempts_no_write_call_event(pool: PgPool) {
     assert!(elevated.is_elevated(), "CALIBRATION: elevated");
     let plain = elevated.detach_scoped().expect("the scoped copy");
     let state =
-        epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default());
+        epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback();
     let caller = epigraph_auth::AuthContext {
         client_id: p.client,
         agent_id: Some(p.person),

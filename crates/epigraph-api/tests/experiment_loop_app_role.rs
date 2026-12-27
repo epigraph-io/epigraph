@@ -98,6 +98,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
     let service: std::sync::Arc<dyn EmbeddingService> =
         std::sync::Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
     let mut state = AppState::with_db(raw, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_embedding_service(service)
         .with_embedding_provider(EmbeddingProviderKind::OpenAi);
     state.scoped = Some(scoped);

@@ -27,7 +27,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
             .await
             .expect("app-role ScopedPool");
     let raw = downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
 }
@@ -315,7 +315,7 @@ async fn an_unarmed_server_does_not_admit_an_unregistered_author(pool: PgPool) {
 async fn a_server_without_row_security_admits_an_unlinked_author(pool: PgPool) {
     let caller = agent(&pool, "caller").await;
     let loose = agent(&pool, "loose").await;
-    let state = AppState::with_db(pool.clone(), ApiConfig::default());
+    let state = AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     for query in [
         format!("agent_id={loose}"),
         format!("public_key={}", "c7".repeat(32)),
