@@ -29,8 +29,9 @@ pub enum RevokeOutcome {
     Revoked,
     /// The agent held no live membership in this group (404).
     NotAMember,
-    /// The agent is the group's only live admin; revoking would leave the group
-    /// permanently unadministrable (409).
+    /// The agent holds an admin row and no OTHER live admin exists; revoking
+    /// would leave the group permanently unadministrable (409). An unrevoked
+    /// admin row that has lapsed is not a live admin.
     LastAdmin,
 }
 
@@ -305,6 +306,24 @@ impl GroupMembershipRepository {
     /// The follow-up read runs in the same transaction and only discriminates
     /// *why* zero rows changed.
     ///
+    /// # LIVE is migration 273's roster, not `revoked_at IS NULL` alone
+    ///
+    /// An admin row can LAPSE without being revoked (migrations 164 and 235),
+    /// and its holder administers nothing: `require_group_admin` refuses it. So
+    /// the guard's `EXISTS` reads `epigraph_group_live_roster`, and a lapsed
+    /// admin row beside the target does not permit the removal. Only the
+    /// `EXISTS` does: the opening lock still takes every unrevoked row, lapsed
+    /// ones included (the lock-order section says why it must). An admin row is
+    /// kept, lapsed or not, while no other live admin exists; migration 235's
+    /// team-group verb decides the same way (GRP02). That function answers only
+    /// a session that reads the group's roster (one stamped with the group, a
+    /// maintenance session or a superuser); any other would be told
+    /// `LastAdmin`, but the re-key mark below refuses such a session first.
+    ///
+    /// Membership rows are locked, the registrations and allowances a lapse
+    /// depends on are not: an admin that lapses after the guard has read the
+    /// roster is counted as live.
+    ///
     /// # PR-20: the removal MARKS the rotation obligation
     ///
     /// On the `Revoked` arm only, and in the same transaction, this now records
@@ -544,11 +563,9 @@ impl GroupMembershipRepository {
               AND (
                     role <> 'admin'
                  OR EXISTS (
-                        SELECT 1 FROM group_memberships m2
-                        WHERE m2.group_id = $1
-                          AND m2.agent_id <> $2
-                          AND m2.role = 'admin'
-                          AND m2.revoked_at IS NULL
+                        SELECT 1 FROM public.epigraph_group_live_roster($1) r
+                        WHERE r.agent_id <> $2
+                          AND r.role = 'admin'
                     )
               )
             "#,

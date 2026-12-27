@@ -1665,10 +1665,11 @@ database functions these commands call:
   there at once (member lists through migration 273's
   `epigraph_group_live_roster`, answered only to a session whose stamp holds
   the group; the profile detail check through the disclosure core, migration
-  343); a few readers still count the raw row until it is revoked: the
-  REST last-admin guard, the database-side admin checks, and the admin counts
-  of instance administration and privatization approval. The roster itself
-  stays closed to the REST routes;
+  343), and the last-admin guard of the REST removal and of
+  `--revoke-foreign-writes` counts live admins only; a few readers still count
+  the raw row until it is revoked: the database-side admin checks, and the
+  admin counts of instance administration and privatization approval. The
+  roster itself stays closed to the REST routes;
 * the last-admin rule counts only admins that are still registered humans;
 * each audit row also carries `actor`: the CLI's tool, command, version and
   process identity (real and login uid), since `session_user` is a shared

@@ -502,7 +502,8 @@ pub async fn add_member(
 ///
 /// # Authorization
 /// `groups:admin` scope AND a live `role='admin'` membership in this group.
-/// Refuses (409) to remove the group's LAST live admin — that would leave the
+/// Refuses (409) to remove an admin when no OTHER live admin remains (an
+/// unrevoked admin row that has lapsed is not one) — that would leave the
 /// group permanently unadministrable, since `require_group_admin_conn` is the only
 /// way in and there is no break-glass path.
 ///
