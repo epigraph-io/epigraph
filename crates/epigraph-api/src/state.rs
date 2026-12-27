@@ -3344,6 +3344,22 @@ impl AppState {
         self
     }
 
+    /// Sign and accept tokens with the published development secret
+    /// ([`epigraph_auth::DEV_JWT_SECRET`]) when this state holds no key of its
+    /// own; a state that holds one keeps it. For tests and local tools only:
+    /// anyone can mint a token such a state admits. In this crate only the
+    /// `build_app_for_tests*` fixtures call it
+    /// (`tests/no_library_env_reads.rs` checks that).
+    #[must_use]
+    pub fn with_dev_jwt_fallback(self) -> Self {
+        if !self.jwt_config.holds_no_key() {
+            return self;
+        }
+        self.with_jwt_config(Arc::new(crate::oauth::JwtConfig::from_secret(
+            epigraph_auth::DEV_JWT_SECRET,
+        )))
+    }
+
     /// Install the search key cursors' MAC key the boot gates derived
     /// (`crate::boot::EnvPosture::search_cursor_key`); see
     /// [`Self::search_cursor_key`].
