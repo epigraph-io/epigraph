@@ -3,14 +3,11 @@
 //! (operator binaries), are peers over a shared service layer
 //! (`epigraph-service`) and must not grow new dependencies on each other.
 //!
-//! Today they are not peers yet. The API's `db` feature pulls in the MCP
-//! crate, and the CLI's tests depend on the MCP crate and on the API. (Its
-//! binaries stopped depending on the MCP crate with ac09c8d7. The API's
-//! `genai` feature pulled in the CLI crate for the LLM client factory until 365f85a4 moved that factory to `epigraph_service::llm`.) The 93e01896 wave moves the shared
-//! operations into `epigraph-service` one module at a time; each step lowers
-//! the lists below, and its last step (2c0d2ea9) takes them to zero apart from
-//! a named test-only exception. Until then this test holds the line: it fails
-//! on anything the lists do not already allow, so the coupling can only shrink.
+//! No binary of one front end links another (2c0d2ea9 removed the last such
+//! edge, the API's on the MCP crate). What the lists below still allow is the
+//! test-only exception of `docs/architecture/crate-layering.md`, section 3:
+//! the API's and the CLI's tests build another front end beside their own.
+//! This test fails on anything the lists do not already allow.
 //!
 //! It fails when:
 //!
@@ -31,9 +28,8 @@
 //!    binaries naming `epigraph_cli::`, their own library, are not coupling.
 //!    `epigraph-service/src` has a ceiling of zero for all three. Comments and
 //!    `#[cfg(test)]` modules COUNT. A doc comment that points at another front
-//!    end's item is coupling the wave must remove too (2c0d2ea9 deletes the
-//!    comment-only references), and a plain substring count cannot be fooled
-//!    by an `#[cfg]` it fails to parse. Files under `tests/` are not counted,
+//!    end's item is coupling too: name the file and item instead. And a plain
+//!    substring count cannot be fooled by an `#[cfg]` it fails to parse. Files under `tests/` are not counted,
 //!    because test-only composition is the documented exception. A file with
 //!    no entry has a ceiling of zero.
 //!
@@ -102,13 +98,12 @@ struct Edge {
     optional: bool,
 }
 
-/// The edges among the front ends as they are today (backlog e08daaec). Each
-/// is removed by a step of the 93e01896 wave; none may be added.
+/// The edges among the front ends (backlog e08daaec): dev-dependencies only,
+/// the test-only exception. None may be added.
 const ALLOWED_EDGES: &[(&str, &str, &str, bool)] = &[
-    // The `db` feature (`dep:epigraph-mcp`): the tool catalog route
-    // (`routes/mcp_tools.rs`'s tool list). The MCP twins no longer need it
-    // (backlog 22c9321e, 36c354e5). Removed by 2c0d2ea9.
-    ("epigraph-api", "epigraph-mcp", "dependencies", true),
+    // The API's tests build an MCP server beside the router: test-only
+    // composition. Its server links no MCP crate (backlog 2c0d2ea9).
+    ("epigraph-api", "epigraph-mcp", "dev-dependencies", false),
     // The CLI's tests drive real MCP tools beside its commands: test-only
     // composition. Its binaries link no MCP crate (backlog ac09c8d7).
     ("epigraph-cli", "epigraph-mcp", "dev-dependencies", false),
@@ -139,10 +134,9 @@ const CLIENT_ONLY: &str = "epigraph-privacy";
 /// tree that added this test; lower an entry when a move removes references,
 /// and delete it at zero.
 const REFERENCE_CEILINGS: &[(&str, usize)] = &[
-    // 3 -> 1: the scope table and the listing rule moved to
-    // `epigraph_service::catalog` (backlog 7299e380); the one left is the
-    // tool list, the MCP router's.
-    ("crates/epigraph-api/src/routes/mcp_tools.rs", 1),
+    // (routes/mcp_tools.rs: 3 -> 1 -> 0, entry deleted. Backlog 7299e380 moved
+    // the scope table and the listing rule to `epigraph_service::catalog`, and
+    // 2c0d2ea9 the tool list.)
     // (routes/mcp_twins.rs: 17 -> 14 -> 0, entry deleted. Backlog 22c9321e and
     // 36c354e5 moved the MCP read twins' cores to
     // `epigraph_service::{ingest, claims_read, alternative_sets}`.)
@@ -652,8 +646,10 @@ fn an_extra_mcp_to_api_edge_fails() {
         ("epigraph-mcp", "[dev-dependencies]\nfront = { path = \"../epigraph-api\", package = \"epigraph-api\" }\n"),
         ("epigraph-mcp", "[target.'cfg(unix)'.dependencies]\nepigraph-api = { workspace = true }\n"),
         ("epigraph-mcp", "[build-dependencies]\nhttp-front = { workspace = true }\n"),
-        // An allowed edge, made unconditional.
+        // An allowed dev edge, moved into the normal dependencies.
         ("epigraph-api", "[dependencies]\nepigraph-mcp = { workspace = true }\n"),
+        // A removed edge, re-added (2c0d2ea9: the `db` feature's).
+        ("epigraph-api", "[dependencies]\nepigraph-mcp = { workspace = true, optional = true }\n"),
         // A removed edge, re-added (365f85a4 moved the LLM factory to the
         // service crate, so the API's `genai` no longer needs the CLI).
         ("epigraph-api", "[dependencies]\nepigraph-cli = { workspace = true, optional = true }\n"),
@@ -669,8 +665,8 @@ fn an_extra_mcp_to_api_edge_fails() {
     }
 
     // The allowed edges themselves pass, and a kernel dependency is no edge.
-    let allowed = "[dependencies]\nepigraph-mcp = { workspace = true, optional = true }\n\
-                   epigraph-db = { workspace = true }\n";
+    let allowed = "[dependencies]\nepigraph-db = { workspace = true }\n\
+                   [dev-dependencies]\nepigraph-mcp = { workspace = true }\n";
     assert!(edge_violations(
         &[("epigraph-api", allowed.to_string())],
         &workspace_deps,
@@ -847,8 +843,8 @@ fn a_renamed_or_aliased_front_end_fails() {
         "#,
     );
     for manifest in [
-        "[dependencies]\nmcp = { path = \"../epigraph-mcp\", package = \"epigraph-mcp\", optional = true }\n",
-        "[dependencies]\nmcp-front = { workspace = true, optional = true }\n",
+        "[dev-dependencies]\nmcp = { path = \"../epigraph-mcp\", package = \"epigraph-mcp\" }\n",
+        "[dev-dependencies]\nmcp-front = { workspace = true }\n",
     ] {
         let manifests = [("epigraph-api", manifest.to_string())];
         assert!(

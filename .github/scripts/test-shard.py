@@ -177,6 +177,8 @@ LIGHT_TARGETS = {
     "epigraph-engine": ("belief_fold_literal_ratchet", "viewer_calls_register"),
     "epigraph-ingest-executor": ("viewer_calls_register",),
     "epigraph-mcp": (
+        # A changed tool needs `catalog/mcp_tools.json` written again.
+        "checked_in_tool_list",
         "no_inline_sql_in_tools",
         "raw_pool_register",
         "tool_viewer_coverage",
