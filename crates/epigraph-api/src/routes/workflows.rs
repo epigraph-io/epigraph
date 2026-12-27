@@ -1125,7 +1125,7 @@ pub async fn list_workflows(
     })?;
 
     let workflows =
-        epigraph_db::WorkflowRepository::list(&mut *read, &viewer, min_truth, None, limit)
+        epigraph_db::WorkflowRepository::list(&mut *read, &viewer, min_truth, None, false, limit)
             .await
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to list workflows: {e}"),

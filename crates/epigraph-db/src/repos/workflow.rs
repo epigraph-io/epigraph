@@ -554,6 +554,9 @@ pub struct FlatWorkflowClaim {
     pub is_current: bool,
     /// `claims.visibility`.
     pub visibility: String,
+    /// `claims.candidate_state` (migration 417): `committed`, unless the claim
+    /// waits for review or was rejected.
+    pub candidate_state: String,
 }
 
 impl WorkflowRepository {
@@ -1546,6 +1549,10 @@ impl WorkflowRepository {
 
     /// List workflow claims filtered by truth threshold and optional category label.
     ///
+    /// `committed_only` leaves out, before the `LIMIT`, a workflow that waits for
+    /// review or was rejected (migration 417). Without it they are returned, and
+    /// the caller marks them.
+    ///
     /// Generic over the executor so `routes/workflows.rs::list_workflows` and
     /// `routes/conventions.rs::list_skills` can each run it on the stamped
     /// connection [`crate::ScopedPool::read_as`] hands their handler. The two
@@ -1559,6 +1566,7 @@ impl WorkflowRepository {
         viewer: &crate::visibility::Viewer,
         min_truth: f64,
         category: Option<&str>,
+        committed_only: bool,
         limit: i64,
     ) -> Result<Vec<WorkflowListRow>, DbError> {
         if let Some(cat) = category {
@@ -1569,15 +1577,17 @@ impl WorkflowRepository {
                    AND $1 = ANY(c.labels) \
                    AND c.truth_value >= $2 \
                    AND (c.is_current IS NULL OR c.is_current = true) \
+                   AND (NOT $4 OR c.candidate_state = 'committed') \
                    /* {VISIBILITY:c} */ \
                  ORDER BY c.truth_value DESC \
                  LIMIT $3",
-                4,
+                5,
             );
             let mut q = sqlx::query_as::<_, WorkflowListRow>(&sql)
                 .bind(cat)
                 .bind(min_truth)
-                .bind(limit);
+                .bind(limit)
+                .bind(committed_only);
             if let Some(g) = viewer.group_bind() {
                 q = q.bind(g);
             }
@@ -1589,14 +1599,16 @@ impl WorkflowRepository {
                  WHERE 'workflow' = ANY(c.labels) \
                    AND c.truth_value >= $1 \
                    AND (c.is_current IS NULL OR c.is_current = true) \
+                   AND (NOT $3 OR c.candidate_state = 'committed') \
                    /* {VISIBILITY:c} */ \
                  ORDER BY c.truth_value DESC \
                  LIMIT $2",
-                3,
+                4,
             );
             let mut q = sqlx::query_as::<_, WorkflowListRow>(&sql)
                 .bind(min_truth)
-                .bind(limit);
+                .bind(limit)
+                .bind(committed_only);
             if let Some(g) = viewer.group_bind() {
                 q = q.bind(g);
             }
@@ -3857,7 +3869,8 @@ impl WorkflowRepository {
     /// for an unknown id or a claim without the label. Run it on `viewer`'s
     /// STAMPED connection (a `ScopedRead` or a `ScopedTx`), so the in-query
     /// predicate and the row security agree. A retired workflow and a private one
-    /// `viewer` reads are both answered: `is_current` and `visibility` say so.
+    /// `viewer` reads are both answered, and so is one that waits for review:
+    /// `is_current`, `visibility` and `candidate_state` say so.
     ///
     /// Moved here from two inline statements in `epigraph-api`'s
     /// `routes/workflows.rs`: `get_workflow`'s flat fallback, which already
@@ -3875,7 +3888,7 @@ impl WorkflowRepository {
     ) -> Result<Option<FlatWorkflowClaim>, DbError> {
         let sql = viewer.splice(
             "SELECT c.id, c.content, c.truth_value, c.properties, c.is_current, \
-                    c.visibility::text AS visibility \
+                    c.visibility::text AS visibility, c.candidate_state::text AS candidate_state \
              FROM claims c WHERE c.id = $1 AND 'workflow' = ANY(c.labels) /* {VISIBILITY:c} */",
             2,
         );
