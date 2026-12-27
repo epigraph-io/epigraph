@@ -8065,18 +8065,17 @@ the commit that closes it. No block is open.
 - **486**: `public_restatement_log` (backlog 8c1cd095, first step). NEW table
   `public_restatement_log`: one row per `decomposes_to` or `derived_from` link written between two
   claims of which exactly one is public (ids, owners, which end is the group's, the session
-  principal, the login role, the client's `application_name`; never content). Filled by NEW definer
+  principal, the login role; never content). Filled by NEW definer
   `epigraph_edges_record_public_restatement()` on two AFTER ROW triggers on `edges`,
   `edges_record_public_restatement` (INSERT) and `edges_record_public_restatement_repoint` (an
   UPDATE that moves an end or changes the type). It refuses nothing: a record that fails is dropped
-  with a server-log WARNING that the client does not get, and the link stands. Each recorded row
-  takes one subtransaction (the header says why). The application role holds no privilege on the
-  table. Links between public claims, and other relationships, do not call the function. No function
-  is re-stated and no row changed. Pinned by `epigraph-db/tests/public_restatement_log_486.rs`.
+  with a server-log line, and the link stands. The application role holds no privilege on the table.
+  Links between public claims, and other relationships, do not call the function. No function is
+  re-stated and no row changed. Pinned by `epigraph-db/tests/public_restatement_log_486.rs`.
   **Deploy order:** none against the binaries or the other open migrations; `CREATE TRIGGER` waits
   for open writers of `edges` (`lock_timeout` 3s; re-run on a timeout). Undo:
-  `docs/runbooks/486-undo.sql`, in any order; it keeps the table, and the file can be run again after
-  it. **Validated on throwaway databases only.**
+  `docs/runbooks/486-undo.sql`, in any order; it keeps the table. **Validated on throwaway databases
+  only.**
 
 - **488**: `membership_removal_clears_community_folds` (backlog 8d720490, part 3). NEW trigger
   `community_members_clear_folds` (AFTER DELETE, per row) and its body
@@ -8215,6 +8214,17 @@ the commit that closes it. No block is open.
   and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/499-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
+
+- **507**: `restatement_log_quiet_failure` (backlog 8c1cd095, a follow-up of 486). Re-states 486's
+  `epigraph_edges_record_public_restatement()`: a record that fails is reported with a WARNING, so
+  the statement's text stays out of the server log at the default `log_min_error_statement`, and
+  `client_min_messages = error` on the function keeps it from the client. Which links are recorded,
+  the triggers, the table, the owner and the grants do not change; each recorded row still takes one
+  subtransaction, and the header says why. Refuses (55000) over a body that is neither 486's nor its
+  own; where 486 was undone it changes nothing. Pinned by
+  `epigraph-db/tests/public_restatement_log_486.rs`. Undo: `docs/runbooks/507-undo.sql`, before or
+  after 486's. **Deploy order:** after 486, in the same run or later; none against the binaries.
+  **Validated on throwaway databases only.**
 
 
 

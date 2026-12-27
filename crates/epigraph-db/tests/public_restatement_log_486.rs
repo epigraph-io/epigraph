@@ -10,7 +10,10 @@
 //! * a recorded row takes one subtransaction, any other link none;
 //! * the application role reaches neither the table nor the function;
 //! * the triggers' types are `RESTATEMENT_EDGE_TYPES`;
-//! * `docs/runbooks/486-undo.sql`, and the migration run again after it.
+//! * `docs/runbooks/486-undo.sql`;
+//! * migration 507, which re-states 486's function, on a database where 486 ran,
+//!   and `docs/runbooks/507-undo.sql`. Every other test here runs at the head,
+//!   so on 507's body.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -841,50 +844,168 @@ async fn the_triggers_name_the_rescans_types(pool: PgPool) {
     }
 }
 
-/// The undo runs twice, stops the recording and keeps the rows. The migration
-/// file run again after it goes on with the same table, as closed as before.
+fn repo_file(path: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path),
+    )
+    .unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+const UNDO_486: &str = "docs/runbooks/486-undo.sql";
+const UNDO_507: &str = "docs/runbooks/507-undo.sql";
+const FILE_507: &str = "migrations/507_restatement_log_quiet_failure.sql";
+
+/// A file of this repository in one transaction (an undo brings its own).
+async fn apply(pool: &PgPool, path: &str) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let ran = sqlx::raw_sql(&repo_file(path)).execute(&mut *conn).await;
+    sqlx::raw_sql("ROLLBACK; RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("leave a refused transaction");
+    ran.map(|_| ())
+}
+
+/// The recorder as the catalog has it (body, settings, owner, grants, comment),
+/// its triggers, and the log table's grants and column comments.
+async fn recorder(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws(' | ', 'function', md5(prosrc), proconfig::text, prosecdef::text, \
+                          pg_get_userbyid(proowner), proacl::text, obj_description(oid, 'pg_proc')) \
+           FROM pg_proc WHERE proname = 'epigraph_edges_record_public_restatement' \
+         UNION ALL \
+         SELECT 'trigger | ' || pg_get_triggerdef(oid) FROM pg_trigger \
+          WHERE tgname LIKE 'edges_record_public_restatement%' \
+         UNION ALL \
+         SELECT 'table | ' || relacl::text FROM pg_class WHERE relname = 'public_restatement_log' \
+         UNION ALL \
+         SELECT concat_ws(' | ', 'column', attname, col_description(attrelid, attnum)) \
+           FROM pg_attribute \
+          WHERE attrelid = 'public.public_restatement_log'::regclass AND attnum > 0 \
+          ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("catalog")
+}
+
+/// Run the embedded migrations up to and including `version`.
+async fn migrate(pool: &PgPool, version: i64) -> Result<(), sqlx::migrate::MigrateError> {
+    static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+    let through = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .migrations
+                .iter()
+                .filter(|m| m.version <= version)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    };
+    let mut conn = pool.acquire().await.expect("acquire");
+    let ran = through.run(&mut *conn).await;
+    // 001's dump header leaves session-level SETs behind.
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+    ran
+}
+
+/// The undo runs twice, stops the recording and keeps the rows. 507 and its
+/// undo then leave the recorder out.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_486_undo_stops_the_record_and_keeps_the_rows(pool: PgPool) {
     let w = world(&pool).await;
     insert(&pool, w.public, "derived_from", w.private).await;
-    let undo = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/486-undo.sql"),
-    )
-    .expect("486-undo.sql");
-    for _ in 0..2 {
-        sqlx::raw_sql(&undo).execute(&pool).await.expect("the undo");
-        let left: i64 = sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM pg_trigger \
-                      WHERE tgname LIKE 'edges_record_public_restatement%') \
-                  + (SELECT count(*) FROM pg_proc \
-                      WHERE proname = 'epigraph_edges_record_public_restatement')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("catalog");
-        assert_eq!(left, 0);
+    for file in [UNDO_486, UNDO_486, UNDO_507, FILE_507] {
+        apply(&pool, file).await.expect(file);
+        let left: Vec<String> = recorder(&pool).await;
+        assert!(
+            !left
+                .iter()
+                .any(|l| l.starts_with("function") || l.starts_with("trigger")),
+            "after {file}: {left:?}"
+        );
     }
     insert(&pool, w.public2, "derived_from", w.private).await;
     assert_eq!(log(&pool).await.len(), 1, "the old row, and no new one");
+}
 
-    let again = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../migrations/486_public_restatement_log.sql"),
+/// 507 on a database where 486 ran and recorded: only the function's body and
+/// settings and one column comment change, the undo returns them exactly, and
+/// the file applied by hand puts them back.
+#[sqlx::test(migrations = false)]
+async fn migration_507_replaces_the_recorder_and_its_undo_returns_it(pool: PgPool) {
+    migrate(&pool, 506).await.expect("below 507");
+    let w = world(&pool).await;
+    insert(&pool, w.public, "derived_from", w.private).await;
+    let before = recorder(&pool).await;
+    migrate(&pool, 507).await.expect("507");
+    let through = recorder(&pool).await;
+    let changed: Vec<&String> = through.iter().filter(|l| !before.contains(l)).collect();
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert!(
+        changed[0].starts_with("column | application_name | "),
+        "{changed:?}"
+    );
+    assert!(
+        changed[1].starts_with("function | ") && changed[1].contains("client_min_messages=error"),
+        "{changed:?}"
+    );
+    // The rest of the function's row is as 486 left it.
+    let tail = |rows: &[String]| {
+        rows.iter()
+            .find(|l| l.starts_with("function"))
+            .map(|l| l.split(" | ").skip(3).map(String::from).collect::<Vec<_>>())
+            .expect("the function")
+    };
+    assert_eq!(
+        tail(&through),
+        tail(&before),
+        "definer, owner, grants, comment"
+    );
+    insert(&pool, w.public2, "derived_from", w.private).await;
+    assert_eq!(
+        log(&pool).await.len(),
+        2,
+        "the row from before and a new one"
+    );
+
+    for run in ["first", "second"] {
+        apply(&pool, UNDO_507).await.expect(run);
+        assert_eq!(recorder(&pool).await, before, "after the {run} run");
+    }
+    migrate(&pool, 507).await.expect("nothing to do");
+    assert_eq!(recorder(&pool).await, before, "507 stays recorded");
+    for run in ["first", "second"] {
+        apply(&pool, FILE_507).await.expect(run);
+        assert_eq!(recorder(&pool).await, through, "by hand, the {run} run");
+    }
+    assert_eq!(log(&pool).await.len(), 2, "no row is changed");
+}
+
+/// Neither 507 nor its undo replaces a body that is not one of the two it knows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn migration_507_and_its_undo_refuse_another_body(pool: PgPool) {
+    sqlx::raw_sql(
+        "DO $x$ BEGIN EXECUTE replace(pg_get_functiondef( \
+           'public.epigraph_edges_record_public_restatement()'::regprocedure), \
+           'RETURN NULL;', 'RETURN NULL; -- later'); END $x$",
     )
-    .expect("486");
-    let acl = "SELECT relacl::text FROM pg_class WHERE relname = 'public_restatement_log'";
-    let before: String = sqlx::query_scalar(acl).fetch_one(&pool).await.expect("acl");
-    let mut tx = pool.begin().await.expect("begin");
-    sqlx::raw_sql(&again)
-        .execute(&mut *tx)
-        .await
-        .expect("486 after its undo");
-    tx.commit().await.expect("commit");
-    let after: String = sqlx::query_scalar(acl).fetch_one(&pool).await.expect("acl");
-    assert_eq!(after, before);
-    assert!(!after.contains("epigraph_app"), "{after}");
-    let edge = link(&pool, w.a, w.public, "derived_from", w.private2).await;
-    let rows = log(&pool).await;
-    assert_eq!(rows.len(), 2, "the old row and the new one");
-    assert_eq!(rows[1].edge_id, edge);
+    .execute(&pool)
+    .await
+    .expect("a later body");
+    let later = recorder(&pool).await;
+    for file in [FILE_507, UNDO_507] {
+        let e = apply(&pool, file).await.expect_err(file);
+        let code = e.as_database_error().and_then(|d| d.code());
+        assert_eq!(code.as_deref(), Some("55000"), "{file}: {e}");
+        assert_eq!(recorder(&pool).await, later, "{file} changed something");
+    }
 }
