@@ -327,9 +327,12 @@ impl CandidateStateRepository {
     /// claim's state is final, so it needs none), then the target claims' rows,
     /// each in id order, before any edge row.
     ///
-    /// A supersession cascade that moves one of these links locks the edge row
-    /// first and claim rows after it, and shares no lock with this commit that
-    /// would order the two: they can deadlock. The database ends one of them.
+    /// The cascades that move links from one claim to another (supersession, the
+    /// repair after a duplicate is marked, consolidation) lock the edge row
+    /// first and claim rows after it, and share no lock with this commit that
+    /// would order the two. A deadlock is therefore possible. It was not
+    /// reproduced in four forced orderings of a link commit and a supersession;
+    /// the other two cascades were not tried. The database would end one side.
     /// The commit then writes nothing and is answered as a lock conflict to
     /// retry; the cascade is recorded as failed and can be replayed
     /// (`replay_deferred_cascades`).
