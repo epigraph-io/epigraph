@@ -257,7 +257,8 @@ the authors, in one transaction. The authors considered are the source groups' n
   made from an ORCID or from a name.
 * **Only what the caller can read, or the groups the claims leave, counts.** An ORCID recorded
   only on another group's private work joins nothing, as in the ingest's look-up, so a second
-  public node of one author can appear; no act and no operator command merges two public nodes.
+  public node of one author can appear. No act merges two public nodes; a person can (migration
+  517, below).
   Whatever stops the other node from taking a merge is one reason, `identity_held`.
 * **Only authorships open.** An `asserts`, `authored` or `ATTRIBUTED_TO` edge (in any case) with a
   claim or a document takes the narrower of its two ends' readers; an `AFFILIATED_WITH` edge does so
@@ -329,8 +330,18 @@ publicize or share had taken out of that group. Its answer lists each one; `dry_
 * The reason of a merge and of a revert is a code (`epigraph_author_merge_reasons`, migration
   503), so the merge's record and the events `author.merged` and `author.merge_reverted` hold no
   free text about a person. A merge made by an act is `same_orcid`; a person may give that code
-  only where an ingest recorded the same ORCID on both records. Merges of papers (406) and the
-  acts themselves still take a text, which the act's own events (`author.widened`) hold.
+  only where an ingest recorded the same ORCID on both records. A merge of papers (406) and its
+  undo have a list of their own since migration 517 (`epigraph_paper_merge_reasons`): the merge an
+  act makes is `same_document_key`. The acts themselves still take a text, which their own events
+  (`author.widened`, `paper.widened`) hold.
+* **Two public nodes** can be merged by a person (`merge-authors`, migration 517) when a public
+  document records the same ORCID on each; otherwise `AGM07`. An ORCID that only a private document
+  records is not enough, since everybody sees the merge, nor is a value without an ORCID's form and
+  check digit. The dry run lists the documents and writers that give each ORCID. The merged row
+  stays public as it was, and the ingest finds the surviving node, because the authorships that
+  record the ORCID are there. The merge and a public ingest of that author wait for each other
+  (`IngestAuthorRepository::hold_identities_conn`), so no credit lands on the merged node. The undo
+  keeps the pair distinct, and the survivor from every other public node of that ORCID.
 * `epigraph_revert_agent_merge(merge id, code)`, maintenance only, puts every recorded row back.
   Edges written to the surviving node after the merge stay with it. If the group has ingested the
   same author again since, the newer node keeps the identity and the reverted one returns without
@@ -346,6 +357,11 @@ publicize or share had taken out of that group. Its answer lists each one; `dry_
   readers as the edge it takes away; when that is the later one, reverting its merge too leaves the
   survivor without the credit, though the earlier record is still merged. Reverting that merge as
   well restores everything.
+* When a publicize or a share merges two rows of one document, it closes a credit that the other
+  row already had. If an author merge had put both on one survivor, undoing it reopens such a
+  credit for the record that is left without it: the survivor (`paper_merge_id` in
+  `reopened_for_survivor`) or the record that comes back (counted in `edges_reopened`), migration
+  517. The same holds for a credit an ingest wrote late to a record merged earlier. One that repeated a retracted credit stays closed.
 * A link to a person (371) follows the same rule. The link of a record merged later moves to the
   survivor when the revert takes the survivor's away (`links_for_survivor`), and goes back with
   that record's own revert. After a chain of merges each revert hands the link one step back

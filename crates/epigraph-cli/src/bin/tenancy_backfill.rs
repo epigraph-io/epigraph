@@ -6687,6 +6687,8 @@ mod definer_register_tests {
         // too, and must see only what it reads; the two workflow acts that also
         // call it (registered above) are the definers.
         "epigraph_workflow_plan_claims",
+        // 517: the same for a paper merge, read by 406's revert definer.
+        "epigraph_paper_merge_reasons",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

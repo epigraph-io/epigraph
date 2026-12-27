@@ -1692,6 +1692,11 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
     let undo_484 = repo_file("docs/runbooks/484-undo.sql");
     let undo_516 = repo_file("docs/runbooks/516-undo.sql");
     let undo_503 = repo_file("docs/runbooks/503-undo.sql");
+    // 517 re-states functions of 503, 476 and 406, so its undo runs first.
+    sqlx::raw_sql(&repo_file("docs/runbooks/517-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("the 517 undo");
     // 494 re-states bodies that 475's, 472's and 426's undos restore or drop, so
     // its undo runs before any of them.
     sqlx::raw_sql(&repo_file("docs/runbooks/494-undo.sql"))

@@ -601,7 +601,8 @@ tie or a person node.
 
 **Built for ingest author nodes** (476 and 503; `docs/tenancy/papers-tenancy-followup.md`, "Merge,
 redirect, revert"): the merge by a shared ORCID as part of a publicize or a share, a person's merge
-of two named nodes (`epigraph_merge_authors`, through `epigraph-operator merge-authors`), its undo
+of two named nodes (`epigraph_merge_authors`, through `epigraph-operator merge-authors`; two public
+ones only where public documents record the same ORCID on both, 517), its undo
 (`epigraph_revert_agent_merge`) and the redirect of an old id. Both verbs are the maintenance
 role's. What holds there, and what a later merge of person nodes keeps to:
 

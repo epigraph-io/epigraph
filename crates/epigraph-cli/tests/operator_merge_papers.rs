@@ -419,7 +419,7 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
             "--manifest-out",
             p(&manifest),
             "--reason",
-            "probe",
+            "publication_record",
         ],
         &dsn,
     );
@@ -441,7 +441,7 @@ async fn merge_folds_the_duplicate_and_the_reversal_restores_it(pool: PgPool) {
             "--manifest-out",
             p(&manifest),
             "--reason",
-            "one document keyed twice",
+            "publication_record",
         ],
         &dsn,
     );
@@ -650,7 +650,7 @@ async fn a_pair_that_is_not_one_document_in_one_scope_is_refused(pool: PgPool) {
                 "--manifest-out",
                 p(&manifest),
                 "--reason",
-                "probe",
+                "publication_record",
             ],
             &dsn,
         );
@@ -716,7 +716,7 @@ async fn a_duplicate_that_received_an_unreverted_merge_is_refused(pool: PgPool) 
             "--confirm-count",
             &count,
             "--reason",
-            "one document",
+            "publication_record",
             "--manifest-out",
             p(&manifest),
         ])
@@ -789,7 +789,7 @@ async fn an_unresolved_key_mark_is_recorded_and_the_reversal_restores_it(pool: P
             "--manifest-out",
             p(&manifest),
             "--reason",
-            "one document keyed twice",
+            "publication_record",
         ],
         &dsn,
     );
@@ -936,7 +936,7 @@ async fn a_merge_keeps_replacement_records_that_name_different_removed_authors(p
             "--manifest-out",
             p(&manifest),
             "--reason",
-            "probe",
+            "publication_record",
         ],
         &dsn,
     );
@@ -988,4 +988,45 @@ async fn a_merge_keeps_replacement_records_that_name_different_removed_authors(p
     assert_eq!(listed, want, "each standing author is listed once");
     drop(conn);
     drop_login(&pool, &login).await;
+}
+
+/// `--reason` is one of the codes of `epigraph_paper_merge_reasons('merge')`,
+/// checked before any connection; a dry run may leave it out. What was given is
+/// not repeated. Mutation: a code added, removed or moved in the list; the
+/// check made under `--apply` only, or dropped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_paper_merge_takes_a_reason_code(pool: PgPool) {
+    use epigraph_cli::operator::merge_papers::{validate, Options, REASONS};
+    let sql: Vec<String> =
+        sqlx::query_scalar("SELECT unnest(public.epigraph_paper_merge_reasons('merge'))")
+            .fetch_all(&pool)
+            .await
+            .expect("codes");
+    assert_eq!(sql, REASONS);
+    let given = |reason: &str, apply: bool| Options {
+        duplicate: Uuid::from_u128(1),
+        canonical: Uuid::from_u128(2),
+        apply,
+        confirm_count: Some(0),
+        manifest_out: Some(scratch("reason-code")),
+        reason: reason.into(),
+        lock_timeout: "5s".into(),
+    };
+    for apply in [false, true] {
+        for code in REASONS {
+            validate(&given(code, apply)).expect(code);
+        }
+        for text in [
+            "as Bo Farrant wrote",
+            " ",
+            " same_document_key",
+            "same_orcid",
+        ] {
+            let e = validate(&given(text, apply)).expect_err(text).to_string();
+            assert!(e.contains(&REASONS.join(", ")), "{e}");
+            assert!(!e.contains("Farrant") && !e.contains("same_orcid"), "{e}");
+        }
+    }
+    validate(&given("", false)).expect("a dry run needs none");
+    validate(&given("", true)).expect_err("a merge needs one");
 }
