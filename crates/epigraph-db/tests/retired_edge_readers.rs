@@ -187,3 +187,95 @@ async fn cross_source_matches_skip_a_retired_edge(pool: PgPool) {
         assert_eq!(got, star.in_force(), "{relationship}");
     }
 }
+
+/// A run whose centre sits in one group and whose three neighbours sit in
+/// another, in both the cluster and the neighbourhood membership tables.
+struct Views {
+    run: Uuid,
+    near: Uuid,
+    far: Uuid,
+}
+
+async fn two_groups(pool: &PgPool, star: &Star) -> Views {
+    let (run, theme) = (Uuid::new_v4(), Uuid::new_v4());
+    let (near, far) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO claim_themes (id, label) VALUES ($1, 'retired-edge')")
+        .bind(theme)
+        .execute(pool)
+        .await
+        .expect("seed theme");
+    sqlx::query("INSERT INTO graph_cluster_runs (run_id, cluster_count) VALUES ($1, 2)")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("seed run");
+    for group in [near, far] {
+        sqlx::query("INSERT INTO graph_clusters (id, run_id, label, size) VALUES ($1, $2, 'c', 1)")
+            .bind(group)
+            .bind(run)
+            .execute(pool)
+            .await
+            .expect("seed cluster");
+        sqlx::query(
+            "INSERT INTO graph_neighborhoods (id, run_id, theme_id, label, size) \
+             VALUES ($1, $2, $3, 'n', 1)",
+        )
+        .bind(group)
+        .bind(run)
+        .bind(theme)
+        .execute(pool)
+        .await
+        .expect("seed neighborhood");
+    }
+    for claim in star.all() {
+        let group = if claim == star.centre { near } else { far };
+        join(pool, run, claim, group).await;
+    }
+    Views { run, near, far }
+}
+
+async fn join(pool: &PgPool, run: Uuid, claim: Uuid, group: Uuid) {
+    for sql in [
+        "INSERT INTO claim_cluster_membership (run_id, claim_id, cluster_id) VALUES ($1, $2, $3)",
+        "INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id) \
+         VALUES ($1, $2, $3)",
+    ] {
+        sqlx::query(sql)
+            .bind(run)
+            .bind(claim)
+            .bind(group)
+            .execute(pool)
+            .await
+            .expect("seed membership");
+    }
+}
+
+/// The weight equals the sum over the two edges in force: the same reader over
+/// the same graph with the retired edge removed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn theme_neighborhood_weight_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    let viewer = public_viewer(&pool).await;
+    let strength: f64 =
+        sqlx::query_scalar("SELECT forward_strength::float8 FROM edge_to_factor_type('supports')")
+            .fetch_one(&pool)
+            .await
+            .expect("forward strength");
+    assert!(strength > 0.0, "fixture: supports has a weight");
+    let edges = GraphViewRepository::theme_neighborhood_edges(
+        &pool,
+        &viewer,
+        views.run,
+        &[views.near, views.far],
+    )
+    .await
+    .expect("theme_neighborhood_edges");
+    assert_eq!(edges.len(), 1);
+    assert!(
+        (edges[0].weight - 2.0 * strength).abs() < 1e-9,
+        "two edges in force weigh {}, got {}",
+        2.0 * strength,
+        edges[0].weight
+    );
+}

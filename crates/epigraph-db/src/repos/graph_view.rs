@@ -944,6 +944,7 @@ impl GraphViewRepository {
                AND mb.neighborhood_id = ANY($2)
                AND ma.neighborhood_id <> mb.neighborhood_id
                AND ca.is_current AND cb.is_current
+               AND (e.valid_to IS NULL OR e.valid_to > now())
                /* {VISIBILITY:ma} */ /* {VISIBILITY:ca} */
                /* {VISIBILITY:mb} */ /* {VISIBILITY:cb} */
                /* {EDGE_VISIBILITY:e} */
