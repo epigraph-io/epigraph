@@ -2095,6 +2095,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "record_api_caller_workflow_write",
         ],
     ),
+    // authority: whether the token's own client record still grants
+    // `claims:admin` to the viewer's principal, one boolean the plan definers
+    // check again on the write. untenanted: `oauth_clients`. The ingest itself
+    // is handed the viewer.
+    (
+        "workflows.rs",
+        "execute_admitted_ingest",
+        &["live_admin_grant"],
+    ),
     (
         "workflows.rs",
         "require_api_lineage_authority",

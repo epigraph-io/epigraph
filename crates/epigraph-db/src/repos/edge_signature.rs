@@ -341,8 +341,8 @@ pub(crate) async fn insert_attested_conn(
     })
 }
 
-/// The audited admin act a caller admitted through the workflow gate's
-/// `claims:admin` arm passes to migration 414's plan membership definer and to
+/// The audited admin act a caller that passes the workflow gate's
+/// `claims:admin` arm hands to migration 414's plan membership definer and to
 /// 482's plan link definer: the token's client record and the token's id. Each
 /// re-checks the client record's live grant (migration 111's predicate, as
 /// 237's admin definer does); the token's scope is checked by the request
@@ -484,7 +484,7 @@ pub(crate) async fn insert_plan_members_by_definer_conn(
 /// INSERT one link between two of plan `workflow_id`'s own claims (`link`: a
 /// `claim -> claim` attestation from [`new_attestation`]) through migration
 /// 482's SECURITY DEFINER `epigraph_add_plan_claim_link` (last re-stated by
-/// 505), ATTESTED AT INSERT
+/// 523), ATTESTED AT INSERT
 /// (ruling R-50) as [`insert_plan_members_by_definer_conn`] attests: the digest
 /// and the v1 edge signature over it by `key` are computed here and bound, the
 /// stored row is recomputed, and a row the database rewrote is rolled back to

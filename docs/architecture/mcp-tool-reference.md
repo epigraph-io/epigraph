@@ -721,6 +721,12 @@ canonical_name. The database
 re-checks the same rule (`epigraph_retire_plan_members`, migration 435): a
 session that is no admin of the owner group is refused there too.
 
+**The gap.** The steps before and after the removed one are linked, so the chain
+stays whole. Where the step before belongs to another team, and that team's live
+plan, or another team's of the same name, runs both without that order, the link
+is the step's team's to write (migration 523): the removal succeeds without it, and `gap_left_open` lists the
+pair as `[before, after]`. The two are then read by their `plan_index`.
+
 **Over stdio.** Over stdio (no token) this server's own agent is checked against the target workflow: it must read
 the workflow on its own stamp (a workflow it cannot read is refused without
 being named) and, for a group workflow, write that group; then the

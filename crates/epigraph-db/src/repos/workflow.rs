@@ -4345,9 +4345,8 @@ impl WorkflowRepository {
     /// slot `i` here is `find_workflow`'s step `i`.
     ///
     /// Like those readers it drops a step whose `executes` edge is out of force
-    /// (`delete_step` retires the membership edge; backlog 99f6dd92) and reads
-    /// retracted `step_follows` pairs (a surviving retracted pair beside a
-    /// live one is a fork). It is NOT cut at the first step whose
+    /// (`delete_step` retires the membership edge; backlog 99f6dd92) and walks
+    /// the `step_follows` pairs in force. It is NOT cut at the first step whose
     /// position a hidden item leaves unproven, as the outcome reports'
     /// `step_index` resolution is: a hidden step splits the chain, and its
     /// pieces are concatenated in plan order.
@@ -4396,8 +4395,8 @@ impl WorkflowRepository {
     /// * a chain edge out of force is returned with `retracted` set. It is a
     ///   withdrawn statement and must not order anything, but members are
     ///   shared with other generations, so the caller compares it with the
-    ///   order it derives. The plan-order readers' walk differs: it follows
-    ///   retracted `step_follows` pairs.
+    ///   order it derives. The plan-order readers' walk leaves such a pair out
+    ///   ([`step_follows_among`]).
     ///
     /// # An evolved step
     ///
@@ -4735,11 +4734,10 @@ fn common_plan_prefix(whole: &[Uuid], shown: &[Uuid]) -> Vec<Uuid> {
 }
 
 /// The `step_follows` pairs `(source, target)` with BOTH ends in `ids` that
-/// `viewer` can see, retracted rows included: the edge set
-/// [`WorkflowRepository::order_by_step_follows`] walks. Retracted rows count
-/// for the same reason `add_step`'s rewire counts them (a surviving retracted
-/// pair still describes a second successor), and any such fork sends the walk
-/// back to plan order.
+/// `viewer` can see and that are in force: the edge set
+/// [`WorkflowRepository::order_by_step_follows`] walks. A withdrawn link
+/// orders nothing, so withdrawing a wrong one gives the plan its order back.
+/// `add_step` and migration 523's `epigraph_plan_step_skeleton` read the same.
 async fn step_follows_among<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     viewer: &crate::visibility::Viewer,
@@ -4752,6 +4750,7 @@ async fn step_follows_among<'e, E: sqlx::PgExecutor<'e>>(
         "SELECT e.source_id, e.target_id FROM edges e \
          WHERE e.relationship = 'step_follows' \
            AND e.source_id = ANY($1) AND e.target_id = ANY($1) \
+           AND (e.valid_to IS NULL OR e.valid_to > now()) \
            /* {EDGE_VISIBILITY:e} */",
         2,
     );

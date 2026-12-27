@@ -80,6 +80,10 @@ pub struct DeleteStepResult {
     /// The head workflow's `executes` edges into the lineage this call
     /// retired (`valid_to` set). Never empty on success.
     pub retired_edge_ids: Vec<Uuid>,
+    /// The `[before, after]` neighbours of a removed step that were NOT linked,
+    /// because the order is `before`'s owner's to state (migration 523). They
+    /// stay in the plan, read by `plan_index`. Empty when the chain is whole.
+    pub gap_left_open: Vec<[Uuid; 2]>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -249,9 +253,9 @@ pub async fn find_phase(
 /// (backlog 99f6dd92).
 ///
 /// The pairs are read on this connection with no viewer predicate (the caller
-/// stamped it, so row security is the filter), retracted rows included, as
-/// the readers count them: a surviving retracted pair beside a live one is a
-/// fork, and a fork (or a cycle) falls back to [`PLAN_ORDER`].
+/// stamped it, so row security is the filter), those in force only, as the
+/// readers count them: a withdrawn link orders nothing. A fork (or a cycle)
+/// falls back to [`PLAN_ORDER`].
 pub async fn ordered_steps(
     conn: &mut sqlx::PgConnection,
     workflow_id: Uuid,
@@ -283,6 +287,7 @@ async fn ordered_steps_with_follows(
     let follows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT source_id, target_id FROM edges \
          WHERE relationship = 'step_follows' \
+           AND (valid_to IS NULL OR valid_to > now()) \
            AND source_id = ANY($1::uuid[]) AND target_id = ANY($1::uuid[])",
     )
     .bind(&all)
@@ -358,7 +363,7 @@ fn bridges_around(
 }
 
 /// The `step_follows` pairs between `step` and a member of `chain`, either
-/// direction, retracted rows included (the readers count them).
+/// direction, in force (the readers count no other).
 async fn follows_with_chain(
     conn: &mut sqlx::PgConnection,
     step: Uuid,
@@ -370,6 +375,7 @@ async fn follows_with_chain(
     Ok(sqlx::query_as(
         "SELECT DISTINCT source_id, target_id FROM edges \
          WHERE relationship = 'step_follows' \
+           AND (valid_to IS NULL OR valid_to > now()) \
            AND ((source_id = $1 AND target_id = ANY($2::uuid[])) \
              OR (target_id = $1 AND source_id = ANY($2::uuid[]))) \
          ORDER BY source_id, target_id",
@@ -486,18 +492,20 @@ async fn pair_executed_elsewhere(
 /// session's own under row security, then those the group of `prev` owns on
 /// the plan gate's authority (`plan`, as [`write_plan_link`] takes it;
 /// [`epigraph_db::EdgeRepository::remove_plan_step_link_conn`]). Refuse with
-/// [`StepOpError::ChainRewireRefused`] when fewer went than the session can
-/// see.
+/// [`StepOpError::ChainRewireRefused`] when one the session can see is still in
+/// force afterwards. A pair with none in force orders nothing, and is left.
 async fn remove_follows_pair(
     conn: &mut sqlx::PgConnection,
     (workflow_id, admin): (Uuid, Option<epigraph_db::repos::PlanMemberAdminAct>),
     prev: Uuid,
     next: Uuid,
 ) -> Result<(), StepOpError> {
-    // Every prev -> next row the session can see, RETRACTED ones included:
-    // `ordered_steps` (and every plan-order reader) counts a retracted
-    // `step_follows` too (no `valid_to` filter), so a surviving retracted
-    // row would still fork the chain and send the order back to plan_index.
+    // Only a link in force orders the plan (`ordered_steps` and every
+    // plan-order reader), so only one is in the way of the insert.
+    let existing = follows_in_force(&mut *conn, prev, next).await?;
+    if existing == 0 {
+        return Ok(());
+    }
     let existing_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM edges \
          WHERE source_id = $1 AND target_id = $2 AND relationship = 'step_follows'",
@@ -506,7 +514,6 @@ async fn remove_follows_pair(
     .bind(next)
     .fetch_all(&mut *conn)
     .await?;
-    let existing = i64::try_from(existing_ids.len()).unwrap_or(i64::MAX);
     // Migration 120: the rewire DELETEs these rows, so it withdraws them.
     // Their edge-keyed BBA cleanup (the session's own now, any other
     // writer's deferred to the maintenance replay) is recorded BEFORE the
@@ -522,7 +529,7 @@ async fn remove_follows_pair(
         )
         .await?;
     }
-    let mut removable = sqlx::query(
+    sqlx::query(
         "DELETE FROM edges \
          WHERE source_id = $1 AND target_id = $2 \
            AND relationship = 'step_follows'",
@@ -530,34 +537,54 @@ async fn remove_follows_pair(
     .bind(prev)
     .bind(next)
     .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    let fewer = |n: u64| i64::try_from(n).unwrap_or(i64::MAX) < existing;
-    if fewer(removable) {
-        // Its refusal aborts the transaction, which the caller rolls back.
-        match epigraph_db::EdgeRepository::remove_plan_step_link_conn(
-            &mut *conn,
-            workflow_id,
-            prev,
-            next,
-            admin,
-        )
-        .await
-        {
-            Ok(n) => removable += n,
-            Err(e) if is_plan_link_refusal(&e) => {}
-            Err(e) => return Err(StepOpError::Repo(e)),
-        }
+    .await?;
+    let remaining = follows_in_force(&mut *conn, prev, next).await?;
+    if remaining == 0 {
+        return Ok(());
     }
-    if fewer(removable) {
-        return Err(StepOpError::ChainRewireRefused {
-            prev,
-            next,
-            existing,
-            removable,
-        });
+    // Its refusal aborts the transaction, which the caller rolls back, so the
+    // count is taken before the call.
+    let refused = |remaining: i64| StepOpError::ChainRewireRefused {
+        prev,
+        next,
+        existing,
+        removable: u64::try_from(existing - remaining).unwrap_or(0),
+    };
+    match epigraph_db::EdgeRepository::remove_plan_step_link_conn(
+        &mut *conn,
+        workflow_id,
+        prev,
+        next,
+        admin,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(e) if is_plan_link_refusal(&e) => return Err(refused(remaining)),
+        Err(e) => return Err(StepOpError::Repo(e)),
     }
-    Ok(())
+    match follows_in_force(&mut *conn, prev, next).await? {
+        0 => Ok(()),
+        left => Err(refused(left)),
+    }
+}
+
+/// How many `prev -> next` `step_follows` rows this session can see are in
+/// force: the ones the plan-order readers count.
+async fn follows_in_force(
+    conn: &mut sqlx::PgConnection,
+    prev: Uuid,
+    next: Uuid,
+) -> Result<i64, StepOpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+         WHERE source_id = $1 AND target_id = $2 AND relationship = 'step_follows' \
+           AND (valid_to IS NULL OR valid_to > now())",
+    )
+    .bind(prev)
+    .bind(next)
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// 482's removal definer answered that this link is not the plan gate's to
@@ -1137,8 +1164,9 @@ pub async fn delete_step(
     // refusal). The step's own pairs stay; the readers ignore them while it is
     // out of the plan, and `add_step` removes them if it is put back.
     let removed: std::collections::HashSet<Uuid> = members.iter().map(|(_, c)| *c).collect();
+    let mut gap_left_open = Vec::new();
     for (prev, next) in bridges_around(&chain, &removed, &follows) {
-        write_plan_link(
+        match write_plan_link(
             &mut *conn,
             key,
             (workflow_id, None),
@@ -1147,13 +1175,23 @@ pub async fn delete_step(
             "step_follows",
         )
         .await
-        .map_err(|e| {
-            if is_plan_authority_refusal(&e) {
-                not_writable()
-            } else {
-                StepOpError::Repo(e)
+        {
+            Ok(()) => {}
+            Err(e) if is_plan_authority_refusal(&e) => return Err(not_writable()),
+            // The owner of `prev` runs both steps in a live plan without this
+            // order (migration 523): the gap stays open and the answer says so.
+            // The refused insert was rolled back to its savepoint. Any other
+            // refusal fails the removal.
+            Err(e) if e.is_plan_order_refusal() => {
+                tracing::warn!(
+                    %workflow_id, before = %prev, after = %next,
+                    "delete_step: the link that closes the gap is the source step's owner's to \
+                     write; left out"
+                );
+                gap_left_open.push([prev, next]);
             }
-        })?;
+            Err(e) => return Err(StepOpError::Repo(e)),
+        }
     }
 
     Ok(DeleteStepResult {
@@ -1161,6 +1199,7 @@ pub async fn delete_step(
         step_claim_id: claim_id,
         step_lineage_id,
         retired_edge_ids,
+        gap_left_open,
     })
 }
 

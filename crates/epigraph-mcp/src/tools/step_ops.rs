@@ -64,6 +64,10 @@ pub struct DeleteStepResponse {
     /// The head workflow's `executes` edges into the lineage that were
     /// retired. The step claim itself is not written (backlog 99f6dd92).
     pub retired_edge_ids: Vec<Uuid>,
+    /// The `[before, after]` neighbours of the removed step that were not
+    /// linked, because their order is another team's to state; they are read
+    /// by `plan_index`.
+    pub gap_left_open: Vec<[Uuid; 2]>,
 }
 
 fn success_json<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
@@ -396,6 +400,7 @@ pub async fn delete_step(
                 "step_claim_id": r.step_claim_id,
                 "step_lineage_id": r.step_lineage_id,
                 "retired_edge_ids": r.retired_edge_ids,
+                "gap_left_open": r.gap_left_open,
             }),
         )
         .await?;
@@ -408,6 +413,7 @@ pub async fn delete_step(
         step_claim_id: r.step_claim_id,
         step_lineage_id: r.step_lineage_id,
         retired_edge_ids: r.retired_edge_ids,
+        gap_left_open: r.gap_left_open,
     })
 }
 

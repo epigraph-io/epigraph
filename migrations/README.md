@@ -8421,6 +8421,26 @@ the commit that closes it. No block is open.
   built with 519, then roll the binary back, then `docs/runbooks/519-undo.sql`, then 421's; it refuses
   (55000) while a ledger row is in its sealed form. **Validated on throwaway databases only.**
 
+- **523**: `plan_claim_link_source_team` (follow-up to 482 and 505, backlog 63018764). Re-states
+  505's `epigraph_add_plan_claim_link` and 364's `epigraph_plan_step_skeleton`, md5-guarded (55000).
+  The plan's own order and nesting (thesis over phase, phase over step, phase after phase, step after
+  step, no properties), judged by the level and kind of both claims and their level in this plan, are
+  written on the plan's authority as before. Every other new link out of a plan claim takes a live
+  writer of the team that owns the source claim or the audited `claims:admin` arm; anyone else is
+  refused `LNK01` (HTTP 403), nothing written. So does an order or nesting between two claims that a
+  live generation of the source's team, or another team's under the plan's name, executes, unless that
+  generation has it: its own chain leads from the first to the second (a bounded search), or the
+  nesting is stored. Who owns a link, the stored link as the answer, the
+  accepted relationships and the audit row are 505's. The skeleton names the `step_follows`
+  successors in force only, as the plan readers do. No table lock, no row change. Pinned by
+  `epigraph-db/tests/plan_claim_link_source_team_523.rs`, `workflow_plan_claim_link_482.rs`,
+  `plan_step_skeleton_definer.rs` and `epigraph-mcp/tests/workflow_plan_links_app_role.rs`. **No
+  order against the binaries**, but one built before 523 does not name the admin act for a NEW
+  generation, so a `claims:admin` caller's is refused where it states such a link out of a reused
+  claim, and it refuses a step removal whose gap link takes that authority. Undo:
+  `docs/runbooks/523-undo.sql`, BEFORE `505-undo.sql` and `364-undo.sql`. **Validated on throwaway
+  databases only.**
+
 - **524**: `workflow_rows_follow_share` (backlogs 159c1462, b40a1dfc). A workflow's rows move with
   its plan claims. NEW `epigraph_workflow_plan_claims(uuid[])` (SECURITY INVOKER) states what a plan
   is: the claims a row executes over an edge in force and the other versions of its steps, with

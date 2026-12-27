@@ -785,6 +785,14 @@ impl DbError {
                 == Some(refusal_codes::SOURCE_CLAIM_LINK_REFUSED))
     }
 
+    /// `true` for the `LNK01` that is about the ORDER of two claims alone
+    /// ([`refusal_codes::is_plan_order_text`], migration 523).
+    #[must_use]
+    pub fn is_plan_order_refusal(&self) -> bool {
+        matches!(self, Self::Refused { message, .. }
+            if refusal_codes::is_plan_order_text(message))
+    }
+
     /// `true` for a plan definer's refusal of what it was asked to write
     /// (`WFO08`, migrations 414, 435, 482 and 505): the caller's payload to fix
     /// (HTTP 400, MCP `INVALID_PARAMS`).

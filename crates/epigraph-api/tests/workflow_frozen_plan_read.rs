@@ -1580,8 +1580,9 @@ async fn a_plan_without_plan_index_is_read_from_its_structure(pool: PgPool) {
 
 /// Two generations share their steps and run them in opposite orders, so the
 /// steps follow each other both ways. Retracting one of the two pairs, as
-/// `delete_edge` does, leaves the OTHER generation's order alone in force: it
-/// must not be reported as this one's.
+/// `delete_edge` does, leaves the OTHER generation's order alone in force. The
+/// plan-order readers follow the link in force; the reconstruction must not
+/// report that order as this generation's.
 #[sqlx::test(migrations = "../../migrations")]
 async fn another_generations_order_is_not_read_after_a_retraction(pool: PgPool) {
     let (curator, own) = fixture::seed_agent_with_group(&pool, "workflow-plan-curator").await;
@@ -1625,7 +1626,15 @@ async fn another_generations_order_is_not_read_after_a_retraction(pool: PgPool) 
     drop(conn);
 
     let p = api.plan(&t, gen0).await;
-    assert_eq!(p["chain_order"], truth, "{p}");
+    let place = |order: &Value, id: Uuid| {
+        let ids: Vec<Uuid> = serde_json::from_value(order.clone()).expect("ids");
+        ids.iter()
+            .position(|x| *x == id)
+            .expect("a step of the plan")
+    };
+    assert!(place(&truth, s1) < place(&truth, s2), "PREMISE: {truth}");
+    let now = &p["chain_order"];
+    assert!(place(now, s2) < place(now, s1), "the link in force: {p}");
     let r = reconstructed(&p);
     assert_eq!(r["resolved"], json!(false), "{r}");
     assert_eq!(

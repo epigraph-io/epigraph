@@ -1,6 +1,7 @@
 //! Migration 482's plan link definers (backlog 63018764):
-//! `epigraph_add_plan_claim_link` (last re-stated by 505, whose own migration
-//! tests are `plan_claim_link_relationships_505.rs`), a workflow edit's link between two of a
+//! `epigraph_add_plan_claim_link` (re-stated by 505 and 523, whose own migration
+//! tests are `plan_claim_link_relationships_505.rs` and
+//! `plan_claim_link_source_team_523.rs`), a workflow edit's link between two of a
 //! plan's own claims where the caller does not write the source claim's group,
 //! and `epigraph_remove_plan_step_link`, the `step_follows` link such an edit
 //! takes out. Called the way the workflow tools call them
@@ -14,6 +15,8 @@
 //! * a caller without live workflow authority is refused, nothing written;
 //! * a pair outside the plan, and every other shape, is refused;
 //! * another team's claim named in a plan of one's own opens no link from it;
+//! * the plan's order and nesting are written on the plan's authority, and any
+//!   other link by a writer of the source claim's team or the admin arm (523);
 //! * the link is written once, the generic writer still refuses it, and
 //!   retiring it any other way stays its owner's act;
 //! * the removal takes the same admission and the same rule for the source,
@@ -67,7 +70,8 @@ async fn plan(pool: &PgPool, canonical: &str, group: Uuid, submitter: Uuid) -> U
     id
 }
 
-/// A claim of `group` with `labels`, in the plan of each of `plans`.
+/// A claim of `group` with `labels`, in the plan of each of `plans`: a step, as
+/// `add_step` records one, where it is labelled so.
 async fn member(
     pool: &PgPool,
     author: Uuid,
@@ -76,12 +80,36 @@ async fn member(
     labels: &[&str],
     plans: &[Uuid],
 ) -> Uuid {
+    let properties = if labels == STEP {
+        json!({"level": 2, "kind": "workflow_step"})
+    } else {
+        json!({})
+    };
+    member_with(
+        pool, author, group, visibility, labels, properties, 2, plans,
+    )
+    .await
+}
+
+/// [`member`] with the claim's `properties` and the `level` its `executes`
+/// edges state spelled out.
+#[allow(clippy::too_many_arguments)]
+async fn member_with(
+    pool: &PgPool,
+    author: Uuid,
+    group: Uuid,
+    visibility: &str,
+    labels: &[&str],
+    properties: serde_json::Value,
+    level: i32,
+    plans: &[Uuid],
+) -> Uuid {
     let id = Uuid::new_v4();
     let labels: Vec<String> = labels.iter().map(|l| (*l).to_string()).collect();
     sqlx::query(
         "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
-                             visibility, owner_group_id, labels) \
-         VALUES ($1, 'm482 plan claim ' || $1::text, $2, 0.7, $3, true, $4, $5, $6)",
+                             visibility, owner_group_id, labels, properties) \
+         VALUES ($1, 'm482 plan claim ' || $1::text, $2, 0.7, $3, true, $4, $5, $6, $7)",
     )
     .bind(id)
     .bind(id.as_bytes().repeat(2))
@@ -89,22 +117,29 @@ async fn member(
     .bind(visibility)
     .bind(group)
     .bind(&labels)
+    .bind(&properties)
     .execute(pool)
     .await
     .expect("seed a claim");
     for wf in plans {
-        sqlx::query(
-            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
-                                properties) \
-             VALUES ($1, 'workflow', $2, 'claim', 'executes', '{\"level\": 2}'::jsonb)",
-        )
-        .bind(wf)
-        .bind(id)
-        .execute(pool)
-        .await
-        .expect("seed an executes edge");
+        executes(pool, *wf, id, level).await;
     }
     id
+}
+
+/// `claim` in the plan of `workflow`, at `level`.
+async fn executes(pool: &PgPool, workflow: Uuid, claim: Uuid, level: i32) {
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         VALUES ($1, 'workflow', $2, 'claim', 'executes', jsonb_build_object('level', $3::int))",
+    )
+    .bind(workflow)
+    .bind(claim)
+    .bind(level)
+    .execute(pool)
+    .await
+    .expect("seed an executes edge");
 }
 
 /// An oauth client of `agent` granting `scopes`.
@@ -133,6 +168,10 @@ fn act(client_id: Uuid) -> Option<PlanMemberAdminAct> {
 }
 
 const STEP: &[&str] = &["workflow_step"];
+
+fn phase_kind() -> serde_json::Value {
+    json!({"level": 1, "kind": "workflow_step"})
+}
 
 /// * `w` writes team `g`; `s` recorded itself as submitter of the public plan
 ///   `wf` of `g` and writes no team; `n` is an outsider.
@@ -173,7 +212,7 @@ async fn world(pool: PgPool) -> World {
     let z_client = client(&pool, z, &["claims:admin"]).await;
     let z_bare = client(&pool, z, &["claims:write"]).await;
     let wf = plan(&pool, "m482-plan", g, s).await;
-    let phase = member(&pool, w, g, "public", STEP, &[wf]).await;
+    let phase = member_with(&pool, w, g, "public", STEP, phase_kind(), 1, &[wf]).await;
     let one = member(&pool, w, g, "public", STEP, &[wf]).await;
     let two = member(&pool, w, g, "public", STEP, &[wf]).await;
     let added = member(&pool, z, z_g, "public", STEP, &[wf]).await;
@@ -274,7 +313,17 @@ impl World {
 
     /// The definer called directly, as `z` with its granted client.
     async fn raw(&self, call: Raw) -> Result<(), (String, String)> {
-        let viewer = Viewer::resolve(&self.pool, self.z).await.expect("resolve");
+        self.raw_as(self.z, Some(self.z_client), call).await
+    }
+
+    /// The definer called directly, as `agent` presenting `client`.
+    async fn raw_as(
+        &self,
+        agent: Uuid,
+        client: Option<Uuid>,
+        call: Raw,
+    ) -> Result<(), (String, String)> {
+        let viewer = Viewer::resolve(&self.pool, agent).await.expect("resolve");
         let mut tx = self.scoped.begin_as(&viewer).await.expect("begin_as");
         let conn: &mut PgConnection = &mut tx;
         sqlx::query(
@@ -287,7 +336,7 @@ impl World {
         .bind(call.relationship)
         .bind(call.properties)
         .bind(call.digest)
-        .bind(self.z_client)
+        .bind(client)
         .execute(conn)
         .await
         .map_err(|e| code(DbError::from(e)))?;
@@ -1746,12 +1795,15 @@ async fn a_step_only_the_caller_put_in_the_plan_is_no_link_source(pool: PgPool) 
     assert_eq!(w.removed().await, (1, 0));
 }
 
-/// The two definers state one admission and one rule for the source claim.
+/// The two definers state one admission and one rule for the source claim. Only
+/// the add asks more (523): a removal takes out a `step_follows` link, which is
+/// structure.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_two_definers_share_their_admission_and_source_rule(pool: PgPool) {
     let bodies: Vec<String> = sqlx::query_scalar(
         "SELECT prosrc FROM pg_proc WHERE proname IN ('epigraph_add_plan_claim_link', \
-                                                      'epigraph_remove_plan_step_link')",
+                                                      'epigraph_remove_plan_step_link') \
+          ORDER BY proname",
     )
     .fetch_all(&pool)
     .await
@@ -1772,5 +1824,1045 @@ async fn the_two_definers_share_their_admission_and_source_rule(pool: PgPool) {
         ),
     ] {
         assert_eq!(part(a, from, to), part(b, from, to));
+    }
+    assert!(
+        a.contains("v_structural"),
+        "the add tells the two kinds apart"
+    );
+    assert!(!b.contains("v_structural"), "the removal does not");
+}
+
+/// A later generation of the team's workflow that a second team `h` owns, which
+/// reuses the first team's thesis, phases and steps and adds its own.
+struct Later {
+    /// Writes `h` only; writes both teams.
+    v: Uuid,
+    both: Uuid,
+    h: Uuid,
+    wf: Uuid,
+    thesis: Uuid,
+    my_phase: Uuid,
+    my_step: Uuid,
+    /// An evolved step: its level and lineage, no kind and no label.
+    my_evolved: Uuid,
+    my_operation: Uuid,
+}
+
+async fn later(w: &World) -> Later {
+    let (m, _) = fixture::seed_human_operator(&w.pool, "m523-team-admin").await;
+    let h = fixture::verb_team_group(&w.pool, "m523-team", m).await;
+    let (v, _) = fixture::seed_human_operator(&w.pool, "m523-writer").await;
+    fixture::verb_team_group_add(&w.pool, h, v, "writer").await;
+    let (both, _) = fixture::seed_human_operator(&w.pool, "m523-both").await;
+    fixture::verb_team_group_add(&w.pool, h, both, "writer").await;
+    fixture::verb_team_group_add(&w.pool, w.g, both, "writer").await;
+    let wf = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, metadata, visibility, \
+                                owner_group_id) \
+         VALUES ($1, 'm482-plan', 1, 'm482-plan', '{}'::jsonb, 'public', $2)",
+    )
+    .bind(wf)
+    .bind(h)
+    .execute(&w.pool)
+    .await
+    .expect("the later generation");
+    for (claim, level) in [(w.phase, 1), (w.one, 2), (w.two, 2)] {
+        executes(&w.pool, wf, claim, level).await;
+    }
+    let thesis = member_with(
+        &w.pool,
+        w.w,
+        w.g,
+        "public",
+        &["workflow_thesis"],
+        json!({"level": 0, "kind": "workflow_thesis"}),
+        0,
+        &[w.wf, wf],
+    )
+    .await;
+    let my_phase = member_with(&w.pool, v, h, "public", STEP, phase_kind(), 1, &[wf]).await;
+    let my_step = member(&w.pool, v, h, "public", STEP, &[wf]).await;
+    let my_evolved = member_with(&w.pool, v, h, "public", &[], json!({"level": 2}), 2, &[wf]).await;
+    sqlx::query("UPDATE claims SET step_lineage_id = gen_random_uuid() WHERE id = $1")
+        .bind(my_evolved)
+        .execute(&w.pool)
+        .await
+        .expect("an evolved step's lineage");
+    let my_operation = member_with(
+        &w.pool,
+        v,
+        h,
+        "public",
+        &["workflow_atom"],
+        json!({"level": 3, "kind": "workflow_atom"}),
+        3,
+        &[wf],
+    )
+    .await;
+    Later {
+        v,
+        both,
+        h,
+        wf,
+        thesis,
+        my_phase,
+        my_step,
+        my_evolved,
+        my_operation,
+    }
+}
+
+impl Later {
+    fn call(&self, source: Uuid, target: Uuid, relationship: &'static str) -> Raw {
+        Raw {
+            workflow: self.wf,
+            source,
+            target,
+            relationship,
+            properties: json!({}),
+            digest: None,
+        }
+    }
+}
+
+fn lnk01<T>() -> Result<T, (String, String)> {
+    Err(("LNK01".into(), "42501".into()))
+}
+
+/// The plan's order and nesting out of a reused claim are open to a writer of
+/// the generation's team; each link is the source claim's team's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_generations_team_orders_and_nests_its_plan(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    for (source, target, relationship) in [
+        (l.thesis, l.my_phase, "decomposes_to"),
+        (w.phase, l.my_step, "decomposes_to"),
+        (w.phase, l.my_phase, "phase_follows"),
+        (w.one, l.my_step, "step_follows"),
+        (w.one, l.my_evolved, "step_follows"),
+    ] {
+        let (edge, created) = w
+            .link(l.v, l.wf, (source, target, relationship), None, false)
+            .await
+            .unwrap_or_else(|e| panic!("{relationship}: {e:?}"));
+        let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM edges WHERE id = $1")
+            .bind(edge)
+            .fetch_one(&w.pool)
+            .await
+            .expect("the edge");
+        assert_eq!((created, owner), (true, w.g), "{relationship}");
+    }
+    assert_eq!(w.written().await, (5, 5));
+}
+
+/// Any other link out of a reused claim takes a writer of the team that owns
+/// it, or the admin arm: whatever its relationship is called, it is judged by
+/// the level and kind of both claims and by their level in this plan.
+#[sqlx::test(migrations = "../../migrations")]
+async fn any_other_link_takes_a_writer_of_the_source_claims_team(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let odd = member_with(
+        &w.pool,
+        l.v,
+        l.h,
+        "public",
+        STEP,
+        json!({"level": 2, "kind": "workflow_step"}),
+        3,
+        &[l.wf],
+    )
+    .await;
+    let unkind = member_with(
+        &w.pool,
+        l.v,
+        l.h,
+        "public",
+        &[],
+        json!({"level": 2}),
+        2,
+        &[l.wf],
+    )
+    .await;
+    // The first team's own, of no kind; its generation executes it alone.
+    let plans = [w.wf, l.wf];
+    let plain = member_with(
+        &w.pool,
+        w.w,
+        w.g,
+        "public",
+        STEP,
+        json!({"level": 2}),
+        2,
+        &plans,
+    )
+    .await;
+    sqlx::query("UPDATE claims SET labels = '{workflow_thesis}' WHERE id = $1")
+        .bind(plain)
+        .execute(&w.pool)
+        .await
+        .expect("a label that is no step's");
+    // A step's level and a lineage, of another kind: the first team's, then the
+    // second's.
+    let kind = || json!({"level": 2, "kind": "workflow_thesis"});
+    let from_other = member_with(&w.pool, w.w, w.g, "public", &[], kind(), 2, &plans).await;
+    let to_other = member_with(&w.pool, l.v, l.h, "public", &[], kind(), 2, &[l.wf]).await;
+    sqlx::query("UPDATE claims SET step_lineage_id = gen_random_uuid() WHERE id = ANY ($1)")
+        .bind([from_other, to_other])
+        .execute(&w.pool)
+        .await
+        .expect("their lineages");
+    // A step of the first team's that the second's plan holds at level 3.
+    let step = json!({"level": 2, "kind": "workflow_step"});
+    let from_odd = member_with(&w.pool, w.w, w.g, "public", STEP, step, 3, &plans).await;
+    // Its `executes` edges say level 2, the claim itself says 1.
+    let shallow = member_with(&w.pool, w.w, w.g, "public", STEP, phase_kind(), 2, &plans).await;
+    // Its `executes` edge says level 1, the claim itself says 2.
+    let deep = member_with(
+        &w.pool,
+        l.v,
+        l.h,
+        "public",
+        STEP,
+        json!({"level": 2, "kind": "workflow_step"}),
+        1,
+        &[l.wf],
+    )
+    .await;
+    let stated = Raw {
+        properties: json!({"rationale": "stated"}),
+        ..l.call(w.one, l.my_step, "step_follows")
+    };
+    let mut calls = vec![
+        (
+            "a step's operation",
+            l.call(w.one, l.my_operation, "decomposes_to"),
+        ),
+        (
+            "a step under a step",
+            l.call(w.one, l.my_step, "decomposes_to"),
+        ),
+        (
+            "a step under a thesis",
+            l.call(l.thesis, l.my_step, "decomposes_to"),
+        ),
+        (
+            "an operation under a phase",
+            l.call(w.phase, l.my_operation, "decomposes_to"),
+        ),
+        (
+            "an operation after a step",
+            l.call(w.one, l.my_operation, "step_follows"),
+        ),
+        (
+            "a step after a phase",
+            l.call(w.phase, l.my_step, "step_follows"),
+        ),
+        (
+            "a phase after a step",
+            l.call(w.one, l.my_phase, "phase_follows"),
+        ),
+        ("steps as phases", l.call(w.one, l.my_step, "phase_follows")),
+        (
+            "phases as steps",
+            l.call(w.phase, l.my_phase, "step_follows"),
+        ),
+        (
+            "a step this plan holds at another level",
+            l.call(w.one, odd, "step_follows"),
+        ),
+        (
+            "a claim with neither kind nor lineage",
+            l.call(w.one, unkind, "step_follows"),
+        ),
+        (
+            "out of a claim with neither kind nor lineage",
+            l.call(plain, l.my_step, "step_follows"),
+        ),
+        (
+            "a thesis over a claim of another level",
+            l.call(l.thesis, deep, "decomposes_to"),
+        ),
+        (
+            "out of a step this plan holds at another level",
+            l.call(from_odd, l.my_step, "step_follows"),
+        ),
+        (
+            "out of a claim of another kind with a lineage",
+            l.call(from_other, l.my_step, "step_follows"),
+        ),
+        (
+            "to a claim of another kind with a lineage",
+            l.call(w.one, to_other, "step_follows"),
+        ),
+        (
+            "out of a claim of another level",
+            l.call(shallow, l.my_step, "step_follows"),
+        ),
+        ("an order with a rationale", stated),
+    ];
+    calls.extend(
+        ACCEPTED[3..]
+            .iter()
+            .map(|r| (*r, l.call(w.one, l.my_step, r))),
+    );
+    // A membership that has ended says nothing about a claim's level.
+    w.harness(&format!(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties, valid_from, valid_to) \
+         VALUES ('{}', 'workflow', '{}', 'claim', 'executes', '{{\"level\": 3}}', \
+                 now() - interval '2 hours', now() - interval '1 hour')",
+        l.wf, l.my_step
+    ))
+    .await;
+    let after = l.call(w.two, l.my_step, "step_follows");
+    w.orders(&l, &after, "a step held at another level before")
+        .await;
+    let count = i64::try_from(calls.len()).expect("small");
+    for (what, call) in &calls {
+        assert_eq!(w.raw_as(l.v, None, call.clone()).await, lnk01(), "{what}");
+        assert_eq!(w.written().await, (0, 0), "{what}: nothing written");
+    }
+    // The same calls, by those who may.
+    let v_client = client(&w.pool, l.v, &["claims:admin"]).await;
+    for (who, agent, client, arm) in [
+        ("a writer of both teams", l.both, None, "owner_group_writer"),
+        ("an admin", w.z, Some(w.z_client), "admin"),
+        (
+            "a writer of the plan with an admin grant",
+            l.v,
+            Some(v_client),
+            "admin",
+        ),
+    ] {
+        // 407 (`DCR01`) lets a session that writes neither attach above no root,
+        // so each target has a parent of its own team.
+        for target in [l.my_step, l.my_operation, deep] {
+            w.seed_link(l.my_phase, target, "decomposes_to", None).await;
+        }
+        for (what, call) in &calls {
+            w.raw_as(agent, client, call.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{who}, {what}: {e:?}"));
+        }
+        let audit: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT details->>'arm', count(*) FROM security_events \
+              WHERE event_type = 'workflows.plan_claim_link_write' \
+                AND details->>'acting_agent' = $1::text AND details->>'edge_owner' = $2::text \
+                AND (details->>'client_id') IS NOT DISTINCT FROM $3::text \
+              GROUP BY 1",
+        )
+        .bind(agent)
+        .bind(w.g)
+        .bind(client)
+        .fetch_all(&w.pool)
+        .await
+        .expect("audit rows");
+        assert_eq!(audit, [(arm.to_string(), count)], "{who}");
+        sqlx::query("DELETE FROM edges WHERE source_type = 'claim' AND target_type = 'claim'")
+            .execute(&w.pool)
+            .await
+            .expect("clear the links");
+    }
+    // The first team's writer, over its own generation.
+    w.raw_as(
+        w.w,
+        None,
+        Raw {
+            workflow: w.wf,
+            ..l.call(w.one, w.two, "supports")
+        },
+    )
+    .await
+    .expect("the first team's writer");
+}
+
+/// A writer of the source's team counts only while the membership is live and
+/// the session is stamped for that team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_source_teams_authority_is_read_live(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let viewer = Viewer::resolve(&w.pool, l.both).await.expect("resolve");
+    let supports = "SELECT count(*) FROM public.epigraph_add_plan_claim_link($1, $2, $3, \
+                    'supports', '{}'::jsonb, gen_random_uuid(), now(), NULL, NULL, NULL, NULL, \
+                    NULL, false)";
+    for (what, stamp, revoke, admitted) in [
+        ("PREMISE: live and stamped", false, false, true),
+        ("not stamped for the source's team", true, false, false),
+        ("revoked after the stamp", false, true, false),
+    ] {
+        let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+        if stamp {
+            let left: String = sqlx::query_scalar(
+                "SELECT set_config('epigraph.writable_group_ids', \
+                        array_to_string(array_remove(public.epigraph_writable_groups(), $1), ','), \
+                        true)",
+            )
+            .bind(w.g)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("narrow the stamp");
+            assert!(left.contains(&l.h.to_string()), "PREMISE: {left}");
+        }
+        if revoke {
+            sqlx::query(
+                "UPDATE group_memberships SET revoked_at = now() \
+                  WHERE group_id = $1 AND agent_id = $2",
+            )
+            .bind(w.g)
+            .bind(l.both)
+            .execute(&w.pool)
+            .await
+            .expect("revoke");
+        }
+        let got = sqlx::query_scalar::<_, i64>(supports)
+            .bind(l.wf)
+            .bind(w.one)
+            .bind(l.my_step)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| code(DbError::from(e)));
+        let want = if admitted { Ok(1) } else { lnk01() };
+        assert_eq!(got, want, "{what}");
+    }
+}
+
+/// A public link already stored is answered to a caller who could not write
+/// it; one the caller cannot read is refused as if it were not there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stored_statement_is_answered_and_a_private_one_is_not_told(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let stored = w.seed_link(w.one, w.two, "supports", None).await;
+    let hidden = w.seed_link(w.one, l.my_step, "supports", None).await;
+    sqlx::query("UPDATE edges SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(hidden)
+        .bind(w.g)
+        .execute(&w.pool)
+        .await
+        .expect("a private link");
+    assert_eq!(
+        w.link(l.v, l.wf, (w.one, w.two, "supports"), None, true)
+            .await,
+        Ok((stored, false))
+    );
+    let viewer = Viewer::resolve(&w.pool, l.v).await.expect("resolve");
+    let mut texts = Vec::new();
+    for target in [l.my_step, l.my_evolved] {
+        let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+        let refused = EdgeRepository::create_plan_claim_link_signed_conn(
+            &mut tx,
+            None,
+            l.wf,
+            w.one,
+            target,
+            "supports",
+            json!({}),
+            None,
+            true,
+        )
+        .await
+        .expect_err("not the caller's to write");
+        assert!(refused.is_source_claim_link_refusal(), "{refused:?}");
+        texts.push(refused.to_string());
+    }
+    assert_eq!(
+        texts[0], texts[1],
+        "one text, with or without a private link"
+    );
+    assert_eq!(w.written().await, (2, 0), "nothing written");
+}
+
+/// A step's operation decides whether the step's belief is its own or derived
+/// (`epigraph_claim_is_compound`), so only the step's team or the admin arm
+/// writes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reused_step_stays_a_leaf_until_its_team_gives_it_an_operation(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let compound = || async {
+        sqlx::query_scalar::<_, bool>("SELECT public.epigraph_claim_is_compound($1)")
+            .bind(w.one)
+            .fetch_one(&w.pool)
+            .await
+            .expect("compound?")
+    };
+    assert!(!compound().await, "PREMISE: a leaf");
+    let operation = l.call(w.one, l.my_operation, "decomposes_to");
+    assert_eq!(w.raw_as(l.v, None, operation.clone()).await, lnk01());
+    for (relationship, target) in [("step_follows", l.my_step), ("step_follows", l.my_evolved)] {
+        w.raw_as(l.v, None, l.call(w.one, target, relationship))
+            .await
+            .expect("the plan's order");
+    }
+    assert!(!compound().await, "the later generation left it a leaf");
+    w.raw_as(l.both, None, operation)
+        .await
+        .expect("a writer of the step's team");
+    assert!(compound().await, "PREMISE: such a link makes it a compound");
+}
+
+/// What the definer answers about an order between two claims alone.
+const ORDER_CASES: [(&str, i32); 2] = [("step_follows", 2), ("phase_follows", 1)];
+
+fn step_or_phase(level: i32) -> serde_json::Value {
+    json!({"level": level, "kind": "workflow_step"})
+}
+
+impl World {
+    /// One claim of the first team per entry, in its generation, and in the
+    /// later one where the entry says so.
+    async fn chain_of(&self, l: &Later, level: i32, shared: &[bool]) -> Vec<Uuid> {
+        let mut out = Vec::new();
+        for shared in shared {
+            let both = [self.wf, l.wf];
+            let plans = if *shared { &both[..] } else { &both[..1] };
+            let kind = step_or_phase(level);
+            out.push(
+                member_with(
+                    &self.pool, self.w, self.g, "public", STEP, kind, level, plans,
+                )
+                .await,
+            );
+        }
+        out
+    }
+
+    /// The definer's answer to `agent`, with its text, rolled back: `Ok(true)`
+    /// is a new link.
+    async fn asks(&self, agent: Uuid, client: Option<Uuid>, call: &Raw) -> Result<bool, DbError> {
+        let viewer = Viewer::resolve(&self.pool, agent).await.expect("resolve");
+        let mut tx = self.scoped.begin_as(&viewer).await.expect("begin_as");
+        sqlx::query_scalar(
+            "SELECT out_created FROM public.epigraph_add_plan_claim_link($1, $2, $3, $4, $5, \
+                 gen_random_uuid(), now(), NULL, NULL, NULL, $6, gen_random_uuid(), false)",
+        )
+        .bind(call.workflow)
+        .bind(call.source)
+        .bind(call.target)
+        .bind(call.relationship)
+        .bind(&call.properties)
+        .bind(client)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(DbError::from)
+    }
+
+    /// The order is refused by its own text, which says `why`.
+    async fn no_order(&self, l: &Later, call: &Raw, why: &str, what: &str) {
+        let refused = self
+            .asks(l.v, None, call)
+            .await
+            .expect_err(&format!("{what}: not that plan's order"));
+        assert!(refused.is_plan_order_refusal(), "{what}: {refused}");
+        assert!(refused.is_source_claim_link_refusal(), "{what}: {refused}");
+        assert!(refused.to_string().contains(why), "{what}: {refused}");
+    }
+
+    async fn orders(&self, l: &Later, call: &Raw, what: &str) {
+        let got = self.asks(l.v, None, call).await;
+        assert!(matches!(got, Ok(true)), "{what}: {got:?}");
+    }
+}
+
+const NOT_ITS_ORDER: &str = "does not lead from this one to that one";
+
+/// Between two claims a live generation of their team executes, another team's
+/// generation states only the order that generation has along its own chain,
+/// next to each other or further apart, steps and phases alike. A writer of the
+/// claims' team and the admin arm state any.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_between_a_live_generations_claims_is_that_generations(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    for (relationship, level) in ORDER_CASES {
+        // The first team runs `[a, x, y, b]` and, unlinked to it, `[c]`.
+        let chain = w
+            .chain_of(&l, level, &[true, false, false, true, true])
+            .await;
+        let (a, b, c) = (chain[0], chain[3], chain[4]);
+        for pair in chain[..4].windows(2) {
+            w.seed_link(pair[0], pair[1], relationship, None).await;
+        }
+        let before = w.written().await;
+        for (what, source, target) in [
+            ("its last before its first", b, a),
+            ("an unlinked one before its first", c, a),
+            ("an unlinked one after its last", b, c),
+            ("an unlinked one after its first", a, c),
+        ] {
+            let what = format!("{relationship}: {what}");
+            let call = l.call(source, target, relationship);
+            w.no_order(&l, &call, NOT_ITS_ORDER, &what).await;
+            for (agent, client) in [(l.both, None), (w.z, Some(w.z_client))] {
+                let got = w.asks(agent, client, &call).await;
+                assert!(matches!(got, Ok(true)), "{what}: {got:?}");
+            }
+        }
+        assert_eq!(w.written().await, before, "{relationship}: nothing written");
+        w.orders(
+            &l,
+            &l.call(a, b, relationship),
+            "what its chain implies, further apart",
+        )
+        .await;
+
+        // A chain that runs in a circle ends the search, found or not.
+        w.seed_link(b, a, relationship, None).await;
+        w.orders(&l, &l.call(a, b, relationship), "round the circle")
+            .await;
+        w.no_order(
+            &l,
+            &l.call(a, c, relationship),
+            NOT_ITS_ORDER,
+            "beside a circle",
+        )
+        .await;
+    }
+}
+
+/// Only what that generation runs now makes its order: a link withdrawn,
+/// private, of another relationship or never decided does not lead anywhere, nor
+/// does one through a claim it no longer executes. A generation that is retired,
+/// or runs one of the two alone, orders nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn that_order_is_read_from_live_public_links_of_a_live_plan(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    for (relationship, level) in ORDER_CASES {
+        let chain = w.chain_of(&l, level, &[true, false, true]).await;
+        let (a, x, b) = (chain[0], chain[1], chain[2]);
+        w.seed_link(a, x, relationship, None).await;
+        let edge = w.seed_link(x, b, relationship, None).await;
+        let ahead = l.call(a, b, relationship);
+        let back = l.call(b, a, relationship);
+        w.orders(&l, &ahead, "PREMISE").await;
+        w.no_order(&l, &back, NOT_ITS_ORDER, "PREMISE").await;
+
+        let withdrawn = "valid_to = now() - interval '1 minute'";
+        let other = if level == 2 {
+            "relationship = 'phase_follows'"
+        } else {
+            "relationship = 'step_follows'"
+        };
+        let private = format!("visibility = 'group', owner_group_id = '{}'", w.g);
+        for change in [withdrawn, other, &private] {
+            let restore = format!(
+                "valid_to = NULL, relationship = '{relationship}', visibility = 'public', \
+                 owner_group_id = '{}'",
+                w.g
+            );
+            w.harness(&format!("UPDATE edges SET {change} WHERE id = '{edge}'"))
+                .await;
+            w.no_order(&l, &ahead, NOT_ITS_ORDER, change).await;
+            w.no_order(&l, &back, NOT_ITS_ORDER, change).await;
+            w.harness(&format!("UPDATE edges SET {restore} WHERE id = '{edge}'"))
+                .await;
+            w.orders(&l, &ahead, "restored").await;
+        }
+
+        // A link still a candidate, in the committed one's place.
+        w.harness(&format!("DELETE FROM edges WHERE id = '{edge}'"))
+            .await;
+        w.harness(&format!(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                candidate_state) \
+             VALUES ('{x}', 'claim', '{b}', 'claim', '{relationship}', 'candidate')"
+        ))
+        .await;
+        w.no_order(&l, &ahead, NOT_ITS_ORDER, "a candidate").await;
+        w.harness(&format!(
+            "DELETE FROM edges WHERE source_id = '{x}' AND target_id = '{b}'"
+        ))
+        .await;
+        w.seed_link(x, b, relationship, None).await;
+
+        // The first team's plan without the middle, then without one end.
+        let leaves = |claim: Uuid, set: &'static str| {
+            let sql = format!(
+                "UPDATE edges SET valid_to = {set} WHERE target_id = '{claim}' \
+                    AND source_id = '{}' AND relationship = 'executes'",
+                w.wf
+            );
+            let w = &w;
+            async move { w.harness(&sql).await }
+        };
+        leaves(x, "now() - interval '1 minute'").await;
+        w.no_order(&l, &ahead, NOT_ITS_ORDER, "the middle is gone")
+            .await;
+        leaves(x, "NULL").await;
+        // Nor does that generation run a claim it only refers to.
+        for (from, to) in [("executes", "relates_to"), ("relates_to", "executes")] {
+            w.harness(&format!(
+                "UPDATE edges SET relationship = '{to}' WHERE target_id = '{x}' \
+                    AND source_id = '{}' AND relationship = '{from}'",
+                w.wf
+            ))
+            .await;
+            if to == "relates_to" {
+                w.no_order(&l, &ahead, NOT_ITS_ORDER, "the middle is not run")
+                    .await;
+            }
+        }
+        w.orders(&l, &ahead, "run again").await;
+        for end in [a, b] {
+            leaves(end, "now() - interval '1 minute'").await;
+            w.orders(&l, &back, "it runs one of the two alone").await;
+            leaves(end, "NULL").await;
+        }
+        w.no_order(&l, &back, NOT_ITS_ORDER, "both again").await;
+
+        // Every live generation of that team is asked, not one of them.
+        let first = plan(&w.pool, "m523-other-order", w.g, w.w).await;
+        let second = Uuid::from_u128(u128::MAX - u128::try_from(level).expect("a level"));
+        w.harness(&format!(
+            "UPDATE workflows SET id = '{second}' WHERE id = '{first}'"
+        ))
+        .await;
+        for claim in [a, b] {
+            executes(&w.pool, second, claim, level).await;
+        }
+        w.harness(&format!(
+            "UPDATE workflows SET canonical_name = 'm482-plan', generation = 7 + {level} \
+              WHERE id = '{second}'"
+        ))
+        .await;
+        // Asked in id order, so the one without the order comes last.
+        assert!(second > w.wf, "PREMISE");
+        w.no_order(&l, &ahead, NOT_ITS_ORDER, "one generation without it")
+            .await;
+        for wf in [second, w.wf] {
+            w.harness(&format!(
+                "UPDATE workflows SET retired_at = now() WHERE id = '{wf}'"
+            ))
+            .await;
+            if wf == second {
+                w.orders(&l, &ahead, "the other one is retired").await;
+            }
+        }
+        w.orders(&l, &back, "no live generation runs them").await;
+        w.harness(&format!(
+            "UPDATE workflows SET retired_at = NULL WHERE id = '{}'",
+            w.wf
+        ))
+        .await;
+    }
+}
+
+const NOT_NESTED: &str = "does not have that one under this one";
+
+/// Another team's live generation of the plan's name is asked as the claims' own
+/// team's is, whoever owns the claims. A retired one and the generations of the
+/// team that writes are not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_is_also_another_teams_live_generations_of_the_name(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let row = |set: String| {
+        let (w, wf) = (&w, w.wf);
+        async move {
+            w.harness(&format!("UPDATE workflows SET {set} WHERE id = '{wf}'"))
+                .await;
+        }
+    };
+    for (relationship, level) in ORDER_CASES {
+        let kind = step_or_phase(level);
+        let chain = w.chain_of(&l, level, &[true, false]).await;
+        let (first, middle) = (chain[0], chain[1]);
+        // The admin's group owns it; it has no plan of its own.
+        let last = member_with(
+            &w.pool,
+            w.z,
+            w.z_g,
+            "public",
+            STEP,
+            kind,
+            level,
+            &[w.wf, l.wf],
+        )
+        .await;
+        w.seed_link(first, middle, relationship, None).await;
+        w.seed_link(middle, last, relationship, None).await;
+        let (ahead, back) = (
+            l.call(first, last, relationship),
+            l.call(last, first, relationship),
+        );
+        w.orders(&l, &ahead, "its own order").await;
+        w.no_order(&l, &back, NOT_ITS_ORDER, "of the same name")
+            .await;
+        let admin = w.asks(w.z, Some(w.z_client), &back).await;
+        assert!(matches!(admin, Ok(true)), "the admin arm: {admin:?}");
+
+        for (set, restore) in [
+            (
+                "retired_at = now()".to_string(),
+                "retired_at = NULL".to_string(),
+            ),
+            (
+                format!("owner_group_id = '{}'", l.h),
+                format!("owner_group_id = '{}'", w.g),
+            ),
+        ] {
+            let what = set.clone();
+            row(set).await;
+            w.orders(&l, &back, &what).await;
+            row(restore).await;
+        }
+        w.no_order(&l, &back, NOT_ITS_ORDER, "restored").await;
+    }
+}
+
+/// Between two claims a protected generation runs, a new nesting takes the
+/// source claim's team or an admin too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_nesting_between_a_live_generations_claims_is_that_generations(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let phase = w.chain_of(&l, 1, &[true]).await[0];
+    let step = w.chain_of(&l, 2, &[true]).await[0];
+    // The step is under another phase of that plan already.
+    w.seed_link(w.phase, step, "decomposes_to", None).await;
+    let call = l.call(phase, step, "decomposes_to");
+    w.no_order(&l, &call, NOT_NESTED, "a reused step under a reused phase")
+        .await;
+    for (agent, client) in [(l.both, None), (w.z, Some(w.z_client))] {
+        let got = w.asks(agent, client, &call).await;
+        assert!(matches!(got, Ok(true)), "{got:?}");
+    }
+    w.orders(
+        &l,
+        &l.call(phase, l.my_step, "decomposes_to"),
+        "a step of its own",
+    )
+    .await;
+
+    // No protected generation runs both: the plan nests it.
+    w.harness(&format!(
+        "UPDATE workflows SET retired_at = now() WHERE id = '{}'",
+        w.wf
+    ))
+    .await;
+    w.orders(&l, &call, "no live generation runs them").await;
+}
+
+/// The search ends at its bounds in seconds, and a plan past them is refused to
+/// a caller without the authority by a text that says so, never let through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_too_long_to_follow_is_refused_and_not_waited_for(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let chain = w.chain_of(&l, 2, &[true, false, true]).await;
+    let (a, x, b) = (chain[0], chain[1], chain[2]);
+    w.seed_link(a, x, "step_follows", None).await;
+    w.seed_link(x, b, "step_follows", None).await;
+    let ahead = l.call(a, b, "step_follows");
+    w.orders(&l, &ahead, "PREMISE: a short chain").await;
+    // Bulk rows, without the per-row triggers.
+    let bulk = |sql: String| {
+        let w = &w;
+        async move {
+            w.harness(&format!(
+                "BEGIN; SET LOCAL session_replication_role = replica; {sql}; COMMIT;"
+            ))
+            .await;
+        }
+    };
+    let started = std::time::Instant::now();
+    let members =
+        "INSERT INTO edges (visibility, owner_group_id, source_id, source_type, target_id, \
+                            target_type, relationship)";
+    let g = w.g;
+    for (what, sql) in [
+        (
+            "a plan of too many claims",
+            format!(
+                "{members} SELECT 'public', '{g}', '{}', 'workflow', gen_random_uuid(), 'claim', \
+                        'executes' FROM generate_series(1, 5001)",
+                w.wf
+            ),
+        ),
+        (
+            "too many links between its claims",
+            // 5,041 links among 72 claims, each made up.
+            format!(
+                "CREATE TEMP TABLE m ON COMMIT DROP AS \
+                     SELECT gen_random_uuid() AS id FROM generate_series(1, 72); \
+                 {members} SELECT 'public', '{g}', '{}', 'workflow', id, 'claim', 'executes' FROM m; \
+                 {members} SELECT 'public', '{g}', p.id, 'claim', q.id, 'claim', 'step_follows' \
+                   FROM m p, m q WHERE p.id <> q.id",
+                w.wf
+            ),
+        ),
+        (
+            "too many rows out of one claim",
+            format!(
+                "{members} SELECT 'public', '{g}', '{a}', 'claim', gen_random_uuid(), 'claim', \
+                        'step_follows' FROM generate_series(1, 100001)"
+            ),
+        ),
+    ] {
+        bulk(sql).await;
+        let before = w.written().await;
+        w.no_order(&l, &ahead, "too large to look for an order in", what)
+            .await;
+        w.raw_as(l.v, None, ahead.clone())
+            .await
+            .expect_err("refused, and nothing written");
+        assert_eq!(w.written().await, before, "{what}");
+        let got = w.asks(l.both, None, &ahead).await;
+        assert!(matches!(got, Ok(true)), "{what}, its team: {got:?}");
+        bulk(format!(
+            "DELETE FROM edges e WHERE (e.source_type = 'claim' OR e.source_id = '{}') \
+                AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.id = e.target_id)",
+            w.wf
+        ))
+        .await;
+        w.orders(&l, &ahead, "short again").await;
+    }
+    // Generous: the point is that it does not run for minutes.
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(90), "{took:?}");
+}
+
+/// The first team's order in flight does not open the reverse: where its live
+/// generation runs both claims, the later one is refused before, during and
+/// after.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_in_flight_does_not_open_its_reverse(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let back = l.call(w.two, w.one, "step_follows");
+    w.no_order(&l, &back, NOT_ITS_ORDER, "before").await;
+    let viewer = Viewer::resolve(&w.pool, w.w).await.expect("resolve");
+    let mut first = w.scoped.begin_as(&viewer).await.expect("begin_as");
+    EdgeRepository::create_if_absent_including_retracted_signed_conn(
+        &mut first,
+        None,
+        w.one,
+        "claim",
+        w.two,
+        "claim",
+        "step_follows",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the first team's order");
+    w.no_order(&l, &back, NOT_ITS_ORDER, "in flight").await;
+    first.commit().await.expect("commit");
+    w.no_order(&l, &back, NOT_ITS_ORDER, "after").await;
+    w.orders(
+        &l,
+        &l.call(w.two, l.my_step, "step_follows"),
+        "PREMISE: its own step after it",
+    )
+    .await;
+}
+
+/// The database asks the link's own admin arm of the client record itself: it
+/// is the caller's, active, and grants `claims:admin`. A writer of the
+/// generation's team that names any other client is refused, however the
+/// session was let in.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_admin_arm_for_a_link_reads_the_callers_own_live_grant(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let call = l.call(w.one, l.my_step, "supports");
+    let granted = client(&w.pool, l.v, &["claims:admin"]).await;
+    let bare = client(&w.pool, l.v, &["claims:write", "edges:write"]).await;
+    let got = w.asks(l.v, Some(granted), &call).await;
+    assert!(matches!(got, Ok(true)), "PREMISE: {got:?}");
+    for (what, client) in [
+        ("no client", None),
+        ("a client of nobody", Some(Uuid::new_v4())),
+        ("another agent's live grant", Some(w.z_client)),
+        ("a client without the grant", Some(bare)),
+    ] {
+        assert_eq!(w.raw_as(l.v, client, call.clone()).await, lnk01(), "{what}");
+    }
+    for status in ["pending", "suspended", "revoked"] {
+        w.harness(&format!(
+            "UPDATE oauth_clients SET status = '{status}' WHERE id = '{granted}'"
+        ))
+        .await;
+        assert_eq!(
+            w.raw_as(l.v, Some(granted), call.clone()).await,
+            lnk01(),
+            "a {status} client"
+        );
+    }
+    assert_eq!(w.written().await, (0, 0), "nothing written");
+}
+
+/// Writing for the source's team takes a writer of it: a reader is none, even
+/// on a session stamped for the team. With agent scopes armed, an agent's scope
+/// must reach both that team and the generation's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_source_teams_writer_holds_the_role_and_the_scope(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let (reader, _) = fixture::seed_human_operator(&w.pool, "m523-reader").await;
+    fixture::verb_team_group_add(&w.pool, l.h, reader, "writer").await;
+    fixture::verb_team_group_add(&w.pool, w.g, reader, "reader").await;
+    let supports = |agent: Uuid| {
+        let (w, l) = (&w, &l);
+        async move {
+            let viewer = Viewer::resolve(&w.pool, agent).await.expect("resolve");
+            let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+            sqlx::query(
+                "SELECT set_config('epigraph.writable_group_ids', \
+                        array_to_string(public.epigraph_writable_groups() || $1, ','), true)",
+            )
+            .bind(w.g)
+            .execute(&mut *tx)
+            .await
+            .expect("stamped for the source's team");
+            sqlx::query_scalar::<_, bool>(
+                "SELECT out_created FROM public.epigraph_add_plan_claim_link($1, $2, $3, \
+                     'supports', '{}'::jsonb, gen_random_uuid(), now(), NULL, NULL, NULL, NULL, \
+                     NULL, false)",
+            )
+            .bind(l.wf)
+            .bind(w.one)
+            .bind(l.my_step)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| code(DbError::from(e)))
+        }
+    };
+    assert_eq!(supports(l.both).await, Ok(true), "PREMISE: a writer");
+    assert_eq!(supports(reader).await, lnk01(), "a reader of that team");
+
+    // An operated agent seated in both teams, scoped to the later one alone.
+    let (operator, operator_g) = fixture::seed_human_operator(&w.pool, "m523-operator").await;
+    let (agent, _) = fixture::seed_agent_with_group(&w.pool, "m523-agent").await;
+    w.harness(&format!(
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) \
+         VALUES ('{agent}', '{operator}', '{operator_g}')"
+    ))
+    .await;
+    for group in [w.g, l.h] {
+        fixture::verb_team_group_add(&w.pool, group, operator, "writer").await;
+        fixture::verb_team_group_add(&w.pool, group, agent, "writer").await;
+    }
+    assert_eq!(supports(agent).await, Ok(true), "PREMISE: scopes are off");
+    // The scope check, answering for one of the two teams at a time.
+    for (group, what) in [(w.g, "the source's team"), (l.h, "the generation's")] {
+        w.harness(&format!(
+            "CREATE OR REPLACE FUNCTION public.epigraph_require_agent_scope(p_agent uuid, \
+                 p_group uuid, p_class text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN \
+                 IF p_group = '{group}' THEN RAISE EXCEPTION 'AGS01: out of scope' \
+                     USING ERRCODE = '42501'; END IF; END $$"
+        ))
+        .await;
+        assert_eq!(
+            supports(agent).await,
+            Err(("AGS01".into(), "42501".into())),
+            "the scope does not reach {what}"
+        );
     }
 }
