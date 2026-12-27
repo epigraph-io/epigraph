@@ -77,6 +77,7 @@ jobs:
             args: -p epigraph-db -p epigraph-mcp
           - leg: rest
             args: --workspace --exclude epigraph-db --exclude epigraph-mcp
+            save: true
           - leg: api-features
             args: -p epigraph-api --features genai,tls
           - leg: cli-features
@@ -94,7 +95,13 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
         with:
-          key: ${{ matrix.leg }}
+          # One entry for all legs, written by one leg and only on main, as in
+          # ci.yml: it holds dependencies only, which are a minute or two of a
+          # leg, and the cache quota is per repository. Kept on failure too, so
+          # a red leg does not make the next run start cold.
+          shared-key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.save == true }}
+          cache-on-failure: true
       - name: Check on the floor
         # `+<version>` so a rust-toolchain file, should one be added, cannot
         # silently substitute another toolchain. ARGS is unquoted on purpose:
