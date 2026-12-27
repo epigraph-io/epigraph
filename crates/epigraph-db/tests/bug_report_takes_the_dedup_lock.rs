@@ -1,5 +1,5 @@
 //! The bug-report intake takes the `(content_hash, agent_id)` dedup lock
-//! (migration 513, backlog 5ff7a0c9).
+//! (migration 527, backlog 5ff7a0c9).
 //!
 //! `epigraph_submit_bug_report` inserts a claim inside the database, so the
 //! lock `ClaimRepository::lock_content_hash_agent` takes for every Rust claim
@@ -19,8 +19,8 @@
 //!   for either is as short as any other single writer's.
 //! * `a_repeated_report_is_filed_again`: the lock adds no lookup. The answer
 //!   to a report that already exists is what it was: a new receipt.
-//! * `the_513_undo_and_redo`: `docs/runbooks/513-undo.sql` returns the catalog
-//!   below 513, twice over; 513 applies again after it; `submit_conn` works on
+//! * `the_527_undo_and_redo`: `docs/runbooks/527-undo.sql` returns the catalog
+//!   below 527, twice over; 527 applies again after it; `submit_conn` works on
 //!   both bodies; and both files refuse a body they do not know.
 //!
 //! Every report and every create runs as `epigraph_app` on a stamped
@@ -508,21 +508,21 @@ async fn migrate_to(pool: &PgPool, max: i64) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn the_513_undo_and_redo(pool: PgPool) {
+async fn the_527_undo_and_redo(pool: PgPool) {
     const SIG: &str = "epigraph_submit_bug_report(";
-    let migration = repo_file("migrations/513_bug_report_dedup_lock.sql");
-    let undo = repo_file("docs/runbooks/513-undo.sql");
+    let migration = repo_file("migrations/527_bug_report_dedup_lock.sql");
+    let undo = repo_file("docs/runbooks/527-undo.sql");
 
-    migrate_to(&pool, 512).await;
+    migrate_to(&pool, 526).await;
     let below = functions(&pool).await;
-    migrate_to(&pool, 513).await;
+    migrate_to(&pool, 527).await;
     let at = functions(&pool).await;
     let changed: Vec<&String> = at.symmetric_difference(&below).collect();
-    assert_eq!(changed.len(), 2, "513 changes one function: {changed:?}");
+    assert_eq!(changed.len(), 2, "527 changes one function: {changed:?}");
     assert!(changed.iter().all(|f| f.starts_with(SIG)), "{changed:?}");
 
     let (agent, _) = intake_reporter(&pool, "bdl-undo").await;
-    submit_as(&pool, agent, &report("on 513")).await;
+    submit_as(&pool, agent, &report("on 527")).await;
     for run in ["first", "second"] {
         sqlx::raw_sql(&undo)
             .execute(&pool)
@@ -538,9 +538,9 @@ async fn the_513_undo_and_redo(pool: PgPool) {
     sqlx::raw_sql(&migration)
         .execute(&pool)
         .await
-        .expect("513 applies again");
-    assert_eq!(functions(&pool).await, at, "the redo is 513");
-    submit_as(&pool, agent, &report("on 513 again")).await;
+        .expect("527 applies again");
+    assert_eq!(functions(&pool).await, at, "the redo is 527");
+    submit_as(&pool, agent, &report("on 527 again")).await;
 
     // A body neither file was written against.
     sqlx::raw_sql(
@@ -555,7 +555,7 @@ async fn the_513_undo_and_redo(pool: PgPool) {
     .expect("re-state the body");
     let restated = functions(&pool).await;
     assert_ne!(restated, at, "CALIBRATION: the body moved");
-    for (file, sql) in [("513", &migration), ("513-undo", &undo)] {
+    for (file, sql) in [("527", &migration), ("527-undo", &undo)] {
         // One connection: a refused multi-statement run leaves its explicit
         // transaction open.
         let mut conn = pool.acquire().await.expect("acquire");

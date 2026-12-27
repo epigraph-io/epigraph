@@ -1,30 +1,19 @@
--- 513_bug_report_dedup_lock.sql
--- A bug report takes the `(content_hash, agent_id)` dedup lock before it
--- inserts its claim (backlog 5ff7a0c9, in part).
+-- Undo migration 527 (bug_report_dedup_lock): put 272's body of
+-- `epigraph_submit_bug_report` back.
 --
--- WHY
--- Every Rust claim writer takes that lock (`ClaimRepository::
--- lock_content_hash_agent`), so an idempotent create that runs beside one of
--- them waits for its row and returns it. `epigraph_submit_bug_report` inserts
--- its claim inside the database, where no Rust helper runs.
+-- EFFECT: a bug report no longer takes the `(content_hash, agent_id)` dedup
+-- lock, so a create of the same text by the same agent that runs beside it
+-- does not wait for it. No row changes, and no binary depends on 527.
 --
--- CHANGE (this one body)
--- 272's body plus two statements: the lock's two levels, on the Rust helper's
--- keys (the agent's lock in shared mode, then the pair's), once the input is
--- checked and before the per-reporter lock of `epigraph_bug_report_gate`.
+-- ORDER: run this BEFORE `272-undo.sql` and `207-undo.sql`.
+-- 272's undo re-states the function whatever its body is, and this file then
+-- refuses.
 --
--- THE TWO SIDES MUST AGREE. A change of the Rust helper's keys or modes
--- re-states this function too; `epigraph-db/tests/bug_report_takes_the_dedup_lock.rs`
--- compares the locks both sides really take.
---
--- UNCHANGED: the signature, the answer, every check and its order, the owner,
--- the grants, the `search_path`. The lock looks nothing up: a report that
--- already exists is filed again, under a new id.
---
--- UNDO: `docs/runbooks/513-undo.sql`, BEFORE `272-undo.sql`.
---
--- DEPLOY: after 272. No binary depends on it, in either direction.
-
+-- PRECONDITION: the body must be 527's (or already 272's), else 55000 and
+-- nothing is changed: a later migration that re-stated it is undone first.
+-- Run on the migration (superuser) DSN, in one transaction. Idempotent. 527's
+-- `_sqlx_migrations` row stays; re-introducing the change is a NEW migration.
+BEGIN;
 SET LOCAL lock_timeout = '3s';
 
 DO $$
@@ -35,12 +24,12 @@ BEGIN
      WHERE p.oid = to_regprocedure('public.epigraph_submit_bug_report(text, text, text, text, '
                                    'text, text, text, bytea, bytea, text)');
     IF v_found IS NULL
-       OR v_found NOT IN ('3f5baec5a21321826cb61d6e2053f099') THEN
-        RAISE EXCEPTION '513: public.epigraph_submit_bug_report is not 272''s body '
+       OR v_found NOT IN ('507c6724a35e57c54a30422c2a95f52b',
+                          '3f5baec5a21321826cb61d6e2053f099') THEN
+        RAISE EXCEPTION '527-undo: public.epigraph_submit_bug_report is neither 527''s body nor 272''s '
                         '(found md5 %); nothing was changed', COALESCE(v_found, '(absent)')
             USING ERRCODE = '55000',
-                  HINT = 'Another migration re-stated it, or 272 is not applied. Apply a reconciling '
-                         'migration that carries both deltas instead of this one.';
+                  HINT = 'A later migration re-stated it. Undo that migration first.';
     END IF;
 END $$;
 
@@ -181,24 +170,6 @@ BEGIN
                         'nothing was written' USING ERRCODE = '22023';
     END IF;
 
-    -- 513: the claim's dedup lock (backlog 5ff7a0c9), before any other lock of
-    -- this call. The keys, the modes and the order are
-    -- `ClaimRepository::lock_content_hash_agent`'s, over the digest and the
-    -- author the row below stores: the agent's lock, shared, which a bulk
-    -- writer takes exclusively in place of its pairs; then the pair's. They
-    -- serialize this insert with every other writer of the pair and look
-    -- nothing up: a report that already exists is filed again, as before.
-    -- Both are always taken: re-taking a lock this transaction holds never
-    -- waits, so the Rust side's note of an agent held exclusively is not read.
-    -- The row is private, so the text's lock, which public creates take, is left
-    -- alone.
-    PERFORM pg_catalog.pg_advisory_xact_lock_shared(
-        pg_catalog.hashtext('epigraph.claim_dedup_agent'),
-        pg_catalog.hashtext(v_principal::text));
-    PERFORM pg_catalog.pg_advisory_xact_lock(
-        pg_catalog.hashtext('epigraph.claim_dedup'),
-        pg_catalog.hashtext(pg_catalog.encode(p_content_hash, 'hex') || v_principal::text));
-
     -- THE CALLER (BUG06, BUG07, ROL01) AND THE LIMIT (BUG08), serialized per
     -- reporter: section (c0), the same gate the preflight (c2) runs.
     v_home := public.epigraph_bug_report_gate(v_principal, v_per_hour, v_per_day, true);
@@ -279,8 +250,7 @@ COMMENT ON FUNCTION public.epigraph_submit_bug_report(text, text, text, text, te
     'Migration 207: file one bug report into the configured intake group as the session '
     'principal, who need not be a member of it. Returns the receipt (claim id, submitted_at) '
     'and nothing about the group''s other contents. 272: records the intake marker; an '
-    'invisible-only repro or evidence is absent. 513: takes the claim dedup lock of its '
-    '(content_hash, author) pair first.';
+    'invisible-only repro or evidence is absent.';
 REVOKE EXECUTE ON FUNCTION public.epigraph_submit_bug_report(text, text, text, text, text, text,
                                                              text, bytea, bytea, text)
     FROM PUBLIC;
@@ -299,3 +269,5 @@ DO $$ BEGIN
                 'text, text, text, text, bytea, bytea, text) TO epigraph_app';
     END IF;
 END $$;
+
+COMMIT;

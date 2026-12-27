@@ -190,7 +190,7 @@ impl BugReportRepository {
     /// do: a report filed while a large ingest of the same author runs, or while
     /// another writer has the lock of the same text, is refused after
     /// [`ClaimRepository::AGENT_LOCK_WAIT`]. The definer takes the same lock
-    /// itself (migration 513), which is then no wait.
+    /// itself (migration 527), which is then no wait.
     ///
     /// # Errors
     /// The retryable lock-conflict refusal

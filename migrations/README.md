@@ -71,7 +71,7 @@ of the text, so it takes the text's lock (the same lock with a nil id in the
 agent's place) and a create by id does as it does; a writer of a row that may be
 public takes the pair's and the text's. Those writers still have no find of the
 pair themselves:
-one that writes a pair which already has a row leaves a second row. From 513 the
+one that writes a pair which already has a row leaves a second row. From 527 the
 bug-report intake's database function takes the pair's lock too, on the same
 keys, and has no find either. Raw-SQL fixtures take none. A bulk writer with
 more than 1,024 new pairs takes one lock on the agent with the most of them
@@ -8322,18 +8322,6 @@ the commit that closes it. No block is open.
   binaries. Undo: `docs/runbooks/508-undo.sql`, before `488-undo.sql`. **Validated on throwaway
   databases only.**
 
-- **513**: `bug_report_dedup_lock` (backlog 5ff7a0c9, in part). `epigraph_submit_bug_report` (272's
-  body) takes the claim dedup lock of its `(content_hash, author)` pair, on the keys of
-  `ClaimRepository::lock_content_hash_agent` (the author's in shared mode, then the pair's), once
-  the input is checked and before the per-reporter lock; so a create of the same text by the same
-  agent that runs beside a report waits for it. The row is private, so it takes no lock on the text
-  alone. The lock is all it adds: the signature, the answer (a repeated report is filed again),
-  every check, the owner, the grants and the `search_path` are unchanged. A change of the Rust helper's keys re-states
-  this function. Refuses (55000) over any body but 272's. Pinned by
-  `epigraph-db/tests/bug_report_takes_the_dedup_lock.rs`, which compares the locks both sides take.
-  Undo: `docs/runbooks/513-undo.sql` (md5-guarded, idempotent), BEFORE `272-undo.sql`. **Deploy
-  order:** after 272; none against the binaries. **Validated on throwaway databases only.**
-
 - **514**: `widening_repair_record_maintenance_only` (backlog wave M1222-245). The maintenance
   replay of a publicize, a share or a privatization plan's revert keeps the ids of the claims
   downstream in two unattributed `security_events` rows: `cascade.widening_continued`, and
@@ -8346,6 +8334,18 @@ the commit that closes it. No block is open.
   `docs/runbooks/514-undo.sql`. **Deploy order:** before, or with, the binary. Policy DDL under
   `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a
   throwaway database when written.**
+
+- **527**: `bug_report_dedup_lock` (backlog 5ff7a0c9, in part). `epigraph_submit_bug_report` (272's
+  body) takes the claim dedup lock of its `(content_hash, author)` pair, on the keys of
+  `ClaimRepository::lock_content_hash_agent` (the author's in shared mode, then the pair's), once
+  the input is checked and before the per-reporter lock; so a create of the same text by the same
+  agent that runs beside a report waits for it. The row is private, so it takes no lock on the text
+  alone. The lock is all it adds: the signature, the answer (a repeated report is filed again),
+  every check, the owner, the grants and the `search_path` are unchanged. A change of the Rust helper's keys re-states
+  this function. Refuses (55000) over any body but 272's. Pinned by
+  `epigraph-db/tests/bug_report_takes_the_dedup_lock.rs`, which compares the locks both sides take.
+  Undo: `docs/runbooks/527-undo.sql` (md5-guarded, idempotent), BEFORE `272-undo.sql`. **Deploy
+  order:** after 272; none against the binaries. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

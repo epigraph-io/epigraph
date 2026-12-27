@@ -2268,7 +2268,7 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_refuse_sealed_claim_vector", 212),
     ("epigraph_refuse_sealed_evidence_vector", 212),
     // 207, the bug-report intake (both bodies re-stated by 272, the write's
-    // again by 513, which only adds the claim dedup lock). The write
+    // again by 527, which only adds the claim dedup lock). The write
     // fails LOUD under a non-member owner: its inserts into the FORCEd
     // `claims`, `reasoning_traces` and `evidence` are refused by their WITH
     // CHECK (the owner no longer passes `epigraph_definer_bypass()`), and

@@ -7590,7 +7590,7 @@ impl ClaimRepository {
     /// the public row.
     ///
     /// The bug-report intake inserts its claim in a database function,
-    /// `epigraph_submit_bug_report`, which takes the lock from migration 513
+    /// `epigraph_submit_bug_report`, which takes the lock from migration 527
     /// and has no find. The function computes the key in SQL, so a change of
     /// the key here needs a migration that re-states it there
     /// (`bug_report_takes_the_dedup_lock.rs` compares the two). Raw-SQL
