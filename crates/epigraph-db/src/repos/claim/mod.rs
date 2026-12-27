@@ -4295,6 +4295,7 @@ impl ClaimRepository {
                   AND e.relationship IN ('CORROBORATES', 'corroborates', 'supports',
                                          'refines', 'continues_argument',
                                          'contradicts')
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
                   /* {{VISIBILITY:c}} */ /* {{EDGE_VISIBILITY:e}} */
                 ORDER BY c.{embedding_col} <=> $1::vector
                 LIMIT 50

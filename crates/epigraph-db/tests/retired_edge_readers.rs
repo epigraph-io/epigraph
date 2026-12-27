@@ -1,0 +1,121 @@
+//! Readers of claim-to-claim edges that report an edge as live must skip one
+//! retired through `valid_to` (`epigraph_db::repos::edge::EDGE_IN_FORCE`).
+//!
+//! Each test seeds a live edge, an edge whose `valid_to` has passed, and an
+//! edge whose `valid_to` is still ahead. The live and the scheduled edge must
+//! be read and the retired one must not, so neither "no check", "drops every
+//! edge" nor a bare `valid_to IS NULL` passes.
+
+mod viewer_fixture;
+
+use epigraph_db::ClaimRepository;
+use sqlx::PgPool;
+use std::collections::BTreeSet;
+use uuid::Uuid;
+use viewer_fixture::{public_viewer, seed_agent_with_group, seed_public_claim};
+
+const LIVE: Option<&str> = None;
+const RETIRED: Option<&str> = Some("-1 second");
+const SCHEDULED: Option<&str> = Some("1 hour");
+
+async fn agent(pool: &PgPool) -> Uuid {
+    seed_agent_with_group(pool, "retired-edge").await.0
+}
+
+/// `source --relationship--> target`, with `valid_to = now() + offset`.
+async fn edge(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+    offset: Option<&str>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, 'claim', $3, 'claim', $4)",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .execute(pool)
+    .await
+    .expect("seed edge");
+    set_valid_to(pool, id, offset).await;
+    id
+}
+
+async fn set_valid_to(pool: &PgPool, edge: Uuid, offset: Option<&str>) {
+    let done = sqlx::query("UPDATE edges SET valid_to = now() + $2::interval WHERE id = $1")
+        .bind(edge)
+        .bind(offset)
+        .execute(pool)
+        .await
+        .expect("set valid_to");
+    assert_eq!(done.rows_affected(), 1, "fixture: the edge exists");
+}
+
+/// A centre claim, and one neighbour per edge state, joined to it by
+/// `relationship`; `outgoing` says which end the centre is.
+struct Star {
+    centre: Uuid,
+    live: Uuid,
+    retired: Uuid,
+    scheduled: Uuid,
+}
+
+impl Star {
+    async fn seed(pool: &PgPool, relationship: &str, outgoing: bool) -> Self {
+        let agent = agent(pool).await;
+        let centre = seed_public_claim(pool, agent, "centre").await;
+        let mut far = Vec::new();
+        for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+            let claim = seed_public_claim(pool, agent, name).await;
+            let (s, t) = if outgoing {
+                (centre, claim)
+            } else {
+                (claim, centre)
+            };
+            edge(pool, s, t, relationship, offset).await;
+            far.push(claim);
+        }
+        Self {
+            centre,
+            live: far[0],
+            retired: far[1],
+            scheduled: far[2],
+        }
+    }
+
+    fn in_force(&self) -> BTreeSet<Uuid> {
+        BTreeSet::from([self.live, self.scheduled])
+    }
+
+    fn all(&self) -> [Uuid; 4] {
+        [self.centre, self.live, self.retired, self.scheduled]
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn semantic_neighbors_skip_a_retired_edge(pool: PgPool) {
+    let probe = format!("[{}]", vec!["0.2"; 1536].join(","));
+    let viewer = public_viewer(&pool).await;
+    for outgoing in [true, false] {
+        let star = Star::seed(&pool, "supports", outgoing).await;
+        for id in star.all() {
+            viewer_fixture::set_claim_embedding(&pool, id, &probe).await;
+        }
+        let rows = ClaimRepository::semantic_graph_neighbors(
+            &pool,
+            &viewer,
+            "embedding",
+            &probe,
+            &[star.centre],
+        )
+        .await
+        .expect("semantic_graph_neighbors");
+        let got: BTreeSet<Uuid> = rows.iter().map(|r| r.neighbor_id).collect();
+        assert_eq!(got, star.in_force(), "outgoing={outgoing}");
+    }
+}
