@@ -631,8 +631,12 @@ const CHECK_TOKENS: &[&str] = &["check_scopes(", "has_scope(", "RequireScope", "
 
 /// The functions that may read `claims:admin` without asking for it: for one
 /// verdict, or for acting on another agent's record. It is not a way in.
+/// `live_admin_grant` is `api_admin_arm`'s question alone, with no refusal of
+/// its own: it answers whether the arm is open, and the ingest hands that to the
+/// plan definers, which check the grant again and refuse without it.
 const ADMIN_READERS: &[&str] = &[
     "api_admin_arm",
+    "live_admin_grant",
     "retract_bba",
     "unretract_bba",
     "update_agent",
