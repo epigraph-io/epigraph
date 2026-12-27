@@ -244,6 +244,32 @@ pub struct VerifyReport {
     /// pair is absent here was never asked, for a lasting reason such as an
     /// edge that already joins the two; asking again soon would not help.
     pub unanswered: Vec<(Uuid, Uuid)>,
+    /// Model calls made, a repeated one included.
+    pub model_calls: usize,
+    /// Whether pairs went unanswered because no answer arrived at all, rather
+    /// than because the model declined, or its answer left them out or could
+    /// not be used.
+    pub call_failed: bool,
+}
+
+/// What [`VerifierClient::ask_control`] returns.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ControlReport {
+    /// Whether every control pair got a usable verdict, whatever it says.
+    pub answered: bool,
+    /// Model calls made, a repeated one included.
+    pub model_calls: usize,
+}
+
+/// What [`VerifierClient::ask_about_claim`] returns.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClaimCheck {
+    /// The model refused, or replied twice without a usable verdict.
+    pub declined: bool,
+    /// Model calls made, a repeated one included.
+    pub model_calls: usize,
+    /// No answer arrived. It says nothing about the claim.
+    pub call_failed: bool,
 }
 
 /// Pluggable LLM verifier. The production impl wraps
@@ -278,11 +304,53 @@ pub trait VerifierClient: Send + Sync {
     /// did not answer. The pipeline calls this one, and the sweep leaves the
     /// seeds of those pairs due. The default is for an implementation that
     /// cannot tell a pair it asked about from one it did not: it reports none.
+    ///
+    /// The pipeline passes the pairs that a reply left without a verdict again,
+    /// in smaller batches, down to one pair.
     async fn verify_reporting(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<VerifyReport> {
         Ok(VerifyReport {
             slots: self.verify(pairs).await?,
             unanswered: Vec::new(),
+            model_calls: 0,
+            call_failed: false,
         })
+    }
+
+    /// Ask about fixed pairs that any working model gives a verdict on, through
+    /// the same prompt and reader as every other pair. The pipeline asks when it
+    /// has pairs without a verdict and no verdict to show that the model works.
+    /// The default asks nothing and does not vouch for the model.
+    async fn ask_control(&self) -> anyhow::Result<ControlReport> {
+        Ok(ControlReport::default())
+    }
+
+    /// Ask about `claim` beside a fixed text that any working model gives a
+    /// verdict on, through the same prompt and reader as every pair. The pipeline
+    /// asks when several pairs of the claim were declined: each may have been
+    /// declined for its other claim. The default asks nothing and puts nothing
+    /// down to the claim, so that all its pairs are asked about.
+    async fn ask_about_claim(&self, _claim: Uuid) -> anyhow::Result<ClaimCheck> {
+        Ok(ClaimCheck::default())
+    }
+
+    /// Names what the verdicts depend on besides the claims: the model and the
+    /// question put to it. A pair whose stored verdict came from the same
+    /// verifier is not asked about again while neither claim's text has
+    /// changed. The default, `None`, is for a verifier that is always asked.
+    fn verifier_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Divide `pairs` into the batches the pipeline passes to
+    /// [`Self::verify_reporting`] one at a time, as indices into `pairs`. The
+    /// pipeline writes the verdicts of a batch before it asks for the next.
+    ///
+    /// Implementations keep the order of `pairs`, which is the order of the
+    /// seeds, and leave out a pair they would not ask about: it is then a pair
+    /// without an answer. The default is one batch of everything, for an
+    /// implementation that makes no model call.
+    async fn batches(&self, pairs: &[(Uuid, Uuid)]) -> anyhow::Result<Vec<Vec<usize>>> {
+        Ok(vec![(0..pairs.len()).collect()])
     }
 }
 

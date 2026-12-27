@@ -1801,9 +1801,13 @@ async fn a_claim_write_behind_a_large_ingest_answers_a_retryable_409(pool: PgPoo
     let claims: Vec<_> = (0..=epigraph_db::ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
         .map(|i| (None, i.to_be_bytes().to_vec(), curator))
         .collect();
-    epigraph_db::ClaimRepository::lock_new_claims(&mut ingest, &claims)
-        .await
-        .expect("the ingest's lock");
+    epigraph_db::ClaimRepository::lock_new_claims(
+        &mut ingest,
+        &claims,
+        epigraph_core::TenancyDecl::Inherited,
+    )
+    .await
+    .expect("the ingest's lock");
     for (uri, content, body) in &calls {
         let (status, answer) = api.call(Method::POST, uri, &bearer, Some(body)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{uri}: {answer}");

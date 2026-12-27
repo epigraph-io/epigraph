@@ -283,6 +283,15 @@ pub struct RetirementView {
     /// for some claims retired before typed records existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why, within the kind: `correction`, `update` or `restatement` for a
+    /// `revision`; `withdrawn`, `refuted`, `expired` or `deprecated` for a
+    /// `withdrawal`. Omitted when the act named none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// `live`: written by the act that retired the claim. `backfilled`: typed
+    /// afterwards from other records. Omitted when not recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
 }
 
 #[cfg(feature = "db")]
@@ -292,6 +301,8 @@ impl From<epigraph_db::repos::claim_retraction::RetirementRecord> for Retirement
             kind: r.kind,
             retired_into: r.retired_into,
             retired_at: r.retired_at,
+            cause: r.cause,
+            provenance: r.provenance,
         }
     }
 }
@@ -785,6 +796,7 @@ pub(crate) async fn create_claim_core(
         });
     };
     crate::middleware::scopes::check_scopes(ctx, &["claims:write"])?;
+    crate::middleware::provenance::record_write_call(state, viewer, ctx, "create_claim").await;
 
     // The privacy tier first: a retired `fully_private` request is refused
     // before anything else is read or written (backlog 900c2cb0).
@@ -1079,7 +1091,7 @@ pub(crate) async fn create_claim_core(
         // claims accumulated, bug c11c1295) and migration 150 drops it
         // everywhere (backlog 00f1a517), so create_strict silently INSERTs
         // duplicates. The contract is re-asserted here at the app layer:
-        // lock_content_hash_agent, then a find, refusing a duplicate up front
+        // lock_claim_create, then a find, refusing a duplicate up front
         // with the same 409 the constraint would have produced.
         let agent_uuid: Uuid = claim.agent_id.into();
         let dup_conflict = || {
@@ -1093,7 +1105,7 @@ pub(crate) async fn create_claim_core(
         // two branches serialize against each other too) is held on `tx` until
         // this handler commits, so a racer's find runs after this row is
         // visible and answers 409 (backlog 00f1a517).
-        ClaimRepository::lock_content_hash_agent(&mut tx, content_digest.as_slice(), agent_uuid)
+        ClaimRepository::lock_claim_create(&mut tx, content_digest.as_slice(), agent_uuid, decl)
             .await?;
         if ClaimRepository::find_by_content_hash_and_agent(
             &mut tx,
@@ -1205,6 +1217,14 @@ pub(crate) async fn create_claim_core(
             | epigraph_db::DerivationEvidence::AlreadyPresent
             | epigraph_db::DerivationEvidence::SelfReference => {}
         }
+    }
+
+    // The chain-of-custody row, on the claim's own transaction and best-effort
+    // (`WriteRecord`, which MCP's claim tools use too, backlog 49efaec1). Only
+    // for a row this call created: on an `if_not_exists` dedup hit nothing was.
+    if was_created {
+        let actor = crate::middleware::provenance::write_actor(ctx);
+        epigraph_db::WriteRecord::claim_created(&mut tx, &actor, claim_uuid, &content_digest).await;
     }
 
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
@@ -1412,42 +1432,6 @@ pub(crate) async fn create_claim_core(
                 response.owner_group_id = r.decl.owner_group_bind();
                 response.visibility_note = r.note.clone();
             }
-        }
-    }
-
-    // Record provenance chain of custody. Unconditional on the caller (`ctx`
-    // is bound by the guard at the top of this function), but only for a row
-    // this call created: the action recorded is "create", and on an
-    // `if_not_exists` dedup hit nothing was.
-    if was_created {
-        // Content hash for provenance: BLAKE3 of the submitted content,
-        // computed above (`content_digest`: the stored content is the
-        // submitted content).
-        // `provenance_log.provenance_sig` is the AGENT's signature over its
-        // request body. An HTTP caller authenticates with a bearer token and
-        // signs no body, so it is empty. The row-level attestation is a
-        // different thing: the server's signature on the claim row itself
-        // (`claims.signature` / `signer_id`, above, when the API has a key).
-        let provenance_sig: &[u8] = &[];
-
-        if let Err(e) = crate::middleware::provenance::record_provenance(
-            state,
-            viewer,
-            ctx,
-            "claim",
-            claim_uuid,
-            "create",
-            &content_digest,
-            provenance_sig,
-            None,
-        )
-        .await
-        {
-            tracing::warn!(
-                claim_id = %claim_uuid,
-                error = %e,
-                "Failed to record provenance for claim creation"
-            );
         }
     }
 
@@ -2224,6 +2208,7 @@ pub async fn update_claim(
         })?
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "update_claim").await;
 
     let claim_id = ClaimId::from_uuid(id);
 
@@ -2455,9 +2440,6 @@ pub async fn patch_claim(
     Path(id): Path<Uuid>,
     Json(request): Json<PatchClaimRequest>,
 ) -> Result<Json<ClaimResponse>, ApiError> {
-    use epigraph_db::repos::provenance::AUTO_POLICY_AUTHORIZER_ID;
-    use epigraph_db::ProvenanceRepository;
-
     // ── 1. Require authentication ────────────────────────────────────────────
     let auth = match auth_ctx {
         Some(axum::Extension(ref a)) => a.clone(),
@@ -2470,6 +2452,8 @@ pub async fn patch_claim(
 
     // ── 2. Scope check ───────────────────────────────────────────────────────
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
+
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "patch_claim").await;
 
     // ── 3. Validate request — nothing to patch → 400 ────────────────────────
     if request.is_empty() {
@@ -2560,43 +2544,31 @@ pub async fn patch_claim(
     let admin_path = grant.takes_admin_path();
 
     // ── 6 & 7. Fetch before-state and apply mutations atomically ─────────────
-    let (before_labels, after_labels, before_props, after_props, before_trace, after_trace) =
-        if admin_path {
-            let w = ClaimRepository::admin_patch_claim_conn(
-                &mut tx,
-                epigraph_db::AdminToken {
-                    client_id: auth.client_id,
-                    jti: auth.jti,
-                },
-                id,
-                epigraph_db::AdminClaimAction::PatchClaim,
-                request.add_labels.as_deref().unwrap_or_default(),
-                request.remove_labels.as_deref().unwrap_or_default(),
-                request.properties.as_ref(),
-                request.trace_id,
-            )
-            .await
-            .map_err(|e| admin_patch_error(e, id))?;
-            (
-                w.before_labels,
-                w.labels,
-                w.before_properties,
-                w.properties,
-                w.before_trace_id,
-                w.trace_id,
-            )
-        } else {
-            let patch_input = epigraph_db::PatchClaimInput {
-                trace_id: request.trace_id,
-                properties: request.properties.clone(),
-                add_labels: request.add_labels.clone().unwrap_or_default(),
-                remove_labels: request.remove_labels.clone().unwrap_or_default(),
-            };
-            let diff = epigraph_db::ClaimRepository::patch_claim_atomic_conn(
-                &mut tx,
-                claim_id,
-                &patch_input,
-            )
+    let diff: epigraph_db::PatchClaimDiff = if admin_path {
+        ClaimRepository::admin_patch_claim_conn(
+            &mut tx,
+            epigraph_db::AdminToken {
+                client_id: auth.client_id,
+                jti: auth.jti,
+            },
+            id,
+            epigraph_db::AdminClaimAction::PatchClaim,
+            request.add_labels.as_deref().unwrap_or_default(),
+            request.remove_labels.as_deref().unwrap_or_default(),
+            request.properties.as_ref(),
+            request.trace_id,
+        )
+        .await
+        .map_err(|e| admin_patch_error(e, id))?
+        .into()
+    } else {
+        let patch_input = epigraph_db::PatchClaimInput {
+            trace_id: request.trace_id,
+            properties: request.properties.clone(),
+            add_labels: request.add_labels.clone().unwrap_or_default(),
+            remove_labels: request.remove_labels.clone().unwrap_or_default(),
+        };
+        epigraph_db::ClaimRepository::patch_claim_atomic_conn(&mut tx, claim_id, &patch_input)
             .await
             .map_err(|e| match e {
                 epigraph_db::DbError::NotFound { id: eid, .. } => ApiError::NotFound {
@@ -2627,16 +2599,8 @@ pub async fn patch_claim(
                 other => ApiError::DatabaseError {
                     message: other.to_string(),
                 },
-            })?;
-            (
-                diff.before_labels,
-                diff.after_labels,
-                diff.before_props,
-                diff.after_props,
-                diff.before_trace,
-                diff.after_trace,
-            )
-        };
+            })?
+    };
 
     // ── 8. Re-fetch updated claim (for response) ─────────────────────────────
     let updated_claim = ClaimRepository::get_by_id_conn(&mut tx, &viewer, claim_id)
@@ -2649,69 +2613,17 @@ pub async fn patch_claim(
             id: id.to_string(),
         })?;
 
-    // ── 9. Compute field-level diff ──────────────────────────────────────────
-    let mut diff: Vec<serde_json::Value> = Vec::new();
+    // ── 9. Append provenance: fail hard, inside the transaction ──────────────
+    // The row MCP `patch_claim` leaves (`WriteRecord`, backlog 49efaec1). Here a
+    // refused row refuses the patch: the two commit together or not at all.
+    let actor = crate::middleware::provenance::write_actor(&auth);
+    epigraph_db::WriteRecord::claim_patched(&mut tx, &actor, id, &diff)
+        .await
+        .map_err(|e| ApiError::InternalError {
+            message: format!("Failed to record provenance: {e}"),
+        })?;
 
-    if request.trace_id.is_some() && after_trace != before_trace {
-        diff.push(serde_json::json!({
-            "field": "trace_id",
-            "before": before_trace,
-            "after": after_trace,
-        }));
-    }
-
-    if request.properties.is_some() && after_props != before_props {
-        diff.push(serde_json::json!({
-            "field": "properties",
-            "before": before_props,
-            "after": after_props,
-        }));
-    }
-
-    let labels_changed = request.add_labels.is_some() || request.remove_labels.is_some();
-    if labels_changed {
-        let mut before_sorted = before_labels.clone();
-        let mut after_sorted = after_labels.clone();
-        before_sorted.sort();
-        after_sorted.sort();
-        if before_sorted != after_sorted {
-            diff.push(serde_json::json!({
-                "field": "labels",
-                "before": before_sorted,
-                "after": after_sorted,
-            }));
-        }
-    }
-
-    let diff_value = serde_json::Value::Array(diff);
-
-    // ── 10. Compute content_hash = BLAKE3(serialized diff) ──────────────────
-    let diff_bytes = serde_json::to_vec(&diff_value).unwrap_or_default();
-    let content_hash = blake3::hash(&diff_bytes);
-
-    // ── 11. Append provenance — fail hard, inside transaction ────────────────
-    let principal_id = auth.owner_id.unwrap_or(auth.client_id);
-    ProvenanceRepository::append_conn(
-        &mut tx,
-        "claim",
-        id,
-        "patch",
-        auth.client_id,
-        principal_id,
-        &[AUTO_POLICY_AUTHORIZER_ID],
-        "auto_policy",
-        content_hash.as_bytes(),
-        &[],
-        auth.jti,
-        &auth.scopes,
-        Some(&diff_value),
-    )
-    .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("Failed to record provenance: {e}"),
-    })?;
-
-    // ── 12. Commit ───────────────────────────────────────────────────────────
+    // ── 10. Commit ───────────────────────────────────────────────────────────
     tx.commit().await.map_err(|e| ApiError::InternalError {
         message: format!("Failed to commit transaction: {e}"),
     })?;
@@ -2826,6 +2738,7 @@ pub async fn update_labels(
         })?
         .0;
     crate::middleware::scopes::check_scopes(&auth, &["claims:write"])?;
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "update_labels").await;
 
     if body.add.is_empty() && body.remove.is_empty() {
         return Err(ApiError::BadRequest {

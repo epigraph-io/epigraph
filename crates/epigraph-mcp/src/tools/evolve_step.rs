@@ -92,6 +92,8 @@ fn evolve_caller_error(e: epigraph_db::DbError) -> McpError {
         // Gave way to another change of the same step: worth sending again.
         e if e.is_deadlock() => crate::errors::deadlock_retry(),
         epigraph_db::DbError::Conflict { reason } => invalid_params(reason),
+        // `supersedes` on a sealed step (SEAL01); the HTTP twin answers 409.
+        epigraph_db::DbError::Refused { kind, message } => crate::errors::refused(kind, message),
         epigraph_db::DbError::NotFound { id, .. } => parent_not_found(id),
         // A parent the caller can READ but not write (backlog 50aa4027): the
         // claims tenancy policy refuses the retire or the successor INSERT at
@@ -301,9 +303,9 @@ pub async fn evolve_step(
 /// `routes/workflows.rs::evolve_step`).
 ///
 /// 1. The unlocked pass refuses a caller with no authority before it takes,
-///    or queues for, any lock. The dedup lock of the new step
-///    (`ClaimRepository::lock_content_hash_agent`) is then the first one
-///    taken, as `add_step` takes it before its plan.
+///    or queues for, any lock. The dedup locks of the new step
+///    (`ClaimRepository::lock_claim_any_visibility`) are then the first ones
+///    taken, as `add_step` takes them before its plan.
 /// 2. `WorkflowRepository::lock_plans_for_evolve` takes the plan lock that
 ///    `add_step` and `delete_step` take, for every plan the first pass
 ///    admitted, so an evolve and an edit of one plan run one after the other.
@@ -326,7 +328,7 @@ async fn require_lineage_authority_locked(
     new_content: &str,
 ) -> Result<Vec<(Uuid, WorkflowGrant)>, McpError> {
     let first = require_lineage_authority(server, &mut *conn, auth, caller, viewer, parent).await?;
-    epigraph_db::ClaimRepository::lock_content_hash_agent(
+    epigraph_db::ClaimRepository::lock_claim_any_visibility(
         &mut *conn,
         &epigraph_crypto::ContentHasher::hash(new_content.as_bytes()),
         caller.agent_id(),

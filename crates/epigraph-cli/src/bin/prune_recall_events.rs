@@ -20,7 +20,7 @@ use anyhow::Context;
 use clap::Parser;
 use epigraph_db::RecallEventRepository;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "prune_recall_events",
     about = "Delete recall_events rows older than the retention window"

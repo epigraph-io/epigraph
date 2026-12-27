@@ -53,7 +53,6 @@ const OPENINGS: &[(&str, &str)] = &[
     ("claim_context", "Read the document context of ONE claim, looked up by id:"),
     ("get_theme", "Read the detail of ONE theme (READ-ONLY):"),
     ("list_themes", "List the themes of the theme layer, page by page (READ-ONLY):"),
-    ("label_dedup_index_view", "List up to 100 canonical claims by id, each with every claim marked a duplicate of it"),
     ("link_agent_identity", "Link a document ingest's person author record to the registered human it is, so get_agent and find_agent show one person."),
     ("unlink_agent_identity", "End a link_agent_identity link"),
     ("traverse", "Walk the graph from a starting node of any entity type (multi-hop)."),
@@ -133,7 +132,7 @@ fn the_opening_check_refuses_caveats_and_admits_verbs() {
         "Admin only: end a link.",
         "Phase 1 of the two-phase ingest.",
         "Up to 1000 edges per call.",
-        "The label-dedup index view.",
+        "The theme index view.",
     ] {
         assert!(bad_opening(d).is_some(), "admitted {d:?}");
     }

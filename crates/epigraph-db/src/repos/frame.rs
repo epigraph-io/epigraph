@@ -262,6 +262,16 @@ impl FrameRepository {
     /// `claims.foreign_aggregate_write` audit event. In every other case the
     /// INSERT below runs exactly as before.
     ///
+    /// # `None` keeps the stored index
+    ///
+    /// `hypothesis_index = None` states no index. On an existing assignment it
+    /// leaves the stored one as it is; only `Some(i)` changes it. A first
+    /// assignment with `None` stores no index.
+    ///
+    /// Returns the index the assignment holds after the call, which can differ
+    /// from the one passed: kept for `None`, or kept as the owner set it for a
+    /// non-owner.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor))]
@@ -270,7 +280,7 @@ impl FrameRepository {
         claim_id: Uuid,
         frame_id: Uuid,
         hypothesis_index: Option<i32>,
-    ) -> Result<(), DbError> {
+    ) -> Result<Option<i32>, DbError> {
         let sql = format!(
             r#"
             WITH acc AS (SELECT {foreign} AS foreign_public),
@@ -278,24 +288,26 @@ impl FrameRepository {
                 INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index)
                 SELECT $1, $2, $3 FROM acc WHERE NOT acc.foreign_public
                 ON CONFLICT (claim_id, frame_id) DO UPDATE
-                SET hypothesis_index = EXCLUDED.hypothesis_index
-                RETURNING 1
+                SET hypothesis_index = COALESCE(EXCLUDED.hypothesis_index,
+                                                claim_frames.hypothesis_index)
+                RETURNING hypothesis_index
             )
             SELECT CASE WHEN acc.foreign_public
                         THEN public.epigraph_foreign_claim_frame($1, $2, $3)
+                        ELSE (SELECT own.hypothesis_index FROM own)
                    END
               FROM acc
             "#,
             foreign = crate::repos::foreign_attach::foreign_public_claim("$1"),
         );
-        sqlx::query(&sql)
+        let stored: Option<i32> = sqlx::query_scalar(&sql)
             .bind(claim_id)
             .bind(frame_id)
             .bind(hypothesis_index)
-            .execute(executor)
+            .fetch_one(executor)
             .await?;
 
-        Ok(())
+        Ok(stored)
     }
 
     /// Create a refinement of an existing frame

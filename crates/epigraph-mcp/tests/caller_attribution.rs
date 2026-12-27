@@ -169,49 +169,61 @@ async fn a_foreign_event_actor_is_refused_over_http(pool: PgPool) {
     assert_eq!(events_of(&pool, "review.stdio").await, vec![Some(foreign)]);
 }
 
-/// `claim.assessed` is the assess route's own writer record (backlog
-/// 4a7f90f8), written inside its slot transaction. A caller who could file one
-/// could make it a slot's "previous record" and re-attribute the next real
-/// overwrite, so it is refused on BOTH transports, even acted by the caller
-/// itself, in any padding or case, with nothing written. `belief.updated`, the
-/// evidence route's record of a moved cache, is held to the same. An ordinary type
-/// still publishes afterwards, so the refusal is about the type.
+/// A type the server records itself is refused on BOTH transports, even acted
+/// by the caller itself, in any padding or case, with the one coded refusal
+/// and nothing written: a reader takes such a record as the server's own
+/// (`EventRepository::RESERVED_EVENT_TYPES`). An ordinary type still
+/// publishes afterwards, so the refusal is about the type.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_reserved_event_type_is_refused_on_every_transport(pool: PgPool) {
     let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
     let (caller, token, viewer) = seed_caller(&pool, &["claims:write"]).await;
     let public = fixture::public_viewer(&pool).await;
 
-    for spelling in [
+    // Named here, not only read from the list, so an entry taken out fails.
+    let named = [
         "claim.assessed",
+        "belief.updated",
+        "agent.registered",
+        "claim.created",
+        "claim.superseded",
+        "claim.challenged",
+        "edge.added",
+        "edge.updated",
+        "edge.retired",
+        "edge.deleted",
+        "conflict.resolved",
+        "tool.invoked",
         " claim.assessed\n",
         "CLAIM.assessed",
-        "belief.updated",
-        " Belief.Updated\n",
-    ] {
-        let err = tools::events::publish_event(
-            &server,
-            &viewer,
-            event(spelling, Some(caller)),
-            Some(&token),
-        )
-        .await
-        .expect_err("an OAuth caller must not file a server record");
-        assert!(err.message.contains("is reserved"), "{}", err.message);
-
-        let err = tools::events::publish_event(&server, &public, event(spelling, None), None)
-            .await
-            .expect_err("stdio must not file a server record either");
-        assert!(err.message.contains("is reserved"), "{}", err.message);
+        " Agent.Registered\t",
+    ];
+    let listed = epigraph_db::EventRepository::RESERVED_EVENT_TYPES;
+    for spelling in named.iter().chain(listed) {
+        for (viewer, auth, actor) in [
+            (&viewer, Some(&token), Some(caller)),
+            (&public, None, Some(caller)),
+        ] {
+            let err = tools::events::publish_event(&server, viewer, event(spelling, actor), auth)
+                .await
+                .expect_err("a caller must not file a server record");
+            assert!(
+                err.message.starts_with("EVT01: ") && err.message.contains("is reserved"),
+                "{spelling:?}: {}",
+                err.message
+            );
+            assert_eq!(
+                err.data,
+                Some(serde_json::json!({"kind": "invalid", "code": "EVT01"})),
+                "{spelling:?}"
+            );
+        }
     }
-    let filed: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM events \
-          WHERE lower(btrim(event_type, E' \\t\\n\\r')) \
-                IN ('claim.assessed', 'belief.updated')",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("count reserved records");
+    // `event` marks every payload it builds.
+    let filed: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE payload ? 'probe'")
+        .fetch_one(&pool)
+        .await
+        .expect("count published records");
     assert_eq!(filed, 0, "nothing a caller published was written");
 
     tools::events::publish_event(

@@ -79,6 +79,7 @@ async fn supersede_as(
             content: format!("a correction of {old}"),
             truth_value: 0.6,
             reason: "k12d event".to_string(),
+            cause: None,
         }),
     )
     .await

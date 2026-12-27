@@ -25,6 +25,10 @@ Reports, per file and line, and exits 1 on any finding:
      prompts, `epiclaw-host/src/...`, or the host named beside a quoted source
      file such as `container.rs`), or the operator's private notes directory
      under `~/`. State what the file says instead.
+  D4 a path in a private product's directory on the operator's host:
+     `/etc/epiclaw...`, `/var/lib/epiclaw...` and the like (HOST_DIR_RE). Name
+     what the file holds, or use this repository's own directories
+     (`/etc/epigraph`, `/var/lib/epigraph-<x>`).
 
 Not scanned, on purpose:
   docs/superpowers/ (dated historical plans, specs and reports, kept as written)
@@ -34,7 +38,7 @@ Not scanned, on purpose:
   migrations/048_label_provenance_telemetry.sql, an applied migration, which
   cannot be edited (its D3 citation stays).
 Every other tracked file with one of the text extensions in TEXT_EXTS is scanned
-for all three classes, code, tests and experiments included.
+for all four classes, code, tests and experiments included.
 
 Files are the tracked files (`git ls-files`) when <root> is a git work tree,
 otherwise every file under <root>. The account name in a D1 finding is redacted
@@ -82,6 +86,8 @@ PRIVATE_REPO_RE = re.compile(
     + "|" + _HOST_THEN + r"`[\w./-]+\.(?:rs|py|ts|js|sh|toml|md)`"
     + "|" + _PRIVATE_NOTES
 )
+# A name that only begins with the product's (`/opt/epiclaw-host`) is one too.
+HOST_DIR_RE = re.compile(r"/(?:etc|opt|run|srv|usr/local/(?:lib|share)|var/(?:cache|lib|log))/epiclaw")
 
 SKIP_PREFIXES = ("docs/superpowers/",)
 SKIP_FILES = {
@@ -138,6 +144,8 @@ def scan_text(rel, text):
                 found.append((n, "D1", f"home-directory path /-{m.group(1)}-<redacted>"))
         if MEMORY_RE.search(line):
             found.append((n, "D2", "citation of a private assistant-memory file"))
+        if HOST_DIR_RE.search(line):
+            found.append((n, "D4", "path in a private product's host directory"))
     for m in PRIVATE_REPO_RE.finditer(text):
         n = text.count("\n", 0, m.start()) + 1
         found.append((n, "D3", "citation of a private file outside this repository"))

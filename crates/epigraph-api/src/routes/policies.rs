@@ -457,9 +457,13 @@ mod tests {
         let claims: Vec<_> = (0..=epigraph_db::ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
             .map(|i| (None, i.to_be_bytes().to_vec(), author))
             .collect();
-        epigraph_db::ClaimRepository::lock_new_claims(&mut ingest, &claims)
-            .await
-            .unwrap();
+        epigraph_db::ClaimRepository::lock_new_claims(
+            &mut ingest,
+            &claims,
+            epigraph_core::TenancyDecl::Inherited,
+        )
+        .await
+        .unwrap();
         let other = serde_json::json!({ "host": "wait.example", "port": 2, "protocol": "https" });
         let (status, text) = post_challenge(test_state(pool.clone()), &other).await;
         assert_eq!(status, StatusCode::CONFLICT, "{text}");

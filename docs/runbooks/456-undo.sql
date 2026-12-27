@@ -12,7 +12,8 @@
 -- Idempotent.
 --
 -- ORDER: roll the binary back FIRST (a binary built with 456 calls the
--- four-argument form); then this file, BEFORE
+-- four-argument form), and run `docs/runbooks/479-undo.sql` (479 re-states
+-- this body); then this file, BEFORE
 -- `docs/runbooks/455-undo.sql`.
 --
 -- WHAT IT LEAVES: revisions shared while 456 was applied, with their audit

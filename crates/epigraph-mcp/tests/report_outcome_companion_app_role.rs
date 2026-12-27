@@ -786,7 +786,7 @@ async fn workflow_row_is_free_while_a_report_waits<T: Send + 'static>(
         })
         .collect();
     let mut ingest = pool.begin().await.expect("begin");
-    ClaimRepository::lock_new_claims(&mut ingest, &claims)
+    ClaimRepository::lock_new_claims(&mut ingest, &claims, epigraph_core::TenancyDecl::Inherited)
         .await
         .expect("the ingest's lock");
     let report = tokio::spawn(report);

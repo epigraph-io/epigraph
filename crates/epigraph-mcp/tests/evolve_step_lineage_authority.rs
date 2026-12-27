@@ -948,9 +948,13 @@ async fn a_claim_write_behind_a_large_ingest_can_be_retried(pool: PgPool) {
     let claims: Vec<_> = (0..=epigraph_db::ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
         .map(|i| (None, i.to_be_bytes().to_vec(), a))
         .collect();
-    epigraph_db::ClaimRepository::lock_new_claims(&mut ingest, &claims)
-        .await
-        .expect("the ingest's lock");
+    epigraph_db::ClaimRepository::lock_new_claims(
+        &mut ingest,
+        &claims,
+        epigraph_core::TenancyDecl::Inherited,
+    )
+    .await
+    .expect("the ingest's lock");
 
     let submit = serde_json::json!({
         "content": "a claim behind an ingest", "methodology": "deductive_logic",

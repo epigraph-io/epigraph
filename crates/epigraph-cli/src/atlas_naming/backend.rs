@@ -193,13 +193,27 @@ pub fn ensure_private_base(base: &Path) -> std::io::Result<()> {
 /// `claude -p` (see [`cli_args`]), the prompt on stdin, run in its own
 /// process group in an empty owner-only directory, and the whole group
 /// killed at the timeout.
-#[derive(Debug)]
 pub struct ClaudeCliBackend {
     program: PathBuf,
     model: String,
     timeout: Duration,
     workdir: PathBuf,
     env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for ClaudeCliBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeCliBackend")
+            .field("program", &self.program)
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("workdir", &self.workdir)
+            .field(
+                "env_names",
+                &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClaudeCliBackend {
@@ -278,8 +292,11 @@ fn envelope_result(stdout: &str) -> Result<String, BackendError> {
         .trim()
         .to_string();
     if v.get("is_error").and_then(serde_json::Value::as_bool) == Some(true) {
-        let head: String = result.chars().take(200).collect();
-        return Err(BackendError(format!("the CLI reported an error: {head}")));
+        // Described, not quoted: the text can repeat the prompt.
+        return Err(BackendError(format!(
+            "the CLI reported an error ({} bytes of text not shown)",
+            result.len()
+        )));
     }
     if result.is_empty() {
         return Err(BackendError("the CLI returned an empty result".into()));
@@ -417,6 +434,22 @@ impl NameBackend for RecordingBackend {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn debug_leaves_out_the_values_of_the_child_environment() {
+        let shown = format!(
+            "{:?}",
+            ClaudeCliBackend {
+                program: "claude".into(),
+                model: "model-1".into(),
+                timeout: Duration::from_secs(1),
+                workdir: "/nowhere".into(),
+                env: vec![("A_NAME".into(), "marker-value".into())]
+            }
+        );
+        assert!(shown.contains("A_NAME"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     /// A stub `claude`: records its argument count, each argument on its own
     /// line and its working directory in `<dir>/argv`, then prints `body` as
@@ -593,6 +626,19 @@ mod tests {
                 "{body}"
             );
         }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The CLI's error text can repeat the prompt.
+    #[test]
+    fn an_error_envelope_is_sized_and_not_quoted() {
+        let d = dir();
+        let p = stub(&d, r#"echo '{"is_error":true,"result":"quokka prompt"}'"#);
+        let err = backend(&d, p, Duration::from_secs(10))
+            .complete("quokka prompt")
+            .unwrap_err();
+        assert!(err.0.contains("(13 bytes of text not shown)"), "{err:?}");
+        assert!(!err.0.contains("quokka"), "{err:?}");
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -79,6 +79,18 @@ pub struct CorpusCounts {
     pub unsigned_claims: Option<i64>,
 }
 
+/// How far the cross-source sweep has got through the claims a viewer reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrossSourceSweepStatus {
+    /// The newest `claims.last_match_scan_at` among readable claims: when the
+    /// sweep last stamped one of them. `None` when it has stamped none. A pass
+    /// that stamps nothing (no claim due, or every pair unanswered) does not
+    /// move it, so this is not the time of the last run.
+    pub last_scan_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Readable claims the sweep takes as seeds and has never stamped.
+    pub never_scanned: i64,
+}
+
 pub struct CorpusStatsRepository;
 
 impl CorpusStatsRepository {
@@ -193,6 +205,49 @@ impl CorpusStatsRepository {
         }
 
         Ok(out)
+    }
+
+    /// Viewer-scoped progress of the cross-source sweep.
+    ///
+    /// `never_scanned` counts only claims the sweep can take: current,
+    /// embedded, and not structural
+    /// ([`STRUCTURAL_LEVELS`](crate::repos::match_candidate::STRUCTURAL_LEVELS)),
+    /// the rule of `select_due_seeds` in `epigraph-cli`. A claim outside it is
+    /// never stamped, so counting it would keep the number above zero for good.
+    ///
+    /// Separate from [`Self::tenant_counts_conn`], which `GET /api/v1/stats`
+    /// also runs, so that only a caller reporting the sweep pays for the scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] if the query fails.
+    pub async fn cross_source_sweep_status_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+    ) -> Result<CrossSourceSweepStatus, DbError> {
+        let sql = viewer.splice(
+            r"
+            SELECT MAX(c.last_match_scan_at),
+                   COUNT(*) FILTER (
+                     WHERE c.last_match_scan_at IS NULL
+                       AND COALESCE(c.is_current, true)
+                       AND c.embedding IS NOT NULL
+                       AND NOT (COALESCE(btrim(c.properties->>'level'), '') = ANY($1::text[])))
+              FROM claims c
+             WHERE true /* {VISIBILITY:c} */
+            ",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, (Option<chrono::DateTime<chrono::Utc>>, i64)>(&sql)
+            .bind(&crate::repos::match_candidate::STRUCTURAL_LEVELS[..]);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let (last_scan_at, never_scanned) = q.fetch_one(conn).await?;
+        Ok(CrossSourceSweepStatus {
+            last_scan_at,
+            never_scanned,
+        })
     }
 
     /// Registered-principal cardinality.

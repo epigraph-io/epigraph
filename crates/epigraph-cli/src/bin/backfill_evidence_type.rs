@@ -37,7 +37,7 @@
 use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "backfill_evidence_type",
     about = "Type legacy untyped BBAs whose stored provenance determines their evidence type \

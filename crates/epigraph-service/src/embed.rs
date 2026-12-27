@@ -729,6 +729,36 @@ mod tests {
         }
     }
 
+    // The provider answers with the text it was sent. What the MCP tools return
+    // (`generate`'s error) and what the best-effort embed logs hold none of it.
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn a_text_the_provider_echoes_is_in_no_error_and_no_log() {
+        use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|r: &Request| ResponseTemplate::new(400).set_body_bytes(r.body.clone()))
+            .mount(&server)
+            .await;
+        let pool =
+            sqlx::PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").expect("lazy pool");
+        let mut embedder = super::McpEmbedder::new(pool, Some("sk-test".to_string()));
+        embedder.models =
+            Some(super::OpenAiModels::at_base("sk-test", Some(&server.uri())).expect("build"));
+
+        let err = embedder.generate("quokka text").await.expect_err("a 400");
+        assert!(err.contains("HTTP 400") && !err.contains("quokka"), "{err}");
+        assert!(
+            !embedder
+                .embed_and_store(uuid::Uuid::nil(), "quokka text")
+                .await
+        );
+        assert!(logs_contain("embedding failed (claim still stored)"));
+        assert!(logs_contain("HTTP 400"));
+        assert!(!logs_contain("quokka"));
+    }
+
     // No mock fallback: a keyless embedder refuses at both dims, before any
     // request, with the message `embeddings_disabled` callers grep for.
     #[tokio::test]

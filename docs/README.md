@@ -36,11 +36,14 @@ added here with a line saying what it is for.
   A doc with a `**Status:**` line at its top says there whether it is
   canonical or informational; one without that line (the memory-features
   design) makes no claim to match the current code.
+- [`ns/`](../ns/README.md) (at the repository root): the record vocabulary,
+  as a JSON-LD context, a JSON Schema and SHACL shapes.
 - [`conventions/`](conventions/): how recurring work is done: backlog
   retirement, revoking a source, duplicates versus index hygiene,
   label-family dedup, git history on `main` (bisecting with
   `--first-parent`), REST pagination, `/api/v1` versus the deprecated
-  unversioned aliases, and what a bug report's reporter sees of its triage.
+  unversioned aliases, the `lock_conflict` answer a client retries, and what
+  a bug report's reporter sees of its triage.
 - [`governance/`](governance/): policy notes and preregistrations (the
   release gate; the experiment preregistrations).
 - [`decisions/`](decisions/README.md): decision records. Retrospective

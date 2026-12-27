@@ -1,7 +1,7 @@
-//! `ingest_document` takes the `(content_hash, agent)` dedup lock of every
-//! claim it will create, atoms and document nodes (thesis, sections,
-//! paragraphs), FIRST, in lock-key order, before it writes any claim (backlogs
-//! 5b587ae8, 5ff7a0c9).
+//! `ingest_document` takes the dedup lock of every claim it will create, atoms
+//! and document nodes (thesis, sections, paragraphs), FIRST, in lock-key order,
+//! before it writes any claim (backlogs 5b587ae8, 5ff7a0c9): a public one's is
+//! the lock on the text alone, any other's the `(content_hash, agent)` pair's.
 //!
 //! It used to take them one atom at a time, in document order, inside the
 //! walk: an ingest then waited on a pair while holding the locks (and rows) of
@@ -18,7 +18,8 @@
 //!
 //! An ingest with more new claims than
 //! `ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT` holds one lock on its agent
-//! instead: the last test counts the lock-table entries at the end of the walk.
+//! instead, unless it is public: the last tests count the lock-table entries at
+//! the end of the walk.
 //!
 //! Both server pools are `epigraph_app` (row security enforced).
 
@@ -29,7 +30,7 @@ mod common;
 
 use epigraph_crypto::ContentHasher;
 use epigraph_db::repos::paper::{canonical_document_key, document_identity_key};
-use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode};
+use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode, TEXT_LOCK_HOLDER};
 use epigraph_ingest::document::builder::build_ingest_plan_keyed;
 use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_mcp::server::EpiGraphMcpFull;
@@ -88,21 +89,21 @@ fn new_claims(doc: &DocumentExtraction, doi: &str) -> Vec<([u8; 32], bool)> {
         .collect()
 }
 
-async fn key_of(pool: &PgPool, hash: &[u8; 32], agent: Uuid) -> i32 {
+/// The key of a public claim's lock, the text's.
+async fn key_of(pool: &PgPool, hash: &[u8; 32]) -> i32 {
     sqlx::query_scalar("SELECT hashtext(encode($1, 'hex') || $2::text)")
         .bind(hash.as_slice())
-        .bind(agent)
+        .bind(TEXT_LOCK_HOLDER)
         .fetch_one(pool)
         .await
         .expect("key")
 }
 
 /// A document whose lowest-keyed new claim is an atom (`atom`) or a document
-/// node, with every new claim's hash, and the lowest one's hash and key. Which one is lowest is chance, so
-/// documents are drawn until one fits.
+/// node, with every new claim's hash, and the lowest one's hash and key. Which
+/// one is lowest is chance, so documents are drawn until one fits.
 async fn doc_with_lowest(
     pool: &PgPool,
-    agent: Uuid,
     atom: bool,
 ) -> (DocumentExtraction, Vec<Vec<u8>>, [u8; 32], i32) {
     for i in 0..200 {
@@ -113,7 +114,7 @@ async fn doc_with_lowest(
         let doc = extraction(&doi, &atoms);
         let mut keys = Vec::new();
         for (hash, is_atom) in new_claims(&doc, &doi) {
-            keys.push((key_of(pool, &hash, agent).await, hash, is_atom));
+            keys.push((key_of(pool, &hash).await, hash, is_atom));
         }
         assert!(keys.len() > 3, "atoms and document nodes: {keys:?}");
         let hashes = keys.iter().map(|(_, hash, _)| hash.to_vec()).collect();
@@ -175,16 +176,16 @@ async fn waits_on_its_lowest_new_claim(pool: PgPool, atom: bool) {
         .await
         .expect("the calibration atom and its author");
 
-    let (doc, hashes, lowest, lowest_key) = doc_with_lowest(&pool, agent, atom).await;
+    let (doc, hashes, lowest, lowest_key) = doc_with_lowest(&pool, atom).await;
 
     let mut blocker = pool.begin().await.expect("blocker");
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await
         .expect("pid");
-    ClaimRepository::lock_content_hash_agent(&mut blocker, &lowest, agent)
+    ClaimRepository::lock_content_hash_agent(&mut blocker, &lowest, TEXT_LOCK_HOLDER)
         .await
-        .expect("hold the lowest claim's pair");
+        .expect("hold the lowest claim's text");
 
     let task = tokio::spawn(async move {
         do_ingest_document(
@@ -215,7 +216,7 @@ async fn waits_on_its_lowest_new_claim(pool: PgPool, atom: bool) {
     assert_eq!(
         waited_on,
         i64::from(lowest_key) & 0xffff_ffff,
-        "the ingest waits on the blocked (lowest) claim's pair"
+        "the ingest waits on the blocked (lowest) claim's text"
     );
     let held: Vec<i64> = dedup_locks(&pool)
         .await
@@ -293,7 +294,7 @@ async fn locks_held_by(pool: &PgPool, title: &str) -> (i64, i64, i64, i64) {
     .expect("the probe")
 }
 
-/// A document with more new claims than the limit ends its walk holding a
+/// A private document with more new claims than the limit ends its walk holding a
 /// handful of advisory locks, not one (or two, with its evidence) per claim. A
 /// small one holds one per new claim and one on its agent; one between the two
 /// also holds a bulk slot. Four ingests of the largest size that takes pair
@@ -337,7 +338,7 @@ async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
             &viewer,
             &doc,
             None,
-            epigraph_core::VisibilityChoice::Public,
+            epigraph_core::VisibilityChoice::Private,
         )
         .await
         .map_err(|e| e.message.to_string())
@@ -365,5 +366,45 @@ async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
     assert!(
         others.iter().all(|other| *other <= others[0] + 1),
         "the walk's other advisory locks do not grow with the document: {others:?}"
+    );
+}
+
+/// A public document holds one lock per text, whatever its size, and no agent's
+/// lock: every agent's public creates share the text's lock, so nothing stands
+/// in for many of them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_large_public_ingest_holds_one_lock_per_new_text(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
+    record_locks_at_the_end_of_a_walk(&pool).await;
+    let doi = "10.9999/lock-count-public";
+    let atoms: Vec<String> = (0..ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT + 50)
+        .map(|n| format!("Public lock count atom {n} {}", Uuid::new_v4()))
+        .collect();
+    let doc = extraction(doi, &atoms);
+    let mut keys = Vec::new();
+    for (hash, _) in new_claims(&doc, doi) {
+        keys.push(key_of(&pool, &hash).await);
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    do_ingest_document(
+        &server,
+        &viewer,
+        &doc,
+        None,
+        epigraph_core::VisibilityChoice::Public,
+    )
+    .await
+    .map_err(|e| e.message.to_string())
+    .expect("ingest");
+    let (texts, agents, other, entries) = locks_held_by(&pool, &format!("Prelock doc {doi}")).await;
+    eprintln!("{doi}: {texts} text, {agents} agent, {other} other, {entries} lock-table entries");
+    assert_eq!(
+        (texts, agents),
+        (i64::try_from(keys.len()).expect("count"), 0),
+        "the texts' locks alone"
     );
 }

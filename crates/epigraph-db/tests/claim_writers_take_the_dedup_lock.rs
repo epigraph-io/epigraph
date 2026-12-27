@@ -14,6 +14,9 @@
 //!   (the pair first, then rows: the order that keeps the lock out of a
 //!   deadlock cycle).
 //!
+//! A writer whose row may be public waits the same way on the lock of its text
+//! (`TEXT_LOCK_HOLDER`), which a public legacy create of any agent takes.
+//!
 //! The ingest-executor's writers are pinned in
 //! `epigraph-ingest-executor/tests/workflow_claims_lock_and_sign.rs`, the
 //! transports' in the `epigraph-api` and `epigraph-mcp` suites.
@@ -34,6 +37,7 @@ use epigraph_crypto::{
 use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::{
     ClaimRepository, ConsolidateMode, PolicyRepository, SupersedeActor, SupersedeTool,
+    TEXT_LOCK_HOLDER,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -90,12 +94,31 @@ where
     Fut: Future<Output = (Transaction<'static, Postgres>, T)> + Send + 'static,
     T: Send + 'static,
 {
+    waits_for_the_lock(pool, what, content, agent, agent, retired, write).await
+}
+
+/// [`waits_for_the_pair`] for the lock `lock_holder` stands for: `agent`'s pair,
+/// or the text ([`TEXT_LOCK_HOLDER`]).
+async fn waits_for_the_lock<F, Fut, T>(
+    pool: &PgPool,
+    what: &str,
+    content: &str,
+    agent: Uuid,
+    lock_holder: Uuid,
+    retired: &[Uuid],
+    write: F,
+) -> T
+where
+    F: FnOnce(Transaction<'static, Postgres>) -> Fut,
+    Fut: Future<Output = (Transaction<'static, Postgres>, T)> + Send + 'static,
+    T: Send + 'static,
+{
     let hash = ContentHasher::hash(content.as_bytes());
     let before = rows_of(pool, &hash, agent).await;
     let mut holder = pool.begin().await.expect("holder");
-    ClaimRepository::lock_content_hash_agent(&mut holder, &hash, agent)
+    ClaimRepository::lock_content_hash_agent(&mut holder, &hash, lock_holder)
         .await
-        .expect("hold the pair");
+        .expect("hold the lock");
 
     let mut tx = pool.begin().await.expect("writer");
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -119,10 +142,7 @@ where
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(
-        waited,
-        "{what}: inserted without waiting on the pair's lock"
-    );
+    assert!(waited, "{what}: inserted without waiting on the lock");
     if !retired.is_empty() {
         let mut probe = pool.begin().await.expect("probe");
         let free: Vec<Uuid> = sqlx::query_scalar(
@@ -135,7 +155,7 @@ where
         assert_eq!(
             free.len(),
             retired.len(),
-            "{what}: waits on the pair holding a lock on a row it retires"
+            "{what}: waits holding a lock on a row it retires"
         );
     }
     holder.commit().await.expect("release");
@@ -368,21 +388,180 @@ async fn a_policy_challenge_locks_the_pair(pool: PgPool) {
         agent,
         &[],
         |mut tx| async move {
-            PolicyRepository::insert_challenge(
-                &mut tx,
-                content,
-                &ContentHasher::hash(content.as_bytes()),
-                agent,
-                &serde_json::json!({"status": "pending"}),
-                None,
-                None,
-            )
-            .await
-            .expect("insert_challenge");
+            insert_challenge(&mut tx, content, agent, None).await;
             (tx, ())
         },
     )
     .await;
+}
+
+/// A public legacy create resolves to any agent's public row of its text and
+/// locks the text alone, so the writers whose row may be public take that lock
+/// too, and before the rows they retire.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_of_a_row_that_may_be_public_locks_its_text(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "text-lock").await;
+    let old = fixture::seed_public_claim(&pool, agent, "retired by a replacement").await;
+    let actor = SupersedeActor::new(agent, SupersedeTool::SupersedeClaim);
+    let text = "the replacement's text";
+    waits_for_the_lock(
+        &pool,
+        "supersede",
+        text,
+        agent,
+        TEXT_LOCK_HOLDER,
+        &[old],
+        |mut tx| async move {
+            let old = ClaimId::from_uuid(old);
+            ClaimRepository::supersede_act_conn(&mut tx, None, old, text, truth(), "probe", actor)
+                .await
+                .expect("supersede");
+            (tx, ())
+        },
+    )
+    .await;
+
+    let parent = fixture::seed_public_claim(&pool, agent, "an evolved step").await;
+    let text = "the new step's text";
+    waits_for_the_lock(
+        &pool,
+        "evolve_step",
+        text,
+        agent,
+        TEXT_LOCK_HOLDER,
+        &[parent],
+        |mut tx| async move {
+            let parent = ClaimId::from_uuid(parent);
+            let edge = "supersedes";
+            ClaimRepository::evolve_step_conn(&mut tx, None, parent, text, edge, None, 2, agent)
+                .await
+                .expect("evolve_step");
+            (tx, ())
+        },
+    )
+    .await;
+
+    let c = claim("a public strict create", agent);
+    waits_for_the_lock(
+        &pool,
+        "create_strict",
+        "a public strict create",
+        agent,
+        TEXT_LOCK_HOLDER,
+        &[],
+        |mut tx| async move {
+            ClaimRepository::create_strict(&mut tx, &c, TenancyDecl::public(group))
+                .await
+                .expect("create_strict");
+            (tx, ())
+        },
+    )
+    .await;
+
+    let text = "a public policy challenge";
+    waits_for_the_lock(
+        &pool,
+        "insert_challenge",
+        text,
+        agent,
+        TEXT_LOCK_HOLDER,
+        &[],
+        |mut tx| async move {
+            insert_challenge(&mut tx, text, agent, Some(("public", group))).await;
+            (tx, ())
+        },
+    )
+    .await;
+
+    let content = "a public claim by id";
+    waits_for_the_lock(
+        &pool,
+        "create by id",
+        content,
+        agent,
+        TEXT_LOCK_HOLDER,
+        &[],
+        |mut tx| async move {
+            ClaimRepository::create_with_id_if_absent_conn(
+                &mut tx,
+                Uuid::new_v4(),
+                content,
+                &ContentHasher::hash(content.as_bytes()),
+                agent,
+                truth(),
+                &[],
+                TenancyDecl::public(group),
+            )
+            .await
+            .expect("create by id");
+            (tx, ())
+        },
+    )
+    .await;
+
+    let content = "a public batch create";
+    let mut holder = pool.begin().await.expect("holder");
+    let hash = ContentHasher::hash(content.as_bytes());
+    ClaimRepository::lock_content_hash_agent(&mut holder, &hash, TEXT_LOCK_HOLDER)
+        .await
+        .expect("hold the text");
+    let (batch_pool, batch) = (pool.clone(), claim(content, agent));
+    let task = tokio::spawn(async move {
+        ClaimRepository::batch_create(&batch_pool, &[batch], TenancyDecl::public(group)).await
+    });
+    assert!(
+        a_dedup_lock_is_awaited(&pool).await,
+        "batch_create: inserted without waiting on the text's lock"
+    );
+    holder.commit().await.expect("release");
+    task.await.expect("join").expect("batch_create");
+}
+
+/// A private row answers no public create of its text, so its writer leaves the
+/// text's lock alone: another transaction holds it throughout.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_of_a_private_row_does_not_wait_for_its_text(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "private-text").await;
+    let decl = TenancyDecl::group(group);
+    let text = "a private text";
+    let hash = ContentHasher::hash(text.as_bytes());
+    let mut holder = pool.begin().await.expect("holder");
+    ClaimRepository::lock_content_hash_agent(&mut holder, &hash, TEXT_LOCK_HOLDER)
+        .await
+        .expect("hold the text");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut tx = pool.begin().await.expect("begin");
+        ClaimRepository::create_strict(&mut tx, &claim(text, agent), decl)
+            .await
+            .expect("create_strict");
+        insert_challenge(&mut tx, text, agent, Some(("group", group))).await;
+        tx.commit().await.expect("commit");
+        ClaimRepository::batch_create(&pool, &[claim(text, agent)], decl)
+            .await
+            .expect("batch_create");
+    })
+    .await
+    .expect("no private writer waits on the text");
+    assert_eq!(rows_of(&pool, &hash, agent).await, 3);
+}
+
+async fn insert_challenge(
+    tx: &mut Transaction<'static, Postgres>,
+    content: &str,
+    agent: Uuid,
+    tenancy: Option<(&str, Uuid)>,
+) {
+    PolicyRepository::insert_challenge(
+        &mut *tx,
+        content,
+        &ContentHasher::hash(content.as_bytes()),
+        agent,
+        &serde_json::json!({"status": "pending"}),
+        tenancy.map(|(visibility, _)| visibility),
+        tenancy.map(|(_, group)| group),
+    )
+    .await
+    .expect("insert_challenge");
 }
 
 /// `batch_create` opens its own transaction: observed as a waiter that is not
@@ -496,6 +675,7 @@ async fn a_create_by_id_locks_only_a_new_id(pool: PgPool) {
             (Some(Uuid::new_v4()), hash.to_vec(), agent),
             (None, other, agent),
         ],
+        TenancyDecl::Inherited,
     )
     .await
     .expect("pre-lock");

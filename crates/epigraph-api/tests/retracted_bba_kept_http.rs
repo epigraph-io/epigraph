@@ -207,6 +207,7 @@ fn supersede_body(claim: Uuid) -> Json<SupersedeRequest> {
         content: format!("a correction of {claim}"),
         truth_value: 0.6,
         reason: "k4a http".to_string(),
+        cause: None,
     })
 }
 

@@ -37,7 +37,7 @@ pub const PRE_AUTH_COOKIE_HOST_PREFIXED: &str = "__Host-epx_login";
 const MAX_RETURN_TO: usize = 2048;
 
 /// Between `/auth/login` and `/auth/callback`, keyed by OAuth `state`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PendingLogin {
     pub pkce_verifier: String,
     /// Browser-visible local path to land on after sign-in (already passed
@@ -55,6 +55,19 @@ pub struct PendingLogin {
     /// (and only while the browser still presents it) instead of creating a
     /// new one. `None` for a sign-in.
     pub step_up: Option<SessionId>,
+}
+
+impl std::fmt::Debug for PendingLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingLogin")
+            .field("pkce_verifier", &"<redacted>")
+            .field("return_to", &self.return_to)
+            .field("popup", &self.popup)
+            .field("binding", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("step_up", &self.step_up)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A popup-issued code the iframe redeems at `POST /auth/redeem`.
@@ -212,6 +225,23 @@ mod tests {
     use super::*;
     use crate::config::{ENV_INSECURE_COOKIES, ENV_PUBLIC_BASE_URL};
     use std::collections::HashMap;
+
+    #[test]
+    fn debug_leaves_out_the_verifier_and_binding_of_a_pending_login() {
+        let shown = format!(
+            "{:?}",
+            PendingLogin {
+                pkce_verifier: "marker-value".into(),
+                return_to: "/explorer/x".into(),
+                popup: false,
+                binding: "marker-value".into(),
+                created_at: Instant::now(),
+                step_up: None
+            }
+        );
+        assert!(shown.contains("/explorer/x"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     fn links() -> Links {
         Links::new("https://explorer.example.com", "/explorer")

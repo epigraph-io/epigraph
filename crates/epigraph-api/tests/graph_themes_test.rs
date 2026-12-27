@@ -603,6 +603,53 @@ fn pair(x: Uuid, y: Uuid) -> (Uuid, Uuid) {
     }
 }
 
+/// `truncated` is true exactly when the budget leaves out a neighbourhood the
+/// caller can read. One whose only member is private to the owner is not
+/// counted for a stranger, and is for the owner.
+#[sqlx::test(migrations = "../../migrations")]
+async fn themes_expand_is_truncated_only_when_the_budget_cuts(pool: PgPool) {
+    let url = fixture::database_url_for(&pool).await;
+    let owner = Uuid::new_v4();
+    let theme = seed_theme(&pool, "truncation theme", 50).await;
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded) VALUES ($1, 0, FALSE)",
+    )
+    .bind(run)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut claims = Vec::new();
+    for label in ["one", "two", "private"] {
+        let claim = seed_member(&pool, theme, owner, &format!("truncation member {label}")).await;
+        seed_neighborhood(&pool, run, theme, label, &[claim]).await;
+        claims.push(claim);
+    }
+    // After the memberships, which follow their claim.
+    common::seed_private_ownership(&pool, claims[2], owner).await;
+
+    let (addr, _shutdown) = common::spawn_app(&url).await;
+    let owner_token = common::mint_token_with_agent(&["claims:read"], owner);
+    let stranger_token = common::mint_token_with_agent(&["claims:read"], Uuid::new_v4());
+    for (who, token, readable) in [("owner", &owner_token, 3), ("stranger", &stranger_token, 2)] {
+        for budget in 1..=4_usize {
+            let (status, body) = get(
+                addr,
+                &format!("/api/v1/graph/themes/{theme}/expand?budget={budget}"),
+                Some(token.as_str()),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            let body = json(&body);
+            assert_eq!(
+                (nbr_sizes(&body).len(), body["truncated"].as_bool()),
+                (budget.min(readable), Some(budget < readable)),
+                "{who}, budget {budget}: {body}"
+            );
+        }
+    }
+}
+
 /// THE TENANCY TEST for expand. A stranger in a different group from the
 /// owner sees no id, label, count, mean, frame or edge weight that a private
 /// member contributes to, and a theme whose only member is private is the

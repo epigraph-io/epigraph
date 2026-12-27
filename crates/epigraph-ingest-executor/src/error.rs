@@ -85,8 +85,8 @@ pub enum IngestExecutorError {
     CallerUnidentified,
 
     /// A declared-tenancy ingest's plan names a claim that already exists and
-    /// that is private to a group the CALLING agent does not write (or that the
-    /// ingest's own stamp cannot read at all). The ingest would write
+    /// that is private to a group the CALLING agent reads but does not write.
+    /// The ingest would write
     /// `executes` / `decomposes_to` edges to it, which row security assigns to
     /// that group, on the system agent's stamp: a write into a group the caller
     /// holds no membership of. Raised on the stamped transaction before any
@@ -167,6 +167,21 @@ pub enum IngestExecutorError {
     #[error("{0}")]
     ConfidenceOutOfRange(epigraph_core::UnitIntervalError),
 
+    /// A planned edge would join a claim to itself, which `edges` does not
+    /// store. Equal texts at the thesis, phase and step levels of one workflow
+    /// are one claim, so this is a step or phase repeated in a row, an item
+    /// with its parent's text, or a relationship between two such items.
+    /// `items` names the extraction paths of that claim. Refused rather than
+    /// skipped: a plan holds a claim once, so a skipped repeat would leave a
+    /// gap in `plan_index` and move every later step's index. Raised before
+    /// anything is written.
+    #[error(
+        "the plan's {relationship} edge would join a claim to itself: {items}. Items of one \
+         workflow with the same text are one claim: give each its own text or drop the repeat. \
+         Nothing was written"
+    )]
+    RepeatedItem { relationship: String, items: String },
+
     /// The plan would write a content-less workflow generation: it plans no
     /// claims at all (any generation), or it is a NEW generation (> 0) that
     /// plans no level-2 step claims. Raised before anything is written.
@@ -209,14 +224,15 @@ pub enum IngestExecutorError {
     /// write (a planless row the walk refills): the plan's `executes` edges
     /// are the plan group's (migration 413), so they go through migration
     /// 414's definer, which re-checks the caller's live workflow authority in
-    /// the database and refused it (`WFO07`, or `WFO01` / `WFO09`, all 42501).
-    /// The entry point's gate admitted the caller over the row, so this is the
-    /// gate and the database disagreeing (a link or grant that ended between
+    /// the database and refused it (`WFO07`, or `WFO01` / `WFO09`, all 42501);
+    /// or 482's definer did, for a link from a reused plan claim. The entry
+    /// point's gate admitted the caller over the row, so this is the gate and
+    /// the database disagreeing (a link or grant that ended between
     /// the two, or a defect). Nothing was written.
     #[error(
         "workflow {canonical_name:?} generation {generation}: the database found no live \
-         workflow authority of the calling agent {caller} over it, so its plan's executes \
-         edges were not written. Nothing was written"
+         workflow authority of the calling agent {caller} over it, so its plan's edges \
+         were not written. Nothing was written"
     )]
     PlanMemberRefused {
         canonical_name: String,

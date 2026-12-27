@@ -35,10 +35,7 @@ use sqlx::{Acquire, PgConnection};
 
 use crate::ctx::{author_write_authority, Ctx, ServiceHost};
 use crate::ds_auto;
-use crate::errors::{
-    db_caller_error, internal_error, internal_error_logged, internal_error_text, Fault,
-    ServiceError,
-};
+use crate::errors::{db_caller_error, internal_error, internal_error_logged, Fault, ServiceError};
 
 /// A host that can turn a claim's text into an embedding vector: the MCP
 /// server, through its own embedder. A failure is the provider's text, for
@@ -631,10 +628,15 @@ pub async fn wire_ds_for_new_claim_in_tx(
             "ds auto-wire failed inside the submission transaction: {e}. Rolling back the \
              whole submission; nothing was written"
         );
-        internal_error_text(format!(
-            "{tool_name}: the claim's Dempster-Shafer belief could not be wired. The \
-             submission was rolled back and nothing was written; retrying is safe."
-        ))
+        // With its cause, so a front end can tell a lost lock conflict (which
+        // it answers as the retry it is) from a fault.
+        internal_error_logged(
+            format!(
+                "{tool_name}: the claim's Dempster-Shafer belief could not be wired. The \
+                 submission was rolled back and nothing was written; retrying is safe."
+            ),
+            e,
+        )
     })?;
 
     if persist_truth_from_pignistic {

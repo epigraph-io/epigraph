@@ -254,40 +254,92 @@ async fn an_event_actor_is_the_caller_unless_it_speaks_for_another(pool: PgPool)
     assert_eq!(event.actor_id, Some(caller));
 }
 
-/// `belief.updated` is the evidence route's record of a moved cache, so a
-/// caller may not publish one, in any padding or case; a type that only
-/// contains the name still publishes.
+/// A type the server records itself (`EventRepository::RESERVED_EVENT_TYPES`)
+/// is refused with the one coded refusal and nothing written, in any padding or
+/// case; a type that only contains such a name still publishes.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_caller_may_not_publish_belief_updated(pool: PgPool) {
+async fn a_caller_may_not_publish_a_type_the_server_records(pool: PgPool) {
     let state = app_role_state(&pool).await;
     let (caller, _) = seed_agent_with_group(&pool, "event-reserved").await;
-    let post = |event_type: &'static str| {
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    let post = |event_type: &str| {
         let (pool, state) = (pool.clone(), state.clone());
+        let request = event_request(event_type, None);
         async move {
             create_event(
                 write_scope(caller),
                 viewer(&pool, caller).await,
                 State(state),
-                event_request(event_type, None),
+                request,
             )
             .await
         }
     };
-    for spelling in ["belief.updated", "  Belief.Updated\t"] {
+    // Named here, not only read from the list, so an entry taken out fails.
+    let named = [
+        "belief.updated",
+        "agent.registered",
+        "claim.created",
+        "edge.added",
+        "tool.invoked",
+        "  Belief.Updated\t",
+        "\nAGENT.registered ",
+    ];
+    let listed = epigraph_db::EventRepository::RESERVED_EVENT_TYPES;
+    for spelling in named.iter().chain(listed) {
         let res = post(spelling).await;
         assert!(
             matches!(&res, Err(ApiError::ValidationError { field, reason })
-                if field == "event_type" && reason.contains("is reserved")),
+                if field == "event_type"
+                    && reason.starts_with("EVT01: ")
+                    && reason.contains("is reserved")),
             "{spelling:?}: {res:?}"
         );
     }
-    let filed: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type ILIKE '%belief.updated%'")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-    assert_eq!(filed, 0, "nothing written");
-    let Json(_) = post("belief.updated.note")
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(after, before, "nothing written");
+    let Json(_) = post("agent.registered.note")
         .await
         .unwrap_or_else(|e| panic!("another type still publishes: {e:?}"));
+}
+
+/// An agent's registered name is the one its registration recorded, whatever
+/// the agent sends to the publish route afterwards.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_registered_name_is_the_registration_s_own(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    // Seeded by a plain INSERT, so no `agent.registered` event exists yet.
+    let (caller, _) = seed_agent_with_group(&pool, "event-registered-name").await;
+    let name = |pool: PgPool| async move {
+        let mut conn = pool.acquire().await.expect("connection");
+        epigraph_db::IngestAuthorRepository::registered_name_conn(&mut conn, caller)
+            .await
+            .expect("read the registered name")
+    };
+    assert_eq!(
+        name(pool.clone()).await,
+        None,
+        "the fixture records no event"
+    );
+
+    let body: CreateEventRequest = serde_json::from_value(serde_json::json!({
+        "event_type": "agent.registered",
+        "payload": { "agent_id": caller, "display_name": "Chosen Later" },
+    }))
+    .expect("CreateEventRequest deserializes");
+    let res = create_event(
+        write_scope(caller),
+        viewer(&pool, caller).await,
+        State(state),
+        Json(body),
+    )
+    .await;
+    assert!(res.is_err(), "refused: {res:?}");
+    assert_eq!(name(pool).await, None, "the read is unchanged");
 }

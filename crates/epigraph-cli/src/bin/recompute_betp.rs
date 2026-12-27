@@ -159,7 +159,7 @@ struct Cli {
     #[arg(long)]
     disk_path: Option<PathBuf>,
     /// Free space (GB) that must remain after each batch's projected writes.
-    #[arg(long, default_value_t = 20.0, value_parser = parse_min_free_gb)]
+    #[arg(long, default_value_t = 20.0, value_parser = epigraph_cli::float_args::free_space_gb)]
     min_free_gb: f64,
     /// Projected write volume per claim, in bytes: WAL and archive, plus the
     /// wave file's and sidecar's records when they are on the measured volume.
@@ -201,16 +201,6 @@ fn parse_target_fold(raw: &str) -> Result<AtomFoldMode, String> {
 fn parse_cse(raw: &str) -> Result<CompoundSourceEdges, String> {
     CompoundSourceEdges::parse_value(raw)
         .ok_or_else(|| format!("unknown setting {raw:?}; one of frozen, excluded"))
-}
-
-/// A finite number of GB, 0 or more. `f64` parses "nan" and "inf", and a NaN or
-/// negative floor would act as no floor at all; 0 says that explicitly.
-fn parse_min_free_gb(raw: &str) -> Result<f64, String> {
-    let gb: f64 = raw.parse().map_err(|e| format!("{e}"))?;
-    if !gb.is_finite() || gb < 0.0 {
-        return Err("the free-space floor must be a finite number of GB, 0 or more".to_string());
-    }
-    Ok(gb)
 }
 
 fn parse_role(raw: &str) -> Result<WaveRole, String> {
