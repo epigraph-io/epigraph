@@ -1,5 +1,5 @@
 -- 519: the provenance ledger's guard admits the sealed form of a sealed
--- record's rows, and its restoration.
+-- record's rows, and its restoration, and records each such change.
 --
 -- ===================================================================
 -- 1. WHY
@@ -37,9 +37,20 @@
 -- `action`, `created_at`, ...) never change. UPDATE on the table stays with
 -- the maintenance session (421's policy); this file grants nothing.
 --
--- The server holds no key, so the database cannot check that a restored value
--- is the one the seal took. That is the rule for every column an unseal
--- restores (docs/tenancy.md, the SEAL trusted computing base).
+-- Every change admitted under (a)-(d) writes one `security_events` row in the
+-- same transaction, `provenance_log.sealed_form`: the ledger row's id, its
+-- record, whether it was `sealed` or `restored`, and the database role. It
+-- holds neither a payload nor a digest. No event is changed or
+-- deleted (082).
+--
+-- No row is INSERTED in its sealed form: the trigger
+-- `provenance_log_not_sealed_at_insert` refuses it (P0001), so a row in that
+-- form got there by a change recorded as above. (A data-only reload of a dump taken while
+-- claims are sealed needs `--disable-triggers`.)
+--
+-- That a restored value is the one the seal took is checked by the unseal, not
+-- here: the values return with the server's signature over them
+-- (`epigraph_db::repos::seal_ledger::verify_carried_conn`).
 --
 -- ===================================================================
 -- 3. DEPLOY
@@ -52,9 +63,14 @@
 --
 -- PRECONDITION: the live body is 421's (md5 of prosrc), else this refuses
 -- 55000 and changes nothing. CREATE OR REPLACE keeps the function's owner,
--- its ACL and the trigger. No row is read or changed; no table lock.
+-- its ACL and 421's trigger. No row is read or changed.
 --
--- Undo: docs/runbooks/519-undo.sql, before 421's.
+-- LOCK: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on `provenance_log`, which
+-- stops ledger writers, not readers, until this commits. `lock_timeout` is 3s:
+-- a longer wait ends in 55P03 with nothing changed; run it again.
+--
+-- UNDO: unseal the sealed claims with a binary built with 519, then roll the
+-- binary back, then docs/runbooks/519-undo.sql, then 421's.
 SET LOCAL lock_timeout = '3s';
 
 DO $$
@@ -77,7 +93,18 @@ SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_mark   bytea;    -- the sealed form's content_hash for this row
     v_sealed boolean;  -- the row's record is sealed now
+    v_into   boolean;  -- the new row is in the sealed form
+    v_out    boolean;  -- the old row is in the sealed form
 BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.content_hash = sha256(convert_to(
+               '[sealed:x' || replace(NEW.id::text, '-', '') || ']', 'UTF8')) THEN
+            RAISE EXCEPTION 'provenance_log: a row is not inserted in its sealed form; '
+                            'only a seal puts one in it (migration 519)'
+                USING ERRCODE = 'P0001';
+        END IF;
+        RETURN NEW;
+    END IF;
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'provenance_log is append-only: DELETE is prohibited'
             USING ERRCODE = 'P0001';
@@ -104,12 +131,19 @@ BEGIN
                                           WHERE ee.evidence_id = OLD.record_id)
             ELSE false
         END;
-        IF v_sealed
-           AND ((NEW.content_hash = v_mark
-                 AND COALESCE(NEW.patch_payload, '"[sealed]"'::jsonb) = '"[sealed]"'::jsonb)
-             OR (OLD.content_hash = v_mark
-                 AND COALESCE(OLD.patch_payload, '"[sealed]"'::jsonb) = '"[sealed]"'::jsonb))
-        THEN
+        v_into := NEW.content_hash = v_mark
+                  AND COALESCE(NEW.patch_payload, '"[sealed]"'::jsonb) = '"[sealed]"'::jsonb;
+        v_out := OLD.content_hash = v_mark
+                 AND COALESCE(OLD.patch_payload, '"[sealed]"'::jsonb) = '"[sealed]"'::jsonb;
+        IF v_sealed AND (v_into OR v_out) THEN
+            INSERT INTO public.security_events (event_type, success, details)
+            VALUES ('provenance_log.sealed_form', true, jsonb_build_object(
+                        'provenance_log_id', OLD.id,
+                        'record_type',       OLD.record_type,
+                        'record_id',         OLD.record_id,
+                        'change',            CASE WHEN v_into THEN 'sealed' ELSE 'restored' END,
+                        'database_role',     session_user,
+                        'migration',         519));
             RETURN NEW;
         END IF;
     END IF;
@@ -123,4 +157,9 @@ END $$;
 COMMENT ON FUNCTION public.epigraph_provenance_log_append_only() IS
     'Migrations 421 and 519: provenance_log admits no DELETE, and an UPDATE only of the tenancy '
     'columns, or of patch_payload and content_hash to or from the sealed form while the row''s '
-    'claim or evidence is sealed.';
+    'claim or evidence is sealed, which it records in security_events; and no INSERT of a row '
+    'in that form.';
+
+CREATE TRIGGER provenance_log_not_sealed_at_insert
+    BEFORE INSERT ON public.provenance_log
+    FOR EACH ROW EXECUTE FUNCTION public.epigraph_provenance_log_append_only();

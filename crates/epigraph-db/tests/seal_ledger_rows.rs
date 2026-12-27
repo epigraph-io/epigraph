@@ -804,6 +804,132 @@ async fn the_guard_admits_only_the_sealed_form_of_a_sealed_records_row(pool: PgP
     assert!(deleted.is_err(), "a ledger row was deleted");
 }
 
+/// The `provenance_log.sealed_form` events, as `(details, created_at)`.
+async fn sealed_form_events(pool: &PgPool) -> Vec<(Value, String)> {
+    sqlx::query_as(
+        "SELECT details, created_at::text FROM security_events \
+          WHERE event_type = 'provenance_log.sealed_form' AND success AND agent_id IS NULL \
+          ORDER BY details ->> 'provenance_log_id'",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the events")
+}
+
+/// Every row that goes into or out of its sealed form leaves one event, dated
+/// with the transaction that did it, whoever wrote the UPDATE. No event holds a
+/// payload or a digest.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_change_of_a_ledger_row_leaves_a_security_event(pool: PgPool) {
+    let w = world(&pool).await;
+    let s = subject(&pool, &w, "nonce-sealed").await;
+    let mut rows: Vec<String> = s.rows.iter().map(Uuid::to_string).collect();
+    rows.sort_unstable();
+    let items = manifest(&pool, &w, &[s.claim]).await;
+    assert_eq!(sealed_form_events(&pool).await, []);
+
+    let ids = |events: &[(Value, String)], change: &str| -> Vec<String> {
+        events
+            .iter()
+            .filter(|(d, _)| d["change"] == change)
+            .map(|(d, _)| d["provenance_log_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    try_seal(&pool, &w, &[sealed_form(&items[0])])
+        .await
+        .expect("seal");
+    let sealed = sealed_form_events(&pool).await;
+    assert_eq!(ids(&sealed, "sealed"), rows);
+    assert_eq!(sealed.len(), rows.len());
+    let sealed_at: String =
+        sqlx::query_scalar("SELECT created_at::text FROM claim_encryption WHERE claim_id = $1")
+            .bind(s.claim)
+            .fetch_one(&pool)
+            .await
+            .expect("the seal's time");
+    for (details, at) in &sealed {
+        assert_eq!(at, &sealed_at, "the event joins the seal it belongs to");
+        let mut keys: Vec<&String> = details.as_object().unwrap().keys().collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "change",
+                "database_role",
+                "migration",
+                "provenance_log_id",
+                "record_id",
+                "record_type"
+            ]
+        );
+    }
+
+    // A refused change leaves none; one written outside an unseal leaves its own.
+    assert!(!admitted(&pool, s.rows[1], "action = 'forged'").await);
+    assert_eq!(sealed_form_events(&pool).await, sealed);
+    sqlx::query("UPDATE provenance_log SET content_hash = '\\x01'::bytea WHERE id = $1")
+        .bind(s.rows[0])
+        .execute(&pool)
+        .await
+        .expect("a direct change of a sealed row");
+    let direct = sealed_form_events(&pool).await;
+    assert_eq!(ids(&direct, "restored"), [s.rows[0].to_string()]);
+
+    // Back into the sealed form, and the unseal restores all of them.
+    let mark = TO_SEALED.split_once(", ").unwrap().1;
+    sqlx::query(&format!(
+        "UPDATE provenance_log p SET {mark} WHERE p.id = $1"
+    ))
+    .bind(s.rows[0])
+    .execute(&pool)
+    .await
+    .expect("back");
+    try_unseal(&pool, &w, &[opened(&items[0])])
+        .await
+        .expect("unseal");
+    let after = sealed_form_events(&pool).await;
+    assert_eq!(ids(&after, "restored").len(), rows.len() + 1);
+}
+
+/// A row is not inserted in its sealed form, with or without a payload; any
+/// other digest is admitted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_ledger_row_is_inserted_in_its_sealed_form(pool: PgPool) {
+    let w = world(&pool).await;
+    let s = subject(&pool, &w, "text").await;
+    let insert = |id: Uuid, digest: &'static str, payload: Option<&'static str>| {
+        let pool = pool.clone();
+        let client = w.client;
+        async move {
+            sqlx::query(&format!(
+                "INSERT INTO provenance_log \
+                     (id, record_type, record_id, action, submitted_by, principal_id, \
+                      authorization_chain, authorization_type, content_hash, provenance_sig, \
+                      token_jti, scopes_used, patch_payload) \
+                 VALUES ($1, 'claim', $2, 'patch', $3, $3, ARRAY[$3], 'auto_policy', {digest}, \
+                         '\\x'::bytea, gen_random_uuid(), ARRAY['claims:write'], $4::jsonb)"
+            ))
+            .bind(id)
+            .bind(s.claim)
+            .bind(client)
+            .bind(payload)
+            .execute(&pool)
+            .await
+        }
+    };
+    const MARK: &str =
+        "sha256(convert_to('[sealed:x' || replace($1::text, '-', '') || ']', 'UTF8'))";
+    for payload in [None, Some("\"[sealed]\""), Some("[7]")] {
+        let e = insert(Uuid::new_v4(), MARK, payload)
+            .await
+            .expect_err("a row in its sealed form");
+        assert_eq!(code(&e).as_deref(), Some("P0001"), "{payload:?}: {e}");
+        insert(Uuid::new_v4(), "'\\x01'::bytea", payload)
+            .await
+            .expect("an ordinary row");
+    }
+}
+
 /// `(definition, owner, ACL, comment)` of the guard.
 async fn guard(pool: &PgPool) -> (String, String, Option<String>, Option<String>) {
     sqlx::query_as(
@@ -869,6 +995,10 @@ async fn the_519_undo_restores_the_guard_below_519(pool: PgPool) {
             .unwrap_or_else(|e| panic!("the {run} run of the undo: {e}"));
         assert_eq!(guard(&pool).await, below, "after the {run} run");
     }
+    // The ledger still takes rows: 421's body refuses an INSERT, so no trigger
+    // may call it there.
+    let w = world(&pool).await;
+    subject(&pool, &w, "after the undo").await;
     apply_519(&pool).await.expect("519 again");
     assert_eq!(guard(&pool).await, at);
 

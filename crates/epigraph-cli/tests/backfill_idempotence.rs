@@ -1808,6 +1808,8 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// before both.
 /// 491 re-states 420's propagation (`public.` written out), so its runbook goes
 /// before 420's.
+/// 519's INSERT trigger runs 421's append-only function, so its runbook goes
+/// before 421's.
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
 /// a literal path to the file it names, and a bare directory literal would
@@ -1828,6 +1830,7 @@ async fn undo_to_below_258(pool: &PgPool) {
         "../../docs/runbooks/470-undo.sql",
         "../../docs/runbooks/426-undo.sql",
         "../../docs/runbooks/457-undo.sql",
+        "../../docs/runbooks/519-undo.sql",
         "../../docs/runbooks/421-undo.sql",
         "../../docs/runbooks/449-undo.sql",
         "../../docs/runbooks/420-undo.sql",
