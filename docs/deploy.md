@@ -6324,6 +6324,24 @@ The time bounds matter: a `concludes` edge written later, by anyone who may
 write an edge, must not decide who reads the analysis. The analysis's edges stay
 readable to its writer's own group only.
 
+### A new `ingest_git`: the API server first
+
+Install the API server of the same build first, then
+`scripts/git_ingest_reconciler.py`, then `ingest_git`. No migration is involved.
+
+A live `ingest_git` run with `--pr-ingest` or `--agent-key per-author` asks
+`GET /api/v1/agents/author-naming` before it writes, and requires the answer of
+its own build. `commit_claims` is one part of it, and each claim listed there
+carries `replaced`. An older server fails the run with `decode author check,
+nothing was written`:
+
+- one that does not send `commit_claims` fails every such run;
+- one that sends it without `replaced` fails a `--pr-ingest` run only when a
+  claim already names one of its commits, so a first import that succeeds does
+  not show that the server is new enough.
+
+To roll back, take `ingest_git` back before the API server.
+
 ### Releasing 439 and 440
 
 `epigraph-migrate` (and `EPIGRAPH_MIGRATE_ON_BOOT`) applies every migration its
