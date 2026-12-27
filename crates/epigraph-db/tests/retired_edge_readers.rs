@@ -311,3 +311,38 @@ async fn cluster_node_edges_skip_a_retired_edge(pool: PgPool) {
     let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
     assert_eq!(got, star.in_force());
 }
+
+/// Cluster nodes are ranked by degree under a budget: the centre's one edge in
+/// force beats a claim whose two edges are both retired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cluster_node_rank_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    // `far` holds the three neighbours. Give the retired one a second retired
+    // edge: 2 edges ever, 0 in force, against 1 in force for the others.
+    edge(&pool, star.retired, star.centre, "supports", RETIRED).await;
+    // Belief breaks a degree tie, so an equal degree would seat it too.
+    sqlx::query("UPDATE claims SET pignistic_prob = 0.9 WHERE id = $1")
+        .bind(star.retired)
+        .execute(&pool)
+        .await
+        .expect("prefer the retired claim on a tie");
+    let viewer = public_viewer(&pool).await;
+    let relationships = ["supports".to_string()];
+    let nodes = GraphViewRepository::expand_cluster_nodes(
+        &pool,
+        &viewer,
+        views.far,
+        views.run,
+        &relationships,
+        2,
+    )
+    .await
+    .expect("expand_cluster_nodes");
+    let got: BTreeSet<Uuid> = nodes.iter().map(|n| n.id).collect();
+    assert_eq!(
+        got,
+        star.in_force(),
+        "the budget of 2 goes to the linked claims"
+    );
+}
