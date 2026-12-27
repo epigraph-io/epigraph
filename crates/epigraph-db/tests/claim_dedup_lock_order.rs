@@ -1546,8 +1546,8 @@ async fn a_writer_of_several_pairs_waits_once_for_all(pool: PgPool) {
 }
 
 /// An ingest that waits until the session's `statement_timeout` for another
-/// one's text, author or paper row gets the refusal that says to retry. The same
-/// wait cancelled from outside does not.
+/// one's text, author or paper row, or for a merge of its author, gets the refusal
+/// that says to retry. The same wait cancelled from outside does not.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_ingest_past_its_statement_timeout_is_refused_to_be_retried(pool: PgPool) {
     use epigraph_core::TenancyDecl;
@@ -1557,6 +1557,7 @@ async fn an_ingest_past_its_statement_timeout_is_refused_to_be_retried(pool: PgP
         Text,
         Agent,
         Author,
+        Merge,
         Paper,
     }
     async fn take(
@@ -1580,6 +1581,19 @@ async fn an_ingest_past_its_statement_timeout_is_refused_to_be_retried(pool: PgP
                 let names = [IngestAuthorRepository::name_lock(None, "The Same Author")];
                 IngestAuthorRepository::lock_identities_conn(conn, &names).await?;
             }
+            // The first to take it is the merge (migration 517), the next an ingest.
+            On::Merge if n > LIMIT => {
+                sqlx::query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended( \
+                         'epigraph:author-merge:public:name:the same author', 0))",
+                )
+                .execute(conn)
+                .await?;
+            }
+            On::Merge => {
+                let names = [IngestAuthorRepository::name_lock(None, "the same author")];
+                IngestAuthorRepository::hold_identities_conn(conn, &names).await?;
+            }
             On::Paper => {
                 PaperRepository::get_or_create_stored(
                     conn,
@@ -1595,7 +1609,7 @@ async fn an_ingest_past_its_statement_timeout_is_refused_to_be_retried(pool: PgP
         Ok(())
     }
     let (agent, group) = fixture::seed_agent_with_group(&pool, "times out").await;
-    for on in [On::Text, On::Agent, On::Author, On::Paper] {
+    for on in [On::Text, On::Agent, On::Author, On::Merge, On::Paper] {
         let mut holder = pool.begin().await.expect("begin");
         take(&mut holder, on, agent, group, LIMIT + 1)
             .await

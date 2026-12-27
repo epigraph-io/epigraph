@@ -7772,7 +7772,9 @@ impl ClaimRepository {
     /// (POST /claims, `create_or_get`, a consolidation, a supersession,
     /// `add_step`, `evolve_step`) takes its pair and its text's lock the same
     /// way, in one call and in key order, before its row locks, so it closes no
-    /// cycle either. The whole order is: the
+    /// cycle either. The whole order is: a public ingest's shared lock against a
+    /// merge of its authors (`IngestAuthorRepository::hold_identities_conn`; the
+    /// merge takes it first and none of the locks below but agent rows), the
     /// author agents an ingest creates (their identity locks, then their rows),
     /// the pairs, then a workflow's plan lock, then claim rows in id order. Both
     /// ingest walks create their authors before they lock the pairs. The

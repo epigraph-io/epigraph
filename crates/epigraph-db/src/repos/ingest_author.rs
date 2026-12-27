@@ -352,7 +352,9 @@ impl IngestAuthorRepository {
     /// look-up: a merge that was running is then committed and seen.
     ///
     /// # Errors
-    /// `DbError::QueryFailed` if the statement fails.
+    /// [`crate::errors::lock_conflict_refusal`] when a merge kept one of them
+    /// for the session's whole `statement_timeout`; `DbError::QueryFailed` if
+    /// the statement fails.
     pub async fn hold_identities_conn(
         conn: &mut sqlx::PgConnection,
         identities: &[String],
@@ -367,7 +369,8 @@ impl IngestAuthorRepository {
         )
         .bind(&sorted)
         .execute(&mut *conn)
-        .await?;
+        .await
+        .map_err(crate::errors::lock_wait_error)?;
         Ok(())
     }
 
