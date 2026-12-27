@@ -308,11 +308,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "edge_source_is_intra",
         ],
     ),
-    // keyed: whether the edge the caller just wrote is in force. In the
-    // refold-policy form `auto_wire_edge_if_epistemic` delegates to.
+    // keyed: whether the edge the caller just wrote is in force. In the form
+    // that reports a failure, which `auto_wire_edge_if_epistemic` runs under
+    // its savepoint.
     (
         "edge_factor.rs",
-        "auto_wire_edge_if_epistemic_with",
+        "wire_edge_if_epistemic",
         &["EdgeRepository::is_in_force"],
     ),
     // calibration (`fold_profile`) + narrows.

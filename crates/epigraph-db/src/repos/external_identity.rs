@@ -64,6 +64,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::candidate_state::write_sees_sql;
 use crate::repos::claim::{
     not_sealed_sql, refuse_sealed_edit_conn, ClaimRepository, SupersedeActor,
 };
@@ -711,15 +712,16 @@ impl ExternalIdentityRepository {
             .await?;
         }
 
-        let in_force: Option<Uuid> = sqlx::query_scalar(&format!(
+        let in_force: Option<(Uuid, bool)> = sqlx::query_as(&format!(
             "-- VISIBILITY-EXEMPT: WRITE path, the dedup probe of the edge writers.\n\
-             SELECT e.id FROM edges e \
+             SELECT e.id, e.candidate_state = 'candidate' FROM edges e \
               WHERE ((e.source_id = $1 AND e.target_id = $2) \
                      OR ($3 AND e.source_id = $2 AND e.target_id = $1)) \
                 AND e.source_type = 'claim' AND e.target_type = 'claim' \
                 AND e.relationship = ANY($4) AND {EDGE_IN_FORCE} \
-                AND e.id IS DISTINCT FROM $5 \
-              ORDER BY e.created_at, e.id LIMIT 1"
+                AND e.id IS DISTINCT FROM $5 AND {} \
+              ORDER BY (e.candidate_state <> 'committed'), e.created_at, e.id LIMIT 1",
+            write_sees_sql("e")
         ))
         .bind(source)
         .bind(target)
@@ -728,7 +730,11 @@ impl ExternalIdentityRepository {
         .bind(old)
         .fetch_optional(&mut *conn)
         .await?;
-        if let Some(edge_id) = in_force {
+        if let Some((edge_id, waiting)) = in_force {
+            // The caller rolls back, the retraction above included.
+            if waiting {
+                return Err(DbError::waiting_candidate("link", edge_id));
+            }
             return Ok(ExternalEdgeImport::Undeclared {
                 edge_id,
                 retracted: old,

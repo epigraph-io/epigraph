@@ -11,7 +11,7 @@
 //!
 //! * `is_current` claims,
 //! * with a NULL `last_match_scan_at`,
-//! * created within the window (default one day),
+//! * created, or committed by a review, within the window (default one day),
 //! * with an embedding,
 //! * carrying none of [`excluded_labels`] (the `status` marker plus every
 //!   [`STATUS_CLAIM_LABELS`] entry, matched exactly),
@@ -118,9 +118,12 @@ pub fn parse_window(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(secs))
 }
 
-/// The `--recent` seed selection: current, never-scanned, embedded,
+/// The `--recent` seed selection: current, committed, never-scanned, embedded,
 /// non-status claims created within `window` that pass the matcher's
-/// `eligibility` gate, oldest first, at most `cap`. After them come the claims
+/// `eligibility` gate, oldest first, at most `cap`. A claim that waited for
+/// review counts from its commit as well (`candidate_decided_at`, migration
+/// 417; NULL on a claim that never waited), or one that waited longer than
+/// `window` would be left to the default sweep. After them come the claims
 /// with a pair whose call failed, those of any age included that are to be
 /// scanned again for it (module docs).
 ///
@@ -157,13 +160,15 @@ pub async fn select_recent_seeds(
                SELECT id FROM claims
                WHERE is_current
                  AND last_match_scan_at IS NULL
-                 AND created_at > now() - make_interval(secs => $1)
+                 AND GREATEST(created_at, candidate_decided_at)
+                     > now() - make_interval(secs => $1)
                UNION
                SELECT id FROM claims
                WHERE id = ANY($6)
                  AND (last_match_scan_at IS NULL
                       OR last_match_scan_at < now() - INTERVAL '7 days'))
            AND is_current
+           AND candidate_state = 'committed'
            AND embedding IS NOT NULL
            AND NOT (labels && $2::text[])
            AND (NOT $4 OR (properties->>'event') IS NULL)
@@ -199,6 +204,9 @@ pub async fn select_recent_seeds(
 /// the stamp would then hide it for 7 days after its embedding arrives. Left
 /// unstamped, it is due as soon as it is embedded. `embedding` is the column
 /// the matcher reads; `embedding_3072` does not make a claim matchable.
+///
+/// Nor is a claim that waits for review or was rejected (migration 417). Left
+/// unstamped, a waiting one is due as soon as it is committed.
 ///
 /// # Errors
 /// The query failing.

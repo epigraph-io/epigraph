@@ -39,6 +39,9 @@
 //! * `NotFound`: either claim is missing or unreadable on this session;
 //! * `State`: the retracting claim is not current, or the claim is already
 //!   retired;
+//! * `State`: the retracting claim is not committed (migration 417: it waits
+//!   for review or was rejected), or the claim to retract waits for review and
+//!   has to be decided first. A REJECTED claim can be retracted;
 //! * `Authority` (FA04): the retracting claim is not public and this session
 //!   cannot write it, so recording it on the retired row would publish its id
 //!   to the retired claim's readers (398's guard refuses the same write).
@@ -152,21 +155,22 @@ impl ClaimRepository {
         }
         let mut tx = conn.begin().await?;
 
-        // The retracting claim: readable, CURRENT, and public or written by
+        // The retracting claim: readable, CURRENT, COMMITTED, and public or written by
         // this session (FA04). A plain read, not FOR SHARE (that would take
         // the UPDATE policy on a claim the caller may only read).
-        let target: Option<(bool, bool)> = sqlx::query_as(
+        let target: Option<(bool, bool, String)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
             SELECT COALESCE(c.is_current, true),
                    NOT public.epigraph_session_is_privileged_writer()
                    AND c.visibility::text <> 'public'
-                   AND NOT public.epigraph_session_writes_node(c.id, 'claim')
+                   AND NOT public.epigraph_session_writes_node(c.id, 'claim'),
+                   c.candidate_state::text
               FROM claims c WHERE c.id = $1"#,
         )
         .bind(y)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((target_current, foreign_private)) = target else {
+        let Some((target_current, foreign_private, target_state)) = target else {
             return Err(DbError::NotFound {
                 entity: "Claim".into(),
                 id: y,
@@ -195,11 +199,28 @@ impl ClaimRepository {
             });
         }
 
-        // The retired claim, locked: it must exist (to this session) and be
-        // current.
-        let current: Option<bool> = sqlx::query_scalar(
+        // State: only a claim that is part of the graph retracts another
+        // (migration 417). Read without a lock: a committed claim stays so.
+        match target_state.as_str() {
+            "committed" => {}
+            "candidate" => return Err(DbError::waiting_candidate("claim", y)),
+            _ => {
+                return Err(DbError::Refused {
+                    kind: crate::RefusalKind::State,
+                    message: format!(
+                        "retract_claim: the retracting claim {y} was rejected in review; a \
+                         retraction names a COMMITTED claim; nothing was written"
+                    ),
+                })
+            }
+        }
+
+        // The retired claim, locked: it must exist (to this session), be
+        // current, and not wait for review.
+        let current: Option<(bool, bool)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
-            SELECT COALESCE(is_current, true) FROM claims WHERE id = $1 FOR UPDATE"#,
+            SELECT COALESCE(is_current, true), candidate_state = 'candidate'
+              FROM claims WHERE id = $1 FOR UPDATE"#,
         )
         .bind(x)
         .fetch_optional(&mut *tx)
@@ -213,7 +234,7 @@ impl ClaimRepository {
             }
             // State: already retired (superseded, marked, withdrawn or
             // retracted before).
-            Some(false) => {
+            Some((false, _)) => {
                 return Err(DbError::Refused {
                     kind: crate::RefusalKind::State,
                     message: format!(
@@ -222,7 +243,9 @@ impl ClaimRepository {
                     ),
                 })
             }
-            Some(true) => {}
+            // State: it leaves the review queue by a decision on it.
+            Some((true, true)) => return Err(DbError::waiting_candidate("claim", x)),
+            Some((true, false)) => {}
         }
 
         // THE RETIREMENT. Both vectors nulled in the same statement as the

@@ -452,7 +452,7 @@ const REGISTER: &[Site] = &[
     ),
     site(
         "crates/epigraph-api/src/routes/edges.rs",
-        "create_edge",
+        "create_edge_core",
         3,
         Signed,
     ),

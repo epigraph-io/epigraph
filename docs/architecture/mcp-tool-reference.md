@@ -1087,8 +1087,10 @@ The retracting claim is untouched, and no claim is created.
 
 **Refusals** (nothing written): the claim names itself; an empty reason;
 either claim missing or unreadable (both answered `claim <id> not found`, so
-the answer is no existence oracle); the claim already retired; the retracting
-claim not current; the retracting claim neither public nor in a group the
+the answer is no existence oracle); the claim already retired; the claim
+waiting for review (commit or reject it first; a rejected one can be
+retracted); the retracting claim not current, or not committed (waiting for
+review, or rejected); the retracting claim neither public nor in a group the
 acting session writes (FA04). The acting session is the caller's, or on the
 `claims:admin` borrow this server agent's stamp, so a borrowing caller may name
 a private claim it can only read when the server agent writes its group.
@@ -1408,6 +1410,11 @@ stands and the text of the reason is not kept: `properties.dedup` carries
 `reason_withheld`, which says so. The HTTP twin (`POST /api/v1/claims/{id}/dedup`)
 and `consolidate_claims` in mode identity do the same.
 
+**Only a committed claim can be the canonical** (backlog d24e7189). A canonical
+that waits for review, or was rejected, is refused the same way, and so is a
+duplicate that waits for review: commit or reject it first. A rejected claim
+can be marked a duplicate of a committed one.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -1477,8 +1484,8 @@ and `find_workflow`. Omitting it changes nothing.
 **`viewer_lens`.** As on [recall](#recall): `true` adds your own fold to each
 hit as `lensed_belief`. A paragraph hit that was decomposed into atoms is a
 compound and has none; the atoms listed under it carry no lens either. This
-response has no `degraded` field, so a lens that could not be computed is an
-absent field too.
+response's `degraded` does not name a lens, so one that could not be computed
+is an absent field too.
 
 **Candidate coverage.** `n_total_candidates` counts the well-matched
 candidates before the cut to `limit`: embedded claims you can read, inside
@@ -1509,6 +1516,13 @@ share of them this response returns (0.0-1.0; 1.0 when there are none), and
 - All three fields are absent with `diverse=true`, whose candidates come from
   themes, including when it falls back to the flat search. `claim_context`
   does not return them.
+
+**Review state.** A hit, and each section, atom, sibling and neighbor
+paragraph given with it, carries `candidate_state` (`candidate` or `rejected`)
+while it is not committed; a committed claim has no such field. `corroborates`
+and `epistemic_edges` hold committed claims only. When that read fails the page
+is served without the marks and `degraded` lists `candidate_state`.
+`claim_context` returns the same marks.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
@@ -1926,7 +1940,10 @@ answers `INVALID_REQUEST` with `data.kind="conflict"`, as does a merge of a
 source that already supersedes a claim. A merge of a sealed source answers the
 same with `data.code="SEAL01"`: a sealed claim is superseded only by an
 encrypted successor, and the merged claim is stored in plaintext. Nothing is
-written. `mode=abstract` retires no source and accepts a sealed one.
+written. `mode=abstract` retires no source and accepts a sealed one. In every
+mode a source that waits for review, or was rejected in review, answers with
+`data.kind="conflict"` and its id, and nothing is written: decide the waiting
+one first, or leave the rejected one out.
 
 ## recall
 
@@ -2716,6 +2733,12 @@ properties, `update_labels`, `resolve_backlog_item` and
 or without, is refused by the evidence guard first: an internal error code
 (`-32603`) with `data.kind="conflict"` and `data.code="EVS01"`, and nothing is
 written. Unseal the claim, add the evidence, and seal it again.
+
+**A claim that is not committed.** A claim that waits for review, or was
+rejected in review, is not superseded: `INVALID_REQUEST` with
+`data.kind="conflict"`, naming the claim, and nothing is written. Commit or
+reject the waiting one first; in place of a rejected one submit a claim of its
+own. `evolve_step` with `supersedes` answers the same way.
 
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`

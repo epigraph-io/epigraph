@@ -138,7 +138,8 @@ pub use repos::{
     PaperIngest, PaperRef, PromptSnapshotAt, PromptSnapshotAudience, PROMPT_SNAPSHOT_AUDIENCE,
 };
 pub use repos::{
-    candidate_state, CandidateDecision, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
+    candidate_state, CandidateDecision, CandidateKind, CandidateQueueRow, CandidateStateRepository,
+    DecidedEdge, LiveTwin, UncommittedRows,
 };
 pub use repos::{
     carries_dedup_identity_key, claim_sealed_code, either_sealed_conn, is_telemetry_shaped,

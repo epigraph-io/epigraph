@@ -1164,6 +1164,18 @@ async fn find_workflow_post_embed(
 
     attach_plan_gaps(&mut read, viewer, &hierarchical_results, &mut results).await?;
     attach_workflow_references(&mut read, viewer, &hierarchical_results, &mut results).await;
+    let ids: Vec<uuid::Uuid> = results
+        .iter()
+        .filter_map(|r| r.workflow_id.parse().ok())
+        .collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, viewer, &ids, &[])
+            .await
+            .map_err(internal_error)?;
+    for result in &mut results {
+        let id = result.workflow_id.parse().ok();
+        result.candidate_state = id.and_then(|id| uncommitted.state_of(id));
+    }
     if let Some(space) = space {
         for result in &mut results {
             result.space = Some(space.name().to_string());
@@ -1431,6 +1443,7 @@ async fn hierarchical_workflow_result(
         portability: epigraph_db::PortabilityMarker::of_metadata(&row.metadata)
             .map(|m| m.as_stored()),
         space: None,
+        candidate_state: None,
     })
 }
 
@@ -1536,6 +1549,7 @@ async fn enrich_workflow_result(
         plan_gaps: None,
         portability: None,
         space: None,
+        candidate_state: None,
     })
 }
 

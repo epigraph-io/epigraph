@@ -97,6 +97,10 @@ pub struct BeliefResponse {
     /// `ignorance` is returned directly and is derived from the same corpus-wide
     /// columns as the interval.
     pub mass_function_count: i64,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
     /// The caller's viewer lens, with `?viewer_lens=true` only (backlog
     /// c08ba5fa): the claim's belief folded on read from every input THIS
     /// reader may read, on the shared belief's frame while the reader may read
@@ -791,6 +795,10 @@ pub struct DivergenceResponse {
     pub kl_divergence: f64,
     pub frame_version: Option<i32>,
     pub computed_at: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// Query parameters for `GET /api/v1/divergence/top`
@@ -838,6 +846,10 @@ pub struct LensedBeliefResponse {
     pub plausibility: f64,
     /// Pignistic probability (BetP) under the lens: the displayed value.
     pub pignistic_prob: f64,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// Response for an all-scopes belief comparison
@@ -845,6 +857,10 @@ pub struct LensedBeliefResponse {
 pub struct AllScopesBeliefResponse {
     pub claim_id: Uuid,
     pub scopes: Vec<ScopedBeliefEntry>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// A single scoped belief entry
@@ -863,6 +879,11 @@ pub struct ScopedBeliefEntry {
     pub conflict_k: Option<f64>,
     pub strategy_used: Option<String>,
     pub computed_at: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim, and on the entries of an all-scopes answer, which
+    /// says it once for the claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// Pignistic probability distribution response
@@ -1043,6 +1064,9 @@ pub async fn get_claim_belief(
                 message: e.to_string(),
             })?;
 
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_state(&mut read, &viewer, claim_id)
+            .await?;
     let lensed_belief = if viewer_lens {
         epigraph_engine::belief_query::viewer_lensed_belief_conn(
             &mut read,
@@ -1077,6 +1101,7 @@ pub async fn get_claim_belief(
         mass_on_missing: cols.mass_on_missing,
         pignistic_prob: cols.pignistic_prob,
         mass_function_count,
+        candidate_state,
         lensed_belief,
     }))
 }
@@ -1840,11 +1865,29 @@ pub async fn submit_evidence(
                 .unwrap_or_default();
 
         // Both reads return retired edges too; one of those contradicts nothing.
-        let all_edges: Vec<_> = source_edges
+        let mut all_edges: Vec<_> = source_edges
             .iter()
             .chain(target_edges.iter())
             .filter(|e| !e.retired_at(db_now))
             .collect();
+        // A link that is not committed, or whose other end is not, supports
+        // and contradicts nothing (migration 417).
+        let edge_ids: Vec<Uuid> = all_edges.iter().map(|e| e.id).collect();
+        let end_ids: Vec<Uuid> = all_edges
+            .iter()
+            .flat_map(|e| [e.source_id, e.target_id])
+            .collect();
+        let mut read = state.read_as(&viewer).await?;
+        let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+            &mut read, &viewer, &end_ids, &edge_ids,
+        )
+        .await?;
+        drop(read);
+        all_edges.retain(|e| {
+            ![e.id, e.source_id, e.target_id]
+                .into_iter()
+                .any(|id| uncommitted.contains(id))
+        });
 
         if !all_edges.is_empty() {
             // Collect neighbor claim IDs
@@ -2966,6 +3009,9 @@ pub async fn claim_divergence(
 
     let row = epigraph_db::DivergenceRepository::get_latest(&mut *read, &viewer, claim_id).await?;
 
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_state(&mut read, &viewer, claim_id)
+            .await?;
     crate::routes::finish_scoped_read(read, "claim_divergence").await?;
 
     Ok(Json(row.map(|r| DivergenceResponse {
@@ -2977,6 +3023,7 @@ pub async fn claim_divergence(
         kl_divergence: r.kl_divergence,
         frame_version: r.frame_version,
         computed_at: r.computed_at.to_rfc3339(),
+        candidate_state,
     })))
 }
 
@@ -3009,6 +3056,10 @@ pub async fn top_divergence(
     let rows =
         epigraph_db::DivergenceRepository::top_divergent(&mut *read, &viewer, params.limit).await?;
 
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.claim_id).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &ids, &[])
+            .await?;
     crate::routes::finish_scoped_read(read, "top_divergence").await?;
 
     let result = rows
@@ -3022,6 +3073,7 @@ pub async fn top_divergence(
             kl_divergence: r.kl_divergence,
             frame_version: r.frame_version,
             computed_at: r.computed_at.to_rfc3339(),
+            candidate_state: uncommitted.state_of(r.claim_id),
         })
         .collect();
 
@@ -3070,9 +3122,15 @@ pub async fn get_scoped_belief(
     )
     .await?;
 
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_state(&mut read, &viewer, claim_id)
+            .await?;
     crate::routes::finish_scoped_read(read, "get_scoped_belief").await?;
 
-    Ok(Json(row.map(scoped_belief_to_entry)))
+    Ok(Json(row.map(|row| ScopedBeliefEntry {
+        candidate_state,
+        ..scoped_belief_to_entry(row)
+    })))
 }
 
 /// A claim's belief under a reader-selected lens, computed on read
@@ -3154,6 +3212,9 @@ pub async fn get_lensed_belief(
         },
     })?;
 
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_state(&mut read, &viewer, claim_id)
+            .await?;
     crate::routes::finish_scoped_read(read, "get_lensed_belief").await?;
 
     Ok(Json(LensedBeliefResponse {
@@ -3163,6 +3224,7 @@ pub async fn get_lensed_belief(
         belief: interval.belief,
         plausibility: interval.plausibility,
         pignistic_prob: interval.pignistic_prob,
+        candidate_state,
     }))
 }
 
@@ -3190,11 +3252,18 @@ pub async fn all_scopes_belief(
     let rows =
         epigraph_db::ScopedBeliefRepository::list_for_claim(&mut *read, &viewer, claim_id).await?;
 
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_state(&mut read, &viewer, claim_id)
+            .await?;
     crate::routes::finish_scoped_read(read, "all_scopes_belief").await?;
 
     let scopes = rows.into_iter().map(scoped_belief_to_entry).collect();
 
-    Ok(Json(AllScopesBeliefResponse { claim_id, scopes }))
+    Ok(Json(AllScopesBeliefResponse {
+        claim_id,
+        scopes,
+        candidate_state,
+    }))
 }
 
 #[cfg(feature = "db")]
@@ -3211,6 +3280,7 @@ fn scoped_belief_to_entry(row: epigraph_db::ScopedBeliefRow) -> ScopedBeliefEntr
         conflict_k: row.conflict_k,
         strategy_used: row.strategy_used,
         computed_at: row.computed_at.to_rfc3339(),
+        candidate_state: None,
     }
 }
 
@@ -3512,6 +3582,7 @@ pub async fn get_claim_belief(
         mass_on_missing: None,
         pignistic_prob: None,
         mass_function_count: 0,
+        candidate_state: None,
     }))
 }
 
@@ -3641,6 +3712,7 @@ pub async fn all_scopes_belief(
     Ok(Json(AllScopesBeliefResponse {
         claim_id,
         scopes: Vec::new(),
+        candidate_state: None,
     }))
 }
 
@@ -3786,6 +3858,7 @@ mod tests {
             mass_on_missing: Some(0.05),
             pignistic_prob: Some(0.85),
             mass_function_count: 3,
+            candidate_state: None,
             #[cfg(feature = "db")]
             lensed_belief: None,
         };
@@ -3853,6 +3926,7 @@ mod tests {
             conflict_k: None,
             strategy_used: None,
             computed_at: "2026-01-01T00:00:00Z".to_string(),
+            candidate_state: None,
         };
         let json = serde_json::to_string(&entry).unwrap();
         assert!(json.contains("pignistic_prob"));
@@ -3928,6 +4002,7 @@ mod tests {
             mass_on_missing: Some(0.10),
             pignistic_prob: Some(0.7),
             mass_function_count: 2,
+            candidate_state: None,
             #[cfg(feature = "db")]
             lensed_belief: None,
         };
@@ -3953,6 +4028,7 @@ mod tests {
             mass_on_missing: None,
             pignistic_prob: None,
             mass_function_count: 0,
+            candidate_state: None,
             #[cfg(feature = "db")]
             lensed_belief: None,
         };
@@ -4111,6 +4187,7 @@ mod tests {
             kl_divergence: 0.12,
             frame_version: Some(2),
             computed_at: "2026-02-25T00:00:00Z".to_string(),
+            candidate_state: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(
@@ -4130,6 +4207,7 @@ mod tests {
             kl_divergence: 0.0,
             frame_version: None,
             computed_at: "2026-02-25T00:00:00Z".to_string(),
+            candidate_state: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"frame_version\":null"));
@@ -4182,6 +4260,7 @@ mod tests {
             conflict_k: Some(0.12),
             strategy_used: Some("dempster".to_string()),
             computed_at: "2026-02-25T12:00:00Z".to_string(),
+            candidate_state: None,
         };
         let json = serde_json::to_string(&entry).unwrap();
         assert!(

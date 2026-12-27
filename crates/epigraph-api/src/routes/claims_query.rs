@@ -201,6 +201,11 @@ pub struct ClaimSummary {
     /// Whether this claim is the current (latest) version
     pub is_current: bool,
 
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
+
     /// When this claim was created
     pub created_at: DateTime<Utc>,
 
@@ -250,9 +255,12 @@ pub struct ClaimListResponse {
 }
 
 #[cfg(feature = "db")]
-impl From<epigraph_core::Claim> for ClaimSummary {
-    fn from(c: epigraph_core::Claim) -> Self {
+impl ClaimSummary {
+    /// The summary of `c`, marked from `uncommitted`: the reader's
+    /// `uncommitted_among` over its page.
+    pub(crate) fn of(c: epigraph_core::Claim, uncommitted: &epigraph_db::UncommittedRows) -> Self {
         Self {
+            candidate_state: uncommitted.state_of(c.id.as_uuid()),
             id: c.id.as_uuid(),
             statement: c.content.clone(),
             content: c.content,
@@ -659,9 +667,22 @@ pub async fn list_claims_query(
         None
     };
 
+    let page_ids: Vec<uuid::Uuid> = rows.iter().map(|c| c.id.as_uuid()).collect();
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read,
+        &viewer,
+        &page_ids,
+        &[],
+    )
+    .await
+    .map_err(|e| scoped_read_failure(&e, "Candidate state query failed"))?;
+
     crate::routes::finish_scoped_read(read, "list_claims_query").await?;
 
-    let paginated: Vec<ClaimSummary> = rows.into_iter().map(ClaimSummary::from).collect();
+    let paginated: Vec<ClaimSummary> = rows
+        .into_iter()
+        .map(|c| ClaimSummary::of(c, &uncommitted))
+        .collect();
 
     let (links, links_truncated) = match links {
         Some((found, truncated)) => (Some(found), Some(truncated)),
@@ -1005,6 +1026,7 @@ pub async fn list_claims_query(
             truth_value: c.truth_value.value(),
             agent_id: c.agent_id.as_uuid(),
             is_current: c.is_current,
+            candidate_state: None,
             created_at: c.created_at,
             updated_at: c.updated_at,
         })

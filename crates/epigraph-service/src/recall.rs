@@ -481,6 +481,11 @@ pub struct RecallResult {
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub open_challenge_count: u32,
 
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
+
     /// `true` when `recall` moved this hit below a candidate for the same page
     /// that replaced its value: it is the source of an in-force `shifted_to`
     /// edge to that current claim (backlog 3e52ecff). The move runs before
@@ -1481,6 +1486,7 @@ pub async fn recall_post_embed(
                             is_contested: false,
                             contesting_claim_ids: Vec::new(),
                             open_challenge_count: 0,
+                            candidate_state: None,
                             deranked_by_shift: deranked_by_shift.contains(&hit.claim_id),
                             // The claim's real creation instant, straight off
                             // the row `get_by_id` already fetched — no extra
@@ -1525,6 +1531,7 @@ pub async fn recall_post_embed(
                         is_contested: false,
                         contesting_claim_ids: Vec::new(),
                         open_challenge_count: 0,
+                        candidate_state: None,
                         // Succession is a claim relation; a workflow hit is
                         // never moved by it.
                         deranked_by_shift: false,
@@ -1670,6 +1677,34 @@ pub async fn recall_post_embed(
                     "dispute batch failed; serving page without dispute annotations"
                 );
                 degraded.push("dispute");
+            }
+        }
+
+        // A claim stored for review, or rejected by one, says so (migration
+        // 417).
+        let mut sp = optional_read(&mut read).await?;
+        let got = epigraph_db::CandidateStateRepository::uncommitted_among(
+            &mut sp,
+            viewer,
+            &claim_ids,
+            &[],
+        )
+        .await;
+        sp.rollback().await.map_err(internal_error)?;
+        match got {
+            Ok(uncommitted) => {
+                for r in &mut results {
+                    r.candidate_state = uuid::Uuid::parse_str(&r.claim_id)
+                        .ok()
+                        .and_then(|id| uncommitted.state_of(id));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "candidate state batch failed; serving page without candidate marks"
+                );
+                degraded.push("candidate_state");
             }
         }
 
@@ -2439,7 +2474,8 @@ pub struct RecallEnvelope {
     /// (not re-ranked below successors), `belief` (`belief_score` and the
     /// `min_truth` gate used `truth_value`), `lens` (a null `lensed_belief`),
     /// `dispute` (no dispute annotation, so `exclude_contested` dropped
-    /// nothing), `diversity` (not filtered), `open_challenges` (no hit carries
+    /// nothing), `candidate_state` (no hit is marked as waiting or rejected),
+    /// `diversity` (not filtered), `open_challenges` (no hit carries
     /// `open_challenge_count`, whatever is open on it). Absent when every read
     /// succeeded, so such a recall is byte-identical to before the field
     /// existed.

@@ -135,6 +135,10 @@ impl SheafRepository {
             -- no part in the factor graph (DD-20), on either side of the edge.
             AND c.is_current
             AND n.is_current
+            -- Nor does a link or a claim that waits for review or was
+            -- rejected (migration 417): it moves no belief yet.
+            AND e.candidate_state = 'committed'
+            AND c.candidate_state = 'committed' AND n.candidate_state = 'committed'
             -- A positive edge into a workflow step is no obstruction (backlog
             -- cfebefb5; module docs). The edge's target is `c` on an incoming
             -- row and `n` on an outgoing one, so the edge's rows from both
@@ -212,6 +216,9 @@ impl SheafRepository {
             -- stays an obstruction (backlog 174ffd23).
             AND src.is_current
             AND tgt.is_current
+            -- As in `get_claim_neighbor_betp_pairs`: only what is committed.
+            AND e.candidate_state = 'committed'
+            AND src.candidate_state = 'committed' AND tgt.candidate_state = 'committed'
             -- A positive edge into a workflow step is no obstruction (backlog
             -- cfebefb5; module docs); `corroborates` is symmetric, so a step
             -- on either end drops it.

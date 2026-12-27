@@ -881,6 +881,26 @@ fn workflow_recall_to_json(r: &epigraph_db::WorkflowRecallResult) -> serde_json:
     })
 }
 
+/// Give each flat workflow in `rows` that is not committed its
+/// `candidate_state` (migration 417). A committed row gets no field.
+#[cfg(feature = "db")]
+async fn mark_uncommitted(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    rows: &mut [serde_json::Value],
+) -> Result<(), ApiError> {
+    let id_of = |row: &serde_json::Value| row["workflow_id"].as_str().and_then(|s| s.parse().ok());
+    let ids: Vec<Uuid> = rows.iter().filter_map(id_of).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(conn, viewer, &ids, &[]).await?;
+    for row in rows {
+        if let Some(state) = id_of(row).and_then(|id| uncommitted.state_of(id)) {
+            row["candidate_state"] = state.into();
+        }
+    }
+    Ok(())
+}
+
 /// GET /api/v1/workflows/search - Search workflows by semantic goal similarity.
 ///
 /// Takes no portability filter, by design: see [`find_workflow_hierarchical`].
@@ -1007,6 +1027,7 @@ pub async fn search_workflows(
 
                 workflows.push(json);
             }
+            mark_uncommitted(&mut read, &viewer, &mut workflows).await?;
 
             return Ok(Json(serde_json::json!({
                 "workflows": workflows,
@@ -1071,6 +1092,7 @@ pub async fn search_workflows(
 
         workflows.push(json);
     }
+    mark_uncommitted(&mut read, &viewer, &mut workflows).await?;
 
     Ok(Json(serde_json::json!({
         "workflows": workflows,
@@ -1112,7 +1134,7 @@ pub async fn list_workflows(
     // A flat workflow claim's properties carry the promotion gate's
     // `promotion.promotable` verdict; label its self-reported basis (backlog
     // 74eedb3a, `epigraph_engine::workflow_promotion`).
-    let results: Vec<serde_json::Value> = workflows
+    let mut results: Vec<serde_json::Value> = workflows
         .iter()
         .map(|w| {
             let mut properties = w.properties.clone();
@@ -1125,6 +1147,7 @@ pub async fn list_workflows(
             })
         })
         .collect();
+    mark_uncommitted(&mut read, &viewer, &mut results).await?;
 
     Ok(Json(serde_json::json!({
         "workflows": results,
@@ -1154,6 +1177,8 @@ pub async fn list_workflows(
 ///   `properties.portability` is the raw stored marker, not a run guarantee:
 ///   the digest check is MCP `start_workflow_run`'s
 /// - `canonical_name`: canonical_name (hierarchical) or `null` (flat)
+///
+/// A flat workflow that is not committed also has `candidate_state`.
 #[cfg(feature = "db")]
 pub async fn get_workflow(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1207,7 +1232,7 @@ pub async fn get_workflow(
     if let Some(p) = properties.as_mut() {
         epigraph_engine::workflow_promotion::label_promotion_basis(p);
     }
-    Ok(Json(serde_json::json!({
+    let mut answer = [serde_json::json!({
         "workflow_id": row.id,
         "content": serde_json::from_str::<serde_json::Value>(&row.content)
             .unwrap_or(serde_json::Value::String(row.content)),
@@ -1215,7 +1240,10 @@ pub async fn get_workflow(
         "truth_value": row.truth_value,
         "properties": properties,
         "canonical_name": serde_json::Value::Null,
-    })))
+    })];
+    mark_uncommitted(&mut read, &viewer, &mut answer).await?;
+    let [answer] = answer;
+    Ok(Json(answer))
 }
 
 /// GET /api/v1/workflows/:id/plan - The frozen plan of one workflow
@@ -2285,8 +2313,9 @@ pub struct EvolveStepResponse {
 /// Refusals write nothing: 400 for a `level` other than 2 or 3, blank
 /// `content` or an `edge_type` other than `supersedes` / `revises`; 404 for a
 /// parent that does not exist or that the caller cannot see; 409 for
-/// `supersedes` on a parent that is no longer current or is sealed (`SEAL01`)
-/// (`revises` may still branch from either), and for a call that gave way to
+/// `supersedes` on a parent that is no longer current, is sealed (`SEAL01`),
+/// waits for review or was rejected in review
+/// (`revises` may still branch from any of them), and for a call that gave way to
 /// another change of the same steps (the text says to retry); 403 for a
 /// `supersedes` whose retire of the parent changed no row.
 #[cfg(feature = "db")]

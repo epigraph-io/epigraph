@@ -692,3 +692,83 @@ async fn a_retracted_edge_is_not_exported(pool: PgPool) {
         assert!(!left.contains(&format!("edge:{edge}")), "{after}");
     }
 }
+
+/// A row that is not committed carries its state (migration 417). Of parallel
+/// rows of one fact, a committed one names the relation.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_that_is_not_committed_carries_its_state(pool: PgPool) {
+    async fn stage(pool: &PgPool, source: Uuid, target: Uuid) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                candidate_state) \
+             VALUES ($1, 'claim', $2, 'claim', 'derived_from', 'candidate') RETURNING id",
+        )
+        .bind(source)
+        .bind(target)
+        .fetch_one(pool)
+        .await
+        .expect("stage an edge")
+    }
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = insert_agent(&pool).await;
+    let root = insert_claim(&pool, agent, "a live conclusion").await;
+    let live = insert_claim(&pool, agent, "a live premise").await;
+    let waiting: Uuid = sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, candidate_state) \
+         VALUES ('a waiting premise', sha256('a waiting premise'::bytea), 0.7, $1, 'candidate') \
+         RETURNING id",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("stage a claim");
+    let staged = stage(&pool, waiting, root).await;
+    stage(&pool, live, root).await;
+    let committed = insert_edge(&pool, live, root, "derived_from").await;
+    stage(&pool, live, root).await;
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    let document = export_provenance_prov_o(
+        &mut conn,
+        &viewer,
+        root,
+        Some(5),
+        ProvExportLimits::default(),
+        &test_base(),
+    )
+    .await
+    .expect("export");
+    let marked = |list: &str| -> std::collections::BTreeMap<String, Option<String>> {
+        document[list]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter(|n| n["@type"] != "prov:Attribution")
+            .map(|n| {
+                let state = n.get("candidate_state");
+                (
+                    n["@id"].as_str().expect("@id").to_string(),
+                    state.map(|s| s.as_str().expect("a state").to_string()),
+                )
+            })
+            .collect()
+    };
+    let candidate = Some("candidate".to_string());
+    assert_eq!(
+        marked("entities"),
+        [
+            (format!("claim:{root}"), None),
+            (format!("claim:{live}"), None),
+            (format!("claim:{waiting}"), candidate.clone()),
+        ]
+        .into()
+    );
+    assert_eq!(
+        marked("relations"),
+        [
+            (format!("edge:{committed}"), None),
+            (format!("edge:{staged}"), candidate),
+        ]
+        .into()
+    );
+}

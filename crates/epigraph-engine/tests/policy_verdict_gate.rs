@@ -438,3 +438,79 @@ async fn a_failed_edge_write_leaves_no_promoted_candidate(pool: PgPool) {
         "a promotion whose edge failed must leave no candidate row behind"
     );
 }
+
+/// The matcher decides no candidate link (migration 417), so one that waits for
+/// review does not hold a promotion back, nor does a rejected one: the pair is
+/// promoted with a live link, and the candidate stays as it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_promotion_writes_its_link_beside_a_candidate(pool: PgPool) {
+    use epigraph_engine::matching::policy::ActOutcome;
+    let agent = insert_agent(&pool).await;
+    for state in ["candidate", "rejected"] {
+        let a = insert_claim(&pool, agent).await;
+        let b = insert_claim(&pool, agent).await;
+        let staged: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                candidate_state) \
+             VALUES ($1, 'claim', $2, 'claim', 'contradicts', 'candidate') RETURNING id",
+        )
+        .bind(b)
+        .bind(a)
+        .fetch_one(&pool)
+        .await
+        .expect("stage the link");
+        if state == "rejected" {
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+                .bind(agent.to_string())
+                .execute(&mut *tx)
+                .await
+                .expect("principal");
+            sqlx::query(
+                "UPDATE edges SET candidate_state = 'rejected', candidate_reason = 'no' \
+                  WHERE id = $1",
+            )
+            .bind(staged)
+            .execute(&mut *tx)
+            .await
+            .expect("reject the link");
+            tx.commit().await.expect("commit");
+        }
+
+        let outcome = Policy::new(pool.clone(), Uuid::new_v4(), true)
+            .act(
+                PolicyAction::WriteContradicts,
+                a,
+                b,
+                &features(0.9),
+                Some(verdict(a, b, "contradicts", "they negate each other")),
+            )
+            .await
+            .expect("act");
+        assert!(outcome == ActOutcome::Recorded, "{state}");
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM match_candidates WHERE claim_a = LEAST($1, $2) \
+                AND claim_b = GREATEST($1, $2)",
+        )
+        .bind(a)
+        .bind(b)
+        .fetch_one(&pool)
+        .await
+        .expect("the pair");
+        assert_eq!(status, "promoted", "{state}");
+        let links: Vec<(bool, String)> = sqlx::query_as(
+            "SELECT id = $3, candidate_state::text FROM edges \
+              WHERE relationship = 'contradicts' AND source_id IN ($1, $2) ORDER BY 1",
+        )
+        .bind(a)
+        .bind(b)
+        .bind(staged)
+        .fetch_all(&pool)
+        .await
+        .expect("the links");
+        assert_eq!(
+            links,
+            [(false, "committed".into()), (true, state.to_string())]
+        );
+    }
+}

@@ -462,6 +462,12 @@ pub struct RecallWithContextResponse {
     /// (#493) — when the process has no `ScopedPool`, or when the insert fails.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recall_event_id: Option<String>,
+    /// `candidate_state` when that optional read failed, so no claim on this
+    /// page is marked as waiting or rejected; absent otherwise. The page's
+    /// other optional reads (lens, dispute, parents) are only logged when they
+    /// fail, not named here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -472,6 +478,10 @@ pub struct RecallHit {
     /// step, a `submit_claim` / `memorize` claim.
     pub paragraph_id: Uuid,
     pub paragraph_content: String,
+    /// `candidate` or `rejected` while the hit is not committed (migration 417),
+    /// absent once it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
     pub similarity: f64,
     /// Cross-encoder relevance score; `None` when rerank was off/skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -562,6 +572,36 @@ pub struct RecallHit {
     pub parent_claim_id: Option<Uuid>,
 }
 
+/// The id and the `candidate_state` field of every claim `hits` give whose
+/// query does not already leave out what is not committed.
+fn candidate_marks(
+    hits: &mut [RecallHit],
+) -> impl Iterator<Item = (Uuid, &mut Option<String>)> + '_ {
+    hits.iter_mut().flat_map(|h| {
+        std::iter::once((h.paragraph_id, &mut h.candidate_state))
+            .chain(
+                h.section
+                    .iter_mut()
+                    .map(|s| (s.section_id, &mut s.candidate_state)),
+            )
+            .chain(
+                h.atoms
+                    .iter_mut()
+                    .map(|a| (a.atom_id, &mut a.candidate_state)),
+            )
+            .chain(
+                h.siblings
+                    .iter_mut()
+                    .map(|s| (s.paragraph_id, &mut s.candidate_state)),
+            )
+            .chain(
+                h.neighbor_paragraphs
+                    .iter_mut()
+                    .map(|n| (n.paragraph_id, &mut n.candidate_state)),
+            )
+    })
+}
+
 impl crate::recall::RecallGatedSignals for RecallHit {
     /// `belief_score`: the value `min_truth` compared against for this hit.
     fn gated_score(&self) -> f64 {
@@ -583,6 +623,10 @@ pub struct PaperMeta {
 pub struct SectionMeta {
     pub section_id: Uuid,
     pub content: String,
+    /// `candidate` or `rejected` while the section is not committed (migration 417),
+    /// absent once it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -600,6 +644,10 @@ pub struct AtomChild {
     /// what the evidence now supports.
     pub belief_score: f64,
     pub bridge_to_paragraphs: Vec<Uuid>,
+    /// `candidate` or `rejected` while the atom is not committed (migration 417),
+    /// absent once it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -607,6 +655,10 @@ pub struct SiblingParagraph {
     pub paragraph_id: Uuid,
     pub content: String,
     pub truth_value: f64,
+    /// `candidate` or `rejected` while the paragraph is not committed (migration 417),
+    /// absent once it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -662,6 +714,10 @@ pub struct NeighborParagraph {
     pub truth_value: f64,
     pub paper: PaperMeta,
     pub via: Vec<NeighborPath>,
+    /// `candidate` or `rejected` while the paragraph is not committed (migration 417),
+    /// absent once it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1211,6 +1267,7 @@ pub async fn recall_with_context_core(
             coverage_rate: coverage.map(|c| c.coverage_rate),
             candidate_pool_saturated: coverage.map(|c| c.candidate_pool_saturated),
             recall_event_id: Some(event_id.to_string()),
+            degraded: Vec::new(),
         });
     }
 
@@ -1523,6 +1580,8 @@ pub async fn recall_with_context_core(
         results.push(RecallHit {
             paragraph_id,
             paragraph_content: core.content.clone(),
+            // Filled once per page, below.
+            candidate_state: None,
             similarity: hit.similarity,
             rerank_score,
             verdict,
@@ -1786,6 +1845,38 @@ pub async fn recall_with_context_core(
         }
     }
 
+    // A claim stored for review, or rejected by one, says so (migration 417):
+    // each hit, and the claims given as its context. The corroborating and
+    // epistemic neighbours are committed by their own queries.
+    let mut degraded: Vec<&'static str> = Vec::new();
+    let mut sp = crate::recall::optional_read(&mut read).await?;
+    let got = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut sp,
+        viewer,
+        &candidate_marks(&mut results)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        &[],
+    )
+    .await;
+    sp.rollback()
+        .await
+        .map_err(|e| recall_fault("could not end an optional read", e))?;
+    match got {
+        Ok(uncommitted) => {
+            for (id, mark) in candidate_marks(&mut results) {
+                *mark = uncommitted.state_of(id);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "candidate state batch failed; serving page without candidate marks"
+            );
+            degraded.push("candidate_state");
+        }
+    }
+
     let corpus_scope = compute_corpus_scope(&mut *read, viewer)
         .await
         .map_err(|e| recall_fault("could not compute the corpus scope", e))?;
@@ -1864,6 +1955,7 @@ pub async fn recall_with_context_core(
         coverage_rate: coverage.map(|c| c.coverage_rate),
         candidate_pool_saturated: coverage.map(|c| c.candidate_pool_saturated),
         recall_event_id: event_id.map(|id| id.to_string()),
+        degraded,
     })
 }
 
@@ -2096,6 +2188,7 @@ pub async fn fetch_batched_context(
                 SectionMeta {
                     section_id: r.section_id,
                     content: r.content,
+                    candidate_state: None,
                 },
             );
         }
@@ -2159,6 +2252,7 @@ pub async fn fetch_batched_context(
                     // overwrites it from the page's one effective-belief batch.
                     belief_score: r.truth_value,
                     bridge_to_paragraphs: vec![],
+                    candidate_state: None,
                 });
         }
     }
@@ -2270,6 +2364,7 @@ pub async fn fetch_batched_context(
                             paragraph_id: *pid,
                             content: content.clone(),
                             truth_value: *tv,
+                            candidate_state: None,
                         })
                         .collect();
                     siblings_by_paragraph.insert(*paragraph_id, truncated);
@@ -2288,6 +2383,7 @@ pub async fn fetch_batched_context(
                 FROM edges e
                 WHERE e.source_id = ANY($1) AND e.relationship IN ('CORROBORATES', 'corroborates')
                   AND (e.valid_to IS NULL OR e.valid_to > now())
+                  AND e.candidate_state = 'committed'
                   AND ($3::bool OR e.visibility = 'public'
                        OR (e.owner_group_id = ANY($4::uuid[])
                            AND (e.co_owner_group_id IS NULL
@@ -2298,6 +2394,7 @@ pub async fn fetch_batched_context(
                 FROM edges e
                 WHERE e.target_id = ANY($1) AND e.relationship IN ('CORROBORATES', 'corroborates')
                   AND (e.valid_to IS NULL OR e.valid_to > now())
+                  AND e.candidate_state = 'committed'
                   AND ($3::bool OR e.visibility = 'public'
                        OR (e.owner_group_id = ANY($4::uuid[])
                            AND (e.co_owner_group_id IS NULL
@@ -2311,7 +2408,7 @@ pub async fn fetch_batched_context(
                 FROM neighbors n
                 JOIN claims c
                   ON c.id = n.neighbor_id
-                 AND c.is_current
+                 AND c.is_current AND c.candidate_state = 'committed'
                  AND ($3::bool OR c.visibility = 'public'
                       OR c.owner_group_id = ANY($4::uuid[]))
                 LEFT JOIN LATERAL (
@@ -2398,6 +2495,9 @@ pub async fn fetch_batched_context(
     //     `valid_to`) is not live argument;
     //   * neighbour `is_current`, as `dispute_batch` joins `src.is_current`: a
     //     superseded claim is not live argument either.
+    //
+    // Nor is an edge or a neighbour that waits for review or was rejected
+    // (migration 417); legs 7 and 9 leave those out as well.
     {
         let relationships: Vec<String> = EPISTEMIC_EDGE_RELATIONSHIPS
             .iter()
@@ -2411,6 +2511,7 @@ pub async fn fetch_batched_context(
                 FROM edges e
                 WHERE e.source_id = ANY($1) AND e.relationship = ANY($3)
                   AND (e.valid_to IS NULL OR e.valid_to > now())
+                  AND e.candidate_state = 'committed'
                   AND ($4::bool OR e.visibility = 'public'
                        OR (e.owner_group_id = ANY($5::uuid[])
                            AND (e.co_owner_group_id IS NULL
@@ -2421,6 +2522,7 @@ pub async fn fetch_batched_context(
                 FROM edges e
                 WHERE e.target_id = ANY($1) AND e.relationship = ANY($3)
                   AND (e.valid_to IS NULL OR e.valid_to > now())
+                  AND e.candidate_state = 'committed'
                   AND ($4::bool OR e.visibility = 'public'
                        OR (e.owner_group_id = ANY($5::uuid[])
                            AND (e.co_owner_group_id IS NULL
@@ -2431,7 +2533,7 @@ pub async fn fetch_batched_context(
                        c.content, c.truth_value
                 FROM neighbors n
                 JOIN claims c ON c.id = n.neighbor_id
-                  AND c.is_current
+                  AND c.is_current AND c.candidate_state = 'committed'
                   AND ($4::bool OR c.visibility = 'public'
                        OR c.owner_group_id = ANY($5::uuid[]))
             ),
@@ -2545,6 +2647,7 @@ pub async fn fetch_batched_context(
                     WHERE e.source_id = ANY($1)
                       AND e.relationship != 'decomposes_to'
                       AND (e.valid_to IS NULL OR e.valid_to > now())
+                      AND e.candidate_state = 'committed' AND cb.candidate_state = 'committed'
                       AND (ca.properties->>'level')::int = 3
                       AND (cb.properties->>'level')::int = 3
                       AND cb.is_current
@@ -2563,6 +2666,7 @@ pub async fn fetch_batched_context(
                     WHERE e.target_id = ANY($1)
                       AND e.relationship != 'decomposes_to'
                       AND (e.valid_to IS NULL OR e.valid_to > now())
+                      AND e.candidate_state = 'committed' AND cb.candidate_state = 'committed'
                       AND (ca.properties->>'level')::int = 3
                       AND (cb.properties->>'level')::int = 3
                       AND cb.is_current
@@ -2853,6 +2957,7 @@ pub fn assemble_neighbor_paragraphs(
                 truth_value: core.truth_value,
                 paper,
                 via: acc.via,
+                candidate_state: None,
             })
         })
         .collect();

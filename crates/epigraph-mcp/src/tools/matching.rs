@@ -74,6 +74,37 @@ struct CandidateOut {
     matcher_run_id: Option<String>,
     features: serde_json::Value,
     created_at: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417) for the
+    /// claim of that side; absent on a committed claim, and in the answers of
+    /// the tools that decide a pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_a_candidate_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_b_candidate_state: Option<String>,
+}
+
+/// The listed pairs, each side marked when its claim is not committed.
+async fn rows_to_out(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    rows: Vec<epigraph_db::MatchCandidateRow>,
+) -> Result<Vec<CandidateOut>, McpError> {
+    let ids: Vec<uuid::Uuid> = rows.iter().flat_map(|r| [r.claim_a, r.claim_b]).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(conn, viewer, &ids, &[])
+            .await
+            .map_err(internal_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let (a, b) = (r.claim_a, r.claim_b);
+            CandidateOut {
+                claim_a_candidate_state: uncommitted.state_of(a),
+                claim_b_candidate_state: uncommitted.state_of(b),
+                ..row_to_out(r)
+            }
+        })
+        .collect())
 }
 
 fn row_to_out(r: epigraph_db::MatchCandidateRow) -> CandidateOut {
@@ -90,6 +121,8 @@ fn row_to_out(r: epigraph_db::MatchCandidateRow) -> CandidateOut {
         matcher_run_id: r.matcher_run_id.map(|u| u.to_string()),
         features: r.features,
         created_at: r.created_at.to_rfc3339(),
+        claim_a_candidate_state: None,
+        claim_b_candidate_state: None,
     }
 }
 
@@ -107,7 +140,7 @@ pub async fn find_cross_source_matches(
     let candidates = MatchCandidateRepo::list_for_claim_conn(&mut read, viewer, claim_id)
         .await
         .map_err(internal_error)?;
-    let candidates_out: Vec<CandidateOut> = candidates.into_iter().map(row_to_out).collect();
+    let candidates_out = rows_to_out(&mut read, viewer, candidates).await?;
 
     // Pull corroborates edges incident on the claim, in either stored spelling.
     // These are not only already-promoted matches: the matcher's rows carry
@@ -204,8 +237,8 @@ pub async fn list_match_candidates(
     let rows = MatchCandidateRepo::list_conn(&mut read, viewer, status_ref, limit)
         .await
         .map_err(internal_error)?;
+    let out = rows_to_out(&mut read, viewer, rows).await?;
     read.commit().await.map_err(internal_error)?;
-    let out: Vec<CandidateOut> = rows.into_iter().map(row_to_out).collect();
     success_json(&out)
 }
 

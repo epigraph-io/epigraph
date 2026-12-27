@@ -37,6 +37,10 @@ pub struct ClaimResponse {
     /// authored value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub belief_score: Option<f64>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -125,6 +129,10 @@ pub async fn undecomposed_claims_page(
     let labels_map = ClaimRepository::labels_by_ids(&mut *conn, viewer, &ids)
         .await
         .map_err(db_fault)?;
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(conn, viewer, &ids, &[])
+            .await
+            .map_err(db_fault)?;
 
     // `looks_atomic`: the same heuristic `decompose_claims` skips on, so an
     // agent can tell the terminal-by-policy rows (U073, backlog `5e1debbc`)
@@ -159,6 +167,7 @@ pub async fn undecomposed_claims_page(
                 // `list_undecomposed` projects and post-fixes it.
                 supersedes: c.supersedes.map(|s| s.as_uuid().to_string()),
                 belief_score: None,
+                candidate_state: uncommitted.state_of(id),
             };
             UndecomposedClaimResponse {
                 claim,
@@ -492,6 +501,9 @@ pub async fn verify_claim_report(
     Ok(Some(VerifyClaimReport {
         check,
         sealed: seal.is_some(),
+        candidate_state: epigraph_db::CandidateStateRepository::uncommitted_state(conn, viewer, id)
+            .await
+            .map_err(db_fault)?,
         pre_seal_signature_present: match seal {
             Some(Seal::Readable {
                 pre_seal_signature_present,
@@ -540,6 +552,10 @@ pub struct VerifyClaimReport {
     pub check: VerifyResponse,
     /// Whether the claim is sealed (above).
     pub sealed: bool,
+    /// `candidate` or `rejected` while the claim is not committed (migration 417),
+    /// absent once it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
     /// Present only to a member of the sealing group: whether the seal stashed
     /// an original signature (`claim_encryption.pre_seal_signature`, migration
     /// 357). Presence only. It is NOT verified: its digest is BLAKE3 of the

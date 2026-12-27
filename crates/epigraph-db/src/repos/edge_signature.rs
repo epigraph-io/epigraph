@@ -157,7 +157,8 @@ pub fn to_stored_micros(t: DateTime<Utc>) -> DateTime<Utc> {
 
 /// The `WHERE NOT EXISTS` an attested INSERT carries, if any: the symmetric
 /// dedup of the `create_symmetric_if_absent*` family (`(a, b)` and `(b, a)`
-/// with one relationship are one edge).
+/// with one relationship are one edge). Neither form matches a rejected
+/// candidate (migration 417): a rejected link never stops the live one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SymmetricGuard {
     /// Unconditional INSERT.
@@ -242,20 +243,22 @@ pub(crate) async fn insert_attested_conn(
 ) -> Result<Option<crate::repos::edge::EdgeRow>, DbError> {
     use sqlx::Acquire;
     crate::relation_types::check(&a.relationship, &a.source_type, &a.target_type)?;
+    let counts = crate::repos::candidate_state::write_sees_sql("edges");
     let guard_sql = match guard {
         SymmetricGuard::None => String::new(),
         SymmetricGuard::InForce => format!(
             " WHERE NOT EXISTS (SELECT 1 FROM edges \
                  WHERE ((source_id = $2 AND target_id = $4) \
                      OR (source_id = $4 AND target_id = $2)) \
-                   AND relationship = ANY($14) AND {})",
+                   AND relationship = ANY($14) AND {} AND {counts})",
             crate::repos::edge::EDGE_IN_FORCE_UNALIASED
         ),
-        SymmetricGuard::AnyState => " WHERE NOT EXISTS (SELECT 1 FROM edges \
+        SymmetricGuard::AnyState => format!(
+            " WHERE NOT EXISTS (SELECT 1 FROM edges \
                  WHERE ((source_id = $2 AND target_id = $4) \
                      OR (source_id = $4 AND target_id = $2)) \
-                   AND relationship = ANY($14))"
-            .to_string(),
+                   AND relationship = ANY($14) AND {counts})"
+        ),
     };
     let conflict = if on_conflict_do_nothing {
         " ON CONFLICT DO NOTHING"
@@ -927,7 +930,7 @@ impl EdgeSignatureRepository {
             SELECT count(*)::bigint,
                    count(*) FILTER (WHERE eg.signature IS NOT NULL)::bigint
               FROM edges eg
-             WHERE true /* {EDGE_VISIBILITY:eg} */
+             WHERE eg.candidate_state = 'committed' /* {EDGE_VISIBILITY:eg} */
             ",
             1,
         );
