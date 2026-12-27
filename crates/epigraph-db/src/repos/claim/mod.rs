@@ -4527,7 +4527,7 @@ impl ClaimRepository {
     ///
     /// `edge_count` is returned to the caller (`rag::rag_context` maps it to
     /// `RagContextResult::edge_count` as `Some(..)`), so it counts only edges
-    /// the viewer can read: the subquery carries `/* {EDGE_VISIBILITY:e} */`
+    /// in force that the viewer can read: the subquery carries `/* {EDGE_VISIBILITY:e} */`
     /// (`F-edges-unfiltered`, closed here by backlog batch B08). The
     /// `source_id = c.id OR target_id = c.id` test is parenthesized because the
     /// spliced fragment starts with `AND`, which would otherwise bind only to
@@ -4571,6 +4571,7 @@ impl ClaimRepository {
                         SELECT COUNT(*)
                         FROM edges e
                         WHERE (e.source_id = c.id OR e.target_id = c.id)
+                          AND (e.valid_to IS NULL OR e.valid_to > now())
                           /* {{EDGE_VISIBILITY:e}} */
                     ), 0) as edge_count,
                     {compound} AS is_compound

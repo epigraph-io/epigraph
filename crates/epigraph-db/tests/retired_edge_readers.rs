@@ -555,3 +555,23 @@ async fn whole_graph_edges_skip_a_retired_edge(pool: PgPool) {
         .collect();
     assert_eq!(got, star.in_force());
 }
+
+/// `edge_count` is served by `GET /api/v1/query/rag` and raises the hit's
+/// `hybrid_score`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn rag_edge_count_skips_a_retired_edge(pool: PgPool) {
+    let probe = format!("[{}]", vec!["0.2"; 1536].join(","));
+    let viewer = public_viewer(&pool).await;
+    for outgoing in [true, false] {
+        let star = Star::seed(&pool, "supports", outgoing).await;
+        viewer_fixture::set_claim_embedding(&pool, star.centre, &probe).await;
+        let hits = ClaimRepository::rag_hybrid_context(&pool, &viewer, &probe, 0.0, None, 10)
+            .await
+            .expect("rag_hybrid_context");
+        let hit = hits
+            .iter()
+            .find(|h| h.claim_id == star.centre)
+            .expect("the centre is a hit");
+        assert_eq!(hit.edge_count, 2, "outgoing={outgoing}");
+    }
+}
