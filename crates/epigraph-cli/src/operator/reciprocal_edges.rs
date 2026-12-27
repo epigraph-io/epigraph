@@ -1457,8 +1457,9 @@ pub(super) async fn reverse_with(
 }
 
 /// A 23505: `DbError`'s conversion classifies every unique violation on
-/// `edges` as `DuplicateKey` (the one constraint it names otherwise is the
-/// `shifted_to` pair index, which no relationship this verb takes can hit).
+/// `edges` as `DuplicateKey` (the constraints it names otherwise are the
+/// `shifted_to` and `alternative_of` pair indexes, which no relationship this
+/// verb takes can hit).
 const fn is_unique_violation(e: &epigraph_db::DbError) -> bool {
     matches!(e, epigraph_db::DbError::DuplicateKey { .. })
 }

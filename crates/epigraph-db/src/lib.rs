@@ -306,9 +306,10 @@ pub use repos::divergence::DivergenceRow;
 pub use repos::edge::{
     AttributedClaimRow, AuthoredWriteTelemetry, BbaCleanup, ClaimDependentRow, ClaimLinkRow,
     EdgeEnd, EdgeRefusal, EdgeRow, EdgeWithdrawal, IncidentEdges, PageLinkScope, SourcedEdgeBba,
-    SymmetricEdgeUpsert, WithdrawnEdgeBbas, EDGE_MOVES_BELIEF_SQL, EDGE_RETRACT_DEFERRAL_REASON,
-    EPISTEMIC_RELATIONSHIPS, MOVES_BELIEF_PROPERTY, PAIR_UNIQUE_RELATIONSHIPS,
-    SHIFTED_TO_PAIR_INDEX, SHIFTED_TO_PAIR_REFUSAL,
+    SymmetricEdgeUpsert, WithdrawnEdgeBbas, ALTERNATIVE_OF_PAIR_INDEX, ALTERNATIVE_OF_PAIR_REFUSAL,
+    EDGE_MOVES_BELIEF_SQL, EDGE_RETRACT_DEFERRAL_REASON, EPISTEMIC_RELATIONSHIPS,
+    MOVES_BELIEF_PROPERTY, PAIR_LINK_REFUSAL, PAIR_UNIQUE_RELATIONSHIPS, SHIFTED_TO_PAIR_INDEX,
+    SHIFTED_TO_PAIR_REFUSAL,
 };
 pub use repos::factor::{BpMessageRow, FactorRow};
 pub use repos::frame::{ClaimFrameRow, FrameRow};

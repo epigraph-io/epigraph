@@ -3720,9 +3720,9 @@ pub struct DeleteStepRequest {
 /// confidence outside 0.0-1.0 (`ConfidenceOutOfRange`) and a generation-0
 /// payload naming a parent (`GenerationZeroNamesParent`) are the caller's
 /// payload errors: 400, and so is a cross-reference the plan definers do not
-/// write (`WFO08`, whose text names the accepted relationships). A `shifted_to`
-/// between two claims that already carry one is a 409. Everything else stays a
-/// 500.
+/// write (`WFO08`, whose text names the accepted relationships). An
+/// `alternative_of` or `shifted_to` that a pair index refuses is a 409.
+/// Everything else stays a 500.
 ///
 /// These routes write as the caller: the personal-group refusals are the
 /// caller's own default declaration's (its personal group, or its
@@ -3735,7 +3735,7 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
                 || db.is_agent_scope_refusal()
                 || db.is_source_claim_link_refusal()
                 || db.is_plan_shape_refusal()
-                || db.is_shifted_to_pair_refusal() =>
+                || db.is_pair_link_refusal() =>
         {
             ApiError::from(db)
         }

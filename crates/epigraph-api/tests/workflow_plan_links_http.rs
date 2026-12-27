@@ -26,7 +26,10 @@ const NAME: &str = "m482-http-plan";
 struct Cast {
     pool: PgPool,
     router: axum::Router,
+    /// The router's own application-role pool, for a second session.
+    scoped: ScopedPool,
     team: Uuid,
+    writer_agent: Uuid,
     outsider: Uuid,
     /// A team writer's token, and a live `claims:admin` one whose agent writes
     /// no team.
@@ -82,7 +85,7 @@ async fn cast(pool: PgPool) -> Cast {
     )
     .await
     .expect("app-role ScopedPool");
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped.clone(), ApiConfig::default());
     state
         .load_entity_type_cache()
         .await
@@ -112,7 +115,9 @@ async fn cast(pool: PgPool) -> Cast {
         writer: token(&state, Uuid::new_v4(), writer, &write),
         admin: token(&state, client, z, &admin),
         pool,
+        scoped,
         team,
+        writer_agent: writer,
         outsider,
     };
     let mut plan = extraction(&["First", "Second"], 0);
@@ -373,4 +378,215 @@ async fn a_new_generation_states_alternatives_and_successions(pool: PgPool) {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.contains("shifted_to"), "{body}");
     assert_eq!(c.rows().await, before, "nothing written");
+}
+
+/// `steps` as generation `generation`, with one cross-reference.
+fn stating(steps: &[&str], generation: u32, (source, target, rel): (usize, usize, &str)) -> Value {
+    let mut plan = extraction(steps, generation);
+    plan["relationships"] = json!([{
+        "source_path": format!("phases/0/steps/{source}"),
+        "target_path": format!("phases/0/steps/{target}"),
+        "relationship": rel,
+    }]);
+    plan
+}
+
+const INGEST: &str = "/api/v1/workflows/ingest";
+
+impl Cast {
+    async fn claim(&self, content: &str) -> Uuid {
+        sqlx::query_scalar("SELECT id FROM claims WHERE content = $1 ORDER BY created_at LIMIT 1")
+            .bind(content)
+            .fetch_one(&self.pool)
+            .await
+            .expect("the claim")
+    }
+
+    /// Every `relationship` link, `source > target`.
+    async fn stated(&self, relationship: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT s.content || ' > ' || t.content FROM edges e \
+               JOIN claims s ON s.id = e.source_id JOIN claims t ON t.id = e.target_id \
+              WHERE e.relationship = $1 ORDER BY 1",
+        )
+        .bind(relationship)
+        .fetch_all(&self.pool)
+        .await
+        .expect("the links")
+    }
+}
+
+/// `alternative_of` stated the other way round finds the stored link where the
+/// caller writes the source's group (the ordinary insert) and where it does not
+/// (the definer), whichever of the two wrote it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_alternative_stated_the_other_way_round_is_the_stored_one(pool: PgPool) {
+    let c = cast(pool).await;
+    for (generation, token, link) in [
+        (1, &c.writer, (0, 1, "alternative_of")),
+        (2, &c.writer, (1, 0, "alternative_of")),
+        (3, &c.admin, (1, 0, "alternative_of")),
+        (4, &c.admin, (0, 1, "alternative_of")),
+    ] {
+        let (status, body) = c
+            .post(
+                INGEST,
+                token,
+                &stating(&["First", "Second"], generation, link),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "generation {generation}: {body}");
+        assert_eq!(c.stated("alternative_of").await, ["First > Second"]);
+    }
+}
+
+/// A link of the pair the caller cannot read: `alternative_of` and `shifted_to`
+/// are one 409, in either direction and on both write paths, that does not say
+/// a link is stored; nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_link_the_caller_cannot_read_is_a_neutral_conflict(pool: PgPool) {
+    let c = cast(pool).await;
+    let (first, second) = (c.claim("First").await, c.claim("Second").await);
+    let mut ids = Vec::new();
+    for relationship in ["alternative_of", "shifted_to"] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
+        )
+        .bind(first)
+        .bind(second)
+        .bind(relationship)
+        .fetch_one(&c.pool)
+        .await
+        .expect("a link");
+        let sealed: String = sqlx::query_scalar(
+            "UPDATE edges SET visibility = 'group', owner_group_id = \
+                    (SELECT g.id FROM groups g \
+                      WHERE g.kind = 'personal' AND g.created_by_agent_id = $2) \
+              WHERE id = $1 RETURNING visibility::text",
+        )
+        .bind(id)
+        .bind(c.outsider)
+        .fetch_one(&c.pool)
+        .await
+        .expect("the outsider's private link");
+        assert_eq!(sealed, "group", "PREMISE");
+        ids.push(id.to_string());
+    }
+    let before = c.rows().await;
+    let mut bodies = std::collections::BTreeSet::new();
+    for (path, token) in [("ordinary", &c.writer), ("definer", &c.admin)] {
+        for relationship in ["alternative_of", "shifted_to"] {
+            for (source, target) in [(0, 1), (1, 0)] {
+                let plan = stating(&["First", "Second"], 1, (source, target, relationship));
+                let (status, body) = c.post(INGEST, token, &plan).await;
+                let what = format!("{path} {relationship} {source} > {target}: {body}");
+                assert_eq!(status, StatusCode::CONFLICT, "{what}");
+                assert!(body.contains(epigraph_db::PAIR_LINK_REFUSAL), "{what}");
+                for word in ["already", "alternative_of", "shifted_to", "uniq"] {
+                    assert!(!body.contains(word), "{word}: {what}");
+                }
+                assert!(ids.iter().all(|id| !body.contains(id)), "{what}");
+                assert_eq!(c.rows().await, before, "nothing written: {what}");
+                bodies.insert(body);
+            }
+        }
+    }
+    assert_eq!(bodies.len(), 1, "one answer for all: {bodies:?}");
+}
+
+/// An ingest that meets the opposite `alternative_of` of a session still in
+/// flight waits, then finds that link: a 200, one link.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_waits_for_the_opposite_alternative_in_flight(pool: PgPool) {
+    let c = cast(pool).await;
+    let (first, second) = (c.claim("First").await, c.claim("Second").await);
+    let viewer = epigraph_db::visibility::Viewer::resolve(&c.pool, c.writer_agent)
+        .await
+        .expect("viewer");
+    for (generation, token) in [(1, &c.writer), (2, &c.admin)] {
+        sqlx::query("DELETE FROM edges WHERE relationship = 'alternative_of'")
+            .execute(&c.pool)
+            .await
+            .expect("a pair with no link");
+        let mut held = c.scoped.begin_as(&viewer).await.expect("begin_as");
+        epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+            &mut held,
+            None,
+            first,
+            "claim",
+            second,
+            "claim",
+            "alternative_of",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the link in flight");
+        let plan = stating(&["First", "Second"], generation, (1, 0, "alternative_of"));
+        let release = async {
+            a_session_waits(&c.pool).await;
+            held.commit().await.expect("commit");
+        };
+        let ((status, body), ()) = tokio::join!(c.post(INGEST, token, &plan), release);
+        assert_eq!(status, StatusCode::OK, "generation {generation}: {body}");
+        assert_eq!(c.stated("alternative_of").await, ["First > Second"]);
+    }
+}
+
+/// Returns once a session of this database waits for another's transaction.
+async fn a_session_waits(pool: &PgPool) {
+    for _ in 0..600 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
+                             WHERE a.datname = current_database() \
+                               AND cardinality(pg_blocking_pids(a.pid)) > 0)",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the waits");
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no session waited: the two writers never met");
+}
+
+/// Two real ingests of one lineage at once, a lineage a round, stating one pair in opposite
+/// directions: never a 500, and one link each round.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_opposite_ingests_at_once_store_one_alternative(pool: PgPool) {
+    let c = cast(pool).await;
+    for round in 0..8_u32 {
+        let (a, b) = (format!("A{round}"), format!("B{round}"));
+        let steps = [a.as_str(), b.as_str()];
+        let name = format!("{NAME}-{round}");
+        let mut plan = extraction(&steps, 0);
+        plan["source"]["canonical_name"] = json!(name);
+        plan["tenancy"] = json!({"visibility": "public", "owner_group_id": c.team});
+        let (status, body) = c.post(INGEST, &c.writer, &plan).await;
+        assert_eq!(status, StatusCode::OK, "PREMISE, round {round}: {body}");
+        let mut forward = stating(&steps, 1, (0, 1, "alternative_of"));
+        let mut backward = stating(&steps, 2, (1, 0, "alternative_of"));
+        for plan in [&mut forward, &mut backward] {
+            plan["source"]["canonical_name"] = json!(name);
+        }
+        // The admin's link goes through the definer, the writer's does not.
+        let other = [&c.admin, &c.writer][round as usize % 2];
+        let (one, two) = tokio::join!(
+            c.post(INGEST, &c.writer, &forward),
+            c.post(INGEST, other, &backward)
+        );
+        for (status, body) in [one, two] {
+            assert_eq!(status, StatusCode::OK, "round {round}: {body}");
+        }
+        let stored = c.stated("alternative_of").await;
+        assert_eq!(
+            stored.iter().filter(|l| l.contains(&a)).count(),
+            1,
+            "round {round}: {stored:?}"
+        );
+    }
 }

@@ -336,19 +336,27 @@ pub enum DbError {
 impl From<sqlx::Error> for DbError {
     fn from(err: sqlx::Error) -> Self {
         match err {
-            // 23505 on migration 358's `shifted_to` pair index: a designed
-            // refusal of the graph's STATE (the pair already holds an in-force
-            // succession), answered with its own text on every surface (HTTP
-            // 409, the MCP tool error) instead of an opaque duplicate. Matched
-            // by constraint name BEFORE the generic arm below, so every other
+            // 23505 on 358's `shifted_to` or 042's `alternative_of` pair index:
+            // a designed refusal of the graph's STATE, answered with its own
+            // text on every surface (HTTP 409, the MCP tool error) instead of
+            // an opaque duplicate. The row in the way may be one the caller
+            // cannot read, so the text here says nothing of it; the edge
+            // writers name the rule where the caller can. Matched by
+            // constraint name BEFORE the generic arm below, so every other
             // unique violation keeps its classification.
             sqlx::Error::Database(db_err)
                 if db_err.is_unique_violation()
-                    && db_err.constraint() == Some(crate::repos::edge::SHIFTED_TO_PAIR_INDEX) =>
+                    && matches!(
+                        db_err.constraint(),
+                        Some(
+                            crate::repos::edge::SHIFTED_TO_PAIR_INDEX
+                                | crate::repos::edge::ALTERNATIVE_OF_PAIR_INDEX
+                        )
+                    ) =>
             {
                 Self::Refused {
                     kind: RefusalKind::State,
-                    message: crate::repos::edge::SHIFTED_TO_PAIR_REFUSAL.to_string(),
+                    message: crate::repos::edge::PAIR_LINK_REFUSAL.to_string(),
                 }
             }
             // 23505 on migration 372's one-live-unslotted-view index: a
@@ -691,13 +699,17 @@ impl DbError {
             if refusal_codes::message_code(message) == Some(refusal_codes::PLAN_SHAPE_REFUSED))
     }
 
-    /// `true` for the refusal of a second in-force `shifted_to` link of a pair
-    /// of claims (migration 358's index, `edge::SHIFTED_TO_PAIR_REFUSAL`): a
-    /// conflict with what is stored (HTTP 409, MCP `INVALID_REQUEST`).
+    /// `true` for the refusal of a second in-force `alternative_of` or
+    /// `shifted_to` link of a pair (042's and 358's pair indexes), in any of
+    /// its texts: a conflict (HTTP 409, MCP `INVALID_REQUEST`).
     #[must_use]
-    pub fn is_shifted_to_pair_refusal(&self) -> bool {
+    pub fn is_pair_link_refusal(&self) -> bool {
+        use crate::repos::edge::{
+            ALTERNATIVE_OF_PAIR_REFUSAL, PAIR_LINK_REFUSAL, SHIFTED_TO_PAIR_REFUSAL,
+        };
         matches!(self, Self::Refused { message, .. }
-            if message == crate::repos::edge::SHIFTED_TO_PAIR_REFUSAL)
+            if [PAIR_LINK_REFUSAL, ALTERNATIVE_OF_PAIR_REFUSAL, SHIFTED_TO_PAIR_REFUSAL]
+                .contains(&message.as_str()))
     }
 }
 
