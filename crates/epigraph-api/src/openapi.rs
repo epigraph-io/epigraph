@@ -572,8 +572,10 @@ async fn search_agents_doc() {}
 /// `stored` says whether the caller has already stored a packet under
 /// `idempotency_key`; a repeat of it is answered from its record.
 /// `commit_claims` lists for each commit of `commit_hashes` the claims that name
-/// it (`{claim_id, agent_id, content_hash, is_current}`) in the groups the
-/// caller writes. Any writer of such a group can make a claim name a commit, so
+/// it (`{claim_id, agent_id, content_hash, first_line, is_current,
+/// replaced_by}`) in the groups the caller writes. `replaced_by` is the current
+/// claim that a claim which is not current was replaced by
+/// (`{claim_id, agent_id, content_hash, first_line}`), or null. Any writer of such a group can make a claim name a commit, so
 /// it is no proof that a claim is the commit's. The packet's own checks (its
 /// signature where one is required, its content) are not part of the answer.
 /// Scope `claims:write`.

@@ -21,7 +21,7 @@ mod search;
 mod supersede_cause;
 
 pub use retire::{SupersedeActor, SupersedeTool};
-pub use search::{CommitNamingClaim, EmbeddingPage, HybridCandidates};
+pub use search::{ClaimBrief, CommitNamingClaim, EmbeddingPage, HybridCandidates};
 pub use supersede_cause::SupersedeCause;
 
 /// A claim's cached `(belief, plausibility, open_world_mass)`, each NULL when

@@ -5,6 +5,7 @@
 //! stay in `mod.rs`.
 
 use super::*;
+use sqlx::Row as _;
 
 /// One row of the hybrid statement in
 /// [`ClaimRepository::search_hybrid_scoped_since_in_theme_conn`]: the page's
@@ -105,17 +106,31 @@ impl EmbeddingPage {
     }
 }
 
-/// A claim that names a git commit, see
-/// [`ClaimRepository::claims_naming_commits`].
+/// What tells an operator, and a comparison, which claim one is.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct CommitNamingClaim {
+pub struct ClaimBrief {
     pub claim_id: uuid::Uuid,
     /// Its author.
     pub agent_id: uuid::Uuid,
     /// BLAKE3 of its content, in hex.
     pub content_hash: String,
+    /// The first line of its content, up to 200 characters.
+    pub first_line: String,
+}
+
+/// A claim that names a git commit, see
+/// [`ClaimRepository::claims_naming_commits`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CommitNamingClaim {
+    #[serde(flatten)]
+    pub claim: ClaimBrief,
     /// False once it was retracted or replaced.
     pub is_current: bool,
+    /// The current claim that a claim which is not current was replaced by, in
+    /// one step or several: its revision, or the claim it was folded into as a
+    /// duplicate or in a merge. `None` for a retraction, and for a replacement
+    /// that the caller does not write.
+    pub replaced_by: Option<ClaimBrief>,
 }
 
 impl ClaimRepository {
@@ -134,9 +149,12 @@ impl ClaimRepository {
     ///   only when author and content are the packet's.
     ///
     /// So the ingester submits a commit as if this list were empty, and uses
-    /// the list only to stop: a commit with neither of the two that a current
-    /// claim names is refused, until an operator confirms that claim by its id
-    /// or retracts it. Author and content hash are listed for that comparison.
+    /// the list only to stop: a commit with neither of the two is refused when a
+    /// current claim names it, when a claim that names it was replaced by a
+    /// current one, or when its own claim (author and content are the packet's)
+    /// is no longer current, since the submit would refuse that one part-way
+    /// through. An operator then confirms a current claim by its id, or takes
+    /// the name away. Author, content hash and first line are listed for that.
     ///
     /// One statement for all the hashes on purpose: `properties ->>` is no index
     /// condition under row security, so each call reads the claims of the
@@ -154,29 +172,67 @@ impl ClaimRepository {
             return Ok(found);
         }
         let sql = viewer.splice(
-            "SELECT c.properties->>'commit_hash', c.id, c.agent_id, \
-                    encode(c.content_hash, 'hex'), COALESCE(c.is_current, true) \
+            "SELECT c.properties->>'commit_hash', COALESCE(c.is_current, true), \
+                    c.id, c.agent_id, encode(c.content_hash, 'hex'), \
+                    left(split_part(c.content, E'\\n', 1), 200), \
+                    r.id, r.agent_id, encode(r.content_hash, 'hex'), \
+                    left(split_part(r.content, E'\\n', 1), 200) \
                FROM claims c \
+               LEFT JOIN LATERAL ( \
+                    WITH RECURSIVE line(id) AS ( \
+                         SELECT c.retired_into \
+                          WHERE NOT c.is_current AND c.retired_kind = ANY($3) \
+                         UNION \
+                         SELECT k.retired_into FROM line JOIN claims k ON k.id = line.id \
+                          WHERE NOT k.is_current AND k.retired_kind = ANY($3) \
+                                /* {VISIBILITY:k} */) \
+                    SELECT k.id, k.agent_id, k.content_hash, k.content \
+                      FROM line JOIN claims k ON k.id = line.id \
+                     WHERE COALESCE(k.is_current, true) AND k.owner_group_id = ANY($2) \
+                           /* {VISIBILITY:k} */ \
+                     LIMIT 1) r ON true \
               WHERE c.owner_group_id = ANY($2) \
                 AND c.properties->>'source' = 'git-history' \
                 AND c.properties->>'commit_hash' = ANY($1) \
                 /* {VISIBILITY:c} */ \
               ORDER BY c.created_at, c.id",
-            3,
+            4,
         );
-        let mut q = sqlx::query_as::<_, (String, uuid::Uuid, uuid::Uuid, String, bool)>(&sql)
+        let mut q = sqlx::query(&sql)
             .bind(hashes)
-            .bind(viewer.writable_groups());
+            .bind(viewer.writable_groups())
+            .bind([
+                super::RETIRED_KIND_REVISION,
+                // A revision typed afterwards from its link (398).
+                "replaced",
+                super::RETIRED_KIND_IDENTITY,
+                super::RETIRED_KIND_MERGE,
+            ]);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        for (hash, claim_id, agent_id, content_hash, is_current) in q.fetch_all(conn).await? {
-            found.entry(hash).or_default().push(CommitNamingClaim {
-                claim_id,
-                agent_id,
-                content_hash,
-                is_current,
-            });
+        for row in q.fetch_all(conn).await? {
+            // The columns of one claim from `at` on, if there is one.
+            let brief = |at: usize| -> Result<Option<ClaimBrief>, sqlx::Error> {
+                let Some(claim_id) = row.try_get(at)? else {
+                    return Ok(None);
+                };
+                Ok(Some(ClaimBrief {
+                    claim_id,
+                    agent_id: row.try_get(at + 1)?,
+                    content_hash: row.try_get(at + 2)?,
+                    first_line: row.try_get(at + 3)?,
+                }))
+            };
+            let Some(claim) = brief(2)? else { continue };
+            found
+                .entry(row.try_get(0)?)
+                .or_default()
+                .push(CommitNamingClaim {
+                    claim,
+                    is_current: row.try_get(1)?,
+                    replaced_by: brief(6)?,
+                });
         }
         Ok(found)
     }

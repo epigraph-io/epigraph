@@ -12,7 +12,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use epigraph_api::create_router;
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_crypto::ContentHasher;
-use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode, SupersedeActor, SupersedeTool};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -439,6 +439,7 @@ async fn the_check_lists_the_claims_that_name_a_commit(pool: PgPool) {
         let mut hash = [0_u8; 32];
         hash[..content.len()].copy_from_slice(content.as_bytes());
         json!({"claim_id": claim, "agent_id": human, "is_current": current,
+               "first_line": content, "replaced_by": null,
                "content_hash": ContentHasher::to_hex(&hash)})
     };
     let all = ["a", "b", "c", "d"].map(hash).join(",");
@@ -453,6 +454,102 @@ async fn the_check_lists_the_claims_that_name_a_commit(pool: PgPool) {
         let (status, body) = ask(&state, Some((human, WRITE)), &query).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{list}: {body}");
     }
+}
+
+/// A claim that names a commit and was replaced is listed with the claim that
+/// stands in its place now, however many steps away, whether it was revised or
+/// folded into another. A retraction has none, nor has a chain that ends in a
+/// retracted claim or in a group the caller does not write.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_check_lists_what_replaced_a_claim_that_names_a_commit(pool: PgPool) {
+    let (human, _) = viewer_fixture::seed_human_operator(&pool, "human").await;
+    let team = viewer_fixture::verb_team_group(&pool, "history", human).await;
+    let state = app_role_state(&pool).await;
+    let sha = "a".repeat(40);
+    let old = viewer_fixture::seed_group_claim(&pool, human, team, "old").await;
+    sqlx::query(
+        "UPDATE claims SET properties = jsonb_build_object('source', 'git-history', \
+                'commit_hash', $2::text) WHERE id = $1",
+    )
+    .bind(old)
+    .bind(&sha)
+    .execute(&pool)
+    .await
+    .expect("name the commit");
+    let replaced_by = || async {
+        let query = format!("agent_id={human}&commit_hashes={sha}");
+        let answer = verdict(&state, human, &query).await;
+        let listed = &answer["commit_claims"][&sha];
+        assert_eq!(listed.as_array().map(Vec::len), Some(1), "{answer}");
+        assert_eq!(listed[0]["claim_id"], json!(old), "{answer}");
+        listed[0]["replaced_by"].clone()
+    };
+    assert_eq!(replaced_by().await, json!(null));
+
+    let mut last = viewer_fixture::seed_group_claim(&pool, human, team, "kept").await;
+    ClaimRepository::mark_duplicate(&pool, old.into(), last.into())
+        .await
+        .expect("fold it into another claim");
+    assert_eq!(replaced_by().await["claim_id"], json!(last));
+    for text in ["a middle text", "the new text\nand its second line"] {
+        last = ClaimRepository::supersede(
+            &pool,
+            last.into(),
+            text,
+            epigraph_core::TruthValue::new(0.6).unwrap(),
+            "a better text",
+            SupersedeActor::new(human, SupersedeTool::SupersedeClaim),
+        )
+        .await
+        .expect("replace the claim")
+        .0;
+    }
+    let brief = json!({
+        "claim_id": last, "agent_id": human, "first_line": "the new text",
+        "content_hash": ContentHasher::to_hex(&ContentHasher::hash(
+            b"the new text\nand its second line"
+        )),
+    });
+    assert_eq!(replaced_by().await, brief);
+
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(last)
+        .execute(&pool)
+        .await
+        .expect("retire the last claim");
+    assert_eq!(replaced_by().await, json!(null));
+
+    // Into a public claim of a group the caller does not write: the caller may
+    // read that claim, but could not have a commit of its own stand on it.
+    let (stranger, theirs) = viewer_fixture::seed_human_operator(&pool, "stranger").await;
+    let foreign = viewer_fixture::seed_owned_public_claim(&pool, stranger, theirs, "foreign").await;
+    sqlx::query("UPDATE claims SET retired_into = $2 WHERE id = $1")
+        .bind(old)
+        .bind(foreign)
+        .execute(&pool)
+        .await
+        .expect("point the record elsewhere");
+    assert_eq!(replaced_by().await, json!(null));
+    let ours = viewer_fixture::seed_owned_public_claim(&pool, stranger, team, "ours").await;
+    sqlx::query("UPDATE claims SET retired_kind = 'replaced', retired_into = $2 WHERE id = $1")
+        .bind(old)
+        .bind(ours)
+        .execute(&pool)
+        .await
+        .expect("point the record at a claim of the team");
+    assert_eq!(replaced_by().await["claim_id"], json!(ours));
+
+    // A retraction names the claim that refutes this one, not a replacement.
+    sqlx::query(
+        "UPDATE claims SET retired_kind = 'retraction', retired_at = now(), retired_by = $2 \
+          WHERE id = $1",
+    )
+    .bind(old)
+    .bind(human)
+    .execute(&pool)
+    .await
+    .expect("make it a retraction");
+    assert_eq!(replaced_by().await, json!(null));
 }
 
 #[sqlx::test(migrations = "../../migrations")]
