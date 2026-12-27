@@ -748,3 +748,64 @@ async fn two_opposite_ingests_at_once_store_one_alternative(pool: PgPool) {
         );
     }
 }
+
+/// A link staged for review (`POST /api/v1/candidates/edges`), decided as
+/// `decision` says, and then stated by the plan of a `claims:admin` caller who
+/// does not write the team: that is a statement of its own, so a live link
+/// stands beside the reviewed row, which stays as it is. A repeat adds none.
+async fn stated_beside_the_reviewed_link(pool: PgPool, decision: Option<&str>) {
+    let c = cast(pool).await;
+    let (first, second) = (c.claim("First").await, c.claim("Second").await);
+    let staged = json!({"source_id": first, "target_id": second, "relationship": "supports"});
+    let (status, body) = c.post("/api/v1/candidates/edges", &c.writer, &staged).await;
+    assert!(status.is_success(), "PREMISE: staged: {status} {body}");
+    if let Some(decision) = decision {
+        let id = serde_json::from_str::<Value>(&body).expect("json")["id"].clone();
+        let act = json!({"ids": [id], "decision": decision, "reason": "a test"});
+        let (status, body) = c
+            .post("/api/v1/candidates/edges/decide", &c.writer, &act)
+            .await;
+        assert_eq!(status, StatusCode::OK, "PREMISE: {decision}: {body}");
+    }
+    // State, whether it is in force, and whether the team owns it.
+    let links = || async {
+        sqlx::query_as::<_, (String, bool, bool)>(
+            "SELECT candidate_state::text, valid_to IS NULL, owner_group_id = $3 FROM edges \
+              WHERE source_id = $1 AND target_id = $2 AND relationship = 'supports' \
+              ORDER BY created_at, id",
+        )
+        .bind(first)
+        .bind(second)
+        .bind(c.team)
+        .fetch_all(&c.pool)
+        .await
+        .expect("the links")
+    };
+    let reviewed = match decision {
+        None => ("candidate".to_string(), true, true),
+        Some(_) => ("rejected".to_string(), false, true),
+    };
+    let live = ("committed".to_string(), true, true);
+    assert_eq!(links().await, [reviewed.clone()], "PREMISE: no live link");
+
+    for generation in [1, 2] {
+        let plan = stating(&["First", "Second"], generation, (0, 1, "supports"));
+        let (status, body) = c.post(INGEST, &c.admin, &plan).await;
+        assert_eq!(status, StatusCode::OK, "generation {generation}: {body}");
+        assert_eq!(
+            links().await,
+            [reviewed.clone(), live.clone()],
+            "generation {generation}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_staged_link_stated_by_the_admins_plan_is_live(pool: PgPool) {
+    stated_beside_the_reviewed_link(pool, None).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rejected_staged_link_stated_by_the_admins_plan_is_live(pool: PgPool) {
+    stated_beside_the_reviewed_link(pool, Some("reject")).await;
+}
