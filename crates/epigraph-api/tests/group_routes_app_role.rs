@@ -1065,6 +1065,82 @@ async fn an_admin_removed_while_their_request_waits_is_refused_as_a_non_admin(po
     }
 }
 
+/// A member removed since the last key rotation cannot be added again before the
+/// next one, and is no live member either: the 409 says what the state is and
+/// what ends it. After the rotation the same member is added.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_member_removed_since_the_last_rotation_is_told_to_wait_for_the_next(pool: PgPool) {
+    let admin = seed_agent(&pool, "readd-admin").await;
+    let member = seed_agent(&pool, "readd-member").await;
+    let group = seeded_group(&pool, admin, "readd").await;
+    seed_member(&pool, group, member, "reader").await;
+    name_an_escrow(&pool, group).await;
+    let router = app_role_router(&pool).await;
+    let members = format!("/api/v1/groups/{group}/members");
+    let mut body = member_body(member, "reader", "readd-share");
+
+    let one = format!("{members}/{member}");
+    let (status, answer) = send(router.clone(), Method::DELETE, &one, admin, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let (status, answer) = send(
+        router.clone(),
+        Method::POST,
+        &members,
+        admin,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    let reason = answer["details"]["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("was removed from it since its last key rotation")
+            && reason.contains("once the group's key has been rotated"),
+        "{reason}"
+    );
+
+    let (status, answer) = send(
+        router.clone(),
+        Method::POST,
+        &format!("/api/v1/groups/{group}/rotate"),
+        admin,
+        Some(rotation_body(&[admin], 0)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    body["expected_epoch"] = json!(1);
+    let (status, answer) = send(router, Method::POST, &members, admin, Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+}
+
+/// A live member whose row is at an earlier epoch is told only that it is one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_member_at_an_earlier_epoch_is_told_it_is_one(pool: PgPool) {
+    let admin = seed_agent(&pool, "live-older-admin").await;
+    let member = seed_agent(&pool, "live-older-member").await;
+    let group = seeded_group(&pool, admin, "live-older").await;
+    seed_member(&pool, group, member, "reader").await;
+    sqlx::query("UPDATE group_key_epochs SET epoch = 1 WHERE group_id = $1")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("advance the epoch");
+    let mut body = member_body(member, "reader", "live-older-share");
+    body["expected_epoch"] = json!(1);
+    let (status, answer) = send(
+        app_role_router(&pool).await,
+        Method::POST,
+        &format!("/api/v1/groups/{group}/members"),
+        admin,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(
+        answer["details"]["reason"],
+        "Agent is already a live member of this group"
+    );
+}
+
 /// An agent with a chosen id: rows of a roster are locked in agent order.
 async fn seed_agent_with_id(pool: &PgPool, id: u128) -> Uuid {
     let id = Uuid::from_u128(id);

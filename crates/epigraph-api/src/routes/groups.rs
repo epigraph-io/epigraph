@@ -451,8 +451,20 @@ pub async fn add_member(
         // already a live member violates the partial unique index
         // `group_memberships_one_live` (23505); naming an agent that does not
         // exist violates `group_memberships_agent_id_fkey` (23503).
-        epigraph_db::DbError::DuplicateKey { .. } => ApiError::Conflict {
-            reason: "Agent is already a live member of this group".to_string(),
+        //
+        // An agent whose row at the current epoch is revoked still holds that
+        // row's (group, agent, epoch) key until a rotation. So does a live
+        // member at the current epoch, and PostgreSQL reports the same
+        // constraint for both, so the answer to it names both.
+        epigraph_db::DbError::DuplicateKey { constraint, .. } => ApiError::Conflict {
+            reason: if constraint.as_deref() == Some("group_memberships_one_live") {
+                "Agent is already a live member of this group"
+            } else {
+                "Agent is already a live member of this group, or was removed from it since \
+                 its last key rotation. A removed member can be added again once the group's \
+                 key has been rotated"
+            }
+            .to_string(),
         },
         epigraph_db::DbError::ForeignKeyViolation { .. } => ApiError::NotFound {
             entity: "Agent".to_string(),
