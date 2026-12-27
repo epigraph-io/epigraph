@@ -15,9 +15,10 @@
 //! no-write rules.
 //!
 //! Pinned for `contradictions`: a pair is listed only when both claims are
-//! current, non-compound, asserted by one document and believed to more than
-//! 1 in total, and an in-force `contradicts` or `refutes` edge joins them, all
-//! as the VIEWER may read it; the same determinism and no-write rules.
+//! current, non-compound, asserted by one document, each at a BetP of at least
+//! 0.5 and together above 1, and an in-force, committed `contradicts` or
+//! `refutes` edge joins them, all as the VIEWER may read it; the same
+//! determinism and no-write rules, and the transaction is READ ONLY.
 
 mod viewer_fixture;
 
@@ -579,6 +580,45 @@ async fn hide_edge(pool: &PgPool, edge: Uuid, group: Uuid) {
     .expect("hide edge");
 }
 
+/// A candidate edge into claim `target`, rejected by `decider` when `reject`.
+async fn undecided(
+    pool: &PgPool,
+    decider: Uuid,
+    (source, source_type): (Uuid, &str),
+    target: Uuid,
+    rel: &str,
+    reject: bool,
+) {
+    let mut tx = pool.begin().await.expect("begin");
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            candidate_state) \
+         VALUES ($1, $2, $3, 'claim', $4, 'candidate') RETURNING id",
+    )
+    .bind(source)
+    .bind(source_type)
+    .bind(target)
+    .bind(rel)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("candidate edge");
+    if reject {
+        sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+            .bind(decider.to_string())
+            .execute(&mut *tx)
+            .await
+            .expect("who decides");
+        sqlx::query(
+            "UPDATE edges SET candidate_state = 'rejected', candidate_reason = 'r' WHERE id = $1",
+        )
+        .bind(edge)
+        .execute(&mut *tx)
+        .await
+        .expect("reject");
+    }
+    tx.commit().await.expect("commit");
+}
+
 async fn lapse(pool: &PgPool, source: Uuid, target: Uuid) {
     let done = sqlx::query(
         "UPDATE edges SET valid_to = now() - interval '1 day' \
@@ -611,8 +651,12 @@ async fn contradictions_lists_exactly_the_believed_opposed_pairs_of_one_paper(po
     let tie_a = opposed(&pool, author, one, [0.5, 0.75], "contradicts").await;
     let tie_b = opposed(&pool, author, one, [0.75, 0.5], "contradicts").await;
 
-    // Not listed: settled (one side disbelieved), or no more than 1 in total.
+    // Not listed: settled (one side disbelieved, even where the two exceed 1),
+    // or no more than 1 in total.
     opposed(&pool, author, one, [0.9, 0.05], "contradicts").await;
+    opposed(&pool, author, one, [0.95, 0.49], "contradicts").await;
+    opposed(&pool, author, one, [0.1, 0.95], "contradicts").await;
+    opposed(&pool, author, one, [f64::NAN, 0.9], "contradicts").await;
     opposed(&pool, author, one, [0.5, 0.5], "contradicts").await;
     opposed(&pool, author, one, [0.5, 0.505], "contradicts").await;
     opposed(&pool, author, one, [0.9, f64::NAN], "contradicts").await;
@@ -626,6 +670,23 @@ async fn contradictions_lists_exactly_the_believed_opposed_pairs_of_one_paper(po
     opposed(&pool, author, one, [0.9, 0.9], "supports").await;
     let lapsed = opposed(&pool, author, one, [0.9, 0.9], "contradicts").await;
     lapse(&pool, lapsed[0], lapsed[1]).await;
+    // A contradiction, or a paper's assertion, that nobody has decided on or
+    // that was rejected.
+    for reject in [false, true] {
+        let pair = opposed(&pool, author, one, [0.9, 0.9], "supports").await;
+        undecided(
+            &pool,
+            author,
+            (pair[0], "claim"),
+            pair[1],
+            "contradicts",
+            reject,
+        )
+        .await;
+        let pair = opposed(&pool, author, one, [0.9, 0.9], "contradicts").await;
+        lapse(&pool, one, pair[1]).await;
+        undecided(&pool, author, (one, "paper"), pair[1], "asserts", reject).await;
+    }
     // Claims of two papers, or of one whose assertion is no longer in force.
     let across = opposed(&pool, author, one, [0.9, 0.9], "contradicts").await;
     lapse(&pool, one, across[1]).await;
@@ -645,18 +706,19 @@ async fn contradictions_lists_exactly_the_believed_opposed_pairs_of_one_paper(po
         .await
         .unwrap();
 
-    // Hidden from the viewer, one thing at a time: a claim, the edge, the
-    // paper's assertion, the paper itself.
+    // Hidden from the viewer, one thing at a time: the edge's source claim, its
+    // target claim, the edge, the paper's assertion, the paper itself.
     let secret = opposed(&pool, author, one, [0.9, 0.9], "contradicts").await;
+    let secret_target = opposed(&pool, author, one, [0.9, 0.9], "contradicts").await;
     let mut tx = pool.begin().await.unwrap();
     // The edges stay PUBLIC (the tenancy triggers would have moved them), so
-    // only the claim filter hides this pair.
+    // only the claim filters hide these pairs.
     sqlx::query("SET LOCAL session_replication_role = replica")
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
-        .bind(secret[0])
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = ANY($1)")
+        .bind(vec![secret[0], secret_target[1]])
         .bind(theirs)
         .execute(&mut *tx)
         .await
@@ -743,7 +805,7 @@ async fn contradictions_lists_exactly_the_believed_opposed_pairs_of_one_paper(po
     );
 
     // The author reads the private claim, edge, assertion and paper, so all
-    // four pairs are listed for it: the viewer filters alone hid them.
+    // five pairs are listed for it: the viewer filters alone hid them.
     let a = author.to_string();
     let run = run_with(
         &["hallucination-screen", "contradictions", "--viewer", &a],
@@ -751,10 +813,10 @@ async fn contradictions_lists_exactly_the_believed_opposed_pairs_of_one_paper(po
     );
     assert_eq!(run.code, 0, "{}", run.show());
     let got = listed_pairs(&run.stdout);
-    for pair in [secret, quiet, unsaid, drafted] {
+    for pair in [secret, secret_target, quiet, unsaid, drafted] {
         assert!(got.contains(&sorted(pair)), "{pair:?}: {}", run.show());
     }
-    assert_eq!(got.len(), 9, "{}", run.show());
+    assert_eq!(got.len(), 10, "{}", run.show());
 
     drop_login(&pool, &login).await;
 }
@@ -783,4 +845,36 @@ async fn contradictions_matches_a_documents_rows_across_scopes(pool: PgPool) {
         assert_eq!(listed_pairs(&run.stdout), want, "{}", run.show());
     }
     drop_login(&pool, &login).await;
+}
+
+/// The screen reads in one READ ONLY, REPEATABLE READ transaction. Here
+/// `papers` answers in no other, so the report itself is the proof.
+#[sqlx::test(migrations = "../../migrations")]
+async fn contradictions_reads_in_a_read_only_transaction(pool: PgPool) {
+    let (login, dsn) = maintenance_login(&pool).await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "contra-read-only").await;
+    let one = paper(&pool, "10.1/screen-read-only", None).await;
+    let pair = opposed(&pool, author, one, [0.9, 0.9], "contradicts").await;
+    for sql in [
+        "ALTER TABLE papers RENAME TO papers_stored",
+        "CREATE FUNCTION read_only_here() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN \
+           IF current_setting('transaction_read_only') <> 'on' \
+              OR current_setting('transaction_isolation') <> 'repeatable read' THEN \
+             RAISE EXCEPTION 'not a read-only snapshot'; END IF; RETURN true; END $$",
+        "CREATE VIEW papers AS SELECT * FROM papers_stored WHERE read_only_here()",
+        "GRANT SELECT ON papers TO epigraph_maintenance",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect(sql);
+    }
+    let elsewhere = sqlx::query("SELECT id FROM papers").fetch_all(&pool).await;
+    assert!(elsewhere.is_err(), "PREMISE: an ordinary read is refused");
+
+    let a = author.to_string();
+    let run = run_with(
+        &["hallucination-screen", "contradictions", "--viewer", &a],
+        &dsn,
+    );
+    drop_login(&pool, &login).await;
+    assert_eq!(run.code, 0, "{}", run.show());
+    assert_eq!(listed_pairs(&run.stdout), vec![sorted(pair)]);
 }

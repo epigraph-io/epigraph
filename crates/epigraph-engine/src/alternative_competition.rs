@@ -27,6 +27,17 @@
 //!   set does not explain, so the shortfall stays reported;
 //! * the supporter is not itself a member of the set.
 //!
+//! The rule asks WHETHER a rival bears on the claim, not whether the rivals
+//! account for the whole shortfall. Each entry therefore carries
+//! `strongest_rival_disbelief` and `claim_disbelief`, the two values the rule
+//! compared: a strongest rival far below the claim's own disbelief means that
+//! other evidence holds most of the claim down.
+//!
+//! A rival is measured by its CURRENT Bel. Rivals that hold each other near
+//! Bel 0 transmit next to nothing, so their shortfalls stay reported, as do
+//! those of a claim in a set too large for the reader to return
+//! (`epigraph_db::repos::factor::MAX_ALTERNATIVE_SET`).
+//!
 //! Only a positive edge's floor is set aside. A contradiction between two
 //! rivals that are both believed is still an obstruction.
 //!
@@ -58,6 +69,11 @@ pub struct EdgeCompetition {
     pub shortfall: f64,
     /// The members of the target's alternative set that contradict it, by id.
     pub rival_ids: Vec<Uuid>,
+    /// The most disbelief one of them transmits: its Bel times its edge's
+    /// factor.
+    pub strongest_rival_disbelief: f64,
+    /// The target's own disbelief, `1 - Pl`, whatever its cause.
+    pub claim_disbelief: f64,
 }
 
 /// A claim whose shortfall against its supporters is competition.
@@ -68,6 +84,11 @@ pub struct NodeCompetition {
     pub shortfall: f64,
     /// The members of its alternative set that contradict it, by id.
     pub rival_ids: Vec<Uuid>,
+    /// The most disbelief one of them transmits: its Bel times its edge's
+    /// factor.
+    pub strongest_rival_disbelief: f64,
+    /// The claim's own disbelief, `1 - Pl`, whatever its cause.
+    pub claim_disbelief: f64,
 }
 
 /// The claims at either end of a contradicting or refuting edge among
@@ -91,7 +112,15 @@ pub fn contradicted_claims<'a>(
     ends.into_iter().collect()
 }
 
-/// The rivals that explain why `claim` is held down, by id; empty when its
+/// What the rule found to hold a claim down.
+pub(crate) struct Rivalry {
+    /// By id, never empty.
+    pub rival_ids: Vec<Uuid>,
+    pub strongest_rival_disbelief: f64,
+    pub claim_disbelief: f64,
+}
+
+/// The rivals that explain why `claim` is held down; `None` when its
 /// alternative set does not (module docs). `contradicters` are the claims at
 /// the other end of its negative edges, each with its interval and the edge's
 /// factor.
@@ -100,22 +129,29 @@ pub(crate) fn competing_rivals(
     interval: &EpistemicInterval,
     contradicters: &[(Uuid, EpistemicInterval, f64)],
     sets: &AltSetMembership,
-) -> Vec<Uuid> {
-    let Some(set) = sets.get(&claim) else {
-        return Vec::new();
-    };
-    if 1.0 - interval.pl <= MIN_TRANSMITTED_DISBELIEF {
-        return Vec::new();
+) -> Option<Rivalry> {
+    let set = sets.get(&claim)?;
+    let claim_disbelief = 1.0 - interval.pl;
+    if claim_disbelief <= MIN_TRANSMITTED_DISBELIEF {
+        return None;
     }
-    let bearing: BTreeSet<Uuid> = contradicters
-        .iter()
-        .filter(|(_, other, factor)| other.bel * factor > MIN_TRANSMITTED_DISBELIEF)
-        .map(|(id, _, _)| *id)
-        .collect();
-    if bearing.iter().any(|id| !set.contains(id)) {
-        return Vec::new();
+    let mut rival_ids = BTreeSet::new();
+    let mut strongest_rival_disbelief = 0.0_f64;
+    for (id, other, factor) in contradicters {
+        let transmitted = other.bel * factor;
+        if transmitted > MIN_TRANSMITTED_DISBELIEF {
+            if !set.contains(id) {
+                return None;
+            }
+            rival_ids.insert(*id);
+            strongest_rival_disbelief = strongest_rival_disbelief.max(transmitted);
+        }
     }
-    bearing.into_iter().collect()
+    (!rival_ids.is_empty()).then(|| Rivalry {
+        rival_ids: rival_ids.into_iter().collect(),
+        strongest_rival_disbelief,
+        claim_disbelief,
+    })
 }
 
 /// [`compute_cdst_cohomology`], with every supporting edge whose shortfall is
@@ -163,23 +199,24 @@ pub fn compute_cdst_cohomology_with_alternatives(
         let from_rival = sets
             .get(&o.target_id)
             .is_some_and(|set| set.contains(&o.source_id));
-        let rival_ids = if positive && !from_rival && o.interval_inconsistency > threshold {
-            contradicters.get(&o.target_id).map_or_else(Vec::new, |c| {
-                competing_rivals(o.target_id, &o.target_interval, c, sets)
-            })
+        let rivalry = if positive && !from_rival && o.interval_inconsistency > threshold {
+            contradicters
+                .get(&o.target_id)
+                .and_then(|c| competing_rivals(o.target_id, &o.target_interval, c, sets))
         } else {
-            Vec::new()
+            None
         };
-        if rival_ids.is_empty() {
-            kept.push(o);
-        } else {
-            competition.push(EdgeCompetition {
+        match rivalry {
+            None => kept.push(o),
+            Some(rivalry) => competition.push(EdgeCompetition {
                 source_id: o.source_id,
                 target_id: o.target_id,
                 relationship: o.relationship,
                 shortfall: o.interval_inconsistency,
-                rival_ids,
-            });
+                rival_ids: rivalry.rival_ids,
+                strongest_rival_disbelief: rivalry.strongest_rival_disbelief,
+                claim_disbelief: rivalry.claim_disbelief,
+            }),
         }
     }
     competition.sort_by(|a, b| {
@@ -318,12 +355,138 @@ mod tests {
         );
         assert_eq!(competition[0].rival_ids, vec![RIVAL]);
         assert!((competition[0].shortfall - 0.62).abs() < 1e-9);
+        assert!((competition[0].strongest_rival_disbelief - 0.36).abs() < 1e-9);
+        assert!((competition[0].claim_disbelief - 0.4).abs() < 1e-9);
 
         let (radius, node) = node_scan(&RIVALRY, &beliefs(), &set);
         assert!(radius.abs() < 1e-12, "radius {radius}");
         let node = node.expect("the node scan names the competition");
         assert_eq!(node.rival_ids, vec![RIVAL]);
         assert!((node.shortfall - 0.62).abs() < 1e-9);
+        assert!((node.strongest_rival_disbelief - 0.36).abs() < 1e-9);
+        assert!((node.claim_disbelief - 0.4).abs() < 1e-9);
+    }
+
+    /// An entry shows how little a weak rival explains of a claim its own
+    /// evidence refutes, and names the strongest of several rivals.
+    #[test]
+    fn an_entry_carries_what_the_rule_compared() {
+        let weak = Uuid::from_u128(5);
+        let mut b = beliefs();
+        b.insert(ROUTE, iv(0.02, 0.05));
+        b.insert(RIVAL, iv(0.08, 0.9));
+        b.insert(weak, iv(0.07, 0.9));
+        // The strongest is neither the first nor the last read.
+        let third = Uuid::from_u128(6);
+        b.insert(third, iv(0.075, 0.9));
+        let edges = [
+            RIVALRY[0],
+            (weak, ROUTE, "contradicts"),
+            RIVALRY[1],
+            (third, ROUTE, "refutes"),
+        ];
+        let set = sets(&[ROUTE, RIVAL, weak, third]);
+        let (_, competition) = scan(&edges, &b, &set);
+        assert_eq!(competition.len(), 1);
+        assert_eq!(competition[0].rival_ids, vec![RIVAL, weak, third]);
+        assert!((competition[0].strongest_rival_disbelief - 0.072).abs() < 1e-9);
+        assert!((competition[0].claim_disbelief - 0.95).abs() < 1e-9);
+        let node = node_scan(&edges, &b, &set).1.expect("the node scan too");
+        assert!((node.strongest_rival_disbelief - 0.072).abs() < 1e-9);
+        assert!((node.claim_disbelief - 0.95).abs() < 1e-9);
+    }
+
+    /// The bound is on what the edge transmits, `Bel * factor`: 0.055 believed
+    /// passes on 0.0495, and 0.08 passes on 0.072.
+    #[test]
+    fn the_bound_is_on_the_disbelief_a_rival_transmits() {
+        let set = sets(&[ROUTE, RIVAL]);
+        let mut b = beliefs();
+        b.insert(RIVAL, iv(0.055, 0.9));
+        assert_still_reported("0.0495 is under the bound", &RIVALRY, &b, &set);
+        b.insert(RIVAL, iv(0.08, 0.9));
+        b.insert(ROUTE, iv(0.1, 0.93));
+        assert_eq!(
+            scan(&RIVALRY, &b, &set).1.len(),
+            1,
+            "0.072 and 0.07 are over"
+        );
+    }
+
+    /// Rivals that hold each other down transmit nothing now, so the shortfall
+    /// of each stays reported (module docs).
+    #[test]
+    fn rivals_that_suppress_each_other_stay_reported() {
+        let other_evidence = Uuid::from_u128(5);
+        let mut b = beliefs();
+        b.insert(ROUTE, iv(0.02, 0.6));
+        b.insert(RIVAL, iv(0.02, 0.6));
+        b.insert(other_evidence, iv(0.9, 0.9));
+        let edges = [RIVALRY[0], RIVALRY[1], (other_evidence, RIVAL, "supports")];
+        let (c, competition) = scan(&edges, &b, &sets(&[ROUTE, RIVAL]));
+        assert!(competition.is_empty());
+        assert_eq!(c.obstructions.len(), 2);
+    }
+
+    /// A shortfall at the threshold is no obstruction, so it is no competition.
+    /// The rest are listed largest first, and H1 is still shared out over every
+    /// edge scanned.
+    #[test]
+    fn the_list_is_ordered_and_the_totals_cover_every_edge() {
+        let second = Uuid::from_u128(5);
+        let mut b = beliefs();
+        b.insert(second, iv(0.5, 0.6));
+        // An ordinary dispute beside them, still an obstruction of 0.62.
+        let disputed = Uuid::from_u128(6);
+        b.insert(disputed, iv(0.1, 0.6));
+        let edges = [
+            (second, ROUTE, "supports"),
+            RIVALRY[0],
+            RIVALRY[1],
+            (EVIDENCE, disputed, "supports"),
+        ];
+        let set = sets(&[ROUTE, RIVAL]);
+        let (c, competition) = scan(&edges, &b, &set);
+        let sources: Vec<Uuid> = competition.iter().map(|e| e.source_id).collect();
+        assert_eq!(sources, vec![EVIDENCE, second]);
+        assert!((c.h1_normalized - 0.62 / 4.0).abs() < 1e-9, "{c:?}");
+
+        let profile = RestrictionProfile::scientific();
+        let obstruction = compute_cdst_edge_inconsistency(
+            EVIDENCE,
+            ROUTE,
+            b[&EVIDENCE],
+            b[&ROUTE],
+            "supports",
+            &profile,
+        );
+        let at = obstruction.interval_inconsistency;
+        let rival = compute_cdst_edge_inconsistency(
+            RIVAL,
+            ROUTE,
+            b[&RIVAL],
+            b[&ROUTE],
+            "contradicts",
+            &profile,
+        );
+        let (_, competition) =
+            compute_cdst_cohomology_with_alternatives(vec![obstruction, rival], at, &profile, &set);
+        assert!(competition.is_empty(), "{competition:?}");
+    }
+
+    #[test]
+    fn the_node_list_is_ordered_by_shortfall() {
+        let mut b = beliefs();
+        b.insert(ROUTE, iv(0.3, 0.6));
+        let edges = [RIVALRY[0], RIVALRY[1], (EVIDENCE, RIVAL, "supports")];
+        b.insert(RIVAL, iv(0.1, 0.6));
+        let (_, competition) = build_cdst_sections_with_alternatives(
+            &rows(&edges, &b),
+            &RestrictionProfile::scientific(),
+            &sets(&[ROUTE, RIVAL]),
+        );
+        let nodes: Vec<Uuid> = competition.iter().map(|c| c.node_id).collect();
+        assert_eq!(nodes, vec![RIVAL, ROUTE], "0.62, then 0.42");
     }
 
     /// Mutual exclusion is symmetric, so an edge the route points at its
@@ -387,6 +550,22 @@ mod tests {
         assert_eq!(competition[0].source_id, EVIDENCE);
         assert_eq!(c.obstructions.len(), 1);
         assert_eq!(c.obstructions[0].relationship, "frame_validates");
+
+        // The node scan scores the claim as if its supporters were not there,
+        // the frame's disagreement included.
+        let section = |edges: &[Edge], sets: &AltSetMembership| {
+            let profile = RestrictionProfile::scientific();
+            let rows = rows(edges, &beliefs());
+            let (sections, _) = build_cdst_sections_with_alternatives(&rows, &profile, sets);
+            let of_route = sections.into_iter().find(|s| s.node_id == ROUTE);
+            let s = of_route.expect("the route has a section");
+            (s.consistency_radius, s.interval_inconsistency)
+        };
+        let scored = section(&edges, &sets(&[ROUTE, RIVAL]));
+        let without_support = section(&edges[1..], &sets(&[]));
+        assert_eq!(scored, without_support);
+        assert!(scored.0 > 0.0, "the frame still disagrees: {scored:?}");
+        assert_ne!(scored.1, section(&edges, &sets(&[])).1);
     }
 
     /// `corroborates` floors both ends of the edge for the node scan, while

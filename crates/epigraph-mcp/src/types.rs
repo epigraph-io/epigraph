@@ -3967,7 +3967,8 @@ pub struct CheckSheafConsistencyResponse {
     pub max_radius: f64,
     /// Claims whose shortfall against their supporters is competition inside
     /// their alternative set: not in any section's radius, listed here with
-    /// the rivals, largest first. Cut off and truncated as `sections` is.
+    /// the rivals and how much of its disbelief the strongest one transmits,
+    /// largest first. Cut off and truncated as `sections` is.
     pub alternative_competition: Vec<epigraph_engine::NodeCompetition>,
     /// How many there are before the truncation.
     pub alternative_competition_count: usize,
@@ -4006,7 +4007,8 @@ pub struct SheafCohomologyResponse {
     pub obstruction_count: usize,
     /// Supporting edges whose shortfall is competition inside the target's
     /// alternative set: in `edge_count`, but in no H1 sum and no obstruction.
-    /// The 50 largest.
+    /// Each says how much disbelief the strongest rival transmits. The 50
+    /// largest.
     pub alternative_competition: Vec<epigraph_engine::EdgeCompetition>,
     /// How many there are before the truncation.
     pub alternative_competition_count: usize,

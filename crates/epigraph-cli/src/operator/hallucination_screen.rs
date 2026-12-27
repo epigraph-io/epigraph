@@ -24,17 +24,19 @@
 //! # Contradictions within one paper
 //!
 //! * A pair is two CURRENT, non-compound claims (as in `orphans`) joined by an
-//!   in-force `contradicts` or `refutes` edge, in either direction and either
+//!   in-force, committed `contradicts` or `refutes` edge, in either direction and either
 //!   case. Several such edges between two claims are one pair;
 //!   `relationships` names each kind once, lower-cased.
-//! * Both claims are asserted by one paper: an in-force `asserts` edge from a
-//!   `papers` row to each. A document can have one row per scope, so the rows
+//! * Both claims are asserted by one paper: an in-force, committed `asserts` edge
+//!   from a `papers` row to each. A document can have one row per scope, so the rows
 //!   are matched on the document key (`papers.doi`), not on the row's id.
 //! * Two claims that exclude each other cannot both be true, so their
 //!   probabilities may not add up to more than 1. The pair is listed when
 //!   `betp_a + betp_b - 1`, its `excess`, is above
-//!   [`CONTRADICTION_MIN_EXCESS`]. A paper that states a view and refutes it
-//!   leaves one of the two disbelieved, and is not listed.
+//!   [`CONTRADICTION_MIN_EXCESS`] and each BetP is at least
+//!   [`CONTRADICTION_MIN_BETP`]. A paper that states a view and refutes it
+//!   leaves one of the two disbelieved, and is not listed, however strongly the
+//!   other is believed.
 //! * The screen reads RECORDED contradictions. It does not compare texts, so
 //!   two claims that contradict each other with no edge between them are not
 //!   found, and an empty report does not say the paper is consistent.
@@ -127,6 +129,9 @@ pub const CONTRADICTION_RELATIONSHIPS: [&str; 2] = ["contradicts", "refutes"];
 /// than 1 by strictly more than this, so rounding is not a contradiction. A
 /// default, not calibrated.
 pub const CONTRADICTION_MIN_EXCESS: f64 = 0.01;
+/// Check 2 lists a pair only when each side's BetP is at least this: more
+/// likely true than not, or even.
+pub const CONTRADICTION_MIN_BETP: f64 = 0.5;
 /// At most this many characters of a claim's content are reported.
 pub const CONTENT_CHARS: usize = 200;
 
@@ -218,6 +223,7 @@ pub struct ContradictionReport {
     pub run_date: String,
     pub viewer: Uuid,
     pub min_excess_exclusive: f64,
+    pub min_betp: f64,
     pub count: usize,
     pub pairs: Vec<Contradiction>,
 }
@@ -571,11 +577,13 @@ pub async fn contradictions(
               WHERE e.source_type = 'claim' AND e.target_type = 'claim' \
                 AND e.source_id <> e.target_id \
                 AND lower(e.relationship) = ANY($1::text[]) \
+                AND e.candidate_state = 'committed' \
                 AND (e.valid_to IS NULL OR e.valid_to > now()) \
                 AND s.is_current AND t.is_current \
                 AND s.pignistic_prob <> 'NaN'::float8 \
                 AND t.pignistic_prob <> 'NaN'::float8 \
                 AND s.pignistic_prob + t.pignistic_prob - 1 > $2 \
+                AND LEAST(s.pignistic_prob, t.pignistic_prob) >= $4 \
                 {edge_pred} {source_pred} {target_pred} \
               GROUP BY 1, 2 \
          ), asserted AS MATERIALIZED ( \
@@ -584,6 +592,7 @@ pub async fn contradictions(
                JOIN papers p ON p.id = e.source_id \
               WHERE e.source_type = 'paper' AND e.target_type = 'claim' \
                 AND lower(e.relationship) = 'asserts' \
+                AND e.candidate_state = 'committed' \
                 AND (e.valid_to IS NULL OR e.valid_to > now()) \
                 AND e.target_id IN (SELECT a FROM pairs UNION SELECT b FROM pairs) \
                 {edge_pred} {paper_pred} \
@@ -615,6 +624,7 @@ pub async fn contradictions(
         .bind(&CONTRADICTION_RELATIONSHIPS[..])
         .bind(CONTRADICTION_MIN_EXCESS)
         .bind(&groups)
+        .bind(CONTRADICTION_MIN_BETP)
         .fetch_all(&mut *tx)
         .await?;
     let listed: BTreeSet<Uuid> = found.iter().flat_map(|(a, b, ..)| [*a, *b]).collect();
@@ -670,6 +680,7 @@ pub async fn contradictions(
         run_date: run_date.format("%Y-%m-%d").to_string(),
         viewer: viewer_agent,
         min_excess_exclusive: CONTRADICTION_MIN_EXCESS,
+        min_betp: CONTRADICTION_MIN_BETP,
         count: pairs.len(),
         pairs,
     })
