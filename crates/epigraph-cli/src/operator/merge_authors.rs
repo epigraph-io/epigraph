@@ -21,6 +21,10 @@
 //! Both modes call the definer, so a dry run meets every refusal it would
 //! (AGM02, AGM06..AGM10). The dry run then ROLLS BACK: it writes nothing, not
 //! even the audit row.
+//!
+//! Nobody verified a recorded ORCID: it is what the writer of a document gave.
+//! So both modes first print, for each record, the documents that give one,
+//! who wrote the credit and whether it was retracted, for a person to look at.
 
 use anyhow::bail;
 use sqlx::{Connection, PgConnection};
@@ -98,6 +102,47 @@ async fn describe(
         name.unwrap_or_default(),
         scope.map_or_else(|| "public".to_string(), |g| format!("group {g}"))
     )?;
+    evidence(conn, id, out).await
+}
+
+/// Most credits listed for one record.
+const EVIDENCE_LIMIT: usize = 20;
+
+/// The credits of `id` that record an ORCID, the public ones first: only those
+/// let a public record be merged away (AGM07).
+async fn evidence(conn: &mut PgConnection, id: Uuid, out: &mut impl Write) -> anyhow::Result<()> {
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(String, String, bool, Option<String>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT e.properties -> 'ingest_written' ->> 'author_orcid', COALESCE(p.doi, p.title), \
+                e.visibility::text = 'public', e.properties -> 'ingest_written' ->> 'by', \
+                w.display_name, COALESCE(e.valid_to <= now(), false) \
+           FROM public.edges e JOIN public.papers p ON p.id = e.target_id \
+           LEFT JOIN public.agents w \
+             ON w.id::text = e.properties -> 'ingest_written' ->> 'by' \
+          WHERE e.source_type = 'agent' AND e.source_id = $1 AND e.target_type = 'paper' \
+            AND e.relationship = 'authored' \
+            AND e.properties -> 'ingest_written' ->> 'author_orcid' IS NOT NULL \
+          ORDER BY 3 DESC, 6, 2, e.id",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.is_empty() {
+        writeln!(out, "  no document records an ORCID for it")?;
+    }
+    for (orcid, document, public, by, writer, retracted) in rows.iter().take(EVIDENCE_LIMIT) {
+        writeln!(
+            out,
+            "  ORCID {orcid:?} from {} document {document:?}, written by {} {:?}{}",
+            if *public { "public" } else { "private" },
+            by.as_deref().unwrap_or("(not recorded)"),
+            writer.as_deref().unwrap_or_default(),
+            if *retracted { " (RETRACTED)" } else { "" }
+        )?;
+    }
+    if rows.len() > EVIDENCE_LIMIT {
+        writeln!(out, "  and {} more", rows.len() - EVIDENCE_LIMIT)?;
+    }
     Ok(())
 }
 

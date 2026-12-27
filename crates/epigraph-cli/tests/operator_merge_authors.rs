@@ -217,8 +217,10 @@ async fn the_reasons_are_the_definers(pool: PgPool) {
 }
 
 /// The verb joins two PUBLIC records of one ORCID (517): the dry run writes
-/// nothing, `--apply` merges, and without the ORCID on both it is refused.
-/// Mutation: 503's AGM07.
+/// nothing, `--apply` merges, and without the ORCID on both it is refused. The
+/// dry run shows which document gives each ORCID, who wrote it, and that a
+/// credit was retracted. Mutation: 503's AGM07; the evidence not printed, or a
+/// retracted credit not marked.
 #[sqlx::test(migrations = "../../migrations")]
 async fn merge_authors_joins_two_public_records_of_one_orcid(pool: PgPool) {
     let canon = author(&pool, "Ada Invented", None).await;
@@ -271,8 +273,24 @@ async fn merge_authors_joins_two_public_records_of_one_orcid(pool: PgPool) {
 
     let (code, text) = go(args(&b, true));
     assert!(code != 0 && text.contains("AGM07"), "{text}");
+    assert!(text.contains("no document records an ORCID"), "{text}");
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE source_id = $1")
+        .bind(dup)
+        .execute(&pool)
+        .await
+        .expect("retract");
     let (code, text) = go(args(&d, false));
     assert!(code == 0 && text.contains("DRY RUN"), "{text}");
+    for (doc, retracted) in [("a", false), ("b", true)] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(&format!("\"10.5555/ma-public-{doc}\"")))
+            .unwrap_or_else(|| panic!("{doc}: {text}"));
+        for part in ["0000-0002-1825-0097", "public document", &by.to_string()] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert_eq!(line.contains("RETRACTED"), retracted, "{line}");
+    }
     assert_eq!(state(&pool, dup, canon).await, (0, 1, 1, 0), "{text}");
     let (code, text) = go(args(&d, true));
     assert!(code == 0 && text.contains("APPLIED"), "{text}");

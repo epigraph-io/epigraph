@@ -302,7 +302,7 @@ the authors, in one transaction. The authors considered are the source groups' n
 * **Two public nodes** can be merged by a person (`merge-authors`, migration 517) when a public
   document records the same ORCID on each; otherwise `AGM07`. An ORCID that only a private document
   records is not enough, since everybody sees the merge, nor is a value without an ORCID's form and
-  check digit. The merged row
+  check digit. The dry run lists the documents and writers that give each ORCID. The merged row
   stays public as it was, and the ingest finds the surviving node, because the authorships that
   record the ORCID are there. The merge and a public ingest of that author wait for each other
   (`IngestAuthorRepository::hold_identities_conn`), so no credit lands on the merged node. The undo
