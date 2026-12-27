@@ -197,7 +197,7 @@ enum Command {
 }
 
 // ---------------------------------------------------------------------------
-// Wire types. Mirrors of `epigraph_api::routes::privatization`'s, declared here
+// Wire types. Mirrors of those in `epigraph-api`'s `routes/privatization.rs`, declared here
 // rather than imported: `epigraph-cli` does not depend on `epigraph-api`, and
 // making it do so to share four structs would link the whole server into the
 // tool that holds the key.

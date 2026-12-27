@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [features]
 default = ["db"]
-db = ["dep:epigraph-db", "dep:sqlx", "dep:epigraph-ingest-executor", "dep:epigraph-mcp", "dep:epigraph-service", "dep:epigraph-passkey", "dep:epigraph-atlas", "dep:epigraph-atlas-contract"]
+db = ["dep:epigraph-db", "dep:sqlx", "dep:epigraph-ingest-executor", "dep:epigraph-service", "dep:epigraph-passkey", "dep:epigraph-atlas", "dep:epigraph-atlas-contract"]
 jina = ["epigraph-embeddings/jina"]
 genai = ["db", "dep:epigraph-service", "epigraph-service/llm"]  # LLM-dependent workflows; requires ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN)
 integration = []
@@ -65,7 +65,6 @@ epigraph-crypto = { workspace = true }
 epigraph-engine = { workspace = true }
 epigraph-embeddings = { workspace = true }
 epigraph-db = { workspace = true, optional = true }
-epigraph-mcp = { workspace = true, optional = true }
 # Shared operations (the workflow outcome warnings; the tool catalog, scope
 # table and listing rule the MCP tools route filters by, backlog 7299e380;
 # with `genai`, `epigraph_service::llm`, the LLM client factory, backlog
@@ -121,6 +120,9 @@ ed25519-dalek = { workspace = true }  # Ed25519 agent assertion verification
 url = { workspace = true }  # Safe redirect-URL construction (percent-encodes attacker-supplied OAuth `state`); resolves to locked 2.5.8, already in graph via reqwest
 
 [dev-dependencies]
+# Tests that build an MCP server beside the router (`docs/architecture/crate-layering.md`,
+# section 3). Dev-only: the server links no MCP crate (backlog 2c0d2ea9).
+epigraph-mcp = { workspace = true }
 # Atlas W10 route tests: check_level_body, check_not_found and the worst-case fixtures.
 epigraph-atlas-contract = { workspace = true, features = ["check"] }
 tokio-test = "0.4"  # Async test utilities
@@ -268,7 +270,7 @@ path = "tests/integration/skip_embed_host_telemetry.rs"
 name = "idempotency_2p5_tests"
 path = "tests/integration/idempotency_2p5_tests.rs"
 
-# Builds an MCP server beside the router; `epigraph-mcp` is a `db` dependency.
+# Builds an MCP server beside the router (`epigraph-mcp`, a dev-dependency).
 [[test]]
 name = "belief_modes_surfaces_agree"
 path = "tests/belief_modes_surfaces_agree.rs"

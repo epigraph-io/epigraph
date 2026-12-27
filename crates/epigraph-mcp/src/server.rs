@@ -615,8 +615,9 @@ impl EpiGraphMcpFull {
 
     /// Return a JSON array of all registered MCP tools (name, description, schema).
     ///
-    /// This is a static operation — no database access required. Used by the REST
-    /// discovery endpoint so agents can introspect available tools at runtime.
+    /// This is a static operation: no database access required. The REST
+    /// discovery endpoint serves a checked-in copy of this list
+    /// (`epigraph_service::catalog::mcp_tools`).
     #[must_use]
     pub fn all_tools_json() -> serde_json::Value {
         let tools = Self::static_tools();

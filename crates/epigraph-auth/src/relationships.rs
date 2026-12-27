@@ -3,8 +3,7 @@
 //! These live in `epigraph-auth` because it is the one crate both
 //! `epigraph-mcp` (which writes the edge) and `epigraph-api` (whose
 //! `POST /api/v1/edges` allow-list must accept it) link unconditionally. The
-//! API's allow-list compiles without its `db` feature, the only feature that
-//! links `epigraph-mcp`, so the API cannot read the name from the MCP crate.
+//! API does not link `epigraph-mcp`, so it cannot read the name from there.
 
 /// Relationship byte string for a closure-basis edge: resolution claim -> the
 /// claims that justified closing a backlog item. Written by MCP

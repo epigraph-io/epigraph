@@ -23,10 +23,10 @@ implementation and one authorization model) and 93e01896 (no
 transport-neutral service layer, with `epigraph-mcp` and `epigraph-cli`
 doubling as the shared business-logic crates).
 
-The tree does not follow the rule yet. The 93e01896 wave moves the shared
-operations one module at a time, and each module is re-exported from where it
-was, so no caller has to change in the same step. Until the wave ends, the
-existing edges are allowed and may only shrink (section 5).
+The 93e01896 wave moved the shared operations one module at a time, and each
+module is re-exported from where it was. No binary of one front end links
+another since its last step (backlog 2c0d2ea9); the edges that are left are
+dev-dependencies (section 3), and may only shrink (section 5).
 
 Which OAuth scope each operation requires on each transport is a separate
 question, decided under backlog 8d5c8d50. This rule settles where the code
@@ -55,18 +55,29 @@ f5b980b5). Only `epigraph-api` (the routes that serve the maps) and
 `epigraph-atlas` on its own contract; a kernel crate never does. The Atlas
 repositories (`epigraph-db/src/repos/atlas_*.rs`) are still in `epigraph-db`.
 
-Today's front-end edges; the wave removes the first, and the other two are the
-test-only exception of section 3:
+Today's front-end edges, all the test-only exception of section 3:
 
-- `epigraph-api` -> `epigraph-mcp` (optional, the `db` feature);
+- `epigraph-api` -> `epigraph-mcp` (dev-dependency only);
 - `epigraph-cli` -> `epigraph-mcp` (dev-dependency only);
 - `epigraph-cli` -> `epigraph-api` (dev-dependency only).
 
 Removed so far: `epigraph-api` -> `epigraph-cli` (the `genai` feature's LLM
 client factory, now `epigraph_service::llm` behind the service crate's `llm`
-feature; backlog 365f85a4), and the CLI's normal dependency on `epigraph-mcp`
+feature; backlog 365f85a4), the CLI's normal dependency on `epigraph-mcp`
 (`ingest-document` hosts the document walk over `epigraph_service::{Ctx, embed}`;
-backlog ac09c8d7).
+backlog ac09c8d7), and the API's (`GET /api/v1/mcp/tools` serves a checked-in
+copy of the MCP tool list, `epigraph_service::catalog::mcp_tools`; backlog
+2c0d2ea9).
+
+**The checked-in tool list.** `crates/epigraph-service/catalog/mcp_tools.json`
+is what the MCP server's router lists. A change to a tool's name, description
+or parameters must write it again, and so must a merge that conflicts in it:
+
+```
+EPIGRAPH_UPDATE_GOLDEN=1 cargo test -p epigraph-mcp --test checked_in_tool_list
+```
+
+Without the variable, the same test fails when the file and the router differ.
 
 ## 3. Composition targets
 
@@ -84,11 +95,7 @@ The one test-only exception is composition in tests. A front end's
 `tests/` may build another front end beside its own (the API's tests start an
 MCP server beside the router, and the CLI's tests drive the real API
 handlers and MCP tools), and the ratchet does not count files under `tests/`.
-Only the CLI's edges are dev-dependencies today: the API's tests reach
-`epigraph-mcp` through the API's optional normal dependency (the `db` feature), the same
-edge section 2 lists. When the wave removes that edge, those tests need an
-`epigraph-mcp` dev-dependency in its place; this exception permits that, and
-the step that makes the swap lists the dev edge in the ratchet's allowed edges.
+Each of these edges is a dev-dependency, listed in the ratchet's allowed edges.
 
 ## 4. Where new shared logic goes
 
@@ -141,9 +148,9 @@ fails when:
    in any dependency table, dev-dependencies included.
 
 A count below its ceiling prints "lower the ceiling", so the step that removes
-a reference lowers the number in the same change. The last step of the wave
-takes the allowed edges and the ceilings to zero, except the test-only
-exception in section 3.
+a reference lowers the number in the same change. The allowed edges and the
+ceilings that are left are the test-only exception in section 3 (a unit test
+inside a CLI binary counts, because the scan reads all of `src/`).
 
 A pull request that adds shared logic says so in the PR template's checklist
 (`.github/pull_request_template.md`).

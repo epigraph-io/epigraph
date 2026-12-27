@@ -316,7 +316,7 @@ fn claim_act_refusal(
 }
 
 /// Row security's refusal of a supersession, in the words the HTTP route
-/// answers it with (`epigraph_api::errors::write_refused("claim")`).
+/// answers it with (`write_refused("claim")` in `epigraph-api`'s `errors.rs`).
 pub const SUPERSEDE_GROUP_WRITE_REFUSED: &str =
     "no write authority over the group that owns this claim; nothing was written";
 
