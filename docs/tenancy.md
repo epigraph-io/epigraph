@@ -2701,8 +2701,10 @@ These two routes are the only ones that store a share a caller wrapped, so they
 are the only ones that take an epoch. The team-group verbs, invitations, operator
 links and personal groups write an empty share, and so does a community for a new
 member. A community that takes a former member back restores that member's earlier
-row with the share and the epoch it had, which is empty unless that row was
-written by one of the two routes; the next rotation replaces it.
+row if it is at epoch 0, with the share it had, which is empty unless the row was
+written by one of the two routes. A former member whose row a rotation had moved
+to a later epoch gets a new row with an empty share. Either way the row is at
+epoch 0, and the next rotation stores a current share in it.
 
 ### Two changes of one roster at a time
 

@@ -365,9 +365,10 @@ impl GroupKeyEpochRepository {
     /// read, and its member is on the roster here, or waits for this rotation
     /// and is then refused for its epoch. The row lock does not stop an INSERT
     /// by a path that takes no such lock; those paths write a new row with an
-    /// empty share. A community that takes a former member back restores the
-    /// earlier row with the share it had, at its old epoch; that member is on
-    /// the roster like any other, so a rotation replaces the share.
+    /// empty share. The exception is a community that takes a former member
+    /// back: it restores an earlier row at epoch 0 with the share it had (one
+    /// at a later epoch is left, and a new row written). That member is on the
+    /// roster like any other, so a rotation stores a current share.
     ///
     /// The group creator's row is included, and that is deliberate:
     /// `GroupRepository::create_with_admin` writes their `wrapped_key_share`
