@@ -1,6 +1,7 @@
-//! Re-key a belief-propagation factor from an edge no longer in force to an
-//! in-force edge of the same `(type, pair)` slot (backlog fc6578c3): shared by
-//! `factor-audit --class D2` and `retract-reciprocal-edges`.
+//! Re-key a belief-propagation factor from an edge no longer in force, or one
+//! whose relationship mints no factor any more, to an in-force edge of the
+//! same `(type, pair)` slot (backlog fc6578c3): shared by `factor-audit --class
+//! D2` and `retract-reciprocal-edges`.
 //!
 //! A `(factor_type, sorted pair, frame)` slot holds ONE factor, keyed
 //! (`properties.source_edge_id`) on the edge written first. When that edge is

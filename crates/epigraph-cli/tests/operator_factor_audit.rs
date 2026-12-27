@@ -5,7 +5,7 @@
 //! # The fixture
 //!
 //! Eight public claims and claim-to-claim edges of several relationships
-//! (`supports`, `contradicts`, `corroborates`, `refines`, `enables`, and a
+//! (`supports`, `contradicts`, `corroborates`, `specializes`, `enables`, and a
 //! cross-source matcher `corroborates` carrying its own score). Every edge's
 //! factor is minted by the real edge INSERT trigger; nothing in a correct row
 //! is hand-written. Then one row per class is FORGED the way a pre-217
@@ -1783,59 +1783,69 @@ async fn factor_audit_refuses_one_stranded_edge_in_place_of_another(pool: PgPool
     drop_login(&pool, &role).await;
 }
 
-/// Migration 518: a `refines` or `derived_from` edge mints no factor, and the
-/// ones minted before it are class C2. A dry run lists them and writes
-/// nothing; the apply deletes them and mints none back; the edge that lost its
-/// slot to one is named (`FREED-SLOT-EDGES`); the reversal restores each row.
-/// A `DERIVED_FROM` factor is a different relationship's and stays `OK`, and a
-/// retracted `refines` edge's factor is still re-keyed to the pair's live edge
-/// (D2), not deleted.
+/// The factor of `edge` (of relationship `rel`) as the mint wrote it before
+/// migration 518.
+async fn old_mint(pool: &PgPool, edge: Uuid, rel: &str, fwd: f64, rev: f64) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO factors (factor_type, variable_ids, potential, description, properties) \
+         SELECT 'directional_support', \
+                ARRAY[LEAST(e.source_id, e.target_id), GREATEST(e.source_id, e.target_id)], \
+                jsonb_build_object('forward_strength', $3::float8, 'reverse_strength', \
+                                   $4::float8, 'source_var', e.source_id::text), \
+                format('Auto-generated from %s edge %s', $2::text, e.id), \
+                jsonb_build_object('source_edge_id', e.id, 'relationship', $2::text, \
+                                   'edge_source_id', e.source_id, 'edge_target_id', e.target_id) \
+           FROM edges e WHERE e.id = $1 RETURNING id",
+    )
+    .bind(edge)
+    .bind(rel)
+    .bind(fwd)
+    .bind(rev)
+    .fetch_one(pool)
+    .await
+    .expect("a factor minted before 518")
+}
+
+/// `n` public claims of one author.
+async fn public_claims(pool: &PgPool, n: usize) -> Vec<Uuid> {
+    let (author, _) = fixture::seed_agent_with_group(pool, "author").await;
+    let mut k = Vec::new();
+    for i in 0..n {
+        k.push(fixture::seed_public_claim(pool, author, &format!("neutral claim {i}")).await);
+    }
+    k
+}
+
+/// Migration 518: a `refines` or `derived_from` edge mints no factor, and one
+/// minted before it, with no belief-carrying edge beside its own, is class C2.
+/// A dry run writes nothing; the apply deletes them and mints none back; the
+/// reversal restores each row. A `DERIVED_FROM` factor is a different
+/// relationship's and stays `OK`.
+///
+/// A neutral edge can hold no factor, so no count may name one as lacking its
+/// own: not `UNCOUPLED-EDGES`, nor `FREED-SLOT-EDGES` for one beside a deleted
+/// row. Nor is a factor ever re-keyed to one: a retracted `supports` edge's
+/// factor with only a `refines` edge beside it is D.
 #[sqlx::test(migrations = "../../migrations")]
 async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool) {
     let (role, dsn) = maintenance_login(&pool).await;
     let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
-    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
-    let mut k = Vec::new();
-    for i in 0..10 {
-        k.push(fixture::seed_public_claim(&pool, author, &format!("neutral claim {i}")).await);
-    }
-    // A factor as the mint wrote it before 518.
-    let old_mint = |e: Uuid, rel: &'static str, fwd: f64, rev: f64| {
-        let pool = pool.clone();
-        async move {
-            sqlx::query_scalar::<_, Uuid>(
-                "INSERT INTO factors (factor_type, variable_ids, potential, description, properties) \
-                 SELECT 'directional_support', \
-                        ARRAY[LEAST(e.source_id, e.target_id), GREATEST(e.source_id, e.target_id)], \
-                        jsonb_build_object('forward_strength', $3::float8, 'reverse_strength', \
-                                           $4::float8, 'source_var', e.source_id::text), \
-                        format('Auto-generated from %s edge %s', $2::text, e.id), \
-                        jsonb_build_object('source_edge_id', e.id, 'relationship', $2::text, \
-                                           'edge_source_id', e.source_id, 'edge_target_id', e.target_id) \
-                   FROM edges e WHERE e.id = $1 RETURNING id",
-            )
-            .bind(e)
-            .bind(rel)
-            .bind(fwd)
-            .bind(rev)
-            .fetch_one(&pool)
-            .await
-            .expect("a factor minted before 518")
-        }
-    };
+    let k = public_claims(&pool, 12).await;
     let e_ref = edge(&pool, k[0], k[1], "refines", "{}").await;
-    let f_ref = old_mint(e_ref, "refines", 0.6, 0.2).await;
-    // Loses its slot to the `refines` factor, as it did before 518.
-    let parallel = edge(&pool, k[0], k[1], "supports", "{}").await;
+    let f_ref = old_mint(&pool, e_ref, "refines", 0.6, 0.2).await;
+    // Beside it, a second neutral edge, which had lost the slot to it.
+    edge(&pool, k[0], k[1], "derived_from", "{}").await;
     let e_der = edge(&pool, k[2], k[3], "derived_from", "{}").await;
-    let f_der = old_mint(e_der, "derived_from", 0.5, 0.15).await;
+    let f_der = old_mint(&pool, e_der, "derived_from", 0.5, 0.15).await;
     let e_upper = edge(&pool, k[4], k[5], "DERIVED_FROM", "{}").await;
     let (f_upper, _) = factor_of(&pool, e_upper).await;
     let e_sup = edge(&pool, k[6], k[7], "supports", "{}").await;
     let (f_sup, _) = factor_of(&pool, e_sup).await;
-    let e_gone = edge(&pool, k[8], k[9], "refines", "{}").await;
-    let f_gone = old_mint(e_gone, "refines", 0.6, 0.2).await;
-    let e_live = edge(&pool, k[8], k[9], "supports", "{}").await;
+    // A neutral edge written since 518: alone on its pair, with no factor.
+    edge(&pool, k[8], k[9], "refines", "{}").await;
+    let e_gone = edge(&pool, k[10], k[11], "supports", "{}").await;
+    let (f_gone, _) = factor_of(&pool, e_gone).await;
+    edge(&pool, k[10], k[11], "refines", "{}").await;
     retract(&pool, e_gone).await;
     let before = factors(&pool).await;
 
@@ -1845,22 +1855,37 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
     assert!(
         r.code == 0
             && r.stdout.contains("SELECTED-FACTORS\t2\n")
-            && r.stdout.contains("FREED-SLOT-EDGES\t1\t"),
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
+            && r.stdout.contains("UNCOUPLED-EDGES\t0\t"),
         "{}",
         r.show()
     );
     assert_eq!(factors(&pool).await, before, "a dry run writes nothing");
-    assert_eq!(
-        manifest_line(&dry, f_ref)["freed_slot_edge_ids"],
-        serde_json::json!([parallel.to_string()]),
-        "the review names the edge the delete leaves without a factor"
-    );
+    manifest_line(&dry, f_ref);
     manifest_line(&dry, f_der);
+
+    let d2 = dir.join("d2.jsonl");
+    let r = audit(&dsn, operator, "D2", &d2, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t0\n"),
+        "no factor is re-keyed to a neutral edge: {}",
+        r.show()
+    );
+    let d = dir.join("d.jsonl");
+    let r = audit(&dsn, operator, "D", &d, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t1\n"),
+        "{}",
+        r.show()
+    );
+    manifest_line(&d, f_gone);
 
     let applied = dir.join("c2-apply.jsonl");
     let r = audit(&dsn, operator, "C2", &applied, Some(&dry));
     assert!(
-        r.code == 0 && r.stdout.contains("deleted: 2"),
+        r.code == 0
+            && r.stdout.contains("deleted: 2")
+            && r.stdout.contains("UNCOUPLED-EDGES-AFTER\t0\t(0 before)"),
         "{}",
         r.show()
     );
@@ -1876,15 +1901,108 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
     let rev = reverse(&dsn, operator, &applied, true);
     assert_eq!(rev.code, 0, "{}", rev.show());
     assert_eq!(factors(&pool).await, before, "the reversal is exact");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
 
-    let d2 = dir.join("d2.jsonl");
-    let r = audit(&dsn, operator, "D2", &d2, None);
+/// A neutral edge's factor minted before 518 can hold the slot of a parallel
+/// `supports` edge, whose only coupling it then is. It is D2, whatever its own
+/// class would be (C2, C3, or D once retracted): the apply keeps the row and
+/// gives it the `supports` edge's key and potential, so no edge is left
+/// without a factor; C2 does not select it; the reversal is exact.
+///
+/// A factor keyed to a `decomposes_to` edge is not one of these: it stays C2.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let k = public_claims(&pool, 10).await;
+    // (old factor, the `supports` edge that lost its slot to it, its source)
+    let mut held = Vec::new();
+    for (i, (rel, fwd, rev)) in [
+        ("refines", 0.6, 0.2),
+        ("derived_from", 0.5, 0.15),
+        ("refines", 0.99, 0.2), // not the mapping's potential
+        ("refines", 0.6, 0.2),  // retracted below
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (a, b) = (k[2 * i], k[2 * i + 1]);
+        let old = edge(&pool, a, b, rel, "{}").await;
+        let f = old_mint(&pool, old, rel, fwd, rev).await;
+        held.push((f, edge(&pool, a, b, "supports", "{}").await, a));
+        if i == 3 {
+            retract(&pool, old).await;
+        }
+    }
+    let e_dec = edge(&pool, k[8], k[9], "decomposes_to", "{}").await;
+    let f_dec = old_mint(&pool, e_dec, "supports", 0.7, 0.15).await;
+    edge(&pool, k[8], k[9], "supports", "{}").await;
+    let before = factors(&pool).await;
+    assert_eq!(before.len(), 5, "PREMISE: no `supports` edge got a factor");
+
+    let dir = scratch_dir();
+    let c2 = dir.join("c2.jsonl");
+    let r = audit(&dsn, operator, "C2", &c2, None);
     assert!(
         r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t1\n"),
+        "C2 leaves the held slots to D2: {}",
+        r.show()
+    );
+    manifest_line(&c2, f_dec);
+
+    let dry = dir.join("d2.jsonl");
+    let r = audit(&dsn, operator, "D2", &dry, None);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("SELECTED-FACTORS\t4\n")
+            && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
+            && r.stdout.contains("REKEY\trefines -> supports\t3\t")
+            && r.stdout.contains("REKEY\tderived_from -> supports\t1\t"),
         "{}",
         r.show()
     );
-    assert_eq!(manifest_line(&d2, f_gone)["rekey_to"], e_live.to_string());
+    assert_eq!(factors(&pool).await, before, "a dry run writes nothing");
+    for (f, e_sup, _) in &held {
+        assert_eq!(manifest_line(&dry, *f)["rekey_to"], e_sup.to_string());
+    }
+
+    let applied = dir.join("d2-apply.jsonl");
+    let r = audit(&dsn, operator, "D2", &applied, Some(&dry));
+    assert!(
+        r.code == 0
+            && r.stdout.contains("deleted: 0")
+            && r.stdout.contains("re-keyed: 4")
+            && r.stdout.contains("UNCOUPLED-EDGES-AFTER\t0\t(0 before)"),
+        "{}",
+        r.show()
+    );
+    for (f, e_sup, source) in &held {
+        let (id, _) = factor_of(&pool, *e_sup).await;
+        assert_eq!(id, *f, "the row is kept, now the `supports` edge's");
+        let potential: serde_json::Value =
+            sqlx::query_scalar("SELECT potential FROM factors WHERE id = $1")
+                .bind(f)
+                .fetch_one(&pool)
+                .await
+                .expect("potential");
+        assert_eq!(
+            potential,
+            serde_json::json!({"forward_strength": 0.7, "reverse_strength": 0.15,
+                               "source_var": source.to_string()})
+        );
+    }
+    let r = audit(&dsn, operator, "C3,D,D2", &dir.join("after.jsonl"), None);
+    assert!(
+        r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t0\n"),
+        "{}",
+        r.show()
+    );
+
+    let rev = reverse(&dsn, operator, &applied, true);
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(factors(&pool).await, before, "the reversal is exact");
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
 }
