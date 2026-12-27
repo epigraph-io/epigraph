@@ -2786,6 +2786,7 @@ impl ClaimRepository {
                     AND e.target_type = 'claim'
                     AND e.source_type IN ('paper', 'evidence', 'analysis')
                     AND e.relationship IN ('asserts', 'SUPPORTS', 'supports', 'concludes', 'provides_evidence')
+                    AND (e.valid_to IS NULL OR e.valid_to > now())
                     /* {EDGE_VISIBILITY:e} */
                     AND (e.visibility = 'public'
                          OR (e.owner_group_id = $5
@@ -8307,7 +8308,8 @@ impl ClaimRepository {
     /// or analysis with data). Claims supported only by other claims
     /// (claim-to-claim propagation) are NOT considered grounded.
     ///
-    /// Grounded evidence means at least one of:
+    /// Grounded evidence means at least one of these edges, in force (a link
+    /// retired through `valid_to` no longer grounds):
     /// - `paper  --asserts-->          claim`
     /// - `evidence --SUPPORTS-->       claim` (either spelling, `SUPPORTS` or `supports`)
     /// - `analysis --concludes-->      claim`
@@ -8344,6 +8346,7 @@ impl ClaimRepository {
                   AND target_type = 'claim'
                   AND source_type IN ('paper', 'evidence', 'analysis')
                   AND relationship IN ('asserts', 'SUPPORTS', 'supports', 'concludes', 'provides_evidence')
+                  AND (valid_to IS NULL OR valid_to > now())
                   /* {EDGE_VISIBILITY:edges} */
                   AND NOT EXISTS (
                       SELECT 1 FROM evidence pe

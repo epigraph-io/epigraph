@@ -10,8 +10,9 @@ mod viewer_fixture;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AlternativeSetRepository, ClaimRepository, EdgeRepository, GqlColumn, GqlCondition,
-    GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphViewRepository, MatchCandidateRepo,
+    AlternativeSetRepository, ClaimRepository, EdgeRepository, ExperimentRepository, GqlColumn,
+    GqlCondition, GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphViewRepository,
+    HypothesisRepository, MatchCandidateRepo,
 };
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -573,5 +574,140 @@ async fn rag_edge_count_skips_a_retired_edge(pool: PgPool) {
             .find(|h| h.claim_id == star.centre)
             .expect("the centre is a hit");
         assert_eq!(hit.edge_count, 2, "outgoing={outgoing}");
+    }
+}
+
+/// `source --relationship--> target` between any two entity types.
+async fn typed_edge(
+    pool: &PgPool,
+    (source, source_type): (Uuid, &str),
+    (target, target_type): (Uuid, &str),
+    relationship: &str,
+    offset: Option<&str>,
+) -> Uuid {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(source)
+    .bind(source_type)
+    .bind(target)
+    .bind(target_type)
+    .bind(relationship)
+    .fetch_one(pool)
+    .await
+    .expect("seed typed edge");
+    set_valid_to(pool, id, offset).await;
+    id
+}
+
+/// A claim whose only grounding link is retired is not grounded, for the
+/// experiment loop's guard and for the hypothesis neighbourhood alike.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_link_does_not_ground_a_claim(pool: PgPool) {
+    let probe = format!("[{}]", vec!["0.2"; 1536].join(","));
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let exclude = seed_public_claim(&pool, agent, "the hypothesis").await;
+    let mut want = BTreeSet::new();
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let claim = seed_public_claim(&pool, agent, name).await;
+        viewer_fixture::set_claim_embedding(&pool, claim, &probe).await;
+        let evidence = viewer_fixture::seed_evidence(&pool, claim, "observation").await;
+        typed_edge(
+            &pool,
+            (evidence, "evidence"),
+            (claim, "claim"),
+            "supports",
+            offset,
+        )
+        .await;
+        let in_force = offset != RETIRED;
+        if in_force {
+            want.insert(claim);
+        }
+        assert_eq!(
+            ClaimRepository::has_grounded_evidence(&pool, &viewer, claim)
+                .await
+                .expect("has_grounded_evidence"),
+            in_force,
+            "{name}"
+        );
+    }
+    let near: BTreeSet<Uuid> =
+        ClaimRepository::grounded_neighborhood(&pool, &viewer, &probe, exclude, 0.5, 10, None)
+            .await
+            .expect("grounded_neighborhood")
+            .iter()
+            .map(|n| n.id)
+            .collect();
+    assert_eq!(near, want);
+}
+
+/// The two promotion inputs an analysis gives a hypothesis: a stated scope
+/// needs both its `concludes` and its `analyzes` edge in force, a completed
+/// experiment its `analyzes` edge. Each edge is retired on its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_analysis_link_does_not_count_towards_promotion(pool: PgPool) {
+    let agent = agent(&pool).await;
+    // An analysis is its author's group's, and so are its edges.
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    let hypothesis = seed_public_claim(&pool, agent, "the hypothesis").await;
+    let experiment: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, status) \
+         VALUES ($1, $2, 'complete') RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("seed experiment");
+    let result: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results \
+             (experiment_id, data_source, raw_measurements, measurement_count) \
+         VALUES ($1, 'instrument', '[]'::jsonb, 0) RETURNING id",
+    )
+    .bind(experiment)
+    .fetch_one(&pool)
+    .await
+    .expect("seed result");
+    let analysis: Uuid = sqlx::query_scalar(
+        "INSERT INTO analyses \
+             (analysis_type, method_description, inference_path, agent_id, properties) \
+         VALUES ('automated', 'fixture', 'fixture', $1, \
+                 '{\"scope_limitations\": [{\"type\": \"small_sample_size\"}]}') RETURNING id",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("seed analysis");
+    let from = (analysis, "analysis");
+    let concludes = typed_edge(&pool, from, (hypothesis, "claim"), "concludes", LIVE).await;
+    let to_result = (result, "experiment_result");
+    let analyzes = typed_edge(&pool, from, to_result, "analyzes", LIVE).await;
+
+    for (name, id, counts_experiments) in [
+        ("concludes", concludes, false),
+        ("analyzes", analyzes, true),
+    ] {
+        for offset in [LIVE, SCHEDULED, RETIRED] {
+            set_valid_to(&pool, id, offset).await;
+            let in_force = offset != RETIRED;
+            assert_eq!(
+                HypothesisRepository::has_explicit_scope(&pool, hypothesis)
+                    .await
+                    .expect("has_explicit_scope"),
+                in_force,
+                "scope, {name} with valid_to {offset:?}"
+            );
+            assert_eq!(
+                ExperimentRepository::count_completed_with_analysis(&pool, &viewer, hypothesis)
+                    .await
+                    .expect("count_completed_with_analysis"),
+                i64::from(in_force || !counts_experiments),
+                "completed, {name} with valid_to {offset:?}"
+            );
+        }
+        set_valid_to(&pool, id, LIVE).await;
     }
 }

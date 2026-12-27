@@ -217,7 +217,8 @@ impl ExperimentRepository {
         Ok(())
     }
 
-    /// Count completed experiments for a hypothesis that have analysis nodes.
+    /// Count completed experiments for a hypothesis that have analysis nodes,
+    /// through `analyzes` edges in force.
     #[instrument(skip(executor, viewer))]
     pub async fn count_completed_with_analysis<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
@@ -235,6 +236,7 @@ impl ExperimentRepository {
                          AND ed.relationship = 'analyzes'
             WHERE e.hypothesis_id = $1
               AND e.status = 'complete'
+              AND (ed.valid_to IS NULL OR ed.valid_to > now())
               /* {EDGE_VISIBILITY:ed} */
             "#,
             2,
