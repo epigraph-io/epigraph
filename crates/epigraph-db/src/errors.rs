@@ -609,6 +609,20 @@ impl DbError {
         matches!(self, Self::QueryFailed { source } if is_lock_conflict(source))
     }
 
+    /// `true` when the statement gave way to a concurrent transaction: a lock
+    /// conflict ([`Self::is_lock_conflict`]) or a serialization failure
+    /// (`40001`). The transaction is undone, and the same call can be sent
+    /// again.
+    #[must_use]
+    pub fn lost_to_concurrent_change(&self) -> bool {
+        self.is_lock_conflict()
+            || self
+                .unclassified_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref()
+                == Some("40001")
+    }
+
     /// `true` for migration 105's two refusals of a personal-group provisioning
     /// call ([`Self::MembershipRevoked`], [`Self::PersonalGroupNotOwned`]): a
     /// denial the caller cannot fix, never a server fault. Every surface that
