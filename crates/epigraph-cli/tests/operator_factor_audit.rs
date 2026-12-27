@@ -1825,12 +1825,13 @@ async fn public_claims(pool: &PgPool, n: usize) -> Vec<Uuid> {
 /// A neutral edge can hold no factor, so no count may name one as lacking its
 /// own: not `UNCOUPLED-EDGES`, nor `FREED-SLOT-EDGES` for one beside a deleted
 /// row. Nor is a factor ever re-keyed to one: a retracted `supports` edge's
-/// factor with only a `refines` edge beside it is D.
+/// factor with only a `refines` edge beside it is D, as is a retracted
+/// `refines` edge's own.
 #[sqlx::test(migrations = "../../migrations")]
 async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool) {
     let (role, dsn) = maintenance_login(&pool).await;
     let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
-    let k = public_claims(&pool, 12).await;
+    let k = public_claims(&pool, 14).await;
     let e_ref = edge(&pool, k[0], k[1], "refines", "{}").await;
     let f_ref = old_mint(&pool, e_ref, "refines", 0.6, 0.2).await;
     // Beside it, a second neutral edge, which had lost the slot to it.
@@ -1847,6 +1848,9 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
     let (f_gone, _) = factor_of(&pool, e_gone).await;
     edge(&pool, k[10], k[11], "refines", "{}").await;
     retract(&pool, e_gone).await;
+    let e_ref_gone = edge(&pool, k[12], k[13], "refines", "{}").await;
+    let f_ref_gone = old_mint(&pool, e_ref_gone, "refines", 0.6, 0.2).await;
+    retract(&pool, e_ref_gone).await;
     let before = factors(&pool).await;
 
     let dir = scratch_dir();
@@ -1874,11 +1878,12 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
     let d = dir.join("d.jsonl");
     let r = audit(&dsn, operator, "D", &d, None);
     assert!(
-        r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t1\n"),
+        r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t2\n"),
         "{}",
         r.show()
     );
     manifest_line(&d, f_gone);
+    manifest_line(&d, f_ref_gone);
 
     let applied = dir.join("c2-apply.jsonl");
     let r = audit(&dsn, operator, "C2", &applied, Some(&dry));
@@ -1894,7 +1899,7 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
         .await
         .expect("factors");
     left.sort();
-    let mut want = vec![f_upper, f_sup, f_gone];
+    let mut want = vec![f_upper, f_sup, f_gone, f_ref_gone];
     want.sort();
     assert_eq!(left, want, "both are deleted and none is minted back");
 
@@ -1911,55 +1916,57 @@ async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool
 /// gives it the `supports` edge's key and potential, so no edge is left
 /// without a factor; C2 does not select it; the reversal is exact.
 ///
-/// A factor keyed to a `decomposes_to` edge is not one of these: it stays C2.
+/// The same holds for a factor BP reads that is keyed to a `decomposes_to`
+/// edge, which mints none either, in force or retracted.
 #[sqlx::test(migrations = "../../migrations")]
 async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(pool: PgPool) {
     let (role, dsn) = maintenance_login(&pool).await;
     let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
-    let k = public_claims(&pool, 10).await;
+    let k = public_claims(&pool, 12).await;
     // (old factor, the `supports` edge that lost its slot to it, its source)
     let mut held = Vec::new();
-    for (i, (rel, fwd, rev)) in [
-        ("refines", 0.6, 0.2),
-        ("derived_from", 0.5, 0.15),
-        ("refines", 0.99, 0.2), // not the mapping's potential
-        ("refines", 0.6, 0.2),  // retracted below
+    // (the old edge, the relationship its factor states, the potential,
+    // whether the old edge is retracted)
+    for (i, (rel, stated, fwd, rev, gone)) in [
+        ("refines", "refines", 0.6, 0.2, false),
+        ("derived_from", "derived_from", 0.5, 0.15, false),
+        ("refines", "refines", 0.99, 0.2, false), // not the mapping's
+        ("refines", "refines", 0.6, 0.2, true),
+        ("decomposes_to", "supports", 0.7, 0.15, false),
+        ("decomposes_to", "supports", 0.7, 0.15, true),
     ]
     .into_iter()
     .enumerate()
     {
         let (a, b) = (k[2 * i], k[2 * i + 1]);
         let old = edge(&pool, a, b, rel, "{}").await;
-        let f = old_mint(&pool, old, rel, fwd, rev).await;
+        let f = old_mint(&pool, old, stated, fwd, rev).await;
         held.push((f, edge(&pool, a, b, "supports", "{}").await, a));
-        if i == 3 {
+        if gone {
             retract(&pool, old).await;
         }
     }
-    let e_dec = edge(&pool, k[8], k[9], "decomposes_to", "{}").await;
-    let f_dec = old_mint(&pool, e_dec, "supports", 0.7, 0.15).await;
-    edge(&pool, k[8], k[9], "supports", "{}").await;
     let before = factors(&pool).await;
-    assert_eq!(before.len(), 5, "PREMISE: no `supports` edge got a factor");
+    assert_eq!(before.len(), 6, "PREMISE: no `supports` edge got a factor");
 
     let dir = scratch_dir();
     let c2 = dir.join("c2.jsonl");
     let r = audit(&dsn, operator, "C2", &c2, None);
     assert!(
-        r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t1\n"),
+        r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t0\n"),
         "C2 leaves the held slots to D2: {}",
         r.show()
     );
-    manifest_line(&c2, f_dec);
 
     let dry = dir.join("d2.jsonl");
     let r = audit(&dsn, operator, "D2", &dry, None);
     assert!(
         r.code == 0
-            && r.stdout.contains("SELECTED-FACTORS\t4\n")
+            && r.stdout.contains("SELECTED-FACTORS\t6\n")
             && r.stdout.contains("FREED-SLOT-EDGES\t0\t")
             && r.stdout.contains("REKEY\trefines -> supports\t3\t")
-            && r.stdout.contains("REKEY\tderived_from -> supports\t1\t"),
+            && r.stdout.contains("REKEY\tderived_from -> supports\t1\t")
+            && r.stdout.contains("REKEY\tsupports -> supports\t2\t"),
         "{}",
         r.show()
     );
@@ -1973,7 +1980,7 @@ async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(p
     assert!(
         r.code == 0
             && r.stdout.contains("deleted: 0")
-            && r.stdout.contains("re-keyed: 4")
+            && r.stdout.contains("re-keyed: 6")
             && r.stdout.contains("UNCOUPLED-EDGES-AFTER\t0\t(0 before)"),
         "{}",
         r.show()
@@ -1993,7 +2000,7 @@ async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(p
                                "source_var": source.to_string()})
         );
     }
-    let r = audit(&dsn, operator, "C3,D,D2", &dir.join("after.jsonl"), None);
+    let r = audit(&dsn, operator, "C2,C3,D,D2", &dir.join("after.jsonl"), None);
     assert!(
         r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t0\n"),
         "{}",

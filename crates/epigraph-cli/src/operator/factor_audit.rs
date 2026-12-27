@@ -28,9 +28,9 @@
 //! | `A2_unparseable_source_edge` | has a `source_edge_id` that is not a uuid |
 //! | `B_dangling_edge` | names an edge that does not exist |
 //! | `C1_pair_mismatch` | is not exactly its edge's sorted claim pair (or the edge is not claim-to-claim) |
-//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads, or would be `OK` but names a `refines` or `derived_from` edge (which mints none since migration 518) and is not D2 |
+//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads, or would be `OK` but names a `refines` or `derived_from` edge (which mints none since migration 518); the last two only when not D2 |
 //! | `C3_potential_mismatch` | has a potential other than today's mapping (with the cross-source matcher's score override) |
-//! | `D2_edge_retracted_pair_live` | would be C3 or D, or C2 for its `refines` or `derived_from` edge; names such an edge or one no longer in force; and another in-force edge that mints a factor maps to the same type on the same pair |
+//! | `D2_edge_retracted_pair_live` | would be C3 or D, or C2 because its edge mints none (`decomposes_to`, `refines`, `derived_from`); names such an edge or one no longer in force; and another in-force edge that mints a factor maps to the same type on the same pair |
 //! | `D_edge_retracted` | names an edge that is no longer in force |
 //! | `OK` | matches its edge |
 //!
@@ -46,8 +46,8 @@
 //!   and BP does not read a legacy unkeyed `directional_support` row on a
 //!   decomposition pair, which the measurement put in A. X here is the
 //!   sweep's set exactly, so no factor BP reads is left to neither tool: the
-//!   first row is C2 (its regeneration mints nothing), the second X. The dry
-//!   run prints `MEASURED-AS <class> X_decomposes_to <n>` for the first and
+//!   first row is C2 (its regeneration mints nothing) or D2, the second X. The
+//!   dry run prints `MEASURED-AS <class> X_decomposes_to <n>` for the first and
 //!   `X-FROM <measurement class> <n>` for the second.
 //! * E is decided before A-D because a factor on a missing or retired claim
 //!   can be neither kept nor regenerated (the mint skips an edge with a
@@ -350,20 +350,19 @@ fn classify_sql(restrict: bool) -> String {
               {filter}
          ), j AS (
              SELECT f.*, e.id AS edge_id, e.relationship, e.source_type, e.target_type,
-                    COALESCE({neutral}, false) AS neutral,
                     {in_force} AS edge_in_force,
                     CASE WHEN e.source_id < e.target_id THEN ARRAY[e.source_id, e.target_id]
                          ELSE ARRAY[e.target_id, e.source_id] END AS edge_pair,
                     m.ft AS map_ft,
                     {potential} AS map_pot,
-                    CASE WHEN (NOT {in_force} OR {neutral}) AND m.ft = f.factor_type
+                    CASE WHEN (NOT {in_force} OR NOT {mints}) AND m.ft = f.factor_type
                               AND cardinality(f.variable_ids) = 2
                          THEN {target} END AS live_edge
                FROM f
                LEFT JOIN edges e ON e.id = f.seid
                LEFT JOIN LATERAL {mapping} m ON e.id IS NOT NULL
          ), k AS (
-             SELECT j.id, j.seid, j.description, j.frame_id, j.hidden, j.live_edge, j.neutral,
+             SELECT j.id, j.seid, j.description, j.frame_id, j.hidden, j.live_edge,
                     CASE WHEN NOT j.has_key THEN 'A_null_source_edge'
                          WHEN j.seid IS NULL THEN 'A2_unparseable_source_edge'
                          WHEN j.edge_id IS NULL THEN 'B_dangling_edge'
@@ -374,7 +373,7 @@ fn classify_sql(restrict: bool) -> String {
                            OR lower(j.relationship) = 'decomposes_to' THEN 'C2_type_mismatch'
                          WHEN j.potential <> j.map_pot THEN 'C3_potential_mismatch'
                          WHEN NOT j.edge_in_force THEN 'D_edge_retracted'
-                         WHEN j.neutral THEN 'C2_type_mismatch'
+                         WHEN NOT {mints_j} THEN 'C2_type_mismatch'
                          ELSE 'OK' END AS base_cls,
                     lower(COALESCE(j.properties->>'relationship', '')) = 'decomposes_to'
                       OR lower(COALESCE(j.relationship, '')) = 'decomposes_to' AS kit_x,
@@ -387,8 +386,8 @@ fn classify_sql(restrict: bool) -> String {
                     CASE WHEN k.kit_x THEN 'X_decomposes_to' ELSE k.base_cls END AS kit_cls,
                     CASE WHEN k.hidden THEN 'X_decomposes_to'
                          WHEN k.gone THEN 'E_retired_or_missing_claim'
-                         WHEN (k.base_cls IN ('C3_potential_mismatch', 'D_edge_retracted')
-                               OR (k.neutral AND k.base_cls = 'C2_type_mismatch'))
+                         WHEN k.base_cls IN ('C2_type_mismatch', 'C3_potential_mismatch',
+                                             'D_edge_retracted')
                           AND k.live_edge IS NOT NULL THEN 'D2_edge_retracted_pair_live'
                          ELSE k.base_cls END AS cls
                FROM k
@@ -409,12 +408,8 @@ fn classify_sql(restrict: bool) -> String {
         potential = factor_rekey::EDGE_POTENTIAL_SQL,
         mapping = factor_rekey::EDGE_MAPPING_SQL,
         target = factor_rekey::target_edge_sql(),
-        // A `decomposes_to` edge mints none either, but its factors are C2 or X
-        // whatever else is on the pair.
-        neutral = format!(
-            "(lower(e.relationship) <> 'decomposes_to' AND NOT {})",
-            mints_factor_sql("e")
-        ),
+        mints = mints_factor_sql("e"),
+        mints_j = mints_factor_sql("j"),
     )
 }
 
@@ -429,8 +424,8 @@ pub struct Classified {
     /// key or the edge's relationship is `decomposes_to`), then the same A-D
     /// arms, and no E. It differs from `class` for E rows, for a factor
     /// keyed to a `decomposes_to` edge whose own key names another
-    /// relationship (measurement X, here C2), and for a legacy unkeyed row on
-    /// a decomposition pair (measurement A, here X). A factor of a `refines`
+    /// relationship (measurement X, here C2 or D2), and for a legacy unkeyed
+    /// row on a decomposition pair (measurement A, here X). A factor of a `refines`
     /// or `derived_from` edge is C2 here, though the measurement, older than
     /// migration 518, counted it `OK`.
     pub kit_class: String,

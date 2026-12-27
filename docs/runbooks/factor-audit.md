@@ -53,7 +53,8 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
    After migration 518, D2 also takes the factor of a `refines` or
    `derived_from` edge that holds the slot of a parallel edge which does carry
    belief (`REKEY refines -> supports`): the re-key gives that edge its
-   factor, with its own potential.
+   factor, with its own potential. A factor keyed to a `decomposes_to` edge
+   that belief propagation reads is treated the same way.
 6. After EACH apply, repeat step 4 into a new file. The applied class must be
    0 or, after `--class A --unframed-only`, equal to that run's `FRAMED-KEPT`.
    No edge may be in its `uncoupled_edge_ids` that is in neither the
