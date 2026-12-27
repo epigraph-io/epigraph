@@ -2333,13 +2333,6 @@ works. No link tool or route calls either function; retiring such a link any
 other way stays its owner's act, and `link_alternative` or `link_epistemic` out of
 another group's public claim stay `LNK01`.
 
-Known limit: both functions ask for authority over the generation the edit
-names, by that generation's owner group, not over the groups that own earlier
-generations. Where an admin has made a generation that another group owns, that
-group's writers edit it, links out of the steps it reuses included. Such a link
-belongs to the group that owns the step, which can retire it, and
-`security_events` records each one.
-
 **An edge with a workflow end: its source end's group (413).**
 
 **An edge with an `evidence` end, or a `synthesis` source: its writer's group
