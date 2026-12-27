@@ -10,8 +10,8 @@
 -- The predicate is written exactly as the query writes it (partial-index
 -- implication is proved syntactically).
 --
--- `claims` gets no index here: a `-- no-transaction` file holds exactly one
--- statement (see 312), so the claims arm's twin needs its own file.
+-- The claims arm's twin is migration 511's index on `claims`, in a file of its
+-- own because a `-- no-transaction` file holds exactly one statement (see 312).
 --
 -- INVALID-INDEX TRAP: a cancelled or failed CONCURRENTLY build leaves an
 -- INVALID index of this name, and IF NOT EXISTS then skips it on a re-run.
