@@ -7591,17 +7591,18 @@ impl ClaimRepository {
     /// `WorkflowRepository::lock_for_plan_edit`, and an outcome report locks its
     /// companion's before the reported workflow's rows.
     ///
-    /// Three writers take their pair after another lock:
+    /// Two writers take their pair after another lock:
     ///
     /// - `create_challenge` (`PolicyRepository::insert_challenge`), after
     ///   `'epigraph.policy_challenge'`, which no other writer takes.
     /// - An external import (`import_claim_conn`), after its identity's advisory
     ///   lock. It has no production caller yet; one that imports several
     ///   identities in a transaction must take all their pairs first.
-    /// - The resolution of a challenge, after the rows
-    ///   `epigraph_resolution_begin` locks. Its text is its own, so it can wait
-    ///   only on the agent's lock: a bulk writer of the same agent that holds
-    ///   it and updates one of those rows can still deadlock with it.
+    ///
+    /// The resolution of a challenge or a conflict learns where its claim goes
+    /// from rows it must lock first. It takes its agent's lock before them
+    /// ([`Self::lock_claim_author`]); the text it writes is its own, so its pair
+    /// is no wait.
     ///
     /// # Two levels: the pair, or the whole agent
     ///
@@ -7716,6 +7717,37 @@ impl ClaimRepository {
     /// request waits for a connection of the server's pool, so writers queued
     /// behind a large ingest do not make an unrelated request fail.
     pub const AGENT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// The lock of `agent` alone, in SHARE mode, as a writer of one of its
+    /// claims takes it before the pair ("Two levels" on
+    /// [`Self::lock_content_hash_agent`]). For a writer that must lock rows
+    /// before it knows its claim's text: called first, it leaves the text as
+    /// the only thing to wait for later, which is no wait when the text is the
+    /// writer's own.
+    ///
+    /// # Errors
+    /// As [`Self::lock_content_hash_agent`].
+    pub async fn lock_claim_author(
+        conn: &mut sqlx::PgConnection,
+        agent: Uuid,
+    ) -> Result<(), DbError> {
+        // One try first, or none under the agent's exclusive lock.
+        let held: bool = sqlx::query_scalar(
+            "SELECT CASE \
+                WHEN $1::text = ANY (string_to_array(current_setting($2, true), ',')) THEN true \
+                ELSE pg_try_advisory_xact_lock_shared( \
+                         hashtext('epigraph.claim_dedup_agent'), hashtext($1::text)) \
+             END",
+        )
+        .bind(agent)
+        .bind(CLAIM_DEDUP_AGENTS_HELD)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !held {
+            Self::share_agents_or_give_up(&mut *conn, &[agent]).await?;
+        }
+        Ok(())
+    }
 
     /// The locks of `agents` in SHARE mode, in key order, each waited for at
     /// most [`Self::AGENT_LOCK_WAIT`], or the session's own `lock_timeout` if
@@ -8021,21 +8053,9 @@ impl ClaimRepository {
         if per_agent.is_empty() {
             // Texts only.
         } else if whole.is_empty() && wait == AgentWait::GiveUp {
-            // One try first: free, the usual case.
-            let held: bool = match by_pair.as_slice() {
-                [agent] => {
-                    sqlx::query_scalar(
-                        "SELECT pg_try_advisory_xact_lock_shared( \
-                                    hashtext('epigraph.claim_dedup_agent'), hashtext($1::text))",
-                    )
-                    .bind(agent)
-                    .fetch_one(&mut *conn)
-                    .await?
-                }
-                _ => false,
-            };
-            if !held {
-                Self::share_agents_or_give_up(&mut *conn, &by_pair).await?;
+            match by_pair.as_slice() {
+                [agent] => Self::lock_claim_author(&mut *conn, *agent).await?,
+                _ => Self::share_agents_or_give_up(&mut *conn, &by_pair).await?,
             }
         } else {
             sqlx::query(

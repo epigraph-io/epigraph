@@ -1575,6 +1575,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "lock_claim_author",
+        "NO ROW READ. The agent level of lock_content_hash_agent alone, a transaction-scoped \
+         advisory lock, for a writer that locks rows before it knows its text. It reads no table.",
+    ),
+    (
+        "claim.rs",
         "lock_claim_any_visibility",
         "NO ROW READ. lock_claim_create for a row whose visibility is not known yet: both \
          advisory locks. It reads no table.",
