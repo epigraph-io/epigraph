@@ -1,12 +1,12 @@
 //! Migration 530: an UPDATE of an edge checks the ends it changes, and both
-//! ends when it changes the edge's audience.
+//! ends when it changes the edge's audience or its declaration.
 //!
 //! * an edge with an end the session does not read, or an end that is gone, can
 //!   be ended and edited; under 001's body (`530-undo.sql`) it cannot;
 //! * no UPDATE gives an edge an end that does not exist or that the session does
 //!   not read, whichever part of the end changes;
 //! * an edge whose private end is gone never gets a wider audience; it can get a
-//!   co-owner;
+//!   co-owner, and it keeps what it declares;
 //! * an INSERT, `ON CONFLICT DO UPDATE` included, checks both ends;
 //! * the check runs after every trigger that computes the audience;
 //! * `docs/runbooks/530-undo.sql`, and both files over another body.
@@ -377,12 +377,81 @@ async fn a_missing_end_does_not_stop_a_narrowing_by_a_co_owner(pool: PgPool) {
     );
 }
 
+/// What an edge declares (450) decides its later audiences, so an edge with a
+/// missing end keeps its declaration: without it, the move to a claim of
+/// another group would leave the declared group out.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_with_a_missing_end_keeps_its_declaration(pool: PgPool) {
+    let (agent, declared) = fixture::seed_agent_with_group(&pool, "edge-530-d").await;
+    let (author, theirs) = fixture::seed_agent_with_group(&pool, "edge-530-e").await;
+    let public = fixture::seed_public_claim(&pool, agent, "a public claim").await;
+    let group_claim = fixture::seed_group_claim(&pool, author, theirs, "their claim").await;
+    let gone = activity(&pool, agent).await;
+    let e: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            visibility, owner_group_id) \
+         VALUES ($1, 'claim', $2, 'activity', 'relates_to', 'group', $3) RETURNING id",
+    )
+    .bind(public)
+    .bind(gone)
+    .bind(declared)
+    .fetch_one(&pool)
+    .await
+    .expect("a declared edge");
+    let row = || async {
+        sqlx::query_as::<_, (String, Uuid, Option<Uuid>, Option<Uuid>, Option<Uuid>)>(
+            "SELECT visibility::text, owner_group_id, co_owner_group_id, \
+                    declared_owner_group_id, declared_co_owner_group_id FROM edges WHERE id = $1",
+        )
+        .bind(e)
+        .fetch_one(&pool)
+        .await
+        .expect("the edge")
+    };
+    let before = row().await;
+    assert_eq!(
+        before,
+        ("group".into(), declared, None, Some(declared), None),
+        "CALIBRATION"
+    );
+    remove(&pool, "activities", gone, e).await;
+
+    for set in [
+        "declared_owner_group_id = NULL".to_string(),
+        "declared_owner_group_id = NULL, declared_co_owner_group_id = NULL".to_string(),
+        format!("declared_co_owner_group_id = '{theirs}', co_owner_group_id = '{theirs}'"),
+    ] {
+        let ran = sqlx::query(&format!("UPDATE edges SET {set} WHERE id = $1"))
+            .bind(e)
+            .execute(&pool)
+            .await;
+        assert_eq!(code(&ran).as_deref(), REFUSED, "{set}");
+        assert_eq!(row().await, before, "{set}");
+    }
+
+    // The move that a lost declaration would have widened.
+    sqlx::query("UPDATE edges SET source_id = $2 WHERE id = $1")
+        .bind(e)
+        .bind(group_claim)
+        .execute(&pool)
+        .await
+        .expect("move the other end");
+    let (visibility, owner, co, ..) = row().await;
+    let mut owners = [Some(owner), co];
+    owners.sort_unstable();
+    let mut both = [Some(declared), Some(theirs)];
+    both.sort_unstable();
+    assert_eq!((visibility.as_str(), owners), ("group", both));
+}
+
 /// An INSERT still checks both ends, and so does an upsert that ends up
-/// updating a stored edge: its INSERT check runs before the conflict is found.
+/// updating a stored edge, for the row it proposes: that check runs before the
+/// conflict is found.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_insert_still_checks_both_ends(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "edge-530-insert").await;
     let claim = fixture::seed_group_claim(&pool, agent, group, "a claim").await;
+    let other = fixture::seed_group_claim(&pool, agent, group, "another claim").await;
     let task = hidden_task(&pool).await;
     let stored_edge = edge(&pool, (claim, "claim"), (task, "task")).await;
     let app = scoped(&pool).await;
@@ -411,6 +480,22 @@ async fn an_insert_still_checks_both_ends(pool: PgPool) {
         .await;
         assert_eq!(code(&ran).as_deref(), REFUSED, "{s:?} -> {t:?}");
     }
+
+    // The update half follows the rule for an UPDATE: a proposed row with good
+    // ends can end a stored edge whose own end the caller does not read.
+    let mut tx = app.begin_as(&viewer).await.expect("stamped tx");
+    let ended: bool = sqlx::query_scalar(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, 'claim', $3, 'claim', 'relates_to') \
+         ON CONFLICT (id) DO UPDATE SET valid_to = now() RETURNING valid_to IS NOT NULL",
+    )
+    .bind(stored_edge)
+    .bind(claim)
+    .bind(other)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("the update half");
+    assert!(ended);
 }
 
 /// The audience arm reads what the other triggers computed, so the check must
