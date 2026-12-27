@@ -2368,6 +2368,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `workflow_authority::require_workflow_authority` now takes the viewer (its own entry).
     // write: `record_ingest_embed_opt_out`, the row's `embed_opt_out` on the ingest's own
     // transaction (migration 382), returning the row's one flag.
+    // authority: `workflow_authority::plan_admin_act`, whether the token's own client
+    // record still grants `claims:admin` to the caller, which the plan definers check
+    // again on the write. It reads no content; untenanted: `oauth_clients`.
     (
         "workflow_ingest.rs",
         "execute_workflow_ingest_with_inserted",
@@ -2379,6 +2382,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "epigraph_ingest_executor::record_caller_authorship",
             "record_ingest_embed_opt_out",
             "workflow_authority::audit_admin_workflow_write",
+            "workflow_authority::plan_admin_act",
             "workflow_authority::record_caller_workflow_write",
         ],
     ),
