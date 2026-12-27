@@ -701,9 +701,7 @@ fn resolve_llm_client(
             std::path::Path::new(&path),
         )?));
     }
-    Ok(epigraph_cli::enrichment::llm_client::create_llm_client(
-        provider,
-    )?)
+    Ok(epigraph_cli::enrichment::rate_limit::create_patient_llm_client(provider)?)
 }
 
 /// `None` unless both service-client credential env values are present AND

@@ -3231,7 +3231,7 @@ async fn main() {
     let enricher: Box<dyn CommitEnricher> = match args.enricher {
         EnricherMode::Noop => Box::new(NoopEnricher),
         EnricherMode::Llm => {
-            let client = epigraph_cli::enrichment::llm_client::create_llm_client(
+            let client = epigraph_cli::enrichment::rate_limit::create_patient_llm_client(
                 &std::env::var("ENRICHMENT_LLM_PROVIDER").unwrap_or_else(|_| "epigraph".into()),
             )
             .unwrap_or_else(|e| {

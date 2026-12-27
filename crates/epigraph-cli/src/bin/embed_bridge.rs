@@ -24,7 +24,8 @@
 //! - `anthropic` (default) — direct API, requires `ANTHROPIC_API_KEY` or OAuth token
 //! - `mock` — returns empty results (for testing)
 
-use epigraph_cli::enrichment::llm_client::{create_llm_client, typed_answer, LlmProvider};
+use epigraph_cli::enrichment::llm_client::{typed_answer, LlmProvider};
+use epigraph_cli::enrichment::rate_limit::create_patient_llm_client;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -569,7 +570,7 @@ async fn main() {
     // Resolve LLM provider via the kernel registry (interfaces). Built-ins
     // are installed once from `register_builtin_llm_providers`; private
     // extensions register themselves earlier in `main`.
-    let llm: std::sync::Arc<dyn LlmProvider> = match create_llm_client(provider) {
+    let llm: std::sync::Arc<dyn LlmProvider> = match create_patient_llm_client(provider) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERROR: Failed to resolve LLM provider: {e}");
