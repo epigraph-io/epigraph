@@ -1065,6 +1065,98 @@ async fn a_teammates_generation_keeps_the_row_with_the_team(pool: PgPool) {
     assert_eq!(image(&pool).await, before);
 }
 
+/// What a link says about who drew it: a tool's edge is signed by the server,
+/// and one written where no signing key is configured by nobody. Either keeps
+/// the row with the team, whoever drew it; one signed by an agent that reads
+/// the home group does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_the_home_group_did_not_sign_keeps_the_row_with_the_team(pool: PgPool) {
+    let c = cast(&pool, "wfl").await;
+
+    // The sharer's own step, added through the tool.
+    let grown = ingest(&pool, &c.s, c.alice, c.home, "wfl-own-step", 0).await;
+    let done = share_workflow(&pool, &c.s, c.alice, grown, c.team, false)
+        .await
+        .expect("share");
+    add_step(&pool, &c.s, c.alice, "wfl-own-step", "a step of her own")
+        .await
+        .expect("add_step");
+    let before = image(&pool).await;
+    let err = take_back(
+        &pool,
+        &c.s,
+        c.alice,
+        strings(&done["undo"]["claim_ids"]),
+        strings(&done["undo"]["workflow_ids"]),
+    )
+    .await
+    .expect_err("a step was added");
+    assert!(err.message.contains("built on"), "{err:?}");
+    // The plan claims it is linked to refuse first; the row says the same.
+    let row = return_rows(&pool, &c.s, c.alice, grown).await;
+    assert_eq!(row, vec![(grown, "refused_built_on".to_string())]);
+    assert_eq!(image(&pool).await, before);
+
+    // The same link, by its signer.
+    let bystander = fixture::seed_human_operator(&pool, "wfl-bystander").await.0;
+    for (name, signer, back) in [
+        ("wfl-unsigned", None, false),
+        ("wfl-signed-elsewhere", Some(bystander), false),
+        ("wfl-signed-at-home", Some(c.alice), true),
+    ] {
+        let linked = ingest(&pool, &c.s, c.alice, c.home, name, 0).await;
+        let done = share_workflow(&pool, &c.s, c.alice, linked, c.team, false)
+            .await
+            .expect("share");
+        let note = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, visibility, \
+                                 owner_group_id) \
+             VALUES ($1, 'a note on ' || $4, sha256($1::text::bytea), 0.7, $2, 'group', $3)",
+        )
+        .bind(note)
+        .bind(c.bob)
+        .bind(c.team)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .expect("note");
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                signer_id, signature) \
+             VALUES ($1, 'claim', $2, 'workflow', 'relates_to', $3, \
+                     CASE WHEN $3::uuid IS NULL THEN NULL \
+                          ELSE decode(repeat('ab', 64), 'hex') END)",
+        )
+        .bind(note)
+        .bind(linked)
+        .bind(signer)
+        .execute(&pool)
+        .await
+        .expect("link");
+        let before = image(&pool).await;
+        let out = take_back(
+            &pool,
+            &c.s,
+            c.alice,
+            strings(&done["undo"]["claim_ids"]),
+            strings(&done["undo"]["workflow_ids"]),
+        )
+        .await;
+        if back {
+            out.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(row_owner(&pool, linked).await, c.home, "{name}");
+        } else {
+            let err = out.expect_err(name);
+            assert!(
+                err.message.contains("built on") && err.message.contains("you included"),
+                "{name}: {err:?}"
+            );
+            assert_eq!(image(&pool).await, before, "{name}");
+        }
+    }
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_application_session_cannot_write_the_share_events(pool: PgPool) {
     let c = cast(&pool, "wfa").await;

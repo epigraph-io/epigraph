@@ -653,8 +653,10 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
   refused until the atom is shared too (by `claim_ids`).
 * **The undo** is the answer's `undo`: `narrow_claims {to: "private", claim_ids, workflow_ids}`,
   by the person who shared it, inside the undo window or while no reader loses the row. It is
-  refused once somebody outside the home group has built on the workflow: a generation, a step or
-  another link. It is also refused (`refused_records_since`) once the workflow has a run record or
+  refused once the workflow was built on: a generation, a step or another link added since. A link
+  names its signer, which for a tool's link is the server and not the person who drew it. So a link
+  that is unsigned, or signed by an agent that does not read the home group, counts whoever drew it:
+  the sharer's own later `add_step` too. It is also refused (`refused_records_since`) once the workflow has a run record or
   an outcome report that the share's audit row does not list, whoever filed it, the sharer
   included: `records_since` counts them and `records_since_ids` names the ones the caller reads. A
   share whose audit row has no such list is refused as `refused_records_unknown`.

@@ -8223,8 +8223,9 @@ the commit that closes it. No block is open.
   456's gate, and only once the team can read every plan claim the caller reads; a lineage that may
   not move is an outcome with its reason, not an error. NEW `epigraph_return_workflow_rows(uuid[],
   text)` is its undo: the caller's own share, within `share_settings.undo_window` or while no reader
-  loses the row, refused once somebody outside the home group has built on the workflow, or once it
-  has a run record or outcome report that the share's audit row does not list. Each writes one audit
+  loses the row, refused once the workflow was built on (a generation, a step or another link; an
+  edge that is unsigned, or signed by an agent that does not read the home group, counts whoever
+  drew it), or once it has a run record or outcome report that the share's audit row does not list. Each writes one audit
   row (`workflow.shared_with_team`, `workflow.returned_from_team`), reserved to the
   definers by the RESTRICTIVE policy `security_events_workflow_share_privileged`. Edges, execution
   records and outcome reports follow the row by the triggers of 368, 240 and 363. No existing body is

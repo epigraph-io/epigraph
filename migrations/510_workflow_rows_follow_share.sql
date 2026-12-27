@@ -29,9 +29,12 @@
 --      (`parts_unread`), not how many nor which. Same in (3).
 --   3. `epigraph_return_workflow_rows(uuid[], text)`: the inverse, for the
 --      person whose own share moved the rows, under `share_settings`' undo
---      window or when nobody loses them; refused once somebody outside the
---      home group has built on the plan (a generation, a step or another link;
---      a run merely started is its starter's own record and does not count),
+--      window or when nobody loses them; refused once the workflow was built on
+--      (a generation, a step or another link; a run merely started is its
+--      starter's own record and does not count). An edge names its signer,
+--      which for a tool's edge is the server, not the person: one that is
+--      unsigned, or signed by an agent that does not read the home group,
+--      counts whoever drew it, the sharer included. Refused also
 --      once the workflow has an execution record or outcome report its share
 --      did not list, and while a plan claim is still private to another group.
 --      The share's audit row lists the records that moved with the rows. The
@@ -578,8 +581,9 @@ BEGIN
                         SELECT 1 FROM public.edges e
                          WHERE ((e.source_type = 'workflow' AND e.source_id = a.id)
                                 OR (e.target_type = 'workflow' AND e.target_id = a.id))
-                           AND e.created_at >= a.at AND e.signer_id IS NOT NULL
-                           AND NOT public.epigraph_reads_group(e.signer_id, v_home))
+                           AND e.created_at >= a.at
+                           AND (e.signer_id IS NULL
+                                OR NOT public.epigraph_reads_group(e.signer_id, v_home)))
                    THEN 'refused_built_on'
                  WHEN EXISTS (SELECT 1 FROM public.edge_encryption x
                                 JOIN public.edges e ON e.id = x.edge_id
@@ -672,9 +676,9 @@ END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_return_workflow_rows(uuid[], text) FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_return_workflow_rows(uuid[], text) IS
     'Migration 510: takes back the caller''s own epigraph_share_workflow_rows, whole lineages, '
-    'inside share_settings.undo_window (or when no reader loses them), while nobody outside the '
-    'home group has built on the plan and it has no run record or outcome report the share did '
-    'not list; one workflow.returned_from_team audit row.';
+    'inside share_settings.undo_window (or when no reader loses them), while no generation, step '
+    'or link was added that the home group did not itself sign, and it has no run record or '
+    'outcome report the share did not list; one workflow.returned_from_team audit row.';
 
 -- ===================================================================
 -- 4. THE AUDIT ROWS ARE THE DEFINERS' (396 section 2's rule)

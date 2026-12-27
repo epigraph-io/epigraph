@@ -172,8 +172,9 @@ fn workflow_refusal_text(outcome: &str) -> &'static str {
              current readers would lose the workflow; an operator moves it"
         }
         "refused_built_on" => {
-            "SHR13 built on: maintenance only: since your share, someone outside your home group \
-             has built on the workflow (an outcome, a generation, a step or another link); an \
+            "SHR13 built on: maintenance only: since your share the workflow was built on (an \
+             outcome, a generation, a step or another link); one made through a tool counts \
+             whoever made it, you included, because the link does not record the person; an \
              operator moves it"
         }
         "refused_records_since" => {

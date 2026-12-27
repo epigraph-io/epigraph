@@ -921,8 +921,9 @@ security event carrying the caller's reason.
 `undo.workflow_ids`) takes back workflows the caller's own share moved, with
 their claims; if one cannot go back, nothing changes. A workflow whose whole
 plan goes home on the caller's own sign-in goes back without being named, when
-it can. Refused once somebody outside the home group has built on it, or the
-workflow has a run record or an outcome report the share did not list
+it can. Refused once it was built on (a generation, a step or another link; one
+made through a tool counts whoever made it, the caller included, because the
+link does not record the person), or the workflow has a run record or an outcome report the share did not list
 (`records_since`, `records_since_ids`). The response's `workflows` lists each
 one, `returned` or left and why.
 `unreadable_parts_left_out`, in this answer and in the share's, says whether a
