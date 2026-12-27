@@ -1701,8 +1701,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "group_key_epoch.rs",
         "rotate_conn",
-        "Two READs with nothing to filter on. The `group_memberships` read is the live roster the \
-         rotation locks FOR UPDATE, and that table carries neither `visibility` nor \
+        "READs with nothing to filter on. `group_memberships` is locked FOR UPDATE and its live \
+         roster read through migration 273's function; that table carries neither `visibility` nor \
          `owner_group_id` — it is not in migration 062's tier_a array — so there is no predicate \
          a Viewer could be spent on; narrowing it to a viewer's own memberships would break the \
          very contract the function enforces, which is that the submission covers EVERY live \
