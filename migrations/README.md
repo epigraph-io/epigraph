@@ -8227,10 +8227,11 @@ the commit that closes it. No block is open.
   held only when it is an authorship of a claim or a document (a name of
   `epigraph_author_credit_names` but `amplified_by` and `interpreted_by`, which say that the agent
   repeated or interpreted the work); any other relation is kept beside the one it resembles. UNDO:
-  `epigraph_revert_agent_merge` no longer leaves the survivor without a credit that another standing
+  `epigraph_revert_agent_merge` no longer leaves the survivor without a credit that a later standing
   merge into it gave as well: for each edge in force it takes away, it reopens one that such a merge
   closed as its repeat, unless one in force still says the same, and lists it in the report
-  (`reopened_for_survivor`). Re-states those three and
+  (`reopened_for_survivor`). 371's identity link follows the same rule (`links_for_survivor`), and
+  after a chain of merges it goes back one step with each undo (`merge_links_renewed`). Re-states those three and
   `epigraph_merge_author_node`, md5-guarded (55000 over any body but 476's); signatures, owners
   and grants are unchanged. No row is changed: a merge recorded before it keeps its text and can
   be undone, which restores what it closed. The codes are no CHECK on the tables, since a CHECK

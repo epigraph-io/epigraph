@@ -8,8 +8,9 @@
 -- keeps their owners and grants) and drops `epigraph_author_merge_reasons`.
 -- AFTER IT a merge and its undo take any text that is not blank, and a merge
 -- closes every relation the survivor already held. Undoing one of several
--- merges into a node can again leave it without a credit that another of them
--- gave it: undo those merges as well, or merge the pair again.
+-- merges into a node can again leave it without a credit or an identity link
+-- that another of them gave it: undo those merges as well, or merge the pair
+-- again.
 --
 -- PRECONDITION: each of the four bodies is 503's or already 476's (a second
 -- run), else 55000 and nothing is changed: a later migration re-stated it, and
@@ -40,7 +41,7 @@ BEGIN
         ('public.epigraph_merge_authors(uuid, uuid, text)',
          '0c5f2b04c38e4284c54f425cb2ead5fd', '5e6ef77ae085d2c8ee3efea748232d76'),
         ('public.epigraph_revert_agent_merge(uuid, text)',
-         'b942158830c5802f3277a6e4bb6ec65a', '46c9226fe420804755645d53a9536e2c'))
+         '29621a86b9a1b437a265bdd0f073f564', '46c9226fe420804755645d53a9536e2c'))
         AS t(sig, md5, md5_before)
     LOOP
         SELECT pg_catalog.md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p

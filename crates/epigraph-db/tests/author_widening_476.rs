@@ -4569,3 +4569,444 @@ async fn merges_from_before_503_undone_after_it_keep_the_credit(pool: PgPool) {
         .expect("undo");
     assert_eq!(edges_at(&pool, &t.nodes()).await, before);
 }
+
+/// Every column of every edge, by id.
+async fn all_edges(pool: &PgPool) -> Value {
+    sqlx::query_scalar(
+        "SELECT COALESCE(jsonb_object_agg(e.id::text, to_jsonb(e)), '{}'::jsonb) FROM edges e",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("edges")
+}
+
+/// A credit was retracted before the last merge: that merge and its undo leave
+/// everything as they found it. A repeat of the retracted credit, closed by an
+/// earlier merge, stays closed. `own`: the retracted credit was the survivor's,
+/// not brought by a merge. Mutation: a repeat closed by any other standing
+/// merge is taken, not a later one's.
+async fn a_retracted_credit_stays_so(pool: &PgPool, own: bool) {
+    let (a, ga) = fixture::seed_human_operator(pool, "aw-gone").await;
+    let s = doc(pool, a, ga, "aw-gone-s", None, "Ada I.").await;
+    let t = trio(pool, a, ga, s.node, None).await;
+    let into = if own { t.of[0].0 } else { t.into };
+    for (n, _) in t.of[..2].iter().filter(|r| r.0 != into) {
+        merge_named(pool, into, *n).await.expect("merge");
+    }
+    assert_eq!(credits(pool, into, t.paper).await, [t.of[0].1]);
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(t.of[0].1)
+        .execute(pool)
+        .await
+        .expect("retract");
+    let before = all_edges(pool).await;
+    merge_named(pool, into, t.of[2].0).await.expect("merge");
+    assert_eq!(credits(pool, into, t.paper).await, [t.of[2].1]);
+    let out = revert(pool, live_merge(pool, t.of[2].0).await)
+        .await
+        .expect("undo");
+    assert_eq!(out["reopened_for_survivor"], json!([]), "{out}");
+    assert_eq!(all_edges(pool).await, before);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_merge_undone_does_not_bring_back_a_retracted_credit(pool: PgPool) {
+    a_retracted_credit_stays_so(&pool, false).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_later_merge_undone_does_not_bring_back_the_survivors_retracted_credit(pool: PgPool) {
+    a_retracted_credit_stays_so(&pool, true).await;
+}
+
+async fn link(pool: &PgPool, record: Uuid, person: Uuid) {
+    sqlx::query(
+        "INSERT INTO agent_identity_links (ingest_agent_id, human_agent_id, approved_by, reason) \
+         VALUES ($1, $2, $2, 'seeded')",
+    )
+    .bind(record)
+    .bind(person)
+    .execute(pool)
+    .await
+    .expect("link");
+}
+
+/// Which of `ids` have a live identity link, in the order of `ids`.
+async fn linked(pool: &PgPool, ids: &[Uuid]) -> Vec<bool> {
+    let live: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT ingest_agent_id FROM agent_identity_links \
+          WHERE ingest_agent_id = ANY($1) AND revoked_at IS NULL",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+    .expect("links");
+    ids.iter().map(|i| live.contains(i)).collect()
+}
+
+/// Two records linked to one person merge into one that is not. The survivor is
+/// linked while either is merged into it, in both undo orders, and each record
+/// ends with its own link. Mutation: the later record's link is not moved, or
+/// its merge does not record it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_shared_identity_link_stays_until_the_last_undo(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-lk").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "aw-lk-h").await;
+    let s = doc(&pool, a, ga, "aw-lk-s", None, "Ada I.").await;
+    let t = trio(&pool, a, ga, s.node, None).await;
+    let (b, d) = (t.of[0].0, t.of[1].0);
+    link(&pool, b, h).await;
+    link(&pool, d, h).await;
+    let ids = [t.into, b, d];
+    for first in [b, d] {
+        for n in [b, d] {
+            merge_named(&pool, t.into, n).await.expect("merge");
+        }
+        assert_eq!(linked(&pool, &ids).await, [true, false, true]);
+        let other = live_merge(&pool, d).await;
+        let out = revert(&pool, live_merge(&pool, first).await)
+            .await
+            .expect("undo");
+        let moved = out["links_for_survivor"].as_array().expect("array");
+        if first == b {
+            assert_eq!(moved.len(), 1, "{out}");
+            assert_eq!(moved[0]["merge_id"], json!(other), "{out}");
+            assert_eq!(moved[0]["agent_id"], json!(d), "{out}");
+            assert_eq!(linked(&pool, &ids).await, [true, true, false]);
+        } else {
+            assert!(moved.is_empty(), "{out}");
+            assert_eq!(linked(&pool, &ids).await, [true, false, true]);
+        }
+        let last = if first == b { d } else { b };
+        revert(&pool, live_merge(&pool, last).await)
+            .await
+            .expect("undo");
+        assert_eq!(linked(&pool, &ids).await, [false, true, true]);
+    }
+}
+
+/// The survivor's own link was ended before the last merge: undoing that merge
+/// does not give it one from a record merged earlier. Mutation: any other
+/// standing merge's link is taken, not a later one's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ended_identity_link_is_not_given_back(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-le").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "aw-le-h").await;
+    let s = doc(&pool, a, ga, "aw-le-s", None, "Ada I.").await;
+    let t = trio(&pool, a, ga, s.node, None).await;
+    let (b, d) = (t.of[0].0, t.of[1].0);
+    for n in [t.into, b, d] {
+        link(&pool, n, h).await;
+    }
+    merge_named(&pool, t.into, b).await.expect("merge");
+    sqlx::query(
+        "UPDATE agent_identity_links SET revoked_at = now(), revoked_by = $2, \
+                revoke_reason = 'not this person' \
+          WHERE ingest_agent_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(t.into)
+    .bind(h)
+    .execute(&pool)
+    .await
+    .expect("end the link");
+    merge_named(&pool, t.into, d).await.expect("merge");
+    let ids = [t.into, b, d];
+    assert_eq!(linked(&pool, &ids).await, [true, true, false]);
+    let out = revert(&pool, live_merge(&pool, d).await)
+        .await
+        .expect("undo");
+    assert_eq!(out["links_for_survivor"], json!([]), "{out}");
+    assert_eq!(linked(&pool, &ids).await, [false, true, true]);
+}
+
+/// A linked record merges into a second, that into a third, that into a fourth.
+/// Each undo hands the link back one step, and the first record ends with it,
+/// also where the last merge was made again in between. Mutation: the standing
+/// merge's record keeps naming the ended link.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_identity_link_goes_back_down_a_chain(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-lc").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "aw-lc-h").await;
+    let s = doc(&pool, a, ga, "aw-lc-s", None, "Ada I.").await;
+    let t = trio(&pool, a, ga, s.node, None).await;
+    let chain = [t.of[0].0, t.of[1].0, t.of[2].0, t.into];
+    link(&pool, chain[0], h).await;
+    let mut merges = Vec::new();
+    for w in chain.windows(2) {
+        merges.push(merge_named(&pool, w[1], w[0]).await.expect("merge"));
+    }
+    assert_eq!(linked(&pool, &chain).await, [false, false, false, true]);
+    revert(&pool, merges[2]).await.expect("undo");
+    merges[2] = merge_named(&pool, chain[3], chain[2]).await.expect("again");
+    for i in (0..3).rev() {
+        let out = revert(&pool, merges[i]).await.expect("undo");
+        assert_eq!(out["links_restored"], 1, "{out}");
+        let renewed = out["merge_links_renewed"].as_array().expect("array");
+        let named: Vec<&Value> = renewed.iter().map(|r| &r["merge_id"]).collect();
+        let below: Vec<Value> = i
+            .checked_sub(1)
+            .map(|j| json!(merges[j]))
+            .into_iter()
+            .collect();
+        assert_eq!(named, below.iter().collect::<Vec<_>>(), "{out}");
+        let want: Vec<bool> = (0..4).map(|k| k == i).collect();
+        assert_eq!(linked(&pool, &chain).await, want, "after undo {i}");
+    }
+}
+
+/// A fixed sequence of numbers for a seed (xorshift).
+struct Draws(u64);
+
+impl Draws {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+}
+
+/// A credit: the record, its relation, the other end and who ingested it.
+type Credit = (Uuid, String, Uuid, String);
+
+/// How many edges in force state each credit of `nodes`.
+async fn tally(pool: &PgPool, nodes: &[Uuid]) -> std::collections::BTreeMap<Credit, i64> {
+    let rows: Vec<(Uuid, String, Uuid, String, i64)> = sqlx::query_as(
+        "SELECT n, relationship, o, who, count(*) \
+           FROM (SELECT CASE WHEN source_type = 'agent' THEN source_id ELSE target_id END AS n, \
+                        relationship::text, \
+                        CASE WHEN source_type = 'agent' THEN target_id ELSE source_id END AS o, \
+                        COALESCE(properties -> 'ingest_written' ->> 'by', '') AS who \
+                   FROM edges \
+                  WHERE (valid_to IS NULL OR valid_to > now()) \
+                    AND ((source_type = 'agent' AND source_id = ANY($1)) \
+                      OR (target_type = 'agent' AND target_id = ANY($1)))) x \
+          GROUP BY 1, 2, 3, 4",
+    )
+    .bind(nodes)
+    .fetch_all(pool)
+    .await
+    .expect("tally");
+    rows.into_iter()
+        .map(|(n, rel, o, who, c)| ((n, rel, o, who), c))
+        .collect()
+}
+
+/// Random merges and undos of five records, by fixed seeds: chains, merges made
+/// again, two ingesting principals, edges from and to a record, identity links
+/// to one person. After every step each record not merged away has one edge in
+/// force per credit of the records it stands for, and a link if one of them had
+/// one; after the last undo every edge and link is as it was. Mutation: either
+/// step for the survivor removed, or every closed repeat reopened.
+#[sqlx::test(migrations = "../../migrations")]
+async fn random_merges_and_undos_neither_lose_nor_double(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-walk-a").await;
+    let (b, _) = fixture::seed_human_operator(&pool, "aw-walk-b").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "aw-walk-h").await;
+    let (mut chained, mut reopened, mut handed, mut renewed) = (0, 0, 0, 0);
+    // Seeds whose walks reach every case counted below.
+    for seed in [12_u64, 17, 24, 25] {
+        let mut draw = Draws(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut nodes = Vec::new();
+        for i in 0..5 {
+            let n = node(
+                &pool,
+                Some(ga),
+                &format!("N{seed} {i}"),
+                &format!("{seed}-{i}"),
+            )
+            .await;
+            if draw.below(3) == 0 {
+                link(&pool, n, h).await;
+            }
+            nodes.push(n);
+        }
+        for p in 0..2 {
+            let work = paper(&pool, &format!("10.5555/aw-walk-{seed}-{p}"), "group", ga).await;
+            let claim = fixture::seed_group_claim(&pool, a, ga, &format!("walk {seed} {p}")).await;
+            for n in &nodes {
+                if draw.below(3) > 0 {
+                    let by = if draw.below(4) == 0 { b } else { a };
+                    authored(&pool, *n, work, by, None, "x y").await;
+                    let ends = ((claim, "claim"), (*n, "agent"));
+                    edge(
+                        &pool,
+                        ends.0,
+                        ends.1,
+                        "ATTRIBUTED_TO",
+                        json!({"role": "author"}),
+                    )
+                    .await;
+                }
+            }
+        }
+        let before = all_edges(&pool).await;
+        let own = tally(&pool, &nodes).await;
+        let had = linked(&pool, &nodes).await;
+        // The merges that stand: (merge, merged, into).
+        let mut stand: Vec<(Uuid, Uuid, Uuid)> = Vec::new();
+        let mut trace = format!("seed {seed}:");
+        let at = |x: Uuid| nodes.iter().position(|n| *n == x).expect("a node");
+        for step in 0.. {
+            let live: Vec<Uuid> = nodes
+                .iter()
+                .copied()
+                .filter(|n| !stand.iter().any(|s| s.1 == *n))
+                .collect();
+            let free: Vec<usize> = (0..stand.len())
+                .filter(|i| !stand.iter().any(|s| s.1 == stand[*i].2))
+                .collect();
+            if step >= 16 && free.is_empty() {
+                break;
+            }
+            if step >= 16 || live.len() < 2 || (!free.is_empty() && draw.below(5) < 2) {
+                let (m, d, c) = stand.remove(free[draw.below(free.len())]);
+                let out = revert(&pool, m).await.expect("undo");
+                assert_eq!(out["edges_left"], json!([]), "{trace} {out}");
+                reopened += out["reopened_for_survivor"]
+                    .as_array()
+                    .expect("array")
+                    .len();
+                handed += out["links_for_survivor"].as_array().expect("array").len();
+                renewed += out["merge_links_renewed"].as_array().expect("array").len();
+                trace += &format!(" undo {}>{}", at(d), at(c));
+            } else {
+                let c = live[draw.below(live.len())];
+                let rest: Vec<Uuid> = live.into_iter().filter(|n| *n != c).collect();
+                let d = rest[draw.below(rest.len())];
+                chained += usize::from(stand.iter().any(|s| s.2 == d));
+                stand.push((merge_named(&pool, c, d).await.expect("merge"), d, c));
+                trace += &format!(" {}>{}", at(d), at(c));
+            }
+            let root = |mut n: Uuid| {
+                while let Some(s) = stand.iter().find(|s| s.1 == n) {
+                    n = s.2;
+                }
+                n
+            };
+            let want: std::collections::BTreeMap<Credit, i64> = own
+                .keys()
+                .map(|k| ((root(k.0), k.1.clone(), k.2, k.3.clone()), 1))
+                .collect();
+            assert_eq!(tally(&pool, &nodes).await, want, "{trace}");
+            let now = linked(&pool, &nodes).await;
+            for n in nodes.iter().filter(|n| root(**n) == **n) {
+                let of = (0..5).any(|i| had[i] && root(nodes[i]) == *n);
+                assert_eq!(now[at(*n)], of, "{trace}: the link of {}", at(*n));
+            }
+        }
+        assert_eq!(all_edges(&pool).await, before, "{trace}");
+        assert_eq!(linked(&pool, &nodes).await, had, "{trace}");
+    }
+    assert!(
+        chained > 5 && reopened > 2 && handed > 2 && renewed > 5,
+        "CALIBRATION: {chained} chained, {reopened} reopened, {handed} links handed over, \
+         {renewed} renewed"
+    );
+}
+
+/// A publicize merges the document into a public one between two author merges
+/// and their undos. Every edge follows the document, closed ones too, so the
+/// repeat that the later author merge closed is given back on the document that
+/// is left, whether the paper merge is undone before the author merges, between
+/// them or after.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repeat_an_author_merge_closed_follows_a_paper_merge(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-pm").await;
+    let (_, other) = fixture::seed_agent_with_group(&pool, "aw-pm-o").await;
+    for back_at in 0..3 {
+        let tag = format!("aw-pm-{back_at}");
+        let s = node(&pool, Some(ga), "Ada I.", &format!("{tag}-s")).await;
+        let d = doc(&pool, a, ga, &tag, None, &format!("Ada {tag}")).await;
+        let public = paper(&pool, &format!("10.5555/{tag}"), "public", other).await;
+        let n = node(&pool, Some(ga), "A. Invented", &format!("{tag}-n")).await;
+        let first = credit_edge(&pool, d.node, d.paper).await;
+        let second = authored(&pool, n, d.paper, a, None, "A. Invented").await;
+        for m in [d.node, n] {
+            merge_named(&pool, s, m).await.expect("merge");
+        }
+        publicize(&pool, a, &[d.claim]).await;
+        let papers: Uuid = sqlx::query_scalar(
+            "SELECT id FROM paper_merges WHERE merged_paper_id = $1 AND merged_into = $2 \
+                AND reverted_at IS NULL",
+        )
+        .bind(d.paper)
+        .bind(public)
+        .fetch_one(&pool)
+        .await
+        .expect("CALIBRATION: the act merged the document");
+        let mut at = public;
+        for (step, merged) in [Some(d.node), Some(n), None].into_iter().enumerate() {
+            if step == back_at {
+                sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'not the same work')")
+                    .bind(papers)
+                    .execute(&pool)
+                    .await
+                    .expect("undo the paper merge");
+                at = d.paper;
+            }
+            let Some(merged) = merged else { break };
+            let out = revert(&pool, live_merge(&pool, merged).await)
+                .await
+                .expect("undo");
+            let (want, kept) = if step == 0 {
+                (json!(second), vec![second])
+            } else {
+                (Value::Null, vec![])
+            };
+            assert_eq!(out["reopened_for_survivor"][0]["edge_id"], want, "{out}");
+            assert_eq!(credits(&pool, s, at).await, kept, "{tag} {step}");
+        }
+        assert_eq!(credits(&pool, d.node, at).await, [first], "{tag}");
+        assert_eq!(credits(&pool, n, at).await, [second], "{tag}");
+    }
+}
+
+/// Two sessions undo two of three merges into one record at once. The second
+/// waits for the first and then goes by what the first left: the credit it
+/// reopened, and the link its own merge's record now names. The survivor keeps
+/// the third record's credit, and no link is lost, either way round. Mutation:
+/// the undo does not lock the survivor.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_undos_at_once_lose_nothing(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-two").await;
+    let (h, _) = fixture::seed_human_operator(&pool, "aw-two-h").await;
+    let s = doc(&pool, a, ga, "aw-two-s", None, "Ada I.").await;
+    let t = trio(&pool, a, ga, s.node, None).await;
+    let (b, d, (f, last)) = (t.of[0].0, t.of[1].0, t.of[2]);
+    let before = all_edges(&pool).await;
+    for (first, second, links) in [(b, d, false), (d, b, false), (b, d, true), (d, b, true)] {
+        if links && linked(&pool, &[b]).await == [false] {
+            link(&pool, b, h).await;
+            link(&pool, d, h).await;
+        }
+        for n in [b, d, f] {
+            merge_named(&pool, t.into, n).await.expect("merge");
+        }
+        let (one, two) = (
+            live_merge(&pool, first).await,
+            live_merge(&pool, second).await,
+        );
+        let mut held = pool.begin().await.expect("tx");
+        sqlx::query("SELECT public.epigraph_revert_agent_merge($1, 'different_people')")
+            .bind(one)
+            .execute(&mut *held)
+            .await
+            .expect("the first undo");
+        let undo = revert(&pool, two);
+        tokio::pin!(undo);
+        tokio::select! {
+            r = &mut undo => panic!("the second undo did not wait: {r:?}"),
+            () = waiting(&pool) => {}
+        }
+        held.commit().await.expect("commit");
+        let out = undo.await.expect("the second undo");
+        assert_eq!(out["links_restored"], i32::from(links), "{out}");
+        assert_eq!(credits(&pool, t.into, t.paper).await, [last], "{out}");
+        assert_eq!(linked(&pool, &[t.into, b, d]).await, [false, links, links]);
+        revert(&pool, live_merge(&pool, f).await)
+            .await
+            .expect("undo");
+        assert_eq!(all_edges(&pool).await, before);
+    }
+}

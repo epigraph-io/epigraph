@@ -616,8 +616,9 @@ role's. What holds there, and what a later merge of person nodes keeps to:
   one claim or document in the same way, one row is closed. Two rows of any other relation, such as
   two affiliations with different dates, or a claim the author repeated or interpreted, are both
   kept. The undo restores what its merge closed, from the merge's record. If it takes from the
-  survivor a credit that another standing merge also gave it, it reopens one of the edges that merge
-  had closed, so the credit is neither lost nor doubled, and says so in its report.
+  survivor a credit that a later standing merge also gave it, it reopens one of the edges that merge
+  had closed, so the credit is neither lost nor doubled, and says so in its report. A link to a
+  person (371) follows the same rule, and goes back step by step when a chain of merges is undone.
 - **The reason is a code** from a fixed list, for a merge and for an undo
   (`epigraph_author_merge_reasons`): no free text about a person enters the merge's record or the
   events `author.merged` and `author.merge_reverted`. The code `same_orcid` is refused unless both
