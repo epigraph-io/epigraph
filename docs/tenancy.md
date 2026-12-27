@@ -2658,6 +2658,25 @@ server can mark the obligation, measure it, and (in a later release) prepare the
 manifest; only a key-holding admin can complete it. A job that could only ever
 fail would turn a stated, visible gap into a red queue nobody trusts.
 
+### A rotation names the epoch it retires
+
+The body of `POST /api/v1/groups/:id/rotate` carries `expected_epoch` beside
+`shares`: the group's `current_epoch` at the moment the new key was minted, the
+number given to `epigraph-group rotate --current-epoch`. It is required; a body
+without it is refused with `422`.
+
+```json
+{ "expected_epoch": 3, "shares": [ { "agent_id": "…", "wrapped_key_share": "…" } ] }
+```
+
+A wrapped share is bound to the epoch it was wrapped for, and the server cannot
+read that epoch out of it. When `expected_epoch` is not the current epoch the
+rotation answers `409` and changes nothing, so of two rotations prepared against
+the same epoch one succeeds. After that `409`, read the group again, mint a new
+key against its current epoch and wrap it for every live member; sending the
+same shares with another number would store shares nobody can unwrap. A retry
+after a lost answer gets the same `409` if the first attempt was applied.
+
 ### Rotation is refused when the outgoing key is unrecoverable
 
 `POST /api/v1/groups/:id/rotate` answers `409` unless the epoch it is about to

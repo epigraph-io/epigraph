@@ -164,6 +164,13 @@ pub struct RotateShare {
 /// satisfiable by a value the server cannot check.
 #[derive(Debug, Deserialize)]
 pub struct RotateKeyRequest {
+    /// The epoch this rotation retires: the group's `current_epoch` that the
+    /// new key was minted against (`epigraph-group rotate --current-epoch`).
+    ///
+    /// Every share is bound to the epoch after this one, so a submission whose
+    /// `expected_epoch` is no longer current is refused (409). Required, with
+    /// no default: the server cannot read the epoch out of a share.
+    pub expected_epoch: i32,
     /// A re-wrapped share for EVERY live member, and for no one else.
     ///
     /// A partial roster is refused rather than partially applied: an epoch
@@ -795,6 +802,12 @@ pub async fn get_group(
 ///
 /// # The refusals, and why each is a refusal rather than a best effort
 ///
+/// * **409, a different current epoch.** Each share is bound to the epoch it
+///   was wrapped for, so a submission prepared against an epoch that is no
+///   longer current would leave every member with a share that does not unwrap.
+///   Of two rotations prepared against the same epoch, one succeeds and the
+///   other gets this. The remedy is a new key and new shares for the current
+///   epoch, not the same shares with another number.
 /// * **409, unrecoverable retiring key.** Retiring epoch N when nobody can
 ///   produce N's key strands every claim sealed under it, permanently. Either
 ///   the epoch row already carries a `wrapped_key` or the group names an
@@ -816,7 +829,8 @@ pub async fn get_group(
 ///
 /// # Errors
 /// `403` scope or membership; `400` a malformed share or a roster mismatch;
-/// `409` an unrecoverable retiring key or a group with no current epoch;
+/// `409` a stale `expected_epoch`, an unrecoverable retiring key or a group with
+/// no current epoch; `422` a body without `expected_epoch`;
 /// `500` a database fault or a process that was not built from a `ScopedPool`.
 pub async fn rotate_key(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -889,11 +903,12 @@ pub async fn rotate_key(
 
     crate::middleware::group_authz::require_group_admin_conn(&auth_ctx, group_id, &mut tx).await?;
 
-    let outcome = GroupKeyEpochRepository::rotate_conn(&mut tx, group_id, &shares)
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to rotate group key: {e}"),
-        })?;
+    let outcome =
+        GroupKeyEpochRepository::rotate_conn(&mut tx, group_id, req.expected_epoch, &shares)
+            .await
+            .map_err(|e| ApiError::DatabaseError {
+                message: format!("Failed to rotate group key: {e}"),
+            })?;
 
     // Every arm below except `Rotated` returns without committing, so the
     // transaction rolls back on drop and the refusal leaves no partial epoch.
@@ -908,6 +923,16 @@ pub async fn rotate_key(
                 reason: "Group has no current key epoch to retire; re-provision it \
                          rather than rotating"
                     .to_string(),
+            });
+        }
+        epigraph_db::RotateOutcome::EpochMismatch { expected, current } => {
+            return Err(ApiError::Conflict {
+                reason: format!(
+                    "This rotation was prepared against epoch {expected}, but the group's \
+                     current epoch is {current}. Its shares are bound to the wrong epoch: mint \
+                     a new key against epoch {current}, wrap it for every live member and \
+                     submit those shares"
+                ),
             });
         }
         epigraph_db::RotateOutcome::RetiringKeyUnrecoverable => {

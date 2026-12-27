@@ -177,6 +177,9 @@ async fn group_with_two_members(pool: &PgPool, seed: &str) -> (Uuid, Uuid, Uuid,
 /// on the epoch row ([`escrow_epoch`]) or by a `kms_key_ref` on the group
 /// ([`make_recoverable`]) — because a gate a caller can satisfy with a value the
 /// server cannot check is not a gate.
+///
+/// `expected_epoch` is 0, the epoch a new group starts at; a rotation of a
+/// later epoch overrides it with [`at_epoch`].
 fn rotation_for(members: &[Uuid], seed: &str) -> Value {
     let shares: Vec<Value> = members
         .iter()
@@ -188,7 +191,13 @@ fn rotation_for(members: &[Uuid], seed: &str) -> Value {
             })
         })
         .collect();
-    json!({ "shares": shares })
+    json!({ "expected_epoch": 0, "shares": shares })
+}
+
+/// `body`, wrapped for the rotation that retires `epoch`.
+fn at_epoch(mut body: Value, epoch: i32) -> Value {
+    body["expected_epoch"] = json!(epoch);
+    body
 }
 
 /// Satisfy the gate's SECOND disjunct: an external escrow reference on the
@@ -492,6 +501,7 @@ async fn a_rotation_naming_one_member_twice_is_refused(pool: PgPool) {
     make_recoverable(&pool, group_id).await;
 
     let body = json!({
+        "expected_epoch": 0,
         "shares": [
             { "agent_id": creator, "wrapped_key_share": wrapped_share("dup-creator") },
             { "agent_id": member,  "wrapped_key_share": wrapped_share("dup-member-a") },
@@ -522,6 +532,126 @@ async fn a_rotation_naming_one_member_twice_is_refused(pool: PgPool) {
     for (agent_id, epoch, _) in live_shares(&pool, group_id).await {
         assert_eq!(epoch, 0, "{agent_id} must not have been advanced");
     }
+}
+
+// =============================================================================
+// 2b. THE EPOCH THE SHARES WERE WRAPPED FOR
+// =============================================================================
+
+async fn stored_share(pool: &PgPool, group_id: Uuid, agent_id: Uuid) -> String {
+    let share: Vec<u8> = sqlx::query_scalar(
+        "SELECT wrapped_key_share FROM group_memberships
+         WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(group_id)
+    .bind(agent_id)
+    .fetch_one(pool)
+    .await
+    .expect("read the live share");
+    hex::encode(share)
+}
+
+/// A share is bound to the epoch it was wrapped for, and the epoch a rotation
+/// creates is one past the epoch it retires. So a submission says which epoch
+/// it was prepared against, and one prepared against an epoch that is no longer
+/// current is refused whole, whatever its roster looks like. The same
+/// submission prepared against the current epoch succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rotation_prepared_against_a_retired_epoch_is_refused(pool: PgPool) {
+    let (group_id, creator, member, admin) = group_with_two_members(&pool, "stale").await;
+    make_recoverable(&pool, group_id).await;
+    let uri = format!("/api/v1/groups/{group_id}/rotate");
+    let roster = [creator, member];
+
+    let (status, body) = send(
+        app(&pool).await,
+        Method::POST,
+        &uri,
+        Some(&admin),
+        Some(rotation_for(&roster, "stale-first")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the first rotation: {body}");
+
+    // The second carries a complete roster, then a short one: the epoch is
+    // what it is refused for either way.
+    for shares_for in [&roster[..], &roster[..1]] {
+        let (status, body) = send(
+            app(&pool).await,
+            Method::POST,
+            &uri,
+            Some(&admin),
+            Some(rotation_for(shares_for, "stale-second")),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a submission prepared against epoch 0 must not rotate epoch 1: {body}"
+        );
+        let text = body.to_string();
+        assert!(
+            text.contains("prepared against epoch 0") && text.contains("current epoch is 1"),
+            "the refusal names both epochs: {body}"
+        );
+    }
+    assert_eq!(
+        epoch_statuses(&pool, group_id).await,
+        vec![(0, "retired".to_string()), (1, "active".to_string())],
+        "the refused submissions changed no epoch"
+    );
+    assert_eq!(
+        stored_share(&pool, group_id, creator).await,
+        wrapped_share("stale-first-rotated-0"),
+        "the first rotation's share stands"
+    );
+
+    // An epoch that does not exist yet is refused as well.
+    let (status, body) = send(
+        app(&pool).await,
+        Method::POST,
+        &uri,
+        Some(&admin),
+        Some(at_epoch(rotation_for(&roster, "early"), 2)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "a later epoch: {body}");
+
+    let (status, body) = send(
+        app(&pool).await,
+        Method::POST,
+        &uri,
+        Some(&admin),
+        Some(at_epoch(rotation_for(&roster, "current"), 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the current epoch: {body}");
+    assert_eq!(body["previous_epoch"], 1);
+    assert_eq!(body["new_epoch"], 2);
+}
+
+/// `expected_epoch` has no default: the server cannot tell which epoch a share
+/// was wrapped for, so a submission that does not say is not a rotation.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rotation_that_names_no_epoch_is_refused(pool: PgPool) {
+    let (group_id, creator, member, admin) = group_with_two_members(&pool, "no-epoch").await;
+    make_recoverable(&pool, group_id).await;
+    let mut body = rotation_for(&[creator, member], "no-epoch");
+    body.as_object_mut().unwrap().remove("expected_epoch");
+
+    let (status, body) = send(
+        app(&pool).await,
+        Method::POST,
+        &format!("/api/v1/groups/{group_id}/rotate"),
+        Some(&admin),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        epoch_statuses(&pool, group_id).await,
+        vec![(0, "active".to_string())]
+    );
 }
 
 /// Scope AND membership, never OR — the invariant the whole module header

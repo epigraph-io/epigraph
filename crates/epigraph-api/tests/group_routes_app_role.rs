@@ -956,7 +956,7 @@ async fn a_lapsed_admin_is_refused_by_every_group_admin_route(pool: PgPool) {
         (
             Method::POST,
             format!("/api/v1/groups/{group}/rotate"),
-            Some(json!({ "shares": [
+            Some(json!({ "expected_epoch": 0, "shares": [
                 { "agent_id": owner, "wrapped_key_share": wrapped_share("93ed2ec3-r1") },
                 { "agent_id": lapsed, "wrapped_key_share": wrapped_share("93ed2ec3-r2") },
                 { "agent_id": member, "wrapped_key_share": wrapped_share("93ed2ec3-r3") },

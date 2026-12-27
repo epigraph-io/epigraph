@@ -90,7 +90,7 @@ async fn app_scoped(pool: &PgPool) -> ScopedPool {
     .expect("app-role ScopedPool")
 }
 
-/// Rotate as `admin` on the application role; commits only a `Rotated`, as the
+/// Rotate epoch 0 as `admin` on the application role; commits only a `Rotated`, as the
 /// route does.
 async fn rotate_as(
     pool: &PgPool,
@@ -101,21 +101,21 @@ async fn rotate_as(
     let scoped = app_scoped(pool).await;
     let viewer = Viewer::resolve(pool, admin).await.expect("resolve");
     let mut tx = scoped.begin_as(&viewer).await.expect("begin_as");
-    let outcome = GroupKeyEpochRepository::rotate_conn(&mut tx, group, &shares).await?;
+    let outcome = GroupKeyEpochRepository::rotate_conn(&mut tx, group, 0, &shares).await?;
     if matches!(outcome, RotateOutcome::Rotated { .. }) {
         tx.commit().await.expect("commit the rotation");
     }
     Ok(outcome)
 }
 
-/// Rotate on the harness superuser pool; commits only a `Rotated`.
+/// Rotate epoch 0 on the harness superuser pool; commits only a `Rotated`.
 async fn rotate_on_harness(
     pool: &PgPool,
     group: Uuid,
     shares: Vec<(Uuid, Vec<u8>)>,
 ) -> Result<RotateOutcome, DbError> {
     let mut tx = pool.begin().await.expect("begin");
-    let outcome = GroupKeyEpochRepository::rotate_conn(&mut tx, group, &shares).await?;
+    let outcome = GroupKeyEpochRepository::rotate_conn(&mut tx, group, 0, &shares).await?;
     if matches!(outcome, RotateOutcome::Rotated { .. }) {
         tx.commit().await.expect("commit the rotation");
     }
@@ -158,9 +158,14 @@ async fn hold_row(conn: &mut PgConnection, group: Uuid, agent: Uuid) {
 /// Wait until a session of this test's database waits on a lock; panics if
 /// `task` finishes first or nothing ever waits.
 async fn wait_until_blocked<T>(pool: &PgPool, task: &JoinHandle<T>) {
+    wait_until_all_blocked(pool, &[task]).await;
+}
+
+/// [`wait_until_blocked`] for several tasks: one waiting session for each.
+async fn wait_until_all_blocked<T>(pool: &PgPool, tasks: &[&JoinHandle<T>]) {
     for _ in 0..200 {
         assert!(
-            !task.is_finished(),
+            tasks.iter().all(|task| !task.is_finished()),
             "the rotation returned without waiting for the held row"
         );
         let waiting: i64 = sqlx::query_scalar(
@@ -170,7 +175,7 @@ async fn wait_until_blocked<T>(pool: &PgPool, task: &JoinHandle<T>) {
         .fetch_one(pool)
         .await
         .expect("pg_stat_activity");
-        if waiting > 0 {
+        if waiting >= tasks.len() as i64 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -458,4 +463,81 @@ async fn a_role_derived_member_is_neither_required_nor_accepted(pool: PgPool) {
         .await
         .expect("rotate_conn");
     assert_eq!(outcome, rotated(2), "the direct members alone");
+}
+
+/// Two rotations prepared against the same epoch, both waiting for the roster:
+/// one succeeds, and the other is refused because its shares were wrapped for
+/// the epoch the first one has already created. The epoch advances once and
+/// every member holds the winner's share.
+#[sqlx::test(migrations = "../../migrations")]
+async fn of_two_rotations_of_one_epoch_only_one_succeeds(pool: PgPool) {
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "rotation-twice-admin").await;
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "rotation-twice-writer").await;
+    let group = keyed_team(&pool, admin, writer).await;
+    let submission = |tag: &str| -> Vec<(Uuid, Vec<u8>)> {
+        [admin, writer]
+            .iter()
+            .map(|a| (*a, [tag.as_bytes(), a.as_bytes()].concat()))
+            .collect()
+    };
+
+    let mut own = own_connection(&pool).await;
+    let mut blocker = own.begin().await.expect("blocker");
+    hold_row(&mut blocker, group, admin).await;
+    hold_row(&mut blocker, group, writer).await;
+    let start = |shares| {
+        let pool = pool.clone();
+        tokio::spawn(async move { rotate_as(&pool, admin, group, shares).await })
+    };
+    let (first, second) = (start(submission("first:")), start(submission("second:")));
+    wait_until_all_blocked(&pool, &[&first, &second]).await;
+    blocker.rollback().await.expect("release");
+
+    let refused = RotateOutcome::EpochMismatch {
+        expected: 0,
+        current: 1,
+    };
+    let winner = match (finish(first).await, finish(second).await) {
+        (won, lost) if won == rotated(2) && lost == refused => "first:",
+        (lost, won) if won == rotated(2) && lost == refused => "second:",
+        other => panic!("one rotation succeeds and the other is refused: {other:?}"),
+    };
+    assert_eq!(
+        epochs(&pool, group).await,
+        [(0, "retired".to_string()), (1, "active".to_string())]
+    );
+    for (agent, share) in submission(winner) {
+        assert_eq!(held(&pool, group, agent).await, (1, share));
+    }
+}
+
+/// The epoch is compared before anything else about the submission: a stale
+/// one is told so even when its roster is wrong and the retiring key is not
+/// recoverable, because it has to be prepared again either way.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stale_epoch_is_reported_before_the_gate_and_the_roster(pool: PgPool) {
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "rotation-stale-admin").await;
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "rotation-stale-writer").await;
+    let group = keyed_team(&pool, admin, writer).await;
+    assert_eq!(
+        rotate_as(&pool, admin, group, shares(&[admin, writer]))
+            .await
+            .expect("rotate_conn"),
+        rotated(2)
+    );
+    sqlx::query("UPDATE groups SET properties = '{}'::jsonb WHERE id = $1")
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("drop the escrow reference");
+
+    assert_eq!(
+        rotate_as(&pool, admin, group, shares(&[admin]))
+            .await
+            .expect("rotate_conn"),
+        RotateOutcome::EpochMismatch {
+            expected: 0,
+            current: 1,
+        }
+    );
 }

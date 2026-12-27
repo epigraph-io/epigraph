@@ -39,6 +39,11 @@ pub enum RotateOutcome {
     /// writes epoch 0 in the same transaction as the group row, so this is not
     /// reachable through the normal path.
     NoCurrentEpoch,
+    /// The shares were wrapped for a rotation that retires `expected`, and the
+    /// group's current epoch is `current`. A share is bound to the epoch it was
+    /// wrapped for, so storing these at `current + 1` would give every member a
+    /// share that does not unwrap.
+    EpochMismatch { expected: i32, current: i32 },
     /// FINAL-PLAN §6.7's gate: the retiring epoch's key is not recoverable, so
     /// rotating would strand every `claim_encryption` row bound to it behind a
     /// key nobody can ever produce again. Recoverable means the epoch row
@@ -258,6 +263,17 @@ impl GroupKeyEpochRepository {
     /// pinned an invented wire format. The incoming epoch N+1 is likewise
     /// created with no `wrapped_key` at all.
     ///
+    /// # The epoch the shares were wrapped for
+    ///
+    /// `expected_epoch` is the epoch the submission was prepared to retire. A
+    /// wrapped share is bound to its epoch (the wrap AAD), and the server holds
+    /// no key to check that with, so the caller has to say it. It is compared
+    /// with the current epoch once both locks are held: of two rotations
+    /// prepared against the same epoch, the one that waited is refused with
+    /// [`RotateOutcome::EpochMismatch`]. The comparison comes before the
+    /// recoverability gate and the roster check, because a stale submission has
+    /// to be prepared again whatever those would say.
+    ///
     /// # The roster contract
     ///
     /// `shares` must cover EXACTLY the live roster, read once the locks are
@@ -320,6 +336,7 @@ impl GroupKeyEpochRepository {
     pub async fn rotate_conn(
         conn: &mut sqlx::PgConnection,
         group_id: Uuid,
+        expected_epoch: i32,
         shares: &[(Uuid, Vec<u8>)],
     ) -> Result<RotateOutcome, DbError> {
         // THE UNREVOKED ROSTER IS LOCKED FIRST, and the order is load-bearing.
@@ -364,6 +381,14 @@ impl GroupKeyEpochRepository {
         let Some((current_id, current_epoch, current_wrapped_key)) = current else {
             return Ok(RotateOutcome::NoCurrentEpoch);
         };
+
+        // Under the lock, so the epoch cannot move between this and the retire.
+        if expected_epoch != current_epoch {
+            return Ok(RotateOutcome::EpochMismatch {
+                expected: expected_epoch,
+                current: current_epoch,
+            });
+        }
 
         // THE GATE. Read in this transaction, not by the caller beforehand.
         if current_wrapped_key.is_none() {
