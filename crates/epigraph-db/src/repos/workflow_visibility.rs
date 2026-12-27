@@ -485,6 +485,29 @@ impl WorkflowRepository {
         Ok(q.fetch_all(&mut *conn).await?)
     }
 
+    /// The level-3 operation atoms (every version) among `claim_ids`, of those
+    /// the caller reads, in id order. A workflow goes home without them.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn operation_atoms_among(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT c.id FROM claims c \
+              WHERE c.id = ANY($1) AND c.properties ->> 'level' = '3' /* {VISIBILITY:c} */ \
+              ORDER BY c.id",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(claim_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
     /// The rows among `workflow_ids` whose group is not the one that now owns a
     /// plan claim of theirs among `claim_ids`, as outcomes that say the rows
     /// stayed (`refused_needs_own_sign_in`). Only rows and claims the caller

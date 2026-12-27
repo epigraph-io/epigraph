@@ -1624,6 +1624,69 @@ async fn the_undo_of_a_share_of_rows_alone_names_the_plan(pool: PgPool) {
     assert_eq!(pairs(&pool, &[wf], &plan).await, only(c.home));
 }
 
+/// An atom that may not go home does not keep the workflow: the refusal says
+/// that it can be left out, and names no other claim as one that can.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_undo_says_that_an_atom_can_be_left_out(pool: PgPool) {
+    let c = cast(&pool, "wfn").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfn-atom", 0).await;
+    let atoms = plan_claims(&pool, &[wf], true).await;
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("share");
+    let bobs = ingest(&pool, &c.s, c.bob, c.team, "wfn-bobs", 0).await;
+    let bob_signs = "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                        relationship, signer_id, signature) \
+                     VALUES ($1, 'workflow', $2, 'claim', 'executes', $3, \
+                             decode(repeat('ab', 64), 'hex'))";
+    sqlx::query(bob_signs)
+        .bind(bobs)
+        .bind(atoms[0])
+        .bind(c.bob)
+        .execute(&pool)
+        .await
+        .expect("bob's workflow uses the atom");
+    let mut claims = strings(&done["undo"]["claim_ids"]);
+    let rows = strings(&done["undo"]["workflow_ids"]);
+    let before = image(&pool).await;
+    let err = take_back(&pool, &c.s, c.alice, claims.clone(), rows.clone())
+        .await
+        .expect_err("the atom was built on");
+    let hint = format!("leave {} out of claim_ids", atoms[0]);
+    assert!(err.message.contains(&hint), "{err:?}");
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+    claims.retain(|id| *id != atoms[0].to_string());
+    let back = take_back(&pool, &c.s, c.alice, claims, rows)
+        .await
+        .expect("without the atom");
+    assert_eq!(outcome_of(&back, wf), "returned", "{back}");
+    assert_eq!(pairs(&pool, &[], &atoms[..1]).await, only(c.team));
+
+    // CONTROL: a step that was built on is no atom, and nothing is offered.
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("share again");
+    let step = plan_claims(&pool, &[wf], false).await[0];
+    sqlx::query(bob_signs)
+        .bind(bobs)
+        .bind(step)
+        .bind(c.bob)
+        .execute(&pool)
+        .await
+        .expect("bob's workflow uses a step");
+    let err = take_back(
+        &pool,
+        &c.s,
+        c.alice,
+        strings(&done["undo"]["claim_ids"]),
+        strings(&done["undo"]["workflow_ids"]),
+    )
+    .await
+    .expect_err("the step was built on");
+    assert!(err.message.contains(&step.to_string()), "{err:?}");
+    assert!(!err.message.contains("out of claim_ids"), "{err:?}");
+}
+
 /// The rows' links are compared with the list the share made, whenever the
 /// transaction that wrote one began. A link the sharer cannot read is not in
 /// the list, which the sharer can read, and counts by its time.

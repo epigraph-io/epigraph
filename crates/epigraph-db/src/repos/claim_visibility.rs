@@ -480,7 +480,8 @@ fn outcomes_or_refusal(
 /// The refusal for a narrowing's classification, or its outcomes when every
 /// claim was narrowed. As [`outcomes_or_refusal`]: `not_found` first, as a
 /// missing claim; then every refused claim with its reason, and the readers
-/// it would remove where the definer counted them.
+/// it would remove where the definer counted them. A claim that could go but
+/// for the others is not listed.
 fn narrow_outcomes_or_refusal(
     rows: Vec<(Uuid, String, Option<i64>, Option<String>)>,
 ) -> Result<Vec<NarrowOutcome>, DbError> {
@@ -504,8 +505,11 @@ fn narrow_outcomes_or_refusal(
                     | "refused_no_home"
             )
         });
+        // `narrow` is a claim that could go: it stays because the act takes
+        // all or nothing, and it is not a reason.
         let detail = refused
             .iter()
+            .filter(|(_, o, ..)| o != "narrow")
             .map(|(id, o, losing, _)| match losing {
                 Some(n) if *n > 0 && o != "refused_undo_not_human" => {
                     format!("{id}: {} ({n} reader(s) would lose it)", refusal_text(o))

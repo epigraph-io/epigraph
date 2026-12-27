@@ -689,7 +689,11 @@ pub async fn narrow_claims(
     let results = if claim_ids.is_empty() && !workflow_ids.is_empty() {
         Vec::new()
     } else {
-        ClaimRepository::narrow_conn(&mut *conn, claim_ids, to, reason).await?
+        match ClaimRepository::narrow_conn(&mut *conn, claim_ids, to, reason).await {
+            Ok(results) => results,
+            Err(e) if workflow_ids.is_empty() => return Err(e.into()),
+            Err(e) => return Err(say_atoms_may_stay(&mut *conn, viewer, claim_ids, e).await),
+        }
     };
     if !own_sign_in {
         if let Some(refused) =
@@ -717,6 +721,46 @@ pub async fn narrow_claims(
         workflows,
         revisions_left_behind,
     })
+}
+
+/// The refusal `e` of taking a workflow's claims back, with what it does not
+/// say: a workflow goes home without its operation atoms, so one that the
+/// refusal names can be left out of the call.
+async fn say_atoms_may_stay(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+    e: DbError,
+) -> VisibilityActError {
+    let DbError::Refused { kind, message } = e else {
+        return e.into();
+    };
+    // Only a refusal of claims names any. One that ended the transaction does
+    // not, and nothing more can be asked after it.
+    let refused: Vec<Uuid> = claim_ids
+        .iter()
+        .copied()
+        .filter(|id| message.contains(&id.to_string()))
+        .collect();
+    let atoms = if refused.is_empty() {
+        Vec::new()
+    } else {
+        match WorkflowRepository::operation_atoms_among(&mut *conn, viewer, &refused).await {
+            Ok(atoms) => atoms,
+            Err(e) => return e.into(),
+        }
+    };
+    let message = if atoms.is_empty() {
+        message
+    } else {
+        let ids: Vec<String> = atoms.iter().map(Uuid::to_string).collect();
+        format!(
+            "{message}. The workflow does not need its operation atoms to go home: leave {} out \
+             of claim_ids, and they stay with the team",
+            ids.join(", ")
+        )
+    };
+    DbError::Refused { kind, message }.into()
 }
 
 /// [`narrow_claims`]'s answer.

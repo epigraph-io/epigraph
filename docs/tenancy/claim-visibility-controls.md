@@ -659,7 +659,10 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
   generation that repeats an atom the team cannot read gets an atom of the team's own. Atoms count
   towards the 500 claims of one call. A share by ids takes the atoms it names.
 * **The undo** is the answer's `undo`: `narrow_claims {to: "private", claim_ids, workflow_ids}`,
-  by the person who shared it, inside the undo window or while no reader loses the row. It is
+  by the person who shared it, inside the undo window or while no reader loses the row. When rows
+  moved, `claim_ids` also names the plan claims that were with the team already, because a row goes
+  home only with its plan. The operation atoms are not part of that: if one of them may not go home,
+  the refusal says so, and the call goes ahead without its id. That atom stays with the team. It is
   refused once the workflow was built on: a generation, a step or another link added since. A link
   names its signer, which for a tool's link is the server and not the person who drew it. So a link
   that is unsigned, or signed by an agent that does not read the home group, counts whoever drew it:
