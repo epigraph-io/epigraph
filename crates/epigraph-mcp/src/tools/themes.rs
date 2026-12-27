@@ -294,6 +294,12 @@ pub async fn get_theme(
         .map_err(internal_error)?
     };
 
+    let ids: Vec<uuid::Uuid> = members.iter().map(|m| m.claim_id).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, viewer, &ids, &[])
+            .await
+            .map_err(internal_error)?;
+
     let with_vector = match &space {
         None => None,
         Some(space) => {
@@ -306,7 +312,6 @@ pub async fn get_theme(
             .await
             .map_err(internal_error)?;
             summary.in_space(counts.get(&resolved.id).copied().unwrap_or(0));
-            let ids: Vec<uuid::Uuid> = members.iter().map(|m| m.claim_id).collect();
             Some(
                 EmbeddingSpaceRepository::claims_with_vector(&mut *read, viewer, space, &ids)
                     .await
@@ -323,6 +328,9 @@ pub async fn get_theme(
                 "truth_value": m.truth_value,
                 "created_at": m.created_at.to_rfc3339(),
             });
+            if let Some(state) = uncommitted.state_of(m.claim_id) {
+                member["candidate_state"] = state.into();
+            }
             if let Some(with_vector) = &with_vector {
                 member["in_space"] = with_vector.contains(&m.claim_id).into();
             }

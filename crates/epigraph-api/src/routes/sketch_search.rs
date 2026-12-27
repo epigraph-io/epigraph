@@ -79,6 +79,10 @@ pub struct SketchSearchResult {
     pub figure_id: Option<String>,
     pub caption: Option<String>,
     pub similarity: f64,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// Response body, best match first.
@@ -196,6 +200,11 @@ pub async fn sketch_search(
         message: format!("sketch_search: figure search failed: {e}"),
     })?;
 
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.claim_id).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &ids, &[])
+            .await?;
+
     let results: Vec<SketchSearchResult> = rows
         .into_iter()
         .map(|r| SketchSearchResult {
@@ -205,6 +214,7 @@ pub async fn sketch_search(
             figure_id: r.figure_id,
             caption: r.caption,
             similarity: r.similarity,
+            candidate_state: uncommitted.state_of(r.claim_id),
         })
         .collect();
     let count = results.len();

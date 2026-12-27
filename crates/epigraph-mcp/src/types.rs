@@ -2823,6 +2823,10 @@ pub struct FindWorkflowResult {
     /// the default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// Flat results: `candidate` (waiting for review) or `rejected` (migration
+    /// 417); absent on a committed workflow claim and on hierarchical results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// The promotion gate's verdict on a workflow variant as discovery shows it.
@@ -3186,6 +3190,10 @@ pub struct ScopedBeliefResponse {
     pub mass_on_conflict: f64,
     pub mass_on_missing: f64,
     pub pignistic_prob: Option<f64>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3195,6 +3203,10 @@ pub struct DivergenceResponse {
     pub bayesian_posterior: f64,
     pub kl_divergence: f64,
     pub computed_at: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 // ── Claim mutation ──

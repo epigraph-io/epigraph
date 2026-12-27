@@ -8,7 +8,10 @@ use crate::types::{GetProvenanceChainParams, GetProvenanceParams};
 
 use std::collections::{HashMap, HashSet};
 
-use epigraph_db::{LineageEvidence, LineageRepository, LineageResult, LineageTrace};
+use epigraph_db::{
+    CandidateStateRepository, LineageEvidence, LineageRepository, LineageResult, LineageTrace,
+    UncommittedRows,
+};
 use epigraph_engine::export::prov::{lineage_context, RecordIriBase};
 use uuid::Uuid;
 
@@ -199,9 +202,13 @@ pub async fn get_provenance(
     )
     .await
     .map_err(internal_error)?;
+    let ids: Vec<Uuid> = lineage.claims.keys().copied().collect();
+    let uncommitted = CandidateStateRepository::uncommitted_among(&mut read, viewer, &ids, &[])
+        .await
+        .map_err(internal_error)?;
 
     Ok(CallToolResult::success(vec![ContentBlock::text(
-        build_bundle(claim_id, &lineage, limits, &context),
+        build_bundle(claim_id, &lineage, &uncommitted, limits, &context),
     )]))
 }
 
@@ -328,11 +335,15 @@ fn bundle_scaffold(
 /// * Closure: `parent_ids`, `evidence_ids`, `parent_trace_ids` and
 ///   `topological_order` name only emitted entities.
 ///
+/// A claim among `uncommitted` carries its `candidate_state`; its siblings do
+/// not have the key.
+///
 /// `context` is the bundle's inline `@context` ([`lineage_context`]); it is
 /// part of the scaffold the budget is charged for.
 fn build_bundle(
     root: Uuid,
     lineage: &LineageResult,
+    uncommitted: &UncommittedRows,
     limits: Limits,
     context: &serde_json::Value,
 ) -> String {
@@ -385,7 +396,7 @@ fn build_bundle(
 
         let (content, content_truncated, content_chars) =
             cap_content(&lc.content, limits.max_content_chars);
-        let claim_entity = serde_json::json!({
+        let mut claim_entity = serde_json::json!({
             "@type": "prov:Entity",
             "@id": format!("claim:{id}"),
             "content": content,
@@ -400,6 +411,9 @@ fn build_bundle(
             "trace_count": trace_count,
             "traces_truncated": traces_truncated,
         });
+        if let Some(state) = uncommitted.state_of(*id) {
+            claim_entity["candidate_state"] = state.into();
+        }
         let evidence_entities: Vec<serde_json::Value> = evidence
             .iter()
             .map(|le| {
@@ -560,7 +574,13 @@ mod tests {
     /// The bundle as an instance with a public base URL answers it.
     fn build_bundle(root: Uuid, lineage: &LineageResult, limits: Limits) -> String {
         let base = RecordIriBase::parse(BASE).unwrap();
-        super::build_bundle(root, lineage, limits, &lineage_context(Some(&base)))
+        super::build_bundle(
+            root,
+            lineage,
+            &UncommittedRows::default(),
+            limits,
+            &lineage_context(Some(&base)),
+        )
     }
 
     /// JSON-LD compact-IRI expansion against the bundle's OWN context: the
@@ -583,6 +603,7 @@ mod tests {
         let local = super::build_bundle(
             uuid(1),
             &l,
+            &UncommittedRows::default(),
             limits(DEFAULT_MAX_OUTPUT_CHARS),
             &lineage_context(None),
         );

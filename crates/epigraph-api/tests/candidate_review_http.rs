@@ -735,6 +735,159 @@ async fn readers_mark_what_is_not_committed(pool: PgPool) {
     );
 }
 
+/// The readers that rank by meaning and those that answer a belief mark what is
+/// not committed as the claim reads above do.
+#[sqlx::test(migrations = "../../migrations")]
+async fn search_and_belief_readers_mark_what_is_not_committed(pool: PgPool) {
+    /// `candidate_state` of each of `claims`, in rows keyed by `claim_id`.
+    fn marks(rows: &Value, claims: &[Uuid]) -> Vec<Value> {
+        let state = |claim: &Uuid| {
+            rows.as_array()
+                .unwrap_or_else(|| panic!("no rows in {rows}"))
+                .iter()
+                .find(|r| r["claim_id"] == json!(claim))
+                .unwrap_or_else(|| panic!("no {claim} in {rows}"))["candidate_state"]
+                .clone()
+        };
+        claims.iter().map(state).collect()
+    }
+    let w = world(&pool).await;
+    let claims = [
+        w.claim("the bell rang at six", false).await,
+        w.claim("the bell was tolled by hand", true).await,
+        w.claim("the bell has no clapper", true).await,
+    ];
+    w.decide("claims", w.colleague, "reject", &claims[2..])
+        .await;
+    let expected = vec![Value::Null, json!("candidate"), json!("rejected")];
+
+    let vector = format!("[{}]", vec!["0.1"; 1536].join(","));
+    let theme: Uuid = sqlx::query_scalar(
+        "INSERT INTO claim_themes (label, description, centroid) \
+         VALUES ('bells', 'test', $1::vector) RETURNING id",
+    )
+    .bind(&vector)
+    .fetch_one(&pool)
+    .await
+    .expect("theme");
+    let perspective: Uuid = sqlx::query_scalar(
+        "INSERT INTO perspectives (name, owner_agent_id) VALUES ('bells', $1) RETURNING id",
+    )
+    .bind(w.reader)
+    .fetch_one(&pool)
+    .await
+    .expect("perspective");
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('bells', ARRAY['h0','h1']) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("frame");
+    for (sql, theme_or_frame) in [
+        (
+            "UPDATE claims SET truth_value = 0.9, embedding = $3::vector, theme_id = $2 \
+              WHERE id = ANY($1)",
+            theme,
+        ),
+        (
+            "INSERT INTO claim_frames (claim_id, frame_id, hypothesis_index) \
+             SELECT unnest($1::uuid[]), $2, 0 WHERE $3 <> ''",
+            frame,
+        ),
+        (
+            "INSERT INTO mass_functions (claim_id, frame_id, source_agent_id, masses) \
+             SELECT c.id, $2, c.agent_id, '{\"0\": 0.6, \"0,1\": 0.4}'::jsonb FROM claims c \
+              WHERE c.id = ANY($1) AND $3 <> ''",
+            frame,
+        ),
+        (
+            "INSERT INTO ds_combined_beliefs (claim_id, frame_id, scope_type, belief, \
+                                              plausibility, pignistic_prob) \
+             SELECT unnest($1::uuid[]), $2, 'global', 0.6, 1.0, 0.8 WHERE $3 <> ''",
+            frame,
+        ),
+        (
+            "INSERT INTO ds_bayesian_divergence (claim_id, frame_id, pignistic_prob, \
+                                                 bayesian_posterior, kl_divergence) \
+             SELECT unnest($1::uuid[]), $2, 0.8, 0.5, 0.2 WHERE $3 <> ''",
+            frame,
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(claims.to_vec())
+            .bind(theme_or_frame)
+            .bind(&vector)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    let read = |path: String| {
+        let w = &w;
+        async move {
+            let (status, out) = w
+                .call(Method::GET, &path, w.reader, &["claims:read"], None)
+                .await;
+            assert_eq!(status, 200, "{path}: {out}");
+            out
+        }
+    };
+    let rag = read("/api/v1/query/rag?query=bells&limit=20".into()).await;
+    assert_eq!(marks(&rag["results"], &claims), expected, "rag");
+    // A link that waits is not among the links a result counts.
+    let (status, out) = w
+        .post(
+            "/api/v1/candidates/edges",
+            w.author,
+            json!({"source_id": claims[0], "target_id": claims[1], "relationship": "cites"}),
+        )
+        .await;
+    assert_eq!(status, 201, "{out}");
+    let again = read("/api/v1/query/rag?query=bells&limit=20".into()).await;
+    let links = |page: &Value| {
+        let rows = page["results"].as_array().expect("results");
+        let row = rows.iter().find(|r| r["claim_id"] == json!(claims[0]));
+        row.expect("the first claim")["edge_count"].clone()
+    };
+    assert!(links(&rag).is_u64(), "PREMISE: {rag}");
+    assert_eq!(links(&again), links(&rag), "a waiting link is not counted");
+    for diverse in [false, true] {
+        let (status, found) = w
+            .post(
+                "/api/v1/search/semantic",
+                w.reader,
+                json!({"query": "bells", "limit": 20, "diverse": diverse}),
+            )
+            .await;
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(
+            found["centroid_dim_used"].is_u64(),
+            diverse,
+            "PREMISE: which search ran: {found}"
+        );
+        assert_eq!(marks(&found["results"], &claims), expected, "{diverse}");
+    }
+    let top = read("/api/v1/divergence/top?limit=10".into()).await;
+    assert_eq!(marks(&top, &claims), expected, "top divergence");
+
+    for route in [
+        "belief".to_string(),
+        "divergence".to_string(),
+        "belief/scoped?scope=global".to_string(),
+        "belief/all-scopes".to_string(),
+        format!("belief/lensed?frame_id={frame}&perspective_id={perspective}"),
+        format!("compare-methods?frame_id={frame}&hypothesis_index=0"),
+    ] {
+        let mut got = Vec::new();
+        for claim in claims {
+            let one = read(format!("/api/v1/claims/{claim}/{route}")).await;
+            assert!(one.is_object(), "{route}: {one}");
+            got.push(one["candidate_state"].clone());
+        }
+        assert_eq!(got, expected, "{route}");
+    }
+}
+
 /// A candidate that waits for another group's review does not stop a live
 /// write: claim and link are written, the answer does not name the candidate,
 /// and committing it afterwards names the live row it repeats.

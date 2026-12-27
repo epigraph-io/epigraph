@@ -360,3 +360,45 @@ async fn the_route_requires_a_bearer(pool: PgPool) {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{resp}");
     assert_eq!(provider.image_call_count(), 0);
 }
+
+/// A figure's claim that waits for review or was rejected (migration 417) says
+/// so; a committed one does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_figure_claim_that_is_not_committed_says_so(pool: PgPool) {
+    let (member, group) = seed_agent_with_group(&pool, "sketch-review").await;
+    let mut claims = Vec::new();
+    for state in ["committed", "candidate", "rejected"] {
+        let claim = seed_group_claim(&pool, member, group, &format!("{state} figure claim")).await;
+        seed_embedded_evidence(&pool, claim, "figure", SKETCH, state).await;
+        // Planted: a committed row does not become a candidate.
+        sqlx::raw_sql(&format!(
+            "SET session_replication_role = replica; \
+             UPDATE claims SET candidate_state = '{state}', \
+                    candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                    candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                    candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+              WHERE id = '{claim}'; \
+             RESET session_replication_role;"
+        ))
+        .execute(&pool)
+        .await
+        .expect("plant the state");
+        claims.push((claim, state));
+    }
+    let app = app(&pool, Some(multimodal())).await;
+    let (status, body) = post(&app, &json!({ "image_base64": SKETCH }), Some(member)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (claim, state) in claims {
+        let row = body["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .find(|r| r["claim_id"] == json!(claim))
+            .unwrap_or_else(|| panic!("no {state} claim in {body}"));
+        let expected = match state {
+            "committed" => Value::Null,
+            state => json!(state),
+        };
+        assert_eq!(row["candidate_state"], expected, "{body}");
+    }
+}

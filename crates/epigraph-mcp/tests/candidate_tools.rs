@@ -574,6 +574,218 @@ async fn readers_mark_what_is_not_committed(pool: PgPool) {
     }
 }
 
+/// The readers of beliefs, lineage, themes, workflows and match pairs mark what
+/// is not committed as the claim reads above do.
+#[sqlx::test(migrations = "../../migrations")]
+async fn belief_lineage_and_listing_readers_mark_what_is_not_committed(pool: PgPool) {
+    fn p<T: serde::de::DeserializeOwned>(value: Value) -> T {
+        serde_json::from_value(value).expect("params")
+    }
+    let w = world(pool).await;
+    let claims = [
+        w.claim("The gauge rose. The valve opened.", false).await,
+        w.claim("The gauge fell. The valve closed.", true).await,
+        w.claim("The gauge broke. The valve jammed.", true).await,
+    ];
+    // A flat workflow is a claim whose content is its plan.
+    let plan = |n: u8| json!({"goal": format!("read gauge {n}"), "steps": ["look"]}).to_string();
+    let flows = [
+        w.claim(&plan(1), false).await,
+        w.claim(&plan(2), true).await,
+        w.claim(&plan(3), true).await,
+    ];
+    let rejected = [claims[2], flows[2]];
+    w.decide(false, w.colleague, "reject", &rejected).await;
+    let expected = vec![Value::Null, json!("candidate"), json!("rejected")];
+    // The mark of each claim's row, found by `key`.
+    let marks = |rows: &Value, key: &str, claims: &[Uuid]| -> Vec<Value> {
+        let state = |claim: &Uuid| {
+            rows.as_array()
+                .unwrap_or_else(|| panic!("no rows in {rows}"))
+                .iter()
+                .find(|r| {
+                    r[key]
+                        .as_str()
+                        .is_some_and(|k| k.ends_with(&claim.to_string()))
+                })
+                .unwrap_or_else(|| panic!("no {claim} by {key} in {rows}"))["candidate_state"]
+                .clone()
+        };
+        claims.iter().map(state).collect()
+    };
+    let viewer = w.viewer(w.reader).await;
+    let (server, viewer) = (&w.server, &viewer);
+
+    let theme: Uuid = sqlx::query_scalar(
+        "INSERT INTO claim_themes (label, description) VALUES ('pumps', 'test') RETURNING id",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .expect("theme");
+    let perspective: Uuid = sqlx::query_scalar(
+        "INSERT INTO perspectives (name, owner_agent_id) VALUES ('pumps', $1) RETURNING id",
+    )
+    .bind(w.reader)
+    .fetch_one(&w.pool)
+    .await
+    .expect("perspective");
+    let frame: Uuid =
+        sqlx::query_scalar("SELECT frame_id FROM mass_functions WHERE claim_id = $1 LIMIT 1")
+            .bind(claims[0])
+            .fetch_one(&w.pool)
+            .await
+            .expect("the frame a submission writes to");
+    for (sql, with) in [
+        ("UPDATE claims SET theme_id = $2 WHERE id = ANY($1)", theme),
+        (
+            "INSERT INTO ds_combined_beliefs (claim_id, frame_id, scope_type, scope_id, belief, \
+                                              plausibility, pignistic_prob) \
+             SELECT c, (SELECT frame_id FROM mass_functions WHERE claim_id = c LIMIT 1), \
+                    'perspective', $2, 0.6, 1.0, 0.8 FROM unnest($1::uuid[]) c",
+            perspective,
+        ),
+        (
+            "INSERT INTO ds_bayesian_divergence (claim_id, frame_id, pignistic_prob, \
+                                                 bayesian_posterior, kl_divergence) \
+             SELECT unnest($1::uuid[]), $2, 0.8, 0.5, 0.2",
+            frame,
+        ),
+    ] {
+        sqlx::query(sql)
+            .bind(claims.to_vec())
+            .bind(with)
+            .execute(&w.pool)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = ANY($1)")
+        .bind(flows.to_vec())
+        .execute(&w.pool)
+        .await
+        .expect("the workflow label");
+
+    // One claim per call.
+    let mut singles: std::collections::BTreeMap<&str, Vec<Value>> = Default::default();
+    for claim in claims {
+        let mut scoped = json!({
+            "claim_id": claim, "scope_type": "perspective", "scope_id": perspective,
+        });
+        let stored = tools::ds::scoped_belief(server, viewer, p(scoped.clone())).await;
+        scoped["frame_id"] = json!(frame);
+        let computed = tools::ds::scoped_belief(server, viewer, p(scoped)).await;
+        let diverged = tools::ds::get_divergence(server, viewer, p(json!({"claim_id": claim})));
+        let compared = tools::ds::compare_methods(
+            server,
+            viewer,
+            p(json!({"claim_id": claim, "frame_id": frame, "hypothesis_index": 0})),
+        );
+        for (name, got) in [
+            ("scoped_belief, stored", stored),
+            ("scoped_belief, computed", computed),
+            ("get_divergence", diverged.await),
+            ("compare_methods", compared.await),
+        ] {
+            let got = json_of(&got.unwrap_or_else(|e| panic!("{name}: {e:?}")));
+            singles
+                .entry(name)
+                .or_default()
+                .push(got["candidate_state"].clone());
+        }
+    }
+    for (name, got) in singles {
+        assert_eq!(got, expected, "{name}");
+    }
+
+    // Lineage: a bundle or a chain per claim, whose root is the claim.
+    for (shape, rows, key) in [("bundle", "entities", "@id"), ("chain", "nodes", "id")] {
+        let mut found = Vec::new();
+        for claim in claims {
+            let params = p(json!({"claim_id": claim, "shape": shape}));
+            let got = tools::provenance::get_provenance(server, viewer, params).await;
+            let got = json_of(&got.expect("get_provenance"));
+            let list = got[rows].as_array();
+            let list = list.unwrap_or_else(|| panic!("{shape}: no {rows} in {got}"));
+            let own = |r: &&Value| {
+                r[key]
+                    .as_str()
+                    .is_some_and(|k| k.ends_with(&claim.to_string()))
+            };
+            let root = list.iter().find(own);
+            found.push(root.unwrap_or_else(|| panic!("{got}"))["candidate_state"].clone());
+        }
+        assert_eq!(found, expected, "{shape}");
+    }
+
+    // Lists.
+    let screened =
+        tools::atomicity::screen_claim_atomicity(server, viewer, p(json!({"claim_ids": claims})))
+            .await;
+    let screened = json_of(&screened.expect("screen"));
+    assert_eq!(marks(&screened["claims"], "claim_id", &claims), expected);
+    let compound = tools::atomicity::query_compound_claims(
+        server,
+        viewer,
+        p(json!({"population": "all", "min_conjuncts": 2, "limit": 50})),
+    )
+    .await;
+    let compound = json_of(&compound.expect("query_compound_claims"));
+    assert_eq!(marks(&compound["claims"], "claim_id", &claims), expected);
+    let themed = tools::themes::get_theme(
+        server,
+        viewer,
+        p(json!({"theme_id": theme, "members_limit": 10})),
+    )
+    .await;
+    let themed = json_of(&themed.expect("get_theme"));
+    assert_eq!(marks(&themed["members"], "claim_id", &claims), expected);
+    let found = tools::workflows::find_workflow(
+        server,
+        viewer,
+        p(json!({"goal": "read gauge", "min_truth": 0.0, "limit": 20})),
+    )
+    .await;
+    let found = json_of(&found.expect("find_workflow"));
+    assert_eq!(marks(&found, "workflow_id", &flows), expected);
+    let listed =
+        tools::workflow_hierarchical::list_workflows(server, viewer, p(json!({"limit": 50}))).await;
+    let listed = json_of(&listed.expect("list_workflows"));
+    assert_eq!(marks(&listed["workflows"], "workflow_id", &flows), expected);
+
+    // A pair marks each side.
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        sqlx::query(
+            "INSERT INTO match_candidates (claim_a, claim_b, score, features, status) \
+             VALUES (LEAST($1, $2), GREATEST($1, $2), 0.9, '{}'::jsonb, 'pending')",
+        )
+        .bind(claims[a])
+        .bind(claims[b])
+        .execute(&w.pool)
+        .await
+        .expect("pair");
+    }
+    let pending = tools::matching::list_match_candidates(server, viewer, p(json!({}))).await;
+    let matched = tools::matching::find_cross_source_matches(
+        server,
+        viewer,
+        p(json!({"claim_id": claims[0]})),
+    )
+    .await;
+    let pending = json_of(&pending.expect("list_match_candidates"));
+    let matched = json_of(&matched.expect("find_cross_source_matches"))["candidates"].clone();
+    for (rows, pairs) in [(&pending, 3), (&matched, 2)] {
+        let rows = rows.as_array().unwrap_or_else(|| panic!("{rows}"));
+        assert_eq!(rows.len(), pairs, "{rows:?}");
+        for row in rows {
+            for side in ["claim_a", "claim_b"] {
+                let at = claims.iter().position(|c| row[side] == json!(c));
+                let state = &row[format!("{side}_candidate_state")];
+                assert_eq!(*state, expected[at.expect("a known claim")], "{row}");
+            }
+        }
+    }
+}
+
 /// A link that waits for another group's review stops none of the tools that
 /// write it live, and committing it afterwards names the live one.
 #[sqlx::test(migrations = "../../migrations")]

@@ -421,8 +421,13 @@ pub async fn list_workflows(
                 rows.last().map(|r| r.id).or(flat_after),
             ));
         }
+        let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
+        let uncommitted =
+            epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, viewer, &ids, &[])
+                .await
+                .map_err(internal_error)?;
         for r in rows {
-            workflows.push(serde_json::json!({
+            let mut row = serde_json::json!({
                 "store": "flat",
                 "workflow_id": r.id,
                 "content": r.content,
@@ -431,7 +436,11 @@ pub async fn list_workflows(
                 "is_current": r.is_current,
                 "deprecated": !r.is_current,
                 "portability": serde_json::Value::Null,
-            }));
+            });
+            if let Some(state) = uncommitted.state_of(r.id) {
+                row["candidate_state"] = state.into();
+            }
+            workflows.push(row);
         }
     }
     read.commit().await.map_err(internal_error)?;

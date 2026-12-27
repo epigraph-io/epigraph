@@ -400,6 +400,20 @@ impl CandidateStateRepository {
         Ok(found)
     }
 
+    /// [`Self::uncommitted_among`] for one claim: its `candidate_state` when it
+    /// is not committed and this session can see it.
+    ///
+    /// # Errors
+    /// As [`Self::uncommitted_among`].
+    pub async fn uncommitted_state(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<String>, DbError> {
+        let found = Self::uncommitted_among(conn, viewer, &[claim_id], &[]).await?;
+        Ok(found.state_of(claim_id))
+    }
+
     /// Commit or reject the candidate edges among `ids` the viewer may write;
     /// returns the edges decided. An id that is not a candidate, or not
     /// writable by the viewer, is left as it is and not returned.

@@ -1393,6 +1393,10 @@ pub async fn scoped_belief(
     // perspective's source-reliability map — rather than reading the cache. This
     // reflects current evidence no matter how it was ingested.
     let mut read = server.read_as(viewer, "scoped_belief").await?;
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_state(&mut read, viewer, claim_id)
+            .await
+            .map_err(internal_error)?;
     if scope_type == "perspective" {
         if let Some(frame_id_str) = params.frame_id.as_deref() {
             let frame_id = parse_uuid(frame_id_str)?;
@@ -1425,6 +1429,7 @@ pub async fn scoped_belief(
                 mass_on_conflict: interval.mass_on_conflict,
                 mass_on_missing: interval.mass_on_missing,
                 pignistic_prob: Some(interval.pignistic_prob),
+                candidate_state,
             });
         }
     }
@@ -1448,6 +1453,7 @@ pub async fn scoped_belief(
         mass_on_conflict: row.mass_on_empty,
         mass_on_missing: row.mass_on_missing,
         pignistic_prob: row.pignistic_prob,
+        candidate_state,
     })
 }
 
@@ -1459,6 +1465,10 @@ pub async fn get_divergence(
     let claim_id = parse_uuid(&params.claim_id)?;
 
     let mut read = server.read_as(viewer, "get_divergence").await?;
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_state(&mut read, viewer, claim_id)
+            .await
+            .map_err(internal_error)?;
     let row = DivergenceRepository::get_latest(&mut *read, viewer, claim_id)
         .await
         .map_err(internal_error)?
@@ -1476,6 +1486,7 @@ pub async fn get_divergence(
         bayesian_posterior: row.bayesian_posterior,
         kl_divergence: row.kl_divergence,
         computed_at: row.computed_at.to_rfc3339(),
+        candidate_state,
     })
 }
 

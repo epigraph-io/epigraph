@@ -4647,6 +4647,7 @@ impl ClaimRepository {
                         SELECT COUNT(*)
                         FROM edges e
                         WHERE (e.source_id = c.id OR e.target_id = c.id)
+                          AND e.candidate_state = 'committed'
                           /* {{EDGE_VISIBILITY:e}} */
                     ), 0) as edge_count,
                     {compound} AS is_compound
