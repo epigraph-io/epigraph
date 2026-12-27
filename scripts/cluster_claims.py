@@ -273,7 +273,7 @@ def load_centroids_from_db(conn, run_id=None):
 
     Returns (centroids, run_id, cluster_ids): row i of `centroids` is the
     centroid of cluster `cluster_ids[i]`. The ids need not be 0..k-1: a seal
-    deletes the centroid of a cluster whose members are all sealed (backlog
+    deletes the centroid of every cluster with a sealed member (backlog
     06cdffaa), so a run can have gaps, and `assign_batch` must write the
     stored id, never the row position.
     """

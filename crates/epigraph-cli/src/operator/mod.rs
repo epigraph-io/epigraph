@@ -223,9 +223,9 @@
 //!   the route's target-group conditions (admin of the group, maturity,
 //!   plurality).
 //! * `privatization purge-sealed-centroids --reason TEXT` — list (or, as the
-//!   table owner with `--apply`, delete and audit) the cluster centroids of
-//!   clusters whose members are all sealed, left by a seal before the seal
-//!   cleared them.
+//!   table owner with `--apply`, delete and audit) the centroid and
+//!   the memberships of every cluster with a sealed member, for claims sealed
+//!   before the seal deleted them; it replaces their runs' labels first.
 //! * `privatization clear-sealed-map-rows --reason TEXT` — the same for the
 //!   stored labels of sealed claims' clusters and their graph membership rows.
 //!

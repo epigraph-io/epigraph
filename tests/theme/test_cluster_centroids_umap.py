@@ -102,7 +102,7 @@ def test_reseeding_a_pre_222_row_clears_its_stale_padded_centroid(db, script_db)
 
 
 def test_a_run_with_a_deleted_cluster_loads_its_stored_ids(db, script_db):
-    """A seal deletes the centroid of a cluster whose members are all sealed
+    """A seal deletes the centroid of every cluster with a sealed member
     (backlog 06cdffaa), leaving a gap in the run's cluster ids. The load
     returns the stored ids beside the rows, so row i is not taken for
     cluster i."""
