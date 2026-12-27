@@ -467,8 +467,10 @@ pub async fn run_pipeline(
     let mut settled_one = false;
     let mut given_up_pairs = Vec::new();
     let mut failed: Vec<usize> = Vec::new();
-    // How many of `failed` the model is known to have worked after.
+    // How many of `failed` the model is known to have worked after. They are
+    // counted at once, so that a run that is killed later has counted them.
     let mut proven = 0usize;
+    let mut parked_pairs = Vec::new();
     let mut failures_in_a_row = 0usize;
     // The parts of the batches whose call failed. They wait until every other
     // batch had its turn, because nothing says that they ever get a reply.
@@ -616,6 +618,11 @@ pub async fn run_pipeline(
             }
         }
         if works {
+            parked_pairs.extend(
+                dispatch
+                    .count_failures(&candidates, run_id, &failed[proven..])
+                    .await?,
+            );
             proven = failed.len();
             for i in unproven.drain(..) {
                 dispatch.give_up(&candidates, run_id, i).await?;
@@ -628,19 +635,17 @@ pub async fn run_pipeline(
         let control = inputs.verifier.ask_control().await?;
         model_calls += control.model_calls;
         control_answered = Some(control.answered);
+        // On a model that does not work, a failure says nothing about its pair.
         if control.answered {
-            proven = failed.len();
+            parked_pairs.extend(
+                dispatch
+                    .count_failures(&candidates, run_id, &failed[proven..])
+                    .await?,
+            );
             for i in unproven.drain(..) {
                 dispatch.give_up(&candidates, run_id, i).await?;
                 given_up_pairs.push(mid_pairs[i]);
             }
-        }
-    }
-    // On a model that does not work, a failure says nothing about its pair.
-    let mut parked_pairs = Vec::new();
-    for &i in &failed[..proven] {
-        if dispatch.count_failure(&candidates, run_id, i).await? >= FAILED_RUNS_BEFORE_PARKING {
-            parked_pairs.push(mid_pairs[i]);
         }
     }
     skipped_no_verdict += failed.len();
@@ -830,29 +835,35 @@ impl Dispatch<'_> {
         Ok(())
     }
 
-    /// Count on the pair's candidate that its call failed. The failures counted
-    /// so far; 0 for a pair that takes no note.
-    async fn count_failure(
+    /// Count on the candidates of the pairs at `failed` that their call failed.
+    /// Those of them that are now parked. A pair without a digest takes no note.
+    async fn count_failures(
         &self,
         candidates: &MatchCandidateRepo,
         run_id: Uuid,
-        i: usize,
-    ) -> anyhow::Result<i32> {
-        let Some(digest) = &self.digests[i] else {
-            return Ok(0);
-        };
-        let (a, b) = self.pairs[i];
-        let f = &self.features[i];
-        let runs = candidates
-            .note_failed(
-                (a.min(b), a.max(b)),
-                f.score,
-                serde_json::to_value(f)?,
-                run_id,
-                digest,
-            )
-            .await?;
-        Ok(runs.unwrap_or(0))
+        failed: &[usize],
+    ) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        let mut parked = Vec::new();
+        for &i in failed {
+            let Some(digest) = &self.digests[i] else {
+                continue;
+            };
+            let (a, b) = self.pairs[i];
+            let f = &self.features[i];
+            let runs = candidates
+                .note_failed(
+                    (a.min(b), a.max(b)),
+                    f.score,
+                    serde_json::to_value(f)?,
+                    run_id,
+                    digest,
+                )
+                .await?;
+            if runs.is_some_and(|runs| runs >= FAILED_RUNS_BEFORE_PARKING) {
+                parked.push((a, b));
+            }
+        }
+        Ok(parked)
     }
 
     async fn act(&self, i: usize, verdict: Verdict, tally: &mut Tally) -> anyhow::Result<()> {

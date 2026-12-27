@@ -1234,6 +1234,19 @@ async fn a_failure_is_counted_once_an_hour(pool: PgPool) {
     }
 }
 
+/// A failure is counted as soon as the model is known to work, not when the run
+/// ends: a run that breaks off later has counted it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_that_breaks_off_has_counted_its_failures(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 2).await;
+    let script = [Answer::CallFailed, Answer::Error];
+    let (outcome, asked) = run_as(&pool, &pairs, &script, 9, Some("v1"), false).await;
+    let error = outcome.expect_err("the verifier broke");
+    assert_eq!(error.to_string(), "scripted error");
+    assert_eq!(asked, vec![0, 1]);
+    assert_eq!(failed_runs(&pool, &pairs).await, [1, 0]);
+}
+
 /// Of two runs that ask about a pair at once, one gets a verdict and the other's
 /// call then fails. The verdict stands and can be promoted. A failure to ask
 /// about something else is noted beside it.
