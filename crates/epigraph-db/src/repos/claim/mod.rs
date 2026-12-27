@@ -11675,6 +11675,9 @@ impl ClaimRepository {
     ///   are a legitimate corpus fact, not a duplicate to collapse.
     /// - claims whose `supersedes` is already set have been merged or
     ///   deduplicated once; re-processing them would rewrite settled lineage.
+    /// - claims waiting for review or rejected (migration 417) are left to
+    ///   their review, here and in [`Self::nearest_neighbors_of_claim`]:
+    ///   [`Self::mark_duplicate_act_conn`] would refuse the pair.
     ///
     /// Ordered by `created_at, id`, OLDEST first. The sweep is resumable by
     /// design, since the corpus is far larger than one invocation should touch:
@@ -11702,6 +11705,7 @@ impl ClaimRepository {
             SELECT id, truth_value, created_at
             FROM claims
             WHERE is_current
+              AND candidate_state = 'committed'
               AND embedding IS NOT NULL
               AND supersedes IS NULL
               AND NOT (labels @> ARRAY['telemetry']::text[])
@@ -11760,6 +11764,7 @@ impl ClaimRepository {
             SELECT count(*)
             FROM claims
             WHERE id = ANY($3)
+              AND candidate_state = 'committed'
               AND NOT (labels @> ARRAY['telemetry']::text[])
               AND properties->>'level' IS NULL
               AND ($1::uuid[] IS NULL OR agent_id = ANY($1))
@@ -11779,7 +11784,8 @@ impl ClaimRepository {
         .await?)
     }
 
-    /// Nearest `is_current` neighbours of a STORED claim, by cosine distance.
+    /// Nearest committed `is_current` neighbours of a STORED claim, by cosine
+    /// distance.
     ///
     /// Mirrors [`Self::nearest_by_embedding`] but seeds from a row already in
     /// the table rather than a caller-supplied vector, which is what a sweep
@@ -11815,6 +11821,7 @@ impl ClaimRepository {
                    )) AS "distance!"
             FROM claims c2
             WHERE c2.is_current
+              AND c2.candidate_state = 'committed'
               AND c2.embedding IS NOT NULL
               AND c2.supersedes IS NULL
               AND c2.id != $1

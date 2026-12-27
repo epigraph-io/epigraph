@@ -14,8 +14,9 @@
 //!
 //! # The groups, and which claim survives
 //!
-//! A group is every claim with `is_current` sharing one `(content_hash,
-//! agent_id)`, when there are at least two ([`plan`]). Its survivor is the
+//! A group is every committed claim with `is_current` sharing one
+//! `(content_hash, agent_id)`, when there are at least two ([`plan`]). A claim
+//! that waits for review or was rejected (migration 417) is in no group. Its survivor is the
 //! OLDEST member (`created_at`, then id), except that a member which itself
 //! supersedes a claim cannot be marked a duplicate (the act refuses a claim
 //! that already has a `supersedes`), so when exactly one member supersedes
@@ -55,7 +56,7 @@
 //!
 //! Maintenance DSN only (`operator::connect`), asserted able to bypass row
 //! security (a filtered census would short the counts and miss a retracted
-//! identity edge). The census reads every current
+//! identity edge). The census reads every current committed
 //! claim grouped by `(content_hash, agent_id)`, ONCE (it is heavy:
 //! `--statement-timeout`); a dry run does it in a READ ONLY transaction and
 //! prints the counts and a bounded sample of groups (ids only). `--apply`
@@ -307,7 +308,7 @@ async fn census(conn: &mut PgConnection, o: &Options) -> anyhow::Result<Plan> {
                 array_agg(c.supersedes IS NOT NULL ORDER BY c.created_at, c.id), \
                 count(DISTINCT (c.owner_group_id, c.visibility::text)) > 1 \
            FROM claims c \
-          WHERE c.is_current \
+          WHERE c.is_current AND c.candidate_state = 'committed' \
           GROUP BY c.content_hash, c.agent_id \
          HAVING count(*) > 1 \
           ORDER BY min(c.created_at), min(c.id::text)",

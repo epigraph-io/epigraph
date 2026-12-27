@@ -1059,8 +1059,10 @@ The retracting claim is untouched, and no claim is created.
 
 **Refusals** (nothing written): the claim names itself; an empty reason;
 either claim missing or unreadable (both answered `claim <id> not found`, so
-the answer is no existence oracle); the claim already retired; the retracting
-claim not current; the retracting claim neither public nor in a group the
+the answer is no existence oracle); the claim already retired; the claim
+waiting for review (commit or reject it first; a rejected one can be
+retracted); the retracting claim not current, or not committed (waiting for
+review, or rejected); the retracting claim neither public nor in a group the
 acting session writes (FA04). The acting session is the caller's, or on the
 `claims:admin` borrow this server agent's stamp, so a borrowing caller may name
 a private claim it can only read when the server agent writes its group.
@@ -1373,6 +1375,11 @@ when its own `supersedes` is empty: the claim keeps the retirement record it
 has, and an un-mark cannot make a retracted claim current again. This refusal,
 "already superseded" and "canonical ... is not current" are caller errors:
 `INVALID_REQUEST` with `data.kind = "conflict"` and `data.retryable = false`.
+
+**Only a committed claim can be the canonical** (backlog d24e7189). A canonical
+that waits for review, or was rejected, is refused the same way, and so is a
+duplicate that waits for review: commit or reject it first. A rejected claim
+can be marked a duplicate of a committed one.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows

@@ -955,3 +955,81 @@ async fn a_claim_that_is_not_committed_is_not_superseded_or_consolidated(pool: P
     .await
     .expect("a branch retires nothing");
 }
+
+/// Marking a duplicate and retracting retire a claim in favour of another, so
+/// they keep the same rule: the claim that stays has to be committed, and one
+/// that waits for review is decided first. A rejected claim may be retired in
+/// favour of a committed one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_is_marked_or_retracted_only_in_favour_of_a_committed_one(pool: PgPool) {
+    async fn put_aside(
+        conn: &mut PgConnection,
+        act: &str,
+        claim: Uuid,
+        for_claim: Uuid,
+    ) -> Result<(), DbError> {
+        match act {
+            "mark" => {
+                ClaimRepository::mark_duplicate_act_conn(conn, claim.into(), for_claim.into())
+                    .await
+                    .map(drop)
+            }
+            "retract" => ClaimRepository::retract_act_conn(
+                conn,
+                None,
+                claim.into(),
+                for_claim.into(),
+                "retract_claim",
+                "it was wrong",
+            )
+            .await
+            .map(drop),
+            other => panic!("no act {other}"),
+        }
+    }
+    let w = world(pool).await;
+    let (agent, group) = w.writer;
+    let viewer = w.viewer(agent).await;
+    let current = |id: Uuid| {
+        sqlx::query_scalar::<_, bool>("SELECT is_current FROM claims WHERE id = $1")
+            .bind(id)
+            .fetch_one(&w.pool)
+    };
+    for act in ["mark", "retract"] {
+        let live = w.claim(&format!("live: {act}"), group, "committed").await;
+        let waiting = w
+            .claim(&format!("waiting: {act}"), group, "candidate")
+            .await;
+        let rejected = w
+            .claim(&format!("rejected: {act}"), group, "candidate")
+            .await;
+        w.reject(agent, rejected).await;
+
+        for (claim, for_claim) in [(live, waiting), (live, rejected), (waiting, live)] {
+            let named = if claim == live { for_claim } else { claim };
+            let mut tx = w.app.begin_as(&viewer).await.expect("begin");
+            let refused = put_aside(&mut tx, act, claim, for_claim)
+                .await
+                .expect_err(act);
+            tx.commit().await.expect("commit");
+            let DbError::Refused { kind, message } = &refused else {
+                panic!("{act}: {refused:?}");
+            };
+            assert_eq!(*kind, RefusalKind::State, "{act}: {message}");
+            assert!(message.contains(&named.to_string()), "{act}: {message}");
+            let expected = (named == waiting).then_some(waiting);
+            assert_eq!(refused.waiting_candidate_id(), expected, "{act}: {message}");
+            assert!(current(claim).await.expect("read"), "{act}: {message}");
+        }
+
+        w.commit(agent, CandidateKind::Claim, waiting).await;
+        for (claim, for_claim) in [(rejected, live), (live, waiting)] {
+            let mut tx = w.app.begin_as(&viewer).await.expect("begin");
+            put_aside(&mut tx, act, claim, for_claim)
+                .await
+                .unwrap_or_else(|e| panic!("{act}: {e}"));
+            tx.commit().await.expect("commit");
+            assert!(!current(claim).await.expect("read"), "{act}");
+        }
+    }
+}

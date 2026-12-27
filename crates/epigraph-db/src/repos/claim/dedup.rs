@@ -1409,15 +1409,21 @@ async fn mark_duplicate_act(
     // has to follow or refuse. A plain read, not FOR SHARE
     // (that would take the UPDATE policy on the caller's stamped session); a
     // concurrent retirement after it makes an ordinary chain, which the
-    // un-mark already orders.
-    let canon_current: Option<bool> = sqlx::query_scalar(
+    // un-mark already orders. It must also be COMMITTED (migration 417): a mark
+    // retires a claim, and only a claim that is part of the graph may stand in
+    // its place. No lock is needed for that either, since a committed claim
+    // stays committed.
+    let canon: Option<(bool, String)> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
-        SELECT COALESCE(is_current, true) FROM claims WHERE id = $1"#,
+        SELECT COALESCE(is_current, true), candidate_state::text FROM claims WHERE id = $1"#,
     )
     .bind(canon_uuid)
     .fetch_optional(&mut *conn)
     .await?;
-    match canon_current {
+    match canon
+        .as_ref()
+        .map(|(current, state)| (*current, state.as_str()))
+    {
         None => {
             return Err(DbError::NotFound {
                 entity: "Claim".into(),
@@ -1425,7 +1431,7 @@ async fn mark_duplicate_act(
             })
         }
         // State: the canonical was retired before this mark.
-        Some(false) => {
+        Some((false, _)) => {
             return Err(DbError::Refused {
                 kind: crate::RefusalKind::State,
                 message: format!(
@@ -1434,16 +1440,28 @@ async fn mark_duplicate_act(
                 ),
             })
         }
-        Some(true) => {}
+        Some((true, "committed")) => {}
+        Some((true, "candidate")) => return Err(DbError::waiting_candidate("claim", canon_uuid)),
+        // State: a rejected claim is a record, not part of the graph.
+        Some((true, _)) => {
+            return Err(DbError::Refused {
+                kind: crate::RefusalKind::State,
+                message: format!(
+                    "mark_duplicate: canonical {canon_uuid} was rejected in review, so no claim \
+                     can be marked a duplicate of it; nothing was written"
+                ),
+            })
+        }
     }
-    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+    let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
-        SELECT supersedes, COALESCE(is_current, true) FROM claims WHERE id = $1 FOR UPDATE"#,
+        SELECT supersedes, COALESCE(is_current, true), candidate_state = 'candidate'
+          FROM claims WHERE id = $1 FOR UPDATE"#,
     )
     .bind(dup_uuid)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((existing, dup_current)) = row else {
+    let Some((existing, dup_current, dup_waits)) = row else {
         return Err(DbError::NotFound {
             entity: "Claim".into(),
             id: dup_uuid,
@@ -1470,6 +1488,11 @@ async fn mark_duplicate_act(
                  that is not current as a duplicate"
             ),
         });
+    }
+    if dup_waits {
+        // State: a claim waiting for review leaves the queue by a decision on
+        // it. A rejected claim may be marked: the mark changes no live claim.
+        return Err(DbError::waiting_candidate("claim", dup_uuid));
     }
     // Null both embedding columns in the same statement as is_current=false
     // so the CHECK constraint chk_deprecated_no_embedding (migration 052)
