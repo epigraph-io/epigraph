@@ -24,7 +24,7 @@
 //! - `anthropic` (default) — direct API, requires `ANTHROPIC_API_KEY` or OAuth token
 //! - `mock` — returns empty results (for testing)
 
-use epigraph_cli::enrichment::llm_client::{create_llm_client, LlmProvider};
+use epigraph_cli::enrichment::llm_client::{create_llm_client, typed_answer, LlmProvider};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -321,7 +321,7 @@ async fn call_llm(
         .map_err(|e| format!("LLM error: {e}"))?;
 
     let relationships: Vec<LlmRelationship> =
-        serde_json::from_value(json_value).map_err(|e| format!("Failed to parse LLM JSON: {e}"))?;
+        typed_answer(json_value).map_err(|e| format!("Failed to parse LLM JSON: {e}"))?;
 
     Ok(relationships)
 }
@@ -464,7 +464,10 @@ async fn classify_and_submit(
             }
 
             if !VALID_RELATIONSHIPS.contains(&rel.relationship.as_str()) {
-                eprintln!("  SKIP: invalid relationship type '{}'", rel.relationship);
+                eprintln!(
+                    "  SKIP: invalid relationship type ({} bytes, not shown)",
+                    rel.relationship.len()
+                );
                 continue;
             }
 

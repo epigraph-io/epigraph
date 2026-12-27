@@ -19,9 +19,8 @@
 //! 2. **Every direct `require_owner_or_admin(` call is registered**
 //!    ([`DIRECT_GATE_CALLS`]). An edit verb's ownership gate goes through
 //!    `CallerAuthority::must_own`; a direct call is a gate with its own shape
-//!    (`resolve_backlog_item`, supersede's `begin_claim_act`, label dedup's
-//!    per-member control), and a new one is reviewed into the register.
-//!    Since ownership P1 every one of them holds on both transports. Without
+//!    (`resolve_backlog_item`, supersede's `begin_claim_act`),
+//!    and a new one is reviewed into the register. Since ownership P1 every one of them holds on both transports. Without
 //!    the register, `if let Some(t) = auth { require_owner_or_admin(..) }`
 //!    would bring an ad hoc HTTP-only branch back past scan 1.
 //!
@@ -64,10 +63,6 @@ const DIRECT_GATE_CALLS: &[(&str, usize)] = &[
     // write transaction). P1 removed `gate_retirement_label`: the retirement
     // label is gated by `must_own` with every other label.
     ("tools/claims.rs", 2),
-    // `claim_control`, each member's gate (Content for a mark, Label for a
-    // relabel). P1 removed the retirement-label prediction, which
-    // `claim_control`'s Label ask now covers.
-    ("tools/label_dedup.rs", 1),
     // `begin_claim_act`: the act's claim and, for a mark, the canonical it is
     // marked onto. P1 removed the un-mark's `LinkRecheck` and
     // `mark_duplicates_onto`'s link re-decision with the operator-link arms
@@ -174,7 +169,6 @@ fn the_scan_covers_the_tool_modules_and_the_dispatcher() {
         "tools/claims.rs",
         "tools/perspectives.rs",
         "tools/events.rs",
-        "tools/label_dedup.rs",
         "tools/viewer.rs",
         "tools/workflow_authority.rs",
     ] {

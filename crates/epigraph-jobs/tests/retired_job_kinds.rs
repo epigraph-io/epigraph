@@ -58,6 +58,10 @@ fn only_the_four_kinds_without_a_handler_are_retired() {
             &serde_json::json!({ "claim_id": ID }),
         ),
         stored(
+            "EvidenceEmbeddingGeneration",
+            &serde_json::json!({ "evidence_id": ID }),
+        ),
+        stored(
             "PrivatizationApply",
             &serde_json::json!({ "plan_id": ID, "dispatched_by": ID, "correlation_id": "c" }),
         ),

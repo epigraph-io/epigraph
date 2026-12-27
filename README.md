@@ -99,7 +99,8 @@ does not start them:
   claim with a newer one, and a challenger can withdraw a challenge.
 - **Belief.** Dempster-Shafer combination over frames, with perspectives that
   re-weight sources when a belief is read. `compare_methods` shows one
-  claim's evidence under several combination rules side by side.
+  claim's evidence under several combination rules side by side, and
+  `list_claim_bbas` lists the mass functions stored for it.
 - **Recall.** Hybrid semantic and lexical search over MCP (`recall`,
   `recall_with_context`) and HTTP (`POST /api/v1/recall`,
   `POST /api/v1/recall/context`). Options add a theme-based route, retired

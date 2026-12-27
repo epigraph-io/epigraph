@@ -92,6 +92,7 @@ async fn ingest_reporting_create_leaves_last_match_scan_at_null(pool: PgPool) {
         &claim,
         TenancyDecl::Inherited,
         None,
+        None,
     )
     .await
     .expect("create_signed_reporting_conn");

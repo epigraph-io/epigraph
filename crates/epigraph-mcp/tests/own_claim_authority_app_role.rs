@@ -275,6 +275,7 @@ fn supersede_params(claim: Uuid) -> SupersedeClaimParams {
         content: format!("a correction of {claim}"),
         truth_value: 0.6,
         reason: "oa1 test".to_string(),
+        cause: None,
     }
 }
 

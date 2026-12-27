@@ -13,15 +13,22 @@ The model is loaded LAZILY on first /nli call so the process starts
 (and `import app` in tests) without pulling weights. Set NLI_STUB=1 to
 short-circuit the model entirely and return a deterministic lexical
 stub -- the only mode usable on the 2.7GB-free / no-GPU build box.
+
+Every path but /health needs `Authorization: Bearer <NLI_SERVICE_TOKEN>`,
+and a request body is refused above MAX_BODY_BYTES before it is parsed
+(RequestGuard below). Without NLI_SERVICE_TOKEN set nothing is scored.
 """
 from __future__ import annotations
 
+import hmac
 import os
 import threading
 from typing import Optional
 
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
 
 # MNLI head label order for the DeBERTa-v3-MNLI family is
 # [entailment, neutral, contradiction] (id2label of the published
@@ -31,14 +38,97 @@ LABELS = ("entailment", "neutral", "contradiction")
 MODEL_NAME = os.environ.get(
     "NLI_MODEL", "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
 )
+# How much of each input the model is given; longer text is cut to it.
 MAX_CHARS = int(os.environ.get("NLI_MAX_CHARS", "4000"))
+# The longest input accepted at all; a longer one is refused with 422.
+MAX_INPUT_CHARS = 20_000
+# The largest request body read, in bytes; a larger one is refused with 413.
+# It holds two inputs of MAX_INPUT_CHARS even with every character escaped as
+# a \uXXXX surrogate pair (12 bytes), so no valid request reaches it.
+# Caddyfile.snippet states the same limit.
+MAX_BODY_BYTES = 512 * 1024
 
 app = FastAPI(title="epigraph-nli", version="0.1.0")
 
 
+def _service_token() -> bytes:
+    return os.environ.get("NLI_SERVICE_TOKEN", "").strip().encode()
+
+
+class RequestGuard:
+    """Refuses a request without the bearer token, or with a body above
+    MAX_BODY_BYTES, before the application reads it.
+
+    A plain ASGI middleware, not a FastAPI dependency: FastAPI reads and
+    parses the whole body before it runs one. /health needs no token (it
+    scores nothing); its body is limited all the same. With no token
+    configured the service answers 503, so a forgotten setting cannot leave
+    it open.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        if scope["path"] != "/health":
+            token = _service_token()
+            if not token:
+                refusal = _refusal(503, "NLI_SERVICE_TOKEN is not configured")
+                await refusal(scope, receive, send)
+                return
+            scheme, _, given = headers.get("authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(
+                given.strip().encode(), token
+            ):
+                refusal = _refusal(401, "missing or invalid bearer token")
+                refusal.headers["WWW-Authenticate"] = "Bearer"
+                await refusal(scope, receive, send)
+                return
+
+        too_large = _refusal(413, f"request body exceeds {MAX_BODY_BYTES} bytes")
+        declared = headers.get("content-length", "")
+        if declared.isdecimal() and int(declared) > MAX_BODY_BYTES:
+            await too_large(scope, receive, send)
+            return
+        # A chunked body declares no length: count what arrives.
+        body = bytearray()
+        more = True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                return  # the client went away
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            if len(body) > MAX_BODY_BYTES:
+                await too_large(scope, receive, send)
+                return
+
+        replayed = False
+
+        async def replay():
+            nonlocal replayed
+            if replayed:
+                return await receive()
+            replayed = True
+            return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+        await self.app(scope, replay, send)
+
+
+def _refusal(status: int, detail: str) -> JSONResponse:
+    return JSONResponse({"detail": detail}, status_code=status)
+
+
+app.add_middleware(RequestGuard)
+
+
 class NliRequest(BaseModel):
-    premise: str = Field(..., min_length=1)
-    hypothesis: str = Field(..., min_length=1)
+    premise: str = Field(..., min_length=1, max_length=MAX_INPUT_CHARS)
+    hypothesis: str = Field(..., min_length=1, max_length=MAX_INPUT_CHARS)
 
 
 class NliResponse(BaseModel):

@@ -423,3 +423,64 @@ async fn evolve_step_on_a_lineage_less_world_owned_step_is_403_and_back_fills_no
         assert_eq!(lineage, None, "{edge_type}: no lineage was back-filled");
     }
 }
+
+/// Seal `claim` under `group`'s epoch 0, as the superuser: the ciphertext row
+/// alone, the content left as it is, so what the act answers is that row.
+async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(claim)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("seal");
+}
+
+/// `supersedes` on a sealed step is 409 `SEAL01` with nothing written: its
+/// successor would be stored in plaintext. `revises` supersedes nothing and is
+/// admitted, and so is `supersedes` once the step is unsealed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evolve_step_supersedes_of_a_sealed_step_is_409_and_writes_nothing(pool: PgPool) {
+    let (a, a_group) = seed_agent_with_group(&pool, "owner-a").await;
+    let parent = seed_group_claim(&pool, a, a_group, "A's sealed step").await;
+    seal(&pool, parent, a_group).await;
+    let state = app_role_state(&pool).await;
+
+    let content = format!("plaintext successor of a sealed step {}", Uuid::new_v4());
+    let (status, body) = evolve_as(&pool, &state, a, parent, &content, "supersedes").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.contains("SEAL01: ") && body.contains(&parent.to_string()),
+        "{body}"
+    );
+    assert_eq!(claims_with_content(&pool, &content).await, 0);
+    let still_current: bool = sqlx::query_scalar("SELECT is_current FROM claims WHERE id = $1")
+        .bind(parent)
+        .fetch_one(&pool)
+        .await
+        .expect("parent");
+    assert!(still_current, "the sealed step is untouched");
+
+    let content = format!("a branch beside a sealed step {}", Uuid::new_v4());
+    let (status, body) = evolve_as(&pool, &state, a, parent, &content, "revises").await;
+    assert_eq!(status, StatusCode::OK, "revises retires nothing: {body}");
+
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .expect("unseal");
+    let content = format!("successor of the unsealed step {}", Uuid::new_v4());
+    let (status, body) = evolve_as(&pool, &state, a, parent, &content, "supersedes").await;
+    assert_eq!(status, StatusCode::OK, "control: unsealed: {body}");
+}

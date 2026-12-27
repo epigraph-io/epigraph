@@ -259,6 +259,11 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     (
         "edges.rs",
+        "get_edge",
+        &["AgentDisclosureRepository::redact_authored_edges"],
+    ),
+    (
+        "edges.rs",
         "list_edges",
         &["AgentDisclosureRepository::redact_authored_edges"],
     ),
@@ -269,6 +274,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // `epigraph_agent_identity_links_of` on the same `read_as(viewer)`
     // connection, which withholds a link whose human the stamp may not see
     // named.
+    // `merged_into` (migration 476) runs on the same stamped connection: the
+    // definer answers an id only when that session may read both records.
     (
         "agents.rs",
         "get_agent",
@@ -276,6 +283,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "AgentDisclosureRepository::disclosure",
             "AgentLookupRepository::linked_identities",
             "AgentRepository::get_by_id",
+            "AgentRepository::merged_into",
         ],
     ),
     // stamped: the admin identity-unlink verb (migration 371) runs on the
@@ -292,6 +300,46 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // comes from the viewer, never from the request, so there is no other
     // agent's name to disclose.
     ("agents.rs", "get_me", &["AgentRepository::get_by_id"]),
+    // stamped: `GET /agents/author-naming` (backlog 95e46610) resolves the
+    // named agent to its id on `begin_claim_write(viewer)`, always rolled back,
+    // and returns the id alone. The idempotency record is the caller's own
+    // (row security). The verdict is the one the packet submit gives the same
+    // principal, `author_verdict` / `default_write` on the same transaction.
+    (
+        "agents.rs",
+        "author_naming",
+        &[
+            "AgentRepository::author_binding",
+            "AgentRepository::get_by_id",
+            "AgentRepository::get_by_public_key",
+            "SubmitIdempotencyRepository::find",
+        ],
+    ),
+    // stamped: the verdict of `author_naming` above, on its rolled-back
+    // transaction. Every call is a definer check of the NAMED author and the
+    // caller, or of the stamp itself; only the verdict word is returned.
+    (
+        "agents.rs",
+        "author_verdict",
+        &[
+            "AgentRepository::author_naming",
+            "AgentRepository::human_of",
+            "AgentRepository::human_of",
+            "AgentRepository::human_of",
+            "ClaimRepository::session_may_own_in",
+        ],
+    ),
+    // stamped: as `author_verdict`. The resolution is the submit's, whose group
+    // is compared with the viewer's writable groups and not returned.
+    (
+        "agents.rs",
+        "default_write",
+        &[
+            "AgentRepository::require_writer_authority",
+            "ClaimRepository::resolve_write_decl",
+            "ClaimRepository::session_may_own_in",
+        ],
+    ),
     // `create_agent` takes a viewer only for a find-hit's NAME: the stamped
     // disclosure (as `get_agent`) on `read_as(viewer)`. The create itself and
     // the optional login client run on one `AppState::write_as` transaction
@@ -540,7 +588,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::admin_patch_claim_conn",
             "ClaimRepository::patch_claim_atomic_conn",
-            "ProvenanceRepository::append_conn",
+            "WriteRecord::claim_patched",
         ],
     ),
     // gated (`write_target_of`, viewed) then write, on one transaction stamped
@@ -966,6 +1014,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "create_experiment",
         &["hypothesis_loop::create_experiment"],
     ),
+    // gated: `hypothesis_target_of` reads the experiment's hypothesis through
+    // the viewer first, on the same stamped connection, whose row policy also
+    // filters the row (migration 426).
+    (
+        "experiment_loop.rs",
+        "get_experiment",
+        &["ExperimentRepository::get"],
+    ),
     // gated (`require_hypothesis`, read access), then read under the
     // row policy: since migration 426 experiments carry their hypothesis's
     // tenancy, and the hypothesis they list under was read through the viewer
@@ -1162,6 +1218,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PaperRepository::registered_row",
         ],
     ),
+    // stamped: `epigraph_paper_merged_into` (migration 406) names a survivor
+    // only to a session that may read both rows, and the paper itself was read
+    // through the viewer first.
+    (
+        "papers.rs",
+        "get_paper",
+        &["PaperRepository::resolve_merged_conn"],
+    ),
     // write, on a transaction stamped with the caller's viewer, who owns the
     // perspective.
     (
@@ -1210,7 +1274,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     (
         "privatization.rs",
         "apply_plan",
-        &["dispatch", "lifecycle_served", "require_plan_authority"],
+        &[
+            "PrivatizationRepository::apply_meets_plaintext_count_conn",
+            "dispatch",
+            "lifecycle_served",
+            "maintenance",
+            "require_plan_authority",
+        ],
     ),
     (
         "privatization.rs",
@@ -1233,6 +1303,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "create_plan",
         &[
             "Connection::begin",
+            "PrivatizationRepository::apply_meets_plaintext_count_conn",
             "PrivatizationRepository::create_previewed_plan",
             "PrivatizationRepository::plan_conflicts_conn",
             "PrivatizationRepository::public_items_of_other_groups_conn",
@@ -1298,6 +1369,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "privatization.rs",
         "revert_plan",
         &[
+            "PrivatizationRepository::revert_meets_plaintext_count_conn",
             "PrivatizationRepository::sealed_item_count_conn",
             "dispatch",
             "lifecycle_served",
@@ -1310,15 +1382,19 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "seal_commit",
         &[
             "Connection::begin",
-            "PrivatizationRepository::active_epoch_conn",
+            "PrivatizationRepository::all_sealed_at_conn",
             "PrivatizationRepository::begin_batch_conn",
-            "PrivatizationRepository::enqueue_job_conn",
+            "PrivatizationRepository::epoch_is_active_for_share_conn",
+            "PrivatizationRepository::lock_claims_for_seal_conn",
             "PrivatizationRepository::plan_contains_conn",
+            "PrivatizationRepository::previously_sealed_conn",
             "PrivatizationRepository::record_seal_audit_conn",
             "PrivatizationRepository::seal_claims_conn",
-            "PrivatizationRepository::seal_tcb_shape_conn",
+            "PrivatizationRepository::seal_commit_rows_conn",
+            "enqueue_reseal_check",
             "lifecycle_served",
             "maintenance",
+            "refuse_if_sealed_for_another_group",
             "require_plan_authority",
         ],
     ),
@@ -1327,6 +1403,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "seal_manifest",
         &[
             "PrivatizationRepository::active_epoch_conn",
+            "PrivatizationRepository::left_open_by_reseal_conn",
+            "PrivatizationRepository::previously_sealed_conn",
             "PrivatizationRepository::seal_manifest_page_conn",
             "lifecycle_served",
             "log_manifest_read",
@@ -1339,27 +1417,40 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "unseal_commit",
         &[
             "Connection::begin",
+            "PrivatizationRepository::active_epoch_conn",
             "PrivatizationRepository::begin_batch_conn",
+            // Only the kind of the evidence rows the full-cover check has just matched
+            // to this plan's locked claims; it returns ids the handler already holds.
+            "PrivatizationRepository::embedded_evidence_conn",
             "PrivatizationRepository::enqueue_job_conn",
-            "PrivatizationRepository::enqueue_job_conn",
+            "PrivatizationRepository::lock_claims_for_seal_conn",
             "PrivatizationRepository::plan_contains_conn",
             "PrivatizationRepository::record_seal_audit_conn",
             "PrivatizationRepository::unseal_claims_conn",
-            "PrivatizationRepository::unseal_tcb_shape_conn",
+            "PrivatizationRepository::unseal_commit_rows_conn",
+            "enqueue_reseal_check",
             "lifecycle_served",
             "maintenance",
+            "refuse_if_sealed_for_another_group",
             "require_plan_authority",
+            "reseal_refusal",
         ],
     ),
     (
         "privatization.rs",
         "unseal_manifest",
         &[
+            "PrivatizationRepository::active_epoch_conn",
+            "PrivatizationRepository::key_check_row_conn",
+            "PrivatizationRepository::left_open_by_reseal_conn",
+            "PrivatizationRepository::reseal_check_due_conn",
             "PrivatizationRepository::unseal_manifest_page_conn",
+            "enqueue_reseal_check",
             "lifecycle_served",
             "log_manifest_read",
             "maintenance",
             "require_plan_authority",
+            "reseal_refusal",
         ],
     ),
     // write on a transaction stamped with the caller's viewer: the claim is
@@ -1410,6 +1501,37 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "mcp_write_twins.rs",
         "ingest_document_spine",
         &["McpWriteHost::from_state"],
+    ),
+    // write: migration 498's SECURITY DEFINER on a transaction stamped from
+    // this viewer. It takes the revoker from the stamp, re-checks the grant on
+    // the token's client record and applies the read rule to both claim ids.
+    (
+        "revoke_signature.rs",
+        "revoke_claim_signature",
+        &["ClaimSignatureRevocationRepository::revoke_conn"],
+    ),
+    // gated (the parent run and the group that will own the run are read from
+    // the viewer, a hypothesis through `require_hypothesis`) then write: the
+    // run, its ledger row and its `tests_hypothesis` edge, on ONE transaction
+    // stamped with this viewer (backlog 4e639884).
+    (
+        "runs.rs",
+        "create_run",
+        &[
+            "EdgeRepository::create_signed_conn",
+            "RunRepository::create_conn",
+            "check_agents",
+            "recording",
+        ],
+    ),
+    // gated (`RunRepository::get` through the viewer, its group writable) then
+    // write: that run's next revision and its ledger row, on the caller's
+    // stamped transaction. In both, `check_agents` asks which of the caller's
+    // own ids name no agent, and `recording` runs no SQL.
+    (
+        "runs.rs",
+        "revise_run",
+        &["RunRepository::revise_conn", "check_agents", "recording"],
     ),
     // The Rulings Docket write path (backlog f717ae8c) left this directory
     // for `epigraph-service`'s `rulings_docket::record` (backlog 3ed8be55),
@@ -1497,16 +1619,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PersonTeamGroupRepository::my_invitations_conn",
         ],
     ),
-    // gated (`write_target_of`) then write. Its provenance row is on a second
-    // caller-stamped transaction since backlog 95c3f4fc (the `db_pool.begin`
-    // is gone): migration 421 gives the row the claim's pair.
+    // gated (`write_target_of`) then write. Its provenance row
+    // (`record_mark_duplicate`) is on the act's own caller-stamped
+    // transaction: migration 421 gives the row the claim's pair.
     (
         "versioning.rs",
         "mark_duplicate",
         &[
             "ClaimRepository::mark_duplicate_act_attributed_conn",
-            "ProvenanceRepository::append_conn",
             "admin_session_or_deferral",
+            "record_mark_duplicate",
         ],
     ),
     // gated (`write_target_of`, both claims) then write: the retraction act
@@ -1709,8 +1831,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // stamped from this viewer, backlog f712db53), then that group's current key epoch,
     // read only after the membership check passed; the author's agent row.
     // write: everything else runs on the claim-write transaction stamped with
-    // this viewer; the AUTHORED / HAS_TRACE / DERIVED_FROM edges and the
-    // provenance row follow on transactions of their own with the same stamp. The
+    // this viewer, the provenance row included (`WriteRecord`, backlog
+    // 49efaec1); the AUTHORED / HAS_TRACE / DERIVED_FROM edges follow on
+    // transactions of their own with the same stamp. The
     // best-effort post-commit embedding now receives the viewer
     // (`AppState::store_claim_embedding_as`, backlog 1e2315a9), so one
     // `sqlx::query(UPDATE).execute` left this list.
@@ -1734,11 +1857,12 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         &[
             "AgentRepository::get_by_id",
             "ClaimRepository::create_strict_signed",
-            "ClaimRepository::lock_content_hash_agent",
+            "ClaimRepository::lock_claim_create",
             "ClaimRepository::resolve_write_decl",
             "ClaimRepository::write_tenancy_report",
             "EdgeRepository::create_signed_conn",
             "Viewer::resolve",
+            "WriteRecord::claim_created",
             "db_pool.acquire",
             "sqlx::query(UPDATE).execute",
             "sqlx::query(UPDATE).execute",
@@ -1847,6 +1971,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "SubmitIdempotencyRepository::find",
             "SubmitIdempotencyRepository::lock",
             "SubmitIdempotencyRepository::record",
+            // The created claim's provenance row (backlog 49efaec1), on the same
+            // stamped claim-write transaction.
+            "WriteRecord::claim_created",
         ],
     ),
     // stamped: submit.rs::stored_submission reads the caller's own

@@ -92,6 +92,8 @@ fn evolve_caller_error(e: epigraph_db::DbError) -> McpError {
         // Gave way to another change of the same step: worth sending again.
         e if e.is_deadlock() => crate::errors::deadlock_retry(),
         epigraph_db::DbError::Conflict { reason } => invalid_params(reason),
+        // `supersedes` on a sealed step (SEAL01); the HTTP twin answers 409.
+        epigraph_db::DbError::Refused { kind, message } => crate::errors::refused(kind, message),
         epigraph_db::DbError::NotFound { id, .. } => parent_not_found(id),
         // A parent the caller can READ but not write (backlog 50aa4027): the
         // claims tenancy policy refuses the retire or the successor INSERT at

@@ -382,9 +382,10 @@ async fn a_null_in_the_attested_set_refuses_and_writes_nothing(pool: PgPool) {
     }
 }
 
-/// On a schema WITHOUT `edges_no_self_loop` (one whose `edges` predates it), the
-/// principal-less listener's lineage attempt leaves a `signer -> signer`
-/// OPERATED_BY self-loop. 116 excludes it from the lineage set, so the operator
+/// On a schema WITHOUT `edges_no_self_loop` (one whose `edges` predates it, below
+/// migration 496, which adds it but keeps the old rows), the principal-less
+/// listener's lineage attempt leaves a `signer -> signer` OPERATED_BY
+/// self-loop. 116 excludes it from the lineage set, so the operator
 /// attests only the OTHER principals, and the audit row's lineage omits the
 /// signer. (Dropping the exclusion would refuse, naming the signer.)
 #[sqlx::test(migrations = "../../migrations")]

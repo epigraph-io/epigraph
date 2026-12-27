@@ -181,11 +181,18 @@ pub async fn execute_graph_query(
         walk,
     )
     .await
-    .map_err(|e| ApiError::InternalError {
-        message: if walk.is_some() {
-            format!("Graph Query Error: {}", e)
-        } else {
-            format!("Query Error: {}", e)
+    .map_err(|e| match e {
+        // A comparison or property name the query language does not define.
+        epigraph_db::DbError::InvalidData { reason } => ApiError::ValidationError {
+            field: "WHERE".to_string(),
+            reason,
+        },
+        e => ApiError::InternalError {
+            message: if walk.is_some() {
+                format!("Graph Query Error: {}", e)
+            } else {
+                format!("Query Error: {}", e)
+            },
         },
     })?;
 

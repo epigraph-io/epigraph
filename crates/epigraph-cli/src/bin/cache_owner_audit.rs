@@ -41,7 +41,7 @@ use std::path::PathBuf;
 
 use epigraph_cli::cache_owner_audit::{run_read_only, Options, DEFAULT_PAGE, MAX_PAGE};
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "cache_owner_audit",
     about = "Read-only audit of belief caches against the cache-owner rule (re-pointed caches, \
