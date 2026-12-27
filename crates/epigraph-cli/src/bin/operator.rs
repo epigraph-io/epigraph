@@ -856,10 +856,10 @@ enum Command {
     },
     /// Recover a privatization plan (backlog bb682f72): `abort` a running or
     /// stranded one (`drain_jobs` exit 5), then `revert` it; or
-    /// `purge-sealed-centroids`, the one-off pass for cluster centroids an
-    /// earlier seal left (backlog 06cdffaa); or `clear-sealed-map-rows`, the
-    /// same for cluster labels and map membership rows. Each is a dry run
-    /// without `--apply`.
+    /// `purge-sealed-centroids`, the one-off pass for the centroids and
+    /// memberships of clusters with a sealed member (backlog 06cdffaa); or
+    /// `clear-sealed-map-rows`, the same for cluster labels and map membership
+    /// rows. Each is a dry run without `--apply`.
     Privatization {
         #[command(subcommand)]
         action: PrivatizationAction,
@@ -3117,10 +3117,19 @@ enum PrivatizationAction {
         #[arg(long)]
         plan_digest: Option<String>,
     },
-    /// List (or, with `--apply`, delete) the `cluster_centroids` rows of
-    /// clusters whose members are all sealed. `--apply` needs DELETE on
-    /// `cluster_centroids`, which the maintenance role is not granted: run it
-    /// as the table owner. An applied run writes one
+    /// List (or, with `--apply`, delete) the `cluster_centroids` and
+    /// `claim_clusters` rows of every cluster with a sealed member, those of its
+    /// unsealed members included. It first replaces the stored labels of runs
+    /// that hold a sealed claim, as `clear-sealed-map-rows` does, which finds
+    /// them through these rows. Afterwards place the unsealed members again,
+    /// before `project_to_themes.py`: `cluster_claims.py --assign-only --resume
+    /// --run-id <run>`, which leaves the other memberships as they are. A run
+    /// left with no centroid needs a new seed instead.
+    /// It takes the centroid, and only that, of every other cluster that has
+    /// fewer members than its `claim_count`, or none: run it before a run is
+    /// assigned again, which counts anew.
+    /// `--apply` needs DELETE on both tables, which the maintenance role is not
+    /// granted: run it as the table owner. An applied run writes one
     /// `operator.sealed_centroids_purged` audit row.
     PurgeSealedCentroids {
         /// Why; recorded in the audit row.
@@ -5433,17 +5442,46 @@ async fn main_inner() -> anyhow::Result<i32> {
                 Ok(outcome.exit_code())
             }
             PrivatizationAction::PurgeSealedCentroids { reason, apply } => {
-                let rows = privatization::purge_sealed_centroids(&mut conn, apply, &reason).await?;
-                for (run, cluster) in &rows {
+                let found =
+                    privatization::purge_sealed_centroids(&mut conn, apply, &reason).await?;
+                for k in &found.clusters {
                     println!(
-                        "{}SEALED-ONLY-CENTROID\trun={run}\tcluster={cluster}",
-                        if apply { "DELETED " } else { "" }
+                        "{}SEALED-MEMBER-CLUSTER\trun={}\tcluster={}\tcentroids={}\tclaim_clusters={}",
+                        if apply { "DELETED " } else { "" },
+                        k.cluster_run_id,
+                        k.cluster_id,
+                        k.centroids,
+                        k.memberships
+                    );
+                }
+                let (centroids, memberships) = found.totals();
+                println!(
+                    "{} {centroids} cluster centroid row(s) and {memberships} claim_clusters row(s) \
+                     of {} cluster(s) with a sealed member",
+                    if apply { "deleted" } else { "DRY RUN: found" },
+                    found.clusters.len()
+                );
+                for c in &found.above_members {
+                    println!(
+                        "{}CENTROID-ABOVE-ITS-MEMBERS\trun={}\tcluster={}\tclaim_count={}",
+                        if apply { "DELETED " } else { "" },
+                        c.cluster_run_id,
+                        c.cluster_id,
+                        c.claim_count
                     );
                 }
                 println!(
-                    "{} {} cluster centroid row(s) whose members are all sealed",
+                    "{} {} other cluster centroid row(s) with fewer members than claim_count, or \
+                     none",
                     if apply { "deleted" } else { "DRY RUN: found" },
-                    rows.len()
+                    found.above_members.len()
+                );
+                println!(
+                    "{} {} stored cluster label(s) of runs that hold a sealed claim, and {} whose \
+                     source members cannot be told",
+                    if apply { "replaced" } else { "DRY RUN: found" },
+                    found.labels.labels.len(),
+                    found.labels.untraced_labels.len()
                 );
                 Ok(0)
             }

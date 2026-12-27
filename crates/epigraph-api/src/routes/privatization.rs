@@ -360,6 +360,10 @@ pub struct SideEffects {
     /// **Seal mode only.** What stays in plaintext, a sentence for each.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stays_plaintext: Option<&'static [&'static str]>,
+    /// **Seal mode only.** That claims outside the plan lose their place in a
+    /// cluster too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletes_clusters: Option<&'static str>,
     /// **Seal mode only.** That the server cannot undo this by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<&'static str>,
@@ -368,7 +372,8 @@ pub struct SideEffects {
 /// The tables a `mode='seal'` plan empties of rows, named in the preview.
 ///
 /// Kept beside [`SideEffects`] rather than aliased to the repo layer's
-/// `SEAL_DELETE_TABLES`, `SEAL_DELETE_EVIDENCE_TABLES` and
+/// `SEAL_DELETE_TABLES`, `SEAL_DELETE_EVIDENCE_TABLES`,
+/// `SEAL_DELETE_CLUSTER_TABLES` and
 /// `seal_map_rows::SEAL_DELETE_MAP_TABLES`, because these are
 /// two different statements: those are what the mutation DOES, this one is what
 /// the operator is TOLD. A single shared constant would make them agree by
@@ -382,7 +387,8 @@ pub struct SideEffects {
 /// `challenges` names the INSIDER (claim-inherited) challenges: an outsider's
 /// challenge is kept by the seal (ruling R-5, the repo layer's
 /// `SEAL_KEEPS_WRITER_OWNED`), which the preview states separately in
-/// [`SEAL_KEEPS`] and [`SEAL_KEPT_ROWS`].
+/// [`SEAL_KEEPS`] and [`SEAL_KEPT_ROWS`]. The last two tables lose rows of
+/// claims outside the plan as well, which [`SEAL_DELETES_CLUSTERS`] says.
 pub const SEAL_DESTROYS: &[&str] = &[
     "triples",
     "entity_mentions",
@@ -394,6 +400,8 @@ pub const SEAL_DESTROYS: &[&str] = &[
     "claim_embeddings",
     "claim_cluster_membership",
     "claim_neighborhood_membership",
+    "cluster_centroids",
+    "claim_clusters",
 ];
 
 /// The tables of [`SEAL_DESTROYS`] whose writer-owned rows a seal KEEPS, as the
@@ -411,6 +419,13 @@ pub const SEAL_KEPT_ROWS: &str = "an OUTSIDER's challenge (challenges.writer_own
      KEPT by the seal and is NOT encrypted: its text, which may quote the claim, stays in \
      plaintext, readable only by sessions that can read the sealed claim. Insider (inherited) \
      challenges are deleted as destroys_derived_rows says";
+
+/// What a seal does to the clusters of a clustering run, whose other members
+/// the plan does not list.
+pub const SEAL_DELETES_CLUSTERS: &str = "every cluster of a clustering run that has a sealed \
+     claim as a member is deleted whole: its centroid (cluster_centroids) and the membership \
+     (claim_clusters) of every member, claims outside this plan included; they are placed again \
+     by the next cluster assignment, and an unseal does not bring the cluster back";
 
 /// What a seal does to resolution claims, which the plan does not list and
 /// which may belong to another group (`epigraph_resolution_scrub`).
@@ -1476,6 +1491,7 @@ pub async fn create_plan(
             kept_rows: (mode == "seal").then_some(SEAL_KEPT_ROWS),
             blanks_resolutions: (mode == "seal").then_some(SEAL_BLANKS_RESOLUTIONS),
             stays_plaintext: (mode == "seal").then_some(SEAL_STAYS_PLAINTEXT),
+            deletes_clusters: (mode == "seal").then_some(SEAL_DELETES_CLUSTERS),
             reversibility: (mode == "seal").then_some(SEAL_NOT_SERVER_REVERSIBLE),
         },
     };

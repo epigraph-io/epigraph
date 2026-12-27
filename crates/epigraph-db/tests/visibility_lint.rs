@@ -2204,24 +2204,38 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
-        "sealed_only_cluster_centroids_conn",
+        "clusters_with_sealed_members_conn",
         "READ of `claim_clusters`, `claim_encryption` and `cluster_centroids`, projecting \
-         `(cluster_run_id, cluster_id)` pairs only, no vector and no claim id. It answers which \
-         centroid rows are projections of sealed vectors alone (backlog 06cdffaa), and a \
-         viewer-filtered answer is the failure it exists to prevent: a cluster whose members a \
-         viewer cannot read would look empty and keep its centroid. `cluster_centroids` carries \
-         no tenancy and no policy; its callers are the seal's maintenance transaction and the \
-         operator's one-off pass on the maintenance DSN.",
+         `(cluster_run_id, cluster_id)` pairs and row counts only, no vector and no claim id. It \
+         answers which clusters have a sealed member (backlog 06cdffaa), and a viewer-filtered \
+         answer is the failure it exists to prevent: a cluster whose sealed member a viewer cannot \
+         read would keep its centroid. `cluster_centroids` carries no tenancy and no policy; its \
+         caller is the operator's one-off pass on the maintenance DSN.",
     ),
     (
         "privatization.rs",
-        "delete_sealed_only_cluster_centroids_conn",
-        "WRITE: DELETEs the `cluster_centroids` rows `sealed_only_cluster_centroids_conn` reports, \
-         with the same CTE text, from a table with no tenancy column and no policy. Called by \
+        "centroids_above_their_members_conn",
+        "READ of `cluster_centroids` and a count of `claim_clusters`, projecting `(cluster_run_id, \
+         cluster_id, claim_count)`, no vector and no claim id. The count has to be of every \
+         member: a viewer-filtered one would report clusters that lost nobody. \
+         `cluster_centroids` carries no tenancy and no policy; its caller is the operator's \
+         one-off pass on the maintenance DSN.",
+    ),
+    (
+        "privatization.rs",
+        "delete_centroids_above_their_members_conn",
+        "WRITE: DELETEs the `cluster_centroids` rows `centroids_above_their_members_conn` reports, \
+         with the same condition text. Called by the operator's one-off pass under `--apply`.",
+    ),
+    (
+        "privatization.rs",
+        "delete_clusters_with_sealed_members_conn",
+        "WRITE: DELETEs the `cluster_centroids` and `claim_clusters` rows of the clusters \
+         `clusters_with_sealed_members_conn` reports, with the same CTE text. Called by \
          `seal_claims_conn` (step 2c) inside the seal's maintenance transaction, bounded to the \
          claims it sealed, and by the operator's one-off pass under `--apply`. A viewer has no \
-         predicate to contribute: the rows are derived aggregates, removed because their every \
-         member is sealed, whoever can read the members.",
+         predicate to contribute: the rows describe an aggregate that includes a sealed member, \
+         whoever can read the other members.",
     ),
     (
         "privatization.rs",
@@ -4776,6 +4790,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          sealed nodes' labels and every name in the `atlas_map_levels` documents, and the naming \
          record in `atlas_map_runs.params`, of runs that drew a sealed claim; it returns run ids. \
          Which runs go depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "find_sealed_labels_conn",
+        "READ, the label part of `find_sealed_conn`, and what the operator's centroid pass reports in \
+         its dry run: `(run, cluster)` pairs of `cluster_labels` rows, no text and no claim id, over \
+         every sealed claim on the maintenance DSN. A viewer-filtered answer would leave a label \
+         standing for a sealed claim the viewer cannot read.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_sealed_labels_conn",
+        "WRITE: replaces with a placeholder the labels `find_sealed_labels_conn` reports, in a table \
+         with no tenancy column and no policy, and returns their `(run, cluster)` pairs. Called by \
+         `clear_sealed_conn` and by the operator's centroid pass, both under `--apply`.",
     ),
     (
         "seal_map_rows.rs",

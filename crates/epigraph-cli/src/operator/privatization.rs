@@ -64,7 +64,9 @@
 //! exits 0. A plan in any other state that is not running is refused (exit 1).
 
 use anyhow::Context;
-use epigraph_db::repos::privatization::{PlanRow, PrivatizationRepository};
+use epigraph_db::repos::privatization::{
+    CentroidAboveItsMembers, PlanRow, PrivatizationRepository, SealedMemberCluster,
+};
 use epigraph_db::repos::seal_map_rows::{SealMapRowsRepository, SealedMapRows};
 use epigraph_db::{SecurityEventRepository, SecurityEventRow};
 use epigraph_jobs::privatization::{self as lifecycle, DispatchKind};
@@ -390,16 +392,46 @@ pub async fn revert(
 /// The `security_events.event_type` of an applied centroid pass.
 pub const PURGE_EVENT: &str = "operator.sealed_centroids_purged";
 
-/// The one-off pass of backlog 06cdffaa: the `cluster_centroids` rows whose
-/// clusters' members are all sealed, which a seal before the seal cleared
-/// clusters left. A dry run only READS (it needs no DELETE grant); `apply`
-/// deletes them and writes one [`PURGE_EVENT`] `security_events` row naming
-/// the deleted `(run, cluster)` pairs, the operator's origin and `reason`, in
-/// one transaction, and returns what it deleted.
+/// What a centroid pass found, or deleted.
+#[derive(Debug, Default)]
+pub struct SealedClusters {
+    /// The clusters with a sealed member.
+    pub clusters: Vec<SealedMemberCluster>,
+    /// The centroids of other clusters that stand for more claims than the
+    /// cluster has. Only the centroid goes.
+    pub above_members: Vec<CentroidAboveItsMembers>,
+    /// The stored cluster labels replaced first. Only the label fields are set.
+    pub labels: SealedMapRows,
+}
+
+impl SealedClusters {
+    /// `(centroid rows, membership rows)` over the clusters with a sealed member.
+    #[must_use]
+    pub fn totals(&self) -> (i64, i64) {
+        self.clusters
+            .iter()
+            .fold((0, 0), |(c, m), k| (c + k.centroids, m + k.memberships))
+    }
+}
+
+/// The one-off pass of backlog 06cdffaa: the `cluster_centroids` and
+/// `claim_clusters` rows of every cluster with a sealed member, for claims
+/// sealed before the seal deleted them. A dry run only READS (it needs no
+/// DELETE grant); `apply` deletes them and writes one [`PURGE_EVENT`]
+/// `security_events` row naming the clusters and the rows deleted of each, the
+/// operator's origin and `reason`, in one transaction, and returns the same.
 ///
-/// `--apply` needs DELETE on `cluster_centroids`, which migration 070 does not
-/// grant `epigraph_maintenance`; on such a login it fails with `42501` and
-/// writes nothing. Run it as the table owner, as the seal itself runs.
+/// It takes the centroids whose cluster has fewer members than their
+/// `claim_count`, or none, as well: they are no longer the mean of their members.
+/// Run it before the run is assigned again, which sets `claim_count` anew.
+///
+/// The memberships are how [`clear_sealed_map_rows`] finds the stored labels of
+/// a run that holds a sealed claim. This pass therefore replaces those labels
+/// itself, before it deletes, so the two commands can run in either order.
+///
+/// `--apply` needs DELETE on both tables, which migration 070 does not grant
+/// `epigraph_maintenance`; on such a login it fails with `42501` and writes
+/// nothing. Run it as the table owner, as the seal itself runs.
 ///
 /// # Errors
 /// A blank `reason` (before any statement), or a statement failed (including
@@ -408,28 +440,68 @@ pub async fn purge_sealed_centroids(
     conn: &mut PgConnection,
     apply: bool,
     reason: &str,
-) -> anyhow::Result<Vec<(Uuid, i32)>> {
+) -> anyhow::Result<SealedClusters> {
     if reason.trim().is_empty() {
         anyhow::bail!("--reason must say why (it is recorded in the audit row); nothing was done");
     }
     if !apply {
-        return Ok(PrivatizationRepository::sealed_only_cluster_centroids_conn(conn, None).await?);
+        let clusters =
+            PrivatizationRepository::clusters_with_sealed_members_conn(conn, None).await?;
+        let mut above_members =
+            PrivatizationRepository::centroids_above_their_members_conn(conn).await?;
+        above_members.retain(|c| {
+            !clusters
+                .iter()
+                .any(|k| (k.cluster_run_id, k.cluster_id) == (c.cluster_run_id, c.cluster_id))
+        });
+        return Ok(SealedClusters {
+            clusters,
+            above_members,
+            labels: SealMapRowsRepository::find_sealed_labels_conn(conn).await?,
+        });
     }
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    let deleted = PrivatizationRepository::delete_sealed_only_cluster_centroids_conn(&mut tx, None)
+    // The lock every seal holds, so none commits between the two steps. Its
+    // statement bound is for one batch; this pass covers every sealed claim.
+    PrivatizationRepository::begin_batch_conn(&mut tx).await?;
+    sqlx::query("SET LOCAL statement_timeout = 0")
+        .execute(&mut *tx)
+        .await?;
+    let labels = SealMapRowsRepository::clear_sealed_labels_conn(&mut tx)
+        .await
+        .context("replacing cluster labels (on a 42501, run --apply as the table owner)")?;
+    let clusters = PrivatizationRepository::delete_clusters_with_sealed_members_conn(&mut tx, None)
         .await
         .context(
-            "deleting cluster_centroids rows (a 42501 means this login holds no DELETE on \
-                 cluster_centroids: run --apply as the table owner)",
+            "deleting cluster_centroids and claim_clusters rows (a 42501 means this login holds \
+             no DELETE on them: run --apply as the table owner)",
         )?;
+    let above_members =
+        PrivatizationRepository::delete_centroids_above_their_members_conn(&mut tx).await?;
+    let deleted = SealedClusters {
+        clusters,
+        above_members,
+        labels,
+    };
+    let (centroids, memberships) = deleted.totals();
     let details = serde_json::json!({
         "command": "privatization purge-sealed-centroids",
         "operator": super::restrict::operator_details(&mut tx).await?,
-        "deleted_count": deleted.len(),
-        "deleted": deleted.iter().map(|(run, cluster)| serde_json::json!({
-            "cluster_run_id": run,
-            "cluster_id": cluster,
+        "deleted_count": centroids,
+        "claim_clusters_deleted": memberships,
+        "deleted": deleted.clusters.iter().map(|k| serde_json::json!({
+            "cluster_run_id": k.cluster_run_id,
+            "cluster_id": k.cluster_id,
+            "centroids": k.centroids,
+            "claim_clusters": k.memberships,
         })).collect::<Vec<_>>(),
+        "above_members_deleted": deleted.above_members.iter().map(|c| serde_json::json!({
+            "cluster_run_id": c.cluster_run_id,
+            "cluster_id": c.cluster_id,
+            "claim_count": c.claim_count,
+        })).collect::<Vec<_>>(),
+        "labels_replaced": deleted.labels.labels.len(),
+        "untraced_labels_replaced": deleted.labels.untraced_labels.len(),
         "reason": reason,
     });
     let (client_addr, _) = SecurityEventRepository::connection_origin_conn(&mut tx).await?;

@@ -181,6 +181,12 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
     ] {
         assert!(stays.contains(needle), "{needle:?}: {stays}");
     }
+    let clusters = effects
+        .deletes_clusters
+        .expect("the seal preview must say that whole clusters go");
+    for needle in ["every member", "outside this plan included"] {
+        assert!(clusters.contains(needle), "{needle:?}: {clusters}");
+    }
 
     let plan = preview.0.plan_id;
     let scoped = fx::scoped(pool).await;
@@ -3599,14 +3605,6 @@ fn the_preview_names_exactly_the_tables_whose_writer_owned_rows_the_seal_keeps()
     );
 }
 
-/// Tables the seal deletes from that the preview does not name, with why. A row
-/// here is a decision, not a default.
-const SEAL_DELETES_OUTSIDE_THE_PREVIEW: &[(&str, &str)] = &[(
-    "cluster_centroids",
-    "an aggregate over member claims, recomputed by the next clustering run; not a row derived \
-     from one claim's text",
-)];
-
 /// The preview names every table a REAL seal deletes from, and no other.
 ///
 /// `routes::SEAL_DESTROYS` is what the operator is told a seal destroys. It is
@@ -3651,15 +3649,14 @@ async fn the_preview_names_exactly_the_tables_the_seal_deletes(pool: PgPool) {
             .expect("read the recorded DELETEs")
             .into_iter()
             .collect();
-    let accounted: std::collections::BTreeSet<String> = routes::SEAL_DESTROYS
+    let told: std::collections::BTreeSet<String> = routes::SEAL_DESTROYS
         .iter()
         .copied()
-        .chain(SEAL_DELETES_OUTSIDE_THE_PREVIEW.iter().map(|(t, _)| *t))
         .map(str::to_string)
         .collect();
     assert_eq!(
-        accounted, deleted,
-        "left: what the preview (or a stated exception) names; right: what the seal deleted from"
+        told, deleted,
+        "left: what the preview names; right: what the seal deleted from"
     );
 }
 
