@@ -8271,6 +8271,19 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/513-undo.sql` (md5-guarded, idempotent), BEFORE `272-undo.sql`. **Deploy
   order:** after 272; none against the binaries. **Validated on throwaway databases only.**
 
+- **514**: `widening_repair_record_maintenance_only` (backlog wave M1222-245). The maintenance
+  replay of a publicize, a share or a privatization plan's revert keeps the ids of the claims
+  downstream in two unattributed `security_events` rows: `cascade.widening_continued`, and
+  `cascade.belief_rederived_ids` of cause `widening`. Adds one RESTRICTIVE policy and re-states
+  none: `security_events_widening_repair_read` (SELECT of these rows needs `epigraph_bypass()`, the
+  maintenance session, whose replay is their one reader; no definer arm, as in 445). Rows of every
+  other cause, and the counts of a widening repair, read as before. Pinned by
+  `epigraph-api/tests/privatization_revert_beliefs.rs` (the readers of what a revert and a publicize
+  leave, and the undo) and `epigraph-db/tests/elevated_arms.rs` (an elevated custodian). Undo:
+  `docs/runbooks/514-undo.sql`. **Deploy order:** before, or with, the binary. Policy DDL under
+  `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a
+  throwaway database when written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
