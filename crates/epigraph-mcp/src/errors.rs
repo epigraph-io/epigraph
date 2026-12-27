@@ -401,9 +401,10 @@ fn note_lock_conflict(mut e: McpError) -> McpError {
 }
 
 /// The tools that attach a row to a claim (evidence, a reasoning trace, a
-/// challenge, a frame membership or a BBA) and answer a failed attach as their
-/// own failure. Each writes everything it answers a failure for on ONE
-/// transaction, so a lock conflict that ends the call left nothing behind.
+/// challenge, a frame membership or a BBA), or commit or reject one waiting
+/// for review, and answer a failed write as their own failure. Each writes
+/// everything it answers a failure for on ONE transaction, so a lock conflict
+/// that ends the call left nothing behind.
 /// (`ingest_document` and `ingest_document_inline` wire belief best-effort
 /// after that commit: a failure there never ends the call, and the atoms left
 /// without a BBA are counted in the answer's `claims_missing_bba`.)
@@ -417,6 +418,8 @@ fn note_lock_conflict(mut e: McpError) -> McpError {
 pub const ATTACH_TOOLS: &[&str] = &[
     "batch_submit_claims",
     "challenge_claim",
+    "decide_candidate_claims",
+    "decide_candidate_edges",
     "ingest_document",
     "ingest_document_inline",
     "ingest_document_spine",

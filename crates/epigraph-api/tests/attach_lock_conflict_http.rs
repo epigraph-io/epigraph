@@ -8,7 +8,8 @@
 //! `LOCK_CONFLICT_RETRY` and the code `lock_conflict`, and nothing written.
 //!
 //! The per-route table raises each SQLSTATE from a trigger on the attached
-//! tables, then sends the same requests with the trigger gone and expects each
+//! tables (and, for the two routes that decide candidates, on the decision),
+//! then sends the same requests with the trigger gone and expects each
 //! to succeed, so a request that never reaches its insert cannot pass. The
 //! other tests lose a real conflict. The application runs as `epigraph_app`
 //! on both of its pools.
@@ -159,6 +160,47 @@ async fn no_fault(pool: &PgPool) {
         .expect("drop the fault");
 }
 
+/// Every decision on a candidate ends the same way (after [`fault`]).
+async fn decision_fault(pool: &PgPool) {
+    for table in ["claims", "edges"] {
+        sqlx::query(&format!(
+            "CREATE OR REPLACE TRIGGER zz_test_decision_fault \
+             BEFORE UPDATE OF candidate_state ON {table} \
+             FOR EACH ROW EXECUTE FUNCTION test_attach_fault()"
+        ))
+        .execute(pool)
+        .await
+        .expect("decision fault trigger");
+    }
+}
+
+/// A claim and a link that wait for the review of `group`.
+async fn candidates(pool: &PgPool, agent: Uuid, group: Uuid, link: (Uuid, Uuid)) -> (Uuid, Uuid) {
+    let claim = sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, candidate_state) \
+         VALUES ('attach candidate', sha256('attach candidate'::bytea), 0.6, $1, true, \
+                 'public', $2, 'candidate') RETURNING id",
+    )
+    .bind(agent)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("seed a waiting claim");
+    let edge = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            owner_group_id, candidate_state) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports', $3, 'candidate') RETURNING id",
+    )
+    .bind(link.0)
+    .bind(link.1)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("seed a waiting link");
+    (claim, edge)
+}
+
 /// Rows of the attached tables and of `claims`.
 async fn rows(pool: &PgPool) -> Vec<(String, i64)> {
     let mut out = Vec::new();
@@ -277,7 +319,7 @@ async fn calls(pool: &PgPool, app: &Router, agent: Uuid, group: Uuid) -> Vec<Cal
     let hyp = frame(pool, "hypothesis_assessment").await;
     frame(pool, "research_validity").await;
     let mut claims = Vec::new();
-    for n in 0..13 {
+    for n in 0..15 {
         claims.push(
             fixture::seed_group_claim(pool, agent, group, &format!("attach target {n}")).await,
         );
@@ -321,8 +363,23 @@ async fn calls(pool: &PgPool, app: &Router, agent: Uuid, group: Uuid) -> Vec<Cal
         .await
         .expect("full weight");
 
+    let (waiting, waiting_link) = candidates(pool, agent, group, (claims[13], claims[14])).await;
+    let decision = |id: Uuid| json!({ "ids": [id], "decision": "commit", "reason": "reviewed" });
+
     let c = &claims;
     vec![
+        (
+            post.clone(),
+            "/api/v1/candidates/claims/decide",
+            "/api/v1/candidates/claims/decide".to_string(),
+            decision(waiting),
+        ),
+        (
+            post.clone(),
+            "/api/v1/candidates/edges/decide",
+            "/api/v1/candidates/edges/decide".to_string(),
+            decision(waiting_link),
+        ),
         (
             post.clone(),
             "/api/v1/challenges/:id/resolve",
@@ -479,6 +536,7 @@ async fn every_attach_route_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool
         ("XX000", "attach fault marker"),
     ] {
         fault(&pool, &ATTACHED, sqlstate, message).await;
+        decision_fault(&pool).await;
         for (method, route, path, body) in &calls {
             let (status, got) = send(&app, agent, method, path, body).await;
             let own = sqlstate == "40P01" && OWN_DEADLOCK_ANSWER.contains(route);
@@ -526,7 +584,9 @@ async fn an_attach_route_that_loses_at_its_lock_step_is_told_to_retry(pool: PgPo
         ("55P03", "canceling statement due to lock timeout"),
     ] {
         lock_step.fail(&pool, sqlstate, message).await;
-        for (method, route, path, body) in &calls {
+        // A decision locks its rows itself, not at the attach's lock step.
+        let attaches = calls.iter().filter(|c| !c.1.ends_with("/decide"));
+        for (method, route, path, body) in attaches {
             let (status, got) = send(&app, agent, method, path, body).await;
             let own = sqlstate == "40P01" && OWN_DEADLOCK_ANSWER.contains(route);
             let reason = if own {
