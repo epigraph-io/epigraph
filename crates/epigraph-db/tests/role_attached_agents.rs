@@ -3423,12 +3423,9 @@ async fn a_humans_supersede_of_an_attached_agents_claim_is_the_humans_after_the_
         async move {
             fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
                 stamp(&mut conn, h, &[h_group]).await;
-                sqlx::query("BEGIN")
-                    .execute(&mut *conn)
-                    .await
-                    .expect("begin");
+                let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
                 let r = epigraph_db::ClaimRepository::supersede_act_conn(
-                    &mut conn,
+                    &mut tx,
                     None,
                     epigraph_core::ClaimId::from(claim),
                     "a restatement after the end",
@@ -3441,16 +3438,13 @@ async fn a_humans_supersede_of_an_attached_agents_claim_is_the_humans_after_the_
                     Ok((successor, _)) => Some(
                         sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
                             .bind(successor)
-                            .fetch_one(&mut *conn)
+                            .fetch_one(&mut *tx)
                             .await
                             .expect("the successor's author"),
                     ),
                     Err(_) => None,
                 };
-                sqlx::query("ROLLBACK")
-                    .execute(&mut *conn)
-                    .await
-                    .expect("rollback");
+                tx.rollback().await.expect("rollback");
                 unstamp(&mut conn).await;
                 (conn, r.map(|_| author))
             })
