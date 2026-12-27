@@ -7,8 +7,8 @@
 //!
 //! The `evidence --interpreted_by--> analysis` edges are the record of what an
 //! analysis interpreted, and the only one (`input_links_sql`, backlog
-//! 93184de6). No statement here names the older `analyses.input_evidence_ids`
-//! column, so this code runs the same with it and without it.
+//! 93184de6). Migration 483 dropped the older array column
+//! `analyses.input_evidence_ids`.
 
 use crate::errors::DbError;
 use crate::repos::claim_role::is_compound_sql;
@@ -184,6 +184,34 @@ impl AnalysisRepository {
         );
         let row: Option<AnalysisRow> = sqlx::query_as(&sql).bind(id).fetch_optional(pool).await?;
         Ok(row.map(from_row))
+    }
+
+    /// The analysis `id` as `viewer` reads it (whoever reads its conclusions,
+    /// migration 472), with the inputs the viewer can see; `None` when no
+    /// analysis has this id and when the viewer cannot read the one that does.
+    ///
+    /// # Errors
+    /// `DbError` if the query fails.
+    pub async fn get_visible<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<Option<AnalysisRecord>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "SELECT a.id, a.analysis_type, a.method_description, a.inference_path, \
+                 a.constraints, a.coverage_context, {}, a.agent_id, \
+                 a.properties, a.created_at \
+                 FROM analyses a WHERE a.id = $1 /* {{VISIBILITY:a}} */",
+                inputs_sql("/* {EDGE_VISIBILITY:ie} */")
+            ),
+            2,
+        );
+        let mut q = sqlx::query_as::<_, AnalysisRow>(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?.map(from_row))
     }
 
     /// Find all analyses that produced a given claim (via `concludes` edges).

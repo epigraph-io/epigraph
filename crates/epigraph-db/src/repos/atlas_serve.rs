@@ -346,6 +346,64 @@ impl AtlasServeRepository {
             .collect())
     }
 
+    /// The claims `run_id` of `map` draws under `theme_id` that the viewer's
+    /// session can read, each once, in no particular order: the claim nodes of
+    /// the theme's leaves in either hierarchy. Empty when the run draws no
+    /// such theme and when the viewer reads none of its claims, so the two
+    /// cannot be told apart.
+    ///
+    /// The run decides the set, not `claims.theme_id`: a claim the viewer can
+    /// read in the same theme but that this map does not draw (a private claim
+    /// beside the public map, say) is not in it, and a claim moved to another
+    /// theme since the build still is, as the map still draws it there.
+    /// Superseded claims are included; a caller that wants current ones says
+    /// so in the read it scopes with this.
+    ///
+    /// The theme is a bound parameter, so only its own levels are detoasted
+    /// (see [`Self::leaves_of_claim`]).
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the statement fails.
+    pub async fn theme_claims(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        map: AtlasMap,
+        run_id: Uuid,
+        theme_id: Uuid,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let (owner, visibility) = map.tenancy();
+        let sql = viewer.splice(
+            "SELECT c.id \
+               FROM claims c \
+              WHERE c.id IN ( \
+                    SELECT CASE WHEN n.value->>'id' \
+                                     ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                                THEN (n.value->>'id')::uuid END \
+                      FROM atlas_map_levels l \
+                     CROSS JOIN LATERAL jsonb_array_elements( \
+                           CASE WHEN jsonb_typeof(l.payload->'nodes') = 'array' \
+                                THEN l.payload->'nodes' ELSE '[]'::jsonb END) n \
+                     WHERE l.run_id = $1 AND l.theme_id = $2 \
+                       AND l.owner_group_id = $3 AND l.visibility = $4 \
+                       AND l.schema_version = $5 \
+                       AND l.payload->>'kind' = 'leaf' \
+                       AND n.value->>'kind' = 'claim' \
+                       /* {VISIBILITY:l} */) \
+                /* {VISIBILITY:c} */",
+            6,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(run_id)
+            .bind(theme_id)
+            .bind(owner)
+            .bind(visibility)
+            .bind(LEVEL_SCHEMA_VERSION);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
     /// The leaf group(s) of `hierarchy` in `run_id` of `map` whose claim nodes
     /// hold `claim_id`, when the viewer's session can read the claim: the
     /// claim's current theme narrows the search to that theme's leaves of the

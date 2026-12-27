@@ -2010,10 +2010,13 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
     // claims decide, `claims_analyses_inherit_tenancy` derives it again when
     // one of them changes its pair, and
     // `analyses_provenance_log_inherit_tenancy` carries it to the ledger.
+    // 43 SINCE MIGRATION 494 (backlog 4e639884), arm (c)'s set unmoved:
+    // `experiments_provenance_log_inherit_tenancy` carries a run's pair to the
+    // ledger rows of its revisions.
     assert_eq!(
         rows.len(),
-        42,
-        "expected 42 tenancy triggers — 3 named (claims_require_tenancy, \
+        43,
+        "expected 43 tenancy triggers — 3 named (claims_require_tenancy, \
          edges_tenancy, claims_propagate_tenancy) plus one \
          *_inherit_tenancy per claim-derived tier-A table (16 since migration 354 \
          dropped the harvester tables, and 089's and 173's stamps with them; 17 \
@@ -2028,9 +2031,9 @@ async fn d1_tenancy_stamping_triggers_are_armed(pool: PgPool) {
          <table>_provenance_log_inherit_tenancy follow arms, plus migration 426's \
          two experiment stamps and two follows, plus migration 449's \
          evidence-vector stamp and its follow, plus migration 472's analysis \
-         stamp, follow and ledger arm. Found {}: \
+         stamp, follow and ledger arm, plus migration 494's run ledger arm. Found {}: \
          {rows:?}. A different count means migration 070 arm (c)'s table set \
-         moved or a 240, 363, 368, 421, 426, 449 or 472 trigger is gone, which is a D1 change and needs a \
+         moved or a 240, 363, 368, 421, 426, 449, 472 or 494 trigger is gone, which is a D1 change and needs a \
          decision, not a silent edit.",
         rows.len()
     );

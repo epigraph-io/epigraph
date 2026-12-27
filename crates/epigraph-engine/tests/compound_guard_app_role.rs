@@ -112,12 +112,16 @@ async fn sentinel(pool: &PgPool, claim: Uuid, frame: Uuid) {
 
 const SENTINEL: (Option<f64>, Option<f64>, Option<f64>) = (Some(0.613), Some(0.887), Some(0.741));
 
-/// The caller writes its own group's public compound `hidden`, whose only
-/// child (and the edge to it) is private to another group. On the caller's
-/// stamped application transaction the refresh writes nothing and the
-/// compound keeps its sentinel cache. CALIBRATION in the same transaction: a
-/// standalone twin holding the same BBA, with the same sentinel, IS refolded,
-/// so the session can read the BBA rows and write the cache.
+/// The caller writes its own group's public compound `hidden`, decomposed by
+/// its OWN group into a child that is private to another group, so the caller
+/// cannot see the child. The decomposition is the claim's own side's (the edge
+/// is owned by the caller's group), so it counts toward the compound role; on
+/// the caller's stamped application transaction the refresh writes nothing and
+/// the compound keeps its sentinel cache. CALIBRATION in the same transaction:
+/// a standalone twin holding the same BBA, with the same sentinel, IS refolded,
+/// so the session can read the BBA rows and write the cache. An outsider's
+/// decomposition would NOT count (migration 497); that is pinned at the db
+/// layer (`claim_is_compound_definer`) and the HTTP route (`assess_app_role`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_refresh_leaves_a_compound_whose_decomposition_the_caller_cannot_see(pool: PgPool) {
     let (caller, mine) = fixture::seed_agent_with_group(&pool, "0dc20fad-engine-caller").await;
@@ -132,7 +136,10 @@ async fn the_refresh_leaves_a_compound_whose_decomposition_the_caller_cannot_see
 
     let hidden = claim(&pool, caller, mine, "public", "compound").await;
     let child = claim(&pool, other, theirs, "group", "private only child").await;
-    decomposes_to(&pool, hidden, child, "group", theirs).await;
+    // The caller's OWN group owns the decomposition edge (the child stays
+    // private to the other group), so it is the claim's own decomposition and
+    // counts; an edge owned by `theirs` would be an outsider's and be ignored.
+    decomposes_to(&pool, hidden, child, "group", mine).await;
     let twin = claim(&pool, caller, mine, "public", "standalone twin").await;
     for c in [hidden, twin] {
         bba(&pool, caller, c, frame).await;

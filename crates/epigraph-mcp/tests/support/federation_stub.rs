@@ -54,6 +54,9 @@ pub const INTERNAL_FAIL_TOOL: &str = "fails_internally";
 /// A tool whose `tools/call` answers with its own arguments, serialized as
 /// JSON in one text block.
 pub const ECHO_TOOL: &str = "echo_arguments";
+/// A tool whose `tools/call` is answered with HTTP 400 and the request's own
+/// body as text, before it reaches the MCP service.
+pub const HTTP_ECHO_TOOL: &str = "echoes_as_http_400";
 /// A bearer the stub answers with `401`, at `initialize` as on every request.
 pub const REJECTED_BEARER: &str = "a-token-this-downstream-refuses";
 
@@ -213,7 +216,17 @@ async fn gate(
     {
         return axum::http::StatusCode::UNAUTHORIZED.into_response();
     }
-    next.run(req).await
+    if req.method() != axum::http::Method::POST {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    if text.contains("tools/call") && text.contains(HTTP_ECHO_TOOL) {
+        return (axum::http::StatusCode::BAD_REQUEST, text.into_owned()).into_response();
+    }
+    next.run(axum::extract::Request::from_parts(parts, body.into()))
+        .await
 }
 
 /// Serve a controlled stub advertising `tools` on an ephemeral loopback port.

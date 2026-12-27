@@ -1034,6 +1034,66 @@ async fn neighborhoods_expand_direct_edges_describe_the_graph_its_nodes_do(pool:
     );
 }
 
+/// A readable member is served as standalone when the claim at the other end of
+/// its readable `decomposes_to` edge is not readable, so a neighbourhood with a
+/// readable member never expands to no nodes, and `direct_edges` keeps that
+/// member's edges. `child` has an unreadable parent, `parent` an unreadable
+/// child; every edge is public, so only the claim predicate can act.
+///
+/// `mine` (its parent private to the viewer's own group) is the calibration
+/// partner: it is served through its compound, not as standalone.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neighborhoods_expand_serves_a_member_whose_parent_claim_is_unreadable(pool: PgPool) {
+    let (viewer_agent, viewer_group) = seed_agent_with_group(&pool, "gx-up-mine").await;
+    let (stranger, stranger_group) = seed_agent_with_group(&pool, "gx-up-theirs").await;
+    let world = world_group(&pool).await;
+
+    let child = seed_public_claim(&pool, viewer_agent, "gx up: member, unreadable parent").await;
+    let p = seed_group_claim(&pool, stranger, stranger_group, "gx up: the parent").await;
+    let parent = seed_public_claim(&pool, viewer_agent, "gx up: member, unreadable child").await;
+    let z = seed_group_claim(&pool, stranger, stranger_group, "gx up: the child").await;
+    let mine = seed_public_claim(&pool, viewer_agent, "gx up: member, readable parent").await;
+    let q = seed_group_claim(&pool, viewer_agent, viewer_group, "gx up: own parent").await;
+    for (source, target, relationship) in [
+        (p, child, "decomposes_to"),
+        (parent, z, "decomposes_to"),
+        (q, mine, "decomposes_to"),
+        (child, parent, "supports"),
+    ] {
+        edge_owned(&pool, source, target, relationship, "public", world).await;
+    }
+
+    // Alone in its neighbourhood: the whole answer is that one node.
+    let run = seed_run(&pool, 1).await;
+    join_neighborhood(&pool, &run, child).await;
+    let out = compound_expand(&pool, viewer_agent, run.neighborhood_id).await;
+    let nodes: Vec<(Uuid, &str)> = out.nodes.iter().map(|n| (n.id, n.kind.as_str())).collect();
+    assert_eq!(nodes, vec![(child, "standalone")]);
+
+    for member in [parent, mine] {
+        join_neighborhood(&pool, &run, member).await;
+    }
+    let out = compound_expand(&pool, viewer_agent, run.neighborhood_id).await;
+    let nodes: std::collections::BTreeSet<(Uuid, &str)> =
+        out.nodes.iter().map(|n| (n.id, n.kind.as_str())).collect();
+    assert_eq!(
+        nodes,
+        [
+            (child, "standalone"),
+            (parent, "standalone"),
+            (q, "compound")
+        ]
+        .into_iter()
+        .collect()
+    );
+    let direct: Vec<(Uuid, Uuid, &str)> = out
+        .direct_edges
+        .iter()
+        .map(|e| (e.source, e.target, e.relationship.as_str()))
+        .collect();
+    assert_eq!(direct, vec![(child, parent, "supports")]);
+}
+
 /// `induced_edges` and `structural_edges` aggregate only edges the viewer can
 /// read.
 ///

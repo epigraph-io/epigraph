@@ -1751,3 +1751,52 @@ async fn a_hidden_item_of_a_plan_without_plan_index_is_not_named_or_placed(pool:
     assert_eq!(r["unresolved_reasons"], json!(["hidden_items"]), "{r}");
     silent(&p);
 }
+
+/// The hierarchical search says what its `resolved_steps` may lack in the
+/// counts this read gives the same caller. One step is restricted to a group:
+/// its member gets the whole list and zero counts, a stranger a shorter list
+/// and the plan's gap.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_hierarchical_search_reports_the_plan_reads_gap_counts(pool: PgPool) {
+    let (curator, curator_own) = fixture::seed_agent_with_group(&pool, "plan-gaps-curator").await;
+    let (member, _) = fixture::seed_agent_with_group(&pool, "plan-gaps-member").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "plan-gaps-stranger").await;
+    let g = team_group(&pool, member, "plan-gaps group").await;
+    let api = Api::prod_shaped(&pool).await;
+    let wf = api
+        .ingest(
+            &token(curator, WRITE_SCOPES),
+            &public_in(extraction(), curator_own),
+        )
+        .await;
+    // The second of the three steps, so the plan goes on after it.
+    let step = uuid_of(&vector_plan()[5]["claim_id"]);
+    restrict(&pool, wf, &[step], g).await;
+
+    for (who, agent, steps, gaps) in [("member", member, 3, 0), ("stranger", stranger, 2, 1)] {
+        let token = token(agent, READ_SCOPES);
+        let uri = "/api/v1/workflows/hierarchical/search?q=ACME-123456";
+        let (status, body) = api
+            .get(&format!("{uri}&resolve_to_latest=true"), &token)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{who}: {body}");
+        let hit = &body["workflows"][0];
+        assert_eq!(hit["workflow_id"], json!(wf), "{who}: {body}");
+        assert_eq!(
+            hit["resolved_steps"].as_array().map(Vec::len),
+            Some(steps),
+            "{who}: {hit}"
+        );
+        let plan = api.plan(&token, wf).await;
+        assert_eq!(plan["plan_index_gaps"], json!(gaps), "{who}: {plan}");
+        for key in ["hidden_count", "plan_index_gaps", "retracted_edges"] {
+            assert_eq!(hit["plan_gaps"][key], plan[key], "{who} {key}: {hit}");
+        }
+
+        let (_, body) = api.get(uri, &token).await;
+        assert!(
+            body["workflows"][0].get("plan_gaps").is_none(),
+            "{who}: no step list, no counts: {body}"
+        );
+    }
+}

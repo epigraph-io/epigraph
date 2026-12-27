@@ -2313,6 +2313,7 @@ async fn d_claim_verb(w: &World, target: Uuid, verb: &str) -> Result<(), (String
                 content: format!("acme replacement for {target}"),
                 truth_value: 0.7,
                 reason: "delegate tenancy test".to_string(),
+                cause: None,
             },
             auth,
         )

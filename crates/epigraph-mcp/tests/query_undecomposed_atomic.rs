@@ -141,8 +141,8 @@ async fn query_undecomposed_claims_flags_looks_atomic_rows(pool: PgPool) {
 /// counter's rules as diagnostics.
 ///
 /// The fixture holds texts on which the two counters DISAGREE (a finite-verb
-/// coordination with no comma, which only the estimate counts; several
-/// quantities, which only the screen counts), so a row that still reported
+/// coordination with no comma, which only the estimate counts; a `, which`
+/// clause, which only the screen counts), so a row that still reported
 /// `conjunct_estimate(content).count` fails here.
 #[sqlx::test(migrations = "../../migrations")]
 async fn undecomposed_and_screen_report_the_same_conjunct_count(pool: PgPool) {
@@ -151,8 +151,8 @@ async fn undecomposed_and_screen_report_the_same_conjunct_count(pool: PgPool) {
     const TEXTS: [&str; 5] = [
         // estimate 2 (coordination), screen 1
         "The test passed and the build failed.",
-        // estimate 1, screen 3 (six quantities)
-        "Yields were 12 g, 15 g, 19 g, 23 g, 31 g and 40 g in the six runs.",
+        // estimate 1, screen 2 (a `, which` join)
+        "The spare rotor has a worn seal, which nobody noticed.",
         // both 2 (a comma join, and two sentences)
         "The catalyst raised the yield, but it shortened the column life.",
         "The rotor arm turns freely. Its friction coefficient is about 4e-22 N m s.",
