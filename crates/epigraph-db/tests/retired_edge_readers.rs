@@ -1016,3 +1016,47 @@ async fn agent_evidence_mix_skips_a_retired_link(pool: PgPool) {
         .collect();
     assert_eq!(got, [(Some("observation"), 2)]);
 }
+
+/// The minimum strength is met only by an edge in force; without one asked
+/// for, no edge is read and every claim with the evidence type matches.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_strength_filter_skips_a_retired_link(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let (mut every, mut strong) = (BTreeSet::new(), BTreeSet::new());
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let claim = seed_public_claim(&pool, agent, name).await;
+        let evidence = viewer_fixture::seed_evidence(&pool, claim, "observation").await;
+        let link = typed_edge(
+            &pool,
+            (evidence, "evidence"),
+            (claim, "claim"),
+            "supports",
+            offset,
+        )
+        .await;
+        sqlx::query("UPDATE edges SET properties = '{\"strength\": 0.9}' WHERE id = $1")
+            .bind(link)
+            .execute(&pool)
+            .await
+            .expect("set strength");
+        every.insert(claim);
+        if offset != RETIRED {
+            strong.insert(claim);
+        }
+    }
+    for (min_strength, want) in [(Some(0.5), strong), (None, every)] {
+        let claims = ClaimRepository::list_by_evidence_type(
+            &pool,
+            &viewer,
+            "observation",
+            min_strength,
+            0.0,
+            10,
+        )
+        .await
+        .expect("list_by_evidence_type");
+        let got: BTreeSet<Uuid> = claims.iter().map(|c| Uuid::from(c.id)).collect();
+        assert_eq!(got, want, "min_strength {min_strength:?}");
+    }
+}

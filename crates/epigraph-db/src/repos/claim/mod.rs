@@ -5903,7 +5903,7 @@ impl ClaimRepository {
     ///
     /// `evidence_type` is a stored `evidence.evidence_type`
     /// (`epigraph_core::STORED_EVIDENCE_TYPES`). With `min_strength`, that
-    /// evidence row must also hold an edge onto the claim, readable to
+    /// evidence row must also hold an edge in force onto the claim, readable to
     /// `viewer`, whose numeric `properties.strength` is at least that value;
     /// evidence with no recorded strength then does not match.
     ///
@@ -5945,6 +5945,7 @@ impl ClaimRepository {
                     SELECT 1 FROM edges ed
                     WHERE ed.source_id = ev.id AND ed.source_type = 'evidence'
                       AND ed.target_id = claims.id AND ed.target_type = 'claim'
+                      AND (ed.valid_to IS NULL OR ed.valid_to > now())
                       /* {{EDGE_VISIBILITY:ed}} */
                       AND CASE WHEN jsonb_typeof(ed.properties->'strength') = 'number'
                                THEN (ed.properties->>'strength')::numeric >= $3::float8::numeric
