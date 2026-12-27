@@ -261,7 +261,7 @@
 //! * `wire-document-factors --out <file>`: every claim-to-claim belief edge of
 //!   an ingested paper that has no factor, what storing it would do to each
 //!   claim's belief, and the edges left alone with the reason; read-only.
-//!   `--apply` with the dry run's two counts stores them in the ingest's own
+//!   `--apply` with the dry run's plan digest stores them in the ingest's own
 //!   order, signed by each document's ingesting agent
 //!   ([`document_factors_apply`]); `reverse-document-factors` retracts what a
 //!   manifest's run stored.
@@ -276,6 +276,9 @@
 //! * `hallucination-screen snowballs --viewer <agent>` — the `supports` chains
 //!   of three or more current claims the viewer can read whose ignorance
 //!   (plausibility minus belief) rises at every step; same output rules.
+//! * `hallucination-screen contradictions --viewer <agent>` — the pairs of
+//!   current claims of one paper that a `contradicts` or `refutes` edge joins
+//!   and that are both believed; same output rules.
 //!
 //! And a duplicate paper row (backlog ab6aa8f4; see [`merge_papers`]):
 //!
@@ -287,7 +290,7 @@
 //!
 //! And two records of one author (backlog 34864fb5; see [`merge_authors`]):
 //!
-//! * `merge-authors --canonical <id> --duplicate <id> --reason R` — merge a
+//! * `merge-authors --canonical <id> --duplicate <id> --reason CODE` — merge a
 //!   group's author record into another through 476's audited definer.
 //!
 //! And the older public author nodes of a group's own documents (backlog
@@ -297,11 +300,12 @@
 //!   only its own rows name, keyed as its next ingest looks them up, and list
 //!   the ones left public with the reason; `reverse-scope-authors` undoes it.
 //!
-//! And a paper's title and journal (backlog 75b37199; see [`paper_correct`]):
+//! And a paper's DOI, title and journal (backlog 75b37199, 0827d7c5; see
+//! [`paper_correct`]):
 //!
-//! * `paper-correct --paper <id> [--title T] [--journal J] --reason R` — call
-//!   migration 376's audited definer `epigraph_correct_paper_metadata`; the
-//!   dry run calls it and rolls back.
+//! * `paper-correct --paper <id> [--doi D] [--title T] [--journal J] --reason R`
+//!   — call migration 376's audited definers `epigraph_correct_paper_doi` and
+//!   `epigraph_correct_paper_metadata`; the dry run calls them and rolls back.
 //!
 //! And the declared per-agent write scopes (migration 356, backlog 4331effc;
 //! see [`agent_scopes`]):
@@ -399,6 +403,7 @@ pub mod resolutions;
 pub mod restrict;
 pub mod retire_link;
 pub mod retirement_drift;
+pub mod retype_agents;
 pub mod reverse;
 pub mod role_agent;
 pub mod role_restore;

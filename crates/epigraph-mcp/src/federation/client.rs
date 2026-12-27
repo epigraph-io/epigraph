@@ -194,6 +194,7 @@ impl TokenExchange {
             let error = body
                 .get("error")
                 .and_then(serde_json::Value::as_str)
+                .and_then(epigraph_embeddings::refusal::identifier)
                 .unwrap_or("unknown");
             return Err(FederationError::Exchange(format!(
                 "token exchange refused ({status}, {error})"
@@ -204,9 +205,9 @@ impl TokenExchange {
             .and_then(serde_json::Value::as_str)
         {
             if issued != epigraph_auth::ACCESS_TOKEN_TYPE {
-                return Err(FederationError::Exchange(format!(
-                    "token endpoint issued `{issued}`, not an access token"
-                )));
+                return Err(FederationError::Exchange(
+                    "token endpoint issued another token type, not an access token".to_string(),
+                ));
             }
         }
         match body.get("access_token").and_then(serde_json::Value::as_str) {
@@ -464,7 +465,16 @@ fn described_handshake(e: &rmcp::service::ClientInitializeError) -> String {
         E::ExpectedInitResponse(_) | E::ExpectedInitResult(_) => {
             "the extension's answer to initialize was not an initialize result".to_string()
         }
-        other => other.to_string(),
+        E::ConflictInitResponseId(..) | E::UncorrelatedErrorResponse { .. } => {
+            "the extension answered initialize under another request id".to_string()
+        }
+        E::ConnectionClosed(_) => "the connection closed during initialize".to_string(),
+        E::NoCompatibleProtocolVersion { .. } => {
+            "the extension speaks no protocol version this gateway does".to_string()
+        }
+        E::Cancelled => "initialize was cancelled".to_string(),
+        // Fixed: a kind not named here may carry the extension's own text.
+        _ => "initialize failed for another reason (detail not shown)".to_string(),
     }
 }
 

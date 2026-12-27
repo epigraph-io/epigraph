@@ -651,6 +651,47 @@ async fn a_picked_map_is_read_through_its_own_routes_and_nothing_else() {
     }
 }
 
+/// The API answers without people when their look-up ran out of time: the
+/// sources still come through, with the flag, and no flag otherwise.
+#[tokio::test]
+async fn sources_without_their_people_say_so() {
+    for late in [true, false] {
+        let app = spawn().await;
+        let mut body = json!({
+            "sources": [{"kind": "agent", "id": AGENT, "display_name": "Bot", "claim_count": 2}],
+            "next_cursor": null
+        });
+        if late {
+            body["people_unavailable"] = json!(true);
+        }
+        mount_map(&app, "public", "sources", ok(body.clone())).await;
+        Mock::given(method("GET"))
+            .and(path(SOURCES))
+            .respond_with(ok(body))
+            .mount(&app.upstream)
+            .await;
+        mount_dir(&app).await;
+        let sid = app.sign_in("tok");
+        for q in ["map=public&", ""] {
+            let res = app
+                .get_as(
+                    &format!("/explorer/bff/atlas/sources?{q}theme_id={T}"),
+                    &sid,
+                )
+                .await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+            let v = res.json();
+            assert_eq!(v["sources"].as_array().unwrap().len(), 1, "{v}");
+            assert!(v["sources"][0].get("people").is_none(), "{v}");
+            assert_eq!(
+                v.get("people_unavailable"),
+                late.then_some(&json!(true)),
+                "{q}: {v}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_map_that_is_not_a_key_or_has_no_theme_is_refused_before_any_read() {
     let app = spawn().await;

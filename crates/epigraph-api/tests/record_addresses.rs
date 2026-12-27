@@ -257,8 +257,8 @@ async fn an_address_does_not_tell_an_unreadable_claim_from_an_unknown_one(pool: 
     }
 }
 
-/// The successor is named only to a caller who may read it, and a retraction
-/// has none.
+/// The successor is named only to a caller who may read it. A claim that was
+/// replaced has one, as a revised one does; a retracted claim has none.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_pin_names_only_a_successor_the_caller_reads(pool: PgPool) {
     let (member, group) = seed_agent_with_group(&pool, "succ-member").await;
@@ -272,20 +272,25 @@ async fn a_pin_names_only_a_successor_the_caller_reads(pool: PgPool) {
         .await
         .expect("narrow the successor");
     let retracted = seed_public_claim(&pool, member, "retracted").await;
-    let against = seed_public_claim(&pool, member, "what retracted it").await;
-    sqlx::query(
-        "UPDATE claims SET is_current = false, retired_kind = 'retraction', retired_into = $2, \
-             retired_at = now(), retired_by = $3 WHERE id = $1",
-    )
-    .bind(retracted)
-    .bind(against)
-    .bind(member)
-    .execute(&pool)
-    .await
-    .expect("retract");
+    let replaced = seed_public_claim(&pool, member, "replaced").await;
+    let other = seed_public_claim(&pool, member, "what retired them").await;
+    for (claim, kind) in [(retracted, "retraction"), (replaced, "replaced")] {
+        sqlx::query(
+            "UPDATE claims SET is_current = false, retired_kind = $4, retired_into = $2, \
+                 retired_at = now(), retired_by = $3 WHERE id = $1",
+        )
+        .bind(claim)
+        .bind(other)
+        .bind(member)
+        .bind(kind)
+        .execute(&pool)
+        .await
+        .expect(kind);
+    }
     let address = |id: Uuid, pin: String| format!("/r/claim/{id}?v={pin}");
     let revised = address(old, hash_of(&pool, old).await);
     let retracted = address(retracted, hash_of(&pool, retracted).await);
+    let replaced = address(replaced, hash_of(&pool, replaced).await);
     for (label, app) in &routers(&pool).await {
         let mine = get(app, member, &revised, JSON).await;
         assert!(
@@ -296,5 +301,14 @@ async fn a_pin_names_only_a_successor_the_caller_reads(pool: PgPool) {
         assert_eq!((theirs.status, theirs.link), (303, None), "{label}");
         let answer = get(app, member, &retracted, JSON).await;
         assert_eq!((answer.status, answer.link), (303, None), "{label}");
+        let answer = get(app, stranger, &replaced, JSON).await;
+        assert_eq!(
+            (answer.status, answer.link),
+            (
+                303,
+                Some(format!("<../claim/{other}>; rel=\"successor-version\""))
+            ),
+            "{label}"
+        );
     }
 }

@@ -136,6 +136,60 @@ async fn operated(pool: &PgPool, label: &str) -> (Uuid, Uuid, Uuid) {
     (human, g, agent)
 }
 
+/// The reader says that no cause was given only of a revision recorded `live`
+/// without one. A kind that takes no cause, a withdrawal (whose acts do not
+/// record theirs) and a record of another provenance are not said to lack one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_live_revision_without_a_cause_is_said_to_lack_one(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "k489-reader").await;
+    let viewer = epigraph_db::visibility::Viewer::resolve(&pool, agent)
+        .await
+        .expect("resolve");
+    for (kind, more, provenance, not_given) in [
+        ("revision", "", Some("live"), true),
+        (
+            "revision",
+            ", retired_cause = 'correction'",
+            Some("live"),
+            false,
+        ),
+        ("withdrawal", "", Some("live"), false),
+        (
+            "withdrawal",
+            ", retired_cause = 'refuted'",
+            Some("live"),
+            false,
+        ),
+        ("identity", "", Some("live"), false),
+        ("merge", "", Some("live"), false),
+        ("revision", "", Some("backfilled"), false),
+        ("revision", "", None, false),
+    ] {
+        let label = format!("{kind}{more} {provenance:?}");
+        let claim = fixture::seed_group_claim(&pool, agent, group, &label).await;
+        let mut conn = pool.acquire().await.expect("connection");
+        set(&mut conn, claim, &retiring(kind, more))
+            .await
+            .expect("retire");
+        sqlx::query("UPDATE claims SET retired_provenance = $2 WHERE id = $1")
+            .bind(claim)
+            .bind(provenance)
+            .execute(&mut *conn)
+            .await
+            .expect("state the provenance");
+        let r = epigraph_db::ClaimRepository::retirement_record(&mut *conn, &viewer, claim)
+            .await
+            .expect("read")
+            .expect("a record");
+        assert_eq!(
+            (r.kind.as_str(), r.provenance.as_deref(), r.cause_not_given),
+            (kind, provenance, not_given),
+            "{label}"
+        );
+        assert_eq!(r.cause.is_some(), !more.is_empty(), "{label}");
+    }
+}
+
 /// A cause belongs to its kind, a provenance is one of two words, and none of
 /// the three stands without a kind. A privileged session, whose guard supplies
 /// and clears nothing on an INSERT, meets the CHECKs themselves.
@@ -253,6 +307,89 @@ async fn the_application_records_the_operator_and_live(pool: PgPool) {
         })
         .await;
         assert_eq!(n.expect("withdraw"), 1);
+        assert_eq!(
+            extra(&pool, c).await,
+            rec("withdrawal", None, None, Some("live"))
+        );
+    }
+}
+
+/// On a `claims:admin` borrow the recorded retirer is the borrow's caller, so
+/// the operator is the caller's, not the session principal's. The lookup of the
+/// caller is another migration's, so a stand-in is written here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_borrow_records_the_operator_of_its_caller(pool: PgPool) {
+    let (server_human, g, server) = operated(&pool, "rr489-borrow-server").await;
+    let (human, _, caller) = operated(&pool, "rr489-borrow-caller").await;
+    let borrowed = fixture::seed_group_claim(&pool, server, g, "rr489-borrow: x").await;
+    let own = fixture::seed_group_claim(&pool, server, g, "rr489-borrow: own").await;
+    pool.execute(
+        format!(
+            "CREATE OR REPLACE FUNCTION public.epigraph_admin_borrow_caller(p_claim uuid) \
+             RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER \
+             SET search_path = pg_catalog, pg_temp AS \
+             $$ SELECT '{caller}'::uuid WHERE p_claim = '{borrowed}'::uuid $$"
+        )
+        .as_str(),
+    )
+    .await
+    .expect("a stand-in for the recorded caller");
+    for (claim, by, operator) in [(borrowed, caller, human), (own, server, server_human)] {
+        let sql = retiring("withdrawal", "");
+        let n = as_app(&pool, server, g, |mut conn| async move {
+            let n = set(&mut conn, claim, &sql).await;
+            (conn, n)
+        })
+        .await;
+        assert_eq!(n.expect("withdraw"), 1);
+        let got: (Option<Uuid>, Option<Uuid>) =
+            sqlx::query_as("SELECT retired_by, retired_on_behalf_of FROM claims WHERE id = $1")
+                .bind(claim)
+                .fetch_one(&pool)
+                .await
+                .expect("the record");
+        assert_eq!(got, (Some(by), Some(operator)));
+    }
+}
+
+/// A retirer that is its own operator acts for nobody else, so none is
+/// recorded, on either session. `operator_links` refuses such a link, so the
+/// refusal is taken away here: the record does not rest on it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retirer_that_is_its_own_operator_records_none(pool: PgPool) {
+    let (human, g) = fixture::seed_human_operator(&pool, "rr489-self").await;
+    pool.execute("ALTER TABLE operator_links DROP CONSTRAINT operator_links_not_self")
+        .await
+        .expect("drop the link table's own refusal");
+    sqlx::query(
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) VALUES ($1, $1, $2)",
+    )
+    .bind(human)
+    .bind(g)
+    .execute(&pool)
+    .await
+    .expect("a link to itself");
+    let operator: Option<Uuid> =
+        sqlx::query_scalar("SELECT operator_id FROM public.epigraph_operator_actor($1)")
+            .bind(human)
+            .fetch_optional(&pool)
+            .await
+            .expect("the operator");
+    assert_eq!(operator, Some(human), "CALIBRATION: the link is live");
+
+    let app = fixture::seed_group_claim(&pool, human, g, "rr489-self: app").await;
+    let sql = retiring("withdrawal", "");
+    let n = as_app(&pool, human, g, |mut conn| async move {
+        let n = set(&mut conn, app, &sql).await;
+        (conn, n)
+    })
+    .await;
+    assert_eq!(n.expect("withdraw"), 1);
+    let privileged = fixture::seed_group_claim(&pool, human, g, "rr489-self: priv").await;
+    let sql = retiring("withdrawal", &format!(", retired_by = '{human}'"));
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert_eq!(set(&mut conn, privileged, &sql).await.expect("withdraw"), 1);
+    for c in [app, privileged] {
         assert_eq!(
             extra(&pool, c).await,
             rec("withdrawal", None, None, Some("live"))

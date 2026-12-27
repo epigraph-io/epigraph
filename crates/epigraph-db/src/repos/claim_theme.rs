@@ -440,19 +440,22 @@ impl ClaimThemeRepository {
     /// Bulk assign a slice of claims to a theme
     ///
     /// An `UPDATE claims`, so `claims_tenancy`'s `WITH CHECK` governs it: on an
-    /// unstamped session it is refused (`42501`) for any row it can see.
+    /// unstamped session it is refused (`42501`) for any row it can see. Locks the
+    /// claims in id order.
     pub async fn bulk_assign<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         claim_ids: &[Uuid],
         theme_id: Uuid,
     ) -> Result<u64, DbError> {
-        let result =
-            sqlx::query("UPDATE claims SET theme_id = $2, updated_at = NOW() WHERE id = ANY($1)")
-                .bind(claim_ids)
-                .bind(theme_id)
-                .execute(executor)
-                .await
-                .map_err(DbError::from)?;
+        let result = sqlx::query(
+            "UPDATE claims SET theme_id = $2, updated_at = NOW() WHERE id IN \
+             (SELECT id FROM claims WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE)",
+        )
+        .bind(claim_ids)
+        .bind(theme_id)
+        .execute(executor)
+        .await
+        .map_err(DbError::from)?;
         Ok(result.rows_affected())
     }
 

@@ -40,7 +40,24 @@
 //! Content that a RETIRED holder of the identity already had (a withdrawn
 //! record, or a source that went back to an earlier version) is refused for
 //! claims and edges: an import never revives a retired record, nor writes its
-//! content again under the same identity.
+//! content again under the same identity. Three consequences for an adapter:
+//!
+//! * a claim two sources declare is one record. When one source changes, the
+//!   successor carries both identities, and the other source's unchanged text
+//!   is then a retired record's: refused until that source changes too;
+//! * after a supersession made here (not by an import) the source's old text
+//!   is refused, and a changed one is a new claim beside the local successor,
+//!   with no lineage between them unless the successor declares the identity;
+//! * after a merge the merged-away texts are refused.
+//!
+//! # One import per transaction
+//!
+//! An import takes one identity lock and holds it until its transaction ends.
+//! Two transactions that import the same identities in opposite order can
+//! therefore deadlock: Postgres ends one of them with `40P01`, and nothing of
+//! it is stored. Commit after each import, or sort a batch by owner group,
+//! scheme and id. Batches whose claims share text also wait on each other's
+//! claim rows, so retry a `40P01` in any case.
 
 use serde::Serialize;
 use sqlx::FromRow;
@@ -49,7 +66,8 @@ use uuid::Uuid;
 use crate::errors::DbError;
 use crate::repos::claim::{ClaimRepository, SupersedeActor};
 use crate::repos::edge::{
-    EdgeRepository, EdgeWithdrawal, EDGE_IN_FORCE, EDGE_RETRACT_DEFERRAL_REASON,
+    lock_link_endpoints, EdgeRepository, EdgeWithdrawal, EDGE_IN_FORCE,
+    EDGE_RETRACT_DEFERRAL_REASON,
 };
 use crate::repos::edge_signature::EdgeSigningKey;
 use crate::repos::paper::{
@@ -217,6 +235,13 @@ pub struct EdgeImport<'a> {
 }
 
 /// What [`ExternalIdentityRepository::import_edge_conn`] did.
+///
+/// The import writes edges and nothing that follows them. The caller owes, in
+/// the same transaction: for a new edge (`Inserted`, `Superseded::new`) the
+/// compound-contradiction guard before the call, and the belief wiring and the
+/// event after it; for a retracted one (`Superseded::old`,
+/// `Undeclared::retracted`) the event and the provenance row that an edge
+/// deletion records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalEdgeImport {
     /// The identity's edge already states this: nothing written.
@@ -226,8 +251,20 @@ pub enum ExternalEdgeImport {
     /// The identity was new: `edge_id` carries it.
     Inserted { edge_id: Uuid },
     /// This link is already in force as `edge_id`, which does not declare the
-    /// identity. Nothing written: a second edge would state one fact twice.
-    Undeclared { edge_id: Uuid },
+    /// identity. No edge is written: a second one would state one fact twice.
+    /// When the identity's own edge stated something else, that edge is
+    /// `retracted`; the identity then has no current record, and the next
+    /// import writes nothing (`retracted` is `None`) for as long as `edge_id`
+    /// is in force.
+    ///
+    /// Any other identity that edge declared loses its current record too. The
+    /// answer names only the edge: `properties.external` on `retracted` lists
+    /// them. An unchanged import under one of them is refused as retired
+    /// content until its source changes.
+    Undeclared {
+        edge_id: Uuid,
+        retracted: Option<Uuid>,
+    },
 }
 
 /// One paper import: the identity and the bibliographic record as the source
@@ -251,6 +288,9 @@ pub enum ExternalPaperImport {
     Unchanged { paper_id: Uuid },
     /// A title or journal the paper lacked was filled in.
     Filled { paper_id: Uuid },
+    /// The paper lacks a title or journal the source states, and its owner
+    /// group is not one the caller writes. Nothing written.
+    NotFilled { paper_id: Uuid },
     /// The source states another title, journal or document key than the
     /// paper holds. Nothing written: a paper has no successor, and a stored
     /// value is corrected by the maintenance path only.
@@ -434,6 +474,10 @@ impl ExternalIdentityRepository {
                 )
                 .await?;
                 let id: Uuid = row.id.into();
+                // The content dedup can answer a claim that another import is
+                // retiring; the lock waits for it, and the read below then
+                // sees how it ended.
+                lock_claims(&mut *conn, [id, id]).await?;
                 let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
                     r#"-- VISIBILITY-EXEMPT: WRITE path. Reads back the row this import just created or deduplicated onto, on the caller's stamped transaction.
                      SELECT owner_group_id, is_current FROM claims WHERE id = $1"#,
@@ -477,6 +521,11 @@ impl ExternalIdentityRepository {
     /// result in the same statement. The `UPDATE` touches `target` only when
     /// `viewer` may write it (`{WRITABLE:t}`), so a target outside the
     /// viewer's writable set is `NotFound`, as a missing one is.
+    ///
+    /// Both rows are locked first, by a statement of their own. Two imports
+    /// that declare different identities on one claim hold different identity
+    /// locks, and an `UPDATE` that waited for the row would re-read `t` but
+    /// keep its first snapshot of `s`, dropping what the other one declared.
     async fn declare_conn(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
@@ -485,6 +534,7 @@ impl ExternalIdentityRepository {
         ext: &ExternalRef,
         entry: &serde_json::Value,
     ) -> Result<(), DbError> {
+        lock_claims(&mut *conn, [target, source]).await?;
         let sql = viewer.splice_write(
             r#"-- VISIBILITY-EXEMPT: WRITE path. Both rows are the import's own (the claim it wrote, or the record it retired into it), on the caller's stamped transaction.
              UPDATE claims t
@@ -538,12 +588,14 @@ impl ExternalIdentityRepository {
     /// * no current edge: the edge is created and declares the identity.
     ///
     /// When the link the source states is already in force as an edge that does
-    /// not hold the identity, nothing is written
-    /// ([`ExternalEdgeImport::Undeclared`]).
+    /// not hold the identity, no edge is written
+    /// ([`ExternalEdgeImport::Undeclared`]); an edge of the identity that
+    /// states something else is retracted all the same.
     ///
-    /// The caller owns what follows a new edge on the other link paths: the
-    /// compound-contradiction guard before, the belief wiring and the event
-    /// after. On an error it rolls its transaction back.
+    /// The caller owns what follows on the other link paths: for a new edge
+    /// the compound-contradiction guard before, the belief wiring and the
+    /// event after; for a retracted edge the event and the provenance row of
+    /// an edge deletion. On an error it rolls its transaction back.
     ///
     /// # Errors
     /// * [`DbError::NotFound`] for an end `viewer` may not read, exactly as for
@@ -589,6 +641,10 @@ impl ExternalIdentityRepository {
         }
 
         lock_identity(&mut *conn, import.owner_group_id, ext).await?;
+        // The link lock before any edge row, the order a supersession's edge
+        // cascade takes them in. The reads below then see what a cascade that
+        // was moving this identity's edge left.
+        lock_link_endpoints(&mut *conn, (source, "claim"), (target, "claim")).await?;
 
         // Every record of the identity in the owner group, the current one
         // first, and whether it states what the source states now.
@@ -630,6 +686,25 @@ impl ExternalIdentityRepository {
         }
         let old = holder.map(|r| r.1);
 
+        // Before the probe below can answer: whatever else is in force between
+        // these claims, the source no longer states this edge.
+        if let Some(old) = old {
+            if !EdgeRepository::retract_by_id(&mut *conn, old).await? {
+                return Err(DbError::NotFound {
+                    entity: "edge".to_string(),
+                    id: old,
+                });
+            }
+            EdgeRepository::withdraw_edge_bbas_conn(
+                &mut *conn,
+                old,
+                EdgeWithdrawal::Retracted,
+                None,
+                EDGE_RETRACT_DEFERRAL_REASON,
+            )
+            .await?;
+        }
+
         let in_force: Option<Uuid> = sqlx::query_scalar(&format!(
             "-- VISIBILITY-EXEMPT: WRITE path, the dedup probe of the edge writers.\n\
              SELECT e.id FROM edges e \
@@ -648,24 +723,10 @@ impl ExternalIdentityRepository {
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(edge_id) = in_force {
-            return Ok(ExternalEdgeImport::Undeclared { edge_id });
-        }
-
-        if let Some(old) = old {
-            if !EdgeRepository::retract_by_id(&mut *conn, old).await? {
-                return Err(DbError::NotFound {
-                    entity: "edge".to_string(),
-                    id: old,
-                });
-            }
-            EdgeRepository::withdraw_edge_bbas_conn(
-                &mut *conn,
-                old,
-                EdgeWithdrawal::Retracted,
-                None,
-                EDGE_RETRACT_DEFERRAL_REASON,
-            )
-            .await?;
+            return Ok(ExternalEdgeImport::Undeclared {
+                edge_id,
+                retracted: old,
+            });
         }
 
         // The identities go into the INSERT: the edge is attested over its
@@ -729,7 +790,17 @@ impl ExternalIdentityRepository {
     /// caller's stamped transaction. The identity's paper there, else the
     /// scope's paper of `document_key`, is compared field by field with what
     /// the source states (a field the source leaves out is not compared); see
-    /// [`ExternalPaperImport`] for each outcome. No stored value is replaced.
+    /// [`ExternalPaperImport`] for each outcome. No stored value is replaced,
+    /// and a missing one is filled only on a paper whose owner group `viewer`
+    /// writes.
+    ///
+    /// A document key that is a DOI finds the scope's paper whatever letter
+    /// case either is written in
+    /// ([`PaperRepository::find_in_scope_ignoring_case`]).
+    ///
+    /// Two simultaneous first imports of one paper under different identities
+    /// are not serialised here, and in different DOI letter case they can store
+    /// two papers: a caller imports a source's papers one at a time.
     ///
     /// # Errors
     /// * [`DbError::InvalidData`] when `decl` is not declared, when the
@@ -738,6 +809,7 @@ impl ExternalIdentityRepository {
     /// * whatever [`PaperRepository::get_or_create_stored`] returns.
     pub async fn import_paper_conn(
         conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
         import: PaperImport<'_>,
     ) -> Result<ExternalPaperImport, DbError> {
         let TenancyDecl::Declared { owner_group_id, .. } = import.decl else {
@@ -769,7 +841,20 @@ impl ExternalIdentityRepository {
             }
             Some((_, id)) => Some(id),
             None => {
-                PaperRepository::find_in_scope(&mut *conn, import.document_key, import.decl).await?
+                let exact =
+                    PaperRepository::find_in_scope(&mut *conn, import.document_key, import.decl)
+                        .await?;
+                match exact {
+                    Some(id) => Some(id),
+                    None => {
+                        PaperRepository::find_in_scope_ignoring_case(
+                            &mut *conn,
+                            import.document_key,
+                            import.decl,
+                        )
+                        .await?
+                    }
+                }
             }
         };
 
@@ -820,6 +905,17 @@ impl ExternalIdentityRepository {
         {
             return Ok(ExternalPaperImport::Unchanged { paper_id });
         }
+        let sql = viewer.splice_write(
+            "SELECT EXISTS (SELECT 1 FROM papers p WHERE p.id = $1 /* {WRITABLE:p} */)",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(paper_id);
+        if let Some(w) = viewer.writable_bind() {
+            q = q.bind(w);
+        }
+        if !q.fetch_one(&mut *conn).await? {
+            return Ok(ExternalPaperImport::NotFilled { paper_id });
+        }
         // The stored key, not the source's spelling of it: the lookup is
         // case-exact, and another spelling would insert a second paper.
         let filled = PaperRepository::get_or_create_stored(
@@ -856,6 +952,25 @@ async fn lock_identity(
     .bind(owner_group_id)
     .bind(&ext.scheme)
     .bind(&ext.id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Lock the claim rows `ids` until the caller's transaction ends, in id order
+/// so that two callers naming the same pair cannot deadlock on it. A row the
+/// session may not update is not locked, and the writes that follow refuse it.
+///
+/// `NO KEY` is the lock the declaring `UPDATE` takes itself (it sets
+/// `properties` and `updated_at`, no key column), so it is never raised
+/// later. It conflicts with every other writer of the row and lets
+/// foreign-key checks on the claim pass.
+async fn lock_claims(conn: &mut sqlx::PgConnection, ids: [Uuid; 2]) -> Result<(), DbError> {
+    sqlx::query(
+        "-- VISIBILITY-EXEMPT: WRITE path. Locks the import's own claims on the caller's stamped transaction; returns no value of theirs.\n\
+         SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(ids.to_vec())
     .execute(&mut *conn)
     .await?;
     Ok(())

@@ -119,7 +119,7 @@ impl PasskeyRepository {
     ///
     /// # Errors
     /// [`Self::create_enrollment`]'s, plus `ELV08` / `ELV09`.
-    #[instrument(skip(conn, reason, label))]
+    #[instrument(skip(conn, reason, label, admin_act))]
     pub async fn create_enrollment_on_act(
         conn: &mut sqlx::PgConnection,
         person: Uuid,
@@ -143,7 +143,7 @@ impl PasskeyRepository {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the query fails.
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, enrollment))]
     pub async fn get_enrollment(
         conn: &mut sqlx::PgConnection,
         enrollment: Uuid,

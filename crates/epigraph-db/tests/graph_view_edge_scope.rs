@@ -469,6 +469,33 @@ async fn neighborhood_atomic_parents_follow_only_edges_the_viewer_can_read(pool:
     );
 }
 
+/// `compound_id` names the lowest-id parent whose CLAIM the viewer can read.
+/// Every edge is public, so only the claim predicate can act.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neighborhood_atomic_parents_are_claims_the_viewer_can_read(pool: PgPool) {
+    let c = cast(&pool, "cv-atomic").await;
+    let theirs = seed_group_claim(&pool, c.stranger, c.stranger_group, "cv atomic: theirs").await;
+    let my_parent =
+        seed_group_claim(&pool, c.viewer_agent, c.viewer_group, "cv atomic: mine").await;
+    let one = claim(&pool, &c, "cv atomic: only an unreadable parent").await;
+    let both = claim(&pool, &c, "cv atomic: one parent of each").await;
+    for (parent, atom) in [(theirs, one), (theirs, both), (my_parent, both)] {
+        public_edge(&pool, parent, atom, "decomposes_to").await;
+    }
+    let run = seed_run(&pool).await;
+    join_neighborhood(&pool, &run, one).await;
+    join_neighborhood(&pool, &run, both).await;
+
+    let got: std::collections::BTreeMap<Uuid, Option<Uuid>> =
+        GraphViewRepository::neighborhood_atomic_nodes(&pool, &c.viewer, run.neighborhood_id)
+            .await
+            .expect("neighborhood_atomic_nodes")
+            .into_iter()
+            .map(|n| (n.id, n.compound_id))
+            .collect();
+    assert_eq!(got, [(one, None), (both, Some(my_parent))].into());
+}
+
 // ── compound_neighbors ──
 
 /// The epistemic edges, and the `decomposes_to` edge that projects a neighbour
@@ -563,6 +590,67 @@ async fn compound_neighbors_treat_a_centre_with_only_hidden_children_as_standalo
         "CALIBRATION: a centre with a child the viewer can see is walked through that \
          child; got {ids:?}"
     );
+}
+
+/// A neighbour projects onto a parent only when the viewer can read the parent
+/// CLAIM, and otherwise stands as itself; an atom the viewer cannot read
+/// contributes neither a parent nor a count. Every edge is public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn compound_neighbors_project_only_between_claims_the_viewer_can_read(pool: PgPool) {
+    let c = cast(&pool, "cv-cn").await;
+    let center = claim(&pool, &c, "cv cn: centre").await;
+    let theirs = seed_group_claim(&pool, c.stranger, c.stranger_group, "cv cn: theirs").await;
+    let mine = seed_group_claim(&pool, c.viewer_agent, c.viewer_group, "cv cn: mine").await;
+    let alone = claim(&pool, &c, "cv cn: neighbour, unreadable parent").await;
+    let under_mine = claim(&pool, &c, "cv cn: neighbour, readable parent").await;
+    let their_atom =
+        seed_group_claim(&pool, c.stranger, c.stranger_group, "cv cn: their atom").await;
+    for (parent, atom) in [(theirs, alone), (mine, under_mine), (mine, their_atom)] {
+        public_edge(&pool, parent, atom, "decomposes_to").await;
+        public_edge(&pool, center, atom, "supports").await;
+    }
+
+    let got: std::collections::BTreeMap<Uuid, i64> =
+        GraphViewRepository::compound_neighbors(&pool, &c.viewer, center, 50)
+            .await
+            .expect("compound_neighbors")
+            .into_iter()
+            .map(|r| (r.id, r.atom_edge_count))
+            .collect();
+    assert_eq!(got, [(alone, 1), (mine, 1)].into());
+}
+
+/// The centre's kind and the edges walked from it follow only children and
+/// parents whose CLAIM the viewer can read. Every edge is public.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_centre_is_decomposed_only_into_claims_the_viewer_can_read(pool: PgPool) {
+    let c = cast(&pool, "cv-cc").await;
+    let theirs = (c.stranger, c.stranger_group, false);
+    let mine = (c.viewer_agent, c.viewer_group, true);
+    for (agent, group, readable) in [theirs, mine] {
+        let center = claim(&pool, &c, &format!("cv cc: centre {readable}")).await;
+        let child = seed_group_claim(&pool, agent, group, "cv cc: child").await;
+        let parent = seed_group_claim(&pool, agent, group, "cv cc: parent").await;
+        let via_child = claim(&pool, &c, &format!("cv cc: via child {readable}")).await;
+        let via_center = claim(&pool, &c, &format!("cv cc: via centre {readable}")).await;
+        public_edge(&pool, center, child, "decomposes_to").await;
+        public_edge(&pool, parent, center, "decomposes_to").await;
+        public_edge(&pool, child, via_child, "supports").await;
+        public_edge(&pool, center, via_center, "supports").await;
+
+        let ids: Vec<Uuid> = GraphViewRepository::compound_neighbors(&pool, &c.viewer, center, 50)
+            .await
+            .expect("compound_neighbors")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let want = if readable { via_child } else { via_center };
+        assert_eq!(ids, vec![want], "readable: {readable}");
+        let kind = GraphViewRepository::center_decomposition(&pool, &c.viewer, center)
+            .await
+            .expect("center_decomposition");
+        assert_eq!(kind, (readable, readable), "(has child, has parent)");
+    }
 }
 
 // ── claim.rs: rag_hybrid_context / semantic_graph_neighbors ──

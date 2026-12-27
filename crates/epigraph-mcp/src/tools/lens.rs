@@ -31,13 +31,7 @@ pub fn resolve_lens_get_belief(
     epigraph_service::lens::resolve_lens_get_belief(frame_id, perspective_id).map_err(from_service)
 }
 
-/// Whether the caller asked for its viewer lens (`viewer_lens: true`; backlog
-/// c08ba5fa). A response carries one `lensed_belief`, so the viewer lens and
-/// a perspective lens are exclusive. The viewer lens folds on the frame the
-/// shared cache folds, not on a caller's `frame_id`, so the two are
-/// exclusive too: `get_belief` would otherwise frame its main value on
-/// `frame_id` and the lens on another frame, and a caller comparing them
-/// would compare two frames.
+/// See [`epigraph_service::lens::wants_viewer_lens`].
 ///
 /// # Errors
 /// `INVALID_PARAMS` when `viewer_lens` is true and `frame_id` or
@@ -47,23 +41,15 @@ pub fn wants_viewer_lens(
     frame_id: Option<&str>,
     perspective_id: Option<&str>,
 ) -> Result<bool, McpError> {
-    match (viewer_lens.unwrap_or(false), frame_id, perspective_id) {
-        (true, _, Some(_)) => Err(invalid_params(
-            "viewer_lens and perspective_id each select the lensed_belief; pass one",
-        )),
-        (true, Some(_), None) => Err(invalid_params(
-            "viewer_lens folds on the frame the shared belief folds (echoed as \
-             lensed_belief.frame_id); drop frame_id",
-        )),
-        (wanted, _, _) => Ok(wanted),
-    }
+    epigraph_service::lens::wants_viewer_lens(viewer_lens, frame_id, perspective_id)
+        .map_err(from_service)
 }
 
 /// The caller's viewer lens of `claim_id`
 /// ([`epigraph_engine::belief_query::viewer_lensed_belief_conn`]): the
 /// claim's belief folded on read from every input `viewer` may read, on the
-/// frame the shared cache folds. `None` when the claim has no such frame (a
-/// compound, or no input), so there is nothing to fold. Writes nothing.
+/// frame the shared cache folds. `None` for a compound and when
+/// `viewer` may read no input of the claim. Writes nothing.
 ///
 /// # Errors
 /// `INVALID_PARAMS` for a stored mass function that does not parse;

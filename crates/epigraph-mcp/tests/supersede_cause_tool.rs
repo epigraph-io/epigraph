@@ -142,17 +142,19 @@ async fn edges_into(pool: &PgPool, caller: Uuid, claim: Uuid) -> String {
 }
 
 /// Each cause is recorded on the retired claim and on the `supersedes` edge,
-/// and `get_claim` answers it with `provenance: live`; a call that gives none
-/// records a correction.
+/// and `get_claim` answers it with `provenance: live`. A call that gives none
+/// stores none and is answered as `cause_not_given`, never as a correction; a
+/// record that cannot say so is answered with neither.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_cause_is_recorded_and_read_back(pool: PgPool) {
     let server = app_role_server(&pool).await;
     let (h, hg) = fixture::seed_agent_with_group(&pool, "cause-author").await;
+    let mut unstated = None;
     for (given, recorded) in [
-        (None, "correction"),
-        (Some("correction"), "correction"),
-        (Some("update"), "update"),
-        (Some("restatement"), "restatement"),
+        (Some("correction"), Some("correction")),
+        (Some("update"), Some("update")),
+        (Some("restatement"), Some("restatement")),
+        (None, None),
     ] {
         let old = fixture::seed_group_claim(&pool, h, hg, &format!("cause: {given:?}")).await;
         let new = supersede(&server, &pool, h, old, given)
@@ -162,8 +164,24 @@ async fn the_cause_is_recorded_and_read_back(pool: PgPool) {
         let r = &got["retirement"];
         assert_eq!(r["kind"], "revision", "{got}");
         assert_eq!(r["retired_into"], new.to_string(), "{got}");
-        assert_eq!(r["cause"], recorded, "{given:?}: {got}");
+        assert_eq!(
+            r.get("cause").and_then(Value::as_str),
+            recorded,
+            "{given:?}: {got}"
+        );
+        assert_eq!(
+            r.get("cause_not_given"),
+            recorded.is_none().then_some(&Value::Bool(true)),
+            "{given:?}: {got}"
+        );
         assert_eq!(r["provenance"], "live", "{got}");
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT retired_cause FROM claims WHERE id = $1")
+                .bind(old)
+                .fetch_one(&pool)
+                .await
+                .expect("the stored cause");
+        assert_eq!(stored.as_deref(), recorded, "{given:?}");
         let edge: Value = sqlx::query_scalar(
             "SELECT properties FROM edges WHERE source_id = $1 AND target_id = $2 \
                 AND relationship = 'supersedes'",
@@ -173,8 +191,34 @@ async fn the_cause_is_recorded_and_read_back(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .expect("the supersedes edge");
-        assert_eq!(edge["kind"], recorded, "{given:?}: {edge}");
+        assert_eq!(
+            edge.get("kind").and_then(Value::as_str),
+            recorded,
+            "{given:?}: {edge}"
+        );
         assert_eq!(edge["reason"], REASON, "{edge}");
+        if given.is_none() {
+            unstated = Some(old);
+        }
+    }
+
+    // The same revision as a row retired before causes were recorded, or typed
+    // afterwards: nothing is said about its cause.
+    for provenance in [None, Some("backfilled")] {
+        sqlx::query("UPDATE claims SET retired_provenance = $2 WHERE id = $1")
+            .bind(unstated.expect("the call without a cause"))
+            .bind(provenance)
+            .execute(&pool)
+            .await
+            .expect("restate the provenance");
+        let got = claim_as(&server, &pool, h, unstated.expect("set")).await;
+        let r = got["retirement"].as_object().expect("a record");
+        assert_eq!(r["kind"], "revision", "{got}");
+        assert_eq!(r.get("provenance").and_then(Value::as_str), provenance);
+        assert!(
+            !r.contains_key("cause") && !r.contains_key("cause_not_given"),
+            "{provenance:?}: {got}"
+        );
     }
 }
 

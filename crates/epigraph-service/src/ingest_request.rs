@@ -22,9 +22,9 @@ use epigraph_ingest::document::schema::DocumentExtraction;
 use super::walk::{
     ingest_claim_labels, ingest_document_walk, is_synthetic_key, preflight_write_authority,
     refuse_bad_author_ids, refuse_corroborated_relationships, refuse_lineage_relationships,
-    refuse_out_of_range_confidences, refuse_unresolved_relationship_paths, resolve_doi, spine_walk,
-    unreadable_workflow, IngestDocumentResponse, IngestDocumentSpineResponse, IngestHost,
-    IngestLevels,
+    refuse_out_of_range_confidences, refuse_unresolved_relationship_paths,
+    refuse_wrong_typed_relationships, resolve_doi, spine_walk, unreadable_workflow,
+    IngestDocumentResponse, IngestDocumentSpineResponse, IngestHost, IngestLevels,
 };
 use super::{other_scope_copy_warning, DocumentCopy};
 use crate::errors::{internal_error, invalid_params, ServiceError};
@@ -231,6 +231,7 @@ pub async fn prepare_ingest<H: IngestHost>(
     ingest_claim_labels(&extraction, &doi)?;
     refuse_lineage_relationships(&extraction)?;
     refuse_corroborated_relationships(&extraction)?;
+    refuse_wrong_typed_relationships(&extraction)?;
     refuse_unresolved_relationship_paths(&extraction, IngestLevels::Full)?;
     refuse_bad_author_ids(&extraction)?;
     refuse_out_of_range_confidences(&extraction)?;

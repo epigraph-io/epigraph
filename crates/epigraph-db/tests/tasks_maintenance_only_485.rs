@@ -13,6 +13,13 @@
 //!   the task routes is closed by it, with no reconnect.
 //! * 485 refuses over another classification of the table, and
 //!   `docs/runbooks/485-undo.sql` returns the catalog exactly to what it was.
+//! * Migration 506: the application role creates and updates a workflow
+//!   execution, and holds no DELETE on one. 506 changes that one grant, and
+//!   `docs/runbooks/506-undo.sql` returns it.
+
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -145,6 +152,43 @@ async fn the_maintenance_role_keeps_the_table(pool: PgPool) {
     assert_eq!(state, "completed");
 }
 
+/// Nothing deletes an execution, so the application role holds no DELETE there.
+/// Its repository keeps every statement it has.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_application_role_deletes_no_workflow_execution(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "execution-owner").await;
+    let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflow_executions (name, created_by) VALUES ('a run', $1) RETURNING id",
+    )
+    .bind(agent)
+    .fetch_one(&app)
+    .await
+    .expect("the application role creates an execution");
+    let updated = sqlx::query("UPDATE workflow_executions SET state = 'running' WHERE id = $1")
+        .bind(id)
+        .execute(&app)
+        .await
+        .expect("the application role updates an execution")
+        .rows_affected();
+    assert_eq!(updated, 1);
+    assert_eq!(
+        sqlstate(
+            sqlx::query("DELETE FROM workflow_executions WHERE id = $1")
+                .bind(id)
+                .execute(&app)
+                .await
+        ),
+        "42501"
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM workflow_executions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app)
+        .await
+        .expect("the execution is still there");
+    assert_eq!(state, "running");
+}
+
 /// 475's rule runs as the maintenance role, which FORCE binds: without the
 /// policy's definer arm it would stop seeing the assignment, and an agent that
 /// is a principal only through a task could be scoped to a group. Asked from an
@@ -203,6 +247,19 @@ async fn link_as(scoped: &ScopedPool, who: &Viewer, task: Uuid, claim: Uuid) -> 
     }
 }
 
+/// A patch of one column that is not an endpoint, as an edge's owner sends it.
+const PATCH: &str = "UPDATE edges SET properties = '{\"note\": 1}'::jsonb \
+                     WHERE source_id = $1 AND source_type = 'task'";
+
+async fn patch_as(scoped: &ScopedPool, who: &Viewer, task: Uuid) -> Result<u64, String> {
+    let mut tx = scoped.begin_as(who).await.expect("stamped tx");
+    let r = sqlx::query(PATCH).bind(task).execute(&mut *tx).await;
+    match r {
+        Ok(done) => Ok(done.rows_affected()),
+        Err(e) => Err(sqlstate::<()>(Err(e))),
+    }
+}
+
 /// The migrations up to and including `version`.
 fn migrator_through(version: i64) -> sqlx::migrate::Migrator {
     sqlx::migrate::Migrator {
@@ -223,6 +280,7 @@ fn migrator_through(version: i64) -> sqlx::migrate::Migrator {
 async fn try_migrate(pool: &PgPool, version: i64) -> Result<(), sqlx::migrate::MigrateError> {
     let mut conn = pool.acquire().await.expect("acquire");
     let ran = migrator_through(version).run(&mut *conn).await;
+    release_migration_lock(&mut conn).await;
     // 001's dump header leaves session-level SETs behind.
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
@@ -276,6 +334,23 @@ async fn sessions_opened_before_485_are_closed_by_it(pool: PgPool) {
         .rows_affected();
     assert_eq!(n, 1);
     assert_eq!(link_as(&scoped, &member, task, claim).await, Ok(()));
+    // An edge that exists before 485 (`link_as` rolls its own back).
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            owner_group_id, visibility) \
+         VALUES ($1, 'task', $2, 'claim', 'RELATES_TO', $3, 'group')",
+    )
+    .bind(task)
+    .bind(claim)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("an existing edge with a task end");
+    assert_eq!(
+        patch_as(&scoped, &member, task).await,
+        Ok(1),
+        "CALIBRATION: its owner patches it below 485"
+    );
 
     migrate(&pool, 485).await;
 
@@ -304,14 +379,27 @@ async fn sessions_opened_before_485_are_closed_by_it(pool: PgPool) {
             Err("23503".to_string())
         );
     }
+    // It runs on every UPDATE, so the owner of the existing edge is refused a
+    // patch that leaves both ends alone.
+    assert_eq!(
+        patch_as(&scoped, &member, task).await,
+        Err("23503".to_string())
+    );
     let kept: i64 = sqlx::query_scalar(COUNT)
         .fetch_one(&pool)
         .await
         .expect("rows");
     assert_eq!(kept, 2, "485 changes no row");
 
-    // A maintenance session still links a task.
+    // A maintenance session still patches that edge, and still links a task.
     let maintenance = fixture::downgraded_pool(&pool, "epigraph_maintenance").await;
+    let patched = sqlx::query(PATCH)
+        .bind(task)
+        .execute(&maintenance)
+        .await
+        .expect("maintenance patches the edge")
+        .rows_affected();
+    assert_eq!(patched, 1);
     sqlx::query(LINK)
         .bind(task)
         .bind(claim)
@@ -339,11 +427,17 @@ async fn catalog(pool: &PgPool) -> std::collections::BTreeSet<String> {
     rows.into_iter().collect()
 }
 
-fn undo_script() -> String {
+fn repo_file(path: &str) -> String {
     std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/485-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path),
     )
-    .expect("485-undo.sql")
+    .unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn undo_script() -> String {
+    repo_file("docs/runbooks/485-undo.sql")
 }
 
 #[sqlx::test(migrations = false)]
@@ -398,11 +492,79 @@ async fn the_485_undo_returns_the_catalog_below_485(pool: PgPool) {
             .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
         assert_eq!(catalog(&pool).await, before, "after the {run} run");
     }
+    // The way back (`docs/deploy.md`, 485's row): the migrator skips the
+    // recorded version, and the file applied by hand restores 485.
+    migrate(&pool, 485).await;
+    assert_eq!(catalog(&pool).await, before, "485 stays recorded");
+    sqlx::raw_sql(&repo_file("migrations/485_tasks_maintenance_only.sql"))
+        .execute(&pool)
+        .await
+        .expect("485 applies again by hand");
+    assert_eq!(catalog(&pool).await, through, "485 is back");
     let kept: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tasks")
         .fetch_all(&pool)
         .await
         .expect("rows");
     assert_eq!(kept, vec![task], "the row survives both ways");
+}
+
+/// 506 takes one grant from the application role and nothing else; its undo gives
+/// back exactly that, and the file applied by hand takes it again.
+#[sqlx::test(migrations = false)]
+async fn migration_506_changes_one_grant_and_its_undo_returns_it(pool: PgPool) {
+    migrate(&pool, 505).await;
+    let before = catalog(&pool).await;
+    migrate(&pool, 506).await;
+    let through = catalog(&pool).await;
+    let row = |set: &std::collections::BTreeSet<String>| {
+        set.iter()
+            .find(|r| r.starts_with("rel workflow_executions "))
+            .cloned()
+            .expect("the table's row")
+    };
+    assert_eq!(
+        row(&before).replace("epigraph_app=arwd/", "epigraph_app=arw/"),
+        row(&through),
+        "DELETE goes, and no other privilege of any role"
+    );
+    let changed: Vec<&String> = through.difference(&before).collect();
+    assert_eq!(changed, [&row(&through)], "506 changes only that row");
+
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&repo_file("docs/runbooks/506-undo.sql"))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
+        assert_eq!(catalog(&pool).await, before, "after the {run} run");
+    }
+    migrate(&pool, 506).await;
+    assert_eq!(catalog(&pool).await, before, "506 stays recorded");
+    sqlx::raw_sql(&repo_file(
+        "migrations/506_workflow_executions_no_app_delete.sql",
+    ))
+    .execute(&pool)
+    .await
+    .expect("506 applies again by hand");
+    assert_eq!(catalog(&pool).await, through, "506 is back");
+}
+
+/// The API binary refuses a database where a table of this list is not FORCEd,
+/// so the entry is what makes that binary require 485.
+#[test]
+fn the_boot_check_protects_tasks() {
+    let state = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../epigraph-api/src/state.rs"),
+    )
+    .expect("state.rs");
+    let list = state
+        .split_once("pub const FORCE_PROTECTED_SET: &[&str] = &[")
+        .and_then(|(_, rest)| rest.split_once("];"))
+        .expect("FORCE_PROTECTED_SET in state.rs")
+        .0;
+    assert!(
+        list.lines().any(|l| l.trim() == "\"tasks\","),
+        "state.rs FORCE_PROTECTED_SET lacks tasks"
+    );
 }
 
 /// A permissive policy already on the table would widen 485's, and a tenancy
@@ -420,6 +582,11 @@ async fn it_refuses_over_another_classification(pool: PgPool) {
             "ALTER TABLE tasks ADD COLUMN owner_group_id uuid",
             "ALTER TABLE tasks DROP COLUMN owner_group_id",
             "column owner_group_id",
+        ),
+        (
+            "ALTER TABLE tasks ADD COLUMN visibility text",
+            "ALTER TABLE tasks DROP COLUMN visibility",
+            "column visibility",
         ),
     ] {
         sqlx::query(add).execute(&pool).await.expect(add);

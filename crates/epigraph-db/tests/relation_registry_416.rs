@@ -1,4 +1,4 @@
-//! Migrations 416 and 438 (`relation_registry`, backlog 0bd0d926): the SQL mirror of
+//! Migrations 416, 438 and 500 (`relation_registry`, backlog 0bd0d926): the SQL mirror of
 //! `epigraph_core::relation_registry::REGISTRY`.
 //!
 //! * The table holds exactly the Rust registry, field for field.
@@ -206,7 +206,7 @@ async fn registry_exists(pool: &PgPool) -> bool {
 }
 
 /// `docs/runbooks/416-undo.sql` drops the table, twice without error, and
-/// 416 then re-applies; 438, which adds one row to it, re-applies on top.
+/// 416 then re-applies; 438 and 500, which add rows to it, re-apply on top.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_416_undo_drops_the_table_and_416_re_applies(pool: PgPool) {
     assert!(registry_exists(&pool).await, "CALIBRATION: 416 is applied");
@@ -235,6 +235,14 @@ async fn the_416_undo_drops_the_table_and_416_re_applies(pool: PgPool) {
         .execute(&mut *tx)
         .await
         .expect("438 re-applies on 416");
+    tx.commit().await.expect("commit");
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::raw_sql(&repo_file(
+        "migrations/500_relation_registry_agent_links.sql",
+    ))
+    .execute(&mut *tx)
+    .await
+    .expect("500 re-applies on 438");
     tx.commit().await.expect("commit");
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM public.relation_registry")
         .fetch_one(&pool)

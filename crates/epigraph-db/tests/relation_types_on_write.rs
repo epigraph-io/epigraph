@@ -209,18 +209,67 @@ async fn an_enforced_relation_is_written_between_its_own_types(pool: PgPool) {
     }
 }
 
-/// `tests_hypothesis` is registered experiment -> claim and not enforced: a
-/// writer outside those types still writes (it is reported in the log).
+/// Each relation migration 500 enforces is refused between other types, and
+/// `MANUFACTURED_BY` is written between two agents.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_relation_not_enforced_yet_is_written(pool: PgPool) {
-    let (agent, _) = fixture::seed_agent_with_group(&pool, "registry-report").await;
-    let a = fixture::seed_public_claim(&pool, agent, "registry: report a").await;
-    let b = fixture::seed_public_claim(&pool, agent, "registry: report b").await;
-    for (primitive, result) in
-        through_the_typed_primitives(&pool, None, (a, "claim"), (b, "claim"), "tests_hypothesis")
-            .await
+async fn the_relations_of_500_take_only_their_own_types(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "registry-500-a").await;
+    let (maker, _) = fixture::seed_agent_with_group(&pool, "registry-500-b").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "registry: 500 claim").await;
+    for (source, target, relationship) in [
+        ((agent, "agent"), (claim, "claim"), "OPERATED_BY"),
+        ((claim, "claim"), (agent, "agent"), "MANUFACTURED_BY"),
+        ((claim, "claim"), (agent, "agent"), "associated_with"),
+        ((agent, "agent"), (claim, "claim"), "tests_hypothesis"),
+    ] {
+        for (primitive, result) in
+            through_the_typed_primitives(&pool, None, source, target, relationship).await
+        {
+            assert!(
+                matches!(&result, Err(DbError::InvalidData { reason })
+                    if reason.contains(&format!("'{relationship}' takes a"))),
+                "{relationship} {primitive}: {result:?}"
+            );
+        }
+        assert_eq!(edges_of(&pool, relationship).await, 0, "{relationship}");
+    }
+    for (primitive, result) in through_the_typed_primitives(
+        &pool,
+        None,
+        (agent, "agent"),
+        (maker, "agent"),
+        "MANUFACTURED_BY",
+    )
+    .await
     {
         result.unwrap_or_else(|e| panic!("{primitive}: {e}"));
     }
-    assert_eq!(edges_of(&pool, "tests_hypothesis").await, 1);
+    assert_eq!(edges_of(&pool, "MANUFACTURED_BY").await, 1);
+}
+
+/// `generated` names its sources and is not enforced: a writer outside those
+/// types still writes (it is reported in the log).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_relation_not_enforced_yet_is_written(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "registry-report").await;
+    let claim = fixture::seed_public_claim(&pool, agent, "registry: report").await;
+    let artifact: Uuid = sqlx::query_scalar(
+        "INSERT INTO source_artifacts (agent_id, name) VALUES ($1, 'registry-test') RETURNING id",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("seed source artifact");
+    for (primitive, result) in through_the_typed_primitives(
+        &pool,
+        None,
+        (artifact, "source_artifact"),
+        (claim, "claim"),
+        "generated",
+    )
+    .await
+    {
+        result.unwrap_or_else(|e| panic!("{primitive}: {e}"));
+    }
+    assert_eq!(edges_of(&pool, "generated").await, 1);
 }

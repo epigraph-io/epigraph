@@ -455,6 +455,39 @@ impl FrameRepository {
         Ok(row)
     }
 
+    /// [`Self::get_claim_assignment`] for many `(claim, frame)` pairs in one
+    /// statement. A pair with no assignment the viewer can see has no row.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, pairs))]
+    pub async fn get_claim_assignments<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        pairs: &[(Uuid, Uuid)],
+    ) -> Result<Vec<ClaimFrameRow>, DbError> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (claims, frames): (Vec<Uuid>, Vec<Uuid>) = pairs.iter().copied().unzip();
+        let sql = viewer.splice(
+            r#"
+            SELECT claim_id, frame_id, hypothesis_index
+            FROM claim_frames
+            WHERE (claim_id, frame_id) IN (SELECT * FROM unnest($1::uuid[], $2::uuid[]))
+              /* {VISIBILITY:claim_frames} */
+            "#,
+            3,
+        );
+        let mut q = sqlx::query_as::<_, ClaimFrameRow>(&sql)
+            .bind(claims)
+            .bind(frames);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(executor).await?)
+    }
+
     /// Count total frames
     ///
     /// # Errors

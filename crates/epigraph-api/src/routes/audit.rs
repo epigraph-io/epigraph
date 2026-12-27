@@ -69,10 +69,15 @@ pub struct SecurityEventResponse {
 /// (latest definition: migration 169) narrows the result to what that policy
 /// admits for the caller, and the restrictive `security_events_seal_themes_read`
 /// (migration 445) leaves out the theme record a privatization seal writes, for
-/// every application session. The handler adds no row predicate of its own. Note
-/// that `audit:read` is a member of `canonical_scopes::READ_SCOPES`, not of
+/// every application session, as `security_events_widening_repair_read`
+/// (migration 514) does the claims a widening act's repair names. The handler
+/// adds no row predicate of its own. Note that `audit:read` is a member of `canonical_scopes::READ_SCOPES`, not of
 /// `ADMIN_ONLY_SCOPES`, so the scope gate alone does not make this an
 /// administrator's route.
+///
+/// `details` is as stored, except that the row of a reopened claim
+/// (`claim.reopen.transitional`) does not name who had retired it, for
+/// whom, or its successor.
 #[cfg(feature = "db")]
 pub async fn query_security_events(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
