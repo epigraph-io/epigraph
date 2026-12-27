@@ -2026,11 +2026,11 @@ pub async fn fetch_batched_context(
     // Supersession (and the dedup / merge cascades) re-points `decomposes_to`
     // and `corroborates` onto the replacement, so a superseded claim still
     // hanging off a parent is a stale row whose successor is returned instead.
-    // The CORROBORATES leg also applies `EDGE_IN_FORCE` to the edge, as leg 7b
-    // does: a retracted edge (`delete_edge` sets `valid_to`) is not live
-    // support. Leg 1 (`paragraph_meta`) deliberately has no `is_current`:
-    // `claim_context` pins a claim by id and must still resolve a superseded
-    // one.
+    // The `decomposes_to` legs (3-6 and 10), the CORROBORATES leg, leg 7b and
+    // the atom-atom leg (9) also apply `EDGE_IN_FORCE` to the edge: a retracted
+    // edge (`delete_edge` sets `valid_to`) is not live context. Leg 1
+    // (`paragraph_meta`) deliberately has no `is_current`: `claim_context`
+    // pins a claim by id and must still resolve a superseded one.
 
     // 3. Section parents (level=1 via decomposes_to incoming).
     {
@@ -2041,6 +2041,7 @@ pub async fn fetch_batched_context(
             JOIN claims c ON c.id = e.source_id
             WHERE e.target_id = ANY($1)
               AND e.relationship = 'decomposes_to'
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND (c.properties->>'level')::int = 1
               AND c.is_current
               AND ($2::bool OR c.visibility = 'public'
@@ -2085,6 +2086,7 @@ pub async fn fetch_batched_context(
                 JOIN claims c ON c.id = e.target_id
                 WHERE e.source_id = ANY($1)
                   AND e.relationship = 'decomposes_to'
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
                   AND (c.properties->>'level')::int = 3
                   AND c.is_current
                   AND ($3::bool OR c.visibility = 'public'
@@ -2143,6 +2145,7 @@ pub async fn fetch_batched_context(
                 JOIN claims cp ON cp.id = e.source_id
                 WHERE e.target_id = ANY($1)
                   AND e.relationship = 'decomposes_to'
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
                   AND cp.is_current
                   AND ($2::bool OR cp.visibility = 'public'
                        OR cp.owner_group_id = ANY($3::uuid[]))
@@ -2193,6 +2196,7 @@ pub async fn fetch_batched_context(
                 JOIN claims c ON c.id = e.target_id
                 WHERE e.source_id = ANY($1)
                   AND e.relationship = 'decomposes_to'
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
                   AND (c.properties->>'level')::int = 2
                   AND c.is_current
                   AND ($2::bool OR c.visibility = 'public'
@@ -2573,6 +2577,7 @@ pub async fn fetch_batched_context(
                 JOIN claims c ON c.id = e.source_id
                 WHERE e.target_id = ANY($1)
                   AND e.relationship = 'decomposes_to'
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
                   AND (c.properties->>'level')::int = 2
                   AND c.is_current
                   AND ($2::bool OR c.visibility = 'public'
