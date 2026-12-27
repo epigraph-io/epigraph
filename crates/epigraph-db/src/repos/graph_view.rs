@@ -1287,7 +1287,7 @@ impl GraphViewRepository {
             JOIN compound_universe u_t ON u_t.id = e.target_id
             -- No relationship filter: if both endpoints are displayed, the edge
             -- is displayed. Users hide unwanted types via GraphControls toggles.
-            WHERE true /* {EDGE_VISIBILITY:e} */
+            WHERE (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
             "#,
             2,
         );

@@ -369,3 +369,17 @@ async fn atomic_expansion_skips_a_retired_edge(pool: PgPool) {
     let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
     assert_eq!(got, star.in_force());
 }
+
+/// Compound mode, over members with no decomposition: each stands for itself.
+#[sqlx::test(migrations = "../../migrations")]
+async fn direct_compound_edge_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    one_neighborhood(&pool, &views).await;
+    let viewer = public_viewer(&pool).await;
+    let rows = GraphViewRepository::neighborhood_direct_edges(&pool, &viewer, views.near)
+        .await
+        .expect("neighborhood_direct_edges");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
+    assert_eq!(got, star.in_force());
+}
