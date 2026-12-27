@@ -73,6 +73,16 @@
 //! projection's `atoms` CTE and filters every `edges` read, including the one
 //! it returns.
 //!
+//! # A `decomposes_to` edge counts only while it is in force
+//!
+//! Every `decomposes_to` read here also requires
+//! `(valid_to IS NULL OR valid_to > now())`, at the same place as its marker.
+//! A retired decomposition neither makes its source a compound nor hides its
+//! target behind a parent. The node projections and the edge arrays apply it
+//! alike, or one response would draw a compound with no line to anything.
+//!
+//! # Where a marker goes
+//!
 //! Each marker's placement follows one rule: the result must equal what the
 //! statement returns on a graph WITHOUT the edges the viewer cannot read.
 //!
@@ -1055,7 +1065,9 @@ impl GraphViewRepository {
                 SELECT e.source_id AS compound_id, e.target_id AS atom_id
                 FROM edges e
                 JOIN atoms a ON a.claim_id = e.target_id
-                WHERE e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */
+                WHERE e.relationship = 'decomposes_to'
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
+                  /* {EDGE_VISIBILITY:e} */
             ),
             compound_nodes AS (
                 SELECT cta.compound_id AS id, COUNT(*)::int AS atom_count
@@ -1065,8 +1077,8 @@ impl GraphViewRepository {
             standalone_nodes AS (
                 SELECT a.claim_id AS id
                 FROM atoms a
-                WHERE NOT EXISTS (SELECT 1 FROM edges e JOIN claims pc ON pc.id = e.source_id WHERE e.target_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:pc} */)
-                  AND NOT EXISTS (SELECT 1 FROM edges e JOIN claims cc ON cc.id = e.target_id WHERE e.source_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cc} */)
+                WHERE NOT EXISTS (SELECT 1 FROM edges e JOIN claims pc ON pc.id = e.source_id WHERE e.target_id = a.claim_id AND e.relationship = 'decomposes_to' AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:pc} */)
+                  AND NOT EXISTS (SELECT 1 FROM edges e JOIN claims cc ON cc.id = e.target_id WHERE e.source_id = a.claim_id AND e.relationship = 'decomposes_to' AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cc} */)
             )
             SELECT c.id, COALESCE(c.content, c.id::text) AS label, 'compound'::text AS kind,
                    cn.atom_count, c.pignistic_prob,
@@ -1113,6 +1125,7 @@ impl GraphViewRepository {
                    COALESCE(c.content, c.id::text) AS label,
                    (SELECT e.source_id FROM edges e
                     WHERE e.target_id = c.id AND e.relationship = 'decomposes_to'
+                      AND (e.valid_to IS NULL OR e.valid_to > now())
                       /* {EDGE_VISIBILITY:e} */
                     ORDER BY e.source_id LIMIT 1) AS compound_id,
                    c.pignistic_prob,
@@ -1158,6 +1171,7 @@ impl GraphViewRepository {
             JOIN claims c ON c.id = e.source_id
             JOIN claim_neighborhood_membership m ON m.claim_id = e.target_id AND m.neighborhood_id = $1
             WHERE e.relationship = 'decomposes_to'
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {VISIBILITY:c} */ /* {VISIBILITY:m} */ /* {EDGE_VISIBILITY:e} */
             GROUP BY 1, 2
             "#,
@@ -1202,7 +1216,9 @@ impl GraphViewRepository {
             atom_to_compound AS (
                 SELECT d.target_id AS atom_id, d.source_id AS compound_id
                 FROM edges d JOIN atoms a ON a.claim_id = d.target_id
-                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */
+                WHERE d.relationship = 'decomposes_to'
+                  AND (d.valid_to IS NULL OR d.valid_to > now())
+                  /* {EDGE_VISIBILITY:d} */
             )
             SELECT a2c_s.compound_id AS source,
                    a2c_t.compound_id AS target,
@@ -1275,13 +1291,15 @@ impl GraphViewRepository {
                 SELECT DISTINCT d.source_id AS id
                 FROM edges d
                 JOIN atoms a ON a.claim_id = d.target_id
-                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */
+                WHERE d.relationship = 'decomposes_to'
+                  AND (d.valid_to IS NULL OR d.valid_to > now())
+                  /* {EDGE_VISIBILITY:d} */
             ),
             neighborhood_standalones AS (
                 SELECT a.claim_id AS id
                 FROM atoms a
-                WHERE NOT EXISTS (SELECT 1 FROM edges p JOIN claims pc ON pc.id = p.source_id WHERE p.target_id = a.claim_id AND p.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:p} */ /* {VISIBILITY:pc} */)
-                  AND NOT EXISTS (SELECT 1 FROM edges ch JOIN claims cc ON cc.id = ch.target_id WHERE ch.source_id = a.claim_id AND ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */)
+                WHERE NOT EXISTS (SELECT 1 FROM edges p JOIN claims pc ON pc.id = p.source_id WHERE p.target_id = a.claim_id AND p.relationship = 'decomposes_to' AND (p.valid_to IS NULL OR p.valid_to > now()) /* {EDGE_VISIBILITY:p} */ /* {VISIBILITY:pc} */)
+                  AND NOT EXISTS (SELECT 1 FROM edges ch JOIN claims cc ON cc.id = ch.target_id WHERE ch.source_id = a.claim_id AND ch.relationship = 'decomposes_to' AND (ch.valid_to IS NULL OR ch.valid_to > now()) /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */)
             ),
             compound_universe AS (
                 SELECT id FROM neighborhood_compounds UNION SELECT id FROM neighborhood_standalones
@@ -1337,7 +1355,9 @@ impl GraphViewRepository {
                 SELECT d.source_id AS parent_id, d.target_id AS atom_id
                 FROM edges d
                 JOIN atoms a ON a.claim_id = d.target_id
-                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */
+                WHERE d.relationship = 'decomposes_to'
+                  AND (d.valid_to IS NULL OR d.valid_to > now())
+                  /* {EDGE_VISIBILITY:d} */
             ),
             nbhd_compounds AS (
                 SELECT DISTINCT parent_id AS id FROM parent_of_atom
@@ -1367,7 +1387,9 @@ impl GraphViewRepository {
                 JOIN edges pa2 ON pa2.target_id = c2.id AND pa2.relationship = 'decomposes_to'
                               AND pa1.source_id = pa2.source_id
                 JOIN claims anc ON anc.id = pa1.source_id
-                WHERE true /* {EDGE_VISIBILITY:pa1} */ /* {EDGE_VISIBILITY:pa2} */ /* {VISIBILITY:anc} */
+                WHERE (pa1.valid_to IS NULL OR pa1.valid_to > now())
+                  AND (pa2.valid_to IS NULL OR pa2.valid_to > now())
+                  /* {EDGE_VISIBILITY:pa1} */ /* {EDGE_VISIBILITY:pa2} */ /* {VISIBILITY:anc} */
                 GROUP BY 1, 2, 3
             )
             SELECT * FROM shared_atom_pairs
@@ -1480,12 +1502,15 @@ impl GraphViewRepository {
                 SELECT e.target_id AS atom_id
                 FROM edges e, seed
                 WHERE e.source_id = seed.center AND e.relationship = 'decomposes_to'
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
                   /* {EDGE_VISIBILITY:e} */
                 UNION
                 SELECT seed.center FROM seed
                 WHERE NOT EXISTS (
                     SELECT 1 FROM edges ce WHERE ce.source_id = (SELECT center FROM seed)
-                    AND ce.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ce} */
+                    AND ce.relationship = 'decomposes_to'
+                    AND (ce.valid_to IS NULL OR ce.valid_to > now())
+                    /* {EDGE_VISIBILITY:ce} */
                 )
             ),
             epistemic_edges AS (
@@ -1510,6 +1535,7 @@ impl GraphViewRepository {
                 LEFT JOIN edges d
                     ON d.target_id = ee.other_atom_id
                     AND d.relationship = 'decomposes_to'
+                    AND (d.valid_to IS NULL OR d.valid_to > now())
                     /* {EDGE_VISIBILITY:d} */
             )
             SELECT
@@ -1559,9 +1585,13 @@ impl GraphViewRepository {
         let sql = viewer.splice(
             "SELECT \
                EXISTS (SELECT 1 FROM edges ch WHERE ch.source_id = $1 \
-                         AND ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */), \
+                         AND ch.relationship = 'decomposes_to' \
+                         AND (ch.valid_to IS NULL OR ch.valid_to > now()) \
+                         /* {EDGE_VISIBILITY:ch} */), \
                EXISTS (SELECT 1 FROM edges pa WHERE pa.target_id = $1 \
-                         AND pa.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:pa} */)",
+                         AND pa.relationship = 'decomposes_to' \
+                         AND (pa.valid_to IS NULL OR pa.valid_to > now()) \
+                         /* {EDGE_VISIBILITY:pa} */)",
             2,
         );
         let mut q = sqlx::query_as::<_, (bool, bool)>(&sql).bind(claim_id);

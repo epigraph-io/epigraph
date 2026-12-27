@@ -762,3 +762,229 @@ async fn evidence_lists_skip_a_retired_link(pool: PgPool) {
         assert_eq!(got, want, "{relationship}");
     }
 }
+
+/// `center_kind` of a claim's compound neighbourhood: a retired
+/// `decomposes_to` makes it neither a compound nor an atom.
+#[sqlx::test(migrations = "../../migrations")]
+async fn center_decomposition_skips_a_retired_edge(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let parent = seed_public_claim(&pool, agent, "the parent").await;
+    let child = seed_public_claim(&pool, agent, "the child").await;
+    let id = edge(&pool, parent, child, "decomposes_to", LIVE).await;
+    for offset in [LIVE, SCHEDULED, RETIRED] {
+        set_valid_to(&pool, id, offset).await;
+        let in_force = offset != RETIRED;
+        for (claim, want) in [(parent, (in_force, false)), (child, (false, in_force))] {
+            let got = GraphViewRepository::center_decomposition(&pool, &viewer, claim)
+                .await
+                .expect("center_decomposition");
+            assert_eq!(got, want, "valid_to {offset:?}");
+        }
+    }
+}
+
+/// One neighbourhood whose members are linked by `decomposes_to` edges in each
+/// state: `atom[i]` has a parent outside the membership, `source[i]` a child
+/// outside it, and `hub` has neither. Index 0 is live, 1 retired, 2 scheduled.
+struct Decomposed {
+    views: Views,
+    hub: Uuid,
+    atoms: Vec<Uuid>,
+    parents: Vec<Uuid>,
+    sources: Vec<Uuid>,
+}
+
+impl Decomposed {
+    async fn seed(pool: &PgPool) -> Self {
+        let star = Star::seed(pool, "supports", true).await;
+        let views = two_groups(pool, &star).await;
+        let agent = agent(pool).await;
+        // A neighbourhood of its own: `near` holds only the star's centre.
+        let hub = star.centre;
+        let (mut atoms, mut parents, mut sources) = (Vec::new(), Vec::new(), Vec::new());
+        for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+            let atom = seed_public_claim(pool, agent, &format!("atom {name}")).await;
+            let parent = seed_public_claim(pool, agent, &format!("parent {name}")).await;
+            let source = seed_public_claim(pool, agent, &format!("source {name}")).await;
+            let child = seed_public_claim(pool, agent, &format!("child {name}")).await;
+            join(pool, views.run, atom, views.near).await;
+            join(pool, views.run, source, views.near).await;
+            edge(pool, parent, atom, "decomposes_to", offset).await;
+            edge(pool, source, child, "decomposes_to", offset).await;
+            for claim in [atom, parent, source] {
+                edge(pool, hub, claim, "supports", LIVE).await;
+            }
+            atoms.push(atom);
+            parents.push(parent);
+            sources.push(source);
+        }
+        Self {
+            views,
+            hub,
+            atoms,
+            parents,
+            sources,
+        }
+    }
+}
+
+/// Compound mode: a retired decomposition makes no compound, and the claims at
+/// its two ends stand for themselves. The nodes and the edges drawn between
+/// them must agree, so both readers are checked over the same graph.
+#[sqlx::test(migrations = "../../migrations")]
+async fn compound_nodes_and_their_edges_skip_a_retired_decomposition(pool: PgPool) {
+    let d = Decomposed::seed(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let nodes = GraphViewRepository::neighborhood_compound_nodes(&pool, &viewer, d.views.near)
+        .await
+        .expect("neighborhood_compound_nodes");
+    let of_kind = |kind: &str| -> BTreeSet<Uuid> {
+        nodes
+            .iter()
+            .filter(|n| n.kind == kind)
+            .map(|n| n.id)
+            .collect()
+    };
+    assert_eq!(
+        of_kind("compound"),
+        BTreeSet::from([d.parents[0], d.parents[2]])
+    );
+    assert_eq!(
+        of_kind("standalone"),
+        BTreeSet::from([d.hub, d.atoms[1], d.sources[1]])
+    );
+
+    let edges = GraphViewRepository::neighborhood_direct_edges(&pool, &viewer, d.views.near)
+        .await
+        .expect("neighborhood_direct_edges");
+    let linked: BTreeSet<Uuid> = edges.iter().map(|e| e.target_id).collect();
+    let served: BTreeSet<Uuid> = nodes.iter().map(|n| n.id).filter(|n| *n != d.hub).collect();
+    assert_eq!(
+        linked, served,
+        "the hub is drawn linked to every other node"
+    );
+}
+
+/// Atomic mode: an atom names its parent, and the parent groups it, only
+/// through a decomposition in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn atomic_nodes_and_their_groups_skip_a_retired_decomposition(pool: PgPool) {
+    let d = Decomposed::seed(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let nodes = GraphViewRepository::neighborhood_atomic_nodes(&pool, &viewer, d.views.near)
+        .await
+        .expect("neighborhood_atomic_nodes");
+    let named: Vec<Option<Uuid>> = d
+        .atoms
+        .iter()
+        .map(|a| nodes.iter().find(|n| n.id == *a).expect("atom").compound_id)
+        .collect();
+    assert_eq!(named, [Some(d.parents[0]), None, Some(d.parents[2])]);
+
+    let groups = GraphViewRepository::neighborhood_compound_groups(&pool, &viewer, d.views.near)
+        .await
+        .expect("neighborhood_compound_groups");
+    let got: BTreeSet<(Uuid, Vec<Uuid>)> = groups
+        .into_iter()
+        .map(|g| (g.compound_id, g.member_atom_ids))
+        .collect();
+    assert_eq!(
+        got,
+        BTreeSet::from([
+            (d.parents[0], vec![d.atoms[0]]),
+            (d.parents[2], vec![d.atoms[2]]),
+        ])
+    );
+}
+
+/// Two compounds share an atom and an ancestor, and an epistemic edge joins
+/// their own atoms. Each decomposition edge is retired on its own: the
+/// structural links and the induced edge that rest on it go, the others stay.
+#[sqlx::test(migrations = "../../migrations")]
+async fn compound_links_skip_a_retired_decomposition(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let mut claims = Vec::new();
+    for name in ["one", "two", "ancestor", "shared", "of one", "of two"] {
+        claims.push(seed_public_claim(&pool, agent, name).await);
+    }
+    let [one, two, ancestor, shared, of_one, of_two] = claims[..] else {
+        unreachable!("six claims");
+    };
+    for atom in [shared, of_one, of_two] {
+        join(&pool, views.run, atom, views.near).await;
+    }
+    edge(&pool, of_one, of_two, "supports", LIVE).await;
+    // (parent, child, [shared_atom, shared_ancestor, induced] left when retired)
+    let cases = [
+        (one, shared, [false, true, true]),
+        (two, shared, [false, true, true]),
+        (ancestor, one, [true, false, true]),
+        (ancestor, two, [true, false, true]),
+        (one, of_one, [true, true, false]),
+        (two, of_two, [true, true, false]),
+    ];
+    let mut ids = Vec::new();
+    for (parent, child, _) in cases {
+        ids.push(edge(&pool, parent, child, "decomposes_to", LIVE).await);
+    }
+    for (id, (_, _, left)) in ids.into_iter().zip(cases) {
+        for offset in [LIVE, SCHEDULED, RETIRED] {
+            set_valid_to(&pool, id, offset).await;
+            let links =
+                GraphViewRepository::neighborhood_structural_edges(&pool, &viewer, views.near)
+                    .await
+                    .expect("neighborhood_structural_edges");
+            let induced =
+                GraphViewRepository::neighborhood_induced_edges(&pool, &viewer, views.near)
+                    .await
+                    .expect("neighborhood_induced_edges");
+            let got = [
+                links.iter().any(|l| l.kind == "shared_atom"),
+                links.iter().any(|l| l.kind == "shared_ancestor"),
+                induced.iter().any(|e| (e.source, e.target) == (one, two)),
+            ];
+            let want = if offset == RETIRED { left } else { [true; 3] };
+            assert_eq!(got, want, "valid_to {offset:?}, left when retired {left:?}");
+        }
+        set_valid_to(&pool, id, LIVE).await;
+    }
+}
+
+/// The centre stands for its children, and a neighbour for its parent, only
+/// through a decomposition in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn compound_neighbors_skip_a_retired_decomposition(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let mut claims = Vec::new();
+    for name in ["centre", "child", "near child", "its parent", "near centre"] {
+        claims.push(seed_public_claim(&pool, agent, name).await);
+    }
+    let [centre, child, near_child, its_parent, near_centre] = claims[..] else {
+        unreachable!("five claims");
+    };
+    edge(&pool, child, near_child, "supports", LIVE).await;
+    edge(&pool, centre, near_centre, "supports", LIVE).await;
+    let own = edge(&pool, centre, child, "decomposes_to", LIVE).await;
+    let theirs = edge(&pool, its_parent, near_child, "decomposes_to", LIVE).await;
+    for (id, when_retired) in [(own, near_centre), (theirs, near_child)] {
+        for offset in [LIVE, SCHEDULED, RETIRED] {
+            set_valid_to(&pool, id, offset).await;
+            let rows = GraphViewRepository::compound_neighbors(&pool, &viewer, centre, 10)
+                .await
+                .expect("compound_neighbors");
+            let got: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+            let want = if offset == RETIRED {
+                when_retired
+            } else {
+                its_parent
+            };
+            assert_eq!(got, [want], "valid_to {offset:?}");
+        }
+        set_valid_to(&pool, id, LIVE).await;
+    }
+}
