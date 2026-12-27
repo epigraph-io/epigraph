@@ -679,6 +679,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::narrow_conn",
             "WorkflowRepository::return_rows_conn",
+            "lock_plans",
         ],
     ),
     // write: the act, after `scoped_keys` read the claims through the viewer;
