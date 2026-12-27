@@ -471,8 +471,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // alarm) that reach no response field. narrows: the source count
     // keeps only the cache-admissible rows of `get_for_claim_frame`, read
     // through the viewer just before it. write (backlog 8fcc36a0): the
-    // submission's events INSERT into `events` (no tenancy columns, no row
-    // security; `EventRepository::list` filters readers by payload) and read
+    // submission's events INSERT into `events` (no tenancy columns; an
+    // insert is open to every session, readers are filtered by payload) and read
     // nothing: `contradiction.predicted` on the write transaction, the rest
     // through `record_event` after the commit.
     (
@@ -634,8 +634,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // write, on a transaction stamped from the viewer: the caller's principal is
     // the community's creator (one `groups` insert, no read), and its `community.formed` event (one `events` insert,
-    // backlog 8fcc36a0; `events` has no row security, readers are filtered by
-    // `EventRepository::list`).
+    // backlog 8fcc36a0; `events` accepts an insert from every session, readers
+    // are filtered by `EventRepository::list` and its row policy, 538).
     (
         "community.rs",
         "create_community",
@@ -673,7 +673,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // claims are first read with the viewer (`require_readable_claims`,
     // `admission_of`); the resolution itself, claim and challenge both, is
     // `epigraph_service::resolutions::resolve`, which receives the viewer.
-    // `learning_events` and `events` are untenanted.
+    // `learning_events` and `events` have no tenancy columns, and their row
+    // policies (538) accept an insert from a session that is not elevated.
     (
         "conflicts.rs",
         "resolve_conflict",

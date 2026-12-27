@@ -1285,10 +1285,20 @@ async fn a_held_edges_events_are_hidden_with_it(pool: PgPool) {
         .expect("join");
     }
     let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    // `events` has row security (538): the list runs on a stamped connection.
+    let url = fixture::database_url_for(&pool).await;
+    let stamped = epigraph_db::ScopedPool::connect_downgraded_for_tests(
+        &url,
+        epigraph_db::SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
     let viewer = Viewer::resolve(&pool, w.hh).await.expect("resolve viewer");
     let listed = || async {
+        let mut read = stamped.read_as(&viewer).await.expect("stamped read");
         EventRepository::list_query(
-            &app,
+            &mut *read,
             &viewer,
             &EventQuery {
                 limit: 1000,

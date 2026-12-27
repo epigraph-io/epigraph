@@ -287,7 +287,8 @@ async fn the_definers_type_list_is_prunable_event_types(pool: PgPool) {
 /// `docs/runbooks/250-undo.sql` restores the posture before 250 (the
 /// maintenance role's UPDATE and DELETE on `events`, no prune definer, no
 /// `claim.assessed` guard, no masses-write table, triggers or function), and
-/// can be run twice.
+/// can be run twice. 538's policy on `events` calls 250's type normaliser, so
+/// the undo changes nothing until 538 is undone.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_250_undo_restores_the_maintenance_grants(pool: PgPool) {
     let undo = std::fs::read_to_string(concat!(
@@ -295,6 +296,27 @@ async fn the_250_undo_restores_the_maintenance_grants(pool: PgPool) {
         "/../../docs/runbooks/250-undo.sql"
     ))
     .expect("read the undo");
+    let undo_538 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/runbooks/538-undo.sql"
+    ))
+    .expect("read the 538 undo");
+    let mut one = pool.acquire().await.expect("connection");
+    let held = sqlx::raw_sql(&undo).execute(&mut *one).await;
+    assert_eq!(
+        sqlstate(held).as_deref(),
+        Some("2BP01"),
+        "538's policy holds the undo back"
+    );
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut *one)
+        .await
+        .expect("leave the refused transaction");
+    drop(one);
+    sqlx::raw_sql(&undo_538)
+        .execute(&pool)
+        .await
+        .expect("undo 538 first");
     for run in 0..2 {
         sqlx::raw_sql(&undo)
             .execute(&pool)

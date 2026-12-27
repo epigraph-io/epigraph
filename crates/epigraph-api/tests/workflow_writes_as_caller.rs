@@ -503,8 +503,8 @@ async fn row_counts(pool: &PgPool) -> (i64, i64, i64, i64) {
     .expect("row counts")
 }
 
-/// Every `events` row: the table has no row security, so an event is seen
-/// by every reader of the stream.
+/// Every `events` row, counted as the harness superuser. A workflow's payload
+/// names no claim, so such an event is seen by every reader of the stream.
 async fn event_count(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM events")
         .fetch_one(pool)
@@ -2608,9 +2608,9 @@ async fn a_generation_zero_ingest_racing_another_callers_creation_writes_nothing
     }
 
     // CALIBRATION, REST store: an admitted writer that declares PUBLIC over a
-    // public row it did not create announces nothing. `events` has no row
-    // security, and a `workflow.created` event would carry its goal under the
-    // winner's id.
+    // public row it did not create announces nothing. No rule hides a
+    // `workflow.created` event from anyone, and it would carry the goal under
+    // the winner's id.
     {
         let name = "acme-race-writer-stored";
         let created_events = || async {

@@ -8339,6 +8339,23 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/edge_update_checks_changed_ends_530.rs`. Undo: `docs/runbooks/530-undo.sql`,
   before `271-undo.sql` when both run. **Deploy order:** none against the binaries. No row is read or
   changed and `edges` is not locked. **Validated on throwaway databases only.**
+- **538**: `event_log_row_security` (backlog wave M1222-266). ENABLE+FORCE row security on `events`
+  and `learning_events`, which name no owner: a row is read with the records it names. `events`: a
+  restrictive `events_session_kind` (a `tool.invoked` row is its actor's only, an `edge.*` row needs
+  its edge to exist) and the permissive `events_read` (every claim and edge a uuid in the payload
+  names is readable by the session) or `events_elevated_read`; a row that names neither is read by
+  every session. `learning_events`: its challenge, the challenged claim and each conflict claim are
+  readable. INSERT on both stays open to every session (an elevated one writes no lesson), UPDATE and
+  DELETE stay with maintenance. NEW functions: `epigraph_event_subjects_readable`,
+  `epigraph_event_edge_exists` (both INVOKER), and the definers `epigraph_events_latest_version()` and
+  `epigraph_event_log_bounds(xid8, bigint, uuid)`, the two answers about the whole log. The application
+  role's UPDATE on `workflow_executions` (506) becomes the four columns its repository updates. The
+  policies and `EventRepository`'s predicates are measured against each other in
+  `epigraph-db/tests/event_log_row_security_538.rs`. Undo: `docs/runbooks/538-undo.sql`. **Deploy
+  order:** after 530 (an edge with an `event` end its writer does not read can be ended only with it),
+  before the binaries built with it, and replace every older binary in the same window. Policy DDL
+  under `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on
+  throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

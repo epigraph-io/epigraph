@@ -3577,6 +3577,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // `groups`; under a non-member owner it returns NULL and the gauge shows
     // -1, not measured (no request is affected).
     ("epigraph_groups_reseal_overdue", 504),
+    // 538: the two answers about the whole FORCEd event log. Under a non-member
+    // owner both read only the rows about no private claim or edge, with no
+    // error: the latest version comes out too low, so the snapshot route refuses
+    // a version that exists, and an `after` page counts its scan budget over
+    // those rows alone, so one request may scan far more than the budget. No
+    // row is disclosed or skipped (quiet, fail CLOSED), which only these entries
+    // report.
+    ("epigraph_events_latest_version", 538),
+    ("epigraph_event_log_bounds", 538),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5719,6 +5728,18 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
     (
         "epigraph_groups_reseal_overdue",
         "public.epigraph_groups_reseal_overdue()",
+        true,
+    ),
+    // 538: the event routes and MCP `list_events` call both as the request DSN;
+    // without EXECUTE every snapshot and every `after` page fails (42501).
+    (
+        "epigraph_events_latest_version",
+        "public.epigraph_events_latest_version()",
+        true,
+    ),
+    (
+        "epigraph_event_log_bounds",
+        "public.epigraph_event_log_bounds(xid8, bigint, uuid)",
         true,
     ),
 ];

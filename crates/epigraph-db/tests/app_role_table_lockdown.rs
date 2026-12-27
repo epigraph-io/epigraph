@@ -76,8 +76,8 @@ const DERIVED_CLUSTER: &str = "derived clustering / theme / neighbourhood state,
     jobs and the clusters routes; no credential or authority content";
 const OPERATIONAL: &str = "an operational record the request path writes on the application \
     role through its repository; owner-scoped RLS is a follow-up";
-const EXECUTION: &str = "INSERT and UPDATE kept for WorkflowExecutionRepository; DELETE is \
-    revoked by 506, because no code deletes an execution";
+const EXECUTION: &str = "INSERT kept for WorkflowExecutionRepository, and UPDATE of the state and \
+    progress columns it sets (538); DELETE is revoked by 506, because no code deletes an execution";
 const REGISTRY: &str = "a shared registry the request path extends on the application role \
     (entity/method/paper/type upserts)";
 const SCRIPT_UPSERT: &str = "upserted by the clustering scripts (cluster_claims.py, \
@@ -293,11 +293,12 @@ fn db_err_code(e: &epigraph_db::DbError) -> Option<String> {
     }
 }
 
+/// `has_any_column_privilege`: a column-level UPDATE grant (538) counts as one.
 async fn violating_tables(pool: &PgPool) -> BTreeSet<String> {
     sqlx::query_scalar::<_, String>(
         "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
           WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relrowsecurity \
-            AND (has_table_privilege('epigraph_app', c.oid, 'UPDATE') \
+            AND (has_any_column_privilege('epigraph_app', c.oid, 'UPDATE') \
                  OR has_table_privilege('epigraph_app', c.oid, 'DELETE'))",
     )
     .fetch_all(pool)

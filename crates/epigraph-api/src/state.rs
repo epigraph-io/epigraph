@@ -1014,6 +1014,11 @@ pub const FORCE_PROTECTED_SET: &[&str] = &[
     // Tasks (485, backlog f4d3d65f): maintenance-only, 442's posture. Apply 485
     // before or with a binary carrying this name.
     "tasks",
+    // The event log and the conflict lessons (538): no tenancy columns, a row is
+    // read with the records it names. Apply 538 before a binary carrying these
+    // names.
+    "events",
+    "learning_events",
 ];
 
 /// The role the application is expected to connect as from plan §9.2 step 11d.

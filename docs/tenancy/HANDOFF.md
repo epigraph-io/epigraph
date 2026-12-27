@@ -217,7 +217,8 @@ anything added in 0.8.1–0.8.6 without confirming prod's patch version.
   `entities` registry is still unclassified. The `analyses` of a result were
   the next slice, closed by migration 472: an analysis carries what the claims
   it concludes on decide, with the same open edge residual), `counterfactual_scenarios.scenario_a` / `scenario_b`,
-  `learning_events.lesson` / `resolution`, `match_candidates.verifier_rationale`
+  `learning_events.lesson` / `resolution` (closed by migration 538: a row is read
+  with its challenge and claims), `match_candidates.verifier_rationale`
   (whose `(claim_a, claim_b)` pair is itself a near-duplicate oracle over the
   private corpus), and `behavioral_executions.goal_text` / `goal_embedding`
   (closed by migration 240, backlog 88cf603b, for a workflow's OWN runs:

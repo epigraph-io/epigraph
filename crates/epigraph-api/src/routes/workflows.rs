@@ -678,8 +678,8 @@ pub async fn store_workflow(
     refuse_unreadable_reingest(&mut tx, &viewer, &extraction, &result).await?;
     let embed_opt_out = record_api_embed_opt_out(&mut tx, &result, false).await?;
     // Emit event, best-effort in a savepoint of the workflow's transaction.
-    // `events` has no row security: every reader of the event stream sees a
-    // row's payload. So the event announces only a workflow this call CREATED
+    // The payload names a plan, not a claim, so neither `EventRepository::list`
+    // nor the row policy of `events` (538) hides it from anyone. So the event announces only a workflow this call CREATED
     // as PUBLIC; a group-private plan's goal and id stay with its group.
     let created_public = result.row_created
         && result
