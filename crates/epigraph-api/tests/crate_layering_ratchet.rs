@@ -149,14 +149,8 @@ const REFERENCE_CEILINGS: &[(&str, usize)] = &[
     ("crates/epigraph-cli/src/bin/ingest_git/signed_run.rs", 3),
     ("crates/epigraph-cli/src/bin/ingest_git/tests.rs", 1),
     ("crates/epigraph-cli/src/bin/ingest_literature.rs", 1),
-    ("crates/epigraph-cli/src/bin/privatize.rs", 1),
-    ("crates/epigraph-cli/src/cache_owner_audit.rs", 1),
-    ("crates/epigraph-cli/src/operator/privatization.rs", 1),
-    // (server.rs: 2 -> 0, entry deleted: its references named the API crate's
-    // policy-gate seam, which was deleted.)
-    ("crates/epigraph-mcp/src/tools/claims.rs", 1),
-    ("crates/epigraph-mcp/src/tools/link_hierarchical.rs", 1),
-    ("crates/epigraph-mcp/src/tools/supersede.rs", 1),
+    // (Every other entry named the API crate in a comment; each comment now
+    // names the file instead. Backlog 2c0d2ea9.)
 ];
 
 /// The crate path a crate's source uses for a package (`epigraph-mcp` ->

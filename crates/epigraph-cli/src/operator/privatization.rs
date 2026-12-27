@@ -75,8 +75,8 @@ use uuid::Uuid;
 const ACT: &str = "privatization.plan_transition";
 
 /// Condition 3a of the revert gate: the target group's minimum age. The same
-/// decision as `epigraph_api::middleware::instance_authz::
-/// TARGET_GROUP_MIN_AGE_HOURS` and migration 081's literal; the
+/// decision as `TARGET_GROUP_MIN_AGE_HOURS` in `epigraph-api`'s
+/// `middleware/instance_authz.rs` and migration 081's literal; the
 /// `operator_privatization` test pins the two constants together.
 pub const TARGET_GROUP_MIN_AGE_HOURS: i64 = 24;
 
