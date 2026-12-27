@@ -1655,6 +1655,52 @@ async fn wait_until_blocked(pool: &PgPool, pid: i32) {
     panic!("backend {pid} never waited");
 }
 
+/// The one case with no lock in common, as documented on
+/// `lock_content_hash_agent`: a private `create_or_get` beside an open public
+/// ingest of the same text by the same agent does not wait, and adds its own
+/// row; after the ingest's commit it finds the public one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_private_create_beside_an_open_public_ingest_adds_its_own_row(pool: PgPool) {
+    use epigraph_core::TenancyDecl;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "two rows").await;
+    let viewer = epigraph_db::Viewer::resolve(&pool, agent)
+        .await
+        .expect("viewer");
+    for committed in [false, true] {
+        let text = format!("one text, committed={committed}");
+        let mut ingest = pool.begin().await.expect("begin");
+        let public = ClaimRepository::create_conn(
+            &mut ingest,
+            &make_claim(&text, agent),
+            TenancyDecl::public(group),
+        )
+        .await
+        .expect("the ingest's row");
+        let mut open = Some(ingest);
+        if committed {
+            open.take().expect("open").commit().await.expect("commit");
+        }
+        let mut tx = pool.begin().await.expect("begin");
+        let (row, new) = tokio::time::timeout(
+            Duration::from_secs(2),
+            ClaimRepository::create_or_get(
+                &mut tx,
+                &viewer,
+                &make_claim(&text, agent),
+                TenancyDecl::group(group),
+            ),
+        )
+        .await
+        .expect("no wait")
+        .expect("create");
+        tx.commit().await.expect("commit");
+        assert_eq!((new, row.id == public.id), (!committed, committed));
+        if let Some(ingest) = open {
+            ingest.commit().await.expect("commit");
+        }
+    }
+}
+
 /// A public ingest locks its texts, however many: no agent's lock, so neither
 /// its own agent's other writes nor another agent's public create of a
 /// different text wait for it. One of the same text does, by any agent, on both

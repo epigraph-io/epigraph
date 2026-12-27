@@ -7577,10 +7577,17 @@ impl ClaimRepository {
     ///   PLUS the `policy:challenge` label, under
     ///   `'epigraph.policy_challenge'`.
     ///
-    /// The lock makes a [`Self::create_or_get`] that runs at the same time
-    /// wait for these writers and return their row. It does not make THEM
-    /// look: a pair that already has a committed row gets a second one from
-    /// any of them.
+    /// The lock makes a [`Self::create_or_get`] that asks for the same lock at
+    /// the same time wait for these writers and return their row, or give up
+    /// ("How long a writer waits"). It does not make THEM look: a pair that
+    /// already has a committed row gets a second one from any of them.
+    ///
+    /// One case has no lock in common: a public node of an ingest locks only the
+    /// text, a private `create_or_get` only the pair. A private one by the agent
+    /// of an open public ingest that is writing the same text therefore neither
+    /// waits nor sees that row, and adds its own: one agent then has the text
+    /// twice, once public and once private. After the ingest's commit it finds
+    /// the public row.
     ///
     /// Database functions that insert a claim (the bug-report intake) and
     /// raw-SQL fixtures do not take it.
@@ -7709,10 +7716,21 @@ impl ClaimRepository {
     /// long as the session's `statement_timeout` lets one statement run. It is
     /// then refused in the same way, so a queued ingest runs again.
     ///
-    /// Two writers of one pair therefore always meet: on the pair, or on the
-    /// agent, whatever limit each of them had. The order is the agents' locks in
-    /// key order, then the pairs and the texts together in key order; both come
-    /// where "the pairs" are named above.
+    /// Two writers wait for each other when they name one pair or one text, or
+    /// a pair's agent is locked as a whole; and also when they do not, if their
+    /// lock keys are equal. A key is a 32-bit hash, and all pairs and texts
+    /// share one key space, so beside an ingest that holds `n` locks an
+    /// unrelated write clashes with a chance of `n` in 2^32 for each lock it
+    /// takes. Nothing wrong is written then, and the limit above keeps such a
+    /// write from waiting until the ingest commits. (Before that limit a load
+    /// run saw one unrelated write wait 264 s beside large public ingests. An
+    /// equal key makes a write wait that long, but that it was one is not
+    /// proven.)
+    ///
+    /// Two writers that ask for one pair's lock always meet: on the pair, or on
+    /// the agent, whatever limit each of them had. The order is the agents'
+    /// locks in key order, then the pairs and the texts together in key order;
+    /// both come where "the pairs" are named above.
     ///
     /// The creates that follow an exclusive lock must not take their pairs
     /// after all, so the transaction notes the agent in a transaction-local
