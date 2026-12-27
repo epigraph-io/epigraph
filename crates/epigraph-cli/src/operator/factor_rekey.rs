@@ -69,8 +69,9 @@ pub(super) const COUPLES_SQL: &str = r"NOT (l.relationship = 'same_as' AND l.pro
 /// relationship maps to the factor's type. Of several, in order: one with the
 /// same readers as `e` (BP serves a factor only to a viewer who can read its
 /// source edge, `FactorRepository::load_bp_scope`), one of the same
-/// relationship, an open-ended one, one no other factor of the slot type is
-/// keyed on, then the oldest, then the smaller id.
+/// relationship in any case (unless `e`'s mints no factor: `DERIVED_FROM` is
+/// not another spelling of `derived_from`), an open-ended one, one no other
+/// factor of the slot type is keyed on, then the oldest, then the smaller id.
 pub(super) fn target_edge_sql() -> String {
     format!(
         "(SELECT l.id FROM edges l
@@ -92,7 +93,7 @@ pub(super) fn target_edge_sql() -> String {
                       = (LEAST(e.owner_group_id, COALESCE(e.co_owner_group_id, e.owner_group_id)),
                          GREATEST(e.owner_group_id, COALESCE(e.co_owner_group_id, e.owner_group_id)))
               END) DESC,
-             (lower(l.relationship) = lower(e.relationship)) DESC,
+             ({mints_e} AND lower(l.relationship) = lower(e.relationship)) DESC,
              (l.valid_to IS NULL) DESC,
              EXISTS (SELECT 1 FROM factors k
                       WHERE k.factor_type = f.factor_type AND k.variable_ids = f.variable_ids
@@ -101,6 +102,7 @@ pub(super) fn target_edge_sql() -> String {
            LIMIT 1)",
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE.replace("e.", "l."),
         mints = epigraph_db::repos::factor::mints_factor_sql("l"),
+        mints_e = epigraph_db::repos::factor::mints_factor_sql("e"),
     )
 }
 

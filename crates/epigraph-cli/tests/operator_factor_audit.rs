@@ -2013,3 +2013,37 @@ async fn factor_audit_d2_passes_a_neutral_edges_factor_to_the_parallel_support(p
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
 }
+
+/// Which of several live edges takes a D2 factor. One of the retracted edge's
+/// own relationship, in any case, comes before an older one of another. An
+/// old `derived_from` factor has no such preference: `DERIVED_FROM` is a
+/// different relationship, so the oldest edge takes it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_d2_prefers_the_same_relationship_but_not_for_a_neutral_edge(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let k = public_claims(&pool, 4).await;
+    let e_der = edge(&pool, k[0], k[1], "derived_from", "{}").await;
+    let f_der = old_mint(&pool, e_der, "derived_from", 0.5, 0.15).await;
+    let e_oldest = edge(&pool, k[0], k[1], "supports", "{}").await;
+    edge(&pool, k[0], k[1], "DERIVED_FROM", "{}").await;
+
+    let e_gone = edge(&pool, k[2], k[3], "supports", "{}").await;
+    let (f_gone, _) = factor_of(&pool, e_gone).await;
+    edge(&pool, k[2], k[3], "enables", "{}").await;
+    let e_same = edge(&pool, k[2], k[3], "SUPPORTS", "{}").await;
+    retract(&pool, e_gone).await;
+
+    let dir = scratch_dir();
+    let dry = dir.join("d2.jsonl");
+    let r = audit(&dsn, operator, "D2", &dry, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t2\n"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(manifest_line(&dry, f_der)["rekey_to"], e_oldest.to_string());
+    assert_eq!(manifest_line(&dry, f_gone)["rekey_to"], e_same.to_string());
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
