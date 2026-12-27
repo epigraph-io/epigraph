@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{CandidateStateRepository, EdgeRepository, ScopedPool, SessionGucMode};
-use epigraph_engine::candidate_review::{commit_claims, commit_edges};
+use epigraph_engine::candidate_review::{commit_claims, commit_edges, ReviewError};
 use epigraph_engine::edge_factor::auto_wire_edge_if_epistemic;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -410,4 +410,87 @@ async fn a_batch_commit_locks_its_claims_in_id_order(pool: PgPool) {
         })
         .await;
     }
+}
+
+/// Every BBA written on `pool` ends as `sqlstate` / `message`.
+async fn wire_fault(pool: &PgPool, sqlstate: &str, message: &str) {
+    sqlx::raw_sql(&format!(
+        "CREATE OR REPLACE FUNCTION test_wire_fault() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION USING ERRCODE = '{sqlstate}', MESSAGE = '{message}'; END $$; \
+         CREATE OR REPLACE TRIGGER zz_test_wire_fault BEFORE INSERT OR UPDATE ON mass_functions \
+         FOR EACH ROW EXECUTE FUNCTION test_wire_fault()"
+    ))
+    .execute(pool)
+    .await
+    .expect("wire fault");
+}
+
+/// A commit whose link gets no evidence is an error, not a commit: the row
+/// still waits, and the same call wires it once the fault is gone. A live
+/// write keeps its rule, that the edge stands without its evidence.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_commit_whose_wire_fails_is_an_error_and_the_row_still_waits(pool: PgPool) {
+    let w = world(pool).await;
+    let target = w.claim("committed").await;
+    let live_source = w.claim("committed").await;
+    let staged = w.staged_link(live_source, target).await;
+    let waiting_source = w.claim("candidate").await;
+    let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+    let from_waiting = w
+        .link(&mut tx, Writer::CreateOrGet, waiting_source, target)
+        .await;
+    tx.commit().await.expect("commit the live link");
+
+    for (sqlstate, message) in [("40P01", "deadlock detected"), ("XX000", "wire marker")] {
+        wire_fault(&w.pool, sqlstate, message).await;
+        for (table, id, edge) in [
+            ("edges", staged, staged),
+            ("claims", waiting_source, from_waiting),
+        ] {
+            let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+            let out = if table == "edges" {
+                commit_edges(&mut tx, &w.viewer, &[id], None).await
+            } else {
+                commit_claims(&mut tx, &w.viewer, &[id], None).await
+            };
+            tx.rollback().await.expect("the caller rolls back");
+            match out {
+                Err(ReviewError::Wire(e)) => {
+                    assert!(e.contains(message) && e.contains(&edge.to_string()), "{e}");
+                }
+                other => panic!("{table} {sqlstate}: {other:?}"),
+            }
+            let state: String = sqlx::query_scalar(&format!(
+                "SELECT candidate_state::text FROM {table} WHERE id = $1"
+            ))
+            .bind(id)
+            .fetch_one(&w.pool)
+            .await
+            .expect("read the state");
+            assert_eq!(state, "candidate", "{table} {sqlstate}");
+        }
+        let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+        let source = w.claim("committed").await;
+        let live = w.link(&mut tx, Writer::CreateOrGet, source, target).await;
+        tx.commit().await.expect("commit the live link");
+        // Its factor comes from the edge insert itself.
+        assert_eq!(w.wired(live, target).await, (0, 1), "{sqlstate}");
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM edges WHERE id = $1")
+            .bind(live)
+            .fetch_one(&w.pool)
+            .await
+            .expect("read the edge");
+        assert_eq!(kept, 1, "a live link stands without its evidence");
+    }
+
+    sqlx::query("DROP FUNCTION test_wire_fault() CASCADE")
+        .execute(&w.pool)
+        .await
+        .expect("drop the fault");
+    let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+    w.commit_link(&mut tx, staged).await;
+    w.commit_claim(&mut tx, waiting_source).await;
+    tx.commit().await.expect("commit both");
+    assert_eq!(w.wired(staged, target).await, (1, 1));
+    assert_eq!(w.wired(from_waiting, target).await, (1, 1));
 }

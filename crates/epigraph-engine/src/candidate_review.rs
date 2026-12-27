@@ -32,7 +32,9 @@
 //! writer's transaction is open.
 //!
 //! Every verb is bulk and runs on the caller's connection: in one transaction
-//! the decision and its wiring land together or not at all. Only rows the
+//! the decision and its wiring land together or not at all. A commit whose
+//! wire fails is an error ([`ReviewError::Wire`]), so the caller rolls back and
+//! the rows still wait. Only rows the
 //! viewer may WRITE are decided (the repo spends the write marker); an id that
 //! is not a candidate the viewer can write is left alone and not reported.
 //! [`commit_claims`] wires only the out-edges the reviewer can READ: an
@@ -48,8 +50,7 @@ use epigraph_db::{
 use uuid::Uuid;
 
 use crate::edge_factor::{
-    auto_wire_edge_if_epistemic_with, refold_target_after_edge_wires, EdgeFactorOutcome,
-    TargetRefold,
+    refold_target_after_edge_wires, wire_edge_if_epistemic, EdgeFactorOutcome, TargetRefold,
 };
 
 /// What a review verb did.
@@ -70,6 +71,9 @@ pub enum ReviewError {
     /// The decision was refused or failed in the database (a 417 guard code,
     /// `CND04` / `CND05`, or a query failure).
     Db(DbError),
+    /// An edge could not be wired: the decision would have stood without the
+    /// edge's belief entry.
+    Wire(String),
     /// A target's refold failed after the wires.
     Refold(String),
 }
@@ -78,6 +82,7 @@ impl std::fmt::Display for ReviewError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Db(e) => write!(f, "{e}"),
+            Self::Wire(e) => write!(f, "wire after commit: {e}"),
             Self::Refold(e) => write!(f, "refold after commit: {e}"),
         }
     }
@@ -94,8 +99,9 @@ impl From<DbError> for ReviewError {
 /// Commit the candidate edges among `ids` the viewer may write, and wire each.
 ///
 /// # Errors
-/// [`ReviewError::Db`] if the decision is refused; [`ReviewError::Refold`] if
-/// a refold fails. The caller rolls back.
+/// [`ReviewError::Db`] if the decision is refused; [`ReviewError::Wire`] if an
+/// edge cannot be wired; [`ReviewError::Refold`] if a refold fails. The caller
+/// rolls back, and the rows wait as before.
 pub async fn commit_edges(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -205,7 +211,9 @@ pub async fn reject_claims(
 
 /// Wire each edge as the normal write does (`was_created = false`: an edge
 /// that already carries a BBA is not re-wired), deferring the refolds, then
-/// refold each target that is owed one, once.
+/// refold each target that is owed one, once. Unlike that write it does not
+/// drop a failed wire: a row is decided once, so the decision would stand with
+/// no belief entry and could not be sent again.
 async fn wire_and_refold(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -220,7 +228,7 @@ async fn wire_and_refold(
         let Some(agent_id) = edge.source_agent_id else {
             continue;
         };
-        let wire = auto_wire_edge_if_epistemic_with(
+        let wire = wire_edge_if_epistemic(
             &mut *conn,
             viewer,
             false,
@@ -234,7 +242,8 @@ async fn wire_and_refold(
             TargetRefold::Deferred,
             None,
         )
-        .await;
+        .await
+        .map_err(|e| ReviewError::Wire(format!("edge {}: {e}", edge.id)))?;
         if let Some(w) = wire {
             if w.outcome == EdgeFactorOutcome::Wired {
                 out.wired_edges.push(edge.id);

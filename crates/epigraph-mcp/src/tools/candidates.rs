@@ -148,7 +148,7 @@ async fn decide(
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, actor, tool).await?;
     let report = request.apply(&mut tx, viewer).await.map_err(|e| match e {
         ReviewError::Db(e) => db_caller_error(e),
-        ReviewError::Refold(e) => internal_error(e),
+        ReviewError::Wire(e) | ReviewError::Refold(e) => internal_error(e),
     })?;
     tx.commit().await.map_err(internal_error)?;
 

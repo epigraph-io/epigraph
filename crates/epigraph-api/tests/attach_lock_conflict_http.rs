@@ -767,3 +767,51 @@ async fn an_attach_that_loses_a_deadlock_is_told_to_retry(pool: PgPool) {
     assert!((200..300).contains(&status), "the retry: {status} {got}");
     assert_eq!(evidence_rows(&pool, low).await, 1);
 }
+
+/// A decision that loses the conflict while its link is wired is told the same,
+/// writes nothing, and succeeds when sent again; any other fault there stays a
+/// server fault.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_decision_that_loses_while_wiring_is_told_to_retry(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "alc-wire").await;
+    let a = fixture::seed_group_claim(&pool, agent, group, "wire source").await;
+    let b = fixture::seed_group_claim(&pool, agent, group, "wire target").await;
+    sqlx::query("UPDATE claims SET belief = 0.7, plausibility = 0.9 WHERE id = $1")
+        .bind(a)
+        .execute(&pool)
+        .await
+        .expect("the source's interval");
+    let (_, link) = candidates(&pool, agent, group, (a, b)).await;
+    let body = json!({ "ids": [link], "decision": "commit", "reason": "reviewed" });
+    let path = "/api/v1/candidates/edges/decide";
+    let post = Method::POST;
+    for (sqlstate, message) in [
+        ("40P01", "deadlock detected"),
+        ("55P03", "canceling statement due to lock timeout"),
+        ("XX000", "attach fault marker"),
+    ] {
+        fault(&pool, &["mass_functions"], sqlstate, message).await;
+        let (status, got) = send(&app, agent, &post, path, &body).await;
+        if sqlstate == "XX000" {
+            assert_eq!(status, 500, "{got}");
+            assert!(!got.to_string().contains(message), "{got}");
+        } else {
+            assert!(
+                is_retry(status, &got, LOCK_CONFLICT_RETRY),
+                "{status} {got}"
+            );
+        }
+        no_fault(&pool).await;
+        let state: String =
+            sqlx::query_scalar("SELECT candidate_state::text FROM edges WHERE id = $1")
+                .bind(link)
+                .fetch_one(&pool)
+                .await
+                .expect("read the state");
+        assert_eq!(state, "candidate", "{sqlstate}");
+    }
+    let (status, got) = send(&app, agent, &post, path, &body).await;
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["wired_edges"], json!([link]), "{got}");
+}

@@ -553,3 +553,41 @@ async fn a_challenge_that_loses_a_deadlock_is_told_to_retry(pool: PgPool) {
     assert_eq!(filed().await, 1);
     let _ = client.cancel().await;
 }
+
+/// A decision that loses the conflict while its link is wired is told the same,
+/// writes nothing, and succeeds when called again; any other fault there stays
+/// an internal error.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_decision_that_loses_while_wiring_is_told_to_retry(pool: PgPool) {
+    let (client, agent, group) = connect(&pool).await;
+    let a = own_claim(&pool, agent, group, "wire source").await;
+    let b = own_claim(&pool, agent, group, "wire target").await;
+    sqlx::query("UPDATE claims SET belief = 0.7, plausibility = 0.9 WHERE id = $1")
+        .bind(a)
+        .execute(&pool)
+        .await
+        .expect("the source's interval");
+    let (_, link) = candidates(&pool, agent, group, (a, b)).await;
+    let args = json!({ "ids": [link], "decision": "commit", "reason": "reviewed" });
+    let tool = "decide_candidate_edges";
+    for (sqlstate, message) in [
+        ("40P01", "deadlock detected"),
+        ("55P03", "canceling statement due to lock timeout"),
+        ("XX000", "attach fault marker"),
+    ] {
+        fault(&pool, &["mass_functions"], sqlstate, message).await;
+        let got = call(&client, tool, &args).await;
+        assert!(right_answer(tool, sqlstate, &got), "{sqlstate}: {got:?}");
+        no_fault(&pool).await;
+        let state: String =
+            sqlx::query_scalar("SELECT candidate_state::text FROM edges WHERE id = $1")
+                .bind(link)
+                .fetch_one(&pool)
+                .await
+                .expect("read the state");
+        assert_eq!(state, "candidate", "{sqlstate}");
+    }
+    let got = call(&client, tool, &args).await.expect("the replay");
+    assert_eq!(got["wired_edges"], json!([link]), "{got}");
+    let _ = client.cancel().await;
+}

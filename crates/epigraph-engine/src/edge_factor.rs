@@ -850,10 +850,10 @@ pub async fn auto_wire_edge_if_epistemic_with(
     // keeps both properties: the wiring lands or is undone alone, and the outer
     // transaction stays usable either way.
     //
-    // Opened BEFORE the two gate reads below, not after them: they swallow their
-    // errors too (`None` on `Err`), so a failed read outside the savepoint would
-    // abort the caller's transaction exactly as a failed write would. The first
-    // revision opened it after them.
+    // Opened BEFORE the gate reads of `wire_edge_if_epistemic`, not after them:
+    // their errors are swallowed here too, so a failed read outside the
+    // savepoint would abort the caller's transaction exactly as a failed write
+    // would. The first revision opened it after them.
     let mut sp = match conn.begin().await {
         Ok(sp) => sp,
         Err(e) => {
@@ -865,47 +865,103 @@ pub async fn auto_wire_edge_if_epistemic_with(
             return None;
         }
     };
+    let wired = wire_edge_if_epistemic(
+        &mut sp,
+        viewer,
+        was_created,
+        edge_id,
+        source_id,
+        source_type,
+        target_id,
+        target_type,
+        relationship,
+        agent_id,
+        refold,
+        source_interval,
+    )
+    .await;
+    match wired {
+        Ok(Some(wire)) => match sp.commit().await {
+            Ok(()) => Some(wire),
+            Err(e) => {
+                tracing::warn!(
+                    edge = %edge_id,
+                    "edge auto-wire computed but its savepoint could not be released: {e}",
+                );
+                None
+            }
+        },
+        // Roll back rather than release: a failed statement leaves the
+        // savepoint aborted, and rolling it back is what restores the caller's
+        // transaction. On `Ok(None)` it is equally correct: nothing was
+        // written.
+        not_wired => {
+            if let Err(e) = not_wired {
+                tracing::warn!(
+                    edge = %edge_id,
+                    target = %target_id,
+                    relationship = %relationship,
+                    "edge auto-wire failed: {e}; rolled back to savepoint",
+                );
+            }
+            if let Err(e) = sp.rollback().await {
+                tracing::warn!(edge = %edge_id, "savepoint rollback failed: {e}");
+            }
+            None
+        }
+    }
+}
+
+/// [`auto_wire_edge_if_epistemic_with`] without the best-effort contract: the
+/// same gates and the same wire, with no savepoint, and a failure is the
+/// caller's. `Ok(None)` when an end is not a claim, the edge is not in force,
+/// or it already carries a BBA it was not just created with.
+///
+/// For a caller whose own write must not stand without the wire, as a review
+/// decision must not (`candidate_review`).
+///
+/// # Errors
+/// The step that failed and its cause. The caller's transaction is aborted
+/// when a statement failed, and must be rolled back.
+#[allow(clippy::too_many_arguments)]
+pub async fn wire_edge_if_epistemic(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    was_created: bool,
+    edge_id: Uuid,
+    source_id: Uuid,
+    source_type: &str,
+    target_id: Uuid,
+    target_type: &str,
+    relationship: &str,
+    agent_id: Uuid,
+    refold: TargetRefold,
+    source_interval: Option<EdgeSourceInterval>,
+) -> Result<Option<EdgeWire>, String> {
+    if source_type != "claim" || target_type != "claim" {
+        return Ok(None);
+    }
     // A retracted edge must never be woken back into a BBA. Without this, a
     // recompute after retirement re-derives from the closed edge and undoes the
     // retraction silently — the failure mode that makes soft retraction useless
-    // and is why retirement resorted to DELETE. Fail CLOSED on a lookup error:
+    // and is why retirement resorted to DELETE. A lookup error is an error:
     // re-wiring an edge we cannot prove is live is the worse outcome.
-    let proceed = match EdgeRepository::is_in_force(&mut *sp, edge_id).await {
-        Ok(true) => true,
-        Ok(false) => false,
-        Err(e) => {
-            tracing::warn!(
-                edge = %edge_id,
-                "edge auto-wire skipped: in-force check failed: {e}",
-            );
-            false
-        }
-    };
-    let proceed = proceed
-        && (was_created
-            || match MassFunctionRepository::exists_for_edge(&mut *sp, viewer, edge_id).await {
-                Ok(true) => false,
-                Ok(false) => true, // never wired — attempt the wake-up below
-                Err(e) => {
-                    tracing::warn!(
-                        edge = %edge_id,
-                        "edge auto-wire wake-up check failed: {e}",
-                    );
-                    false
-                }
-            });
-    if !proceed {
-        // Roll back rather than release: a failed read leaves the savepoint
-        // aborted, and rolling it back is what restores the caller's
-        // transaction. On the Ok(false) arms it is equally correct — nothing
-        // was written.
-        if let Err(e) = sp.rollback().await {
-            tracing::warn!(edge = %edge_id, "savepoint rollback failed: {e}");
-        }
-        return None;
+    if !EdgeRepository::is_in_force(&mut *conn, edge_id)
+        .await
+        .map_err(|e| format!("in-force check: {e}"))?
+    {
+        return Ok(None);
     }
-    match auto_wire_ds_for_edge_with(
-        &mut sp,
+    // An edge that was never wired gets the wake-up below.
+    if !was_created
+        && MassFunctionRepository::exists_for_edge(&mut *conn, viewer, edge_id)
+            .await
+            .map_err(|e| format!("wake-up check: {e}"))?
+    {
+        return Ok(None);
+    }
+    auto_wire_ds_for_edge_with(
+        conn,
         viewer,
         edge_id,
         agent_id,
@@ -916,30 +972,7 @@ pub async fn auto_wire_edge_if_epistemic_with(
         source_interval,
     )
     .await
-    {
-        Ok(wire) => match sp.commit().await {
-            Ok(()) => Some(wire),
-            Err(e) => {
-                tracing::warn!(
-                    edge = %edge_id,
-                    "edge auto-wire computed but its savepoint could not be released: {e}",
-                );
-                None
-            }
-        },
-        Err(e) => {
-            tracing::warn!(
-                edge = %edge_id,
-                target = %target_id,
-                relationship = %relationship,
-                "edge auto-wire failed: {e}; rolled back to savepoint",
-            );
-            if let Err(e) = sp.rollback().await {
-                tracing::warn!(edge = %edge_id, "savepoint rollback failed: {e}");
-            }
-            None
-        }
-    }
+    .map(Some)
 }
 
 /// Re-fetch all BBAs on (claim, binary frame), discount by source_strength,
