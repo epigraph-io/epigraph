@@ -46,6 +46,8 @@
 --
 --   * Who owns a link: the source claim's group, in both kinds.
 --   * A public link already stored is still the answer, before this is asked.
+--     Stored means committed (417): one that waits for review, or was rejected,
+--     does not count and is not changed.
 --   * The admission, the accepted relationships (`WFO08`), the rule that the
 --     source is the plan's own claim, and the audit row. A caller who holds
 --     both arms and needs the admin one for a link is recorded under it.
@@ -54,7 +56,7 @@
 --   * `epigraph_remove_plan_step_link`, the link tools, and every stored row.
 --
 -- `epigraph_plan_step_skeleton` (259, 364), the masked plan behind an outcome
--- report's step indexes, names the `step_follows` successors in force only, as
+-- report's step indexes, names the committed `step_follows` in force only, as
 -- the binary's plan readers built with this file do. Its signature and what it
 -- masks are 364's.
 --
@@ -187,7 +189,9 @@ BEGIN
     -- for: a plan written again repeats its links and never fails on one. Asked
     -- over the public rows only (in force, or in any state for the ingest's
     -- re-run), and nothing is written. `alternative_of` is symmetric and a pair
-    -- holds one (042, 091), so the link stored the other way round is it.
+    -- holds one (042, 091), so the link stored the other way round is it. A link
+    -- waiting for review, or rejected in one (417), is not there: its review is
+    -- for a writer of the source's team, and the new link stands beside it.
     SELECT e.id, e.properties, e.valid_from, e.valid_to, e.created_at, false
       INTO out_id, out_properties, out_valid_from, out_valid_to, out_created_at, out_created
       FROM public.edges e
@@ -196,6 +200,7 @@ BEGIN
                 AND e.source_id = p_target AND e.target_id = p_source))
        AND e.source_type = 'claim' AND e.target_type = 'claim'
        AND e.relationship = p_relationship AND e.visibility::text = 'public'
+       AND e.candidate_state::text = 'committed'
        AND (p_any_state OR e.valid_to IS NULL OR e.valid_to > pg_catalog.now())
      LIMIT 1;
     IF FOUND THEN
@@ -539,6 +544,7 @@ SET search_path = pg_catalog, pg_temp AS $$
                        JOIN ids n ON n.target_id = f.target_id
                       WHERE f.relationship = 'step_follows'
                         AND (f.valid_to IS NULL OR f.valid_to > pg_catalog.now())
+                        AND f.candidate_state::text = 'committed'
                         AND f.source_id = t.target_id
                         AND f.target_id <> t.target_id),
                     '{}'::int[])

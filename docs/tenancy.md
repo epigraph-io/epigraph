@@ -2312,7 +2312,9 @@ list (505 adds `alternative_of` and `shifted_to`), stamps the source claim's gro
 (`workflows.plan_claim_link_write`). A public link already stored between the
 two claims is answered as it is, in any relationship, whoever may write a new
 one, and with nothing written (505), so a new generation may repeat every link
-its reused steps have. A stored
+its reused steps have. Stored means committed: a link waiting for review, or
+rejected in one, is not there yet, and the new link is judged and written beside
+it (523). A stored
 `alternative_of` answers either direction, because a pair of claims holds one;
 the reverse of a stored `shifted_to` contradicts it and is refused (HTTP 409, MCP
 `INVALID_REQUEST`). What the
@@ -2353,7 +2355,8 @@ already has it. Protected are the live generations of the source claim's group,
 and every other group's live generation under the name of the plan being
 written. An ordering link is one it has where its own chain leads from the first
 to the second, next to each other or further apart; two steps of different
-phases have no such order. A nesting is one it has where the link is stored. The
+phases have no such order. A nesting is one it has where the link is stored, so a
+new generation that moves such a step to another phase is refused too. The
 search for an order is bounded, and a plan too large for it is refused with a
 text that says so. So two teams with live plans of one name do not order or nest
 a claim neither writes for in different ways: a writer of the claim's own team,
@@ -2364,7 +2367,8 @@ generation that another group owns therefore goes on adding, inserting and
 removing its own steps and phases around the ones it reuses. Whichever kind it
 is, the link belongs to the source claim's group.
 
-A withdrawn `step_follows` (`valid_to` passed) orders nothing: every plan-order
+A withdrawn `step_follows` (`valid_to` passed), or one that is not committed,
+orders nothing: every plan-order
 reader, `add_step` and the skeleton behind the outcome reports' step indexes walk
 the links in force. Withdrawing a wrong one (`delete_edge`, by whoever may retire
 that link) gives the plan its order back.
