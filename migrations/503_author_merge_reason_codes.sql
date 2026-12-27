@@ -9,7 +9,9 @@
 --     `agent_merges.revert_reason`, `agent_kept_distinct.reason` and the events
 --     `author.merged` and `author.merge_reverted` hold a code. The merge that a
 --     publicize or a share makes is recorded as `same_orcid`, the one ground it
---     has; the act's own reason stays where it is, in the act's events.
+--     has; the act's own reason stays where it is, in the act's events. A person
+--     may give `same_orcid` only where an ingest recorded the same ORCID on both
+--     records (AGM02 otherwise): the code states a fact.
 --   * RELATIONS. A moved edge that states what the survivor already held is
 --     closed only when it is an authorship of a claim or a document: a name of
 --     `epigraph_author_credit_names` but `amplified_by` and `interpreted_by`,
@@ -349,7 +351,8 @@ BEGIN
     RETURN v_merge;
 END $$;
 
--- 476's body; AGM02 is a reason that is not a code of `merge`.
+-- 476's body; AGM02 is a reason that is not a code of `merge`, or `same_orcid`
+-- for two records that do not both carry the same ORCID.
 CREATE OR REPLACE FUNCTION public.epigraph_merge_authors(
     p_canonical uuid, p_duplicate uuid, p_reason text)
 RETURNS uuid
@@ -398,6 +401,15 @@ BEGIN
     IF v_why IS NOT NULL THEN
         RAISE EXCEPTION 'AGM08: author nodes % and % cannot be merged (%); nothing was changed',
                         p_canonical, p_duplicate, v_why
+            USING ERRCODE = '22023';
+    END IF;
+    -- 503: neither list has more than one entry here, or the merge was refused.
+    IF p_reason = 'same_orcid' AND (
+           cardinality(v_orcids) IS DISTINCT FROM 1
+           OR public.epigraph_author_recorded_orcids(p_canonical, NULL)
+              <> public.epigraph_author_recorded_orcids(p_duplicate, NULL)) THEN
+        RAISE EXCEPTION 'AGM02: the reason same_orcid needs the same recorded ORCID on both '
+                        'author nodes; nothing was changed'
             USING ERRCODE = '22023';
     END IF;
     v_c := ARRAY(SELECT x.agent_id FROM public.epigraph_agent_absorbed(p_canonical) x);

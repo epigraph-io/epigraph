@@ -3809,9 +3809,10 @@ async fn with_reason(
 /// the other verb's.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_merge_and_its_undo_take_a_code(pool: PgPool) {
-    let (_a, ga) = fixture::seed_human_operator(&pool, "aw-code").await;
-    let s = public_author(&pool, "aw-code-pub", None, "Ada Invented").await;
-    let n = node(&pool, Some(ga), "A. Invented", "aw-code-1").await;
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-code").await;
+    let s = public_author(&pool, "aw-code-pub", Some(ORCID), "Ada Invented").await;
+    let d = doc(&pool, a, ga, "aw-code-1", Some(ORCID), "A. Invented").await;
+    let n = d.node;
     let (merges, undos) = (reasons(&pool, "merge").await, reasons(&pool, "undo").await);
     assert!(!merges.is_empty() && !undos.is_empty());
     assert!(merges.iter().all(|c| !undos.contains(c)));
@@ -4122,4 +4123,46 @@ async fn migration_503_and_its_undo_refuse_a_later_body(pool: PgPool) {
         "epigraph_merge_authors(uuid, uuid, text)",
     )
     .await;
+}
+
+/// `same_orcid` states a fact, so it is taken only for two records that both
+/// carry the same recorded ORCID; any other pair is refused and nothing is
+/// written. Another code joins such a pair. Mutation: the check removed, or
+/// made on the union of the two records' ORCIDs.
+#[sqlx::test(migrations = "../../migrations")]
+async fn same_orcid_needs_the_orcid_on_both_records(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "aw-same").await;
+    let without = public_author(&pool, "aw-same-p0", None, "Ada Invented").await;
+    let with = public_author(&pool, "aw-same-p1", Some(ORCID), "Ada Invented").await;
+    let d0 = doc(&pool, a, ga, "aw-same-d0", None, "A. Invented").await;
+    let d1 = doc(&pool, a, ga, "aw-same-d1", Some(ORCID), "A Invented").await;
+    let d2 = doc(&pool, a, ga, "aw-same-d2", Some(OTHER_ORCID), "Bo Invented").await;
+    let all = [without, with, d0.node, d1.node, d2.node];
+    let before = (edges_at(&pool, &all).await, merge_rows(&pool).await);
+    for (canonical, duplicate, why) in [
+        (without, d0.node, "AGM02: the reason same_orcid needs"),
+        (with, d0.node, "AGM02: the reason same_orcid needs"),
+        (without, d1.node, "AGM02: the reason same_orcid needs"),
+        (with, d2.node, "(conflicting_orcid)"),
+    ] {
+        let e = with_reason(&pool, "merge", (canonical, duplicate), Some("same_orcid"))
+            .await
+            .expect_err(why);
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    assert_eq!(
+        (edges_at(&pool, &all).await, merge_rows(&pool).await),
+        before
+    );
+    with_reason(&pool, "merge", (with, d1.node), Some("same_orcid"))
+        .await
+        .expect("both carry it");
+    let orcid: Option<String> = sqlx::query_scalar("SELECT orcid FROM agent_merges")
+        .fetch_one(&pool)
+        .await
+        .expect("one merge");
+    assert_eq!(orcid.as_deref(), Some(ORCID));
+    with_reason(&pool, "merge", (with, d0.node), Some("author_confirmed"))
+        .await
+        .expect("a person's word needs no ORCID");
 }

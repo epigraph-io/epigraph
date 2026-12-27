@@ -35,7 +35,7 @@ BEGIN
         ('public.epigraph_merge_author_node(uuid, uuid, text, text, text, uuid, text, jsonb)',
          '86e233412c8b93b482580dfec81421ad', 'db659e3678f563c3bf82e1daa7d22a87'),
         ('public.epigraph_merge_authors(uuid, uuid, text)',
-         'dab7eea1069c0bd9e3e2baac9feede22', '5e6ef77ae085d2c8ee3efea748232d76'),
+         '0c5f2b04c38e4284c54f425cb2ead5fd', '5e6ef77ae085d2c8ee3efea748232d76'),
         ('public.epigraph_revert_agent_merge(uuid, text)',
          '3a7777b2e088c6103175ea1bc30dc0cf', '46c9226fe420804755645d53a9536e2c'))
         AS t(sig, md5, md5_before)

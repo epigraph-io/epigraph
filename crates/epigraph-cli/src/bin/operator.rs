@@ -2601,6 +2601,7 @@ enum Command {
         duplicate: Uuid,
         /// How it is known that the two are one author: same_orcid,
         /// author_confirmed, publication_record or mistaken_undo (audit rows).
+        /// same_orcid needs the same recorded ORCID on both records.
         #[arg(long)]
         reason: String,
         /// Commit. Without it, the merge is rolled back.
