@@ -149,10 +149,14 @@ pub struct RunReport {
     pub claims_with_verdict: HashSet<Uuid>,
     /// Whether the control question was answered, when the run last asked it.
     pub control_answered: Option<bool>,
-    /// Pairs left when the run reached [`RunInputs::max_model_calls`]; empty
-    /// when it did not. They are in none of the other outcome counters, and
-    /// their seeds stay due.
+    /// Pairs left when the run reached [`RunInputs::max_model_calls`], when the
+    /// control question was not answered, or when the run was `rate_limited`,
+    /// those of the batch that was refused included. They are in none of the
+    /// other outcome counters, and their seeds stay due.
     pub unasked_pairs: Vec<(Uuid, Uuid)>,
+    /// Whether the run stopped asking because of a rate limit it could not wait
+    /// out ([`VerifierClient::rate_limited`]). No failure is counted for it.
+    pub rate_limited: bool,
     /// Model calls the verifier made.
     pub model_calls: usize,
     /// Whether `model_calls` reached [`RunInputs::max_model_calls`]. A run can
@@ -210,7 +214,8 @@ impl RunReport {
 ///
 /// It is not an error when the run also used stored verdicts and the control
 /// question was answered: then the model works, and only the pairs left over have
-/// no verdict.
+/// no verdict. Nor is it one when nothing but a rate limit kept the model from
+/// answering ([`RunReport::rate_limited`]).
 ///
 /// A pair the model always declines fails one run, not every run. If the control
 /// question was answered, the pair is noted ([`RunReport::given_up_pairs`]), and
@@ -488,10 +493,14 @@ pub async fn run_pipeline(
             for claim in [a, b] {
                 if standing.is_in_doubt(claim)
                     && control_answered != Some(false)
+                    && !inputs.verifier.rate_limited()
                     && inputs.max_model_calls.saturating_sub(model_calls) > 1
                 {
                     let check = inputs.verifier.ask_about_claim(claim).await?;
                     model_calls += check.model_calls;
+                    if inputs.verifier.rate_limited() {
+                        continue;
+                    }
                     call_failed |= check.call_failed;
                     no_verdict_in_reply |= check.declined;
                     standing.checked(claim, check);
@@ -510,7 +519,10 @@ pub async fn run_pipeline(
         if batch.is_empty() {
             continue;
         }
-        if model_calls >= inputs.max_model_calls || control_answered == Some(false) {
+        if model_calls >= inputs.max_model_calls
+            || control_answered == Some(false)
+            || inputs.verifier.rate_limited()
+        {
             unasked_pairs.extend(batch.iter().map(|&i| mid_pairs[i]));
             continue;
         }
@@ -562,18 +574,18 @@ pub async fn run_pipeline(
         }
         settled_one |= verdict_in_reply;
         let mut works = verdict_in_reply;
-        if call_without_reply {
+        call_failed |= call_without_reply;
+        if inputs.verifier.rate_limited() {
+            unasked_pairs.extend(again.iter().map(|&i| mid_pairs[i]));
+        } else if call_without_reply {
             // Either the model does not work, or one pair makes the call fail. A
             // model that works is asked about the parts, down to that pair.
-            call_failed = true;
             failures_in_a_row += 1;
             let ask = answered == 0 && control_answered.is_none()
                 || failures_in_a_row >= FAILURES_BEFORE_CONTROL;
             if ask {
-                let control = inputs.verifier.ask_control().await?;
-                model_calls += control.model_calls;
-                control_answered = Some(control.answered);
-                works = control.answered;
+                works =
+                    ask_control(&*inputs.verifier, &mut model_calls, &mut control_answered).await?;
                 failures_in_a_row = 0;
             }
             if asked_alone || control_answered == Some(false) {
@@ -611,10 +623,8 @@ pub async fn run_pipeline(
             // its first reply without one, so that a run on a model that does not
             // work ends there.
             if !works && answered == 0 && control_answered.is_none() && no_verdict_in_reply {
-                let control = inputs.verifier.ask_control().await?;
-                model_calls += control.model_calls;
-                control_answered = Some(control.answered);
-                works = control.answered;
+                works =
+                    ask_control(&*inputs.verifier, &mut model_calls, &mut control_answered).await?;
             }
         }
         if works {
@@ -631,12 +641,9 @@ pub async fn run_pipeline(
         }
     }
     let to_prove = !unproven.is_empty() || failed[proven..].iter().any(|&i| digests[i].is_some());
-    if to_prove && control_answered != Some(false) {
-        let control = inputs.verifier.ask_control().await?;
-        model_calls += control.model_calls;
-        control_answered = Some(control.answered);
+    if to_prove && control_answered != Some(false) && !inputs.verifier.rate_limited() {
         // On a model that does not work, a failure says nothing about its pair.
-        if control.answered {
+        if ask_control(&*inputs.verifier, &mut model_calls, &mut control_answered).await? {
             parked_pairs.extend(
                 dispatch
                     .count_failures(&candidates, run_id, &failed[proven..])
@@ -653,8 +660,9 @@ pub async fn run_pipeline(
     let mut unanswered_pairs = failed_pairs.clone();
     unanswered_pairs.extend(&given_up_pairs);
     unanswered_pairs.extend(unproven.iter().map(|&i| mid_pairs[i]));
+    let rate_limited = inputs.verifier.rate_limited();
     let no_usable_verdict = answered == 0
-        && (call_failed || no_verdict_in_reply)
+        && (call_failed || (no_verdict_in_reply && !rate_limited))
         && (verdicts_reused == 0 || control_answered != Some(true));
 
     let promoted = tally.promoted;
@@ -697,6 +705,7 @@ pub async fn run_pipeline(
         claims_with_verdict: standing.with_verdict,
         control_answered,
         unasked_pairs,
+        rate_limited,
         model_calls,
         model_call_cap_reached: model_calls >= inputs.max_model_calls,
         stance_probe_enabled,
@@ -713,6 +722,21 @@ pub async fn run_pipeline(
         .into());
     }
     Ok(report)
+}
+
+/// Ask the control question and note the answer. A question that was rate limited
+/// has none, and says nothing about whether the model works.
+async fn ask_control(
+    verifier: &dyn VerifierClient,
+    model_calls: &mut usize,
+    control_answered: &mut Option<bool>,
+) -> anyhow::Result<bool> {
+    let control = verifier.ask_control().await?;
+    *model_calls += control.model_calls;
+    if control.answered || !verifier.rate_limited() {
+        *control_answered = Some(control.answered);
+    }
+    Ok(control.answered)
 }
 
 fn push_next(queue: &mut VecDeque<Vec<usize>>, batch: Vec<usize>) {
