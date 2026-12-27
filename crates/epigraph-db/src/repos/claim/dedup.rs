@@ -1491,7 +1491,8 @@ async fn mark_duplicate_act(
     }
     if dup_waits {
         // State: a claim waiting for review leaves the queue by a decision on
-        // it. A rejected claim may be marked: the mark changes no live claim.
+        // it. A rejected claim may be marked: nothing on it moves onto the
+        // canonical (`repair_marked_duplicate`).
         return Err(DbError::waiting_candidate("claim", dup_uuid));
     }
     // Null both embedding columns in the same statement as is_current=false
@@ -1594,11 +1595,50 @@ async fn declare_dedup_identity(conn: &mut sqlx::PgConnection, on: bool) -> Resu
 /// See [`ClaimRepository::mark_duplicate_with_repair`]: without the two
 /// derived-record repairs below, the collision guards ORPHAN BBAs and the
 /// retarget STRANDS them.
+///
+/// # A rejected duplicate hands nothing over
+/// Its links, evidence and frames were never accepted (migration 417), so they
+/// stay on it: the canonical believes what it did before the mark. The state
+/// is final, so the deferred replay decides the same.
 async fn repair_marked_duplicate(
     conn: &mut sqlx::PgConnection,
     dup_uuid: Uuid,
     canon_uuid: Uuid,
 ) -> Result<DedupRepair, DbError> {
+    // The act's identity edge, which keys this repair's revert record (a
+    // mark made before identity edges existed has none).
+    let identity_edge: Option<Uuid> = sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+         SELECT id FROM edges
+          WHERE source_id = $1 AND source_type = 'claim'
+            AND target_id = $2 AND target_type = 'claim'
+            AND relationship = $3 AND valid_to IS NULL AND properties ? $4
+          ORDER BY created_at DESC, id DESC LIMIT 1"#,
+    )
+    .bind(dup_uuid)
+    .bind(canon_uuid)
+    .bind(DUPLICATE_IDENTITY_RELATIONSHIP)
+    .bind(DUPLICATE_IDENTITY_PROPERTY)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let rejected: bool = sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+         SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND candidate_state = 'rejected')"#,
+    )
+    .bind(dup_uuid)
+    .fetch_one(&mut *conn)
+    .await?;
+    if rejected {
+        return Ok(DedupRepair {
+            revert: DedupRevert {
+                identity_edge,
+                ..DedupRevert::default()
+            },
+            ..DedupRepair::default()
+        });
+    }
+
     // Migrate edges off the now-non-current duplicate onto the canonical
     // claim, mirroring supersede()'s edge migration — otherwise edges to/from
     // third claims dangle at a claim that no longer surfaces. Unlike supersede
@@ -1684,23 +1724,6 @@ async fn repair_marked_duplicate(
         .map(|s| (*s).to_string())
         .chain(step_record_types)
         .collect();
-
-    // The act's identity edge, which keys this repair's revert record (a
-    // mark made before identity edges existed has none).
-    let identity_edge: Option<Uuid> = sqlx::query_scalar(
-        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
-         SELECT id FROM edges
-          WHERE source_id = $1 AND source_type = 'claim'
-            AND target_id = $2 AND target_type = 'claim'
-            AND relationship = $3 AND valid_to IS NULL AND properties ? $4
-          ORDER BY created_at DESC, id DESC LIMIT 1"#,
-    )
-    .bind(dup_uuid)
-    .bind(canon_uuid)
-    .bind(DUPLICATE_IDENTITY_RELATIONSHIP)
-    .bind(DUPLICATE_IDENTITY_PROPERTY)
-    .fetch_optional(&mut *conn)
-    .await?;
 
     // Drop incoming dup-edges whose migrated triple already exists on canonical.
     // Alias the outer table as `e` so the correlated subquery references
