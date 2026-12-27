@@ -1078,7 +1078,7 @@ impl MatchCandidateRepo {
         q.fetch_optional(&mut *conn).await
     }
 
-    /// `CORROBORATES` edges incident on `claim_id` — the already-promoted half
+    /// In-force `CORROBORATES` edges incident on `claim_id` — the already-promoted half
     /// of a cross-source match read.
     ///
     /// # Tenancy (PR-09)
@@ -1123,6 +1123,7 @@ impl MatchCandidateRepo {
                ON far.id = CASE WHEN e.source_id = $1 THEN e.target_id ELSE e.source_id END
              WHERE e.relationship IN ('CORROBORATES', 'corroborates')
                AND (e.source_id = $1 OR e.target_id = $1)
+               AND (e.valid_to IS NULL OR e.valid_to > now())
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:far} */",
             2,
         );

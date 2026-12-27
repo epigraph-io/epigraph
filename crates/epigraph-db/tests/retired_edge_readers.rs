@@ -1,0 +1,461 @@
+//! Readers of claim-to-claim edges that report an edge as live must skip one
+//! retired through `valid_to` (`epigraph_db::repos::edge::EDGE_IN_FORCE`).
+//!
+//! Each test seeds a live edge, an edge whose `valid_to` has passed, and an
+//! edge whose `valid_to` is still ahead. The live and the scheduled edge must
+//! be read and the retired one must not, so neither "no check", "drops every
+//! edge" nor a bare `valid_to IS NULL` passes.
+
+mod viewer_fixture;
+
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{
+    AlternativeSetRepository, ClaimRepository, EdgeRepository, GraphViewRepository,
+    MatchCandidateRepo,
+};
+use sqlx::PgPool;
+use std::collections::BTreeSet;
+use uuid::Uuid;
+use viewer_fixture::{public_viewer, seed_agent_with_group, seed_public_claim};
+
+const LIVE: Option<&str> = None;
+const RETIRED: Option<&str> = Some("-1 second");
+const SCHEDULED: Option<&str> = Some("1 hour");
+
+async fn agent(pool: &PgPool) -> Uuid {
+    seed_agent_with_group(pool, "retired-edge").await.0
+}
+
+/// `source --relationship--> target`, with `valid_to = now() + offset`.
+async fn edge(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+    relationship: &str,
+    offset: Option<&str>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, 'claim', $3, 'claim', $4)",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(target)
+    .bind(relationship)
+    .execute(pool)
+    .await
+    .expect("seed edge");
+    set_valid_to(pool, id, offset).await;
+    id
+}
+
+async fn set_valid_to(pool: &PgPool, edge: Uuid, offset: Option<&str>) {
+    let done = sqlx::query("UPDATE edges SET valid_to = now() + $2::interval WHERE id = $1")
+        .bind(edge)
+        .bind(offset)
+        .execute(pool)
+        .await
+        .expect("set valid_to");
+    assert_eq!(done.rows_affected(), 1, "fixture: the edge exists");
+}
+
+/// A centre claim, and one neighbour per edge state, joined to it by
+/// `relationship`; `outgoing` says which end the centre is.
+struct Star {
+    centre: Uuid,
+    live: Uuid,
+    retired: Uuid,
+    scheduled: Uuid,
+}
+
+impl Star {
+    async fn seed(pool: &PgPool, relationship: &str, outgoing: bool) -> Self {
+        let agent = agent(pool).await;
+        let centre = seed_public_claim(pool, agent, "centre").await;
+        let mut far = Vec::new();
+        for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+            let claim = seed_public_claim(pool, agent, name).await;
+            let (s, t) = if outgoing {
+                (centre, claim)
+            } else {
+                (claim, centre)
+            };
+            edge(pool, s, t, relationship, offset).await;
+            far.push(claim);
+        }
+        Self {
+            centre,
+            live: far[0],
+            retired: far[1],
+            scheduled: far[2],
+        }
+    }
+
+    fn in_force(&self) -> BTreeSet<Uuid> {
+        BTreeSet::from([self.live, self.scheduled])
+    }
+
+    fn all(&self) -> [Uuid; 4] {
+        [self.centre, self.live, self.retired, self.scheduled]
+    }
+}
+
+/// `in_epistemic_degree_batch` feeds the graph-expansion rerank: a retired
+/// edge must not raise its target's rank.
+#[sqlx::test(migrations = "../../migrations")]
+async fn epistemic_degree_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", false).await;
+    let viewer = public_viewer(&pool).await;
+    let degrees = ClaimRepository::in_epistemic_degree_batch(&pool, &viewer, &[star.centre])
+        .await
+        .expect("in_epistemic_degree_batch");
+    assert_eq!(degrees.get(&star.centre), Some(&2));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn semantic_neighbors_skip_a_retired_edge(pool: PgPool) {
+    let probe = format!("[{}]", vec!["0.2"; 1536].join(","));
+    let viewer = public_viewer(&pool).await;
+    for outgoing in [true, false] {
+        let star = Star::seed(&pool, "supports", outgoing).await;
+        for id in star.all() {
+            viewer_fixture::set_claim_embedding(&pool, id, &probe).await;
+        }
+        let rows = ClaimRepository::semantic_graph_neighbors(
+            &pool,
+            &viewer,
+            "embedding",
+            &probe,
+            &[star.centre],
+        )
+        .await
+        .expect("semantic_graph_neighbors");
+        let got: BTreeSet<Uuid> = rows.iter().map(|r| r.neighbor_id).collect();
+        assert_eq!(got, star.in_force(), "outgoing={outgoing}");
+    }
+}
+
+/// The walk behind `POST /api/v1/graph/compose` does not cross a retired edge,
+/// so a claim reachable only through one is outside the neighbourhood.
+#[sqlx::test(migrations = "../../migrations")]
+async fn neighborhood_walk_does_not_cross_a_retired_edge(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for outgoing in [true, false] {
+        let star = Star::seed(&pool, "contradicts", outgoing).await;
+        let ids = GraphViewRepository::claim_neighborhood_ids(&pool, &viewer, star.centre, 2)
+            .await
+            .expect("claim_neighborhood_ids");
+        let mut want = star.in_force();
+        want.insert(star.centre);
+        assert_eq!(
+            ids.into_iter().collect::<BTreeSet<_>>(),
+            want,
+            "outgoing={outgoing}"
+        );
+    }
+}
+
+/// Both statements of `claim_edges_for_reasoning`: the id-scoped one and the
+/// unscoped one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn reasoning_edges_skip_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", false).await;
+    let viewer = public_viewer(&pool).await;
+    let ids = star.all();
+    for among in [Some(&ids[..]), None] {
+        let rows = EdgeRepository::claim_edges_for_reasoning(&pool, &viewer, among, None)
+            .await
+            .expect("claim_edges_for_reasoning");
+        let got: BTreeSet<Uuid> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(got, star.in_force(), "scoped={}", among.is_some());
+    }
+}
+
+/// Retiring a cross-source match closes its edge; the match must then leave
+/// the list `find_cross_source_matches` serves.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cross_source_matches_skip_a_retired_edge(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for (relationship, outgoing) in [("CORROBORATES", true), ("corroborates", false)] {
+        let star = Star::seed(&pool, relationship, outgoing).await;
+        let mut conn = pool.acquire().await.expect("acquire");
+        let rows =
+            MatchCandidateRepo::corroborates_edges_for_claim_conn(&mut conn, &viewer, star.centre)
+                .await
+                .expect("corroborates_edges_for_claim_conn");
+        let got: BTreeSet<Uuid> = rows
+            .iter()
+            .map(|(_, s, t, _)| if outgoing { *t } else { *s })
+            .collect();
+        assert_eq!(got, star.in_force(), "{relationship}");
+    }
+}
+
+/// A run whose centre sits in one group and whose three neighbours sit in
+/// another, in both the cluster and the neighbourhood membership tables.
+struct Views {
+    run: Uuid,
+    near: Uuid,
+    far: Uuid,
+}
+
+async fn two_groups(pool: &PgPool, star: &Star) -> Views {
+    let (run, theme) = (Uuid::new_v4(), Uuid::new_v4());
+    let (near, far) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO claim_themes (id, label) VALUES ($1, 'retired-edge')")
+        .bind(theme)
+        .execute(pool)
+        .await
+        .expect("seed theme");
+    sqlx::query("INSERT INTO graph_cluster_runs (run_id, cluster_count) VALUES ($1, 2)")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("seed run");
+    for group in [near, far] {
+        sqlx::query("INSERT INTO graph_clusters (id, run_id, label, size) VALUES ($1, $2, 'c', 1)")
+            .bind(group)
+            .bind(run)
+            .execute(pool)
+            .await
+            .expect("seed cluster");
+        sqlx::query(
+            "INSERT INTO graph_neighborhoods (id, run_id, theme_id, label, size) \
+             VALUES ($1, $2, $3, 'n', 1)",
+        )
+        .bind(group)
+        .bind(run)
+        .bind(theme)
+        .execute(pool)
+        .await
+        .expect("seed neighborhood");
+    }
+    for claim in star.all() {
+        let group = if claim == star.centre { near } else { far };
+        join(pool, run, claim, group).await;
+    }
+    Views { run, near, far }
+}
+
+async fn join(pool: &PgPool, run: Uuid, claim: Uuid, group: Uuid) {
+    for sql in [
+        "INSERT INTO claim_cluster_membership (run_id, claim_id, cluster_id) VALUES ($1, $2, $3)",
+        "INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id) \
+         VALUES ($1, $2, $3)",
+    ] {
+        sqlx::query(sql)
+            .bind(run)
+            .bind(claim)
+            .bind(group)
+            .execute(pool)
+            .await
+            .expect("seed membership");
+    }
+}
+
+/// Put every member of `views` into its `near` neighbourhood.
+async fn one_neighborhood(pool: &PgPool, views: &Views) {
+    sqlx::query("UPDATE claim_neighborhood_membership SET neighborhood_id = $1 WHERE run_id = $2")
+        .bind(views.near)
+        .bind(views.run)
+        .execute(pool)
+        .await
+        .expect("move every claim into one neighbourhood");
+}
+
+/// The clustering job counts only edges in force, and the overview promises
+/// the weights the job stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cluster_overview_weight_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    let viewer = public_viewer(&pool).await;
+    let edges = GraphViewRepository::cluster_overview_edges(
+        &pool,
+        &viewer,
+        views.run,
+        &["supports"],
+        None,
+        None,
+    )
+    .await
+    .expect("cluster_overview_edges");
+    let weights: Vec<i32> = edges.iter().map(|e| e.weight).collect();
+    assert_eq!(weights, vec![2]);
+}
+
+/// The weight equals the sum over the two edges in force: the same reader over
+/// the same graph with the retired edge removed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn theme_neighborhood_weight_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    let viewer = public_viewer(&pool).await;
+    let strength: f64 =
+        sqlx::query_scalar("SELECT forward_strength::float8 FROM edge_to_factor_type('supports')")
+            .fetch_one(&pool)
+            .await
+            .expect("forward strength");
+    assert!(strength > 0.0, "fixture: supports has a weight");
+    let edges = GraphViewRepository::theme_neighborhood_edges(
+        &pool,
+        &viewer,
+        views.run,
+        &[views.near, views.far],
+    )
+    .await
+    .expect("theme_neighborhood_edges");
+    assert_eq!(edges.len(), 1);
+    assert!(
+        (edges[0].weight - 2.0 * strength).abs() < 1e-9,
+        "two edges in force weigh {}, got {}",
+        2.0 * strength,
+        edges[0].weight
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cluster_node_edges_skip_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let viewer = public_viewer(&pool).await;
+    let rows = GraphViewRepository::cluster_node_edges(&pool, &viewer, &star.all(), None)
+        .await
+        .expect("cluster_node_edges");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
+    assert_eq!(got, star.in_force());
+}
+
+/// Cluster nodes are ranked by degree under a budget: the centre's one edge in
+/// force beats a claim whose two edges are both retired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cluster_node_rank_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    // `far` holds the three neighbours. Give the retired one a second retired
+    // edge: 2 edges ever, 0 in force, against 1 in force for the others.
+    edge(&pool, star.retired, star.centre, "supports", RETIRED).await;
+    // Belief breaks a degree tie, so an equal degree would seat it too.
+    sqlx::query("UPDATE claims SET pignistic_prob = 0.9 WHERE id = $1")
+        .bind(star.retired)
+        .execute(&pool)
+        .await
+        .expect("prefer the retired claim on a tie");
+    let viewer = public_viewer(&pool).await;
+    let relationships = ["supports".to_string()];
+    let nodes = GraphViewRepository::expand_cluster_nodes(
+        &pool,
+        &viewer,
+        views.far,
+        views.run,
+        &relationships,
+        2,
+    )
+    .await
+    .expect("expand_cluster_nodes");
+    let got: BTreeSet<Uuid> = nodes.iter().map(|n| n.id).collect();
+    assert_eq!(
+        got,
+        star.in_force(),
+        "the budget of 2 goes to the linked claims"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn atomic_expansion_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    one_neighborhood(&pool, &views).await;
+    let viewer = public_viewer(&pool).await;
+    let rows = GraphViewRepository::neighborhood_atomic_edges(&pool, &viewer, views.near)
+        .await
+        .expect("neighborhood_atomic_edges");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
+    assert_eq!(got, star.in_force());
+}
+
+/// Compound mode, over members with no decomposition: each stands for itself.
+#[sqlx::test(migrations = "../../migrations")]
+async fn direct_compound_edge_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    one_neighborhood(&pool, &views).await;
+    let viewer = public_viewer(&pool).await;
+    let rows = GraphViewRepository::neighborhood_direct_edges(&pool, &viewer, views.near)
+        .await
+        .expect("neighborhood_direct_edges");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
+    assert_eq!(got, star.in_force());
+}
+
+/// Compound mode, over atoms that have parents: the edge between the two
+/// parents aggregates the atom edges in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn induced_compound_edge_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    one_neighborhood(&pool, &views).await;
+    let agent = agent(&pool).await;
+    let parent = seed_public_claim(&pool, agent, "parent of the centre").await;
+    let other = seed_public_claim(&pool, agent, "parent of the neighbours").await;
+    for claim in star.all() {
+        let compound = if claim == star.centre { parent } else { other };
+        edge(&pool, compound, claim, "decomposes_to", LIVE).await;
+    }
+    let viewer = public_viewer(&pool).await;
+    let rows = GraphViewRepository::neighborhood_induced_edges(&pool, &viewer, views.near)
+        .await
+        .expect("neighborhood_induced_edges");
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| (r.source, r.target, r.atom_edge_count))
+        .collect();
+    assert_eq!(got, vec![(parent, other, 2)]);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn compound_neighbors_skip_a_retired_edge(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for outgoing in [true, false] {
+        let star = Star::seed(&pool, "supports", outgoing).await;
+        let rows = GraphViewRepository::compound_neighbors(&pool, &viewer, star.centre, 10)
+            .await
+            .expect("compound_neighbors");
+        let got: BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(got, star.in_force(), "outgoing={outgoing}");
+    }
+}
+
+/// A pair is suggested only while BOTH supports and the contradiction between
+/// them are in force. Each of the three edges is retired on its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn alternative_pair_needs_all_three_edges_in_force(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let target = seed_public_claim(&pool, agent, "target").await;
+    let one = seed_public_claim(&pool, agent, "one").await;
+    let two = seed_public_claim(&pool, agent, "two").await;
+    let edges = [
+        edge(&pool, one, target, "supports", LIVE).await,
+        edge(&pool, two, target, "supports", LIVE).await,
+        edge(&pool, one, two, "contradicts", LIVE).await,
+    ];
+    for (which, id) in edges.into_iter().enumerate() {
+        for (offset, want) in [(LIVE, 1), (SCHEDULED, 1), (RETIRED, 0)] {
+            set_valid_to(&pool, id, offset).await;
+            assert_eq!(
+                suggested(&pool, &viewer, target).await,
+                want,
+                "edge {which} with valid_to {offset:?}"
+            );
+        }
+        set_valid_to(&pool, id, LIVE).await;
+    }
+}
+
+async fn suggested(pool: &PgPool, viewer: &Viewer, target: Uuid) -> usize {
+    AlternativeSetRepository::scan_candidates(pool, viewer, Some(target), 0.0, false, false)
+        .await
+        .expect("scan_candidates")
+        .len()
+}

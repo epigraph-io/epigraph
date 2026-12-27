@@ -62,8 +62,9 @@ pub struct AlternativeSetRepository;
 
 impl AlternativeSetRepository {
     /// Find pairs `(A, B)` such that
-    /// - both `A` and `B` have a `supports` edge to a common target `T`,
-    /// - there exists a `contradicts` edge between `A` and `B` in either
+    /// - both `A` and `B` have an in-force `supports` edge to a common target
+    ///   `T`,
+    /// - there exists an in-force `contradicts` edge between `A` and `B` in either
     ///   direction,
     /// - no explicit `alternative_of` edge between `A` and `B` already exists,
     ///   and
@@ -141,6 +142,9 @@ impl AlternativeSetRepository {
               AND contr.candidate_state = 'committed'
               AND ca.candidate_state = 'committed' AND cb.candidate_state = 'committed'
               AND ct.candidate_state = 'committed'
+              AND (s1.valid_to IS NULL OR s1.valid_to > now())
+              AND (s2.valid_to IS NULL OR s2.valid_to > now())
+              AND (contr.valid_to IS NULL OR contr.valid_to > now())
               /* {VISIBILITY:ca} */ /* {VISIBILITY:cb} */ /* {VISIBILITY:ct} */
               /* {EDGE_VISIBILITY:s1} */ /* {EDGE_VISIBILITY:s2} */ /* {EDGE_VISIBILITY:contr} */
         )
