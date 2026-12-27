@@ -564,12 +564,14 @@ async fn search_agents_doc() {}
 ///
 /// The author and owner-group checks of `POST /api/v1/submit/packet` for a
 /// packet that names no visibility, without a packet and without writing:
-/// `{agent_id, verdict, caller_bound, stored}`. `verdict` is `admitted`, or the
+/// `{agent_id, verdict, caller_bound, stored, commit_claims}`. `verdict` is `admitted`, or the
 /// refusal: `no_such_agent`, `unbound`, `retired`, `other_human`,
 /// `author_revoked`, `not_writable` or `no_role_holder`. A public key no agent
 /// holds has a null `agent_id` and is answered as the new agent it would be.
 /// `stored` says whether the caller has already stored a packet under
-/// `idempotency_key`; a repeat of it is answered from its record. The packet's
+/// `idempotency_key`; a repeat of it is answered from its record.
+/// `commit_claims` maps each commit of `commit_hashes` that already has a git
+/// ingester's claim, in a group the caller writes, to that claim. The packet's
 /// own checks (its signature where one is required, its content) are not part
 /// of the answer. Scope `claims:write`.
 #[utoipa::path(
@@ -580,6 +582,7 @@ async fn search_agents_doc() {}
         ("agent_id" = Option<uuid::Uuid>, Query, description = "The author's agent id; give this or public_key"),
         ("public_key" = Option<String>, Query, description = "The author's Ed25519 public key (64 hex characters), registered or not"),
         ("idempotency_key" = Option<String>, Query, description = "A packet's claim.idempotency_key, answered by `stored`"),
+        ("commit_hashes" = Option<String>, Query, description = "Up to 100 full commit hashes, separated by commas, answered by `commit_claims`"),
     ),
     responses(
         (status = 200, description = "The verdict"),

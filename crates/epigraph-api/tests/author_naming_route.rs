@@ -141,7 +141,7 @@ async fn an_armed_server_answers_as_the_submit_would(pool: PgPool) {
     ] {
         assert_eq!(
             verdict(&state, human, &format!("agent_id={author}")).await,
-            json!({"agent_id": author, "verdict": expected, "caller_bound": true, "stored": false})
+            json!({"agent_id": author, "verdict": expected, "caller_bound": true, "stored": false, "commit_claims": {}})
         );
     }
 
@@ -153,7 +153,7 @@ async fn an_armed_server_answers_as_the_submit_would(pool: PgPool) {
         .unwrap();
     assert_eq!(
         verdict(&state, human, &format!("public_key={}", hex::encode(key))).await,
-        json!({"agent_id": ours, "verdict": "admitted", "caller_bound": true, "stored": false})
+        json!({"agent_id": ours, "verdict": "admitted", "caller_bound": true, "stored": false, "commit_claims": {}})
     );
     let agents = || async {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agents")
@@ -164,7 +164,7 @@ async fn an_armed_server_answers_as_the_submit_would(pool: PgPool) {
     let before = agents().await;
     assert_eq!(
         verdict(&state, human, &format!("public_key={}", "c7".repeat(32))).await,
-        json!({"agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false})
+        json!({"agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false, "commit_claims": {}})
     );
     assert_eq!(agents().await, before, "the check registers nobody");
 
@@ -172,7 +172,7 @@ async fn an_armed_server_answers_as_the_submit_would(pool: PgPool) {
     for author in [ours, loose] {
         assert_eq!(
             verdict(&state, loose, &format!("agent_id={author}")).await,
-            json!({"agent_id": author, "verdict": "unbound", "caller_bound": false, "stored": false})
+            json!({"agent_id": author, "verdict": "unbound", "caller_bound": false, "stored": false, "commit_claims": {}})
         );
     }
 }
@@ -304,7 +304,7 @@ async fn an_unarmed_server_does_not_admit_an_unregistered_author(pool: PgPool) {
     let state = app_role_state(&pool).await;
     assert_eq!(
         verdict(&state, caller, &format!("public_key={}", "c7".repeat(32))).await,
-        json!({"agent_id": null, "verdict": "not_writable", "caller_bound": false, "stored": false})
+        json!({"agent_id": null, "verdict": "not_writable", "caller_bound": false, "stored": false, "commit_claims": {}})
     );
 }
 
@@ -345,6 +345,70 @@ async fn the_check_says_whether_the_caller_stored_the_packet(pool: PgPool) {
             stored,
             "{who} {key}"
         );
+    }
+}
+
+/// `commit_claims` finds the ingester's claim of a commit whoever wrote it, and
+/// only in a group the caller writes: neither a public claim nor one of a group
+/// the caller only reads stands for a commit, and another kind of claim that
+/// names the hash does not either. The oldest of two answers.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_check_says_which_commits_already_have_a_claim(pool: PgPool) {
+    let (human, _) = viewer_fixture::seed_human_operator(&pool, "human").await;
+    let team = viewer_fixture::verb_team_group(&pool, "history", human).await;
+    let (caller, _) = viewer_fixture::seed_human_operator(&pool, "caller").await;
+    viewer_fixture::verb_team_group_add(&pool, team, caller, "writer").await;
+    let (reader, _) = viewer_fixture::seed_human_operator(&pool, "reader").await;
+    viewer_fixture::verb_team_group_add(&pool, team, reader, "reader").await;
+    let state = app_role_state(&pool).await;
+
+    let hash = |digit: &str| digit.repeat(40);
+    let stamp = |claim: Uuid, source: &'static str, hash: String, age: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE claims SET properties = jsonb_build_object('source', $2::text, \
+                        'commit_hash', $3::text), created_at = now() - make_interval(days => $4) \
+                  WHERE id = $1",
+            )
+            .bind(claim)
+            .bind(source)
+            .bind(hash)
+            .bind(age)
+            .execute(&pool)
+            .await
+            .expect("stamp the claim");
+        }
+    };
+    let ours = viewer_fixture::seed_group_claim(&pool, human, team, "a commit").await;
+    stamp(ours, "git-history", hash("a"), 2).await;
+    let later = viewer_fixture::seed_group_claim(&pool, caller, team, "the same commit").await;
+    stamp(later, "git-history", hash("a"), 1).await;
+    let public = viewer_fixture::seed_public_claim(&pool, human, "planted").await;
+    stamp(public, "git-history", hash("b"), 1).await;
+    let other_kind = viewer_fixture::seed_group_claim(&pool, human, team, "a review").await;
+    stamp(other_kind, "review", hash("c"), 1).await;
+
+    let commits = |who: Uuid, list: String| {
+        let state = &state;
+        async move {
+            let query = format!("agent_id={who}&commit_hashes={list}");
+            verdict(state, who, &query).await["commit_claims"].clone()
+        }
+    };
+    let all = ["a", "b", "c", "d"].map(hash).join(",");
+    assert_eq!(
+        commits(caller, all.clone()).await,
+        json!({ hash("a"): ours })
+    );
+    assert_eq!(commits(caller, hash("A")).await, json!({ hash("a"): ours }));
+    assert_eq!(commits(reader, all).await, json!({}), "a reader");
+
+    let many = vec![hash("a"); 101].join(",");
+    for list in ["", "abc", many.as_str()] {
+        let query = format!("agent_id={caller}&commit_hashes={list}");
+        let (status, body) = ask(&state, Some((caller, WRITE)), &query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{list}: {body}");
     }
 }
 

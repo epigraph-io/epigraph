@@ -106,6 +106,47 @@ impl EmbeddingPage {
 }
 
 impl ClaimRepository {
+    /// The claim the git ingester stored for each of `hashes`, by commit hash:
+    /// the oldest one, whatever its author and whether or not it is current. A
+    /// hash without one is absent.
+    ///
+    /// Only claims that `viewer` may read and that belong to a group it writes
+    /// count, so a claim someone else made up for a commit is not taken for it.
+    ///
+    /// One statement for all the hashes on purpose: `properties ->>` is no index
+    /// condition under row security, so each call reads the claims of the
+    /// viewer's groups.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub async fn git_commit_claims(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        hashes: &[String],
+    ) -> Result<std::collections::BTreeMap<String, uuid::Uuid>, DbError> {
+        if hashes.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let sql = viewer.splice(
+            "SELECT DISTINCT ON (c.properties->>'commit_hash') \
+                    c.properties->>'commit_hash', c.id \
+               FROM claims c \
+              WHERE c.owner_group_id = ANY($2) \
+                AND c.properties->>'source' = 'git-history' \
+                AND c.properties->>'commit_hash' = ANY($1) \
+                /* {VISIBILITY:c} */ \
+              ORDER BY c.properties->>'commit_hash', c.created_at, c.id",
+            3,
+        );
+        let mut q = sqlx::query_as::<_, (String, uuid::Uuid)>(&sql)
+            .bind(hashes)
+            .bind(viewer.writable_groups());
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(conn).await?.into_iter().collect())
+    }
+
     /// Hybrid retrieval over current claims: RRF-fuse a dense
     /// (`claims.embedding`, HNSW) leg and a lexical (`content_tsv`, GIN) leg in
     /// one round-trip. Both legs share the `is_current` / `labels @> tags` /
