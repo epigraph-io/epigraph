@@ -92,7 +92,7 @@ impl Identity {
         }
     }
 
-    fn lock_name(&self, scope: Option<Uuid>) -> String {
+    pub(super) fn lock_name(&self, scope: Option<Uuid>) -> String {
         match self {
             Self::Orcid(o) => {
                 let scope = scope.map_or_else(|| "public".to_string(), |g| g.to_string());

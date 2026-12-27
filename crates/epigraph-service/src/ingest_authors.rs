@@ -132,7 +132,7 @@ use crate::errors::{internal_error, invalid_params, ServiceError};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     AgentDisclosureRepository, AgentLookupRepository, AgentRepository, AuthorNode, AuthorRecord,
-    DbError, PaperAuthorEdge, PaperRepository, SpeaksFor,
+    DbError, IngestAuthorRepository, PaperAuthorEdge, PaperRepository, SpeaksFor,
 };
 use epigraph_ingest::common::schema::AuthorEntry;
 
@@ -721,6 +721,19 @@ pub async fn resolve_document_authors(
     paper_title: &str,
 ) -> Result<Vec<ResolvedAuthor>, ServiceError> {
     let orcids = parse_author_orcids(authors)?;
+    if scope.is_none() {
+        // No person merges a public author away between its look-up here and
+        // the commit of the credit it is given.
+        let identities: Vec<String> = authors
+            .iter()
+            .zip(&orcids)
+            .filter(|(a, _)| !a.is_placeholder())
+            .map(|(a, orcid)| Identity::of(&a.name, orcid.as_deref()).lock_name(None))
+            .collect();
+        IngestAuthorRepository::hold_identities_conn(conn, &identities)
+            .await
+            .map_err(internal_error)?;
+    }
     let explicit = check_explicit_author_ids(conn, authors, writer).await?;
     // The document's authors as earlier ingests left them.
     let edges = if authors.is_empty() {

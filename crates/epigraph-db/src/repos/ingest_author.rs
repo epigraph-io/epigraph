@@ -344,6 +344,33 @@ impl IngestAuthorRepository {
         format!("{scope}:name:{identity}")
     }
 
+    /// Hold off a person's merge of two public author records (migration 517's
+    /// `epigraph_merge_authors`) while this public ingest credits one of
+    /// `identities`, until `conn`'s transaction ends. Shared, so ingests do not
+    /// wait for each other; under a name of its own, so that none has to raise
+    /// it to the lock of [`Self::lock_identities_conn`]. Before the first
+    /// look-up: a merge that was running is then committed and seen.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the statement fails.
+    pub async fn hold_identities_conn(
+        conn: &mut sqlx::PgConnection,
+        identities: &[String],
+    ) -> Result<(), DbError> {
+        let mut sorted = identities.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock_shared( \
+                        hashtextextended('epigraph:author-merge:' || i, 0)) \
+               FROM unnest($1::text[]) i",
+        )
+        .bind(&sorted)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// Serialise ingests that are about to create the node of one of
     /// `identities`, until `conn`'s transaction ends. All at once and in one
     /// order, so two ingests sharing several authors cannot deadlock. Re-read

@@ -1289,6 +1289,88 @@ async fn concurrent_ingests_of_one_author_agree_on_the_node(pool: PgPool) {
     assert_eq!(nodes_named, 1, "one node for the ORCID");
 }
 
+/// A public ingest that starts while a person joins the two public records of
+/// its author waits, and credits the one that stays (migration 517). Mutation:
+/// `hold_identities_conn` not called, or called after the look-up.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_waits_for_a_merge_of_its_author(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "orcid-merge").await;
+    let authors = json!([{"name": "Ada Quill", "orcid": ORCID_A}]);
+    let first = ingest(&pool, &server, who, "10.9999/merge-1", authors.clone()).await;
+    let older = node(&first[0]);
+    // A second public record of that ORCID, as a race of two ingests left it.
+    let newer = agent(&pool, "orcid-merge-2").await;
+    let newer: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind) \
+         SELECT sha256(id::text::bytea), 'A. Quill', 'seed-derived' FROM agents WHERE id = $1 \
+         RETURNING id",
+    )
+    .bind(newer)
+    .fetch_one(&pool)
+    .await
+    .expect("record");
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SELECT set_config('epigraph.ingest_written_edge', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("declare the ingest");
+    sqlx::query(
+        "WITH p AS (INSERT INTO papers (doi, title, visibility, owner_group_id) \
+                    SELECT '10.9999/merge-2', 'T', visibility, owner_group_id FROM papers \
+                     WHERE doi = '10.9999/merge-1' RETURNING id) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         SELECT $1, 'agent', p.id, 'paper', 'authored', $2 FROM p",
+    )
+    .bind(newer)
+    .bind(json!({"ingest_written": {"tool": "test", "by": who, "author_orcid": ORCID_A}}))
+    .execute(&mut *tx)
+    .await
+    .expect("its credit");
+    tx.commit().await.expect("commit");
+
+    let mut person = pool.begin().await.expect("tx");
+    sqlx::query("SELECT public.epigraph_merge_authors($1, $2, 'same_orcid')")
+        .bind(newer)
+        .bind(older)
+        .execute(&mut *person)
+        .await
+        .expect("merge, not committed yet");
+    let doi = "10.9999/merge-3";
+    let run = ingest(&pool, &server, who, doi, authors);
+    let release = async {
+        let mut waited = false;
+        for _ in 0..600 {
+            waited = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+                                 WHERE d.datname = current_database() AND NOT l.granted \
+                                   AND l.locktype = 'advisory')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("locks");
+            let written: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM papers WHERE doi = $1)")
+                    .bind(doi)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("papers");
+            if waited || written {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        person.commit().await.expect("commit");
+        waited
+    };
+    let (report, waited) = tokio::join!(run, release);
+    assert_eq!(node(&report[0]), newer, "{report:?}");
+    assert_eq!(credit(&pool, newer, doi).await.0, 1);
+    assert_eq!(credit(&pool, older, doi).await.0, 0);
+    assert!(waited, "the ingest waited for the merge");
+}
+
 /// Author nodes from before the records, whose key is still called `ed25519`:
 /// the ingest finds the ones it made, for the same document and for the next,
 /// whether or not it signed their edges.

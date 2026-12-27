@@ -1456,7 +1456,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `agents_identity` on the walk's stamped transaction),
     // `AgentDisclosureRepository::disclosure` and `AgentDisclosureRepository::names`
     // (migration 309's rule on the walk's stamped transaction, a definer that applies its
-    // own audience).
+    // own audience); write (locks): `IngestAuthorRepository::hold_identities_conn`, shared
+    // advisory locks on the public identities about to be looked up, it reads nothing.
     (
         "epigraph-service/src/ingest_authors.rs",
         "resolve_document_authors",
@@ -1465,6 +1466,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AgentDisclosureRepository::names",
             "AgentLookupRepository::author_nodes",
             "AgentLookupRepository::exact_name_candidates",
+            "IngestAuthorRepository::hold_identities_conn",
             "SystemAgentRepository::registered_agent_ids",
             "attributions",
             "check_explicit_author_ids",

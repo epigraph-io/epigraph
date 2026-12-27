@@ -509,6 +509,108 @@ async fn a_merge_record_is_a_groups_or_a_public_one(pool: PgPool) {
     }
 }
 
+/// Waits until a session of this database waits for an advisory lock, a row or
+/// a table, or until `done`.
+async fn blocked(pool: &PgPool, done: impl Fn() -> bool) -> bool {
+    for _ in 0..600 {
+        if done() {
+            return false;
+        }
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("activity");
+        if waits {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("neither blocked nor done");
+}
+
+/// A public ingest that has chosen the record a person merges away: the merge
+/// waits for it and moves its credit too, so the next look-up finds the
+/// survivor. By ORCID and by name. An ingest does not wait for another one.
+/// (The ingest itself, against a merge under way: `ingest_author_orcid` of
+/// `epigraph-mcp`.) Mutation: the merge's locks dropped, or either kind.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_waits_for_an_ingest_that_chose_the_merged_record(pool: PgPool) {
+    use epigraph_db::repos::ingest_author::IngestAuthorRepository;
+    let who = fixture::seed_agent_with_group(&pool, "pw-who").await;
+    let anyone = fixture::public_viewer(&pool).await;
+    for (i, by_name) in [false, true].into_iter().enumerate() {
+        let d = public_author(&pool, &format!("pw-d{i}"), Some(ORCID)).await;
+        let s = public_author(&pool, &format!("pw-s{i}"), Some(ORCID)).await;
+        let (identity, marker) = if by_name {
+            credit(&pool, d, who, "pw-named", "public", None).await;
+            (
+                "public:name:ada_invented".to_string(),
+                json!({"tool": "test", "by": who.0, "author_name": "ada_invented"}),
+            )
+        } else {
+            (
+                format!("public:orcid:{ORCID}"),
+                json!({"tool": "test", "by": who.0, "author_orcid": ORCID}),
+            )
+        };
+        let doc = paper(&pool, &format!("10.5555/pw-late-{i}"), "public", who.1).await;
+
+        let mut ingest = pool.begin().await.expect("tx");
+        let mut other = pool.begin().await.expect("tx");
+        for conn in [&mut other, &mut ingest] {
+            IngestAuthorRepository::hold_identities_conn(conn, &[identity.clone()])
+                .await
+                .expect("two ingests hold it together");
+        }
+        other.rollback().await.expect("the other one ends");
+        if !by_name {
+            let found = IngestAuthorRepository::by_orcid_conn(&mut ingest, &anyone, ORCID)
+                .await
+                .expect("look-up");
+            assert_eq!(found, Some(d), "CALIBRATION: the older one is chosen");
+        }
+        let p2 = pool.clone();
+        let person = tokio::spawn(async move { merge(&p2, s, d, "same_orcid").await });
+        let waited = blocked(&pool, || person.is_finished()).await;
+        sqlx::query(
+            "SELECT set_config('epigraph.ingest_written_edge', 'on', true), \
+                    set_config('epigraph.ingest_authorship_edge', 'on', true)",
+        )
+        .execute(&mut *ingest)
+        .await
+        .expect("declare the ingest");
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                properties) VALUES ($1, 'agent', $2, 'paper', 'authored', $3)",
+        )
+        .bind(d)
+        .bind(doc)
+        .bind(json!({ "ingest_written": marker }))
+        .execute(&mut *ingest)
+        .await
+        .expect("the credit");
+        ingest.commit().await.expect("commit");
+        person.await.expect("join").expect("merge");
+        assert_eq!(edges_of(&pool, d).await, [], "nothing on the merged record");
+        assert!(waited, "the merge waited for the ingest");
+        let mut conn = pool.acquire().await.expect("conn");
+        let found = IngestAuthorRepository::by_orcid_conn(&mut conn, &anyone, ORCID)
+            .await
+            .expect("look-up");
+        assert_eq!(found, Some(s));
+        drop(conn);
+        // Out of the next round's way.
+        sqlx::query("DELETE FROM edges WHERE source_id = $1 AND relationship = 'authored'")
+            .bind(s)
+            .execute(&pool)
+            .await
+            .expect("clean");
+    }
+}
+
 // ===========================================================================
 // 2. Paper records
 // ===========================================================================

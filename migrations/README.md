@@ -8245,7 +8245,10 @@ the commit that closes it. No block is open.
   `epigraph_merge_authors` takes a public duplicate when the canonical record is public too and a
   public authorship of each records one ORCID; else `AGM07` (22023), which until now refused every
   public duplicate. An ORCID that only a private document records does not do, since the merge
-  shows everybody that the two are one. Every other refusal is unchanged. The merged row keeps its
+  shows everybody that the two are one.
+  The merge first takes, alone, the advisory lock (`epigraph:author-merge:public:...`) that a public
+  ingest holds shared on every author it looks up, so no credit is written to the merged row
+  meanwhile. Every other refusal is unchanged. The merged row keeps its
   scope, name and key; `agent_merges.from_group_id`, `old_scoped_name_key` and
   `retired_scoped_name_key` become nullable and are NULL together for such a merge
   (`agent_merges_public_check`). `epigraph_revert_agent_merge` undoes it like any other and also
@@ -8267,8 +8270,8 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/public_author_merge_517.rs` and by `epigraph-cli/tests/operator_merge_authors.rs`
   and `operator_merge_papers.rs`. Undo: `docs/runbooks/517-undo.sql`, before 503's (which refuses
   while 517 is in place), 476's and 406's; it refuses while a merge of a public record is not
-  undone. **Deploy order:** after 503, none against the binaries. **Validated on throwaway databases
-  only.**
+  undone. **Deploy order:** after 503, none against the binaries; join no public records while an
+  ingesting binary from before this runs an ingest. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

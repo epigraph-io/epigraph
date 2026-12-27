@@ -301,11 +301,11 @@ the authors, in one transaction. The authors considered are the source groups' n
   (`author.widened`, `paper.widened`) hold.
 * **Two public nodes** can be merged by a person (`merge-authors`, migration 517) when a public
   document records the same ORCID on each; otherwise `AGM07`. An ORCID that only a private document
-  records is not enough, since everybody sees the merge. The merged row stays public as it was, and
-  the ingest finds the surviving node, because the authorships that record the ORCID are there. An
-  ingest that had already chosen the merged node when the merge committed still credits it: undo
-  the merge and make it again. The undo keeps the pair distinct, and the survivor from every other
-  public node of that ORCID.
+  records is not enough, since everybody sees the merge. The merged row
+  stays public as it was, and the ingest finds the surviving node, because the authorships that
+  record the ORCID are there. The merge and a public ingest of that author wait for each other
+  (`IngestAuthorRepository::hold_identities_conn`), so no credit lands on the merged node. The undo
+  keeps the pair distinct, and the survivor from every other public node of that ORCID.
 * `epigraph_revert_agent_merge(merge id, code)`, maintenance only, puts every recorded row back.
   Edges written to the surviving node after the merge stay with it. If the group has ingested the
   same author again since, the newer node keeps the identity and the reverted one returns without

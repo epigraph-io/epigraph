@@ -18,6 +18,13 @@
 -- An edge written to the merged id by hand afterwards stays there until the merge is
 -- undone and made again.
 --
+-- AN INGEST THAT RUNS MEANWHILE has perhaps chosen the record that is merged away. A
+-- public ingest holds a shared advisory lock on each author it looks up, by ORCID or
+-- name (`IngestAuthorRepository::hold_identities_conn`), until its credits are
+-- committed; the merge takes the same locks alone, before any row. So it waits for
+-- the ingest and moves its credit too, or the ingest waits and finds the survivor.
+-- The lock an ingest takes to CREATE a node would not do: it finds one without it.
+--
 -- THE UNDO is the same call, `epigraph_revert_agent_merge`: every recorded edge goes
 -- back and the two are kept distinct, as is every other public record with that ORCID
 -- from the survivor, so no publication joins them again. `agent_merges` holds no
@@ -66,7 +73,8 @@
 -- nothing is changed. Signatures, owners and grants stay.
 -- DEPLOY ORDER: after 503; any against the binaries. An `epigraph-operator` from
 -- before this passes its text on as `merge-papers`' reason, into its own manifest and
--- audit row.
+-- audit row. An ingesting binary from before this takes no shared lock: join no public
+-- records while one runs an ingest.
 -- UNDO: docs/runbooks/517-undo.sql, before 503's.
 SET LOCAL lock_timeout = '3s';
 
@@ -234,6 +242,20 @@ BEGIN
                         array_to_string(public.epigraph_author_merge_reasons('merge'), ', ')
             USING ERRCODE = '22023';
     END IF;
+    -- 517: no public ingest that may credit the duplicate runs from here on (header).
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+                'epigraph:author-merge:public:' || i.k, 0))
+       FROM (SELECT DISTINCT n.kind || ':' || n.value COLLATE "C" AS k
+               FROM public.edges e,
+                    LATERAL (VALUES ('orcid', e.properties -> 'ingest_written' ->> 'author_orcid'),
+                                    ('name', e.properties -> 'ingest_written' ->> 'author_name'))
+                         AS n(kind, value)
+              WHERE e.source_type = 'agent' AND e.source_id = p_duplicate
+                AND e.relationship = 'authored' AND e.target_type = 'paper'
+                AND public.epigraph_author_edge_read(e.visibility, e.owner_group_id,
+                                                     e.co_owner_group_id, ARRAY[]::uuid[])
+                AND n.value IS NOT NULL
+              ORDER BY 1) i;
     PERFORM 1 FROM public.agents a
       WHERE a.id IN (p_canonical, p_duplicate) ORDER BY a.id FOR UPDATE;
     IF p_canonical IS NOT DISTINCT FROM p_duplicate
