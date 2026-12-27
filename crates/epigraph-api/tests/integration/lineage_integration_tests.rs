@@ -1660,7 +1660,9 @@ mod integration {
         viewer_fixture::seed_edge(&pool, claims[2], below).await;
 
         let scoped = viewer_fixture::scoped_pool(&pool).await;
-        let router = create_router(AppState::with_scoped_pool(scoped, ApiConfig::default()));
+        let router = create_router(
+            AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback(),
+        );
         let token = common::mint_token_with_agent(&["claims:read"], agent);
         for (direction, want) in [
             ("ancestors", &claims[0..3]),

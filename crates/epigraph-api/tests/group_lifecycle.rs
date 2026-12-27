@@ -35,10 +35,13 @@ mod viewer_fixture;
 /// on the caller's stamped connection (backlog 323773fe), which
 /// `AppState::with_db` cannot supply and the routes refuse to fall back from.
 async fn app(pool: PgPool) -> axum::Router {
-    create_router(AppState::with_scoped_pool(
-        viewer_fixture::scoped_pool(&pool).await,
-        ApiConfig::default(),
-    ))
+    create_router(
+        AppState::with_scoped_pool(
+            viewer_fixture::scoped_pool(&pool).await,
+            ApiConfig::default(),
+        )
+        .with_dev_jwt_fallback(),
+    )
 }
 
 /// Insert a real `agents` row. `group_memberships.agent_id` and

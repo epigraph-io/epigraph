@@ -2242,7 +2242,7 @@ mod tests {
 
     #[test]
     fn router_has_expected_routes() {
-        let state = AppState::new(ApiConfig::default());
+        let state = AppState::new(ApiConfig::default()).with_dev_jwt_fallback();
         let router = create_router(state);
 
         // Router should be creatable without panic
@@ -2252,7 +2252,7 @@ mod tests {
 
     #[tokio::test]
     async fn router_health_endpoint_returns_200() {
-        let state = AppState::new(ApiConfig::default());
+        let state = AppState::new(ApiConfig::default()).with_dev_jwt_fallback();
         let router = create_router(state);
 
         let request = Request::builder()
@@ -2266,7 +2266,7 @@ mod tests {
 
     #[tokio::test]
     async fn router_unknown_endpoint_returns_404() {
-        let state = AppState::new(ApiConfig::default());
+        let state = AppState::new(ApiConfig::default()).with_dev_jwt_fallback();
         let router = create_router(state);
 
         let request = Request::builder()
@@ -2282,7 +2282,7 @@ mod tests {
     async fn router_openapi_endpoint_returns_valid_spec() {
         use http_body_util::BodyExt;
 
-        let state = AppState::new(ApiConfig::default());
+        let state = AppState::new(ApiConfig::default()).with_dev_jwt_fallback();
         let router = create_router(state);
 
         let request = Request::builder()

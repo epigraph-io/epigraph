@@ -90,7 +90,7 @@ fn assertion(key: &SigningKey) -> String {
 }
 
 async fn assertion_grant(pool: &PgPool, client_id: &str, key: &SigningKey) -> (StatusCode, Value) {
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
     let body = json!({
         "grant_type": "client_credentials",
         "client_id": client_id,

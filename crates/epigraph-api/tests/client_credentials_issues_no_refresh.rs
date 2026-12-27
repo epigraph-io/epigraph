@@ -183,7 +183,7 @@ async fn service_client(pool: &PgPool) -> (Uuid, String, String) {
 async fn an_agent_client_credentials_mint_issues_and_stores_no_refresh_token(pool: PgPool) {
     let key = SigningKey::from_bytes(&rand::random());
     let (id, client_id) = agent_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     for round in 0..2 {
         let (status, body) = post_token(
@@ -211,7 +211,7 @@ async fn an_agent_client_credentials_mint_issues_and_stores_no_refresh_token(poo
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_service_client_credentials_mint_issues_and_stores_no_refresh_token(pool: PgPool) {
     let (id, client_id, secret) = service_client(&pool).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     for round in 0..2 {
         let (status, body) = post_token(
@@ -243,7 +243,7 @@ async fn a_service_client_credentials_mint_issues_and_stores_no_refresh_token(po
 /// the refresh grant losing its refresh token).
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_code_exchange_and_the_refresh_grant_still_issue_refresh_tokens(pool: PgPool) {
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     // authorization_code: one human client that is its own connector.
     let human_client_id = format!("cc_hum_{}", Uuid::new_v4().simple());

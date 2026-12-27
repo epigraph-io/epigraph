@@ -12,9 +12,8 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-/// Mint a test Bearer token valid against the dev JWT secret (matches the
-/// fallback used by `default_jwt_config()` in state.rs when
-/// `EPIGRAPH_JWT_SECRET` is not set). Same pattern as
+/// Mint a test Bearer token valid against the dev JWT secret (the
+/// router under test asks for it with `AppState::with_dev_jwt_fallback`). Same pattern as
 /// `integration/submit_persistence_tests.rs::test_bearer_token`.
 ///
 /// PR-03: `agent_id` is now REQUIRED rather than `None`. `create_claim` used to
@@ -43,6 +42,7 @@ async fn create_claim_embeds_inline(pool: PgPool) {
     let provider = MockProvider::new(EmbeddingConfig::local(1536));
     let service: Arc<dyn EmbeddingService> = Arc::new(provider);
     let state = AppState::with_db(pool.clone(), ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_embedding_service(service.clone());
     let app = create_router(state);
 

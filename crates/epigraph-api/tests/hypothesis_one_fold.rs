@@ -60,7 +60,7 @@ async fn spawn_app(conn_opts: &PgConnectOptions) -> (SocketAddr, oneshot::Sender
     )
     .await
     .expect("ScopedPool::connect");
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback();
     state
         .load_entity_type_cache()
         .await

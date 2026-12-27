@@ -35,7 +35,7 @@ async fn surfaces(pool: &PgPool) -> (Router, EpiGraphMcpFull) {
             .await
             .expect("app-role ScopedPool");
     let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw.clone(), ApiConfig::default());
+    let mut state = AppState::with_db(raw.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped.clone());
     let router = create_router(state);
     let signer = epigraph_crypto::AgentSigner::from_bytes(&[0x6Cu8; 32]).expect("signer");

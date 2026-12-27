@@ -66,7 +66,7 @@ async fn app_role_router(pool: &PgPool) -> axum::Router {
             .await
             .expect("app-role ScopedPool");
     let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     create_router(state)
 }

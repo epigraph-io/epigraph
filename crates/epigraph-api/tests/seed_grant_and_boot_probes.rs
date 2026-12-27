@@ -38,7 +38,7 @@ use tracing_test::traced_test;
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_boot_posture_probes_execute_and_report_the_trigger_seed_answer(pool: PgPool) {
-    let state = AppState::with_db(pool.clone(), ApiConfig::default());
+    let state = AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
 
     let posture = state.probe_rls_posture().await.expect(
         "probe_rls_posture must execute at head. A failure here at boot is logged, not \
@@ -168,7 +168,7 @@ async fn drop_superuser(pool: &PgPool, as_role: PgPool, role: &str) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_rls_posture_probe_reports_no_seed_as_a_superuser_with_no_grant(pool: PgPool) {
     let (role, as_role) = ungranted_superuser_pool(&pool).await;
-    let state = AppState::with_db(as_role.clone(), ApiConfig::default());
+    let state = AppState::with_db(as_role.clone(), ApiConfig::default()).with_dev_jwt_fallback();
 
     let facts: (String, bool, bool) = sqlx::query_as(
         "SELECT session_user::text, \
@@ -207,7 +207,7 @@ async fn the_privileged_connection_warning_is_the_no_grant_one_as_a_superuser_wi
     pool: PgPool,
 ) {
     let (role, as_role) = ungranted_superuser_pool(&pool).await;
-    let state = AppState::with_db(as_role.clone(), ApiConfig::default());
+    let state = AppState::with_db(as_role.clone(), ApiConfig::default()).with_dev_jwt_fallback();
 
     let result = state.warn_on_privileged_connection().await;
     drop_superuser(&pool, as_role, &role).await;

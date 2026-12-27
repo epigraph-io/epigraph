@@ -87,6 +87,7 @@ async fn app_role_pool(pool: &PgPool) -> PgPool {
 /// mid-run.
 async fn state(pool: &PgPool) -> AppState {
     AppState::with_db(app_role_pool(pool).await, config())
+        .with_dev_jwt_fallback()
         .with_admin_scope_arming_ttl(std::time::Duration::ZERO)
 }
 

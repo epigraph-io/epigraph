@@ -55,7 +55,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
             "CALIBRATION: the {name} pool must not be privileged"
         );
     }
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
 }

@@ -82,7 +82,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
          caller as an admin"
     );
     let raw = downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
 }
@@ -1457,6 +1457,7 @@ impl Recording {
         .await
         .expect("app-role recording pool");
         let state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_passkeys(Some(Arc::new(software())));
         let jwt = state.jwt_config.clone();
         let app = create_router(state);

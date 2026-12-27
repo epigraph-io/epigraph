@@ -55,7 +55,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
         "CALIBRATION: the scoped pool must not be privileged"
     );
     let raw = downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
 }
@@ -292,7 +292,8 @@ async fn a_corroborated_edge_is_refused_in_every_spelling_and_corroborates_is_no
     let app = app_role_state(&pool).await;
     // The superuser harness: the raw pool AND a ScopedPool on the harness's own
     // (superuser) login, so the write path opens its stamped transaction there.
-    let mut superuser = AppState::with_db(pool.clone(), ApiConfig::default());
+    let mut superuser =
+        AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     superuser.scoped = Some(
         ScopedPool::connect(&database_url_for(&pool).await, SessionGucMode::Session)
             .await

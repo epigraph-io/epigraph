@@ -257,15 +257,14 @@ fn create_test_router(pool: PgPool) -> Router {
         public_base_url: "http://localhost:8080".to_string(),
         ..ApiConfig::default()
     };
-    let state = AppState::with_db(pool, config);
+    let state = AppState::with_db(pool, config).with_dev_jwt_fallback();
     create_router(state)
 }
 
 /// Mint a test Bearer token valid against the dev JWT secret.
 ///
-/// The secret is the same fallback used by `default_jwt_config()` in
-/// state.rs when `EPIGRAPH_JWT_SECRET` is not set, so it works against
-/// the test app router without any env-var setup.
+/// The router under test asks for that secret with
+/// `AppState::with_dev_jwt_fallback`, so no env-var setup is needed.
 fn test_bearer_token() -> String {
     test_bearer_token_for(Uuid::new_v4())
 }

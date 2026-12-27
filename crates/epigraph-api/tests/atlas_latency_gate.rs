@@ -967,7 +967,8 @@ async fn app_pool(pool: &PgPool) -> ScopedPool {
 }
 
 async fn serve(pool: &PgPool, delay: Option<&Delay>) -> Server {
-    let state = AppState::with_scoped_pool(app_pool(pool).await, ApiConfig::default());
+    let state = AppState::with_scoped_pool(app_pool(pool).await, ApiConfig::default())
+        .with_dev_jwt_fallback();
     let mut router = create_router(state);
     if let Some(d) = delay {
         router = router.layer(axum::middleware::from_fn_with_state(d.clone(), delay_layer));
