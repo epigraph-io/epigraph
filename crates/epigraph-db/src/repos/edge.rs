@@ -3166,13 +3166,13 @@ impl EdgeRepository {
         }))
     }
 
-    /// The claim-to-claim edges `viewer` can read, as
+    /// The in-force claim-to-claim edges `viewer` can read, as
     /// `(source_id, target_id, relationship, properties)`: the edge set
     /// `POST /api/v1/reasoning/analyze` reasons over when its caller supplies
     /// none.
     ///
     /// With `among = Some(ids)` only edges whose source AND target are both in
-    /// `ids` are returned. With `None`, every readable claim-to-claim edge.
+    /// `ids` are returned. With `None`, every such edge.
     /// `limit = None` is `LIMIT NULL`, i.e. no cap.
     ///
     /// Filtered by the co-owner-aware edge predicate
@@ -3206,6 +3206,7 @@ impl EdgeRepository {
                     AND e.target_type = 'claim' \
                     AND e.source_id = ANY($1) \
                     AND e.target_id = ANY($1) \
+                    AND (e.valid_to IS NULL OR e.valid_to > now()) \
                     /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cs} */ /* {VISIBILITY:ct} */ \
                   LIMIT $2",
                 3,
@@ -3217,6 +3218,7 @@ impl EdgeRepository {
                    JOIN claims ct ON ct.id = e.target_id \
                   WHERE e.source_type = 'claim' \
                     AND e.target_type = 'claim' \
+                    AND (e.valid_to IS NULL OR e.valid_to > now()) \
                     /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cs} */ /* {VISIBILITY:ct} */ \
                   LIMIT $1",
                 2,

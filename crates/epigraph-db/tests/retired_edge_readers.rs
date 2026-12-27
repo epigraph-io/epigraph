@@ -8,7 +8,7 @@
 
 mod viewer_fixture;
 
-use epigraph_db::{ClaimRepository, GraphViewRepository};
+use epigraph_db::{ClaimRepository, EdgeRepository, GraphViewRepository};
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -149,5 +149,21 @@ async fn neighborhood_walk_does_not_cross_a_retired_edge(pool: PgPool) {
             want,
             "outgoing={outgoing}"
         );
+    }
+}
+
+/// Both statements of `claim_edges_for_reasoning`: the id-scoped one and the
+/// unscoped one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn reasoning_edges_skip_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", false).await;
+    let viewer = public_viewer(&pool).await;
+    let ids = star.all();
+    for among in [Some(&ids[..]), None] {
+        let rows = EdgeRepository::claim_edges_for_reasoning(&pool, &viewer, among, None)
+            .await
+            .expect("claim_edges_for_reasoning");
+        let got: BTreeSet<Uuid> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(got, star.in_force(), "scoped={}", among.is_some());
     }
 }
