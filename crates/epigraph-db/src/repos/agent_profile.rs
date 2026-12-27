@@ -40,8 +40,8 @@ impl AgentProfileRepository {
         viewer: &crate::visibility::Viewer,
         agent_id: Uuid,
     ) -> Result<Vec<AgentClaimProfileRow>, DbError> {
-        // The `edges` marker is in the LEFT JOIN's ON clause (a WHERE-clause
-        // marker would null-filter it into an inner join), and the pre-existing
+        // The `edges` marker and the `valid_to` check are in the LEFT JOIN's ON
+        // clause (in the WHERE clause either would drop the agent's own claims), and the pre-existing
         // OR is parenthesised so the claim predicate ANDs with the whole
         // disjunction rather than only its right arm.
         let sql = viewer.splice(
@@ -52,6 +52,7 @@ impl AgentProfileRepository {
             LEFT JOIN edges e ON e.source_id = c.id AND e.source_type = 'claim'
                               AND e.target_id = $1 AND e.target_type = 'agent'
                               AND e.relationship IN ('attributed_to', 'ATTRIBUTED_TO', 'ORIGINATED_BY')
+                              AND (e.valid_to IS NULL OR e.valid_to > now())
                               /* {EDGE_VISIBILITY:e} */
             WHERE (c.agent_id = $1 OR e.id IS NOT NULL)
               /* {VISIBILITY:c} */

@@ -990,6 +990,40 @@ async fn compound_neighbors_skip_a_retired_decomposition(pool: PgPool) {
     }
 }
 
+/// The claims an agent's epistemic profile is computed over: a retired
+/// attribution counts for nothing, and does not hide the agent's own claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn agent_profile_skips_a_retired_attribution(pool: PgPool) {
+    let writer = agent(&pool).await;
+    let credited = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let own = seed_public_claim(&pool, credited, "its own").await;
+    let mut want = BTreeSet::from([own]);
+    let mut links = vec![(own, RETIRED)];
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let claim = seed_public_claim(&pool, writer, name).await;
+        links.push((claim, offset));
+        if offset != RETIRED {
+            want.insert(claim);
+        }
+    }
+    for (claim, offset) in links {
+        typed_edge(
+            &pool,
+            (claim, "claim"),
+            (credited, "agent"),
+            "attributed_to",
+            offset,
+        )
+        .await;
+    }
+    let rows = AgentProfileRepository::get_agent_profile_claims(&pool, &viewer, credited)
+        .await
+        .expect("get_agent_profile_claims");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.claim_id).collect();
+    assert_eq!(got, want);
+}
+
 /// The evidence mix on an agent's epistemic profile.
 #[sqlx::test(migrations = "../../migrations")]
 async fn agent_evidence_mix_skips_a_retired_link(pool: PgPool) {
