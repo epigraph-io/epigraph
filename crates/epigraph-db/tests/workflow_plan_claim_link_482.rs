@@ -28,7 +28,10 @@ mod fixture;
 
 use epigraph_crypto::AgentSigner;
 use epigraph_db::repos::{EdgeSignatureRepository, EdgeSigningKey, PlanMemberAdminAct};
-use epigraph_db::{DbError, EdgeRepository, ScopedPool, SessionGucMode, Viewer};
+use epigraph_db::{
+    CandidateDecision, CandidateStateRepository, DbError, EdgeRepository, ScopedPool,
+    SessionGucMode, Viewer,
+};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -2274,6 +2277,177 @@ async fn a_stored_statement_is_answered_and_a_private_one_is_not_told(pool: PgPo
         "one text, with or without a private link"
     );
     assert_eq!(w.written().await, (2, 0), "nothing written");
+}
+
+impl World {
+    /// A public `source -supports-> target` staged for review (417).
+    async fn staged(&self, source: Uuid, target: Uuid) -> Uuid {
+        self.staged_as(source, target, "supports").await
+    }
+
+    async fn staged_as(&self, source: Uuid, target: Uuid, relationship: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                candidate_state) \
+             VALUES ($1, 'claim', $2, 'claim', $3, 'candidate') RETURNING id",
+        )
+        .bind(source)
+        .bind(target)
+        .bind(relationship)
+        .fetch_one(&self.pool)
+        .await
+        .expect("stage a link")
+    }
+
+    /// The review of `edge` by the source claims' team.
+    async fn review(&self, edge: Uuid, decision: CandidateDecision) {
+        let reason = (decision == CandidateDecision::Reject).then_some("not what it says");
+        let viewer = Viewer::resolve(&self.pool, self.w).await.expect("resolve");
+        let mut tx = self.scoped.begin_as(&viewer).await.expect("begin_as");
+        let decided =
+            CandidateStateRepository::decide_edges(&mut tx, &viewer, &[edge], decision, reason)
+                .await
+                .expect("the review");
+        tx.commit().await.expect("commit");
+        assert_eq!(decided.len(), 1, "PREMISE: the team reviews its link");
+    }
+
+    /// `(state, reviewed)` of a link.
+    async fn review_state(&self, edge: Uuid) -> (String, bool) {
+        sqlx::query_as(
+            "SELECT candidate_state::text, candidate_decided_at IS NOT NULL FROM edges \
+              WHERE id = $1",
+        )
+        .bind(edge)
+        .fetch_one(&self.pool)
+        .await
+        .expect("the staged link")
+    }
+}
+
+/// A link waiting for review, or rejected in one, is not the plan's link: the
+/// same link stated by a workflow edit is asked for and written as a new one,
+/// in either re-run mode, and the staged row stays as its team left it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_that_is_not_live_is_not_already_there(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let mut written = 0;
+    for (target, rejected, any_state) in [
+        (w.two, false, false),
+        (l.my_step, false, true),
+        (l.my_evolved, true, false),
+        (l.my_operation, true, true),
+    ] {
+        let what = format!("rejected {rejected}, any state {any_state}");
+        let staged = w.staged(w.one, target).await;
+        if rejected {
+            w.review(staged, CandidateDecision::Reject).await;
+        }
+        let before = w.review_state(staged).await;
+        let link = (w.one, target, "supports");
+        assert_eq!(
+            w.link(l.v, l.wf, link, None, any_state).await,
+            lnk01(),
+            "{what}: it is judged as a new link"
+        );
+        let (live, created) = w
+            .link(w.z, l.wf, link, act(w.z_client), any_state)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(created && live != staged, "{what}: a live link of its own");
+        written += 1;
+        assert_eq!(w.review_state(live).await, ("committed".into(), false));
+        assert_eq!(
+            w.review_state(staged).await,
+            before,
+            "{what}: the staged link is neither accepted nor rejected"
+        );
+        for (agent, admin) in [(l.v, None), (w.z, act(w.z_client))] {
+            assert_eq!(
+                w.link(agent, l.wf, link, admin, any_state).await,
+                Ok((live, false)),
+                "{what}: the live one is the answer"
+            );
+        }
+        assert_eq!(w.written().await, (2 * written, written), "{what}");
+        if !rejected {
+            w.review(staged, CandidateDecision::Commit).await;
+        }
+    }
+}
+
+/// A plan never makes a link live that waits for review or was rejected in one,
+/// unless its writer may write that link anyway: every relationship that states
+/// something about the source claim is refused to a writer of the plan alone. A
+/// writer of the source's team states it anew, once, beside the reviewed row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_does_not_go_around_a_review(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    for relationship in [
+        "supports",
+        "contradicts",
+        "refutes",
+        "corroborates",
+        "elaborates",
+        "generalizes",
+        "specializes",
+        "qualifies",
+        "cites",
+    ] {
+        for (target, rejected) in [(l.my_step, false), (w.two, true)] {
+            let what = format!("{relationship}, rejected {rejected}");
+            let staged = w.staged_as(w.one, target, relationship).await;
+            if rejected {
+                w.review(staged, CandidateDecision::Reject).await;
+            }
+            let (state, rows) = (w.review_state(staged).await, w.written().await);
+            let link = (w.one, target, relationship);
+            for any_state in [false, true] {
+                let refused = w.link(l.v, l.wf, link, None, any_state).await;
+                assert_eq!(refused, lnk01(), "{what}");
+            }
+            assert_eq!(w.written().await, rows, "{what}: nothing written");
+
+            for _ in 0..2 {
+                w.raw_as(l.both, None, l.call(w.one, target, relationship))
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            }
+            let live: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+                    AND relationship = $3 AND candidate_state = 'committed'",
+            )
+            .bind(w.one)
+            .bind(target)
+            .bind(relationship)
+            .fetch_one(&w.pool)
+            .await
+            .expect("live links");
+            assert_eq!(live, 1, "{what}: a new statement, once");
+            assert_eq!(w.review_state(staged).await, state, "{what}");
+        }
+    }
+}
+
+/// A link accepted in review is the plan's link, whoever may write a new one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_accepted_in_review_is_already_there(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let accepted = w.staged(w.one, w.two).await;
+    w.review(accepted, CandidateDecision::Commit).await;
+    for (agent, admin) in [(l.v, None), (w.z, act(w.z_client))] {
+        for any_state in [false, true] {
+            assert_eq!(
+                w.link(agent, l.wf, (w.one, w.two, "supports"), admin, any_state)
+                    .await,
+                Ok((accepted, false))
+            );
+        }
+    }
+    assert_eq!(w.written().await, (1, 0), "nothing written");
 }
 
 /// A step's operation decides whether the step's belief is its own or derived

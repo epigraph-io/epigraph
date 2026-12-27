@@ -36,7 +36,7 @@ BEGIN
                      'to restore';
         RETURN;
     END IF;
-    IF v_found NOT IN ('e77ca3dde5ff92bb0c44f4f412539688', 'b2d9be2ad0e1ec15b9ae52980a4729ce') THEN
+    IF v_found NOT IN ('42df6e62cd000f88375daf0a5685fbc4', 'b2d9be2ad0e1ec15b9ae52980a4729ce') THEN
         RAISE EXCEPTION '523-undo: epigraph_add_plan_claim_link (prosrc md5 %) is neither 523''s '
                         'body nor 505''s; a later migration re-stated it, undo that first; '
                         'nothing was changed', v_found
@@ -257,7 +257,7 @@ BEGIN
                      'to restore';
         RETURN;
     END IF;
-    IF v_found NOT IN ('d70fa3fbe7f4c1c144ea73cbe540f274', '2670c44286d954203fbfa26acfe39d0c') THEN
+    IF v_found NOT IN ('4d655b8e8be7b5164ed618394e08c99a', '2670c44286d954203fbfa26acfe39d0c') THEN
         RAISE EXCEPTION '523-undo: epigraph_plan_step_skeleton (prosrc md5 %) is neither 523''s '
                         'body nor 364''s; a later migration re-stated it, undo that first; '
                         'nothing was changed', v_found

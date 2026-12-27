@@ -8337,7 +8337,8 @@ the commit that closes it. No block is open.
   generation has it: its own chain leads from the first to the second (a bounded search), or the
   nesting is stored. Who owns a link, the stored link as the answer, the
   accepted relationships and the audit row are 505's. The skeleton names the `step_follows`
-  successors in force only, as the plan readers do. No table lock, no row change. Pinned by
+  successors that are committed and in force only, as the plan readers do. Only a committed link
+  counts as stored. No table lock, no row change. Pinned by
   `epigraph-db/tests/plan_claim_link_source_team_523.rs`, `workflow_plan_claim_link_482.rs`,
   `plan_step_skeleton_definer.rs` and `epigraph-mcp/tests/workflow_plan_links_app_role.rs`. **No
   order against the binaries**, but one built before 523 does not name the admin act for a NEW
