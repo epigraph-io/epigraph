@@ -820,3 +820,51 @@ async fn a_live_write_does_not_wait_for_another_groups_review(pool: PgPool) {
         assert_eq!(state(&pool, kind, live).await.0, "committed", "{kind}");
     }
 }
+
+/// `POST /claims/:id/supersede` and a superseding `evolve_step` refuse a claim
+/// that waits for review or was rejected: 409 with its id, nothing written.
+/// Once committed it is superseded.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_is_not_committed_is_not_superseded(pool: PgPool) {
+    let w = world(&pool).await;
+    for route in ["supersede", "evolve"] {
+        let act = |claim: Uuid| {
+            let w = &w;
+            let content = format!("in place of {claim}");
+            async move {
+                let (path, body) = if route == "supersede" {
+                    (
+                        format!("/api/v1/claims/{claim}/supersede"),
+                        json!({"content": content, "truth_value": 0.6, "reason": "reworded"}),
+                    )
+                } else {
+                    (
+                        format!("/api/v1/workflows/steps/{claim}/evolve"),
+                        json!({"parent_id": claim, "content": content, "edge_type": "supersedes"}),
+                    )
+                };
+                w.post(&path, w.author, body).await
+            }
+        };
+        let waiting = w.claim(&format!("a waiting text for {route}"), true).await;
+        let rejected = w.claim(&format!("a rejected text for {route}"), true).await;
+        w.decide("claims", w.colleague, "reject", &[rejected]).await;
+        let before = (count(&pool, "claims").await, count(&pool, "edges").await);
+        for (claim, why) in [
+            (waiting, "waiting for review"),
+            (rejected, "was rejected in review"),
+        ] {
+            let (status, out) = act(claim).await;
+            assert_eq!(status, 409, "{route}: {out}");
+            let said = out.to_string();
+            assert!(said.contains(&claim.to_string()), "{route}: {out}");
+            assert!(said.contains(why), "{route}: {out}");
+        }
+        let after = (count(&pool, "claims").await, count(&pool, "edges").await);
+        assert_eq!(after, before, "{route}");
+
+        w.decide("claims", w.colleague, "commit", &[waiting]).await;
+        let (status, out) = act(waiting).await;
+        assert!(status == 200 || status == 201, "{route}: {status} {out}");
+    }
+}

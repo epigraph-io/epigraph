@@ -3563,7 +3563,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          INSERT, the `supersedes` edge and the actor's `AUTHORED` edge; authorised by \
          claims_tenancy's / edges_tenancy's USING and WITH CHECK. A row lock of the old claim \
          runs first and returns nothing to the caller, then \
-         refuse_sealed_predecessor (its own entry). Its other read runs only when \
+         refuse_sealed_predecessor and refuse_uncommitted_claims (their own entries). Its other read runs only when \
          that UPDATE matched no row: `SELECT is_current` of the old claim under the caller's \
          row security, to classify the refusal. No row is NotFound, so a claim the caller \
          cannot read refuses exactly as a missing one; a readable retired claim is the State \
@@ -3578,6 +3578,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          is about to supersede it (supersede_act_conn, evolve_step_conn, a merging \
          consolidate_act_conn): is the claim current and sealed. Read under the caller's row security, so it says nothing of a claim or a \
          seal the caller cannot read.",
+    ),
+    (
+        "claim.rs",
+        "refuse_uncommitted_claims",
+        "WRITE path: under the claims' row locks, on the transaction of the act that is about to \
+         supersede or consolidate them (supersede_act_conn, evolve_step_conn, \
+         consolidate_act_conn, lock_dedup_sources_conn): the id of the first current one that \
+         is not committed, and whether it was rejected. Read under the caller's row security, so \
+         it names only a claim the caller can read, among the ids the caller sent.",
     ),
     (
         "claim.rs",

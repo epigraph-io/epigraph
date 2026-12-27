@@ -9679,8 +9679,9 @@ impl ClaimRepository {
     /// - `DbError::Conflict` for `supersedes` on a parent that is no longer
     ///   current.
     /// - `DbError::Refused` of kind `State` (`SEAL01`) for `supersedes` on a
-    ///   sealed parent, as in [`Self::supersede_act_conn`]. `revises`
-    ///   supersedes nothing and is not refused.
+    ///   sealed parent, as in [`Self::supersede_act_conn`], and on one waiting
+    ///   for review or rejected. `revises` supersedes nothing and is not
+    ///   refused.
     /// - `DbError::WriteRefused` for `supersedes` when the retire of a parent
     ///   the locked read returned changed no row (for example a trigger
     ///   skipped it), and for either edge type when the lineage back-fill of
@@ -9772,6 +9773,7 @@ impl ClaimRepository {
         if edge_type == "supersedes" {
             // Under the parent's row lock, taken by the read above.
             retire::refuse_sealed_predecessor(&mut *tx, parent_uuid).await?;
+            retire::refuse_uncommitted_claims(&mut *tx, &[parent_uuid]).await?;
             // Retire the predecessor BEFORE any other write (the lineage
             // back-fill, the successor, its edge), and refuse when the retire
             // changed nothing (backlog d34f5096). An UPDATE that changes no
@@ -10917,7 +10919,8 @@ impl ClaimRepository {
     /// As [`Self::consolidate`], `DbError::InvalidData` if a stored edge
     /// cannot be attested, and `DbError::Refused` of kind `State` (`SEAL01`)
     /// for a merge of a sealed source, as in [`Self::supersede_act_conn`]. An
-    /// abstraction retires no source and is not refused.
+    /// abstraction retires no source and is not refused. In both modes a
+    /// source waiting for review or rejected is refused, also of kind `State`.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub async fn consolidate_act_conn(
         conn: &mut sqlx::PgConnection,
@@ -11040,6 +11043,10 @@ impl ClaimRepository {
                 retire::refuse_sealed_predecessor(&mut tx, *source).await?;
             }
         }
+
+        // In both modes: a merge would retire a claim nobody has reviewed, and
+        // an abstraction would state it, live, in other words.
+        retire::refuse_uncommitted_claims(&mut tx, source_ids).await?;
 
         // Labels union across sources (same carry rationale as supersede).
         // Properties are deliberately NOT carried — a blanket copy propagates

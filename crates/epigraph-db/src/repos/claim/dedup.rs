@@ -506,8 +506,9 @@ impl ClaimRepository {
     /// `DbError::NotFound` for a source missing (or not writable) under the
     /// lock; `DbError::Refused` of kind `State` naming the first source, in id
     /// order, that is no longer current or now supersedes a claim, or the
-    /// locked canonical when it is no longer current; `DbError::QueryFailed`
-    /// on a failed statement.
+    /// locked canonical when it is no longer current, or any of them that is
+    /// waiting for review or was rejected; `DbError::QueryFailed` on a failed
+    /// statement.
     pub async fn lock_dedup_sources_conn(
         conn: &mut sqlx::PgConnection,
         dups: &[Uuid],
@@ -568,7 +569,8 @@ impl ClaimRepository {
                 Some((_, None, true)) => {}
             }
         }
-        Ok(())
+        // The canonical too: a candidate does not stand for committed claims.
+        retire::refuse_uncommitted_claims(&mut *conn, &lock_ids).await
     }
 
     /// The dedup's repair, as the administrative cascade runs it after the

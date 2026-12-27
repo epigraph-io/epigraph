@@ -13,7 +13,8 @@ use epigraph_db::repos::edge_signature::EdgeSigningKey;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     CandidateDecision, CandidateKind, CandidateStateRepository, ClaimRepository, ConsolidateMode,
-    DbError, EdgeRepository, LiveTwin, PaperRepository, ScopedPool, SessionGucMode,
+    DbError, EdgeRepository, LiveTwin, PaperRepository, RefusalKind, ScopedPool, SessionGucMode,
+    SupersedeActor, SupersedeTool,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -758,4 +759,139 @@ async fn an_unreadable_ids_twin_is_one_that_counts_for_the_writer(pool: PgPool) 
     assert_eq!(write("twin: own").await, (own, false));
     let live = w.claim("twin: own", w.writer.1, "committed").await;
     assert_eq!(write("twin: own").await, (live, false));
+}
+
+/// Every act that supersedes a claim or consolidates several.
+const RETIRING_ACTS: &[&str] = &[
+    "supersede",
+    "evolve_step",
+    "merge",
+    "abstract",
+    "identity: a duplicate",
+    "identity: the survivor",
+];
+
+/// Runs `act` on `claim`, with the committed `other` where it takes two.
+async fn retire(
+    conn: &mut PgConnection,
+    act: &str,
+    agent: Uuid,
+    claim: Uuid,
+    other: Uuid,
+) -> Result<(), DbError> {
+    let text = format!("in place of {claim}");
+    let truth = TruthValue::new(0.6).expect("truth");
+    let consolidate = |mode| (vec![other, claim], mode);
+    let (sources, mode) = match act {
+        "supersede" => {
+            let actor = SupersedeActor::new(agent, SupersedeTool::SupersedeClaim);
+            return ClaimRepository::supersede_act_conn(
+                conn,
+                None,
+                claim.into(),
+                &text,
+                truth,
+                "a better text",
+                actor,
+            )
+            .await
+            .map(drop);
+        }
+        "evolve_step" => {
+            return ClaimRepository::evolve_step_conn(
+                conn,
+                None,
+                claim.into(),
+                &text,
+                "supersedes",
+                None,
+                2,
+                agent,
+            )
+            .await
+            .map(drop);
+        }
+        "identity: a duplicate" => {
+            return ClaimRepository::lock_dedup_sources_conn(conn, &[claim], other).await;
+        }
+        "identity: the survivor" => {
+            return ClaimRepository::lock_dedup_sources_conn(conn, &[other], claim).await;
+        }
+        "merge" => consolidate(ConsolidateMode::Merge),
+        "abstract" => consolidate(ConsolidateMode::Abstract),
+        other => panic!("no act {other}"),
+    };
+    ClaimRepository::consolidate_act_conn(conn, None, &sources, &text, 0.6, mode, "one text", agent)
+        .await
+        .map(drop)
+}
+
+/// A claim that waits for review, or was rejected in review, is not superseded
+/// or consolidated by anybody, its owner's writer included: the act is refused,
+/// names the claim and writes nothing. Once committed, the same act goes
+/// through. A `revises` branch supersedes nothing and is not refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_is_not_committed_is_not_superseded_or_consolidated(pool: PgPool) {
+    let w = world(pool).await;
+    let (agent, group) = w.writer;
+    let viewer = w.viewer(agent).await;
+    let count = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT count(*), count(*) FILTER (WHERE is_current), \
+                    (SELECT count(*) FROM edges) FROM claims",
+        )
+        .fetch_one(&w.pool)
+        .await
+        .expect("count")
+    };
+    for &act in RETIRING_ACTS {
+        let other = w.claim(&format!("beside: {act}"), group, "committed").await;
+        let waiting = w
+            .claim(&format!("waiting: {act}"), group, "candidate")
+            .await;
+        let rejected = w
+            .claim(&format!("rejected: {act}"), group, "candidate")
+            .await;
+        w.reject(agent, rejected).await;
+        let before = count().await;
+        for claim in [waiting, rejected] {
+            let mut tx = w.app.begin_as(&viewer).await.expect("begin");
+            let refused = retire(&mut tx, act, agent, claim, other)
+                .await
+                .expect_err(act);
+            // Even a commit leaves everything as it was.
+            tx.commit().await.expect("commit");
+            let DbError::Refused { kind, message } = &refused else {
+                panic!("{act}: {refused:?}");
+            };
+            assert_eq!(*kind, RefusalKind::State, "{act}: {message}");
+            assert!(message.contains(&claim.to_string()), "{act}: {message}");
+            let expected = (claim == waiting).then_some(waiting);
+            assert_eq!(refused.waiting_candidate_id(), expected, "{act}: {message}");
+            let said = message.contains("was rejected in review");
+            assert_eq!(said, claim == rejected, "{act}: {message}");
+        }
+        assert_eq!(count().await, before, "{act}");
+
+        w.commit(agent, CandidateKind::Claim, waiting).await;
+        let mut tx = w.app.begin_as(&viewer).await.expect("begin");
+        retire(&mut tx, act, agent, waiting, other)
+            .await
+            .unwrap_or_else(|e| panic!("{act}, once committed: {e}"));
+    }
+
+    let step = w.claim("a waiting step", group, "candidate").await;
+    let mut tx = w.app.begin_as(&viewer).await.expect("begin");
+    ClaimRepository::evolve_step_conn(
+        &mut tx,
+        None,
+        step.into(),
+        "a branch beside it",
+        "revises",
+        None,
+        2,
+        agent,
+    )
+    .await
+    .expect("a branch retires nothing");
 }

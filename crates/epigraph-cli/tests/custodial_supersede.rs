@@ -1561,3 +1561,37 @@ async fn a_sealed_claim_is_not_revised_in_plaintext(pool: PgPool) {
     assert_eq!(applied.code, 0, "control: unsealed: {}", applied.show());
     assert!(!current(&pool, claim).await);
 }
+
+/// A claim that waits for review is not revised by the custodian either:
+/// refused (exit 1), naming it, with nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_waiting_claim_is_not_revised(pool: PgPool) {
+    let (a, group) = fixture::seed_human_operator(&pool, "custodian-waiting").await;
+    let assignment = fixture::make_custodian(&pool, a).await.to_string();
+    let claim: Uuid = sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, visibility, \
+                             owner_group_id, candidate_state) \
+         VALUES ('a waiting finding', sha256('a waiting finding'), 0.6, $1, 'group', $2, \
+                 'candidate') RETURNING id",
+    )
+    .bind(a)
+    .bind(group)
+    .fetch_one(&pool)
+    .await
+    .expect("stage a claim");
+    let mut args = supersede_args(&claim.to_string(), &assignment, &a.to_string(), true);
+    args.push("--allow-owned".to_string());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let refused = run_op(&pool, &args).await;
+    assert_eq!(refused.code, 1, "{}", refused.show());
+    assert!(
+        refused.stderr.contains("waiting for review")
+            && refused.stderr.contains(&claim.to_string()),
+        "{}",
+        refused.show()
+    );
+    assert!(current(&pool, claim).await, "nothing retired");
+    assert!(acts(&pool).await.is_empty(), "no act recorded");
+    assert_eq!(deferred_count(&pool).await, 0, "nothing deferred");
+}

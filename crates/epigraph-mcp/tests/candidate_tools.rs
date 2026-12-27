@@ -13,7 +13,8 @@ use epigraph_mcp::embed::McpEmbedder;
 use epigraph_mcp::errors::McpError;
 use epigraph_mcp::tools::candidates;
 use epigraph_mcp::types::{
-    DecideCandidatesParams, LinkEpistemicParams, ListCandidatesParams, SubmitClaimParams,
+    ConsolidateClaimsParams, DecideCandidatesParams, LinkEpistemicParams, ListCandidatesParams,
+    SubmitClaimParams, SupersedeClaimParams,
 };
 use epigraph_mcp::{tools, EpiGraphMcpFull};
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -667,5 +668,115 @@ async fn a_live_link_does_not_wait_for_another_groups_review(pool: PgPool) {
             json!([{"id": staged, "live_id": live[0]}]),
             "{tool}"
         );
+    }
+}
+
+/// Every tool that supersedes or consolidates.
+const RETIRING_TOOLS: &[&str] = &[
+    "supersede_claim",
+    "evolve_step",
+    "merge",
+    "abstract",
+    "identity: a duplicate",
+    "identity: the survivor",
+];
+
+impl World {
+    /// `tool` on `claim`, with `other` where it takes two claims, by the
+    /// team's author.
+    async fn retire(
+        &self,
+        tool: &str,
+        claim: Uuid,
+        other: Uuid,
+    ) -> Result<CallToolResult, McpError> {
+        let (viewer, auth) = (self.viewer(self.author).await, token(self.author));
+        let content = format!("in place of {claim}");
+        let mut params = ConsolidateClaimsParams {
+            source_claim_ids: vec![other.to_string(), claim.to_string()],
+            merged_content: content.clone(),
+            mode: String::new(),
+            survivor_claim_id: None,
+            reason: "one text".into(),
+            confidence: Some(0.6),
+        };
+        match tool {
+            "supersede_claim" => {
+                let params = SupersedeClaimParams {
+                    claim_id: claim.to_string(),
+                    content,
+                    truth_value: 0.6,
+                    reason: "reworded".into(),
+                    cause: None,
+                };
+                return tools::supersede::supersede_claim(
+                    &self.server,
+                    &viewer,
+                    params,
+                    Some(&auth),
+                )
+                .await;
+            }
+            "evolve_step" => {
+                let params = tools::evolve_step::EvolveStepParams {
+                    parent_id: claim.to_string(),
+                    canonical_name: None,
+                    step_index: None,
+                    step_lineage_id: String::new(),
+                    content,
+                    edge_type: "supersedes".into(),
+                    rationale: None,
+                    level: None,
+                };
+                return tools::evolve_step::evolve_step(&self.server, &viewer, params, Some(&auth))
+                    .await;
+            }
+            "merge" | "abstract" => params.mode = tool.into(),
+            "identity: a duplicate" | "identity: the survivor" => {
+                let survivor = if tool.ends_with("survivor") {
+                    claim
+                } else {
+                    other
+                };
+                params.mode = "identity".into();
+                params.merged_content = String::new();
+                params.survivor_claim_id = Some(survivor.to_string());
+                params.confidence = None;
+            }
+            other => panic!("no tool {other}"),
+        }
+        tools::consolidate::consolidate_claims(&self.server, &viewer, params, Some(&auth)).await
+    }
+}
+
+/// No tool supersedes or consolidates a claim that waits for review or was
+/// rejected: the answer is a conflict that names it, and nothing is written.
+/// Once a colleague commits the waiting one, the same call goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_is_not_committed_is_not_superseded_or_consolidated(pool: PgPool) {
+    let w = world(pool).await;
+    for &tool in RETIRING_TOOLS {
+        let other = w.claim(&format!("a live text beside {tool}"), false).await;
+        let waiting = w.claim(&format!("a waiting text for {tool}"), true).await;
+        let rejected = w.claim(&format!("a rejected text for {tool}"), true).await;
+        w.decide(false, w.colleague, "reject", &[rejected]).await;
+        let before = w.rows().await;
+        for (claim, why) in [
+            (waiting, "waiting for review"),
+            (rejected, "was rejected in review"),
+        ] {
+            let refused = w.retire(tool, claim, other).await.expect_err(tool);
+            let said = &refused.message;
+            assert!(said.contains(&claim.to_string()), "{tool}: {said}");
+            assert!(said.contains(why), "{tool}: {said}");
+            let kind = refused.data.as_ref().map(|d| d["kind"].clone());
+            assert_eq!(kind, Some(json!("conflict")), "{tool}: {refused:?}");
+        }
+        assert_eq!(w.rows().await, before, "{tool}");
+
+        w.decide(false, w.colleague, "commit", &[waiting]).await;
+        w.retire(tool, waiting, other)
+            .await
+            .unwrap_or_else(|e| panic!("{tool}, once committed: {e:?}"));
     }
 }

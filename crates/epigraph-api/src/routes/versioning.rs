@@ -258,7 +258,8 @@ pub struct VersionHistoryResponse {
 ///   are indistinguishable)
 /// - 409 Conflict: the claim is already superseded (operator ruling R-55), or
 ///   it is sealed (`SEAL01`): a sealed claim is superseded only by an encrypted
-///   successor, and this route stores its replacement in plaintext
+///   successor, and this route stores its replacement in plaintext; or it is
+///   waiting for review or was rejected in review
 /// - 201 Created: New claim created successfully
 #[cfg(feature = "db")]
 #[utoipa::path(
