@@ -96,6 +96,8 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("get_workflow_executions", "claims:read"),
     ("get_workflow_plan", "claims:read"),
     ("list_challenges", "claims:read"),
+    // One claim's stored BBAs (backlog 5d0f3d49): viewer-stamped SELECTs only.
+    ("list_claim_bbas", "claims:read"),
     ("list_events", "claims:read"),
     ("list_frames", "claims:read"),
     ("list_match_candidates", "claims:read"),
@@ -112,9 +114,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("query_claims", "claims:read"),
     ("query_claims_by_evidence", "claims:read"),
     ("query_claims_by_label", "claims:read"),
-    ("plan_label_dedup", "claims:read"),
-    ("probe_label_dedup", "claims:read"),
-    ("label_dedup_index_view", "claims:read"),
     // Abbreviated-id resolution and the citation lint (backlog 30d8b667):
     // viewer-stamped SELECTs only.
     ("lint_claim_id_citations", "claims:read"),
@@ -251,11 +250,6 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     ("decline_group_invitation", "groups:write"),
     ("invite_to_group", "groups:write"),
     ("list_my_groups", "groups:read"),
-    // Marks through mark_duplicate's act and writes labels through the
-    // `update_labels` path, each claim under its own per-claim rule.
-    ("apply_label_dedup", "claims:write"),
-    // Its reversal: each step through `update_labels` / `unmark_duplicate`.
-    ("revert_label_dedup", "claims:write"),
     // ─── edges:write ───────────────────────────────────────────────────
     // The edge writers ask for the scope the HTTP edge routes ask for (backlog
     // c2dbcf27), for one edge or a batch of them. link_alternative and

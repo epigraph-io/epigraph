@@ -29,8 +29,9 @@ regexes = [
   # Idempotency-key fixture in epigraph-api submit_packet tests.
   '''^unique_idempotency_key_12345$''',
   # A synthetic procurement-style identifier in its normalized form (uppercase
-  # alphanumerics), the comparison key of the label-dedup engine's id tests
-  # (crates/epigraph-engine/tests/label_dedup/ids.rs). Not a credential.
+  # alphanumerics), a fixture of the removed label-dedup engine's id tests
+  # (crates/epigraph-engine/tests/label_dedup/ids.rs, in git history). Not a
+  # credential.
   '''^ACSDFACLCPFY29317$''',
   # A themes-overview keyset cursor (`t1.<member count>.<theme id, 32 hex>`)
   # in claim_theme.rs's round-trip unit test: a count and a fixture UUID, an

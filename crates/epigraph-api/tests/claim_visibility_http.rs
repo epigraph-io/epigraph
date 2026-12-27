@@ -19,6 +19,9 @@ mod fixture;
 #[path = "../../epigraph-db/tests/support/deadlock_fixture.rs"]
 mod deadlock;
 
+#[path = "../../epigraph-db/tests/support/late_claim_fixture.rs"]
+mod late_claim;
+
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::{ScopedPool, SessionGucMode};
 use serde_json::{json, Value};
@@ -994,8 +997,108 @@ async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
     let (status, body) = deadlock::as_victim(&pool, [a, b], narrow()).await;
     assert_eq!(status, 409, "{body}");
     assert!(body.to_string().contains("retry"), "{body}");
+    assert_eq!(body["details"]["code"], "lock_conflict", "{body}");
+    assert_eq!(body["details"]["retryable"], true, "{body}");
     assert_eq!(tenancy(&pool, a).await, ("group".to_string(), t));
     let (status, body) = narrow().await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(tenancy(&pool, b).await, ("group".to_string(), home));
+}
+
+/// A share that met a claim joined to it while it ran, and held by another
+/// change, is a 409 with the code and the words of a lost lock conflict, the
+/// preview too; nothing moved, and the retry goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_that_met_a_busy_late_claim_answers_409_retry(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-late").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-late-alice").await;
+    add_member(&pool, t, alice, "admin").await;
+    // A share with its saved revisions previews itself first, and is refused
+    // there; one without them (`hull` false) is refused by its own lock step.
+    for (dry_run, hull) in [(true, true), (false, true), (false, false)] {
+        let pair = late_claim::draft(&pool, alice, home).await;
+        let late = fixture::seed_group_claim(&pool, alice, home, "late").await;
+        let share = || {
+            send(
+                addr,
+                reqwest::Method::POST,
+                "/api/v1/claims/share-with-team",
+                alice,
+                json!({"claim_ids": [pair.1], "group_id": t, "hull": hull, "dry_run": dry_run,
+                       "reason": "r"}),
+            )
+        };
+        let (status, body) = late_claim::joined_meanwhile(&pool, pair, late, share()).await;
+        assert_eq!(status, 409, "dry_run {dry_run}, hull {hull}: {body}");
+        let reason = epigraph_core::lock_conflict::SHARE_LATE_CLAIM_RETRY;
+        assert_eq!(
+            body["details"],
+            json!({"reason": reason, "code": "lock_conflict", "retryable": true}),
+            "dry_run {dry_run}, hull {hull}"
+        );
+        assert_eq!(tenancy(&pool, pair.1).await, ("group".to_string(), home));
+        let (status, body) = share().await;
+        assert_eq!(status, 200, "dry_run {dry_run}, hull {hull}: {body}");
+        assert_eq!(body["changed"], !dry_run, "{body}");
+    }
+}
+
+/// An author record that changed while a publicize ran (migration 476) is a 409
+/// that says to retry, not a 500; nothing moved, and the retry goes through.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publicize_whose_author_changed_meanwhile_answers_409_retry(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-author").await;
+    let (alice, _) = fixture::seed_human_operator(&pool, "http-author-alice").await;
+    add_member(&pool, t, alice, "admin").await;
+    let claim = fixture::seed_group_claim(&pool, alice, t, "one").await;
+    sqlx::query(
+        "WITH n AS (INSERT INTO agents (public_key, display_name, key_kind, scope_group_id, \
+                                        scoped_name_key) \
+                    VALUES (sha256('http-author'), 'Ada Invented', 'seed-derived', $1, \
+                            sha256('ada')) RETURNING id) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT n.id, 'agent', $2, 'claim', 'asserts' FROM n",
+    )
+    .bind(t)
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("an author of the claim");
+    // The unique violation a node of the same key raises when it was created
+    // after the act had looked.
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.test_taken() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'taken' USING ERRCODE = '23505', \
+             CONSTRAINT = 'agents_scope_group_name_key'; END $$; \
+         CREATE TRIGGER aaa_test_taken BEFORE UPDATE OF scope_group_id ON public.agents \
+             FOR EACH ROW EXECUTE FUNCTION public.test_taken()",
+    )
+    .execute(&pool)
+    .await
+    .expect("the other node");
+    let publicize = || {
+        send(
+            addr,
+            reqwest::Method::POST,
+            "/api/v1/claims/publicize",
+            alice,
+            json!({"claim_ids": [claim], "dry_run": false, "reason": "test"}),
+        )
+    };
+    let (status, body) = publicize().await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.to_string().contains("AGM12") && body.to_string().contains("retry"),
+        "{body}"
+    );
+    assert_eq!(tenancy(&pool, claim).await, ("group".to_string(), t));
+    sqlx::query("DROP TRIGGER aaa_test_taken ON public.agents")
+        .execute(&pool)
+        .await
+        .expect("drop");
+    let (status, body) = publicize().await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(tenancy(&pool, claim).await.0, "public");
 }

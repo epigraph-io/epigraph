@@ -138,11 +138,14 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     // `ClaimEmbeddingJobService`, the `embedding_generation` handler: only
     // `jobs_drain::build_job_runner` (the drain timer) registers it. One per
     // trait method that touches the database: `already_embedded`,
-    // `embedding_declined`, `get_claim_text`, `generate_and_store`.
+    // `embedding_declined`, `get_claim_text`, `generate_and_store`, which has a second for
+    // the seal check it makes just before the provider call. And two of
+    // the evidence job's service there, registered beside it: one for its read,
+    // one for its store, so none is held across the provider call.
     (
         "crates/epigraph-api/src/embedding_restore.rs",
         "maintenance_session(",
-        4,
+        7,
     ),
 ];
 
@@ -161,7 +164,7 @@ const VARIABLE_NAMED: &[(&str, usize)] = &[
 /// The only files that may read the environment variable, and why: each is
 /// a request-serving process's boot refusal, which refuses to start when it is
 /// set. `epigraph-mcp-full`'s is its `main`; the `server`'s is
-/// `boot::check_env_gates_from`, reached from its `main` alone
+/// `boot::check_env_gates_from`, reached from the library `boot::boot` alone
 /// ([`BOOT_GATE_CALLS`]).
 const ENV_READERS: &[&str] = &[
     "crates/epigraph-api/src/boot.rs",
@@ -170,15 +173,15 @@ const ENV_READERS: &[&str] = &[
 
 /// `(repo-relative file, identifier, count)`: every production-code use of the
 /// two functions that hold the `server`'s D9 read, so that read stays a
-/// request-serving `main`'s boot refusal. `check_env_gates_from` is defined
+/// request-serving process's boot refusal. `check_env_gates_from` is defined
 /// and called once (by `check_env_gates`, with the process environment), and
-/// `check_env_gates` is defined and called once (by the `server` main, before
-/// any connection). A new caller (a route, a second binary) fails here.
+/// `check_env_gates` is defined and called once (by `boot::boot`, the startup
+/// the `server` main and an embedding program share, before any connection). A new caller (a route, a second binary) fails here.
 const BOOT_GATE_CALLS: &[(&str, &str, usize)] = &[
     ("crates/epigraph-api/src/boot.rs", "check_env_gates", 1),
     ("crates/epigraph-api/src/boot.rs", "check_env_gates_from", 2),
     (
-        "crates/epigraph-api/src/bin/server.rs",
+        "crates/epigraph-api/src/boot/start.rs",
         "check_env_gates",
         1,
     ),
@@ -426,8 +429,8 @@ fn the_servers_d9_read_is_reached_only_from_its_main() {
     assert_eq!(
         found, want,
         "\n\nThe `server`'s D9 read (`boot::check_env_gates_from`) is reached from somewhere \
-         new (or a recorded site went away). It must stay the `server` main's boot refusal: \
-         `check_env_gates` binds it to the process environment and only the `server` main \
+         new (or a recorded site went away). It must stay the `server`'s boot refusal: \
+         `check_env_gates` binds it to the process environment and only `boot::boot` \
          calls that, before any connection. If the new caller is a request-serving main's own \
          boot, update BOOT_GATE_CALLS with the reason."
     );

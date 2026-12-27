@@ -46,6 +46,8 @@ fn goal_vector(text: &str) -> Vec<f32> {
     let mut words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty() && !STOP_WORDS.contains(w))
+        // A real embedding hardly moves with a number, so none is counted.
+        .filter(|w| !w.bytes().all(|b| b.is_ascii_digit()))
         .collect();
     words.sort_unstable();
     words.dedup();
@@ -203,6 +205,27 @@ async fn a_reworded_goal_matches_the_existing_lineage_unless_forced(pool: PgPool
         "{unrelated}"
     );
     assert_eq!(row_count(&pool).await, base + 3);
+}
+
+/// Two goals that differ only in their date are two plans, though they embed
+/// to the same vector here; the same date worded another way is one plan
+/// (backlog b8dfc935; the rule's own tests are
+/// `epigraph-ingest-executor/tests/workflow_goal_token_match.rs`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn goals_that_differ_in_a_date_are_different_lineages(pool: PgPool) {
+    let (server, viewer) = server_with_goal_embedder(&pool).await;
+    let first = store(&server, &viewer, "Tidy the garden shed on 2026-10-22", None).await;
+    let next = store(&server, &viewer, "Tidy the garden shed on 2026-10-29", None).await;
+    assert_eq!(next["matched_existing"], serde_json::json!(false), "{next}");
+    assert_ne!(next["workflow_id"], first["workflow_id"], "{next}");
+
+    let reworded = store(&server, &viewer, "On 2026/10/29, tidy garden shed", None).await;
+    assert_eq!(
+        reworded["matched_existing"],
+        serde_json::json!(true),
+        "{reworded}"
+    );
+    assert_eq!(reworded["workflow_id"], next["workflow_id"], "{reworded}");
 }
 
 /// The exact goal of a row with NO goal embedding (rows stored before

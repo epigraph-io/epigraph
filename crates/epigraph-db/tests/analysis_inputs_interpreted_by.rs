@@ -132,14 +132,9 @@ async fn seed(pool: &PgPool) -> (Uuid, Uuid, Vec<Uuid>) {
 }
 
 /// Each linked input once, from every read, by when it was first linked and
-/// then by id; a link counts until it ends. The older column is dropped first,
-/// so a statement that names it fails here.
+/// then by id; a link counts until it ends.
 #[sqlx::test(migrations = "../../migrations")]
 async fn analysis_inputs_are_the_interpreted_by_edges_alone(pool: PgPool) {
-    sqlx::query("ALTER TABLE analyses DROP COLUMN IF EXISTS input_evidence_ids")
-        .execute(&pool)
-        .await
-        .expect("drop the older record");
     let (_scoped, bypass) = fixture::bypass(&pool).await;
     let (agent, claim, ev) = seed(&pool).await;
 

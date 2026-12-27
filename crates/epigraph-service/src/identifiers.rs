@@ -39,7 +39,9 @@ pub struct ResolveExternalIdParams {
                        (case ignored)."
     )]
     pub scheme: String,
-    #[schemars(description = "The external id within the scheme, matched exactly as written.")]
+    #[schemars(
+        description = "The external id within the scheme, matched as written (a doi in any letter case)."
+    )]
     pub id: String,
     #[schemars(description = "Most matches to return (default 10, at most 50).")]
     #[serde(default)]
@@ -104,7 +106,9 @@ pub struct ResolveIdPrefixParams {
     )]
     pub prefix: String,
 
-    #[schemars(description = "What the id names: claim (default), edge or paper.")]
+    #[schemars(
+        description = "What the id names: claim (default), edge, paper, evidence, run or analysis."
+    )]
     #[serde(default)]
     pub kind: Option<String>,
 
@@ -136,7 +140,7 @@ impl From<ClaimIdPrefixMatch> for PrefixMatch {
 #[derive(Debug, Serialize)]
 pub struct PrefixResolution {
     pub prefix: String,
-    /// Present for an edge or paper lookup; a claim lookup keeps the shape
+    /// Present for every kind but the claim; a claim lookup keeps the shape
     /// `resolve_claim_id_prefix` has always answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<&'static str>,
@@ -159,8 +163,9 @@ pub async fn resolve_id_prefix_on(
 ) -> Result<PrefixResolution, ServiceError> {
     let kind = match params.kind.as_deref() {
         None => IdPrefixKind::Claim,
-        Some(k) => IdPrefixKind::parse(k)
-            .ok_or_else(|| invalid_params("kind must be claim, edge or paper"))?,
+        Some(k) => IdPrefixKind::parse(k).ok_or_else(|| {
+            invalid_params("kind must be claim, edge, paper, evidence, run or analysis")
+        })?,
     };
     let (lo, hi) = id_prefix_bounds(&params.prefix).ok_or_else(|| {
         invalid_params(

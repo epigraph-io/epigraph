@@ -21,7 +21,7 @@
 //!   is what `CommitType::methodology`, `CommitType::initial_truth` and the
 //!   parser's confidence table give its commit type;
 //! - each inline-code `EPIGRAPH_*` variable is read (`"NAME"`) by
-//!   `ingest_git.rs` or the API server's `bin/server.rs`;
+//!   `ingest_git.rs` or the API server's `boot/start.rs`;
 //! - the `#N` reference limit ("up to N current claims") is the `limit` that
 //!   `find_claims_citing_pr` sends, and the edges' `if_not_exists` is set.
 //!
@@ -307,7 +307,7 @@ fn variant_of(commit_type: &str) -> String {
 fn the_walkthrough_quotes_only_values_and_limits_the_code_has() {
     let page = read("docs/intro/03-walkthroughs.md");
     let ingest_git = read("crates/epigraph-cli/src/bin/ingest_git.rs");
-    let server = read("crates/epigraph-api/src/bin/server.rs");
+    let server = read("crates/epigraph-api/src/boot/start.rs");
     let mut wrong = Vec::new();
 
     // Captured packets: methodology, initial truth, confidence.
