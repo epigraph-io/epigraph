@@ -1743,11 +1743,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; stamped: `screen_compound_target`
     // (the compound-target decomposition test, on the author-stamped transaction,
     // over the text the fn already read through the viewer). Its endpoint reads
-    // take the viewer.
+    // take the viewer. write (a lock): `EdgeRepository::lock_link_endpoints_shared`
+    // takes the shared per-claim link lock on every row's endpoints before the
+    // first write (#1594); it is an advisory lock and reads no table.
     (
         "batch_link_epistemic.rs",
         "batch_link_epistemic",
         &[
+            "EdgeRepository::lock_link_endpoints_shared",
             "claim_helper::begin_author_stamped_tx",
             "screen_compound_target",
         ],
