@@ -40,6 +40,39 @@ pub mod viewer_fixture;
 #[allow(unused_imports)]
 pub use split_state::split_state_with_maintenance as split_state;
 
+/// The private key of the fixture's signing server.
+const SERVER_KEY: [u8; 32] = [0x51; 32];
+
+fn server_signer() -> epigraph_crypto::AgentSigner {
+    epigraph_crypto::AgentSigner::from_bytes(&SERVER_KEY).expect("the server's key")
+}
+
+/// Give this database's server a signing key: [`signing_state`] then has it.
+/// Returns the signer agent.
+pub async fn register_server_key(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO agents (public_key, agent_type) VALUES ($1, 'system') RETURNING id",
+    )
+    .bind(server_signer().public_key().to_vec())
+    .fetch_one(pool)
+    .await
+    .expect("the server's signer agent")
+}
+
+/// [`split_state`], with the server's signing key where the database has it
+/// registered ([`register_server_key`]).
+pub async fn signing_state(pool: &PgPool) -> epigraph_api::AppState {
+    let key = server_signer();
+    let agent: Option<Uuid> = sqlx::query_scalar("SELECT id FROM agents WHERE public_key = $1")
+        .bind(key.public_key().to_vec())
+        .fetch_optional(pool)
+        .await
+        .expect("look the server's key up");
+    split_state(pool).await.with_edge_signer(
+        agent.map(|id| Arc::new(epigraph_api::edge_signer::ApiEdgeSigner::new(key, id))),
+    )
+}
+
 use std::sync::Arc;
 
 use epigraph_db::repos::privatization::{

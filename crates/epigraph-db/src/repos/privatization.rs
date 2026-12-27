@@ -4691,6 +4691,7 @@ impl PrivatizationRepository {
         after: Option<Uuid>,
         limit: i64,
         only: Option<&[Uuid]>,
+        signer: Option<crate::repos::EdgeSigningKey<'_>>,
     ) -> Result<Vec<SealManifestItem>, DbError> {
         let sql = viewer.splice(
             r"
@@ -4721,7 +4722,7 @@ impl PrivatizationRepository {
             .fetch_all(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
-        Self::seal_manifest_items_conn(conn, heads, "").await
+        Self::seal_manifest_items_conn(conn, heads, "", signer).await
     }
 
     /// The same rows a manifest page serves for `claim_ids`, read again by the
@@ -4738,6 +4739,7 @@ impl PrivatizationRepository {
     pub async fn seal_commit_rows_conn(
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
+        signer: Option<crate::repos::EdgeSigningKey<'_>>,
     ) -> Result<Vec<SealManifestItem>, DbError> {
         let heads = sqlx::query_as::<_, SealManifestHead>(
             "SELECT c.id, c.content, c.labels, c.properties \
@@ -4747,17 +4749,34 @@ impl PrivatizationRepository {
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
-        Self::seal_manifest_items_conn(conn, heads, "FOR NO KEY UPDATE").await
+        Self::seal_manifest_items_conn(conn, heads, "FOR NO KEY UPDATE", signer).await
+    }
+
+    /// [`seal_ledger::ledger_proof_refusal_conn`] as an error.
+    async fn require_ledger_proof_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+        signer: Option<crate::repos::EdgeSigningKey<'_>>,
+    ) -> Result<(), DbError> {
+        match seal_ledger::ledger_proof_refusal_conn(conn, claim_ids, signer).await? {
+            None => Ok(()),
+            Some(message) => Err(DbError::Refused {
+                kind: crate::errors::RefusalKind::State,
+                message,
+            }),
+        }
     }
 
     /// Add the version, evidence and provenance-ledger rows to `heads`, the last
-    /// inside the claim's `properties` ([`crate::repos::seal_ledger`]). `lock` is a row-locking
+    /// inside the claim's `properties`, signed by `signer`
+    /// ([`crate::repos::seal_ledger`]). `lock` is a row-locking
     /// clause, or empty; one body serves the manifest and the commit so the two
     /// cannot come to describe different sets of columns.
     async fn seal_manifest_items_conn(
         conn: &mut PgConnection,
         heads: Vec<SealManifestHead>,
         lock: &'static str,
+        signer: Option<crate::repos::EdgeSigningKey<'_>>,
     ) -> Result<Vec<SealManifestItem>, DbError> {
         if heads.is_empty() {
             return Ok(Vec::new());
@@ -4817,6 +4836,9 @@ impl PrivatizationRepository {
         for (claim_id, row) in seal_ledger::ledger_rows_conn(conn, &claim_ids).await? {
             ledger.entry(claim_id).or_default().push(row);
         }
+        if !ledger.is_empty() {
+            Self::require_ledger_proof_conn(conn, &claim_ids, signer).await?;
+        }
 
         Ok(heads
             .into_iter()
@@ -4826,7 +4848,11 @@ impl PrivatizationRepository {
                 labels,
                 properties: seal_ledger::fold_ledger_rows(
                     &properties,
-                    ledger.get(&claim_id).map_or(&[], Vec::as_slice),
+                    &seal_ledger::prove_ledger_rows(
+                        claim_id,
+                        ledger.remove(&claim_id).unwrap_or_default(),
+                        signer,
+                    ),
                 ),
                 versions: versions
                     .iter()
@@ -5559,6 +5585,7 @@ impl PrivatizationRepository {
 
         // 6b. The provenance ledger's rows about these claims and this evidence,
         //     whose values are in the ciphertext of statement 1.
+        Self::require_ledger_proof_conn(conn, &sealed, attest).await?;
         seal_ledger::seal_ledger_rows_conn(conn, &sealed).await?;
 
         // 7. The derived extractions. Deleted, not encrypted. EXCEPT an
@@ -5787,7 +5814,8 @@ impl PrivatizationRepository {
     ///
     /// # Every statement is bound to `group_id` or to a restored claim
     ///
-    /// The server cannot verify the plaintext it is handed: `content_hash` is
+    /// But for the ledger rows (below), the server cannot verify the plaintext
+    /// it is handed: `content_hash` is
     /// BLAKE3 over the CIPHERTEXT on the seal path, the route's unseal-side hash
     /// check is self-consistent by construction, and the key that would settle
     /// the question is one the server never holds. The scoping predicates are
@@ -5834,9 +5862,11 @@ impl PrivatizationRepository {
     /// # The provenance ledger IS restored
     ///
     /// Every ledger row the seal put in its sealed form gets back the payload
-    /// and digest the properties carried ([`crate::repos::seal_ledger`]). If
-    /// they do not cover all of them, the call is refused
-    /// (`DbError::Conflict`) after its first writes: the caller must roll back.
+    /// and digest the properties carried ([`crate::repos::seal_ledger`]). They
+    /// must carry the seal's own signature over them, checked before anything
+    /// is written (`DbError::Refused`, state). If they do not cover all of the
+    /// rows, the call is refused (`DbError::Conflict`) after its first writes:
+    /// the caller must roll back.
     ///
     /// # What unseal does NOT restore
     ///
@@ -5888,12 +5918,14 @@ impl PrivatizationRepository {
         // The seal folded the claims' ledger rows into the encrypted properties;
         // split them back out.
         let mut properties: Vec<serde_json::Value> = Vec::with_capacity(items.len());
-        let mut ledger: Vec<(Uuid, seal_ledger::LedgerRow)> = Vec::new();
+        let mut carried = std::collections::HashMap::with_capacity(items.len());
         for item in &items {
             let (own, rows) = seal_ledger::split_ledger_rows(&item.properties);
             properties.push(own);
-            ledger.extend(rows.into_iter().map(|row| (item.claim_id, row)));
+            carried.insert(item.claim_id, rows);
         }
+        // Before the first write: the claim rows still name the seal's signer.
+        seal_ledger::verify_carried_conn(conn, group_id, &carried).await?;
 
         // Bounded to rows that carry a ciphertext row BOUND TO THIS GROUP, so an
         // unseal can neither rewrite a claim that was never sealed nor reach a
@@ -6092,7 +6124,11 @@ impl PrivatizationRepository {
 
         // The provenance ledger, while the ciphertext rows are still there:
         // migration 519 admits the change only for a sealed record.
-        ledger.retain(|(claim_id, _)| restored.contains(claim_id));
+        let ledger: Vec<(Uuid, seal_ledger::LedgerRow)> = carried
+            .into_iter()
+            .filter(|(claim_id, _)| restored.contains(claim_id))
+            .flat_map(|(claim_id, c)| c.rows.into_iter().map(move |row| (claim_id, row)))
+            .collect();
         seal_ledger::restore_ledger_rows_conn(conn, &restored, &ledger).await?;
 
         // The ciphertext rows go LAST. `claim_encryption` is the predicate the

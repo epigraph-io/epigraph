@@ -2109,6 +2109,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "require_ledger_proof_conn",
+        "`seal_ledger::ledger_proof_refusal_conn`, below, as an error. Private to the repo.",
+    ),
+    (
+        "privatization.rs",
         "seal_manifest_items_conn",
         "READ of `claim_versions` and `evidence` for claim rows its two callers already read: \
          `seal_manifest_page_conn`, which carries the bypass witness, and \
@@ -2233,6 +2238,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          their evidence that the claim's owner group holds. Reached only through \
          `seal_manifest_items_conn`, whose entry gives the authority: the admin of a seal plan \
          encrypts every such row, so a viewer's predicate must not narrow the set.",
+    ),
+    (
+        "seal_ledger.rs",
+        "ledger_proof_refusal_conn",
+        "READ of whether any `provenance_log` row is about the claims of a seal, one bit that \
+         decides if the server must sign, plus the public keys of the server's own signer. Its \
+         callers are the seal, its manifest and a re-seal, each authorised for those claims.",
+    ),
+    (
+        "seal_ledger.rs",
+        "verify_carried_conn",
+        "READ of the signer and seal time of the claims an unseal is about to restore, and of \
+         whether they have a sealed ledger row. Called only by `unseal_claims_conn` in its \
+         maintenance transaction, bounded to claims sealed for its group; it returns only a \
+         refusal.",
     ),
     (
         "seal_ledger.rs",

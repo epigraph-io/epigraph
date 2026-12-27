@@ -8,11 +8,16 @@
 
 mod viewer_fixture;
 
+use epigraph_crypto::{AgentSigner, SignedEntity};
 use epigraph_db::repos::privatization::{
     PrivatizationRepository, SealCommitEvidence, SealCommitItem, SealCommitVersion,
     SealManifestItem, UnsealCommitEvidence, UnsealCommitItem, UnsealCommitVersion,
 };
-use epigraph_db::repos::seal_ledger::{SEALED_LEDGER_KEY, SEALED_PROPERTIES_KEY};
+use epigraph_db::repos::seal_ledger::{
+    ledger_digest, split_ledger_rows, NOT_PROVEN, NO_SIGNER, SEALED_LEDGER_KEY,
+    SEALED_PROPERTIES_KEY, UNVERIFIABLE,
+};
+use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::DbError;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -26,6 +31,30 @@ struct World {
     author: Uuid,
     group: Uuid,
     client: Uuid,
+    /// The server's signing key and the agent it is registered for.
+    server: AgentSigner,
+    server_id: Uuid,
+}
+
+impl World {
+    fn key(&self) -> EdgeSigningKey<'_> {
+        EdgeSigningKey {
+            signer: &self.server,
+            signer_id: self.server_id,
+        }
+    }
+}
+
+/// An agent whose registered key is `signer`'s.
+async fn agent_for(pool: &PgPool, signer: &AgentSigner) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO agents (public_key, agent_type, created_at) \
+         VALUES ($1, 'system', now() - interval '1 day') RETURNING id",
+    )
+    .bind(signer.public_key().to_vec())
+    .fetch_one(pool)
+    .await
+    .expect("a keyed agent")
 }
 
 async fn world(pool: &PgPool) -> World {
@@ -49,10 +78,14 @@ async fn world(pool: &PgPool) -> World {
     .execute(pool)
     .await
     .expect("an oauth client");
+    let server = AgentSigner::generate();
+    let server_id = agent_for(pool, &server).await;
     World {
         author,
         group,
         client,
+        server,
+        server_id,
     }
 }
 
@@ -126,9 +159,9 @@ async fn ledger(pool: &PgPool) -> Vec<(Uuid, String)> {
         .expect("read the ledger")
 }
 
-async fn manifest(pool: &PgPool, claims: &[Uuid]) -> Vec<SealManifestItem> {
+async fn manifest(pool: &PgPool, w: &World, claims: &[Uuid]) -> Vec<SealManifestItem> {
     let mut tx = pool.begin().await.expect("begin");
-    let items = PrivatizationRepository::seal_commit_rows_conn(&mut tx, claims)
+    let items = PrivatizationRepository::seal_commit_rows_conn(&mut tx, claims, Some(w.key()))
         .await
         .expect("the rows a seal covers");
     tx.commit().await.expect("commit");
@@ -195,14 +228,22 @@ async fn try_seal(
     w: &World,
     items: &[SealCommitItem],
 ) -> Result<Vec<Uuid>, DbError> {
+    try_seal_as(pool, w, items, Some(w.key())).await
+}
+
+async fn try_seal_as(
+    pool: &PgPool,
+    w: &World,
+    items: &[SealCommitItem],
+    key: Option<EdgeSigningKey<'_>>,
+) -> Result<Vec<Uuid>, DbError> {
     let (scoped, _viewer) = viewer_fixture::bypass(pool).await;
     let (mut conn, _lease) = scoped
         .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::PrivatizationApply)
         .await
         .expect("maintenance connection");
     let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
-    let sealed =
-        PrivatizationRepository::seal_claims_conn(&mut tx, w.group, 0, items, None).await?;
+    let sealed = PrivatizationRepository::seal_claims_conn(&mut tx, w.group, 0, items, key).await?;
     tx.commit().await.expect("commit");
     Ok(sealed)
 }
@@ -256,8 +297,8 @@ async fn a_seal_covers_the_ledger_rows_and_an_unseal_restores_them_exactly(pool:
     let before = ledger(&pool).await;
     let own = properties(&pool, s.claim).await;
 
-    let items = manifest(&pool, &[s.claim]).await;
-    let served = items[0].properties[SEALED_LEDGER_KEY]
+    let items = manifest(&pool, &w, &[s.claim]).await;
+    let served = items[0].properties[SEALED_LEDGER_KEY]["rows"]
         .as_array()
         .expect("the manifest carries the rows");
     assert_eq!(served.len(), s.rows.len());
@@ -323,7 +364,7 @@ async fn a_dump_after_a_seal_holds_no_ledger_value_or_digest(pool: PgPool) {
             .map(|t| blake3::hash(t.as_bytes()).to_hex().to_string())
     };
 
-    let items = manifest(&pool, &[s.claim]).await;
+    let items = manifest(&pool, &w, &[s.claim]).await;
     try_seal(&pool, &w, &[sealed_form(&items[0])])
         .await
         .expect("seal");
@@ -352,7 +393,7 @@ async fn a_ledger_row_another_group_holds_is_neither_served_nor_changed(pool: Pg
         .expect("a row that stayed with its former group");
     let before = ledger(&pool).await;
 
-    let items = manifest(&pool, &[s.claim]).await;
+    let items = manifest(&pool, &w, &[s.claim]).await;
     let served = items[0].properties[SEALED_LEDGER_KEY].to_string();
     assert!(!served.contains(&s.rows[1].to_string()), "{served}");
     try_seal(&pool, &w, &[sealed_form(&items[0])])
@@ -375,9 +416,9 @@ async fn any_properties_survive_a_seal_beside_the_ledger_rows(pool: PgPool) {
     for own in [
         json!([1, 2]),
         json!({ SEALED_PROPERTIES_KEY: {"a": 1} }),
-        json!({ SEALED_LEDGER_KEY: [
+        json!({ SEALED_LEDGER_KEY: {"rows": [
             {"id": victim.rows[1], "payload": "[\"forged\"]", "content_hash": "00"}
-        ]}),
+        ]}}),
     ] {
         let s = subject(&pool, &w, "text").await;
         sqlx::query("UPDATE claims SET properties = $2 WHERE id = $1")
@@ -387,7 +428,7 @@ async fn any_properties_survive_a_seal_beside_the_ledger_rows(pool: PgPool) {
             .await
             .expect("properties");
         let before = ledger(&pool).await;
-        let items = manifest(&pool, &[s.claim]).await;
+        let items = manifest(&pool, &w, &[s.claim]).await;
         try_seal(&pool, &w, &[sealed_form(&items[0])])
             .await
             .expect("seal");
@@ -399,15 +440,52 @@ async fn any_properties_survive_a_seal_beside_the_ledger_rows(pool: PgPool) {
     }
 }
 
-/// An unseal whose properties do not carry every sealed ledger row of the claim
-/// is refused, and one claim's properties cannot restore another's row.
+/// `item` with its ledger rows changed by `edit`, the proof as it was.
+fn edited(item: &SealManifestItem, edit: impl FnOnce(&mut Vec<Value>)) -> SealManifestItem {
+    let mut item = item.clone();
+    edit(
+        item.properties[SEALED_LEDGER_KEY]["rows"]
+            .as_array_mut()
+            .expect("the ledger rows"),
+    );
+    item
+}
+
+/// `item` with its ledger rows signed by `signer`, over `claim`'s id.
+fn proven_by(item: &SealManifestItem, claim: Uuid, signer: &AgentSigner) -> SealManifestItem {
+    let mut item = item.clone();
+    let rows = split_ledger_rows(&item.properties).1.rows;
+    let carrier = &mut item.properties[SEALED_LEDGER_KEY];
+    carrier["signature"] = json!(hex::encode(
+        signer.sign_entity(SignedEntity::SealedLedger, &ledger_digest(claim, &rows))
+    ));
+    carrier["public_key"] = json!(hex::encode(signer.public_key()));
+    item
+}
+
+/// The unseal of `item` is refused with `code` and changes no ledger row.
+async fn assert_refused(pool: &PgPool, w: &World, item: &SealManifestItem, code: &str, what: &str) {
+    let state = ledger(pool).await;
+    let refused = try_unseal(pool, w, &[opened(item)]).await;
+    match refused {
+        Err(DbError::Refused { message, .. }) => {
+            assert!(message.starts_with(code), "{what}: {message}");
+        }
+        other => panic!("{what}: {other:?}"),
+    }
+    assert_eq!(ledger(pool).await, state, "{what}: something was written");
+}
+
+/// An unseal restores the ledger rows the seal took, whole, or nothing: rows
+/// that were changed, left out, added or taken from another claim are refused.
 #[sqlx::test(migrations = "../../migrations")]
-async fn an_unseal_that_does_not_restore_every_ledger_row_is_refused(pool: PgPool) {
+async fn an_unseal_restores_only_the_rows_the_seal_took(pool: PgPool) {
     let w = world(&pool).await;
     let a = subject(&pool, &w, "a").await;
     let b = subject(&pool, &w, "b").await;
+    let before = ledger(&pool).await;
     // The manifest is ordered by claim id: put `a` first.
-    let mut items = manifest(&pool, &[a.claim, b.claim]).await;
+    let mut items = manifest(&pool, &w, &[a.claim, b.claim]).await;
     items.sort_by_key(|item| item.claim_id != a.claim);
     let sealed: Vec<SealCommitItem> = items.iter().map(sealed_form).collect();
     try_seal(&pool, &w, &sealed).await.expect("seal");
@@ -415,52 +493,218 @@ async fn an_unseal_that_does_not_restore_every_ledger_row_is_refused(pool: PgPoo
 
     let mut bare = items[0].clone();
     bare.properties = json!({});
-    let mut short = items[0].clone();
-    short.properties[SEALED_LEDGER_KEY]
-        .as_array_mut()
-        .unwrap()
-        .pop();
-    let mut no_payload = items[0].clone();
-    for row in no_payload.properties[SEALED_LEDGER_KEY]
-        .as_array_mut()
-        .unwrap()
-    {
-        row["payload"] = Value::Null;
-    }
-    let mut of_b = items[0].clone();
-    of_b.properties = items[1].properties.clone();
-    for (what, item) in [
-        ("none", bare),
-        ("one short", short),
-        ("a payload dropped", no_payload),
-        ("another claim's", of_b),
-    ] {
-        let refused = try_unseal(&pool, &w, &[opened(&item)]).await;
-        assert!(
-            matches!(refused, Err(DbError::Conflict { .. })),
-            "{what}: {refused:?}"
-        );
-        assert_eq!(ledger(&pool).await, state, "{what}: something was written");
-    }
+    let refused = try_unseal(&pool, &w, &[opened(&bare)]).await;
+    assert!(
+        matches!(refused, Err(DbError::Conflict { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(ledger(&pool).await, state);
 
-    // Beside its own rows, a claim that carries another's changes only its own.
-    let mut both = items[0].clone();
-    let foreign = items[1].properties[SEALED_LEDGER_KEY]
+    let item = &items[0];
+    let with_payload = |rows: &mut Vec<Value>| {
+        rows.iter()
+            .position(|r| r["payload"].is_string())
+            .expect("a patch row")
+    };
+    let foreign = items[1].properties[SEALED_LEDGER_KEY]["rows"]
         .as_array()
         .unwrap()
         .clone();
-    both.properties[SEALED_LEDGER_KEY]
-        .as_array_mut()
+    let mut of_b = item.clone();
+    of_b.properties = items[1].properties.clone();
+    let mut unsigned = item.clone();
+    unsigned.properties[SEALED_LEDGER_KEY]
+        .as_object_mut()
         .unwrap()
-        .extend(foreign);
-    try_unseal(&pool, &w, &[opened(&both)])
-        .await
-        .expect("unseal");
-    let after = ledger(&pool).await;
-    assert_eq!(state.len(), after.len());
-    for ((id, was), (_, is)) in state.iter().zip(&after) {
-        assert_eq!(was == is, b.rows.contains(id), "was {was}\nis {is}");
+        .remove("signature");
+    let other = AgentSigner::generate();
+    let mut other_signature = proven_by(item, item.claim_id, &other);
+    other_signature.properties[SEALED_LEDGER_KEY]["public_key"] =
+        item.properties[SEALED_LEDGER_KEY]["public_key"].clone();
+    for (what, item) in [
+        (
+            "another payload",
+            edited(item, |rows| {
+                let i = with_payload(rows);
+                rows[i]["payload"] = json!("[\"other\"]");
+            }),
+        ),
+        (
+            "another digest",
+            edited(item, |rows| {
+                rows[0]["content_hash"] = json!("00".repeat(32))
+            }),
+        ),
+        (
+            "a payload dropped",
+            edited(item, |rows| {
+                let i = with_payload(rows);
+                rows[i]["payload"] = Value::Null;
+            }),
+        ),
+        ("one row short", edited(item, |rows| drop(rows.pop()))),
+        (
+            "another claim's rows beside its own",
+            edited(item, |rows| rows.extend(foreign)),
+        ),
+        ("another claim's rows and proof", of_b),
+        (
+            "its rows, signed for another claim",
+            proven_by(item, b.claim, &w.server),
+        ),
+        ("no signature", unsigned),
+        ("another key's signature", other_signature),
+    ] {
+        assert_refused(&pool, &w, &item, NOT_PROVEN, what).await;
     }
+
+    // Its rows signed by a key of another agent, itself a registered one.
+    agent_for(&pool, &other).await;
+    let mut forged = edited(item, |rows| {
+        let i = with_payload(rows);
+        rows[i]["payload"] = json!("[\"other\"]");
+    });
+    forged = proven_by(&forged, forged.claim_id, &other);
+    assert_refused(&pool, &w, &forged, UNVERIFIABLE, "another agent's").await;
+
+    let all: Vec<UnsealCommitItem> = items.iter().map(opened).collect();
+    try_unseal(&pool, &w, &all).await.expect("unseal");
+    assert_eq!(ledger(&pool).await, before);
+}
+
+/// Record that the server's key was replaced: its row says `status`, and the
+/// agent has a new key.
+async fn replace_server_key(pool: &PgPool, w: &World, status: &str) {
+    sqlx::query(
+        "INSERT INTO agent_keys (agent_id, public_key, key_type, status, valid_from, valid_until, \
+                                 revocation_reason) \
+         VALUES ($1, $2, 'signing', $3, now() - interval '1 day', now(), \
+                 CASE WHEN $3 = 'revoked' THEN 'test' END)",
+    )
+    .bind(w.server_id)
+    .bind(w.server.public_key().to_vec())
+    .bind(status)
+    .execute(pool)
+    .await
+    .expect("the old key's row");
+    sqlx::query("UPDATE agents SET public_key = $2 WHERE id = $1")
+        .bind(w.server_id)
+        .bind(AgentSigner::generate().public_key().to_vec())
+        .execute(pool)
+        .await
+        .expect("the new key");
+}
+
+/// The proof is checked against the recorded key of whoever signed the sealed
+/// claim, so a rotated key still opens what it sealed, and so does a claim
+/// whose signature was revoked meanwhile. A REVOKED KEY opens nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_opens_after_the_servers_key_changed(pool: PgPool) {
+    let w = world(&pool).await;
+    let kept = subject(&pool, &w, "kept").await;
+    let unsigned = subject(&pool, &w, "unsigned").await;
+    let before = ledger(&pool).await;
+    let items = manifest(&pool, &w, &[kept.claim, unsigned.claim]).await;
+    let sealed: Vec<SealCommitItem> = items.iter().map(sealed_form).collect();
+    try_seal(&pool, &w, &sealed).await.expect("seal");
+
+    // What `epigraph_revoke_claim_signature` (migration 498) records and does.
+    sqlx::query(
+        "INSERT INTO claim_signature_revocations \
+             (claim_id, previous_signature, previous_signer_id, previous_content_hash, \
+              revoked_by, reason) \
+         SELECT id, signature, signer_id, content_hash, $2, 'test' FROM claims WHERE id = $1",
+    )
+    .bind(unsigned.claim)
+    .bind(w.author)
+    .execute(&pool)
+    .await
+    .expect("the revocation");
+    sqlx::query("UPDATE claims SET signature = NULL, signer_id = NULL WHERE id = $1")
+        .bind(unsigned.claim)
+        .execute(&pool)
+        .await
+        .expect("unsign");
+
+    replace_server_key(&pool, &w, "rotated").await;
+    let all: Vec<UnsealCommitItem> = items.iter().map(opened).collect();
+    let mut restored = try_unseal(&pool, &w, &all).await.expect("unseal");
+    restored.sort_unstable();
+    let mut want = [kept.claim, unsigned.claim];
+    want.sort_unstable();
+    assert_eq!(restored, want);
+    assert_eq!(ledger(&pool).await, before);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_proof_by_a_revoked_key_is_refused(pool: PgPool) {
+    let w = world(&pool).await;
+    let s = subject(&pool, &w, "text").await;
+    let items = manifest(&pool, &w, &[s.claim]).await;
+    try_seal(&pool, &w, &[sealed_form(&items[0])])
+        .await
+        .expect("seal");
+    replace_server_key(&pool, &w, "revoked").await;
+    assert_refused(&pool, &w, &items[0], UNVERIFIABLE, "revoked").await;
+}
+
+/// Ledger rows are sealed only with a proof the unseal will accept; a claim
+/// with none needs no key.
+#[sqlx::test(migrations = "../../migrations")]
+async fn ledger_rows_are_not_sealed_without_an_admitted_key(pool: PgPool) {
+    let w = world(&pool).await;
+    let s = subject(&pool, &w, "text").await;
+    let items = manifest(&pool, &w, &[s.claim]).await;
+    let unregistered = AgentSigner::generate();
+    let foreign = EdgeSigningKey {
+        signer: &unregistered,
+        signer_id: w.server_id,
+    };
+    let before = ledger(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    for key in [None, Some(foreign)] {
+        let read = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[s.claim], key).await;
+        let seal = try_seal_as(&pool, &w, &[sealed_form(&items[0])], key).await;
+        for refused in [read.map(|_| ()), seal.map(|_| ())] {
+            match refused {
+                Err(DbError::Refused { message, .. }) => {
+                    assert!(message.starts_with(NO_SIGNER), "{message}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert_eq!(ledger(&pool).await, before);
+
+    let plain = viewer_fixture::seed_group_claim(&pool, w.author, w.group, "no rows").await;
+    let rows = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[plain], None)
+        .await
+        .expect("no ledger rows, no key");
+    drop(conn);
+    try_seal_as(&pool, &w, &[sealed_form(&rows[0])], None)
+        .await
+        .expect("seal");
+}
+
+/// The rows of a sealed claim in their sealed form are never served, so they
+/// are never signed as if they were values.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_row_is_not_served_again(pool: PgPool) {
+    let w = world(&pool).await;
+    let s = subject(&pool, &w, "text").await;
+    let items = manifest(&pool, &w, &[s.claim]).await;
+    try_seal(&pool, &w, &[sealed_form(&items[0])])
+        .await
+        .expect("seal");
+    let later = ledger_row(&pool, &w, "claim", s.claim, Some("[7]"), "later").await;
+    let again = manifest(&pool, &w, &[s.claim]).await;
+    let ids: Vec<Uuid> = split_ledger_rows(&again[0].properties)
+        .1
+        .rows
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ids, [later]);
 }
 
 /// `UPDATE provenance_log SET <set> WHERE id = <row>` on a maintenance
@@ -512,7 +756,7 @@ async fn the_guard_admits_only_the_sealed_form_of_a_sealed_records_row(pool: PgP
     }
 
     // Claim sealed, evidence row not named by the commit: its ledger rows stay.
-    let mut items = manifest(&pool, &[s.claim]).await;
+    let mut items = manifest(&pool, &w, &[s.claim]).await;
     let full = sealed_form(&items[0]);
     items[0].evidence.clear();
     let before = ledger(&pool).await;
@@ -660,7 +904,7 @@ async fn the_519_undo_waits_for_the_sealed_rows(pool: PgPool) {
     let w = world(&pool).await;
     let s = subject(&pool, &w, "text").await;
     let before = ledger(&pool).await;
-    let items = manifest(&pool, &[s.claim]).await;
+    let items = manifest(&pool, &w, &[s.claim]).await;
     try_seal(&pool, &w, &[sealed_form(&items[0])])
         .await
         .expect("seal");

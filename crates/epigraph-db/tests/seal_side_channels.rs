@@ -1106,7 +1106,7 @@ async fn the_seal_skips_evidence_another_group_holds_on_the_claim(pool: PgPool) 
         .expect("hold the row in the other group");
 
     let mut conn = pool.acquire().await.expect("acquire");
-    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim])
+    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim], None)
         .await
         .expect("tcb shape");
     drop(conn);
@@ -1526,7 +1526,7 @@ async fn the_tcb_shape_is_read_from_the_database_not_from_the_manifest(pool: PgP
         .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::PrivatizationSelection)
         .await
         .expect("maintenance connection");
-    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim])
+    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim], None)
         .await
         .expect("tcb shape");
     assert_eq!(shape.len(), 1);

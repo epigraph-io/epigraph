@@ -2393,6 +2393,7 @@ pub async fn seal_manifest(
         params.cursor,
         limit,
         only.as_deref(),
+        state.edge_signing_key(),
     )
     .await?;
 
@@ -2659,9 +2660,13 @@ pub async fn seal_commit(
     }
 
     // 6. The values the client encrypted are the values these rows hold now.
-    let rows = PrivatizationRepository::seal_commit_rows_conn(&mut tx, &claim_ids)
-        .await
-        .map_err(plan_write_error)?;
+    let rows = PrivatizationRepository::seal_commit_rows_conn(
+        &mut tx,
+        &claim_ids,
+        state.edge_signing_key(),
+    )
+    .await
+    .map_err(plan_write_error)?;
     if seal_manifest_digest(&rows)? != body.manifest_digest {
         return Err(ApiError::Conflict {
             reason: "the manifest digest does not describe these claims as they are now; a claim, \
@@ -2801,7 +2806,14 @@ pub async fn unseal_manifest(
     let active_epoch =
         PrivatizationRepository::active_epoch_conn(&mut *maint, plan.target_group_id).await?;
     let page_ids: Vec<Uuid> = items.iter().map(|i| i.claim_id).collect();
-    let seal_refusal = reseal_refusal(&mut *maint, &plan, active_epoch, &page_ids).await?;
+    let seal_refusal = reseal_refusal(
+        &mut *maint,
+        &plan,
+        active_epoch,
+        &page_ids,
+        state.edge_signing_key(),
+    )
+    .await?;
     let left_open = PrivatizationRepository::left_open_by_reseal_conn(
         &mut *maint,
         plan.target_group_id,
@@ -2944,7 +2956,9 @@ pub async fn unseal_manifest(
 /// BLAKE3 over the caller's own supplied plaintext, self-consistent by
 /// construction, and the server holds no key with which to check the plaintext
 /// against the ciphertext it stored. That is precisely why the scoping
-/// predicates carry the whole weight.
+/// predicates carry the whole weight. The one exception is the claim's
+/// provenance rows, which return with the server's signature over them
+/// (`epigraph_db::repos::seal_ledger`).
 ///
 /// **The evidence rows have a job of their own.** The seal nulled
 /// `evidence.embedding` too, and no backfill fills that column, so each figure of
@@ -2958,8 +2972,9 @@ pub async fn unseal_manifest(
 /// incomplete cover; `401` no auth context; `403` §6.6; `404` no such plan;
 /// `409` a plan that is not `mode='seal'` or is in a state no ceremony runs in, a
 /// claim that holds another ciphertext than the one the entry names, a claim
-/// sealed under another group's key, or a `reseal` naming a claim that could not
-/// be sealed again; `500` a database fault.
+/// sealed under another group's key, a `reseal` naming a claim that could not
+/// be sealed again, or provenance rows that are
+/// not the seal's (`SLP01`) or whose signature cannot be checked (`SLP02`); `500` a database fault.
 #[cfg(feature = "db")]
 pub async fn unseal_commit(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -3148,9 +3163,10 @@ pub async fn unseal_commit(
         let epoch = PrivatizationRepository::active_epoch_conn(&mut tx, plan.target_group_id)
             .await
             .map_err(plan_write_error)?;
-        if let Some(reason) = reseal_refusal(&mut tx, &plan, epoch, &claim_ids)
-            .await
-            .map_err(plan_write_error)?
+        if let Some(reason) =
+            reseal_refusal(&mut tx, &plan, epoch, &claim_ids, state.edge_signing_key())
+                .await
+                .map_err(plan_write_error)?
         {
             return Err(ApiError::Conflict {
                 reason: format!("nothing was opened for this re-seal: {reason}"),
@@ -3288,6 +3304,7 @@ async fn reseal_refusal(
     plan: &epigraph_db::repos::privatization::PlanRow,
     active_epoch: Option<i32>,
     claim_ids: &[Uuid],
+    signer: Option<epigraph_db::repos::EdgeSigningKey<'_>>,
 ) -> Result<Option<String>, epigraph_db::DbError> {
     use epigraph_db::repos::privatization::PrivatizationRepository;
 
@@ -3315,7 +3332,7 @@ async fn reseal_refusal(
             return Ok(Some(e.to_string()));
         }
     }
-    Ok(None)
+    epigraph_db::repos::seal_ledger::ledger_proof_refusal_conn(conn, claim_ids, signer).await
 }
 
 /// Refuse a plan that cannot be sealed yet.

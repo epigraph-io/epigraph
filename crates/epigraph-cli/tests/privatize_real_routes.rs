@@ -132,6 +132,7 @@ impl Rig {
             claims.push(claim);
         }
         let plan = applied_plan(pool, &world, &claims).await;
+        fx::register_server_key(pool).await;
 
         let way = Arc::new(Mutex::new(Way::default()));
         let on_the_way = {
@@ -161,7 +162,7 @@ impl Rig {
             )
             .layer(axum::Extension(fx::auth_for(world.actor)))
             .layer(axum::middleware::from_fn(on_the_way))
-            .with_state(fx::split_state(pool).await);
+            .with_state(fx::signing_state(pool).await);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
