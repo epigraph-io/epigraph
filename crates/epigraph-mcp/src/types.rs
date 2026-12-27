@@ -464,7 +464,7 @@ pub struct GetClaimParams {
     #[schemars(
         description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
                        including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
-                       Never stored. Cannot be combined with frame_id or perspective_id."
+                       Absent on a compound or a claim with no input you may read. Never stored. Cannot be combined with frame_id or perspective_id."
     )]
     #[serde(default)]
     pub viewer_lens: Option<bool>,
@@ -1643,7 +1643,7 @@ pub struct GetBeliefParams {
     #[schemars(
         description = "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, \
                        including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. \
-                       Never stored. Cannot be combined with frame_id or perspective_id."
+                       Absent on a compound or a claim with no input you may read. Never stored. Cannot be combined with frame_id or perspective_id."
     )]
     #[serde(default)]
     pub viewer_lens: Option<bool>,
@@ -3226,9 +3226,9 @@ pub struct SupersedeClaimParams {
     #[schemars(description = "Why the previous claim is being superseded")]
     pub reason: String,
     #[schemars(
-        description = "correction (default: the old claim was wrong), update (it was right, and \
-                       what it describes changed) or restatement (the same, reworded). Recorded \
-                       only."
+        description = "correction (the old claim was wrong), update (it was right, and what it \
+                       describes changed) or restatement (the same, reworded). Recorded only; \
+                       omitted, it is recorded as not given."
     )]
     #[serde(default)]
     pub cause: Option<String>,
@@ -3600,8 +3600,10 @@ pub struct ShareClaimsWithTeamParams {
     pub reason: String,
 }
 
-/// `narrow_claims` (migration 396, backlog c83619e4).
+/// `narrow_claims` (migration 396, backlog c83619e4). An unknown field is refused,
+/// so that one this build does not know never turns a rehearsal into an act.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NarrowClaimsParams {
     #[schemars(
         description = "UUIDs to narrow (1 to 500): claims you or an agent you operate wrote, or ones your own share or publicize moved. All or nothing."
@@ -3613,18 +3615,34 @@ pub struct NarrowClaimsParams {
     )]
     pub to: String,
 
-    #[schemars(description = "Why. Required, and recorded in the claim.narrowed audit event.")]
-    pub reason: String,
+    #[schemars(
+        description = "Why; recorded in the claim.narrowed audit event. Required to act. Leave it out with dry_run: true, which refuses it: a server too old to know dry_run then refuses the call instead of acting."
+    )]
+    #[serde(default)]
+    pub reason: Option<String>,
+
+    #[schemars(
+        description = "true: say what would happen, including which author names would be hidden, and change nothing. Default false: the call acts."
+    )]
+    #[serde(default)]
+    pub dry_run: Option<bool>,
 }
 
 /// The response of `narrow_claims`.
 #[derive(Debug, Serialize)]
 pub struct NarrowClaimsResponse {
+    /// Whether this was a dry run: nothing was changed, and `results` and
+    /// `authors` say what would happen.
+    pub dry_run: bool,
     pub results: Vec<NarrowClaimsItem>,
     /// Saved revisions of these claims that are still with the wider audience;
     /// narrow them too to take the history back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
+    /// The authors your publicize or share had made readable with these claims:
+    /// `hidden`, or `kept` with why (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3965,6 +3983,13 @@ pub struct CheckSheafConsistencyResponse {
     pub sections: Vec<SheafSectionEntry>,
     pub min_radius_threshold: f64,
     pub max_radius: f64,
+    /// Claims whose shortfall against their supporters is competition inside
+    /// their alternative set: not in any section's radius, listed here with
+    /// the rivals and how much of its disbelief the strongest one transmits,
+    /// largest first. Cut off and truncated as `sections` is.
+    pub alternative_competition: Vec<epigraph_engine::NodeCompetition>,
+    /// How many there are before the truncation.
+    pub alternative_competition_count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -3998,6 +4023,13 @@ pub struct SheafCohomologyResponse {
     pub ignorance_drift_count: usize,
     pub obstructions: Vec<CdstObstructionEntry>,
     pub obstruction_count: usize,
+    /// Supporting edges whose shortfall is competition inside the target's
+    /// alternative set: in `edge_count`, but in no H1 sum and no obstruction.
+    /// Each says how much disbelief the strongest rival transmits. The 50
+    /// largest.
+    pub alternative_competition: Vec<epigraph_engine::EdgeCompetition>,
+    /// How many there are before the truncation.
+    pub alternative_competition_count: usize,
 }
 
 #[derive(Debug, Serialize)]

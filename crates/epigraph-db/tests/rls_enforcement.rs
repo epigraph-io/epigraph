@@ -2006,6 +2006,14 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              `created_at = now()`), i.e. the maintenance session or one of the acts' definers.",
         ),
         (
+            "security_events_author_act_privileged",
+            "author.scope_left",
+            "516's RESTRICTIVE insert policy for the author rows of those acts: its row-only arm \
+             (the event type is none of `author.widened`, `author.narrowed`, \
+             `author.scope_left`) says WHICH rows the restriction applies to, and grants \
+             nothing; as the entry above.",
+        ),
+        (
             "security_events_admin_borrow_privileged",
             "claims.admin_borrow",
             "439's RESTRICTIVE insert policy: its row-only arm (the event type is not \
@@ -2025,6 +2033,23 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              `security_events_read` and `security_events_elevated_read`, so every other row still \
              needs one of their session arms; a seal's touched-theme record also needs the \
              session arm beside it (`epigraph_bypass()`), i.e. the maintenance session.",
+        ),
+        (
+            "security_events_widening_repair_read",
+            "cascade.widening_continued",
+            "514's RESTRICTIVE read policy: its row-only arm (the event type is neither \
+             `cascade.widening_continued` nor a `cascade.belief_rederived_ids` of cause \
+             `widening`) says WHICH rows the restriction applies to, and grants nothing. A \
+             restrictive policy is AND-ed with the permissive `security_events_read` and \
+             `security_events_elevated_read`, so every other row still needs one of their session \
+             arms; those two also need the session arm beside it (`epigraph_bypass()`), i.e. the \
+             maintenance session.",
+        ),
+        (
+            "security_events_widening_repair_read",
+            "IS DISTINCT FROM 'widening'",
+            "514's RESTRICTIVE read policy, the rest of the row-only arm above: a \
+             `cascade.belief_rederived_ids` row of another cause is not restricted.",
         ),
         (
             "security_events_seal_themes_privileged",

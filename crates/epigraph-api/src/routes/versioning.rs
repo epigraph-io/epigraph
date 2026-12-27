@@ -156,9 +156,10 @@ pub struct SupersedeRequest {
     pub truth_value: f64,
     /// Why the claim is being superseded
     pub reason: String,
-    /// `correction` (the default: the old claim was wrong), `update` (it was
-    /// right, and what it describes changed) or `restatement` (the same,
-    /// reworded). Recorded only; any other value is refused.
+    /// `correction` (the old claim was wrong), `update` (it was right, and
+    /// what it describes changed) or `restatement` (the same, reworded).
+    /// Recorded only; any other value is refused. Omitted: recorded as not
+    /// given, never as one of the three.
     #[serde(default)]
     pub cause: Option<String>,
 }
@@ -449,8 +450,13 @@ pub async fn supersede_claim(
         &request.content,
         truth_value,
         &request.reason,
-        epigraph_db::SupersedeActor::new(acting_agent, epigraph_db::SupersedeTool::SupersedeClaim)
-            .with_cause(cause),
+        epigraph_db::SupersedeActor {
+            cause,
+            ..epigraph_db::SupersedeActor::new(
+                acting_agent,
+                epigraph_db::SupersedeTool::SupersedeClaim,
+            )
+        },
     )
     .await
     .map_err(|e| supersede_refusal(claim_id, e))?;

@@ -48,6 +48,10 @@
 //! principal and groups `ScopedPool` would stamp. Fixture rows are seeded on
 //! the superuser connection.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -3244,6 +3248,7 @@ async fn migration_166_refuses_to_restate_a_body_it_was_not_written_from(pool: P
         .run(&mut *conn)
         .await
         .expect_err("166 must refuse over a writer scope it was not written from");
+    release_migration_lock(&mut conn).await;
     drop(conn);
     let db = match &err {
         sqlx::migrate::MigrateError::ExecuteMigration(e, 166) => e,
@@ -3423,12 +3428,9 @@ async fn a_humans_supersede_of_an_attached_agents_claim_is_the_humans_after_the_
         async move {
             fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
                 stamp(&mut conn, h, &[h_group]).await;
-                sqlx::query("BEGIN")
-                    .execute(&mut *conn)
-                    .await
-                    .expect("begin");
+                let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
                 let r = epigraph_db::ClaimRepository::supersede_act_conn(
-                    &mut conn,
+                    &mut tx,
                     None,
                     epigraph_core::ClaimId::from(claim),
                     "a restatement after the end",
@@ -3441,16 +3443,13 @@ async fn a_humans_supersede_of_an_attached_agents_claim_is_the_humans_after_the_
                     Ok((successor, _)) => Some(
                         sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
                             .bind(successor)
-                            .fetch_one(&mut *conn)
+                            .fetch_one(&mut *tx)
                             .await
                             .expect("the successor's author"),
                     ),
                     Err(_) => None,
                 };
-                sqlx::query("ROLLBACK")
-                    .execute(&mut *conn)
-                    .await
-                    .expect("rollback");
+                tx.rollback().await.expect("rollback");
                 unstamp(&mut conn).await;
                 (conn, r.map(|_| author))
             })

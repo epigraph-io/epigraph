@@ -3571,6 +3571,11 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // a non-member owner it sees no other group's rows, deletes nothing and
     // raises nothing (fails OPEN, silently: the stale community belief stays).
     ("epigraph_community_member_clear_folds", 488),
+    // 504: the instance count behind the `epigraph_groups_reseal_required`
+    // gauge. It answers only in a frame that reads every row of the FORCEd
+    // `groups`; under a non-member owner it returns NULL and the gauge shows
+    // -1, not measured (no request is affected).
+    ("epigraph_groups_reseal_overdue", 504),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -5707,6 +5712,14 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_readable_set_bump(uuid[], uuid[])",
         false,
     ),
+    // 504: the API's gauge sampler calls it as the request DSN; without
+    // EXECUTE the gauge shows -1, not measured. It answers one number for the
+    // instance.
+    (
+        "epigraph_groups_reseal_overdue",
+        "public.epigraph_groups_reseal_overdue()",
+        true,
+    ),
 ];
 
 /// The registered signatures whose installing migration is not the one
@@ -6623,6 +6636,21 @@ mod definer_register_tests {
         "epigraph_merge_author_node",
         "epigraph_author_follow_merge",
         "epigraph_author_record_replay",
+        // 516: the steps of the narrowing that take the author records an act
+        // opened back, and the trigger that keeps where such a record came from.
+        // Each runs as the maintenance owner of `epigraph_narrow_claims` or
+        // `epigraph_widen_act_authors`, both registered above; no other role holds
+        // EXECUTE.
+        "epigraph_agent_scope_left",
+        "epigraph_author_take_back_candidates",
+        "epigraph_author_opened_affiliations",
+        "epigraph_affiliation_still_credited",
+        "epigraph_narrow_act_authors_lock",
+        "epigraph_narrow_act_authors",
+        // 516: the setting a rehearsal of that narrowing runs under, and the
+        // trigger that refuses to commit one. Neither reads a row.
+        "epigraph_narrowing_rehearsed",
+        "epigraph_narrowing_rehearsal_ends",
         // 503: the reason codes of the author merge and its undo, read by the
         // two definers, as `epigraph_maintenance`.
         "epigraph_author_merge_reasons",

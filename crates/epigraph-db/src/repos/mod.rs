@@ -251,8 +251,9 @@ pub use claim_theme::{
 };
 pub use claim_version::{ClaimVersionRepository, ClaimVersionRow};
 pub use claim_visibility::{
-    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
-    PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
+    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome,
+    NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome,
+    WriteTenancyReport,
 };
 pub use claim_withdrawal::{
     ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND,
@@ -356,7 +357,7 @@ pub use sources::{
     SourceAuthor, SourceCursor, SourceDetail, SourceEntry, SourceKind, SourceOverviewRepository,
     SourcePage, SourcePeople, SourcePerson, SourceQuery, SourceScope,
     SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX, SOURCE_AUTHORS_MAX,
-    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX,
+    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX, SOURCE_PEOPLE_STATEMENT_TIMEOUT,
 };
 pub use submit_idempotency::SubmitIdempotencyRepository;
 pub use trace::{ReasoningTraceRepository, TraceProvenanceStep};
@@ -365,10 +366,11 @@ pub use webhook::{WebhookSubscriptionRepository, WebhookSubscriptionRow};
 pub use workflow::{
     hierarchical_outcome_variance, validate_outcome_idempotency_key, validate_outcome_metrics,
     ExecutedClaim, FlatWorkflowClaim, FrozenPlanEdgeRow, FrozenPlanRead, FrozenPlanRow,
-    HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
-    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, PlanStructureEdgeRow, ReporterStanding,
-    ResolvedStep, ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
-    WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository,
+    GoalMatchCandidate, HierarchicalOutcomeCounters, HierarchicalOutcomeRecord,
+    HierarchicalOutcomeResult, HierarchicalWorkflowRow, NewHierarchicalOutcomeReport,
+    PlanStructureEdgeRow, ReporterStanding, ResolvedStep, ScoredHierarchicalWorkflowRow,
+    WorkflowGoalEmbeddingHit, WorkflowListRow, WorkflowRecallResult, WorkflowReferenceRow,
+    WorkflowRepository,
 };
 
 // Privacy / encryption repositories

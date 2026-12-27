@@ -749,3 +749,152 @@ async fn an_author_record_that_changed_meanwhile_answers_retry(pool: PgPool) {
     let done = publicize(&pool, &server, p.admin, "retry", false).await;
     assert_eq!(done["authors"][0]["outcome"], "widened", "{done}");
 }
+
+/// Migration 516: part of a document is published and taken back. The dry run
+/// names the author that would be hidden and changes nothing; the act hides it
+/// from a stranger; and the group's next document of that author is credited to
+/// the same record, not to a second one. Taken back with a whole document, whose
+/// record stays public, the author stays too. Mutation: drop the author step from
+/// `epigraph_narrow_claims`, or the kept key from `epigraph_agent_scope_left`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn taking_back_a_publication_hides_its_author(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    for (tag, name, orcid) in [
+        ("back-n", "Quillon Vantasse-Oberlin", None),
+        ("back-o", "Ysolde Marrentham", Some(ORCID)),
+    ] {
+        let team = VisibilityChoice::Team(Some(p.team));
+        let node = ingest(&pool, &server, p.admin, tag, (name, orcid), team).await;
+        let claim: Uuid = sqlx::query_scalar(
+            "SELECT target_id FROM edges WHERE source_id = $1 AND target_type = 'claim' \
+              ORDER BY target_id LIMIT 1",
+        )
+        .bind(node)
+        .fetch_one(&pool)
+        .await
+        .expect("a claim credited to the author");
+        let one = || vec![claim.to_string()];
+        tools::visibility::publicize_claims(
+            &server,
+            &viewer(&pool, p.admin).await,
+            PublicizeClaimsParams {
+                claim_ids: one(),
+                reason: "too early".to_string(),
+                dry_run: Some(false),
+                ..Default::default()
+            },
+            Some(&token(p.admin)),
+        )
+        .await
+        .expect("publicize one claim");
+        assert_eq!(find(&pool, &server, p.stranger, name).await, [node]);
+
+        let hidden =
+            serde_json::json!([{"agent_id": node, "outcome": "hidden", "display_name": name}]);
+        let preview = narrow(&pool, &server, p.admin, one(), Some(true)).await;
+        assert_eq!(preview["dry_run"], true, "{preview}");
+        assert_eq!(preview["authors"], hidden, "{preview}");
+        assert_eq!(find(&pool, &server, p.stranger, name).await, [node]);
+
+        // As the act's own `undo` call says it: no `dry_run`.
+        let done = narrow(&pool, &server, p.admin, one(), None).await;
+        assert_eq!(done["dry_run"], false, "{done}");
+        assert_eq!(done["authors"], hidden, "{done}");
+        assert_eq!(
+            find(&pool, &server, p.stranger, name).await,
+            Vec::<Uuid>::new()
+        );
+        assert!(card(&pool, &server, p.stranger, node).await.is_err());
+        assert_eq!(find(&pool, &server, p.member, name).await, [node]);
+
+        let next = format!("{tag}-next");
+        let team = VisibilityChoice::Team(Some(p.team));
+        let again = ingest(&pool, &server, p.admin, &next, (name, orcid), team).await;
+        assert_eq!(again, node, "the group's record of {name}");
+
+        publicize(&pool, &server, p.admin, &next, false).await;
+        let all: Vec<String> = claims_of(&pool, &next)
+            .await
+            .iter()
+            .map(Uuid::to_string)
+            .collect();
+        let done = narrow(&pool, &server, p.admin, all, None).await;
+        assert_eq!(
+            done["authors"],
+            serde_json::json!([{"agent_id": node, "outcome": "kept", "why": "still_named",
+                                "display_name": name}]),
+            "the document is still public: {done}"
+        );
+    }
+}
+
+/// `narrow_claims(to: group)` as `person`.
+async fn narrow(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    person: Uuid,
+    claim_ids: Vec<String>,
+    dry_run: Option<bool>,
+) -> Value {
+    json_of(
+        &tools::visibility::narrow_claims(
+            server,
+            &viewer(pool, person).await,
+            epigraph_mcp::types::NarrowClaimsParams {
+                claim_ids,
+                to: "group".to_string(),
+                reason: (dry_run != Some(true)).then(|| "not yet".to_string()),
+                dry_run,
+            },
+            Some(&token(person)),
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+        .unwrap_or_else(|e| panic!("narrow: {e}")),
+    )
+}
+
+/// `narrow_claims`' parameters before `dry_run` existed, as every server of that
+/// time reads them: a rehearsal, which leaves the reason out, is refused there. This
+/// server refuses a rehearsal with a reason, an act without one, and a field it does
+/// not know, and nothing changes.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rehearsal_leaves_the_reason_out(pool: PgPool) {
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Before {
+        claim_ids: Vec<String>,
+        to: String,
+        reason: String,
+    }
+    let (person, group) = fixture::seed_human_operator(&pool, "mcp-reh").await;
+    let claim = fixture::seed_group_claim(&pool, person, group, "early").await;
+    let args = serde_json::json!({"claim_ids": [claim], "to": "group", "dry_run": true});
+    let e = serde_json::from_value::<Before>(args.clone()).expect_err("refused");
+    assert!(e.to_string().contains("missing field `reason`"), "{e}");
+
+    let server = app_role_server(&pool).await;
+    let mut with_reason = args.clone();
+    with_reason["reason"] = serde_json::json!("not yet");
+    let mut neither = args.clone();
+    neither["dry_run"] = serde_json::json!(false);
+    for bad in [with_reason, neither] {
+        let params: epigraph_mcp::types::NarrowClaimsParams =
+            serde_json::from_value(bad).expect("known fields");
+        let e = tools::visibility::narrow_claims(
+            &server,
+            &viewer(&pool, person).await,
+            params,
+            Some(&token(person)),
+        )
+        .await
+        .expect_err("refused");
+        assert!(e.message.contains("reason"), "{}", e.message);
+    }
+    let mut unknown = args;
+    unknown["dryrun"] = serde_json::json!(true);
+    let e = serde_json::from_value::<epigraph_mcp::types::NarrowClaimsParams>(unknown)
+        .expect_err("unknown field");
+    assert!(e.to_string().contains("dryrun"), "{e}");
+}

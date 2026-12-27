@@ -131,8 +131,19 @@ pub fn build_app_with(state: AppState, extra: Router<AppState>) -> Router {
             state.clone(),
             security::security_headers,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .with_state(state)
+}
+
+/// The trace span for one request: method and path. Not the query string, which
+/// on `/auth/callback` is the authorization code and state.
+pub(crate) fn request_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
+    tracing::debug_span!(
+        "request",
+        method = %request.method(),
+        path = %request.uri().path(),
+        version = ?request.version(),
+    )
 }
 
 #[derive(Serialize)]

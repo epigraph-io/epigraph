@@ -12,7 +12,7 @@
 //!
 //! Two kinds of test live here, and the difference matters to a reader:
 //!
-//! * CONTRACT tests ((a1), (a2), (b), (c), (d)) pin behaviour the resolver is
+//! * CONTRACT tests ((a1), (a2), (b), (c), (d), the departed writer) pin behaviour the resolver is
 //!   built on. A change that fails one of them breaks every resolver.
 //! * CHARACTERIZATION tests ((e), (f), (g), (h), the outcome report, the
 //!   `executes` edge mutation) record what the code does TODAY, including
@@ -74,6 +74,12 @@
 //!   group-private plan a member's report resolves the steps, and a
 //!   non-member, which reads none of the plan's `executes` edges, is answered
 //!   404 (MCP: the unknown-id error) with nothing written.
+//! * A generation whose writer has LEFT the team (CONTRACT): it belongs to the
+//!   owning team, not to the member who wrote it, so ending that member's
+//!   membership changes nothing the resolver reads (`/plan`, the `AUTHORED`
+//!   edges) and nothing about running it: with the newer generation retired it
+//!   is the live head again, and a member starts a run of it and reports the
+//!   outcome. The member who left can neither read nor edit it.
 //! * `executes` edge mutation: only a live ADMIN of G rewrites `plan_index` or
 //!   retracts an `executes` edge of a G-private workflow, over REST and over
 //!   the stdio MCP tools; a plain writer, a reader and a non-member cannot, on
@@ -2140,4 +2146,203 @@ async fn the_operator_and_its_delegate_refill_a_planless_public_row_only_as_owne
         "the declared-signer refusal, not an internal error: {refused}"
     );
     assert_eq!(edges_from(&pool, out_wf).await, before, "nothing written");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A generation whose writer has left the team
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The distinct agents an `AUTHORED` edge credits with `workflow`'s plan
+/// items, and how many items carry one, as `token` reads them over REST.
+async fn plan_authors(
+    api: &Api,
+    token: &str,
+    plan: &Value,
+) -> (std::collections::BTreeSet<Uuid>, usize) {
+    let mut authors = std::collections::BTreeSet::new();
+    let mut credited = 0;
+    for item in plan["items"].as_array().expect("plan items") {
+        let claim = uuid_of(&item["claim_id"]);
+        let (status, edges) = api
+            .get(
+                &format!("/api/v1/edges?target_id={claim}&relationship=AUTHORED"),
+                token,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "AUTHORED edges of {claim}: {edges}");
+        let edges = edges.as_array().expect("an edge array");
+        credited += usize::from(!edges.is_empty());
+        authors.extend(edges.iter().map(|e| uuid_of(&e["source_id"])));
+    }
+    (authors, credited)
+}
+
+/// CONTRACT. A generation outlives its writer's membership: the team owns it.
+///
+/// A writer of G publishes generation 0, group-private in G; another member
+/// publishes generation 1. The first writer then leaves (its membership is
+/// revoked). A reader of G reads byte-for-byte the plan it read before, digest
+/// included, and the same `AUTHORED` credit, so a resolver that falls back to
+/// generation 0 verifies the same plan. Once generation 1 is deprecated, a run
+/// started by name locks generation 0 and its outcome is recorded. The writer
+/// who left reads none of it and cannot edit it.
+///
+/// Measured by mutation: a "the submitter is a live member of the owner group"
+/// condition added to `WorkflowRunRepository::live_head` fails the start by
+/// name; the same condition in `WorkflowRepository::frozen_plan`'s row read fails
+/// the plan comparison.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_generation_keeps_working_after_its_writer_leaves_the_team(pool: PgPool) {
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "departed-writer-admin").await;
+    let (leaver, _) = fixture::seed_agent_with_group(&pool, "departed-writer-leaver").await;
+    let (reader, _) = fixture::seed_agent_with_group(&pool, "departed-writer-reader").await;
+    let g = role_group(&pool, admin, reader).await;
+    add_member(&pool, g, leaver, "writer").await;
+    let api = Api::prod_shaped(&pool).await;
+
+    let name = "acme-departed-writer-plan";
+    let generation = |n: u64, steps: usize| {
+        let mut e = small_extraction(name, steps);
+        e["source"]["generation"] = json!(n);
+        e["tenancy"] = json!({"visibility": "group", "owner_group_id": g});
+        e
+    };
+    let g0 = uuid_of(
+        &api.ingest(&token(leaver, WRITE_SCOPES), &generation(0, 2))
+            .await["workflow_id"],
+    );
+    let g1 = uuid_of(
+        &api.ingest(&token(admin, WRITE_SCOPES), &generation(1, 3))
+            .await["workflow_id"],
+    );
+    assert_ne!(g0, g1, "two generations");
+
+    let as_reader = token(reader, READ_SCOPES);
+    let plan_uri = format!("/api/v1/workflows/{g0}/plan");
+    let (status, before) = api.get(&plan_uri, &as_reader).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert_eq!(uuid_of(&before["owner_group_id"]), g, "{before}");
+    assert!(
+        before["digest_echo"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("wfd1:")),
+        "CALIBRATION: the plan has a digest: {before}"
+    );
+    let items = before["items"].as_array().expect("items").len();
+    let authors = plan_authors(&api, &as_reader, &before).await;
+    assert_eq!(
+        authors,
+        ([leaver].into_iter().collect(), items),
+        "CALIBRATION: every item of generation 0 is credited to the member who will leave"
+    );
+
+    // The live authority read a resolver asks, here as the team's admin.
+    let authority_uri = format!("/api/v1/groups/{g}/authority/{leaver}");
+    let as_admin = token(admin, &["groups:authority"]);
+    let (status, body) = api.get(&authority_uri, &as_admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["writer"], true, "CALIBRATION: a live writer: {body}");
+    revoke_membership(&pool, g, leaver).await;
+    let (status, body) = api.get(&authority_uri, &as_admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["writer"], &body["admin"]),
+        (&json!(false), &json!(false)),
+        "CALIBRATION: the member has left: {body}"
+    );
+
+    // What a resolver reads is unchanged.
+    let (status, after) = api.get(&plan_uri, &as_reader).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after, before, "the same plan, digest and owner");
+    assert_eq!(plan_authors(&api, &as_reader, &after).await, authors);
+
+    // The member who left reads none of it and cannot edit the lineage.
+    let (status, body) = api.get(&plan_uri, &token(leaver, READ_SCOPES)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = api
+        .add_step(&token(leaver, WRITE_SCOPES), name, "a late step")
+        .await;
+    assert!(
+        status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND,
+        "the member who left edits nothing: {status} {body}"
+    );
+
+    let server = mcp_server(&pool, 0x5A).await;
+    let admin_auth = auth_for(admin);
+    let admin_view = epigraph_mcp::tools::viewer::request_viewer(&server, Some(&admin_auth))
+        .await
+        .expect("the admin's viewer");
+    let reader_auth = auth_for(reader);
+    let reader_view = epigraph_mcp::tools::viewer::request_viewer(&server, Some(&reader_auth))
+        .await
+        .expect("the reader's viewer");
+    let start = |workflow_id: Option<Uuid>, canonical_name: Option<&str>| {
+        let params = epigraph_mcp::types::StartWorkflowRunParams {
+            workflow_id: workflow_id.map(|w| w.to_string()),
+            canonical_name: canonical_name.map(str::to_string),
+            portability: None,
+        };
+        let (server, view) = (&server, &reader_view);
+        async move {
+            let out = epigraph_mcp::tools::workflow_run::start_workflow_run(server, view, params)
+                .await
+                .expect("a run starts");
+            serde_json::from_str::<Value>(&out.content[0].as_text().expect("text").text)
+                .expect("the run")
+        }
+    };
+
+    // By id while generation 1 is the live head, and by name once the team
+    // withdraws generation 1.
+    let run = start(Some(g0), None).await;
+    assert_eq!(uuid_of(&run["workflow_id"]), g0, "{run}");
+    let run = start(None, Some(name)).await;
+    assert_eq!(uuid_of(&run["workflow_id"]), g1, "CALIBRATION: {run}");
+    epigraph_mcp::tools::workflows::deprecate_workflow(
+        &server,
+        &admin_view,
+        epigraph_mcp::types::DeprecateWorkflowParams {
+            workflow_id: g1.to_string(),
+            reason: "generation 1 is broken".to_string(),
+            cascade: None,
+        },
+        Some(&admin_auth),
+    )
+    .await
+    .expect("the team withdraws generation 1");
+    let run = start(None, Some(name)).await;
+    assert_eq!(uuid_of(&run["workflow_id"]), g0, "{run}");
+    assert_eq!(run["wfd1"], before["digest_echo"], "the same plan: {run}");
+
+    epigraph_mcp::tools::workflow_hierarchical::report_hierarchical_outcome(
+        &server,
+        &reader_view,
+        epigraph_mcp::types::ReportHierarchicalOutcomeParams {
+            idempotency_key: None,
+            workflow_id: g0.to_string(),
+            success: true,
+            step_executions: serde_json::from_value(json!([
+                {"step_index": 0, "planned": "step 0", "actual": "done", "deviated": false}
+            ]))
+            .expect("step executions"),
+            outcome_details: "the fallback ran".to_string(),
+            quality: Some(1.0),
+            run_label: Some("departed-writer".to_string()),
+            metrics: None,
+            goal_text: None,
+            run_id: run["run_id"].as_str().map(str::to_string),
+        },
+        Some(&reader_auth),
+    )
+    .await
+    .expect("the run's report");
+    assert_eq!(use_count(&pool, g0).await, 1, "the outcome is recorded");
+    assert!(
+        matches!(
+            step_rows(&pool, g0, "departed-writer").await.as_slice(),
+            [Some(_)]
+        ),
+        "against a step of generation 0"
+    );
 }

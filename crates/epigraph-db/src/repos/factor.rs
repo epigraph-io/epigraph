@@ -1,10 +1,56 @@
 //! Factor graph persistence: factors and belief propagation messages.
 
+use std::collections::{BTreeSet, HashMap};
+
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::repos::edge::EDGE_IN_FORCE;
+
+/// The largest alternative set
+/// [`FactorRepository::in_force_alternative_sets`] returns. A set is a handful
+/// of routes to one goal; one past this is a chain of links joined by mistake,
+/// and it explains no obstruction. Not calibrated.
+pub const MAX_ALTERNATIVE_SET: usize = 100;
+
+/// For each distinct claim of `ids`, by id, the other members of its connected
+/// set over `links`; a claim alone, or in a set of more than `max` members, is
+/// left out.
+fn connected_sets(links: &[(Uuid, Uuid)], ids: &[Uuid], max: usize) -> Vec<(Uuid, Vec<Uuid>)> {
+    let mut next: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for (a, b) in links {
+        next.entry(*a).or_default().push(*b);
+        next.entry(*b).or_default().push(*a);
+    }
+    let mut set_of: HashMap<Uuid, usize> = HashMap::new();
+    let mut sets: Vec<BTreeSet<Uuid>> = Vec::new();
+    let mut out = Vec::new();
+    for id in ids.iter().copied().collect::<BTreeSet<Uuid>>() {
+        if !next.contains_key(&id) {
+            continue;
+        }
+        let at = set_of.get(&id).copied().unwrap_or_else(|| {
+            let mut set = BTreeSet::from([id]);
+            let mut open = vec![id];
+            while let Some(member) = open.pop() {
+                for other in &next[&member] {
+                    if set.insert(*other) {
+                        open.push(*other);
+                    }
+                }
+            }
+            set_of.extend(set.iter().map(|member| (*member, sets.len())));
+            sets.push(set);
+            sets.len() - 1
+        });
+        let set = &sets[at];
+        if (2..=max).contains(&set.len()) {
+            out.push((id, set.iter().copied().filter(|m| *m != id).collect()));
+        }
+    }
+    out
+}
 
 // ── BP under atom-level belief (SPEC §6.2, D3/D4) ──────────────────────────
 //
@@ -611,6 +657,53 @@ impl FactorRepository {
         q.fetch_all(&mut *conn).await.map_err(crate::DbError::from)
     }
 
+    /// The alternative sets the sheaf scan may let explain an obstruction
+    /// (`epigraph_engine::alternative_competition`), for each claim of `ids`
+    /// that has one: `(claim, the other members)`, by id.
+    ///
+    /// As [`Self::bp_alternative_sets`], and only over links the scan would
+    /// itself read: `alternative_of` edges that are committed and in force,
+    /// between CURRENT claims. A hidden, retired or withdrawn link joins no two
+    /// sets. A claim whose set has more than [`MAX_ALTERNATIVE_SET`] members is
+    /// left out, so its obstructions stay reported.
+    ///
+    /// The links are read once, by relationship, and connected here: a
+    /// recursive walk in SQL holds one row per pair of members, which grows
+    /// faster than the square of the set.
+    ///
+    /// # Errors
+    /// `DbError` when the statement fails.
+    pub async fn in_force_alternative_sets(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, Vec<Uuid>)>, crate::DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = viewer.splice(
+            "SELECT e.source_id, e.target_id FROM edges e \
+               JOIN claims s ON s.id = e.source_id \
+               JOIN claims t ON t.id = e.target_id \
+              WHERE e.relationship = 'alternative_of' \
+                AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                AND e.candidate_state = 'committed' \
+                AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                AND s.is_current AND t.is_current \
+                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:s} */ /* {VISIBILITY:t} */",
+            1,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid)>(&sql);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let links = q
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(crate::DbError::from)?;
+        Ok(connected_sets(&links, ids, MAX_ALTERNATIVE_SET))
+    }
+
     /// Upsert a BP message (factor↔variable, one direction).
     ///
     /// Needs a maintenance connection: since migration 345 the application
@@ -762,5 +855,42 @@ impl FactorRepository {
             .await
             .map_err(crate::DbError::from)?;
         Ok(result.rows_affected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    #[test]
+    fn links_in_either_direction_and_in_a_cycle_make_one_set() {
+        let links = [
+            (id(1), id(2)),
+            (id(3), id(2)),
+            (id(1), id(3)),
+            (id(4), id(5)),
+            (id(6), id(6)),
+        ];
+        assert_eq!(
+            connected_sets(&links, &[id(3), id(1), id(3), id(5), id(6), id(7)], 3),
+            vec![
+                (id(1), vec![id(2), id(3)]),
+                (id(3), vec![id(1), id(2)]),
+                (id(5), vec![id(4)]),
+            ]
+        );
+    }
+
+    /// A set past the limit is no set, whichever member asks; it is not cut.
+    #[test]
+    fn a_set_past_the_limit_is_left_out_whole() {
+        let chain: Vec<_> = (1..4).map(|n| (id(n), id(n + 1))).collect();
+        let ids: Vec<_> = (1..=4).map(id).collect();
+        assert_eq!(connected_sets(&chain, &ids, 4).len(), 4);
+        assert!(connected_sets(&chain, &ids, 3).is_empty());
     }
 }

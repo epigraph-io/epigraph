@@ -731,6 +731,131 @@ async fn a_run_published_during_naming_is_not_hidden(pool: PgPool) {
     assert_eq!(runs, vec![newer, read_run], "nothing was written");
 }
 
+/// A claim sealed while the model runs: the named copy of the run it was read
+/// from is stored without the claim's text and without a name, although the
+/// names came from texts read before the seal.
+///
+/// Verified to fail: without the check at the write the new run holds both.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_sealed_during_naming_leaves_nothing_in_the_named_run(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    let map = AtlasMap::Team(c.a);
+    let token = marker("A", 0);
+    build(&pool, &viewer, map, &[team_a_shape(&c)]).await;
+    let first = run_of(&name(&pool, &viewer, map, &echo()).await);
+    let holds = |levels: &[Stored]| {
+        levels
+            .iter()
+            .filter(|l| l.payload.to_string().contains(&token))
+            .count()
+    };
+    let read_run = build(&pool, &viewer, map, &[team_a_shape(&c)]).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let input = read_for_naming(&mut conn, &viewer, map).await.unwrap();
+    assert_eq!(input.source.id, read_run);
+    assert!(holds(&stored(&pool, first).await) > 0, "calibration");
+
+    let mut tx = pool.begin().await.unwrap();
+    fixture::seal_bare_claim(&mut tx, c.a, c.team_a[0]).await;
+    tx.commit().await.unwrap();
+    let report = name_and_write(
+        &mut conn,
+        &viewer,
+        &echo(),
+        input,
+        NameMapOptions {
+            map,
+            write: true,
+            max_calls: None,
+        },
+    )
+    .await
+    .expect("the named run is written");
+    let run = run_of(&report);
+    for r in [first, read_run, run] {
+        let levels = stored(&pool, r).await;
+        assert_eq!(holds(&levels), 0, "run {r}");
+        assert_eq!(names_in(&levels), Vec::<String>::new(), "run {r}");
+        for l in &levels {
+            parse_and_validate(&serde_json::to_vec(&l.payload).unwrap())
+                .unwrap_or_else(|v| panic!("a cleared level breaks the contract: {v}"));
+        }
+    }
+    let params: serde_json::Value =
+        sqlx::query_scalar("SELECT params FROM atlas_map_runs WHERE id = $1")
+            .bind(run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(params.get("naming").is_none(), "{params:#}");
+}
+
+/// A claim left the public map after the source run was built, before the naming
+/// read, and is sealed while the model runs. A newer run is served at that
+/// moment, and is undone before the naming writes, so the source is the latest
+/// run again. The named copy is stored without the claim's text and without a
+/// name, as the source is.
+///
+/// Verified to fail: with the counters of the naming's own read compared at the
+/// write, instead of those the source run recorded, the copy holds the text.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_named_copy_of_a_run_an_undo_brought_back_holds_no_sealed_text(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    let map = AtlasMap::Public;
+    let token = marker("P", 0);
+    let source = build(&pool, &viewer, map, &[public_shape(&c)]).await;
+    let holds = |levels: &[Stored]| {
+        levels
+            .iter()
+            .any(|l| l.payload.to_string().contains(&token))
+    };
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(c.public[0])
+        .bind(c.a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let input = read_for_naming(&mut conn, &viewer, map).await.unwrap();
+    assert_eq!(input.source.id, source);
+    assert!(holds(&stored(&pool, source).await), "calibration");
+
+    let rest = Shape {
+        theme: c.theme,
+        meaning: vec![c.public[1..].to_vec()],
+        links: vec![c.public[1..].to_vec()],
+    };
+    let newer = build(&pool, &viewer, map, &[rest]).await;
+    let mut tx = pool.begin().await.unwrap();
+    fixture::seal_bare_claim(&mut tx, c.a, c.public[0]).await;
+    tx.commit().await.unwrap();
+    let undone = AtlasMapRepository::delete_run(&mut conn, map, newer)
+        .await
+        .unwrap();
+    assert_eq!(undone, 1);
+
+    let report = name_and_write(
+        &mut conn,
+        &viewer,
+        &echo(),
+        input,
+        NameMapOptions {
+            map,
+            write: true,
+            max_calls: None,
+        },
+    )
+    .await
+    .expect("the named run is written");
+    for r in [source, run_of(&report)] {
+        let levels = stored(&pool, r).await;
+        assert!(!holds(&levels), "run {r}");
+        assert_eq!(names_in(&levels), Vec::<String>::new(), "run {r}");
+    }
+}
+
 /// The binary refuses a malformed map or budget before it connects anywhere.
 #[test]
 fn the_binary_refuses_bad_arguments_before_connecting() {

@@ -3,7 +3,13 @@
 -- `search_path` lists `pg_temp` last; every trigger function pins one) back
 -- out, in ONE transaction, on the migration (superuser) DSN.
 --
--- IF MIGRATION 447 IS APPLIED, run docs/runbooks/447-undo.sql FIRST (its ORDER note says what fails otherwise).
+-- IF MIGRATION 491 IS APPLIED, run docs/runbooks/491-undo.sql FIRST. This file
+-- unpins `trigger_validate_edge_refs`, which then runs on the path of the
+-- statement that fires it. 491's epigraph_propagate_tenancy writes `edges` on a
+-- path without `public`, so changing the tenancy of a claim that has edges
+-- fails (`function validate_edge_reference(..) does not exist`) and nothing is
+-- written. If this file already ran, run 491-undo now: that ends the failure.
+-- IF MIGRATION 447 IS APPLIED, run docs/runbooks/447-undo.sql FIRST too (its ORDER note says what fails otherwise).
 --
 -- READ FIRST: no binary depends on 271, so nothing needs rolling back first.
 -- Undoing it RE-OPENS the defect 271 closes: the nine functions below whose

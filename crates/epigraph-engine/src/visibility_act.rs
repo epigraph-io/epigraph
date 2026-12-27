@@ -123,6 +123,31 @@
 //! reach it through these functions, and a caller that skipped them would
 //! still meet it.
 //!
+//! # The revert of a privatization plan
+//!
+//! A plan's revert gives claims back to the readers they had before it
+//! (`epigraph_jobs::privatization`), so it is a widening act too, on the
+//! maintenance connection: [`before_plan_revert`] and [`after_plan_revert`] do
+//! around its tenancy write what the two acts do around their definer. Each
+//! batch leaves an audit row that the maintenance replay follows up
+//! (`epigraph_db::repos::admin_cascade::EVENT_PLAN_REVERTED`).
+//!
+//! Its readers are not new, which decides two things the acts do otherwise:
+//!
+//! * A claim whose cached belief was not written while the plan held it
+//!   (`admin_cascade::unchanged_while_held`) goes back with it, unjudged, and
+//!   the BBAs its edges give stay. It is the value those readers were served
+//!   before the plan, so it carries nothing added since. A plan whose claims
+//!   nobody touched is so undone exactly, whichever batch each claim is in and
+//!   also where claims feed each other in a cycle.
+//! * A claim of the plan is fed by claims that a later batch gives back. That
+//!   batch refolds it like any claim downstream, and its `truth_value` follows
+//!   if it still showed the cache.
+//!
+//! A compound whose cache was written while the plan held it is judged in its
+//! own batch, by what is readable then: fed by a claim of a later batch, it goes
+//! to full ignorance, and stays there until evidence is added.
+//!
 //! # Fail closed when the session cannot write the moved claim
 //!
 //! The refold writes `claims` on the caller's stamped session, under row
@@ -276,6 +301,14 @@
 //! claim-derived rows follow the claim through the propagation trigger; the
 //! definer re-meets the edges on the claims' evidence, never widening one.
 //!
+//! The author records that a publicize or share had opened go back with the
+//! claims, so the names it had shown are hidden again (migration 516), unless
+//! something else still names them to that audience: another public (or team)
+//! claim, or the document, which stays public or the team's when the act moved
+//! it too. [`NarrowReport::authors`] lists them. A front end's dry run is
+//! [`NarrowRun::Rehearsal`]: the same narrowing without its lock on every
+//! edge write, rolled back.
+//!
 //! Nothing is refolded after it. For `to: group` (public to the owning group)
 //! a cached belief, scoped fold or Beta track built for the wider audience
 //! admits only what that audience reads, so it leaks nothing to the narrower
@@ -290,11 +323,12 @@
 use std::collections::{HashMap, HashSet};
 
 use epigraph_db::errors::RefusalKind;
+use epigraph_db::repos::admin_cascade;
 use epigraph_db::{
-    AuthorOutcome, ClaimRepository, DbError, EdgeRepository, EvidenceRepository,
-    HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
+    AuthorOutcome, ClaimRepository, DbError, DivergenceRepository, EdgeRepository,
+    EvidenceRepository, HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
 };
-pub use epigraph_db::{NarrowOutcome, NarrowTo};
+pub use epigraph_db::{NarrowOutcome, NarrowRun, NarrowTo};
 use uuid::Uuid;
 
 use crate::retraction_cascade::{self, Downstream, ShareToLock, WideningWalk};
@@ -429,15 +463,17 @@ pub async fn share_claims_with_team(
 /// (`AuthContext::is_persons_own_token`; no token is not one). The definer
 /// decides which narrowings take back a share or a publicize; without it such
 /// a one is refused here, as the act it reverses would be. The rest pass.
+///
+/// After a [`NarrowRun::Rehearsal`] the caller must roll the transaction back.
 pub async fn narrow_claims(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     claim_ids: &[Uuid],
     to: NarrowTo,
-    reason: &str,
+    run: NarrowRun<'_>,
     own_sign_in: bool,
 ) -> Result<NarrowReport, VisibilityActError> {
-    let results = ClaimRepository::narrow_conn(&mut *conn, claim_ids, to, reason).await?;
+    let results = ClaimRepository::narrow_conn(&mut *conn, claim_ids, to, run).await?;
     if !own_sign_in {
         if let Some(refused) =
             epigraph_db::repos::claim_visibility::undo_needs_own_sign_in(&results)
@@ -448,9 +484,11 @@ pub async fn narrow_claims(
     let narrowed: Vec<Uuid> = results.iter().map(|o| o.claim_id).collect();
     let revisions_left_behind =
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &narrowed, false).await?;
+    let authors = ClaimRepository::narrowed_author_outcomes_conn(&mut *conn).await?;
     Ok(NarrowReport {
         results,
         revisions_left_behind,
+        authors,
     })
 }
 
@@ -462,6 +500,9 @@ pub struct NarrowReport {
     /// Saved revisions of the narrowed claims, among those the caller reads,
     /// that are still with the wider audience.
     pub revisions_left_behind: Vec<Uuid>,
+    /// The author records an act had opened with these claims: `hidden`, or
+    /// `kept` with why (migration 516).
+    pub authors: Vec<AuthorOutcome>,
 }
 
 /// The `ds_combined_beliefs` keys of each of `claim_ids` the caller reads,
@@ -506,11 +547,83 @@ async fn reach_of(
     Ok(retraction_cascade::lock_downstream(&mut *conn, viewer, claim_ids, share).await?)
 }
 
-/// Refold the cached belief of every claim the act reported `moved_outcome`
-/// for, refusing first if the session cannot write one of them, and the claims
-/// downstream of them (`reach`), then write each moved claim's scoped rows
-/// afresh at the keys it had before the act (`scoped`). The VOI scores the
-/// moved claims carry are removed (see the module doc).
+/// What [`before_plan_revert`] read and locked, for [`after_plan_revert`].
+#[derive(Debug)]
+pub struct PlanRevertReach {
+    scoped: HashMap<Uuid, Vec<ScopeKey>>,
+    reach: Downstream,
+}
+
+/// The first half of a plan revert's widening act (module doc, "The revert of a
+/// privatization plan"): lock the batch's claims, those downstream of them and
+/// their edges, and read the claims' scoped keys. Call it before the revert
+/// locks or writes any claim, on the batch's own transaction on the maintenance
+/// connection. At most [`MAX_ACT_CLAIMS`] claims.
+///
+/// # Errors
+/// [`VisibilityActError::Db`] on a failed read or lock; drop the transaction.
+pub async fn before_plan_revert(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+) -> Result<PlanRevertReach, VisibilityActError> {
+    let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
+    let reach = reach_of(&mut *conn, viewer, claim_ids, None).await?;
+    Ok(PlanRevertReach { scoped, reach })
+}
+
+/// The second half: refold or judge what the reverted claims `moved` carry for
+/// their readers now, as [`publicize_claims`] does, remove the folds stored for
+/// the readers of before, and record the batch for the replay. A claim whose
+/// cached belief nobody changed while the plan held it keeps it, and a claim an
+/// earlier batch gave back shows what this one refolds. Call it once the
+/// claims have their tenancy back, their edges are re-met and their
+/// `item.revert` records are written, all in the same transaction.
+///
+/// # Errors
+/// As [`publicize_claims`]; the batch must not commit.
+pub async fn after_plan_revert(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    plan_id: Uuid,
+    moved: &[Uuid],
+    before: &PlanRevertReach,
+) -> Result<(), VisibilityActError> {
+    if moved.is_empty() {
+        return Ok(());
+    }
+    // The definer of the other acts deletes these (migration 215).
+    for &claim_id in moved {
+        ScopedBeliefRepository::delete_folds_of_claim(&mut *conn, claim_id).await?;
+        DivergenceRepository::delete_for_claim(&mut *conn, claim_id).await?;
+    }
+    let unchanged: HashSet<Uuid> = admin_cascade::unchanged_while_held(&mut *conn, plan_id, moved)
+        .await?
+        .into_iter()
+        .collect();
+    let downstream: Vec<Uuid> = before.reach.beyond(moved);
+    let shown =
+        admin_cascade::reverted_and_showing_their_cache(&mut *conn, plan_id, &downstream).await?;
+    let refolded = refold_for_new_audience(
+        &mut *conn,
+        viewer,
+        "plan revert",
+        moved,
+        &unchanged,
+        &before.scoped,
+        &before.reach,
+    )
+    .await?;
+    for claim_id in shown.into_iter().filter(|c| refolded.contains(c)) {
+        ClaimRepository::mirror_refolded_cache_into_truth_conn(&mut *conn, viewer, claim_id)
+            .await?;
+    }
+    admin_cascade::record_plan_revert(&mut *conn, plan_id).await?;
+    Ok(())
+}
+
+/// [`refold_for_new_audience`] for every claim the act reported
+/// `moved_outcome` for, refusing first if the session cannot write one of them.
 async fn refold_moved(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -545,10 +658,36 @@ async fn refold_moved(
         }
         .into());
     }
+    let unchanged = HashSet::new();
+    refold_for_new_audience(&mut *conn, viewer, act, &moved, &unchanged, scoped, reach)
+        .await
+        .map(|_| ())
+}
+
+/// Refold the cached belief of the `moved` claims and of the claims downstream
+/// of them (`reach`), then write each moved claim's scoped rows afresh at the
+/// keys it had before the act (`scoped`). The VOI scores the moved claims carry
+/// are removed (see the module doc). The cached belief of a claim in `unchanged`
+/// is one its readers were served before; it stays, and so does what the claim
+/// gives downstream. Returns the claims downstream refolded.
+async fn refold_for_new_audience(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    act: &str,
+    moved: &[Uuid],
+    unchanged: &HashSet<Uuid>,
+    scoped: &HashMap<Uuid, Vec<ScopeKey>>,
+    reach: &Downstream,
+) -> Result<Vec<Uuid>, VisibilityActError> {
+    let to_refold: Vec<Uuid> = moved
+        .iter()
+        .filter(|c| !unchanged.contains(c))
+        .copied()
+        .collect();
     let widened = retraction_cascade::cascade_after_widening(
         &mut *conn,
         viewer,
-        &moved,
+        &to_refold,
         reach,
         WideningWalk::Act,
     )
@@ -559,9 +698,10 @@ async fn refold_moved(
         left = widened.report.errors.len(),
         "{act}: claims downstream refolded"
     );
-    HypothesisRepository::clear_voi_scores_conn(&mut *conn, viewer, &moved).await?;
-    for claim_id in moved {
-        let admissible = widened.refolded.get(&claim_id).copied().unwrap_or(false);
+    HypothesisRepository::clear_voi_scores_conn(&mut *conn, viewer, moved).await?;
+    for &claim_id in moved {
+        let admissible = unchanged.contains(&claim_id)
+            || widened.refolded.get(&claim_id).copied().unwrap_or(false);
         // The Beta track, rebuilt from the evidence the new audience may read
         // (see the module doc, "The Beta track"). For every moved claim, with
         // or without a cache-owner frame: the track is served either way.
@@ -585,7 +725,7 @@ async fn refold_moved(
             tracing::debug!(%claim_id, ?report, "{act}: scoped beliefs recomputed");
         }
     }
-    Ok(())
+    Ok(widened.report.recomputed)
 }
 
 /// One moved claim's Beta track as [`rebuild_moved_beta_tracks`] found and
@@ -1271,7 +1411,8 @@ pub struct ActReport {
     pub revisions_left_behind: Vec<Uuid>,
     /// What happened to the authors of the moved claims and of the documents
     /// that moved with them, or on a dry run what would: a `widened` author's
-    /// name becomes readable to the new audience. An undo leaves it so.
+    /// name becomes readable to the new audience. An undo hides it again unless
+    /// something else names it ([`NarrowReport::authors`]).
     pub authors: Vec<AuthorOutcome>,
     /// A dry run whose act would go ahead; `false` when it would be refused
     /// or has nothing to move, and after an act.
@@ -1308,8 +1449,9 @@ impl ActReport {
 }
 
 /// How to take a widening act back inside the undo window: the
-/// `narrow_claims` call that reverses it. A widened paper stays widened, and
-/// so does a widened or merged author ([`ActReport::authors`]).
+/// `narrow_claims` call that reverses it. A widened paper stays widened, and a
+/// merged author merged; a widened author goes back unless something else, such
+/// as that paper, names it (migration 516).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Undo {
     /// `narrow_claims`' `to`.

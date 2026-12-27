@@ -176,6 +176,10 @@ async fn claim_with_the_leavers_bba(w: &World, tag: &str) -> Uuid {
 
 /// The submitter's evidence on `claim`, over HTTP, in a task; insists on 201.
 fn submit(w: &World, claim: Uuid) -> tokio::task::JoinHandle<()> {
+    submit_masses(w, claim, serde_json::json!({"0": 0.5, "0,1": 0.5}))
+}
+
+fn submit_masses(w: &World, claim: Uuid, masses: serde_json::Value) -> tokio::task::JoinHandle<()> {
     let request = reqwest::Client::new()
         .post(format!(
             "http://{}/api/v1/frames/{}/evidence",
@@ -185,7 +189,7 @@ fn submit(w: &World, claim: Uuid) -> tokio::task::JoinHandle<()> {
         .timeout(Duration::from_secs(90))
         .json(&serde_json::json!({
             "claim_id": claim, "agent_id": w.stays, "perspective_id": w.stays_view,
-            "reliability": 1.0, "masses": {"0": 0.5, "0,1": 0.5},
+            "reliability": 1.0, "masses": masses,
         }));
     tokio::spawn(async move {
         let resp = request.send().await.expect("the route answers");
@@ -471,4 +475,158 @@ async fn the_route_holds_no_membership_row_while_it_waits_for_the_community(
     a.commit().await.expect("commit A");
     finish(route, "the submission").await;
     assert!(stored(&w, claim, "community", w.community).await.is_some());
+}
+
+/// The submitter's own membership ends while its submission waits for the
+/// removal: the community it has left gets no row from it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_submission_that_waited_for_its_own_removal_writes_no_community_row(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let claim = claim_with_the_leavers_bba(&w, "own").await;
+    let removal = leave_on(&w.scoped, &w.pool, w.stays, w.community, w.stays_view).await;
+    let route = submit(&w, claim);
+    assert!(
+        blocked_or_done(&w.pool, 1, &route).await,
+        "the route never waited for the removal"
+    );
+    removal.commit().await.expect("commit the removal");
+    finish(route, "the submission").await;
+
+    assert_eq!(
+        stored(&w, claim, "community", w.community).await,
+        None,
+        "a community the submitter has left gets no row from it"
+    );
+    assert!(
+        stored(&w, claim, "perspective", w.stays_view)
+            .await
+            .is_some(),
+        "its own row is written"
+    );
+}
+
+/// The submitter is outside the community's group, so row security hides the
+/// `groups` row from its session: the membership rows alone hold the removal
+/// off.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_removal_waits_for_a_submitter_outside_the_communitys_group(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let revoked = sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(w.community)
+    .bind(w.stays)
+    .execute(&w.pool)
+    .await
+    .expect("take the submitter out of the group")
+    .rows_affected();
+    assert_eq!(revoked, 1, "CALIBRATION: it was in the group");
+    let claim = claim_with_the_leavers_bba(&w, "outside").await;
+    let gate = hold_the_community_write(&w, claim).await;
+    let route = submit(&w, claim);
+    assert!(
+        blocked_or_done(&w.pool, 1, &route).await,
+        "the route never reached the community's row"
+    );
+
+    let (scoped, pool) = (app_role_scoped(&w.pool).await, w.pool.clone());
+    let (agent, community, view) = (w.leaves, w.community, w.leaves_view);
+    let removal = tokio::spawn(async move {
+        leave_on(&scoped, &pool, agent, community, view)
+            .await
+            .commit()
+            .await
+            .expect("commit the removal");
+    });
+    blocked_or_done(&w.pool, 2, &removal).await;
+    gate.rollback().await.expect("open the gate");
+    finish(route, "the submission").await;
+    finish(removal, "the removal").await;
+
+    assert_eq!(
+        stored(&w, claim, "community", w.community).await,
+        None,
+        "the community's row counts a member that left"
+    );
+}
+
+/// Every BBA of both scopes is narrowed to a group while the claim stays
+/// public, so neither scope has a row the stored beliefs may fold: the next
+/// submission takes the two stored rows away instead of leaving them as they
+/// were. A stored mass override folds no BBA and stays.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_submission_whose_scopes_have_nothing_to_fold_clears_their_rows(
+    pool_opts: PgPoolOptions,
+    conn_opts: PgConnectOptions,
+) {
+    let w = world(pool_opts, conn_opts).await;
+    let claim = claim_with_the_leavers_bba(&w, "narrowed").await;
+    let overridden = claim_with_the_leavers_bba(&w, "overridden").await;
+    for c in [claim, overridden] {
+        finish(submit(&w, c), "the first submission").await;
+        for (scope_type, scope) in [("perspective", w.stays_view), ("community", w.community)] {
+            assert!(
+                stored(&w, c, scope_type, scope).await.is_some(),
+                "CALIBRATION: the {scope_type} row is stored"
+            );
+        }
+        let narrowed =
+            sqlx::query("UPDATE mass_functions SET visibility = 'group' WHERE claim_id = $1")
+                .bind(c)
+                .execute(&w.pool)
+                .await
+                .expect("narrow the BBAs")
+                .rows_affected();
+        assert_eq!(narrowed, 2, "CALIBRATION: both members' BBAs");
+    }
+    sqlx::query(
+        "UPDATE ds_combined_beliefs SET strategy_used = 'override' \
+          WHERE claim_id = $1 AND scope_type = 'community'",
+    )
+    .bind(overridden)
+    .execute(&w.pool)
+    .await
+    .expect("make one community row an override");
+
+    for c in [claim, overridden] {
+        finish(
+            submit_masses(&w, c, serde_json::json!({"0": 0.1, "0,1": 0.9})),
+            "the second submission",
+        )
+        .await;
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT visibility FROM mass_functions WHERE claim_id = $1 AND retracted_at IS NULL",
+        )
+        .bind(c)
+        .fetch_all(&w.pool)
+        .await
+        .expect("read the BBAs");
+        assert_eq!(
+            live,
+            ["group", "group"],
+            "CALIBRATION: the second submission stays in its narrowed slot"
+        );
+    }
+
+    assert_eq!(
+        stored(&w, claim, "perspective", w.stays_view).await,
+        None,
+        "the perspective's row outlived its last foldable BBA"
+    );
+    assert_eq!(
+        stored(&w, claim, "community", w.community).await,
+        None,
+        "the community's row outlived its last foldable BBA"
+    );
+    assert_eq!(
+        stored(&w, overridden, "community", w.community).await,
+        Some(0.8),
+        "an override is no fold and stays"
+    );
 }

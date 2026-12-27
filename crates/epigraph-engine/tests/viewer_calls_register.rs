@@ -523,6 +523,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "settle_target",
         &["is_compound_target"],
     ),
+    // keyed: the same check of a claim that lost a BBA; its cache is compared
+    // through the viewer.
+    (
+        "retraction_cascade.rs",
+        "note_caches_without",
+        &["is_compound_target"],
+    ),
     // keyed: the same check of a claim the replay settles.
     (
         "retraction_cascade.rs",
@@ -530,13 +537,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["is_compound_target"],
     ),
     // maintenance: the act's own audit row (which claims it moved, and when),
-    // read by the replay on the maintenance connection.
+    // and for a plan's revert which claims nobody changed while the plan held
+    // them, read by the replay on the maintenance connection.
     (
         "retraction_cascade.rs",
         "replay_widening",
         &[
             "DivergenceRepository::delete_for_claim",
             "ScopedBeliefRepository::delete_folds_of_claim",
+            "admin_cascade::reverted_and_showing_their_cache",
+            "admin_cascade::reverted_plan",
+            "admin_cascade::unchanged_while_held",
             "admin_cascade::widening_act",
         ],
     ),
@@ -659,6 +670,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "stored_and_roles",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
+    // maintenance: the folds stored for the readers before a plan's revert, of
+    // the claims the revert's batch moved, what the plan's own records say of
+    // them, and the batch's own audit row.
+    (
+        "visibility_act.rs",
+        "after_plan_revert",
+        &[
+            "DivergenceRepository::delete_for_claim",
+            "ScopedBeliefRepository::delete_folds_of_claim",
+            "admin_cascade::record_plan_revert",
+            "admin_cascade::reverted_and_showing_their_cache",
+            "admin_cascade::unchanged_while_held",
+        ],
+    ),
     // session: clears, then reads, the transaction setting migration 476's act
     // leaves its author report in. The names it adds are read on the caller's
     // stamped session, under the row security of `agents`; the act in between
@@ -672,11 +697,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write: 396's definer decides which of the claims the stamped session may
-    // take back; the revisions left behind are read through the viewer.
+    // take back; the revisions left behind are read through the viewer. Then the
+    // transaction setting migration 516's step leaves its author report in, as
+    // `apply` above.
     (
         "visibility_act.rs",
         "narrow_claims",
-        &["ClaimRepository::narrow_conn"],
+        &[
+            "ClaimRepository::narrow_conn",
+            "ClaimRepository::narrowed_author_outcomes_conn",
+        ],
     ),
     // write: the act, after `scoped_keys` read the claims through the viewer;
     // the repo act decides the caller's authority itself.

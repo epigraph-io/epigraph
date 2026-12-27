@@ -47,10 +47,11 @@ pub use walk::{
     do_ingest_document_spine, factor_order, ingest_claim_labels, ingest_document_walk,
     is_synthetic_key, literature_evidence_body, preflight_write_authority, refuse_bad_author_ids,
     refuse_corroborated_relationships, refuse_lineage_relationships,
-    refuse_out_of_range_confidences, refuse_unresolved_relationship_paths, resolve_doi, spine_walk,
-    stamp_privileged_ingest, unreadable_workflow, AuthorCandidate, FactorStep, IngestAuthorReport,
-    IngestDocumentResponse, IngestDocumentSpineResponse, IngestHost, IngestLevels, IngestTenancy,
-    RefusedRootAttach, RefusedSourceLink, ReplacedAuthor, SourceDigestMismatch, DS_BATCH,
+    refuse_out_of_range_confidences, refuse_unresolved_relationship_paths,
+    refuse_wrong_typed_relationships, resolve_doi, spine_walk, stamp_privileged_ingest,
+    unreadable_workflow, AuthorCandidate, FactorStep, IngestAuthorReport, IngestDocumentResponse,
+    IngestDocumentSpineResponse, IngestHost, IngestLevels, IngestTenancy, RefusedRootAttach,
+    RefusedSourceLink, ReplacedAuthor, SourceDigestMismatch, DS_BATCH,
 };
 
 // ────────────────────────────────────────────────────────────────────────────

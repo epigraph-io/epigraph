@@ -220,7 +220,9 @@ pub async fn share_claims_with_team(
 /// (`epigraph_engine::visibility_act::narrow_claims`). One stamped
 /// transaction, committed only when the definer narrowed every claim. Taking
 /// back a share or a publicize needs the person's own token, as the act did;
-/// a claim no act shared does not.
+/// a claim no act shared does not. The author names the act had shown are hidden
+/// again unless something else names them (migration 516); `dry_run: true` says
+/// which, and changes nothing.
 ///
 /// # Errors
 /// `INVALID_PARAMS` for a bad request or a claim the caller cannot read (as if
@@ -239,22 +241,25 @@ pub async fn narrow_claims(
             params.to
         ))
     })?;
+    let dry_run = params.dry_run.unwrap_or(false);
+    let run = visibility_act::NarrowRun::requested(params.reason.as_deref(), dry_run)
+        .map_err(|why| invalid_params(format!("reason: {why}")))?;
     let caller = server.write_identity(auth, viewer).await?;
     let mut tx =
         crate::claim_helper::begin_author_stamped_tx(server, caller, "narrow_claims").await?;
-    let report = visibility_act::narrow_claims(
-        &mut tx,
-        viewer,
-        &ids,
-        to,
-        &params.reason,
-        is_own_sign_in(auth),
-    )
-    .await
-    .map_err(act_error)?;
-    tx.commit().await.map_err(internal_error)?;
+    let report =
+        visibility_act::narrow_claims(&mut tx, viewer, &ids, to, run, is_own_sign_in(auth))
+            .await
+            .map_err(act_error)?;
+    if dry_run {
+        tx.rollback().await.map_err(internal_error)?;
+    } else {
+        tx.commit().await.map_err(internal_error)?;
+    }
     success_json(&NarrowClaimsResponse {
+        dry_run,
         revisions_left_behind: report.revisions_left_behind,
+        authors: report.authors,
         results: report
             .results
             .into_iter()

@@ -629,7 +629,7 @@ impl LlmProvider for AnthropicClient {
         if !status.is_success() {
             let said = epigraph_embeddings::refusal::describe(self.name(), response).await;
             return Err(LlmError::RequestFailed {
-                message: format!("HTTP {}: {said}", status.as_u16()),
+                message: format!("HTTP {status}: {said}"),
             });
         }
 
@@ -1164,10 +1164,18 @@ mod tests {
         /// Serve `body` as the 200 answer to one `POST /v1/messages` and
         /// return what `complete_json` makes of it.
         async fn complete_against(body: serde_json::Value) -> Result<serde_json::Value, LlmError> {
+            complete_against_status(200, body).await
+        }
+
+        /// [`complete_against`] with `status` as the answer's HTTP status.
+        async fn complete_against_status(
+            status: u16,
+            body: serde_json::Value,
+        ) -> Result<serde_json::Value, LlmError> {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/v1/messages"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -1221,6 +1229,25 @@ mod tests {
                 for part in wanted {
                     assert!(said.contains(part), "{part}: {said}");
                 }
+            }
+        }
+
+        /// Scripts that watch a run match the status with its standard reason:
+        /// a refused sign-in reads `HTTP 401 Unauthorized`. A 429 is the rate
+        /// limit error, which the callers retry, and has its own words.
+        #[tokio::test]
+        async fn a_refused_sign_in_and_a_rate_limit_keep_their_words() {
+            for (status, wanted) in [
+                (401, "LLM API request failed: HTTP 401 Unauthorized: "),
+                (429, "LLM rate limited, retry after 60s"),
+            ] {
+                let body = serde_json::json!({"error": {"message": "quokka"}});
+                let said = complete_against_status(status, body)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(said.starts_with(wanted), "{said}");
+                assert!(!said.contains("quokka"), "{said}");
             }
         }
 

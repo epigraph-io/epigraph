@@ -329,12 +329,11 @@ const REDACTED: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "WFO01", "WFO02", "WFO03", "WFO04", "WFO05", "WFO06", "WFO07", "WFO08", "WFO09",
+            "WFO01", "WFO02", "WFO03", "WFO04", "WFO05", "WFO06", "WFO07", "WFO09",
         ],
         "the workflow outcome record, workflow lock, admin deprecate, plan membership \
          retirement (`delete_step` answers WFO05's 42501 as StepNotWritable) and 414's plan \
-         membership write (`add_step` answers WFO07's and WFO09's 42501 as PlanMemberRefused; \
-         WFO08's 22023 is a shape the executor never sends)",
+         membership write (`add_step` answers WFO07's and WFO09's 42501 as PlanMemberRefused)",
     ),
     // Migration 376: the paper key and metadata correction definers, reached only by a
     // maintenance or superuser SESSION over SQL (the application role holds
@@ -369,7 +368,8 @@ const REDACTED: &[(&[&str], &str)] = &[
         &["AGN01", "AGN02"],
         "migration 475's agents narrowing guard; the application role holds no UPDATE \
          on the two columns, so only a maintenance session (`scope-authors`, which reads \
-         the same two rules first) or a definer reaches it, as its 42501",
+         the same two rules first) or a definer reaches it, as its 42501. 516's narrowing \
+         answers both as the record's `kept` reason, never as an error",
     ),
     (
         &["PTW01", "PTW02"],
@@ -392,6 +392,12 @@ const REDACTED: &[(&[&str], &str)] = &[
         &["AGM11"],
         "migration 476's author step of the publicize / share acts: a shape check the acts \
          never fail (they pass a fixed act)",
+    ),
+    (
+        &["AGM13"],
+        "migration 516's deferred check that a rehearsal of `narrow_claims` is not committed; \
+         the repo that sets the rehearsal always rolls back, so only a hand-written \
+         transaction reaches it",
     ),
 ];
 
