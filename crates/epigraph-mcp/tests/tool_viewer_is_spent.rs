@@ -1998,10 +1998,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // audit: `spawn_recall_audit`, handed the host for its `audit_scoped()`
     // pool and its detached runner: the caller's own recall event, written as
     // `recall`'s is. Moved from `recall.rs` (e4437f4d).
+    // opener: `recall::optional_read`, the savepoint on the page's own stamped
+    // read that the review-state read runs in.
     (
         "epigraph-service/src/recall_context.rs",
         "recall_with_context_core",
-        &["spawn_recall_audit", "spawn_recall_audit"],
+        &[
+            "recall::optional_read",
+            "spawn_recall_audit",
+            "spawn_recall_audit",
+        ],
     ),
     // write: `ClaimRepository::create_strict_signed`, `ClaimRepository::update_labels_conn`,
     // `claims::emit_verb_edge_best_effort` (the AUTHORED edge, and the `cites` edge onto the

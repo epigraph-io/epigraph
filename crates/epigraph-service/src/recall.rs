@@ -2103,7 +2103,7 @@ const RECALL_QUERY_DIM: usize = 1536;
 /// which a failed statement would otherwise abort for every later read. The
 /// caller rolls it back whatever the read answered (it wrote nothing), and a
 /// savepoint that cannot be opened or rolled back fails the call.
-async fn optional_read(
+pub(crate) async fn optional_read(
     conn: &mut sqlx::PgConnection,
 ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, ServiceError> {
     sqlx::Connection::begin(conn).await.map_err(internal_error)

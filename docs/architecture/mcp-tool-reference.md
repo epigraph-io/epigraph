@@ -1477,6 +1477,13 @@ share of them this response returns (0.0-1.0; 1.0 when there are none), and
   themes, including when it falls back to the flat search. `claim_context`
   does not return them.
 
+**Review state.** A hit, and each section, atom, sibling and neighbor
+paragraph given with it, carries `candidate_state` (`candidate` or `rejected`)
+while it is not committed; a committed claim has no such field. `corroborates`
+and `epistemic_edges` hold committed claims only. When that read fails the page
+is served without the marks and `degraded` lists `candidate_state`.
+`claim_context` returns the same marks.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.

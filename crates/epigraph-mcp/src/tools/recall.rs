@@ -159,11 +159,14 @@ pub struct ClaimContextParams {
 /// What `claim_context` returns: the claim id asked for and that claim's hit,
 /// built by the same pipeline as a `recall_with_context` hit. `context` has
 /// every field such a hit has except `similarity`: nothing was searched, so
-/// there is no similarity to report.
+/// there is no similarity to report. `degraded` lists the optional reads that
+/// failed, as in a `recall_with_context` answer; it is absent when none did.
 #[derive(Debug, Clone, Serialize)]
 pub struct ClaimContextResponse {
     pub claim_id: Uuid,
     pub context: serde_json::Value,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<&'static str>,
 }
 
 /// `claim_context`: the document context of one claim (paper, section, atoms,
@@ -233,7 +236,11 @@ pub async fn claim_context(
     if let Some(map) = context.as_object_mut() {
         map.remove("similarity");
     }
-    success_json(&ClaimContextResponse { claim_id, context })
+    success_json(&ClaimContextResponse {
+        claim_id,
+        context,
+        degraded: response.degraded,
+    })
 }
 
 pub mod __test_only {

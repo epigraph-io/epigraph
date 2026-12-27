@@ -1789,6 +1789,94 @@ async fn recall_with_context_twin_returns_the_tool_answer_and_hides_another_grou
     }
 }
 
+/// A claim that waits for review, or was rejected by one (migration 417), says
+/// so in the answer of `POST /api/v1/recall/context` as in the tool's, and in
+/// the workflow search that ranks by the query vector; a committed one carries
+/// no `candidate_state`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn context_recall_and_workflow_search_mark_what_is_not_committed(pool: PgPool) {
+    let (router, server) = surfaces_with(
+        &pool,
+        Some(std::sync::Arc::new(AxisZeroEmbedder)),
+        Some(EmbeddingProviderKind::OpenAi),
+    )
+    .await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "marks").await;
+    let mut claims = Vec::new();
+    for (text, axis) in [("committed", 1), ("waiting", 2), ("rejected", 3)] {
+        let claim = fixture::seed_public_claim(&pool, agent, &format!("a {text} plan")).await;
+        let vector = epigraph_db::pgvector_literal(&tilted(axis, 0.1));
+        fixture::set_claim_embedding(&pool, claim, &vector).await;
+        claims.push(claim);
+    }
+    sqlx::query(
+        "UPDATE claims SET labels = ARRAY['workflow'], truth_value = 0.9 WHERE id = ANY($1)",
+    )
+    .bind(&claims)
+    .execute(&pool)
+    .await
+    .expect("label the plans");
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = 'candidate' WHERE id = '{}'; \
+         UPDATE claims SET candidate_state = 'rejected', candidate_decided_by = agent_id, \
+                candidate_decided_at = now(), candidate_reason = 'no' WHERE id = '{}'; \
+         RESET session_replication_role;",
+        claims[1], claims[2]
+    ))
+    .execute(&pool)
+    .await
+    .expect("plant the states");
+    let expected = [Value::Null, json!("candidate"), json!("rejected")];
+    let marks = |rows: &Value, key: &str| {
+        claims
+            .iter()
+            .map(|claim| {
+                let rows = rows.as_array().unwrap_or_else(|| panic!("no rows: {rows}"));
+                let row = rows.iter().find(|r| r[key] == json!(claim));
+                let row = row.unwrap_or_else(|| panic!("no {claim} in {rows:?}"));
+                row["candidate_state"].clone()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let token = bearer(agent, &["claims:read"]);
+    let params = json!({ "query": "which plan", "min_truth": 0.0, "limit": 10 });
+    let viewer = mcp_viewer(&server, agent).await;
+    let tool = tools::recall::__test_only::recall_with_context_with_pgvec(
+        &server,
+        &viewer,
+        serde_json::from_value(params.clone()).unwrap(),
+        1536,
+        &epigraph_db::pgvector_literal(&tilted(1, 0.0)),
+    )
+    .await
+    .expect("recall_with_context");
+    assert_eq!(
+        marks(&tool_json(&tool)["results"], "paragraph_id"),
+        expected
+    );
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        "/api/v1/recall/context",
+        Some(&token),
+        Some(params),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(marks(&body["results"], "paragraph_id"), expected);
+
+    let path = "/api/v1/workflows/search?goal=which&min_truth=0.0&limit=10";
+    let (status, body) = get(&router, path, &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["workflows"][0]["similarity"].is_number(),
+        "PREMISE: ranked by the query vector: {body}"
+    );
+    assert_eq!(marks(&body["workflows"], "workflow_id"), expected);
+}
+
 /// The tool's `invalid_params` is the route's 400, with the same text, and is
 /// answered before the query is embedded (this router has no embedding
 /// service, which would otherwise be a 500). With nothing to refuse, the
