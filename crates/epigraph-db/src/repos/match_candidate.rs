@@ -25,11 +25,11 @@ pub const VERDICT_BASIS_KEY: &str = "verdict_basis";
 pub const DECLINED_BASIS_KEY: &str = "declined_basis";
 
 /// The key of `match_candidates.features` under which the matcher keeps what it
-/// asked when the call about the pair failed on a verifier that works, with the
-/// number of failures counted and the time of the last one:
-/// `{"digest": ..., "runs": n, "at": ...}`. A note without `at` is an old one,
-/// of unknown age. Like [`DECLINED_BASIS_KEY`] it is no verdict. [`MatchCandidateRepo::failed`] reads
-/// it; a reader of the row sees [`MatchCandidateRow::verifier_failed`]. A row
+/// asked when the call about the pair, or about one of its claims, failed on a
+/// verifier that works, with the number of failures counted and the time of the
+/// last one: `{"digest": ..., "runs": n, "at": ...}`. A note without `at` is an
+/// old one, of unknown age. Like [`DECLINED_BASIS_KEY`] it is no verdict.
+/// [`MatchCandidateRepo::failed`] reads it; a reader of the row sees [`MatchCandidateRow::verifier_failed`]. A row
 /// has one of the two notes at most.
 pub const FAILED_BASIS_KEY: &str = "failed_basis";
 
@@ -134,9 +134,9 @@ pub struct MatchCandidateRow {
     #[sqlx(rename = "features", try_from = "DeclinedNote")]
     #[serde(default)]
     pub verifier_declined: bool,
-    /// The last call to the verifier about this pair failed, so the pair is not
-    /// compared. As with `verifier_declined`, a verdict on the row is from before
-    /// that, and [`MatchCandidateRepo::promote_if_pending`] refuses the candidate
+    /// The last call to the verifier about this pair or one of its claims failed,
+    /// so the pair is not compared. As with `verifier_declined`, a verdict on the
+    /// row is from before that, and [`MatchCandidateRepo::promote_if_pending`] refuses the candidate
     /// until it has a new one.
     #[sqlx(rename = "features", try_from = "FailedNote")]
     #[serde(default)]
@@ -237,8 +237,8 @@ pub enum DecideOutcome {
     /// row stays `pending`: it can be rejected, or promoted once it has a
     /// new verdict.
     VerifierDeclined,
-    /// Promote only: the last call to the verifier about the pair failed
-    /// ([`MatchCandidateRow::verifier_failed`]). Refused like
+    /// Promote only: the last call to the verifier about the pair or one of its
+    /// claims failed ([`MatchCandidateRow::verifier_failed`]). Refused like
     /// [`Self::VerifierDeclined`], with the same ways on.
     VerifierFailed,
 }

@@ -29,8 +29,8 @@
 //!   claim is a structural node (thesis, section or paragraph,
 //!   `properties.level` 0-2), with the named code `STRUCTURAL_ENDPOINT` in
 //!   `data.code`, and when the verifier declined the pair when it was last
-//!   asked, with the code `VERIFIER_DECLINED`, or that call failed, with the
-//!   code `VERIFIER_FAILED`. Both arms refuse a row that is already decided,
+//!   asked, with the code `VERIFIER_DECLINED`, or the last call about the pair or
+//!   one of its claims failed, with the code `VERIFIER_FAILED`. Both arms refuse a row that is already decided,
 //!   matching the HTTP route's 409. Refused on a read-only server, at dispatch like
 //!   every write tool, and here again for a direct caller.
 //! - `retire_match_candidate`: the undo of a promotion, and a SEPARATE tool
@@ -67,7 +67,7 @@ struct CandidateOut {
     status: String,
     /// The verifier was last asked about the pair and gave no verdict.
     verifier_declined: bool,
-    /// The last call to the verifier about the pair failed.
+    /// The last call to the verifier about the pair or one of its claims failed.
     verifier_failed: bool,
     verifier_verdict: Option<String>,
     verifier_rationale: Option<String>,
@@ -271,7 +271,7 @@ fn refuse_if_lost_race(candidate_id: uuid::Uuid, outcome: DecideOutcome) -> Resu
             code: ErrorCode::INVALID_PARAMS,
             message: format!(
                 "{VERIFIER_FAILED}: cannot promote candidate {candidate_id}: the last call to \
-                 the verifier about this pair failed, so how the claims relate is not known; \
+                 the verifier about this pair or one of its claims failed, so how the claims relate is not known; \
                  nothing was written. Reject it, or promote it once it has a new verdict."
             )
             .into(),

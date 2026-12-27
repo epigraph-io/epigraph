@@ -705,8 +705,8 @@ claims can be due at once.
 A noted pair is `pending`, never rejected. It shows in the review queue with
 `verifier_declined: true`, and cannot be promoted until it has a new verdict (422,
 `VERIFIER_DECLINED`): one from before the note does not count. It can be rejected.
-A pair whose last call failed, parked or not, shows `verifier_failed: true` and is
-refused the same way (`VERIFIER_FAILED`).
+A pair shows `verifier_failed: true`, parked or not, when the last call about it or
+about one of its claims failed, and is refused the same way (`VERIFIER_FAILED`).
 It is asked about again when either claim's text, the model or the prompt changes.
 
 After three declined pairs of a claim that has no verdict in the run, the model is
