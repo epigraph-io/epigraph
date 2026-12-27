@@ -48,6 +48,10 @@
 //! principal and groups `ScopedPool` would stamp. Fixture rows are seeded on
 //! the superuser connection.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -3244,6 +3248,7 @@ async fn migration_166_refuses_to_restate_a_body_it_was_not_written_from(pool: P
         .run(&mut *conn)
         .await
         .expect_err("166 must refuse over a writer scope it was not written from");
+    release_migration_lock(&mut conn).await;
     drop(conn);
     let db = match &err {
         sqlx::migrate::MigrateError::ExecuteMigration(e, 166) => e,

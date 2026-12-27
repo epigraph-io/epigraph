@@ -5,6 +5,10 @@
 //! Each case starts from a database migrated to the version before 500 that
 //! already holds edges, and runs 500 through the migrator.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -31,6 +35,7 @@ async fn migrate_to(pool: &PgPool, max: i64) -> Result<(), sqlx::migrate::Migrat
     };
     let mut conn = pool.acquire().await.expect("acquire");
     let ran = up_to.run(&mut *conn).await;
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

@@ -15,6 +15,10 @@
 //! * `docs/runbooks/493-undo.sql` restores 429's body and the rows as written,
 //!   is idempotent and refuses a later re-statement.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -51,6 +55,7 @@ async fn migrate(pool: &PgPool, version: i64) -> Result<(), String> {
     };
     let mut conn = pool.acquire().await.expect("acquire");
     let r = migrator.run(&mut *conn).await.map_err(|e| format!("{e:?}"));
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

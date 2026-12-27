@@ -18,6 +18,10 @@
 //! The behaviour 242 adds is pinned on the application role in
 //! `epigraph-mcp/tests/claim_visibility_cascade_app_role.rs`.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 
@@ -44,6 +48,7 @@ fn up_to(max: i64) -> sqlx::migrate::Migrator {
 async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) -> Result<(), String> {
     let mut conn = pool.acquire().await.expect("acquire");
     let out = migrator.run(&mut *conn).await.map_err(|e| format!("{e:?}"));
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

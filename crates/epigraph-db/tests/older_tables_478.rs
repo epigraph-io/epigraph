@@ -5,6 +5,10 @@
 //! without its signature rule, and a `source_artifacts` with other columns.
 //! `epigraph-cli/tests/older_tables_verbs.rs` runs the product's verbs on it.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -53,6 +57,7 @@ async fn migrate_to(pool: &PgPool, max: i64) -> Result<(), sqlx::migrate::Migrat
             .await
             .expect("ROLLBACK");
     }
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await
@@ -417,6 +422,34 @@ async fn a_busy_table_fails_478_cleanly(pool: PgPool) {
     }
     migrate_to(&pool, 478).await.expect("free tables");
     assert!(column(&pool).await.is_some() && rule(&pool).await.is_some());
+}
+
+/// A refused run leaves the migration lock with nobody. Its connection stays in
+/// use here during the next run, as it did when the reader of the test above
+/// was handed it: with the lock left behind, that run waits for ever.
+#[sqlx::test(migrations = false)]
+async fn a_refused_run_does_not_block_the_next_one(pool: PgPool) {
+    older_database(&pool, 477).await;
+    let mut reader = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE edges IN ACCESS SHARE MODE")
+        .execute(&mut *reader)
+        .await
+        .expect("a reader");
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("a pool of one connection");
+    migrate_to(&one, 478).await.expect_err("the lock is taken");
+    reader.rollback().await.expect("rollback");
+
+    let in_use = one.acquire().await.expect("the refused run's connection");
+    tokio::time::timeout(std::time::Duration::from_secs(60), migrate_to(&pool, 478))
+        .await
+        .expect("the refused run still holds the migration lock")
+        .expect("a free table");
+    drop(in_use);
+    one.close().await;
 }
 
 /// Every function, trigger, constraint, index and column of `public`, one line

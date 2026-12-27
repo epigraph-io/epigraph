@@ -16,6 +16,10 @@
 //! * 388 refuses to apply over a body it was not written from, and its undo
 //!   restores every body it re-stated and drops the column.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -537,6 +541,7 @@ fn up_to_below(version: i64) -> sqlx::migrate::Migrator {
 async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) -> Result<(), String> {
     let mut conn = pool.acquire().await.expect("acquire");
     let r = migrator.run(&mut *conn).await.map_err(|e| format!("{e:?}"));
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

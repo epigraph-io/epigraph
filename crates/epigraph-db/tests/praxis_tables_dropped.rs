@@ -42,6 +42,10 @@
 //! archived rows) passes over the ten tables at the archived counts and
 //! refuses, naming each, an absent table or a count that differs.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 use sqlx::PgPool;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
@@ -87,6 +91,7 @@ fn through(max: i64) -> sqlx::migrate::Migrator {
 async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) -> Result<(), String> {
     let mut conn = pool.acquire().await.expect("acquire");
     let out = migrator.run(&mut *conn).await.map_err(|e| format!("{e:?}"));
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

@@ -17,6 +17,10 @@
 //!   execution, and holds no DELETE on one. 506 changes that one grant, and
 //!   `docs/runbooks/506-undo.sql` returns it.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -276,6 +280,7 @@ fn migrator_through(version: i64) -> sqlx::migrate::Migrator {
 async fn try_migrate(pool: &PgPool, version: i64) -> Result<(), sqlx::migrate::MigrateError> {
     let mut conn = pool.acquire().await.expect("acquire");
     let ran = migrator_through(version).run(&mut *conn).await;
+    release_migration_lock(&mut conn).await;
     // 001's dump header leaves session-level SETs behind.
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
