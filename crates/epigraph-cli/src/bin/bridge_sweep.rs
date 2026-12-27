@@ -18,6 +18,7 @@ use epigraph_cli::bridge::candidates::{
 };
 use epigraph_cli::bridge::components::{compute_components, ComponentSummary};
 use epigraph_cli::bridge::spine::{compute_spine_destination, SpineUmbrella};
+use epigraph_cli::enrichment::rate_limit::RateLimitBudget;
 use epigraph_cli::rerank::{
     find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig, RerankReport,
 };
@@ -405,6 +406,8 @@ async fn run_sweep(pool: &PgPool, args: &Args) -> Result<SweepReport, String> {
         out
     };
 
+    // One budget for the whole sweep: a rate limit outlasts a component.
+    let rate_limit = RateLimitBudget::default();
     let total = sweep_indices.len();
     let mut component_reports: Vec<ComponentReport> = Vec::with_capacity(total);
 
@@ -426,8 +429,16 @@ async fn run_sweep(pool: &PgPool, args: &Args) -> Result<SweepReport, String> {
             total = total,
         );
 
-        let block =
-            process_component(pool, args, component, target, &table_name, comp_started).await;
+        let block = process_component(
+            pool,
+            args,
+            &rate_limit,
+            component,
+            target,
+            &table_name,
+            comp_started,
+        )
+        .await;
         component_reports.push(block);
     }
 
@@ -455,6 +466,7 @@ async fn run_sweep(pool: &PgPool, args: &Args) -> Result<SweepReport, String> {
 async fn process_component(
     pool: &PgPool,
     args: &Args,
+    rate_limit: &RateLimitBudget,
     component: &ComponentSummary,
     target: &ComponentSummary,
     table_name: &str,
@@ -546,6 +558,7 @@ async fn process_component(
         scope: ClaimScope::PublicCurrent,
         limit: args.limit,
         verbose: false,
+        rate_limit: rate_limit.clone(),
     };
 
     // Steps 2–4a run in ONE transaction, because the candidate table is a TEMP

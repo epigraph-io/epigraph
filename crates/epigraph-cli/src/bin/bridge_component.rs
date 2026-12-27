@@ -13,6 +13,7 @@ use epigraph_cli::bridge::candidates::{
     bridgeable_atoms, build_candidate_table, CandidateTableLifetime,
 };
 use epigraph_cli::bridge::components::{compute_components, ComponentSummary};
+use epigraph_cli::enrichment::rate_limit::RateLimitBudget;
 use epigraph_cli::rerank::{
     find_candidates_from_table, rerank_candidates, ClaimScope, RerankConfig, RerankReport,
 };
@@ -333,6 +334,7 @@ async fn run_pipeline(pool: &PgPool, args: &Args) -> Result<Report, String> {
         scope: ClaimScope::PublicCurrent,
         limit: args.limit,
         verbose: false, // bridge_component owns its own progress logging
+        rate_limit: RateLimitBudget::default(),
     };
 
     // Build and read the candidate table in ONE transaction: it is a TEMP
