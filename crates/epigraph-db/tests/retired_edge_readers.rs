@@ -479,3 +479,16 @@ async fn graph_expansion_does_not_cross_a_retired_edge(pool: PgPool) {
         assert_eq!(got, star.in_force(), "depth {depth}");
     }
 }
+
+/// The row carries no `valid_to`, so a fact whose only row is retired is left
+/// out of a subgraph rather than drawn as live.
+#[sqlx::test(migrations = "../../migrations")]
+async fn subgraph_edges_skip_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let viewer = public_viewer(&pool).await;
+    let rows = GraphViewRepository::subgraph_edges(&pool, &viewer, &star.all())
+        .await
+        .expect("subgraph_edges");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
+    assert_eq!(got, star.in_force());
+}

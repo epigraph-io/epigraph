@@ -1673,10 +1673,11 @@ impl GraphViewRepository {
     /// principal (`crate::ingest_written`), and nothing else enforces triple
     /// uniqueness since migrations 017/018/053. A graph view draws a fact once,
     /// so this returns one row per fact (backlog 11402482): the oldest visible
-    /// in-force row (`valid_to` unset or in the future), else the oldest
-    /// visible row, by `created_at` then `id`. The visibility predicate sits in the
-    /// `WHERE`, before `DISTINCT ON` picks, so the representative is always a
-    /// row the viewer can read.
+    /// in-force row (`valid_to` unset or in the future), by `created_at` then
+    /// `id`. A fact whose visible rows are all retired is not returned: the row
+    /// carries no `valid_to`, so nothing would say it is retired. Both
+    /// predicates sit in the `WHERE`, before `DISTINCT ON` picks, so the
+    /// representative is always a row in force that the viewer can read.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1692,9 +1693,9 @@ impl GraphViewRepository {
                     relationship, properties \
              FROM edges \
              WHERE source_id = ANY($1) AND target_id = ANY($1) \
+               AND (valid_to IS NULL OR valid_to > now()) \
                /* {EDGE_VISIBILITY:edges} */ \
-             ORDER BY source_id, target_id, relationship, \
-                      (valid_to IS NOT NULL AND valid_to <= now()), created_at, id",
+             ORDER BY source_id, target_id, relationship, created_at, id",
             2,
         );
         let mut q = sqlx::query_as::<_, SubgraphEdgeRow>(&sql).bind(node_ids);
