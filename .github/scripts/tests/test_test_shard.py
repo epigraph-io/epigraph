@@ -373,6 +373,42 @@ class SourceScanDetection(unittest.TestCase):
         self.assertEqual(reads()[1], set(ts.WALKERS))
 
 
+class Dealing(unittest.TestCase):
+    """How a sharded package's test targets are spread over its shards."""
+
+    MINUTES = {"unlisted": 1.0, "unit and doc tests": 3.0, "heavy": {"m": 9.0, "z": 4.0}}
+
+    def test_every_target_is_dealt_once_and_the_time_is_even(self):
+        names = [chr(c) for c in range(ord("a"), ord("z") + 1)]
+        hands = ts.deal(names, 4, self.MINUTES)
+        self.assertEqual(sorted(t for h in hands for t in h), names)
+        load = [sum(self.MINUTES["heavy"].get(t, 1.0) for t in h) for h in hands]
+        load[0] += self.MINUTES["unit and doc tests"]
+        self.assertEqual(sum(load), 40.0)
+        self.assertLessEqual(max(load) - min(load), 1.0)
+
+    def test_without_minutes_targets_are_dealt_by_position(self):
+        self.assertEqual(ts.deal(list("abcde"), 2), [["a", "c", "e"], ["b", "d"]])
+
+    def test_a_heavy_name_that_is_no_target_loses_nothing(self):
+        minutes = dict(self.MINUTES, heavy={"gone": 9.0})
+        hands = ts.deal(list("abcde"), 2, minutes)
+        self.assertEqual(sorted(t for h in hands for t in h), list("abcde"))
+
+    def test_the_db_shards_are_planned_even(self):
+        _root, pkgs, shards = workspace()
+        minutes = ts.TARGET_MINUTES["epigraph-db"]
+        mine = [s for s in shards.values() if s["package"] == "epigraph-db"]
+        self.assertEqual(sorted(t for s in mine for t in s["tests"]), ts.targets(pkgs["epigraph-db"])[0])
+        load = [sum(minutes["heavy"].get(t, minutes["unlisted"]) for t in s["tests"]) for s in mine]
+        load[0] += minutes["unit and doc tests"]
+        self.assertLess(max(load) - min(load), 1.0, load)
+
+    def test_only_a_package_with_a_database_per_test_is_dealt_by_time(self):
+        # The other sharded packages' targets share their shard's database.
+        self.assertEqual(set(ts.TARGET_MINUTES), {"epigraph-db"})
+
+
 class ScriptLocation(unittest.TestCase):
     """Which workspace the planner plans, in place and as a copy."""
 

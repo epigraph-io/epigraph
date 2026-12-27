@@ -27,8 +27,9 @@ cannot drift apart.
     test-shard.py scan-args <targets>  the source-scans shard's cargo invocations,
                                        one "<threads> <args>" line per package
 
-A sharded package's integration-test binaries are sorted by name and dealt
-round-robin across its shards; shard 1 also takes the package's unit tests
+A sharded package's integration-test binaries are dealt across its
+shards round-robin by name, or by measured time for a package in
+TARGET_MINUTES; shard 1 also takes the package's unit tests
 (`--lib --bins`) and its doc tests. Nothing about how a binary runs changes:
 the same `--test-threads`, the same order within a shard, a fresh migrated
 database per shard exactly as the single job had one fresh database.
@@ -106,10 +107,40 @@ import sys
 SHARDED = [
     # (package, shards, test threads)
     ("epigraph-cli", 3, 1),
-    ("epigraph-db", 3, 4),
+    ("epigraph-db", 5, 4),
     ("epigraph-api", 5, 1),
     ("epigraph-mcp", 4, 1),
 ]
+# How a sharded package's test targets are dealt when a few of them take most
+# of the time: minutes on a typical runner, for a target that is not listed,
+# for the unit and doc tests of shard 1, and for each heavy target. Each target
+# goes to the shard with the least time so far, the heaviest first. A package
+# that is not here is dealt by position in the sorted list of names. Only a
+# package whose tests each create their own database may be listed: in the
+# others the targets of a shard share one database, so a new deal also changes
+# which tests see each other's rows.
+#
+# epigraph-db: fitted on 5 full runs of 2026-12-26 and 27. It is a balance, not
+# a promise: a wrong or missing entry makes a shard longer, never drops a test.
+# Measure again when the db shards drift apart.
+TARGET_MINUTES = {
+    "epigraph-db": {
+        "unlisted": 0.23,
+        "unit and doc tests": 2.1,
+        "heavy": {
+            "agent_lookup": 1.6,
+            "author_widening_476": 6.5,
+            "claim_lock_order_479": 2.1,
+            "elevation_sessions": 1.5,
+            "group_role_membership": 2.4,
+            "human_identity_visibility": 1.8,
+            "operated_attach_lock_484": 1.7,
+            "recall_hidden_rows_side_channel": 1.9,
+            "role_attached_agents": 1.7,
+            "share_lineage_hull_456": 1.7,
+        },
+    },
+}
 # Packages small enough to share one job, run by one `cargo test` invocation.
 GROUPED = [
     ("engine-embeddings", ["epigraph-engine", "epigraph-embeddings"], 1),
@@ -439,6 +470,23 @@ def targets(pkg):
     return sorted(runnable), skipped, has_lib, has_bins
 
 
+def deal(names, total, minutes=None):
+    """`names` dealt to `total` shards: a list of sorted lists.
+
+    Without `minutes` (an entry of TARGET_MINUTES), by position in `names`."""
+    if minutes is None:
+        return [[t for j, t in enumerate(names) if j % total == i] for i in range(total)]
+    heavy, unlisted = minutes["heavy"], minutes["unlisted"]
+    hands = [[] for _ in range(total)]
+    load = [0.0] * total
+    load[0] = minutes["unit and doc tests"]
+    for t in sorted(names, key=lambda t: (-heavy.get(t, unlisted), t)):
+        i = load.index(min(load))
+        hands[i].append(t)
+        load[i] += heavy.get(t, unlisted)
+    return [sorted(hand) for hand in hands]
+
+
 def plan(pkgs):
     """Every shard: id -> description dict."""
     shards = {}
@@ -446,8 +494,8 @@ def plan(pkgs):
     for package, total, threads in SHARDED:
         runnable, _skipped, has_lib, has_bins = targets(pkgs[package])
         excluded.append(package)
-        for i in range(total):
-            mine = [t for j, t in enumerate(runnable) if j % total == i]
+        hands = deal(runnable, total, TARGET_MINUTES.get(package))
+        for i, mine in enumerate(hands):
             args = ["-p", package]
             if i == 0:
                 if has_lib:
@@ -511,6 +559,10 @@ def check(pkgs, shards):
             print(f"FAIL {package}: binary unit tests (--bins) are in no shard")
         sizes = "/".join(str(len(s["tests"])) for s in mine)
         print(f"ok   {package}: {len(runnable)} test targets in {total} shards ({sizes})")
+        gone = sorted(set(TARGET_MINUTES.get(package, {}).get("heavy", ())) - set(runnable))
+        if gone:
+            # Balance only: no target is lost, so this does not fail the check.
+            print(f"note {package}: TARGET_MINUTES names no test target: {', '.join(gone)}")
         for name, missing in skipped:
             print(f"     not run here: {name} (needs feature {', '.join(missing)})")
     named = {p for p, _, _ in SHARDED} | {m for _, ms, _ in GROUPED for m in ms}
