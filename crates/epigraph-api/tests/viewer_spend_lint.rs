@@ -598,9 +598,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "claims.rs",
         "update_claim",
         &[
+            "ClaimRepository::set_properties_conn",
             "ClaimRepository::update_trace_id_conn",
             "ClaimRepository::update_truth_value_conn",
-            "sqlx::query(UPDATE).execute",
         ],
     ),
     // gated (`write_target_of`) then write, stamped from the author's viewer on

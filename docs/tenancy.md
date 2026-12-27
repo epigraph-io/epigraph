@@ -2904,6 +2904,14 @@ plaintext is one `pg_dump` away.
   encrypted successor, and those paths store plaintext. Unseal the claim first.
   `evolve_step` with `revises` and `consolidate_claims` with `mode=abstract`
   retire nothing and are admitted: the sealed claim stays current.
+- **A sealed claim is not edited in place.** A write of its labels or
+  properties is refused with `claim_sealed` (HTTP 409, `details.code`; MCP
+  `INVALID_REQUEST`, `data.code`) and writes nothing, on every route and tool,
+  the audited `claims:admin` path included. The claim row decides it under its
+  own lock, so an edit that waited for a seal is refused by it. Unseal the claim
+  first. A document ingest that resolves to a sealed claim adds no label to it
+  and goes on. Its truth value, its trace link and its belief are not sealed and
+  stay writable.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.

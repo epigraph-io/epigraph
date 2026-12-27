@@ -2634,6 +2634,11 @@ successor, and this tool stores its replacement in plaintext, so it answers
 nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
 and `consolidate_claims` with `mode=merge` answer a sealed claim the same way.
 
+A sealed claim is not edited in place either: `patch_claim` with labels or
+properties, `update_labels`, `update_with_evidence` with labels,
+`resolve_backlog_item` and `refresh_workflow_promotion` answer it the same way
+with `data.code="claim_sealed"`.
+
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`
 (a compound's cached belief folds its own BBAs), `truth_value` and the cached

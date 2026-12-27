@@ -1,0 +1,362 @@
+#![cfg(feature = "db")]
+//! A sealed claim is not edited in place over HTTP, on the APPLICATION ROLE:
+//! `PATCH /api/v1/claims/:id`, `PUT /api/v1/claims/:id` with properties,
+//! `PATCH /api/v1/claims/:id/labels`, the audited admin form of both patches,
+//! and the counters of `POST /api/v1/workflows/:id/outcome` each answer 409
+//! with `details.code` `claim_sealed` and write nothing. The same caller makes
+//! the same call on an open claim, so no refusal here is about authority.
+//!
+//! # Verified to fail
+//!
+//! With `not_sealed_sql` answering `(true)` and `refuse_sealed_edit_conn`
+//! answering `Ok(())` (`epigraph-db/src/repos/claim/sealed.rs`), every test
+//! here fails on its first refusal.
+
+mod viewer_fixture;
+
+use axum::body::Body;
+use axum::http::Request;
+use axum::routing::{patch, post};
+use epigraph_api::middleware::bearer::AuthContext;
+use epigraph_api::middleware::ClientType;
+use epigraph_api::routes::{claims, workflows};
+use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_db::repos::privatization::{
+    seal_content_sentinel, PrivatizationRepository, SealCommitItem,
+};
+use epigraph_db::{ScopedPool, SessionGucMode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+use viewer_fixture::{database_url_for, downgraded_pool, seed_agent_with_group, seed_group_claim};
+
+/// A word only the edits carry.
+const WORD: &str = "tribromide";
+
+async fn app(pool: &PgPool) -> axum::Router {
+    let bypassrls: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = 'epigraph_app'")
+            .fetch_one(pool)
+            .await
+            .expect("read epigraph_app");
+    assert!(
+        !bypassrls,
+        "epigraph_app holds BYPASSRLS: every arm is vacuous"
+    );
+    let url = database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let raw = downgraded_pool(pool, "epigraph_app").await;
+    let mut state = AppState::with_db(raw, ApiConfig::default());
+    state.scoped = Some(scoped);
+    axum::Router::new()
+        .route(
+            "/api/v1/claims/:id",
+            patch(claims::patch_claim).put(claims::update_claim),
+        )
+        .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
+        .route(
+            "/api/v1/workflows/:id/outcome",
+            post(workflows::report_outcome),
+        )
+        .with_state(state)
+}
+
+fn token(agent: Uuid, client: Uuid, scopes: &[&str]) -> AuthContext {
+    AuthContext {
+        client_id: client,
+        agent_id: Some(agent),
+        owner_id: Some(agent),
+        client_type: ClientType::Human,
+        scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+/// `agent`'s OAuth client under the agent's own id: a ledger row names both the
+/// token's client and its owner, and each is a foreign key to `oauth_clients`.
+async fn oauth_client(pool: &PgPool, agent: Uuid, scopes: &[&str]) {
+    let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, agent_id) \
+         VALUES ($1, $1::text, 'sealed edit caller', 'human', $2, $2, 'active', $1)",
+    )
+    .bind(agent)
+    .bind(&scopes)
+    .execute(pool)
+    .await
+    .expect("seed the caller's client");
+}
+
+async fn send(
+    app: &axum::Router,
+    auth: &AuthContext,
+    method: &str,
+    uri: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let req = Request::builder()
+        .uri(uri)
+        .method(method)
+        .header("content-type", "application/json")
+        .extension(auth.clone())
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let resp = app.clone().oneshot(req).await.expect("response");
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Seal `claim` as a plan does.
+async fn seal(pool: &PgPool, claim: Uuid, group: Uuid) {
+    key_epoch(pool, group).await;
+    let item = SealCommitItem {
+        claim_id: claim,
+        content_ct: vec![0xAA; 48],
+        labels_ct: vec![0xAB; 48],
+        properties_ct: vec![0xAC; 48],
+        content_hash: claim.as_bytes().repeat(2),
+        versions: vec![],
+        evidence: vec![],
+    };
+    let mut tx = pool.begin().await.expect("begin");
+    let sealed = PrivatizationRepository::seal_claims_conn(&mut tx, group, 0, &[item], None)
+        .await
+        .expect("seal");
+    assert_eq!(sealed, vec![claim]);
+    tx.commit().await.expect("commit");
+}
+
+async fn key_epoch(pool: &PgPool, group: Uuid) {
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("key epoch");
+}
+
+type Row = (String, Vec<String>, Value, f64);
+
+async fn row(pool: &PgPool, claim: Uuid) -> Row {
+    sqlx::query_as("SELECT content, labels, properties, truth_value FROM claims WHERE id = $1")
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("the claim")
+}
+
+/// 409 `claim_sealed` naming the claim, the row as it was, and neither the
+/// ledger nor the admin audit carries anything of the edit.
+async fn assert_refused(
+    pool: &PgPool,
+    claim: Uuid,
+    before: &Row,
+    (status, body): (u16, Value),
+    what: &str,
+) {
+    assert_eq!(status, 409, "{what}: {body}");
+    assert_eq!(body["details"]["code"], "claim_sealed", "{what}: {body}");
+    assert!(
+        body["details"].get("retryable").is_none(),
+        "{what}: the same call is refused again: {body}"
+    );
+    let reason = body["details"]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains(&claim.to_string()), "{what}: {body}");
+    assert_eq!(&row(pool, claim).await, before, "{what}: the row changed");
+    let ledger: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provenance_log p WHERE to_jsonb(p)::text LIKE '%' || $1 || '%'",
+    )
+    .bind(WORD)
+    .fetch_one(pool)
+    .await
+    .expect("read the ledger");
+    assert_eq!(ledger, 0, "{what}: the ledger carries the edit");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE event_type = 'claims.admin_write'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the audit");
+    assert_eq!(audited, 0, "{what}: an admin audit row stayed");
+}
+
+/// `(what, method, path suffix, body)` of every in-place edit.
+fn edits() -> Vec<(&'static str, &'static str, &'static str, Value)> {
+    vec![
+        ("PATCH labels", "PATCH", "", json!({"add_labels": [WORD]})),
+        (
+            "PATCH label removal",
+            "PATCH",
+            "",
+            json!({"remove_labels": [WORD]}),
+        ),
+        (
+            "PATCH properties",
+            "PATCH",
+            "",
+            json!({"properties": {"note": WORD}}),
+        ),
+        (
+            "PATCH both",
+            "PATCH",
+            "",
+            json!({"add_labels": [WORD], "properties": {"note": WORD}}),
+        ),
+        ("/labels", "PATCH", "/labels", json!({"add": [WORD]})),
+    ]
+}
+
+/// A writer of the owning group is refused on every route, and lands the same
+/// edits on an open claim of that group. A PUT that also names a truth value
+/// is refused whole.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writers_edit_of_a_sealed_claim_is_409_claim_sealed(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-edit-writer").await;
+    let sealed = seed_group_claim(&pool, agent, group, "to be sealed").await;
+    let open = seed_group_claim(&pool, agent, group, "an open claim").await;
+    seal(&pool, sealed, group).await;
+    oauth_client(&pool, agent, &["claims:write"]).await;
+    let auth = token(agent, agent, &["claims:read", "claims:write"]);
+    let before = row(&pool, sealed).await;
+    assert_eq!(before.0, seal_content_sentinel(sealed), "PREMISE: sealed");
+
+    let mut all = edits();
+    all.push((
+        "PUT properties and truth",
+        "PUT",
+        "",
+        json!({"properties": {"note": WORD}, "truth_value": 0.9}),
+    ));
+    for (what, method, suffix, body) in &all {
+        let uri = format!("/api/v1/claims/{sealed}{suffix}");
+        let out = send(&app, &auth, method, &uri, body).await;
+        assert_refused(&pool, sealed, &before, out, what).await;
+    }
+    for (what, method, suffix, body) in &all {
+        let uri = format!("/api/v1/claims/{open}{suffix}");
+        let (status, answer) = send(&app, &auth, method, &uri, body).await;
+        assert_eq!(status, 200, "CONTROL {what} on an open claim: {answer}");
+    }
+    assert_eq!(row(&pool, open).await.2["note"], WORD, "CONTROL: it landed");
+}
+
+/// A `claims:admin` caller outside the owning group goes through the audited
+/// path: refused alike on a sealed claim, with no audit row left behind, and
+/// admitted and audited on an open one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admins_edit_of_a_sealed_claim_is_409_claim_sealed(pool: PgPool) {
+    let app = app(&pool).await;
+    let (author, group) = seed_agent_with_group(&pool, "sealed-edit-author").await;
+    let (admin, _) = seed_agent_with_group(&pool, "sealed-edit-admin").await;
+    oauth_client(&pool, admin, &["claims:admin"]).await;
+    let sealed = seed_group_claim(&pool, author, group, "to be sealed").await;
+    let open = seed_group_claim(&pool, author, group, "an open claim").await;
+    seal(&pool, sealed, group).await;
+    // The admin reads the group and does not write it: a claim it cannot read is
+    // answered as missing before any write.
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, 'reader')",
+    )
+    .bind(group)
+    .bind(admin)
+    .execute(&pool)
+    .await
+    .expect("readable by the admin");
+    let auth = token(
+        admin,
+        admin,
+        &["claims:read", "claims:write", "claims:admin"],
+    );
+    let before = row(&pool, sealed).await;
+
+    for (what, method, suffix, body) in edits() {
+        let uri = format!("/api/v1/claims/{sealed}{suffix}");
+        let out = send(&app, &auth, method, &uri, &body).await;
+        assert_refused(&pool, sealed, &before, out, &format!("admin {what}")).await;
+    }
+    let edits = edits();
+    for (what, method, suffix, body) in &edits {
+        let uri = format!("/api/v1/claims/{open}{suffix}");
+        let (status, answer) = send(&app, &auth, method, &uri, body).await;
+        assert_eq!(status, 200, "CONTROL admin {what}: {answer}");
+    }
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE event_type = 'claims.admin_write'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the audit");
+    assert_eq!(
+        audited,
+        i64::try_from(edits.len()).expect("a small count"),
+        "CONTROL: the admin's edits took the audited path"
+    );
+}
+
+/// The outcome counters live in the workflow claim's properties. A seal
+/// removes the `workflow` label, so the route answers 404 for a claim sealed
+/// by a plan; here the ciphertext row stands alone beside a claim that kept
+/// its label, so what answers is the counters' own write.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outcome_does_not_count_on_a_sealed_workflow_claim(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-outcome").await;
+    let workflow = seed_group_claim(&pool, agent, group, r#"{"goal": "g", "steps": []}"#).await;
+    sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = $1")
+        .bind(workflow)
+        .execute(&pool)
+        .await
+        .expect("a flat workflow");
+    let auth = token(agent, Uuid::new_v4(), &["claims:read", "claims:write"]);
+    let uri = format!("/api/v1/workflows/{workflow}/outcome");
+    let report = json!({"success": true, "outcome_details": WORD, "goal_text": "g"});
+
+    key_epoch(&pool, group).await;
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         VALUES ($1, $2, 0, 'fully_private', decode('0badc0de', 'hex'))",
+    )
+    .bind(workflow)
+    .bind(group)
+    .execute(&pool)
+    .await
+    .expect("the ciphertext row");
+    let before = row(&pool, workflow).await;
+    let out = send(&app, &auth, "POST", &uri, &report).await;
+    assert_refused(&pool, workflow, &before, out, "outcome").await;
+    let runs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM behavioral_executions WHERE workflow_id = $1")
+            .bind(workflow)
+            .fetch_one(&pool)
+            .await
+            .expect("count runs");
+    assert_eq!(runs, 0, "a refused report records no run");
+
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(workflow)
+        .execute(&pool)
+        .await
+        .expect("no ciphertext row");
+    let (status, answer) = send(&app, &auth, "POST", &uri, &report).await;
+    assert_eq!(status, 200, "CONTROL: {answer}");
+    assert_eq!(row(&pool, workflow).await.2["use_count"], 1);
+}

@@ -2531,6 +2531,10 @@ pub async fn resolve_backlog_item(
         ClaimRepository::update_labels_conn(&mut tx, original_id, &retire_labels, &[])
             .await
             .map_err(|e| {
+                // A sealed claim is not edited in place (`claim_sealed`).
+                if matches!(e, epigraph_db::DbError::Refused { .. }) {
+                    return db_caller_error(e);
+                }
                 crate::errors::internal_error_logged(
                     format!(
                         "resolve_backlog_item: could not label {original_id} resolved. Nothing \

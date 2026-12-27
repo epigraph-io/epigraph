@@ -3601,6 +3601,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "refuse_sealed_edit_conn",
+        "WRITE path: two booleans of ONE claim, on the transaction of the edit of its labels or \
+         properties, under its row lock or after an UPDATE that matched nothing: is the claim \
+         sealed. Read under the caller's row security, so it says nothing of a claim or a seal \
+         the caller cannot read; it projects no row content.",
+    ),
+    (
+        "claim.rs",
         "migrate_superseded_edges_conn",
         "WRITE, privileged only (refuses otherwise). Re-points the retired claim's edges onto the \
          replacement on the maintenance connection; its read verifies the committed act.",
@@ -7436,6 +7444,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "unmark_duplicate_with_reversal_conn",
         &["require_privileged_session", "reverse_marked_duplicate"],
     ),
+    // write: classifies an `{WRITABLE}` update that matched no row (the claim is
+    // sealed, or not); it answers a refusal, never the row.
+    ("claim.rs", "merge_properties", &["refuse_sealed_edit_conn"]),
     // exempt: corpus-wide maintenance, in EXPECTED_EXEMPTIONS.
     (
         "claim_theme.rs",
@@ -7626,6 +7637,27 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_scalar(dynamic).fetch_one",
         ],
+    ),
+    // write: classifies an `{WRITABLE}` update that matched no row (the claim is
+    // sealed, or not); it answers a refusal, never the row.
+    (
+        "external_identity.rs",
+        "declare_conn",
+        &["refuse_sealed_edit_conn"],
+    ),
+    // write: classifies an `{WRITABLE}` update that matched no row (the claim is
+    // sealed, or not); it answers a refusal, never the row.
+    (
+        "hypothesis.rs",
+        "mark_promoted_conn",
+        &["refuse_sealed_edit_conn"],
+    ),
+    // write: classifies an `{WRITABLE}` update that matched no row (the claim is
+    // sealed, or not); it answers a refusal, never the row.
+    (
+        "hypothesis.rs",
+        "set_voi_score_conn",
+        &["refuse_sealed_edit_conn"],
     ),
     // write (backlog 16f30831, K9 import), as above, after a spliced read of
     // both ends: the lock, the identity's records in the declared owner group,
