@@ -105,31 +105,67 @@ import sys
 # simply too long for one job. `threads` is passed as `--test-threads`; see the
 # comments in ci.yml for why each package has the value it has.
 #
-# `shards` keeps a shard's expected time near an hour on a typical runner,
-# because runners up to 1.49 times slower than typical have been measured and
-# the job is cancelled at 90 minutes. Setup and build take about 17 minutes in
+# `shards` of the db, api and mcp packages keeps their longest shard at about
+# an hour on the slowest runners measured (about 1.5 times slower than
+# typical); the job is cancelled at 90 minutes. Setup and build take about 17 minutes in
 # every shard whatever its size, so each added shard costs that much runner
 # time: add one for margin under the limit, not to save runner time.
 SHARDED = [
     # (package, shards, test threads)
     ("epigraph-cli", 3, 1),
     ("epigraph-db", 5, 4),
-    ("epigraph-api", 5, 1),
-    ("epigraph-mcp", 4, 1),
+    ("epigraph-api", 8, 1),
+    ("epigraph-mcp", 6, 1),
 ]
 # How a sharded package's test targets are dealt when a few of them take most
 # of the time: minutes on a typical runner, for a target that is not listed,
 # for the unit and doc tests of shard 1, and for each heavy target. Each target
 # goes to the shard with the least time so far, the heaviest first. A package
-# that is not here is dealt by position in the sorted list of names. Only a
-# package whose tests each create their own database may be listed: in the
-# others the targets of a shard share one database, so a new deal also changes
-# which tests see each other's rows.
+# that is not here is dealt by position in the sorted list of names.
 #
-# epigraph-db: fitted on 5 full runs of 2026-12-26 and 27. It is a balance, not
-# a promise: a wrong or missing entry makes a shard longer, never drops a test.
-# Measure again when the db shards drift apart.
+# A new deal changes which targets follow each other in one shard's cluster, as
+# every added or renamed target already did when they were dealt by position.
+# That is safe while targets run one at a time, bind port 0, write to
+# directories of their own and drop the uniquely named roles they create. Most
+# tests create their own database. The rest, registered in epigraph-db's
+# shared_test_pool_ratchet, share the shard's and must not rely on another
+# target's rows.
+#
+# Fitted on 6 full runs of 2026-12-26 and 27: every target of 1.5 minutes or
+# more is listed. It is a balance, not a promise: a wrong or missing entry makes
+# a shard longer, never drops a test. Measure again when the shards drift apart.
 TARGET_MINUTES = {
+    "epigraph-api": {
+        "unlisted": 0.29,
+        "unit and doc tests": 7.9,
+        "heavy": {
+            "assess_canonical_frame": 1.6,
+            "atlas_latency_gate": 1.6,
+            "atlas_maps_route_test": 1.7,
+            "boot_rate_limit_test": 5.1,
+            "boot_serving_settings": 1.6,
+            "cross_source_route_tests": 1.7,
+            "db_integration_tests": 1.7,
+            "delegated_run_token_viewer": 1.5,
+            "elevation_acceptance": 2.3,
+            "elevation_ceremony": 4.7,
+            "evidence_submissions_serialize_per_claim": 1.7,
+            "group_lifecycle": 1.7,
+            "mcp_twin_read_routes": 1.6,
+            "oauth_authorization_code": 3.8,
+            "privatization_revert_beliefs": 3.9,
+            "privatization_seal": 5.9,
+            "privatization_workflow_rows": 2.0,
+            "rulings_record": 1.6,
+            "search_theme_filter": 2.4,
+            "semantic_search_integration_tests": 1.6,
+            "tenancy_trigger_boot_refusal": 1.8,
+            "workflow_delegate_authority": 2.3,
+            "workflow_frozen_plan_read": 2.2,
+            "workflow_ingest_group_tenancy": 6.3,
+            "workflow_writes_as_caller": 3.0,
+        },
+    },
     "epigraph-db": {
         "unlisted": 0.23,
         "unit and doc tests": 2.1,
@@ -144,6 +180,23 @@ TARGET_MINUTES = {
             "recall_hidden_rows_side_channel": 1.9,
             "role_attached_agents": 1.7,
             "share_lineage_hull_456": 1.7,
+        },
+    },
+    "epigraph-mcp": {
+        "unlisted": 0.32,
+        "unit and doc tests": 2.6,
+        "heavy": {
+            "claim_visibility_cascade_app_role": 12.4,
+            "claim_visibility_controls_app_role": 2.2,
+            "dedup_sweep_tool": 1.6,
+            "elevated_request_viewer": 2.5,
+            "ingest_author_orcid": 2.4,
+            "ingest_author_resolution": 2.9,
+            "ingest_document_smoke": 2.4,
+            "matching_tools_smoke": 1.8,
+            "own_claim_authority_app_role": 1.9,
+            "recall_with_context": 3.5,
+            "writer_owned_attach_app_role": 1.9,
         },
     },
 }

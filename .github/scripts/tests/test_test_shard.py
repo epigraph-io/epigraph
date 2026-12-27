@@ -395,18 +395,15 @@ class Dealing(unittest.TestCase):
         hands = ts.deal(list("abcde"), 2, minutes)
         self.assertEqual(sorted(t for h in hands for t in h), list("abcde"))
 
-    def test_the_db_shards_are_planned_even(self):
+    def test_the_shards_dealt_by_time_are_planned_even(self):
         _root, pkgs, shards = workspace()
-        minutes = ts.TARGET_MINUTES["epigraph-db"]
-        mine = [s for s in shards.values() if s["package"] == "epigraph-db"]
-        self.assertEqual(sorted(t for s in mine for t in s["tests"]), ts.targets(pkgs["epigraph-db"])[0])
-        load = [sum(minutes["heavy"].get(t, minutes["unlisted"]) for t in s["tests"]) for s in mine]
-        load[0] += minutes["unit and doc tests"]
-        self.assertLess(max(load) - min(load), 1.0, load)
-
-    def test_only_a_package_with_a_database_per_test_is_dealt_by_time(self):
-        # The other sharded packages' targets share their shard's database.
-        self.assertEqual(set(ts.TARGET_MINUTES), {"epigraph-db"})
+        self.assertEqual(set(ts.TARGET_MINUTES), {"epigraph-api", "epigraph-db", "epigraph-mcp"})
+        for package, minutes in ts.TARGET_MINUTES.items():
+            mine = [s for s in shards.values() if s["package"] == package]
+            self.assertEqual(sorted(t for s in mine for t in s["tests"]), ts.targets(pkgs[package])[0])
+            load = [sum(minutes["heavy"].get(t, minutes["unlisted"]) for t in s["tests"]) for s in mine]
+            load[0] += minutes["unit and doc tests"]
+            self.assertLess(max(load) - min(load), 1.0, (package, load))
 
 
 class ScriptLocation(unittest.TestCase):
@@ -674,6 +671,9 @@ class SourceOnlyTargets(unittest.TestCase):
         self.assertTrue(self.found(t=self.READS + "#[test]\nfn a() { src(); }"))
         self.assertTrue(self.found(t='const M: &str = include_str!("../Cargo.toml");\n#[test]\nfn a() {}'))
 
+        self.assertTrue(self.found(t='#[test]\nfn a() { std::fs::read_dir("src").unwrap(); }'))
+        self.assertTrue(self.found(t='#[test]\nfn a() { h::scan(env!("CARGO_MANIFEST_DIR")); }'))
+
     def test_a_test_that_reads_no_file_is_not(self):
         self.assertFalse(self.found(t="#[test]\nfn a() { assert_eq!(1 + 1, 2); }"))
 
@@ -684,6 +684,9 @@ class SourceOnlyTargets(unittest.TestCase):
             "#[tokio::test]\nasync fn a() {}",
             "#[test]\nfn a() { rt().block_on(b()); }",
             '#[test]\nfn a() { std::process::Command::new("sh"); }',
+            "#[test]\nfn a() { tokio::runtime::Handle::current(); }",
+            '#[test]\nfn a() { reqwest::blocking::get("http://x"); }',
+            '#[test]\nfn a() { std::net::TcpListener::bind("127.0.0.1:0"); }',
         ):
             self.assertFalse(self.found(t=self.READS + more), more)
 
@@ -691,6 +694,7 @@ class SourceOnlyTargets(unittest.TestCase):
         self.assertTrue(self.found(t=self.READS + """#[test]
             fn a() {
                 // #[sqlx::test]
+                /* #[sqlx::test] */
                 let quote = '"';
                 assert!(!src().contains("#[sqlx::test]") && !src().contains(r#"Command::new("sh")"#));
             }"""))
