@@ -786,7 +786,11 @@ async fn stated_beside_the_reviewed_link(pool: PgPool, decision: Option<&str>) {
         Some(_) => ("rejected".to_string(), false, true),
     };
     let live = ("committed".to_string(), true, true);
-    assert_eq!(links().await, [reviewed.clone()], "PREMISE: no live link");
+    assert_eq!(
+        links().await,
+        std::slice::from_ref(&reviewed),
+        "PREMISE: no live link"
+    );
 
     for generation in [1, 2] {
         let plan = stating(&["First", "Second"], generation, (0, 1, "supports"));
