@@ -624,6 +624,118 @@ async fn a_stopped_revert_shows_nothing_added_and_can_be_finished(pool: PgPool) 
     }
 }
 
+/// A private claim of another team, fed by a claim of the plan, ends on what
+/// that claim gives once it is back; its team and its `truth_value` stay.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_refolds_another_teams_claim_downstream(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let (_, team) = viewer_fixture::seed_agent_with_group(&pool, "other-team").await;
+    let mut ended = Vec::new();
+    for t in WORLDS {
+        let x = claim(&pool, agent, &format!("feeds a team {t:?}")).await;
+        let theirs =
+            viewer_fixture::seed_group_claim(&pool, agent, team, &format!("theirs {t:?}")).await;
+        evidence(&pool, theirs, agent, "0", 0.6, false).await;
+        let mut conn = pool.acquire().await.expect("acquire");
+        let edge = wire(&mut conn, &pool, agent, x, theirs).await;
+        refold(&pool, theirs).await;
+        let before = numbers(&pool, theirs).await;
+        let plan = hold(&pool, &world, &scoped, &[x]).await;
+        if let Some(t) = t {
+            evidence(&pool, x, agent, "1", t, true).await;
+            refold(&pool, x).await;
+            derive(&mut conn, &pool, agent, edge, x, theirs).await;
+        }
+        drop(conn);
+        let given = bbas(&pool, &[theirs]).await;
+
+        revert(&pool, &world, &scoped, plan, &[x], 50).await;
+
+        assert_eq!(
+            bbas(&pool, &[theirs]).await == given,
+            t.is_none(),
+            "{t:?}: what the claim gives is derived again where it was changed"
+        );
+        assert_eq!(
+            fx::tenancy(&pool, theirs).await,
+            ("group".to_string(), team),
+            "{t:?}"
+        );
+        let after = numbers(&pool, theirs).await;
+        assert!(same(&before, &after), "{t:?}: {before:?}, then {after:?}");
+        ended.push(after);
+    }
+    for (t, n) in WORLDS.iter().zip(&ended).skip(1) {
+        assert!(same(n, &ended[0]), "{t:?}: {n:?}, not {:?}", ended[0]);
+    }
+}
+
+/// Evidence a claim gets between the batch that gave it back and the batch that
+/// gives back a claim feeding it stays in its numbers.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_added_between_two_batches_is_kept(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let mut ended = Vec::new();
+    for t in WORLDS {
+        // The fed claim comes back first.
+        let pair = claims(&pool, agent, &format!("between {t:?}"), 2, true).await;
+        let (x, y) = (pair[0], pair[1]);
+        let mut conn = pool.acquire().await.expect("acquire");
+        let edge = wire(&mut conn, &pool, agent, x, y).await;
+        refold(&pool, y).await;
+        let plan = hold(&pool, &world, &scoped, &[x, y]).await;
+        // Changed in every world; what differs is the mass.
+        evidence(&pool, x, agent, "1", t.unwrap_or(0.2), true).await;
+        refold(&pool, x).await;
+        derive(&mut conn, &pool, agent, edge, x, y).await;
+        refold(&pool, y).await;
+        drop(conn);
+
+        let mut holder = pool.begin().await.expect("begin");
+        sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE")
+            .bind(x)
+            .execute(&mut *holder)
+            .await
+            .expect("hold");
+        let correlation = fx::dispatch(&pool, &world, plan, "reverting").await;
+        let job = fx::revert_job(plan, world.actor, &correlation);
+        assert!(
+            fx::run_revert(&scoped, &job, 1).await.is_err(),
+            "PREMISE: the second batch cannot lock"
+        );
+        holder.rollback().await.expect("rollback");
+        assert_eq!(fx::tenancy(&pool, y).await.0, "public", "PREMISE");
+        let given_back = numbers(&pool, y).await;
+        evidence(&pool, y, agent, "0", 0.5, false).await;
+        refold(&pool, y).await;
+        assert!(
+            !same(&given_back, &numbers(&pool, y).await),
+            "PREMISE: the new evidence counts"
+        );
+
+        sqlx::query("UPDATE privatization_plans SET state = 'failed' WHERE id = $1")
+            .bind(plan)
+            .execute(&pool)
+            .await
+            .expect("abort");
+        revert(&pool, &world, &scoped, plan, &[x, y], 1).await;
+        let after = numbers(&pool, y).await;
+        // What a fold of all it holds now gives, the new evidence included.
+        refold(&pool, y).await;
+        let folded = numbers(&pool, y).await;
+        assert!(same(&after, &folded), "{t:?}: {after:?}, not {folded:?}");
+        assert!(!same(&after, &given_back), "{t:?}: {after:?}");
+        ended.push(after);
+    }
+    for (t, n) in WORLDS.iter().zip(&ended).skip(1) {
+        assert!(same(n, &ended[0]), "{t:?}: {n:?}, not {:?}", ended[0]);
+    }
+}
+
 /// A claim of the plan that lies past what the act itself repairs downstream
 /// gets its `truth_value` with its cache from the replay.
 #[sqlx::test(migrations = "../../migrations")]
