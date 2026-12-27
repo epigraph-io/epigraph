@@ -8,7 +8,8 @@
 -- `epigraph_merge_authors` merged a group's record only. It now also takes a public
 -- duplicate, when the canonical record is public too and a PUBLIC authorship of each
 -- records the same ORCID; else AGM07 as before. An ORCID that only a private document
--- records is not enough, because the merge shows everybody that the two are one.
+-- records is not enough, because the merge shows everybody that the two are one; nor
+-- is a value that is no ORCID by its form and check digit.
 -- Every other rule holds: no principal, no organization, no second ORCID (AGM08), no
 -- two people (AGM09), no edge that somebody new could read (AGM10), a code (AGM02).
 --
@@ -269,11 +270,22 @@ BEGIN
     SELECT a.scope_group_id INTO v_scope FROM public.agents a WHERE a.id = p_duplicate;
     SELECT a.scope_group_id INTO v_into FROM public.agents a WHERE a.id = p_canonical;
     -- 517: a public node goes into another public one where a public authorship of
-    -- each records one ORCID: the merge then says nothing that was not public.
+    -- each records one ORCID: the merge then says nothing that was not public. It has
+    -- an ORCID's form and check digit (ISO 7064 MOD 11-2), as the ingest asks.
     IF v_scope IS NULL AND (
            v_into IS NOT NULL
-           OR NOT public.epigraph_author_recorded_orcids(p_canonical, ARRAY[]::uuid[])
-                  && public.epigraph_author_recorded_orcids(p_duplicate, ARRAY[]::uuid[])) THEN
+           OR NOT EXISTS (
+               SELECT 1
+                 FROM unnest(public.epigraph_author_recorded_orcids(p_canonical,
+                                                                    ARRAY[]::uuid[])) o
+                WHERE o = ANY (public.epigraph_author_recorded_orcids(p_duplicate,
+                                                                      ARRAY[]::uuid[]))
+                  AND CASE WHEN o ~ '^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]$'
+                           THEN (SELECT (12 - sum(substr(replace(o, '-', ''), i, 1)::int
+                                                  * (1 << (16 - i))) % 11) % 11
+                                   FROM generate_series(1, 15) i)
+                                = CASE right(o, 1) WHEN 'X' THEN 10 ELSE right(o, 1)::int END
+                           ELSE false END)) THEN
         RAISE EXCEPTION 'AGM07: % is a public node: it can only be merged into another public node, '
                         'when public documents record the same ORCID on both; nothing was changed',
                         p_duplicate

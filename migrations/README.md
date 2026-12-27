@@ -8245,7 +8245,7 @@ the commit that closes it. No block is open.
   `epigraph_merge_authors` takes a public duplicate when the canonical record is public too and a
   public authorship of each records one ORCID; else `AGM07` (22023), which until now refused every
   public duplicate. An ORCID that only a private document records does not do, since the merge
-  shows everybody that the two are one.
+  shows everybody that the two are one, nor does a value without an ORCID's form and check digit.
   The merge first takes, alone, the advisory lock (`epigraph:author-merge:public:...`) that a public
   ingest holds shared on every author it looks up, so no credit is written to the merged row
   meanwhile. Every other refusal is unchanged. The merged row keeps its

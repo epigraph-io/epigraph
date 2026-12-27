@@ -611,6 +611,34 @@ async fn a_merge_waits_for_an_ingest_that_chose_the_merged_record(pool: PgPool) 
     }
 }
 
+/// A value that is no ORCID joins nobody, though both public records hold it:
+/// the form and the check digit are asked. Mutation: either check dropped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_value_that_is_no_orcid_joins_no_public_records(pool: PgPool) {
+    for (i, (value, joins)) in [
+        ("", false),
+        (" ", false),
+        ("garbage", false),
+        ("0000-0000-0000-0000", false),
+        ("0000-0002-1825-0098", false),
+        ("000000021825-0097", false),
+        ("https://orcid.org/0000-0002-1825-0097", false),
+        ("0000-0002-1694-233x", false),
+        ("0000-0002-1694-233X", true),
+        (OTHER_ORCID, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = public_author(&pool, &format!("pf-s{i}"), Some(value)).await;
+        let d = public_author(&pool, &format!("pf-d{i}"), Some(value)).await;
+        match merge(&pool, s, d, "same_orcid").await {
+            Ok(_) => assert!(joins, "{value:?} joined two records"),
+            Err(e) => assert!(!joins && e.contains("AGM07"), "{value:?}: {e}"),
+        }
+    }
+}
+
 // ===========================================================================
 // 2. Paper records
 // ===========================================================================
