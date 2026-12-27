@@ -110,6 +110,28 @@ async fn own_bbas(pool: &PgPool, atom: Uuid) -> i64 {
     .expect("count BBAs")
 }
 
+/// Everything the DS half stores about `atoms`, by atom: each BBA's method,
+/// slot, strength and masses, and the belief cached on the claim row.
+async fn ds_state(pool: &PgPool, atoms: &[Uuid]) -> serde_json::Value {
+    sqlx::query_scalar(
+        "SELECT jsonb_agg(jsonb_build_object( \
+                  'atom', c.id, 'belief', c.belief, 'plausibility', c.plausibility, \
+                  'pignistic', c.pignistic_prob, \
+                  'bbas', (SELECT jsonb_agg(jsonb_build_object( \
+                                    'method', m.combination_method, 'slot', m.slot_kind, \
+                                    'strength', m.source_strength, 'type', m.evidence_type, \
+                                    'masses', m.masses) \
+                                  ORDER BY m.slot_kind NULLS FIRST, m.slot_id) \
+                             FROM mass_functions m WHERE m.claim_id = c.id)) \
+                ORDER BY c.id) \
+           FROM claims c WHERE c.id = ANY($1)",
+    )
+    .bind(atoms)
+    .fetch_one(pool)
+    .await
+    .expect("read the DS state")
+}
+
 /// Lose the DS half: the atoms keep their rows, edges and evidence, and lose
 /// everything that half writes: their BBAs, their frame assignments, and the
 /// DS cache on the claim row (back to a fresh row's values: NULL measures and
@@ -218,6 +240,44 @@ async fn a_reingest_backfills_the_bbas_a_lost_ds_half_left_missing(pool: PgPool)
     assert_eq!(third["claims_missing_bba"], 0, "{third}");
     assert_eq!(first["claims_missing_bba"], 0, "{first}");
     assert_eq!(first["atom_bbas_backfilled"], 0, "{first}");
+}
+
+/// The repaired BBA is the one the first ingest stored: the methodology weight
+/// is in it, and not only the planned confidence. The atoms are typed, so the
+/// weight is part of the mass (an untyped atom carries it as the strength).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repaired_atom_gets_the_masses_the_first_ingest_stored(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    for (n, methodology) in ["extraction", "deductive"].into_iter().enumerate() {
+        let mut doc = serde_json::to_value(chunk(
+            &format!("411124c3 masses {methodology}"),
+            &format!("10.9999/411124c3-masses-{n}"),
+        ))
+        .expect("to value");
+        let paragraph = &mut doc["sections"][0]["paragraphs"][0];
+        paragraph["methodology"] = serde_json::json!(methodology);
+        let texts = ATOMS.map(|a| format!("{a} ({methodology})"));
+        paragraph["atoms"] = serde_json::json!(texts);
+        let doc: DocumentExtraction = serde_json::from_value(doc).expect("fixture parses");
+
+        ingest(&server, &viewer, &doc).await;
+        let atoms: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM claims WHERE content = ANY($1)")
+            .bind(texts.to_vec())
+            .fetch_all(&pool)
+            .await
+            .expect("atom ids");
+        assert_eq!(atoms.len(), 3, "one row per atom");
+        let first = ds_state(&pool, &atoms).await;
+
+        lose_the_ds_half(&pool, &atoms).await;
+        let retry = ingest(&server, &viewer, &doc).await;
+        assert_eq!(
+            ds_state(&pool, &atoms).await,
+            first,
+            "{methodology}: the repair stores what the first ingest stored: {retry}"
+        );
+    }
 }
 
 /// The backfill repairs this agent's own lost write. It does not add a BBA to

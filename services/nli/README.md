@@ -26,7 +26,16 @@ DST belief path and is an optional convenience, not the item's deliverable.
 
 `POST /nli` `{"premise": str, "hypothesis": str}` ->
 `{"entailment": f, "neutral": f, "contradiction": f, "model": str, "stub": bool}`
-(probabilities sum to 1.0). Behind Caddy at `http://<host>/nli`.
+(probabilities sum to 1.0).
+
+- Every path but `GET /health` needs `Authorization: Bearer <token>`, the
+  value of the service's `NLI_SERVICE_TOKEN`: 401 without it. A service
+  started with no `NLI_SERVICE_TOKEN` answers 503 and scores nothing.
+- `premise` and `hypothesis` hold at most 20,000 characters each (422 above
+  that; the model is given the first `NLI_MAX_CHARS`, 4000 by default), and a
+  request body at most 512 KiB (413).
+- Both clients (`scripts/lib/nli_stance.py` and the Rust `NliClient`) send the
+  `NLI_SERVICE_TOKEN` of their own environment.
 
 ## Model
 
@@ -38,6 +47,9 @@ with a transposed head would otherwise silently invert every stance.
 
 ## Run
 
+Set `NLI_SERVICE_TOKEN` to a random value first (`openssl rand -hex 32`), and
+give the clients the same one.
+
 - Stub (no model, for tests / smoke on small boxes):
   `NLI_STUB=1 uvicorn app:app --port 8000` then `NLI_STUB=1 pytest`.
 - Real model: `uvicorn app:app --port 8000` (needs ~1.5GB RAM + the
@@ -48,7 +60,11 @@ with a transposed head would otherwise silently invert every stance.
   the stub suite never imports torch/transformers, so it cannot catch a
   stack bump that breaks the model path).
 - Container: `docker build -t epigraph-nli services/nli` then run with
-  `-p 8000:8000`; front with the `Caddyfile.snippet` stanza.
+  `-p 127.0.0.1:8000:8000 --env-file <file>`, the file (0600) holding
+  `NLI_SERVICE_TOKEN`. Publish it on the loopback only, as shown: a bare
+  `-p 8000:8000` listens on every interface. Clients on other hosts go
+  through the `Caddyfile.snippet` stanza, over TLS.
+  - It runs as a non-root user (uid 10001), whose home holds the model cache.
   - torch comes from the PyTorch CPU wheel index (only the torch wheel, at
     the version `requirements.txt` pins), so the image carries no CUDA
     libraries; a later step fails the build if a CUDA torch got in anyway.

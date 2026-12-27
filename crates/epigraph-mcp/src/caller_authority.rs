@@ -34,7 +34,7 @@
 //!
 //! * **The caller must control the claim** it mutates where a tool asks
 //!   (`patch_claim`, `update_labels`, a label merge through
-//!   `update_with_evidence`, `plan_label_dedup`'s prediction):
+//!   `update_with_evidence`):
 //!   [`CallerAuthority::must_own`] runs `tools::claims::require_owner_or_admin`
 //!   on EVERY transport (ownership P1: control is the claim's owner group;
 //!   on stdio the caller is the server's own agent). Only the `claims:admin`

@@ -85,8 +85,8 @@ use uuid::Uuid;
 
 use epigraph_auth::claim_act::ClaimActRefusal;
 use epigraph_db::repos::admin_cascade::{
-    self as audit, EVENT_APPLIED, EVENT_APPLIED_IDS, EVENT_BELIEF, EVENT_BELIEF_IDS, EVENT_FAILED,
-    EVENT_RETIRED,
+    self as audit, WideningProgress, EVENT_APPLIED, EVENT_APPLIED_IDS, EVENT_BELIEF,
+    EVENT_BELIEF_IDS, EVENT_CONTINUED, EVENT_FAILED, EVENT_RETIRED,
 };
 use epigraph_db::repos::match_candidate::RetirementOutcome;
 use epigraph_db::visibility::Viewer;
@@ -349,6 +349,9 @@ pub enum CascadeState {
     /// the [`EVENT_RETIRED`] row it writes answers the pending cascade, so the
     /// replay does not retry it.
     Obsolete,
+    /// A part of it ran and committed, and the replay goes on with the rest
+    /// ([`apply_after_widening`]). Not a failure.
+    Continued,
 }
 
 /// The `cascade` object a tool or route returns next to the caller's result.
@@ -358,14 +361,15 @@ pub enum CascadeState {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CascadeStatus {
-    /// Applied, deferred, failed, or (a match-candidate retirement only)
-    /// obsolete.
+    /// Applied, deferred, failed, (a match-candidate retirement only)
+    /// obsolete, or (a widening act only) continued.
     pub status: CascadeState,
     /// Why it was deferred, failed or closed as obsolete.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The `security_events` row recording it; `None` only when writing that
-    /// row itself failed (and then `audit_error` says so).
+    /// row itself failed (and then `audit_error` says so), or when it is
+    /// continued (each of its passes has a row of its own).
     pub audit_event_id: Option<Uuid>,
     /// The `security_events` row recording the belief re-derivation that
     /// followed an applied repair, when it could be written.
@@ -1149,43 +1153,70 @@ pub async fn apply_after_retraction(
 /// `trigger.subject_id` names. Run by [`replay_deferred`] on the maintenance
 /// connection; the act's caller is told nothing of it.
 ///
-/// The walk commits before its applied row: it takes only what is older than
-/// the act, so running it again changes nothing. A walk that `limit`
-/// ([`crate::retraction_cascade::MAX_REPLAY_DOWNSTREAM`]) stopped keeps what
-/// it repaired and is recorded as failed, so the next replay goes on from
-/// there, and one that never gets through is reported as stuck.
+/// **Passes.** It walks up to `limit` claims
+/// ([`crate::retraction_cascade::MAX_REPLAY_DOWNSTREAM`]) in one transaction. A
+/// pass that leaves something commits with an [`EVENT_CONTINUED`] row that says
+/// where the next one starts, and answers [`CascadeState::Continued`]. The last
+/// one commits before its applied row: should that row fail, its walk is
+/// repeated, which derives the same values again.
+///
+/// **Rounds.** A client transaction that read a claim's value before the act,
+/// or before a pass, changed it can commit a BBA derived from it afterwards,
+/// where the walk could not see it. So a walk is followed by another one when
+/// it changed a value, or when such transactions
+/// ([`audit::open_writers`]) were open as it began, and that one starts only
+/// once the transactions open at that moment have ended. Until then the act
+/// waits: it is not answered, takes no part in a run, and is listed with the
+/// server processes it waits for ([`ReplayReport::waiting`]). Which
+/// transactions they are is fixed when they are listed, so later ones do not
+/// prolong the wait, and what the first walk could repair is repaired at once.
+/// A graph without cycles settles in one walk; for the others
+/// [`MAX_WIDENING_ROUNDS`] ends the repetition, with a BBA at most one step
+/// behind.
+///
+/// A pass waits [`REPLAY_LOCK_WAIT_MS`] for a row such a transaction holds,
+/// then leaves the act to wait in the same way, so one act does not hold up
+/// the run.
 pub async fn apply_after_widening(
     admin: &mut sqlx::PgConnection,
     admin_viewer: &Viewer,
     trigger: &CascadeTrigger,
     limit: usize,
 ) -> CascadeStatus {
-    let walked: Result<(CascadeReport, bool), DbError> = async {
-        let mut tx = sqlx::Acquire::begin(&mut *admin).await?;
-        let walked = replay_widening(&mut tx, admin_viewer, trigger.subject_id, limit).await?;
-        tx.commit().await?;
-        Ok(walked)
+    let mut report = CascadeReport::default();
+    loop {
+        let (more, reason) = match walk_once(admin, admin_viewer, trigger, limit).await {
+            Ok((pass, WalkEnd::Settled)) => {
+                add_pass(&mut report, pass);
+                break;
+            }
+            Ok((pass, WalkEnd::Again)) => {
+                add_pass(&mut report, pass);
+                continue;
+            }
+            Ok((pass, WalkEnd::Part)) => (
+                pass,
+                "a part of the repair committed; the next replay goes on from it",
+            ),
+            Ok((pass, WalkEnd::Waits)) => (
+                pass,
+                "the repair waits for client transactions that were open when a value changed",
+            ),
+            Err(e) => return failed(admin, trigger, "the widening repair", e).await,
+        };
+        add_pass(&mut report, more);
+        return CascadeStatus {
+            status: CascadeState::Continued,
+            reason: Some(reason.to_string()),
+            touched: Some(widening_counts(&report)),
+            ..CascadeStatus::default()
+        };
     }
-    .await;
-    let report = match walked {
-        Ok((report, false)) => report,
-        Ok((report, true)) => {
-            let done = format!(
-                "stopped at {limit} claims beyond the first step, {} refolded",
-                report.recomputed.len()
-            );
-            return failed(admin, trigger, "the widening repair past its limit", done).await;
-        }
-        Err(e) => return failed(admin, trigger, "the widening repair", e).await,
-    };
     let recorded = repair_with_audit!(
         admin,
         trigger,
         |tx| async { Ok::<_, DbError>(report) },
-        |r| serde_json::json!({
-            "bbas_invalidated": r.invalidated_bbas,
-            "claims_refolded": r.recomputed.len(),
-        })
+        |r| widening_counts(&r)
     );
     let (report, applied_id, touched) = match recorded {
         Ok(r) => r,
@@ -1193,6 +1224,160 @@ pub async fn apply_after_widening(
     };
     let belief = record_belief(admin, trigger, applied_id, &report).await;
     applied(applied_id, &touched, Some((&report, belief)))
+}
+
+/// The most rounds ([`apply_after_widening`]) that follow one another only
+/// because the one before changed a value. Without a cycle the second changes
+/// nothing; around one, each brings the values closer to where they settle.
+const MAX_WIDENING_ROUNDS: i64 = 20;
+
+/// How long a pass of the widening repair waits for one lock, in milliseconds.
+const REPLAY_LOCK_WAIT_MS: u32 = 15_000;
+
+/// What PostgreSQL's message says of a statement `lock_timeout` ended.
+pub(crate) const LOCK_WAIT_RAN_OUT: &str = "due to lock timeout";
+
+/// How one step of [`apply_after_widening`] ended.
+enum WalkEnd {
+    /// Nothing is left to do.
+    Settled,
+    /// The walk ended, and another one is to follow.
+    Again,
+    /// The pass left claims to the next one.
+    Part,
+    /// Client transactions have to end first.
+    Waits,
+}
+
+/// One step of [`apply_after_widening`]: a pass, or finding that it has to
+/// wait. What it learned is in an [`EVENT_CONTINUED`] row, unless it settled or
+/// still waits.
+async fn walk_once(
+    admin: &mut sqlx::PgConnection,
+    admin_viewer: &Viewer,
+    trigger: &CascadeTrigger,
+    limit: usize,
+) -> Result<(CascadeReport, WalkEnd), DbError> {
+    let act = trigger.subject_id;
+    let nothing = CascadeReport::default;
+    let so_far = audit::widening_progress(&mut *admin, act)
+        .await?
+        .unwrap_or_default();
+    let starts_round = so_far.next.is_empty();
+    // The transactions this round has to be repeated for.
+    let open_at_start = match &so_far.writers {
+        Some(writers) if so_far.waiting => {
+            if !audit::still_open(&mut *admin, writers).await?.is_empty() {
+                return Ok((nothing(), WalkEnd::Waits));
+            }
+            // A round that begins now sees all they committed.
+            if starts_round {
+                Vec::new()
+            } else {
+                writers.clone()
+            }
+        }
+        Some(writers) => writers.clone(),
+        None => {
+            let open = audit::open_writers(&mut *admin).await?;
+            if so_far.pass > 0 && !open.is_empty() {
+                let wait = WideningProgress {
+                    pass: so_far.pass + 1,
+                    writers: Some(open),
+                    waiting: true,
+                    ..so_far
+                };
+                record_progress(admin, trigger, &wait, None).await?;
+                return Ok((nothing(), WalkEnd::Waits));
+            }
+            open
+        }
+    };
+
+    let mut tx = sqlx::Acquire::begin(&mut *admin).await?;
+    audit::bound_lock_waits(&mut *tx, REPLAY_LOCK_WAIT_MS).await?;
+    let pass = match replay_widening(&mut tx, admin_viewer, act, &so_far, limit).await {
+        Ok(pass) => pass,
+        Err(e) => {
+            tx.rollback().await?;
+            let holders = if e.to_string().contains(LOCK_WAIT_RAN_OUT) {
+                audit::open_writers(&mut *admin).await?
+            } else {
+                Vec::new()
+            };
+            if holders.is_empty() {
+                return Err(e);
+            }
+            let wait = WideningProgress {
+                pass: so_far.pass + 1,
+                writers: Some(open_at_start.into_iter().chain(holders).collect()),
+                waiting: true,
+                ..so_far
+            };
+            record_progress(admin, trigger, &wait, None).await?;
+            return Ok((nothing(), WalkEnd::Waits));
+        }
+    };
+    let changed = so_far.changed || pass.changed;
+    let part = !pass.next.is_empty();
+    let round_again = changed && so_far.round + 1 < MAX_WIDENING_ROUNDS;
+    if !part && !round_again && open_at_start.is_empty() {
+        tx.commit().await?;
+        return Ok((pass.report, WalkEnd::Settled));
+    }
+    let progress = WideningProgress {
+        pass: so_far.pass + 1,
+        next: pass.next,
+        walked: pass.walked,
+        round: so_far.round + i64::from(!part),
+        changed: part && changed,
+        // After a change they are listed once it is committed.
+        writers: (part || !round_again).then_some(open_at_start),
+        waiting: !part && !round_again,
+    };
+    record_progress(&mut tx, trigger, &progress, Some(&pass.report)).await?;
+    tx.commit().await?;
+    let end = if part { WalkEnd::Part } else { WalkEnd::Again };
+    Ok((pass.report, end))
+}
+
+/// Add what `pass` did to `report`.
+fn add_pass(report: &mut CascadeReport, pass: CascadeReport) {
+    report.invalidated_bbas += pass.invalidated_bbas;
+    for (all, more) in [
+        (&mut report.targets, pass.targets),
+        (&mut report.recomputed, pass.recomputed),
+    ] {
+        all.extend(more);
+        all.sort_unstable();
+        all.dedup();
+    }
+}
+
+/// What the widening repair touched, in counts.
+fn widening_counts(report: &CascadeReport) -> serde_json::Value {
+    serde_json::json!({
+        "bbas_invalidated": report.invalidated_bbas,
+        "claims_refolded": report.recomputed.len(),
+    })
+}
+
+/// Write the [`EVENT_CONTINUED`] row of `trigger`'s act: how far its repair
+/// has come, and what the pass it belongs to touched. It names claims only the
+/// maintenance connection may read, so it carries no agent.
+async fn record_progress(
+    tx: &mut sqlx::PgConnection,
+    trigger: &CascadeTrigger,
+    progress: &WideningProgress,
+    pass: Option<&CascadeReport>,
+) -> Result<Uuid, DbError> {
+    let mut details = trigger.audit_details();
+    details["outcome"] = serde_json::json!("continued");
+    details["progress"] = serde_json::json!(progress);
+    if let Some(report) = pass {
+        details["touched"] = widening_counts(report);
+    }
+    audit::record(tx, EVENT_CONTINUED, None, true, &details).await
 }
 
 /// The dedup cascade: repair the edge and derived-record layers
@@ -1963,6 +2148,9 @@ pub struct ReplayReport {
     pub applied: usize,
     /// Cascades whose repair failed again (still pending).
     pub failed: usize,
+    /// Widening acts this run repaired in part ([`CascadeState::Continued`]);
+    /// the next run goes on. Not a failure of the run.
+    pub continued: usize,
     /// Cascades closed as obsolete by this run ([`CascadeState::Obsolete`]):
     /// they can never apply, so they are answered rather than retried. Not a
     /// failure of the run.
@@ -1974,6 +2162,9 @@ pub struct ReplayReport {
     /// Cascades held out of the window (failed `max_failures` times or more),
     /// after this run.
     pub stuck: Vec<StuckItem>,
+    /// Widening acts that wait for an open client transaction, after this run
+    /// ([`apply_after_widening`]).
+    pub waiting: Vec<audit::WaitingAct>,
 }
 
 /// Replay the pending administrative cascades
@@ -1998,8 +2189,10 @@ pub struct ReplayReport {
 /// that refusal is permanent, so retrying it could only fail again.
 ///
 /// Within the same `limit`, after those, it follows up each publicize and
-/// share since [`audit::WIDENING_ACTS_FROM`] once ([`apply_after_widening`]).
-/// One that fails is pending from then on.
+/// share since [`audit::WIDENING_ACTS_FROM`], one pass a run until it is
+/// finished ([`apply_after_widening`]). One that fails is pending from then on.
+/// One that waits for an open client transaction takes no place in the run and
+/// is listed in [`ReplayReport::waiting`].
 ///
 /// # Errors
 /// Only the pending-row query's error; each cascade's own failure is reported
@@ -2014,7 +2207,12 @@ pub async fn replay_deferred(
     let mut rows = audit::pending_replays(&mut *admin, limit, max_failures).await?;
     let room = limit - i64::try_from(rows.len()).unwrap_or(limit);
     if room > 0 {
-        let acts = audit::unwalked_widening_acts(&mut *admin, room).await?;
+        let waiting: Vec<Uuid> = audit::waiting_widening_acts(&mut *admin)
+            .await?
+            .into_iter()
+            .map(|w| w.act_event_id)
+            .collect();
+        let acts = audit::unwalked_widening_acts(&mut *admin, room, &waiting).await?;
         rows.extend(acts.into_iter().map(|(event_id, agent_id)| {
             let act = CascadeTrigger::new(CascadeCause::Widening, agent_id, None, event_id, None);
             audit::PendingReplay {
@@ -2128,6 +2326,7 @@ pub async fn replay_deferred(
         match status.status {
             CascadeState::Applied => report.applied += 1,
             CascadeState::Obsolete => report.obsolete += 1,
+            CascadeState::Continued => report.continued += 1,
             CascadeState::Deferred | CascadeState::Failed => report.failed += 1,
         }
         report.items.push(ReplayItem {
@@ -2137,6 +2336,7 @@ pub async fn replay_deferred(
             status,
         });
     }
+    report.waiting = audit::waiting_widening_acts(&mut *admin).await?;
     report.stuck = audit::stuck_replays(&mut *admin, max_failures)
         .await?
         .into_iter()

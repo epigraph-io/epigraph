@@ -51,6 +51,8 @@ fn goal_vector(text: &str) -> Vec<f32> {
     let mut words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty() && !STOP_WORDS.contains(w))
+        // A real embedding hardly moves with a number, so none is counted.
+        .filter(|w| !w.bytes().all(|b| b.is_ascii_digit()))
         .collect();
     words.sort_unstable();
     words.dedup();
@@ -239,6 +241,29 @@ async fn a_reworded_goal_returns_the_existing_workflow_and_mints_nothing(pool: P
     assert_eq!(again["already_ingested"], true, "{again}");
     assert_eq!(again["matched_existing"], false, "{again}");
     assert_eq!(rows_named(&pool, &canonical).await, 1);
+}
+
+/// Two goals that differ only in their date are two plans, though they embed
+/// to the same vector here; the same date worded another way is one plan
+/// (backlog b8dfc935, as `store_workflow_matches_existing.rs` tests over MCP).
+#[sqlx::test(migrations = "../../migrations")]
+async fn goals_that_differ_in_a_date_are_different_lineages(pool: PgPool) {
+    let (caller, _) = fixture::seed_agent_with_group(&pool, "store-match-dates").await;
+    let router = app(&pool).await;
+    let mut answers = Vec::new();
+    for goal in [
+        "Tidy the garden shed on 2026-10-22",
+        "Tidy the garden shed on 2026-10-29",
+        "On 2026/10/29, tidy garden shed",
+    ] {
+        let (status, answer) = store(&router, caller, &request(goal)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answers.push(answer);
+    }
+    assert_eq!(answers[1]["matched_existing"], false, "{}", answers[1]);
+    assert_ne!(answers[1]["workflow_id"], answers[0]["workflow_id"]);
+    assert_eq!(answers[2]["matched_existing"], true, "{}", answers[2]);
+    assert_eq!(answers[2]["workflow_id"], answers[1]["workflow_id"]);
 }
 
 /// Only a workflow in exactly the tenancy this store would use is matched: a

@@ -601,18 +601,20 @@ async fn a_retracted_prev_to_next_alone_also_refuses_the_rewire(pool: PgPool) {
 }
 
 /// Operator default W12-OD2, revised when workflow writes moved to the
-/// caller: `add_step` writes AS ITS CALLER, so after migration 120 the chain
-/// edges a caller writes between two step claims (`step_follows`,
-/// `decomposes_to`) are owned by THAT caller's writer group; the public plan's
+/// caller: `add_step` writes AS ITS CALLER. A chain edge a caller writes between
+/// two step claims (`step_follows`, `decomposes_to`) is owned by the group that
+/// owns its SOURCE claim (migration 482), and by THAT caller's writer group
+/// where the world owns the source, as it does this legacy row's own claims
+/// (migration 120); the public plan's
 /// `executes` edge (workflow -> claim) onto its public step is owned by the
 /// plan's own group whoever writes it (migration 413, its source end), which
 /// for this legacy row is the world; `AUTHORED` (agent -> claim) stays outside
 /// both rules, so world-owned. (Before, every caller wrote under the one shared
 /// `workflow-ingest-system` principal, so its group owned every caller's chain
-/// edges.) The caller's AUTHORITY over the workflow is the app-layer check
+/// edges.) The author record is the caller either way. The caller's AUTHORITY over the workflow is the app-layer check
 /// (`tools::workflow_authority`); this pins the database half only.
 #[sqlx::test(migrations = "../../migrations")]
-async fn two_callers_chain_edges_are_owned_by_whichever_caller_wrote_them(pool: PgPool) {
+async fn two_callers_chain_edges_are_owned_by_their_source_steps_group(pool: PgPool) {
     let wf = legacy_workflow(&pool).await;
     let s2 = wf.steps[2].0;
     let url = fixture::database_url_for(&pool).await;
@@ -681,16 +683,17 @@ async fn two_callers_chain_edges_are_owned_by_whichever_caller_wrote_them(pool: 
             .await
             .expect("the step's author");
         assert_eq!(claim_author, author, "the step is its caller's own");
-        let owners: Vec<(String, Uuid, Option<Uuid>)> = sqlx::query_as(
-            "SELECT relationship, owner_group_id, writer_group_id FROM edges \
-              WHERE target_id = $1 ORDER BY relationship",
+        let owners: Vec<(String, Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT e.relationship, e.owner_group_id, e.writer_group_id, \
+                    (SELECT c.owner_group_id FROM claims c WHERE c.id = e.source_id) \
+               FROM edges e WHERE e.target_id = $1 ORDER BY e.relationship",
         )
         .bind(step)
         .fetch_all(&pool)
         .await
         .expect("the new edges");
         assert!(!owners.is_empty());
-        for (rel, owner, writer) in &owners {
+        for (rel, owner, writer, source_owner) in &owners {
             assert_eq!(
                 *writer,
                 Some(group),
@@ -702,9 +705,20 @@ async fn two_callers_chain_edges_are_owned_by_whichever_caller_wrote_them(pool: 
             let want = match rel.as_str() {
                 "AUTHORED" => world,
                 "executes" => plan_edge_owner,
-                _ => group,
+                _ => source_owner.filter(|g| *g != world).unwrap_or(group),
             };
             assert_eq!(*owner, want, "{rel}: {owners:?}");
+        }
+        // The second caller's step follows the first's, a claim of the plan's
+        // group: the link is that group's, not its writer's.
+        if step == b {
+            assert!(
+                owners
+                    .iter()
+                    .any(|(rel, owner, ..)| rel == "step_follows" && *owner == plan_owner),
+                "{owners:?}"
+            );
+            assert_ne!(plan_owner, group, "PREMISE: two different groups");
         }
     }
     assert_eq!(successors(&pool, s2).await, vec![a]);

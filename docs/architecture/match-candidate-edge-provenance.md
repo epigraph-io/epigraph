@@ -20,7 +20,7 @@ Three paths write a matcher edge between a candidate's `claim_a` and
 - **Human promote over HTTP**: `decide_candidate` behind
   `POST /api/v1/match_candidates/:id/decide`
   (`crates/epigraph-api/src/routes/cross_source.rs`), through
-  `MatchCandidateRepo::promote_if_pending`, the same INSERT.
+  `MatchCandidateRepo::promote_if_pending_conn`, the same INSERT.
 - **Auto-promote**: the matcher's policy,
   `crates/epigraph-engine/src/matching/policy.rs::write_edge`, reached from
   the `cross_source_sweep` CLI run with `--apply` (which turns `auto_promote`

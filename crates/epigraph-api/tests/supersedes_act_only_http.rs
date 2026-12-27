@@ -181,6 +181,7 @@ async fn the_supersede_route_still_writes_its_lineage_edge(pool: PgPool) {
             content: "k12a the restated claim".to_string(),
             truth_value: 0.6,
             reason: "k12a lineage pin".to_string(),
+            cause: None,
         }),
     )
     .await

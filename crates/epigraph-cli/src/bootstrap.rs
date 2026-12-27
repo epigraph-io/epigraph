@@ -11,7 +11,7 @@ use rand::Rng;
 use sqlx::PgPool;
 
 /// Outcome of provisioning a single client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ClientOutcome {
     /// The canonical service client of this name already existed, with this
     /// `status`.
@@ -34,6 +34,33 @@ pub enum ClientOutcome {
         client_id: String,
         client_secret: String,
     },
+}
+
+impl std::fmt::Debug for ClientOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Existing {
+                name,
+                client_id,
+                status,
+                scopes_reconciled,
+            } => f
+                .debug_struct("Existing")
+                .field("name", name)
+                .field("client_id", client_id)
+                .field("status", status)
+                .field("scopes_reconciled", scopes_reconciled)
+                .finish(),
+            Self::Created {
+                name, client_id, ..
+            } => f
+                .debug_struct("Created")
+                .field("name", name)
+                .field("client_id", client_id)
+                .field("client_secret", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 /// The one row among `rows` (every client stored under `name`) that is the
@@ -182,4 +209,23 @@ pub async fn bootstrap_canonical_clients(
 
     tx.commit().await.context("commit the canonical clients")?;
     Ok(outcomes)
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::ClientOutcome;
+
+    #[test]
+    fn debug_leaves_out_a_created_clients_secret() {
+        let shown = format!(
+            "{:?}",
+            ClientOutcome::Created {
+                name: "a-client",
+                client_id: "client-1".into(),
+                client_secret: "marker-value".into()
+            }
+        );
+        assert!(shown.contains("client-1"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 }
