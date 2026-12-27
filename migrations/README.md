@@ -73,10 +73,11 @@ public takes the pair's and the text's. Those writers still have no find of the
 pair themselves:
 one that writes a pair which already has a row leaves a second row. Two kinds of
 INSERT do not take the lock: the database functions of the bug-report intake,
-and raw-SQL fixtures. A bulk writer with more than 1,024 new pairs, or one
-that finds no bulk slot free, takes one lock on the agent with the most of them
-instead of one per pair (`lock_content_hash_agent`, "Two levels"). A text's lock
-has no such stand-in: a public ingest holds one per new claim.
+and raw-SQL fixtures. A bulk writer with more than 1,024 new pairs
+takes one lock on the agent with the most of them instead of one per pair
+(`lock_content_hash_agent`, "Two levels"). A text's lock has no such stand-in: a
+public ingest holds one per new claim. Every bulk writer first takes its share of
+the lock table ("Bulk slots" there).
 
 **Do not re-add the full constraint.** A bare `ADD CONSTRAINT` fails on the
 duplicates (most are supersession history, which a full UNIQUE would force us

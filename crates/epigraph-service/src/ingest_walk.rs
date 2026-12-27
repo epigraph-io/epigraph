@@ -2239,7 +2239,9 @@ async fn walk_document(
     // Only for the claims this walk writes: a spine walk writes no atom and
     // takes none of their locks. For a non-public document with many new
     // claims, one lock on the agent stands in for its pairs ("Two levels"
-    // there); a public one holds a lock per text.
+    // there); a public one holds a lock per text. Either first takes its share
+    // of the lock table and is refused when others leave too little ("Bulk
+    // slots" there); nothing is kept then, and the caller sends it again.
     let new_claims: Vec<(Option<Uuid>, Vec<u8>, Uuid)> = plan
         .claims
         .iter()
