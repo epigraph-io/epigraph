@@ -10,8 +10,9 @@
 -- matcher does not give. Dropping it leaves one definition.
 --
 -- No CASCADE: a view or a function with a recorded dependency on it makes the
--- DROP fail with 2BP01 and nothing is changed. IF EXISTS: a database without
--- the function is left as it is.
+-- DROP fail with 2BP01 and nothing is changed. PostgreSQL records none for a
+-- call inside a PL/pgSQL body; `docs/deploy.md` has the query that finds one.
+-- IF EXISTS: a database without the function is left as it is.
 --
 -- LOCKS: none on any table. No row is read or changed.
 -- ORDER: none, against the binaries or other migrations: no binary calls it.

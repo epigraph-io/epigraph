@@ -9,8 +9,9 @@
 -- `(run_id, claim_id)`, so each read all of the table.
 --
 -- INVALID-INDEX TRAP: a cancelled or failed CONCURRENTLY build leaves an
--- INVALID index of this name, and IF NOT EXISTS then skips it on a re-run.
--- Recovery: DROP INDEX CONCURRENTLY idx_claim_neighborhood_membership_claim, re-apply.
+-- INVALID index of this name. IF NOT EXISTS then skips it, and a re-run records
+-- this migration as applied without a usable index. Recovery, BEFORE a re-run:
+--   DROP INDEX CONCURRENTLY idx_claim_neighborhood_membership_claim;
 --
 -- Exactly one statement (migrations/README.md, "THE RULE").
 -- Undo: `docs/runbooks/533-undo.sql`.

@@ -8,8 +8,9 @@
 -- so each lookup read all of the table or of that index.
 --
 -- INVALID-INDEX TRAP: a cancelled or failed CONCURRENTLY build leaves an
--- INVALID index of this name, and IF NOT EXISTS then skips it on a re-run.
--- Recovery: DROP INDEX CONCURRENTLY idx_neighborhood_edges_a, re-apply.
+-- INVALID index of this name. IF NOT EXISTS then skips it, and a re-run records
+-- this migration as applied without a usable index. Recovery, BEFORE a re-run:
+--   DROP INDEX CONCURRENTLY idx_neighborhood_edges_a;
 --
 -- Exactly one statement (migrations/README.md, "THE RULE").
 -- Undo: `docs/runbooks/534-undo.sql`.
