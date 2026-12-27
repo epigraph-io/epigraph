@@ -1214,6 +1214,7 @@ impl GraphViewRepository {
             WHERE a2c_s.compound_id <> a2c_t.compound_id
               AND e.relationship <> 'decomposes_to'
               AND ft.forward_strength > 0
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {EDGE_VISIBILITY:e} */
             GROUP BY 1, 2, 3
             "#,

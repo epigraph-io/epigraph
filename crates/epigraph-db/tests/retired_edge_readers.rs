@@ -383,3 +383,28 @@ async fn direct_compound_edge_skips_a_retired_edge(pool: PgPool) {
     let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
     assert_eq!(got, star.in_force());
 }
+
+/// Compound mode, over atoms that have parents: the edge between the two
+/// parents aggregates the atom edges in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn induced_compound_edge_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    one_neighborhood(&pool, &views).await;
+    let agent = agent(&pool).await;
+    let parent = seed_public_claim(&pool, agent, "parent of the centre").await;
+    let other = seed_public_claim(&pool, agent, "parent of the neighbours").await;
+    for claim in star.all() {
+        let compound = if claim == star.centre { parent } else { other };
+        edge(&pool, compound, claim, "decomposes_to", LIVE).await;
+    }
+    let viewer = public_viewer(&pool).await;
+    let rows = GraphViewRepository::neighborhood_induced_edges(&pool, &viewer, views.near)
+        .await
+        .expect("neighborhood_induced_edges");
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| (r.source, r.target, r.atom_edge_count))
+        .collect();
+    assert_eq!(got, vec![(parent, other, 2)]);
+}
