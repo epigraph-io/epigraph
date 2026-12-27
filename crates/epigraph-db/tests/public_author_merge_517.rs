@@ -578,7 +578,7 @@ async fn a_merge_waits_for_an_ingest_that_chose_the_merged_record(pool: PgPool) 
         let mut ingest = pool.begin().await.expect("tx");
         let mut other = pool.begin().await.expect("tx");
         for conn in [&mut other, &mut ingest] {
-            IngestAuthorRepository::hold_identities_conn(conn, &[identity.clone()])
+            IngestAuthorRepository::hold_identities_conn(conn, std::slice::from_ref(&identity))
                 .await
                 .expect("two ingests hold it together");
         }
