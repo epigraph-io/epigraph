@@ -50,8 +50,8 @@ BEGIN
     SELECT md5(p.prosrc) INTO v_body FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_edges_record_public_restatement()');
     IF v_body IS NULL THEN
-        RAISE NOTICE '507: epigraph_edges_record_public_restatement() is absent (486 was undone); '
-                     'nothing to change.';
+        RAISE WARNING '507: epigraph_edges_record_public_restatement() is absent (486 was undone); '
+                      'nothing to change.';
         RETURN;
     END IF;
     IF v_body NOT IN ('ce7dbd343bba0e6da549683acd86295f', '3f461b36996f0da31f77aa9d7ff58d6c') THEN

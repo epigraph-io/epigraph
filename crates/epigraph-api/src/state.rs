@@ -1191,8 +1191,9 @@ pub enum RlsVerdict {
 /// their owner and others are not. That refusal fires whatever role is
 /// connecting, because the state is wrong for all of them. The remedies differ,
 /// so the message names each: `epigraph-migrate` skips a version that
-/// `_sqlx_migrations` records, and `079-undo.sql` un-FORCEs every table. `docs/runbooks/079-undo.sql` loops the same array as
-/// `079_rls_force.sql` so the rollback cannot create this state.
+/// `_sqlx_migrations` records, and `079-undo.sql` un-FORCEs every table.
+/// `docs/runbooks/079-undo.sql` loops the same array as `079_rls_force.sql` so
+/// the rollback cannot create this state.
 ///
 /// # Errors
 /// `DbError::InvalidData` when a refusal fires. Each message names the fix.

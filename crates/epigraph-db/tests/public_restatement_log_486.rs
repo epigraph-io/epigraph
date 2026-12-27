@@ -918,12 +918,15 @@ async fn migrate(pool: &PgPool, version: i64) -> Result<(), sqlx::migrate::Migra
 }
 
 /// The undo runs twice, stops the recording and keeps the rows. 507 and its
-/// undo then leave the recorder out.
+/// undo then leave the recorder out, and 507 says so with a WARNING: at the
+/// default settings the server logs that and not a NOTICE.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_486_undo_stops_the_record_and_keeps_the_rows(pool: PgPool) {
     let w = world(&pool).await;
     insert(&pool, w.public, "derived_from", w.private).await;
+    notices::listen();
     for file in [UNDO_486, UNDO_486, UNDO_507, FILE_507] {
+        notices::take();
         apply(&pool, file).await.expect(file);
         let left: Vec<String> = recorder(&pool).await;
         assert!(
@@ -933,6 +936,12 @@ async fn the_486_undo_stops_the_record_and_keeps_the_rows(pool: PgPool) {
             "after {file}: {left:?}"
         );
     }
+    let said = notices::take();
+    assert!(
+        said.iter()
+            .any(|(level, m)| level == "WARN" && m.starts_with("507: ") && m.contains("is absent")),
+        "507 on a database without the recorder: {said:?}"
+    );
     insert(&pool, w.public2, "derived_from", w.private).await;
     assert_eq!(log(&pool).await.len(), 1, "the old row, and no new one");
 }

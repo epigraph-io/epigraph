@@ -8267,7 +8267,8 @@ the commit that closes it. No block is open.
 
 - **506**: `workflow_executions_no_app_delete` (backlog f4d3d65f, a follow-up of 485). The
   application role loses DELETE on `workflow_executions`, because no code deletes an execution; it
-  keeps SELECT, INSERT and UPDATE. No row, policy or function changes. Pinned by
+  keeps SELECT, INSERT and UPDATE. The maintenance role never had DELETE there, so a later job that
+  removes old executions needs its own grant. No row, policy or function changes. Pinned by
   `epigraph-db/tests/tasks_maintenance_only_485.rs` and `app_role_table_lockdown.rs`. Undo:
   `docs/runbooks/506-undo.sql`, in any order. **Deploy order:** none. **Validated on a throwaway
   database when written.**
