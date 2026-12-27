@@ -2695,9 +2695,12 @@ rotation and an addition on one group queue. When the epochs differ the answer i
 current epoch's key for the member. When the addition comes first, a rotation
 prepared without that member is refused for its roster.
 
-These two routes are the only ones that store a share a caller wrapped. The
-team-group verbs, invitations, operator links, personal groups and communities
-write an empty share, so they take no epoch.
+These two routes are the only ones that store a share a caller wrapped, so they
+are the only ones that take an epoch. The team-group verbs, invitations, operator
+links and personal groups write an empty share, and so does a community for a new
+member. A community that takes a former member back restores that member's earlier
+row with the share and the epoch it had, which is empty unless that row was
+written by one of the two routes; the next rotation replaces it.
 
 ### Two changes of one roster at a time
 
