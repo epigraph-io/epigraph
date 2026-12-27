@@ -735,6 +735,8 @@ pub struct ManifestQuery {
 pub struct SealManifest {
     /// The plan.
     pub plan_id: Uuid,
+    /// The largest request body this server reads. The commit has to fit in it.
+    pub max_request_bytes: usize,
     /// The active key epoch every ciphertext must be bound to.
     pub epoch: i32,
     /// The padding bucket the commit's ciphertexts must be a multiple of.
@@ -844,6 +846,8 @@ pub struct CommitEvidence {
 pub struct UnsealManifest {
     /// The plan.
     pub plan_id: Uuid,
+    /// The largest request body this server reads. The commit has to fit in it.
+    pub max_request_bytes: usize,
     /// BLAKE3 over this page's TCB shape.
     pub manifest_digest: String,
     /// The last `claim_id` on this page.
@@ -2445,6 +2449,7 @@ pub async fn seal_manifest(
 
     Ok(Json(SealManifest {
         plan_id,
+        max_request_bytes: state.config.max_request_size,
         epoch,
         pad_to: plan.pad_to,
         manifest_digest: digest,
@@ -2869,6 +2874,7 @@ pub async fn unseal_manifest(
     let b64 = base64::engine::general_purpose::STANDARD;
     Ok(Json(UnsealManifest {
         plan_id,
+        max_request_bytes: state.config.max_request_size,
         manifest_digest: digest,
         next_cursor,
         active_epoch,
@@ -2973,7 +2979,7 @@ pub async fn unseal_manifest(
 /// `409` a plan that is not `mode='seal'` or is in a state no ceremony runs in, a
 /// claim that holds another ciphertext than the one the entry names, a claim
 /// sealed under another group's key, a `reseal` naming a claim that could not
-/// be sealed again, or provenance rows that are
+/// be sealed again or would be too large to (`SLP04`), or provenance rows that are
 /// not the seal's (`SLP01`) or whose signature cannot be checked (`SLP02`); `500` a database fault.
 #[cfg(feature = "db")]
 pub async fn unseal_commit(
@@ -3178,6 +3184,36 @@ pub async fn unseal_commit(
             .await
             .map_err(plan_write_error)?;
 
+    if body.reseal {
+        // 5. What was just restored still fits in one seal-commit. Read back
+        //    here and not worked out from the request, because rows can have been
+        //    recorded about the claim since it was sealed, and only the server
+        //    knows of them before it is opened.
+        let rows = PrivatizationRepository::seal_commit_rows_conn(
+            &mut tx,
+            &restored,
+            state.edge_signing_key(),
+        )
+        .await
+        .map_err(plan_write_error)?;
+        let over = too_large_to_seal(&rows, plan.pad_to, state.config.max_request_size)?;
+        if !over.is_empty() {
+            return Err(ApiError::Conflict {
+                reason: format!(
+                    "{RESEAL_TOO_LARGE}: {} claim(s) in this commit would be too large to seal \
+                     again in one request, which this server reads up to {} bytes of: {}. Nothing \
+                     was opened",
+                    over.len(),
+                    state.config.max_request_size,
+                    over.iter()
+                        .map(Uuid::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            });
+        }
+    }
+
     // A re-seal seals these claims again next, so their text is not queued for the
     // embedding provider. Of the evidence, only the kind a submission embeds is.
     let to_embed: &[Uuid] = if body.reseal { &[] } else { &restored };
@@ -3333,6 +3369,77 @@ async fn reseal_refusal(
         }
     }
     epigraph_db::repos::seal_ledger::ledger_proof_refusal_conn(conn, claim_ids, signer).await
+}
+
+/// The code a `reseal` that names a claim too large to seal again is refused with.
+#[cfg(feature = "db")]
+pub const RESEAL_TOO_LARGE: &str = "SLP04";
+
+/// The claims of `items` whose seal would not fit in a body of `max_request_size`
+/// bytes, or would hold a ciphertext no reader accepts.
+///
+/// A sixteenth of the limit is kept back, so that a row recorded about the claim
+/// between the two halves of the re-seal does not take it over.
+#[cfg(feature = "db")]
+fn too_large_to_seal(
+    items: &[epigraph_db::repos::privatization::SealManifestItem],
+    pad_to: i32,
+    max_request_size: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    let room = max_request_size - max_request_size / 16;
+    let mut over = Vec::new();
+    for item in items {
+        let (request, ciphertext) = seal_size_bound(item, pad_to).map_err(|e| {
+            tracing::error!(target: "tenancy.privatization", error = %e, "sizing a seal");
+            ApiError::InternalError {
+                message: "Failed to size a claim's seal".to_string(),
+            }
+        })?;
+        if request > room || ciphertext > epigraph_crypto::EncryptedPayload::MAX_BYTES {
+            over.push(item.claim_id);
+        }
+    }
+    Ok(over)
+}
+
+/// Upper bounds on the seal-commit body that carries `item` alone, and on the
+/// largest ciphertext in it.
+///
+/// It follows what the client does to each field: `labels`, `properties` and
+/// `raw_content` as JSON, padded to the bucket, encrypted, then base64.
+#[cfg(feature = "db")]
+fn seal_size_bound(
+    item: &epigraph_db::repos::privatization::SealManifestItem,
+    pad_to: i32,
+) -> Result<(usize, usize), serde_json::Error> {
+    /// The body's own fields, or one entry's: names, ids, digests, punctuation.
+    const FRAME: usize = 512;
+    /// A nonce, a tag and the padding's end mark.
+    const CIPHER_OVERHEAD: usize = 12 + 16 + 1;
+
+    fn json<T: serde::Serialize>(value: &T) -> Result<usize, serde_json::Error> {
+        serde_json::to_vec(value).map(|v| v.len())
+    }
+
+    let mut plain = vec![
+        item.content.len(),
+        json(&item.labels)?,
+        json(&item.properties)?,
+    ];
+    plain.extend(item.versions.iter().map(|v| v.content.len()));
+    for e in &item.evidence {
+        plain.push(json(&e.raw_content)?);
+        plain.push(json(&e.properties)?);
+    }
+    let bucket = usize::try_from(pad_to).unwrap_or(0).max(1);
+    let (mut request, mut largest) = (2 * FRAME, 0);
+    for len in plain {
+        let ciphertext = (len + CIPHER_OVERHEAD).next_multiple_of(bucket);
+        largest = largest.max(ciphertext);
+        request += ciphertext.div_ceil(3) * 4;
+    }
+    request += FRAME * (item.versions.len() + item.evidence.len());
+    Ok((request, largest))
 }
 
 /// Refuse a plan that cannot be sealed yet.

@@ -1424,6 +1424,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PrivatizationRepository::lock_claims_for_seal_conn",
             "PrivatizationRepository::plan_contains_conn",
             "PrivatizationRepository::record_seal_audit_conn",
+            // The claims this transaction has just restored, read back in it for the
+            // size of their seal; an answer names only ids the request holds.
+            "PrivatizationRepository::seal_commit_rows_conn",
             "PrivatizationRepository::unseal_claims_conn",
             "PrivatizationRepository::unseal_commit_rows_conn",
             "enqueue_reseal_check",

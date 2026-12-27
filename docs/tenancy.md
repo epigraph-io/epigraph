@@ -2926,6 +2926,16 @@ group; no more than one page is ever in that state.
   page carries `active_epoch` and `seal_refusal`, and the client stops on a
   refusal before it opens the page. It also decrypts the whole page before it
   posts anything, so a wrong or missing old key opens nothing.
+- **Size counts.** A claim's seal is one request, so it has to fit in
+  `EPIGRAPH_MAX_REQUEST_BYTES` (10 MiB by default), encrypted, padded and in
+  base64. Both manifests name that limit (`max_request_bytes`). The client splits a
+  page into as many requests as it needs and makes a claim's new ciphertext before
+  it opens the claim; the server measures the claim again with the rows recorded
+  about it since, keeps a sixteenth of the limit in hand, and refuses the unseal
+  with `409`, `SLP04`. A claim that does not fit stays sealed under its older epoch
+  and the run ends with an error that names it, after it has moved the others:
+  raise the limit and run it again. A first `seal` passes such a claim over the
+  same way and leaves it in plaintext, named.
 - **A ciphertext is labelled with the epoch of the key that made it.** Every key is
   given with its epoch, and the client stops when the group's active epoch is another
   one: a rotation in the middle of a run ends it. The server refuses a seal-commit

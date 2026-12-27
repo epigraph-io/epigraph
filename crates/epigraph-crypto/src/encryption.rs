@@ -10,13 +10,6 @@ use aes_gcm::{
 
 use crate::errors::CryptoError;
 
-/// Maximum size of a serialized [`EncryptedPayload`] accepted during parsing.
-///
-/// 10 MiB: nonce (12 bytes) + ciphertext + tag (16 bytes). Payloads larger than
-/// this indicate either a programming error or a malicious/corrupted input and
-/// are rejected before any heap allocation.
-const MAX_ENCRYPTED_PAYLOAD_BYTES: usize = 10 * 1024 * 1024;
-
 /// Encrypted content with nonce and authentication tag.
 ///
 /// Wire format: `nonce (12 bytes) || ciphertext+tag (variable)`.
@@ -33,6 +26,13 @@ pub struct EncryptedPayload {
 }
 
 impl EncryptedPayload {
+    /// Maximum size of a serialized payload accepted during parsing.
+    ///
+    /// 10 MiB: nonce (12 bytes) + ciphertext + tag (16 bytes). Payloads larger than
+    /// this indicate either a programming error or a malicious/corrupted input and
+    /// are rejected before any heap allocation.
+    pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+
     /// Wire format: nonce (12 bytes) || ciphertext+tag (variable).
     /// AES-GCM appends the 16-byte tag to the ciphertext automatically.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -49,7 +49,7 @@ impl EncryptedPayload {
                 reason: format!("payload too short: {} bytes (min 28)", bytes.len()),
             });
         }
-        if bytes.len() > MAX_ENCRYPTED_PAYLOAD_BYTES {
+        if bytes.len() > Self::MAX_BYTES {
             return Err(CryptoError::InvalidPayload {
                 reason: format!("payload exceeds 10 MiB limit: {} bytes", bytes.len()),
             });

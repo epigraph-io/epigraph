@@ -64,7 +64,7 @@
 //! NULL as an empty string would fail `evidence`'s own consumers quietly, so
 //! the nullness rides inside the plaintext where the AAD authenticates it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -205,6 +205,9 @@ enum Command {
 
 #[derive(Deserialize, Debug)]
 struct SealManifest {
+    /// The largest request body the server reads.
+    #[serde(default = "default_max_request_bytes")]
+    max_request_bytes: usize,
     epoch: i32,
     pad_to: i32,
     manifest_digest: String,
@@ -212,7 +215,7 @@ struct SealManifest {
     items: Vec<SealManifestEntry>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 struct SealManifestEntry {
     claim_id: Uuid,
     content: String,
@@ -222,13 +225,13 @@ struct SealManifestEntry {
     evidence: Vec<ManifestEvidence>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 struct ManifestVersion {
     id: Uuid,
     content: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 struct ManifestEvidence {
     id: Uuid,
     raw_content: Option<String>,
@@ -268,6 +271,9 @@ struct CommitEvidence {
 
 #[derive(Deserialize, Debug)]
 struct UnsealManifest {
+    /// The largest request body the server reads.
+    #[serde(default = "default_max_request_bytes")]
+    max_request_bytes: usize,
     next_cursor: Option<Uuid>,
     active_epoch: Option<i32>,
     seal_refusal: Option<String>,
@@ -315,21 +321,8 @@ struct UnsealCommitEntry {
     content_hash_b64: String,
     labels: Vec<String>,
     properties: serde_json::Value,
-    versions: Vec<UnsealCommitVersion>,
-    evidence: Vec<UnsealCommitEvidence>,
-}
-
-#[derive(Serialize, Debug)]
-struct UnsealCommitVersion {
-    id: Uuid,
-    content: String,
-}
-
-#[derive(Serialize, Debug)]
-struct UnsealCommitEvidence {
-    id: Uuid,
-    raw_content: Option<String>,
-    properties: serde_json::Value,
+    versions: Vec<ManifestVersion>,
+    evidence: Vec<ManifestEvidence>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -384,6 +377,7 @@ async fn run(cli: Cli) -> Result<String, String> {
             )?;
             check_sealing_key(&ctx, plan, &key, first_use.as_deref()).await?;
             let sealed = seal_plan(&ctx, plan, &key, false).await?;
+            sealed.refuse_too_large()?;
             Ok(format!(
                 "sealed {} claim(s); {} already carried ciphertext",
                 sealed.committed, sealed.already
@@ -491,6 +485,50 @@ async fn decode<T: serde::de::DeserializeOwned>(
 /// because it bounds what is in plaintext on the server if the run stops.
 const RESEAL_PAGE: usize = 50;
 
+/// The most claims a manifest page holds, which is also what it holds when no
+/// `limit` is given.
+const MANIFEST_PAGE: usize = 500;
+
+/// The request limit of a server whose manifest does not name one.
+fn default_max_request_bytes() -> usize {
+    10 * 1024 * 1024
+}
+
+/// What a commit's body takes besides its items.
+const ENVELOPE_BYTES: usize = 1024;
+
+/// The bytes left for a commit's items in a body the server reads.
+fn room_for_items(max_request_bytes: usize) -> usize {
+    max_request_bytes.saturating_sub(ENVELOPE_BYTES)
+}
+
+/// The bytes `value` takes in a request body, with the comma after it.
+fn wire_bytes<T: Serialize>(value: &T) -> Result<usize, String> {
+    serde_json::to_vec(value)
+        .map(|v| v.len() + 1)
+        .map_err(|e| format!("encoding a commit item: {e}"))
+}
+
+/// The start of a refusal to open a claim whose seal would not fit in a request.
+/// Nothing was opened.
+const RESEAL_TOO_LARGE: &str = "SLP04: ";
+
+/// Whether the server refused a request for its size, and so applied none of it.
+fn refused_for_size(error: &str) -> bool {
+    error.contains("HTTP 413") || (error.contains("HTTP 409") && error.contains(RESEAL_TOO_LARGE))
+}
+
+/// Say which claims a run passed over for their size, and what is true of them.
+fn too_large_message(ids: &[Uuid], max_request_bytes: usize, state: &str) -> String {
+    format!(
+        "{} claim(s) are too large for one request to this server, which reads at most \
+         {max_request_bytes} bytes, and {state}: {}. Raise the server's request limit \
+         (EPIGRAPH_MAX_REQUEST_BYTES) and run this again",
+        ids.len(),
+        listed(ids)
+    )
+}
+
 /// What a re-seal did.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Resealed {
@@ -511,6 +549,28 @@ struct Sealed {
     already: usize,
     /// Every claim it posted: each carries ciphertext now.
     claims: BTreeSet<Uuid>,
+    /// Claims it passed over because no request holds them. They are as they were.
+    too_large: Vec<Uuid>,
+    /// The request limit the server named.
+    max_request_bytes: usize,
+}
+
+impl Sealed {
+    /// The error a walk ends with when it passed a claim over.
+    fn refuse_too_large(&self) -> Result<(), String> {
+        if self.too_large.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "sealed {} claim(s); {}",
+            self.committed,
+            too_large_message(
+                &self.too_large,
+                self.max_request_bytes,
+                "are still in plaintext on the server"
+            )
+        ))
+    }
 }
 
 /// `ids`, comma separated, for a message.
@@ -601,7 +661,11 @@ async fn check_sealing_key(
 ///
 /// The server says so with every page (`seal_refusal`), and it is read before
 /// the page is opened. The page is also decrypted in full before it is posted,
-/// so a wrong or missing old key opens nothing.
+/// so a wrong or missing old key opens nothing. The size of each claim's seal is
+/// worked out then too, by making it: a claim whose seal the server would not read
+/// stays sealed, the others are re-sealed, and the run ends with an error that
+/// names it. The server checks the same before it opens, with whatever was
+/// recorded about the claim since it was sealed.
 ///
 /// # A rotation in the middle stops it
 ///
@@ -629,9 +693,13 @@ async fn reseal_plan(
     check_sealing_key(ctx, plan, new_key, first_use).await?;
     let mut done = Resealed::default();
     let mut cursor: Option<Uuid> = None;
+    let mut too_large: Vec<Uuid> = Vec::new();
+    let mut max_request_bytes = 0;
     // Before anything can refuse the run: these are open now, and whether the
     // claims still sealed could be sealed again does not change that.
-    done.finished = seal_plan(ctx, plan, new_key, true).await?.committed;
+    let finished = seal_plan(ctx, plan, new_key, true).await?;
+    finished.refuse_too_large()?;
+    done.finished = finished.committed;
     loop {
         let path = manifest_path(
             plan,
@@ -661,37 +729,33 @@ async fn reseal_plan(
             page.items.iter().filter(|i| i.epoch != active).collect();
         done.already_current += page.items.len() - stale.len();
         if !stale.is_empty() {
-            let opened = stale.len();
-            let body = open_items(old_keys, &stale, true)?;
-            // From this request on, an error leaves the page possibly open: a
-            // response can be lost after the server has applied the commit.
-            let resealed = async {
-                post_unseal(ctx, plan, &body).await?;
-                seal_plan(ctx, plan, new_key, true).await
-            };
-            let sealed = resealed.await.map_err(|e| {
-                format!(
-                    "{e}. Up to {opened} claim(s) of this plan may now be in plaintext on the \
-                     server, readable by the group: run the re-seal again to seal them, with the \
-                     active epoch's key as the new one"
-                )
-            })?;
-            let left: Vec<&Uuid> = stale
+            let opened = open_items(old_keys, &stale)?;
+            let pads = stale
                 .iter()
-                .map(|i| &i.claim_id)
-                .filter(|id| !sealed.claims.contains(id))
-                .collect();
-            if !left.is_empty() {
-                return Err(format!(
-                    "{} of the {opened} claim(s) just opened were not sealed again and are in \
-                     plaintext on the server: {}. The server no longer serves them to this plan. A \
-                     claim another group owns now is that group's to seal; run the re-seal again \
-                     for the others",
-                    left.len(),
-                    listed(left)
-                ));
+                .map(|i| Ok((i.claim_id, pad_bucket(i.pad_to)?)))
+                .collect::<Result<HashMap<_, _>, String>>()?;
+            let split = split_by_size(opened, page.max_request_bytes, Some((new_key, &pads)))?;
+            too_large.extend(split.too_large);
+            max_request_bytes = page.max_request_bytes;
+            let mut commits = split.commits;
+            commits.reverse();
+            while let Some(items) = commits.pop() {
+                let mut body = UnsealCommitRequest {
+                    reseal: true,
+                    items,
+                };
+                match reseal_commit(ctx, plan, new_key, &body).await? {
+                    Some(resealed) => done.resealed += resealed,
+                    // Refused whole. Halved until the claim that is too large
+                    // is alone, so the others are still re-sealed.
+                    None if body.items.len() == 1 => too_large.push(body.items[0].claim_id),
+                    None => {
+                        let rest = body.items.split_off(body.items.len() / 2);
+                        commits.push(rest);
+                        commits.push(body.items);
+                    }
+                }
             }
-            done.resealed += sealed.committed;
         }
 
         match page.next_cursor {
@@ -712,34 +776,100 @@ async fn reseal_plan(
             listed(&end.left_open)
         ));
     }
+    if !too_large.is_empty() {
+        return Err(format!(
+            "re-sealed {} claim(s); {}",
+            done.resealed,
+            too_large_message(
+                &too_large,
+                max_request_bytes,
+                "were not opened: they are still sealed under their older epoch"
+            )
+        ));
+    }
     Ok(done)
+}
+
+/// Open the claims of one commit and seal them again. `None` when the server
+/// refused the first half for its size, which opened nothing.
+async fn reseal_commit(
+    ctx: &Ctx,
+    plan: Uuid,
+    new_key: &EpochKey,
+    body: &UnsealCommitRequest,
+) -> Result<Option<usize>, String> {
+    let opened = body.items.len();
+    // From this request on, an error leaves the claims possibly open: a
+    // response can be lost after the server has applied the commit.
+    let unsealed = match post_unseal(ctx, plan, body).await {
+        Err(e) if refused_for_size(&e) => return Ok(None),
+        other => other,
+    };
+    let resealed = async {
+        unsealed?;
+        seal_plan(ctx, plan, new_key, true).await
+    };
+    let sealed = resealed.await.map_err(|e| {
+        format!(
+            "{e}. Up to {opened} claim(s) of this plan may now be in plaintext on the \
+             server, readable by the group: run the re-seal again to seal them, with the \
+             active epoch's key as the new one"
+        )
+    })?;
+    sealed.refuse_too_large()?;
+    let left: Vec<&Uuid> = body
+        .items
+        .iter()
+        .map(|i| &i.claim_id)
+        .filter(|id| !sealed.claims.contains(id))
+        .collect();
+    if !left.is_empty() {
+        return Err(format!(
+            "{} of the {opened} claim(s) just opened were not sealed again and are in \
+             plaintext on the server: {}. The server no longer serves them to this plan. A \
+             claim another group owns now is that group's to seal; run the re-seal again \
+             for the others",
+            left.len(),
+            listed(left)
+        ));
+    }
+    Ok(Some(sealed.committed))
 }
 
 /// Seal every page of a plan, or with `reseal_opened_only` just the claims a
 /// re-seal opened. A page the server serves for another epoch than the key's is
 /// refused before anything is encrypted.
+///
+/// # A commit is never larger than the server reads
+///
+/// A page whose ciphertext would not fit is read again with a smaller `limit`,
+/// because its digest covers exactly the claims it served. A claim that does not
+/// fit alone is passed over and named in the result, and so is, on a first seal,
+/// one whose text could not be sent back whole to open it.
 async fn seal_plan(
     ctx: &Ctx,
     plan: Uuid,
     key: &EpochKey,
     reseal_opened_only: bool,
 ) -> Result<Sealed, String> {
-    let query = if reseal_opened_only {
-        "reseal_opened_only=true"
-    } else {
-        ""
-    };
     let mut cursor: Option<Uuid> = None;
+    let mut limit: Option<usize> = None;
     let mut done = Sealed::default();
     let epoch = key.epoch;
     let epoch_key = derive_epoch_key(&key.base_key, epoch);
 
     loop {
-        let path = manifest_path(plan, "seal-manifest", cursor, query);
+        let query: Vec<String> = reseal_opened_only
+            .then(|| "reseal_opened_only=true".to_string())
+            .into_iter()
+            .chain(limit.map(|n| format!("limit={n}")))
+            .collect();
+        let path = manifest_path(plan, "seal-manifest", cursor, &query.join("&"));
         let page: SealManifest = ctx.get(&path).await?;
-        if page.items.is_empty() {
+        done.max_request_bytes = page.max_request_bytes;
+        let Some(first) = page.items.first().map(|i| i.claim_id) else {
             break;
-        }
+        };
         if page.epoch != key.epoch_i32()? {
             return Err(format!(
                 "the group's active epoch is {}, and the key given is for epoch {epoch}; this page \
@@ -748,87 +878,34 @@ async fn seal_plan(
             ));
         }
         let pad_to = pad_bucket(page.pad_to)?;
+        let room = room_for_items(page.max_request_bytes);
 
         let mut items = Vec::with_capacity(page.items.len());
+        let mut used = 0;
         for item in &page.items {
-            let content_ct = seal_field(
-                item.content.as_bytes(),
-                &epoch_key,
-                item.claim_id,
-                epoch,
-                FieldTag::Content,
-                pad_to,
-            )?;
-            let content_hash = blake3::hash(&content_ct);
-            items.push(SealCommitEntry {
-                claim_id: item.claim_id,
-                content_ct_b64: b64(&content_ct),
-                labels_ct_b64: b64(&seal_json(
-                    &item.labels,
-                    &epoch_key,
-                    item.claim_id,
-                    epoch,
-                    FieldTag::Labels,
-                    pad_to,
-                )?),
-                properties_ct_b64: b64(&seal_json(
-                    &item.properties,
-                    &epoch_key,
-                    item.claim_id,
-                    epoch,
-                    FieldTag::Properties,
-                    pad_to,
-                )?),
-                content_hash_b64: b64(content_hash.as_bytes()),
-                versions: item
-                    .versions
-                    .iter()
-                    .map(|v| {
-                        Ok(CommitVersion {
-                            id: v.id,
-                            ct_b64: b64(&seal_field(
-                                v.content.as_bytes(),
-                                &epoch_key,
-                                v.id,
-                                epoch,
-                                FieldTag::VersionContent,
-                                pad_to,
-                            )?),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?,
-                evidence: item
-                    .evidence
-                    .iter()
-                    .map(|e| {
-                        Ok(CommitEvidence {
-                            id: e.id,
-                            // The NULLABILITY rides inside the plaintext. See
-                            // the module doc.
-                            ct_b64: b64(&seal_json(
-                                &e.raw_content,
-                                &epoch_key,
-                                e.id,
-                                epoch,
-                                FieldTag::EvidenceContent,
-                                pad_to,
-                            )?),
-                            props_ct_b64: b64(&seal_json(
-                                &e.properties,
-                                &epoch_key,
-                                e.id,
-                                epoch,
-                                FieldTag::EvidenceProperties,
-                                pad_to,
-                            )?),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?,
-            });
+            // On a first seal only: what is open already has to be sealed.
+            if !reseal_opened_only && wire_bytes(item)? + ENVELOPE_BYTES > room {
+                break;
+            }
+            let entry = seal_entry(&item.text(), &epoch_key, epoch, pad_to)?;
+            used += wire_bytes(&entry)?;
+            if used > room || !entry.ciphertexts_are_storable() {
+                break;
+            }
+            items.push(entry);
+        }
+        if items.is_empty() {
+            done.too_large.push(first);
+            cursor = Some(first);
+            continue;
+        }
+        if items.len() < page.items.len() {
+            limit = Some(items.len());
+            continue;
         }
 
         let posted: Vec<Uuid> = items.iter().map(|i| i.claim_id).collect();
-        let resp: CommitResponse = ctx
+        let resp: Result<CommitResponse, String> = ctx
             .post(
                 &format!("/api/v1/admin/privatization/plans/{plan}/seal-commit"),
                 &SealCommitRequest {
@@ -837,10 +914,24 @@ async fn seal_plan(
                     items,
                 },
             )
-            .await?;
+            .await;
+        let resp = match resp {
+            // Something on the way reads less than the server says it does.
+            Err(e) if refused_for_size(&e) => {
+                if posted.len() == 1 {
+                    done.too_large.push(first);
+                    cursor = Some(first);
+                } else {
+                    limit = Some(posted.len() / 2);
+                }
+                continue;
+            }
+            other => other?,
+        };
         done.committed += resp.committed;
         done.already += resp.already_done;
         done.claims.extend(posted);
+        limit = limit.map(|n| (n * 2).min(MANIFEST_PAGE));
 
         // The cursor advances even when the whole page was `already_done`, so a
         // re-run walks to the end instead of looping on the first page.
@@ -852,37 +943,239 @@ async fn seal_plan(
     Ok(done)
 }
 
+/// One claim's text, as either manifest or an opened entry holds it.
+struct ClaimText<'a> {
+    claim_id: Uuid,
+    content: &'a str,
+    labels: &'a [String],
+    properties: &'a serde_json::Value,
+    versions: &'a [ManifestVersion],
+    evidence: &'a [ManifestEvidence],
+}
+
+impl SealManifestEntry {
+    fn text(&self) -> ClaimText<'_> {
+        ClaimText {
+            claim_id: self.claim_id,
+            content: &self.content,
+            labels: &self.labels,
+            properties: &self.properties,
+            versions: &self.versions,
+            evidence: &self.evidence,
+        }
+    }
+}
+
+impl UnsealCommitEntry {
+    fn text(&self) -> ClaimText<'_> {
+        ClaimText {
+            claim_id: self.claim_id,
+            content: &self.content,
+            labels: &self.labels,
+            properties: &self.properties,
+            versions: &self.versions,
+            evidence: &self.evidence,
+        }
+    }
+}
+
+impl SealCommitEntry {
+    /// Whether each ciphertext is one [`EncryptedPayload::from_bytes`] accepts,
+    /// which the server and every later reader go through.
+    fn ciphertexts_are_storable(&self) -> bool {
+        [
+            &self.content_ct_b64,
+            &self.labels_ct_b64,
+            &self.properties_ct_b64,
+        ]
+        .into_iter()
+        .chain(self.versions.iter().map(|v| &v.ct_b64))
+        .chain(
+            self.evidence
+                .iter()
+                .flat_map(|e| [&e.ct_b64, &e.props_ct_b64]),
+        )
+        .all(|ct| ct.len() / 4 * 3 <= EncryptedPayload::MAX_BYTES)
+    }
+}
+
+/// Encrypt one claim's whole text under `epoch_key`.
+fn seal_entry(
+    text: &ClaimText<'_>,
+    epoch_key: &[u8; 32],
+    epoch: u32,
+    pad_to: u32,
+) -> Result<SealCommitEntry, String> {
+    let id = text.claim_id;
+    let content_ct = seal_field(
+        text.content.as_bytes(),
+        epoch_key,
+        id,
+        epoch,
+        FieldTag::Content,
+        pad_to,
+    )?;
+    Ok(SealCommitEntry {
+        claim_id: id,
+        content_hash_b64: b64(blake3::hash(&content_ct).as_bytes()),
+        content_ct_b64: b64(&content_ct),
+        labels_ct_b64: b64(&seal_json(
+            &text.labels,
+            epoch_key,
+            id,
+            epoch,
+            FieldTag::Labels,
+            pad_to,
+        )?),
+        properties_ct_b64: b64(&seal_json(
+            text.properties,
+            epoch_key,
+            id,
+            epoch,
+            FieldTag::Properties,
+            pad_to,
+        )?),
+        versions: text
+            .versions
+            .iter()
+            .map(|v| {
+                Ok(CommitVersion {
+                    id: v.id,
+                    ct_b64: b64(&seal_field(
+                        v.content.as_bytes(),
+                        epoch_key,
+                        v.id,
+                        epoch,
+                        FieldTag::VersionContent,
+                        pad_to,
+                    )?),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+        evidence: text
+            .evidence
+            .iter()
+            .map(|e| {
+                Ok(CommitEvidence {
+                    id: e.id,
+                    // The NULLABILITY rides inside the plaintext. See
+                    // the module doc.
+                    ct_b64: b64(&seal_json(
+                        &e.raw_content,
+                        epoch_key,
+                        e.id,
+                        epoch,
+                        FieldTag::EvidenceContent,
+                        pad_to,
+                    )?),
+                    props_ct_b64: b64(&seal_json(
+                        &e.properties,
+                        epoch_key,
+                        e.id,
+                        epoch,
+                        FieldTag::EvidenceProperties,
+                        pad_to,
+                    )?),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    })
+}
+
+/// Opened entries in commits the server reads, in order.
+#[derive(Default)]
+struct Commits {
+    commits: Vec<Vec<UnsealCommitEntry>>,
+    /// Entries no commit holds. Nothing was posted for them.
+    too_large: Vec<Uuid>,
+}
+
+/// Split `entries` by size. With `again`, the key and the padding bucket of each
+/// claim's next seal, an entry whose seal would not fit is not opened either.
+fn split_by_size(
+    entries: Vec<UnsealCommitEntry>,
+    max_request_bytes: usize,
+    again: Option<(&EpochKey, &HashMap<Uuid, u32>)>,
+) -> Result<Commits, String> {
+    let room = room_for_items(max_request_bytes);
+    let next_key = again.map(|(key, _)| derive_epoch_key(&key.base_key, key.epoch));
+    let mut out = Commits::default();
+    let mut used = 0;
+    for entry in entries {
+        let bytes = wire_bytes(&entry)?;
+        let mut fits = bytes <= room;
+        if let (true, Some((key, pads)), Some(epoch_key)) = (fits, again, &next_key) {
+            let pad_to = *pads
+                .get(&entry.claim_id)
+                .ok_or_else(|| format!("claim {} was not on the page", entry.claim_id))?;
+            let sealed = seal_entry(&entry.text(), epoch_key, key.epoch, pad_to)?;
+            fits = wire_bytes(&sealed)? <= room && sealed.ciphertexts_are_storable();
+        }
+        if !fits {
+            out.too_large.push(entry.claim_id);
+            continue;
+        }
+        match out.commits.last_mut() {
+            Some(last) if used + bytes <= room => {
+                used += bytes;
+                last.push(entry);
+            }
+            _ => {
+                used = bytes;
+                out.commits.push(vec![entry]);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Unseal every page of a plan.
 async fn unseal_plan(ctx: &Ctx, plan: Uuid, keys: &Keyring) -> Result<(usize, usize), String> {
     let mut cursor: Option<Uuid> = None;
     let (mut committed, mut already) = (0usize, 0usize);
+    let mut too_large = Vec::new();
+    let mut max_request_bytes = 0;
 
     loop {
         let path = manifest_path(plan, "unseal-manifest", cursor, "");
         let page: UnsealManifest = ctx.get(&path).await?;
+        max_request_bytes = page.max_request_bytes.max(max_request_bytes);
         if page.items.is_empty() {
             break;
         }
 
-        let body = open_items(keys, &page.items.iter().collect::<Vec<_>>(), false)?;
-        let resp = post_unseal(ctx, plan, &body).await?;
-        committed += resp.committed;
-        already += resp.already_done;
+        let opened = open_items(keys, &page.items.iter().collect::<Vec<_>>())?;
+        let split = split_by_size(opened, page.max_request_bytes, None)?;
+        too_large.extend(split.too_large);
+        for items in split.commits {
+            let body = UnsealCommitRequest {
+                reseal: false,
+                items,
+            };
+            let resp = post_unseal(ctx, plan, &body).await?;
+            committed += resp.committed;
+            already += resp.already_done;
+        }
 
         match page.next_cursor {
             Some(next) => cursor = Some(next),
             None => break,
         }
     }
+    if !too_large.is_empty() {
+        return Err(format!(
+            "unsealed {committed} claim(s); {}",
+            too_large_message(&too_large, max_request_bytes, "are still sealed")
+        ));
+    }
     Ok((committed, already))
 }
 
-/// Decrypt `entries` into the commit that restores them. Asks the server nothing.
+/// Decrypt `entries` into the commit items that restore them. Asks the server nothing.
 fn open_items(
     keys: &Keyring,
     entries: &[&UnsealManifestEntry],
-    reseal: bool,
-) -> Result<UnsealCommitRequest, String> {
+) -> Result<Vec<UnsealCommitEntry>, String> {
     let missing: BTreeSet<i32> = entries
         .iter()
         .map(|i| i.epoch)
@@ -945,7 +1238,7 @@ fn open_items(
 
         let mut versions = Vec::with_capacity(item.versions.len());
         for v in &item.versions {
-            versions.push(UnsealCommitVersion {
+            versions.push(ManifestVersion {
                 id: v.id,
                 content: String::from_utf8(open_field(
                     &v.ct_b64,
@@ -961,7 +1254,7 @@ fn open_items(
 
         let mut evidence = Vec::with_capacity(item.evidence.len());
         for e in &item.evidence {
-            evidence.push(UnsealCommitEvidence {
+            evidence.push(ManifestEvidence {
                 id: e.id,
                 raw_content: open_json(
                     &e.ct_b64,
@@ -995,7 +1288,7 @@ fn open_items(
         });
     }
 
-    Ok(UnsealCommitRequest { reseal, items })
+    Ok(items)
 }
 
 /// Post one unseal-commit.
@@ -1509,6 +1802,10 @@ mod tests {
         /// The most claims that were in plaintext at one time.
         most_open: usize,
         unseal_commits: usize,
+        /// The request limit both manifests name, or none.
+        max_request_bytes: Option<usize>,
+        /// Refuse an unseal-commit that names one of these, for its size.
+        too_large: BTreeSet<Uuid>,
         /// Make this the active epoch right after the next unseal-commit.
         rotate_after_unseal: Option<i32>,
     }
@@ -1561,6 +1858,7 @@ mod tests {
             .collect();
         let (ids, next) = page_of(&q, matching, 100);
         axum::Json(serde_json::json!({
+            "max_request_bytes": plan.max_request_bytes.unwrap_or(1 << 20),
             "epoch": plan.active_epoch,
             "pad_to": 256,
             "manifest_digest": "d",
@@ -1634,6 +1932,7 @@ mod tests {
             })
             .collect();
         axum::Json(serde_json::json!({
+            "max_request_bytes": plan.max_request_bytes.unwrap_or(1 << 20),
             "next_cursor": next,
             "active_epoch": plan.active_epoch,
             "seal_refusal": plan.refusal,
@@ -1653,10 +1952,19 @@ mod tests {
     async fn unseal_commit(
         axum::extract::State(plan): axum::extract::State<Shared>,
         axum::Json(body): axum::Json<serde_json::Value>,
-    ) -> axum::Json<serde_json::Value> {
+    ) -> Result<axum::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
         let mut plan = plan.lock().unwrap();
         assert_eq!(body["reseal"], true, "a re-seal says that it is one");
         let items = body["items"].as_array().unwrap();
+        if items.iter().any(|i| {
+            plan.too_large
+                .contains(&i["claim_id"].as_str().unwrap().parse().unwrap())
+        }) {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                format!("{RESEAL_TOO_LARGE}a claim is too large"),
+            ));
+        }
         for item in items {
             let id: Uuid = item["claim_id"].as_str().unwrap().parse().unwrap();
             let Held::Sealed { epoch, ct_b64 } = &plan.claims[&id] else {
@@ -1672,7 +1980,9 @@ mod tests {
             plan.active_epoch = epoch;
         }
         plan.most_open = plan.most_open.max(plan.open());
-        axum::Json(serde_json::json!({"committed": items.len(), "already_done": 0}))
+        Ok(axum::Json(
+            serde_json::json!({"committed": items.len(), "already_done": 0}),
+        ))
     }
 
     /// Serve `count` claims sealed under `OLD` at epoch 0, with epoch 1 active.
@@ -1835,6 +2145,57 @@ mod tests {
         assert_eq!(done.resealed, 7);
         assert_all_resealed(&shared, count);
         assert_eq!(shared.lock().unwrap().most_open, RESEAL_PAGE);
+    }
+
+    /// A claim whose seal would not fit in a request is not opened: the client works
+    /// that out from the text before it posts anything about the claim.
+    #[tokio::test]
+    async fn a_reseal_does_not_open_a_claim_its_seal_would_not_fit() {
+        let (ctx, shared) = serve(3).await;
+        let large = {
+            let mut plan = shared.lock().unwrap();
+            let id = *plan.claims.keys().nth(1).unwrap();
+            // Fits as text, and not once it is encrypted and encoded.
+            plan.max_request_bytes = Some(8 * 1024);
+            let key = derive_epoch_key(&OLD, 0);
+            let text = "y".repeat(6 * 1024);
+            let ct = seal_field(text.as_bytes(), &key, id, 0, FieldTag::Content, 256).unwrap();
+            let ct_b64 = b64(&ct);
+            plan.claims.insert(id, Held::Sealed { epoch: 0, ct_b64 });
+            id
+        };
+        let err = reseal(&ctx).await.unwrap_err();
+        assert!(err.contains(&large.to_string()), "{err}");
+        assert!(err.contains("were not opened"), "{err}");
+        let plan = shared.lock().unwrap();
+        for (id, held) in &plan.claims {
+            let Held::Sealed { epoch, .. } = held else {
+                panic!("claim {id} was left open");
+            };
+            assert_eq!(*epoch, i32::from(*id != large), "{id}");
+        }
+        assert_eq!(plan.unseal_commits, 1);
+    }
+
+    /// The server refuses a commit whole for the size of one claim in it. That claim
+    /// is named and stays sealed, and the others are re-sealed.
+    #[tokio::test]
+    async fn a_claim_the_server_finds_too_large_stays_sealed_alone() {
+        let count = 9;
+        let (ctx, shared) = serve(count).await;
+        let large = {
+            let mut plan = shared.lock().unwrap();
+            let id = *plan.claims.keys().nth(4).unwrap();
+            plan.too_large.insert(id);
+            id
+        };
+        let err = reseal(&ctx).await.unwrap_err();
+        assert!(err.contains(&large.to_string()), "{err}");
+        assert!(err.contains("re-sealed 8 claim(s)"), "{err}");
+        assert_eq!(shared.lock().unwrap().open(), 0);
+        shared.lock().unwrap().too_large.clear();
+        assert_eq!(reseal(&ctx).await.unwrap().resealed, 1);
+        assert_all_resealed(&shared, count);
     }
 
     /// What a stopped run left open is sealed before anything can refuse the run.
