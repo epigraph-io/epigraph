@@ -11,7 +11,7 @@
 //!
 //! * `is_current` claims,
 //! * with a NULL `last_match_scan_at`,
-//! * created within the window (default one day),
+//! * created, or committed by a review, within the window (default one day),
 //! * with an embedding,
 //! * carrying none of [`excluded_labels`] (the `status` marker plus every
 //!   [`STATUS_CLAIM_LABELS`] entry, matched exactly),
@@ -104,7 +104,10 @@ pub fn parse_window(s: &str) -> Result<Duration, String> {
 
 /// The `--recent` seed selection: current, committed, never-scanned, embedded,
 /// non-status claims created within `window` that pass the matcher's
-/// `eligibility` gate, oldest first, at most `cap`.
+/// `eligibility` gate, oldest first, at most `cap`. A claim that waited for
+/// review counts from its commit as well (`candidate_decided_at`, migration
+/// 417; NULL on a claim that never waited), or one that waited longer than
+/// `window` would be left to the default sweep.
 ///
 /// `eligibility` must be the `MatcherConfig` the run uses, so the drain and
 /// the matcher agree on what is matchable.
@@ -130,7 +133,7 @@ pub async fn select_recent_seeds(
          WHERE is_current
            AND candidate_state = 'committed'
            AND last_match_scan_at IS NULL
-           AND created_at > now() - make_interval(secs => $1)
+           AND GREATEST(created_at, candidate_decided_at) > now() - make_interval(secs => $1)
            AND embedding IS NOT NULL
            AND NOT (labels && $2::text[])
            AND (NOT $4 OR (properties->>'event') IS NULL)

@@ -323,6 +323,43 @@ async fn no_sweep_selection_or_count_takes_an_uncommitted_claim(pool: PgPool) {
     assert_eq!(status.never_scanned, 1, "the never-scanned count");
 }
 
+/// `--recent` takes a claim that waited for review by when it was committed: a
+/// commit inside the window brings in a claim created before it, and one
+/// outside the window does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recent_selection_counts_a_reviewed_claim_from_its_commit(pool: PgPool) {
+    let a = insert_agent(&pool).await;
+    let old = || Claim {
+        age: "5 days",
+        ..Claim::fresh(a)
+    };
+    let just_committed = insert_claim(&pool, old()).await;
+    let long_committed = insert_claim(&pool, old()).await;
+    let just_rejected = insert_claim(&pool, old()).await;
+    let _never_waited = insert_claim(&pool, old()).await;
+    for (claim, state, decided) in [
+        (just_committed, "committed", "1 hour"),
+        (long_committed, "committed", "3 days"),
+        (just_rejected, "rejected", "1 hour"),
+    ] {
+        // Planted: a committed row takes no second decision.
+        sqlx::raw_sql(&format!(
+            "SET session_replication_role = replica; \
+             UPDATE claims SET candidate_state = '{state}', candidate_decided_by = agent_id, \
+                    candidate_decided_at = now() - interval '{decided}', \
+                    candidate_reason = 'reviewed' WHERE id = '{claim}'; \
+             RESET session_replication_role;"
+        ))
+        .execute(&pool)
+        .await
+        .expect("plant the decision");
+    }
+    let seeds = select_recent_seeds(&pool, DAY, 200, &served_config().eligibility)
+        .await
+        .expect("select recent");
+    assert_eq!(seeds, vec![just_committed]);
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn recent_selection_skips_status_scanned_superseded_and_old_claims(pool: PgPool) {
     let a = insert_agent(&pool).await;
