@@ -6802,6 +6802,27 @@ mod tests {
         ));
     }
 
+    /// A plan definer's refusal of what the payload asks for (`WFO08`) is a 400
+    /// with the refusal's own text at both step mapping sites, repo and
+    /// executor.
+    #[tokio::test]
+    async fn a_plan_shape_refusal_of_a_step_is_a_400_with_its_text() {
+        use epigraph_ingest_executor::{IngestExecutorError as X, StepOpError as S};
+        let refused = |message: &str| epigraph_db::DbError::Refused {
+            kind: epigraph_db::RefusalKind::Input,
+            message: message.to_string(),
+        };
+        let shape = "WFO08: the relationship is not one a workflow edit writes; use supports";
+        for (site, e) in [
+            ("repo", S::Repo(refused(shape))),
+            ("executor", S::Executor(X::Repository(refused(shape)))),
+        ] {
+            let (status, body) = rendered(map_step_err(e)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{site}: {body}");
+            assert!(body.to_string().contains(shape), "{site}: {body}");
+        }
+    }
+
     /// Over HTTP the ingest records its caller as submitter (provenance), and
     /// `POST /api/v1/workflows/steps` then refuses a caller that does not
     /// write the workflow's owner group (403, nothing written). The MCP twin
