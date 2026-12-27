@@ -704,7 +704,7 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
             .and(query_param("commit_hashes", &head))
             .respond_with(answer(json!({ &head: [{
                 "claim_id": Uuid::new_v4(), "agent_id": by, "is_current": current,
-                "first_line": "one commit", "replaced_by": null,
+                "first_line": "one commit", "replaced_by": null, "replaced": false,
                 "content_hash": blake3::hash(content.as_bytes()).to_hex().to_string()
             }] })))
             .up_to_n_times(1)
@@ -774,9 +774,9 @@ async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
                 false,
                 json!({ &all[2]: [
                 {"claim_id": Uuid::new_v4(), "agent_id": agent, "content_hash": "00",
-                 "first_line": "x", "is_current": true, "replaced_by": null},
+                 "first_line": "x", "is_current": true, "replaced_by": null, "replaced": false},
                 {"claim_id": Uuid::new_v4(), "agent_id": agent, "content_hash": "00",
-                 "first_line": "x", "is_current": false, "replaced_by": null}
+                 "first_line": "x", "is_current": false, "replaced_by": null, "replaced": false}
             ] }),
             ))
             .with_priority(1)
@@ -856,7 +856,7 @@ async fn a_long_run_is_asked_about_whole_and_refused_in_a_message_that_fits_a_lo
                     let claim = json!([{
                         "claim_id": Uuid::new_v4(), "agent_id": Uuid::new_v4(),
                         "content_hash": "00", "first_line": "y".repeat(200),
-                        "is_current": true, "replaced_by": null
+                        "is_current": true, "replaced_by": null, "replaced": false
                     }]);
                     (sha, claim)
                 })
@@ -933,4 +933,75 @@ fn a_commit_is_confirmed_with_one_claim() {
         let r = run(&confirmed);
         assert_eq!(r.code, Some(0), "{}", r.show());
     }
+}
+
+/// A claim that names a commit and was replaced by one the token does not write
+/// cannot be confirmed, so the run stores the commit and says that it passed the
+/// claim over. It says nothing about a retracted claim, or once the token has a
+/// record of the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_replaced_by_one_the_token_does_not_write_is_reported() {
+    let api = MockServer::start().await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    for header in ["replaced", "retracted", "stored"] {
+        repo.empty_commit(&format!("feat(x): {header}"));
+    }
+    let shas = ["HEAD~2", "HEAD~1", "HEAD"].map(|rev| repo.rev_parse(rev));
+    let claims = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    let named: serde_json::Map<String, serde_json::Value> = (0..3)
+        .map(|n| {
+            let claim = json!([{
+                "claim_id": claims[n], "agent_id": Uuid::new_v4(), "content_hash": "00",
+                "first_line": "a line", "is_current": false, "replaced_by": null,
+                "replaced": n != 1
+            }]);
+            (shas[n].clone(), claim)
+        })
+        .collect();
+    let stored = format!("git:{}", shas[2]);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(move |req: &wiremock::Request| {
+            let asked = |key: &str, value: Option<&str>| {
+                req.url
+                    .query_pairs()
+                    .any(|(k, v)| k == key && value.is_none_or(|value| v == value))
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+                "stored": asked("idempotency_key", Some(&stored)),
+                "commit_claims": if asked("commit_hashes", None) {
+                    json!(named)
+                } else {
+                    json!({})
+                }
+            }))
+        })
+        .with_priority(1)
+        .mount(&api)
+        .await;
+    stub_registration(&api).await;
+    stub_submit_ok(&api).await;
+    stub_edges(&api, 201).await;
+    let r = repo.run_pr(
+        "",
+        &["--endpoint", &api.uri(), "--rev-range", "HEAD~3..HEAD"],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.show());
+    let notices: Vec<&str> = r
+        .stderr
+        .lines()
+        .filter(|l| l.starts_with("notice: "))
+        .collect();
+    assert_eq!(notices.len(), 1, "{}", r.show());
+    assert!(
+        notices[0].contains(&format!(
+            "commit {} is also named by claim {}",
+            &shas[0][..12],
+            claims[0]
+        )) && notices[0].contains("not by a current claim that this token writes"),
+        "{}",
+        r.show()
+    );
 }

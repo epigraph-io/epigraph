@@ -439,7 +439,7 @@ async fn the_check_lists_the_claims_that_name_a_commit(pool: PgPool) {
         let mut hash = [0_u8; 32];
         hash[..content.len()].copy_from_slice(content.as_bytes());
         json!({"claim_id": claim, "agent_id": human, "is_current": current,
-               "first_line": content, "replaced_by": null,
+               "first_line": content, "replaced_by": null, "replaced": false,
                "content_hash": ContentHasher::to_hex(&hash)})
     };
     let all = ["a", "b", "c", "d"].map(hash).join(",");
@@ -482,15 +482,20 @@ async fn the_check_lists_what_replaced_a_claim_that_names_a_commit(pool: PgPool)
         let listed = &answer["commit_claims"][&sha];
         assert_eq!(listed.as_array().map(Vec::len), Some(1), "{answer}");
         assert_eq!(listed[0]["claim_id"], json!(old), "{answer}");
-        listed[0]["replaced_by"].clone()
+        // The answer never tells more of a claim the caller does not write.
+        assert_eq!(listed[0].as_object().map(|c| c.len()), Some(7), "{answer}");
+        (
+            listed[0]["replaced_by"].clone(),
+            listed[0]["replaced"] == json!(true),
+        )
     };
-    assert_eq!(replaced_by().await, json!(null));
+    assert_eq!(replaced_by().await, (json!(null), false));
 
     let mut last = viewer_fixture::seed_group_claim(&pool, human, team, "kept").await;
     ClaimRepository::mark_duplicate(&pool, old.into(), last.into())
         .await
         .expect("fold it into another claim");
-    assert_eq!(replaced_by().await["claim_id"], json!(last));
+    assert_eq!(replaced_by().await.0["claim_id"], json!(last));
     for text in ["a middle text", "the new text\nand its second line"] {
         last = ClaimRepository::supersede(
             &pool,
@@ -510,14 +515,14 @@ async fn the_check_lists_what_replaced_a_claim_that_names_a_commit(pool: PgPool)
             b"the new text\nand its second line"
         )),
     });
-    assert_eq!(replaced_by().await, brief);
+    assert_eq!(replaced_by().await, (brief, true));
 
     sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
         .bind(last)
         .execute(&pool)
         .await
         .expect("retire the last claim");
-    assert_eq!(replaced_by().await, json!(null));
+    assert_eq!(replaced_by().await, (json!(null), true));
 
     // Into a public claim of a group the caller does not write: the caller may
     // read that claim, but could not have a commit of its own stand on it.
@@ -529,7 +534,7 @@ async fn the_check_lists_what_replaced_a_claim_that_names_a_commit(pool: PgPool)
         .execute(&pool)
         .await
         .expect("point the record elsewhere");
-    assert_eq!(replaced_by().await, json!(null));
+    assert_eq!(replaced_by().await, (json!(null), true));
     let ours = viewer_fixture::seed_owned_public_claim(&pool, stranger, team, "ours").await;
     sqlx::query("UPDATE claims SET retired_kind = 'replaced', retired_into = $2 WHERE id = $1")
         .bind(old)
@@ -537,7 +542,7 @@ async fn the_check_lists_what_replaced_a_claim_that_names_a_commit(pool: PgPool)
         .execute(&pool)
         .await
         .expect("point the record at a claim of the team");
-    assert_eq!(replaced_by().await["claim_id"], json!(ours));
+    assert_eq!(replaced_by().await.0["claim_id"], json!(ours));
 
     // A retraction names the claim that refutes this one, not a replacement.
     sqlx::query(
@@ -549,7 +554,7 @@ async fn the_check_lists_what_replaced_a_claim_that_names_a_commit(pool: PgPool)
     .execute(&pool)
     .await
     .expect("make it a retraction");
-    assert_eq!(replaced_by().await, json!(null));
+    assert_eq!(replaced_by().await, (json!(null), false));
 }
 
 #[sqlx::test(migrations = "../../migrations")]

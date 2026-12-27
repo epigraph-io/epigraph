@@ -375,6 +375,11 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
      give another current claim the properties `source` = `git-history` and
      `commit_hash`, and confirm that one.
 
+   One case does not stop the run: a claim that is not the commit's own and was
+   replaced, but not by a current claim that this token writes. Nobody could confirm
+   it, so the commit gets a claim of its own as if this one did not name it, and a
+   `notice:` line says which claim was passed over. It does not say what replaced it.
+
    A retracted claim that is not the commit's own stops nothing. No claim that is
    not current can be confirmed. A commit that has its own current claim is not
    stopped by others that name it; a `notice:` line says which they are. The

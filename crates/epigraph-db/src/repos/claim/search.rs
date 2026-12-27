@@ -131,6 +131,10 @@ pub struct CommitNamingClaim {
     /// duplicate or in a merge. `None` for a retraction, and for a replacement
     /// that the caller does not write.
     pub replaced_by: Option<ClaimBrief>,
+    /// Whether its own retirement record says it was replaced, not retracted.
+    /// With no `replaced_by`, that is all the caller is told: neither which
+    /// claim replaced it nor whether that one is current.
+    pub replaced: bool,
 }
 
 impl ClaimRepository {
@@ -155,6 +159,8 @@ impl ClaimRepository {
     /// is no longer current, since the submit would refuse that one part-way
     /// through. An operator then confirms a current claim by its id, or takes
     /// the name away. Author, content hash and first line are listed for that.
+    /// Another claim that was replaced by none the caller writes stops nothing,
+    /// because nobody could confirm it; the ingester reports it.
     ///
     /// One statement for all the hashes on purpose: `properties ->>` is no index
     /// condition under row security, so each call reads the claims of the
@@ -176,7 +182,8 @@ impl ClaimRepository {
                     c.id, c.agent_id, encode(c.content_hash, 'hex'), \
                     left(split_part(c.content, E'\\n', 1), 200), \
                     r.id, r.agent_id, encode(r.content_hash, 'hex'), \
-                    left(split_part(r.content, E'\\n', 1), 200) \
+                    left(split_part(r.content, E'\\n', 1), 200), \
+                    COALESCE(NOT c.is_current AND c.retired_kind = ANY($3), false) \
                FROM claims c \
                LEFT JOIN LATERAL ( \
                     WITH RECURSIVE line(id) AS ( \
@@ -232,6 +239,7 @@ impl ClaimRepository {
                     claim,
                     is_current: row.try_get(1)?,
                     replaced_by: brief(6)?,
+                    replaced: row.try_get(10)?,
                 });
         }
         Ok(found)
