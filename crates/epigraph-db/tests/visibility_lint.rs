@@ -3806,6 +3806,25 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "link_after_pair_refusal",
+        "WRITE-PATH READ, crate-private: what a create-or-get answers once a pair index refused its \
+         INSERT. Delegates the read to `readable_pair_link` and the error to `pair_refusal`.",
+    ),
+    (
+        "edge.rs",
+        "pair_refusal",
+        "WRITE-PATH READ, private: which refusal text a pair index's 23505 gets. It returns no \
+         row, only whether `readable_pair_link` found one.",
+    ),
+    (
+        "edge.rs",
+        "readable_pair_link",
+        "WRITE-PATH READ, private: the in-force link on the very pair the caller's INSERT \
+         collided with. The session's row security IS the bound here: a link the caller cannot \
+         read must come back as no row, so that the refusal says nothing of it.",
+    ),
+    (
+        "edge.rs",
         "create_if_absent_including_retracted_conn",
         "WRITE. create_if_absent_conn with a retracted row counting as present, for an \
          idempotent ingestion / decomposition RE-RUN that must never resurrect an edge its owner \

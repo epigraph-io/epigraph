@@ -8270,6 +8270,18 @@ the commit that closes it. No block is open.
   **Deploy order:** none; a new API below 504 serves and shows `-1`, an older API never calls it.
   Undo: `docs/runbooks/504-undo.sql` (idempotent), in any order. **Validated on a throwaway database
   when written.**
+- **505**: `plan_claim_link_relationships` (follow-up to 482, backlog 63018764). Re-states 482's
+  `epigraph_add_plan_claim_link` alone, md5-guarded (55000), with three changes. A public link
+  already stored between two of the plan's claims is the answer whatever its relationship, so a new
+  generation may repeat every link its reused steps have. `alternative_of` and `shifted_to` join the
+  relationships it writes out of another group's step; a stored `alternative_of` is found in either
+  direction (042 and 091 hold one per pair), and the reverse of a stored `shifted_to` stays refused by
+  358's pair index. `WFO08` names the relationship and the accepted ones. Who may call it, which
+  claims it takes, who owns the link and the audit row are 482's, and the link tools stay refused
+  (`LNK01`). No table lock, no row change. Pinned by
+  `epigraph-db/tests/plan_claim_link_relationships_505.rs` and `workflow_plan_claim_link_482.rs`.
+  **No order against the binaries.** Undo: `docs/runbooks/505-undo.sql`, BEFORE `482-undo.sql`.
+  **Validated on throwaway databases only.**
 
 - **506**: `workflow_executions_no_app_delete` (backlog f4d3d65f, a follow-up of 485). The
   application role loses DELETE on `workflow_executions`, because no code deletes an execution; it
