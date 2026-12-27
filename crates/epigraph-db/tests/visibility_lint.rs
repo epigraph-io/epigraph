@@ -1652,6 +1652,25 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "set_statement_timeout",
+        "NO ROW READ. Sets the transaction-local statement_timeout back after \
+         lock_keys_or_give_up and wait_for_bulk_slots.",
+    ),
+    (
+        "claim.rs",
+        "lock_keys_or_give_up",
+        "NO ROW READ. Takes the pair and text advisory locks by their keys under a short \
+         statement_timeout, for lock_content_hash_agent and lock_pairs_in_key_order. It reads no \
+         table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "lock_keys",
+        "NO ROW READ. Waits for the pair and text advisory locks by their keys, for \
+         lock_keys_or_give_up and lock_pairs_in_key_order. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
         "update_trace_id_conn",
         "WRITE, by delegation only: a one-line wrapper over the generic-executor \
          update_trace_id (EXECUTOR_WITHOUT_VIEWER), kept so callers can pass `&mut tx` by \

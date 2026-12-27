@@ -558,6 +558,35 @@ pub fn is_lock_conflict(e: &sqlx::Error) -> bool {
         .is_some_and(|c| matches!(c.as_ref(), "40P01" | "55P03"))
 }
 
+/// Whether PostgreSQL ended a statement because it waited too long: `55P03` (a
+/// session's `lock_timeout`), or `57014` when it was the `statement_timeout`. A
+/// statement an operator cancelled has `57014` too and is not one: only its
+/// text tells the two apart.
+///
+/// Only for a statement that does nothing long but wait for a lock: another
+/// one's `57014` says that it was slow, and sending it again would not help.
+#[must_use]
+pub fn is_lock_wait_timeout(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .is_some_and(|db| match db.code().as_deref() {
+            Some("55P03") => true,
+            Some("57014") => !db.message().contains("user request"),
+            _ => false,
+        })
+}
+
+/// `e`, from a statement that only waits for a lock, as the refusal its caller
+/// can retry ([`lock_conflict_refusal`]) when the wait took too long
+/// ([`is_lock_wait_timeout`]); a deadlock and any other error keep their own.
+#[must_use]
+pub fn lock_wait_error(e: sqlx::Error) -> DbError {
+    if is_lock_wait_timeout(&e) {
+        lock_conflict_refusal()
+    } else {
+        DbError::from(e)
+    }
+}
+
 impl DbError {
     /// The answer to an error from a definer of `family`, whose coded
     /// refusals the caller answers: a code of that family the registry
