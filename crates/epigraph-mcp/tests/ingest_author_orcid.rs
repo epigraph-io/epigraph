@@ -1420,6 +1420,36 @@ async fn recorded_credit(
     .expect("its credit");
 }
 
+/// `author`, a public record, credited by name on a private document of `by`'s,
+/// as an ingest did before a group had author nodes of its own.
+async fn privately_named(pool: &PgPool, server: &EpiGraphMcpFull, by: Uuid, author: Uuid) {
+    let doi = "10.9999/privately-named";
+    let private = doc(doi, json!([{"name": "Ada Quill"}]));
+    try_ingest(pool, server, by, &private, VisibilityChoice::Private)
+        .await
+        .expect("ingest");
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SELECT set_config('epigraph.ingest_written_edge', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("declare the ingest");
+    let visibility: String = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         SELECT $1, 'agent', id, 'paper', 'authored', $2 FROM papers WHERE doi = $3 \
+         RETURNING visibility",
+    )
+    .bind(author)
+    .bind(json!({"position": 1, "ingest_written": {
+        "tool": "test", "by": by, "author_name": "lena_orr"}}))
+    .bind(doi)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("its credit");
+    tx.commit().await.expect("commit");
+    assert_eq!(visibility, "group");
+}
+
 /// The gate an ingest of these tests stops at while [`shut`] holds it.
 const GATE: i64 = 4242;
 
@@ -1527,8 +1557,10 @@ fn merge(
 /// its authors up: the merge waits and moves the credit along. The author is
 /// known by ORCID, and `case` is what the document says: that ORCID, a name
 /// alone while the document lists the author by ORCID, an `agent_id`, that in a
-/// group's ingest, or a name alone while another ingest is still listing the
-/// author. Mutation of all: `hold_authors_and_paper_row` takes no lock.
+/// group's ingest, the `agent_id` of a record merged into this one, a name
+/// alone while another ingest is still listing the author, or a name alone that
+/// only a private credit records, or only the record's key says. Mutation of
+/// all: `hold_authors_and_paper_row` takes no lock.
 async fn a_merge_waits(pool: PgPool, case: &str) {
     let server = app_role_server(&pool).await;
     let who = agent(&pool, "names-who").await;
@@ -1541,12 +1573,43 @@ async fn a_merge_waits(pool: PgPool, case: &str) {
     } else {
         "10.9999/names-first"
     };
-    let older = node(&ingest(&pool, &server, who, first, known.clone()).await[0]);
-    let newer = second_record(&pool, who, ORCID_B, first).await;
-    let by_id = json!([{"name": "Lena Orr", "agent_id": older}]);
+    let by_key = json!([{"name": "Lena Orr"}]);
+    let says = if case == "key" { &by_key } else { &known };
+    let given = node(&ingest(&pool, &server, who, first, says.clone()).await[0]);
+    let mut older = given;
+    let mut newest = first.to_string();
+    match case {
+        "merged agent_id" => {
+            older = second_record(&pool, who, ORCID_B, first).await;
+            newest = format!("{first}-same");
+            merge(&pool, older, given)
+                .await
+                .expect("join")
+                .expect("the first merge");
+        }
+        "private credit" => privately_named(&pool, &server, who, older).await,
+        "key" => {
+            // No credit records its name (from before the records), its ORCID was
+            // recorded since, and its key is typed as an identifier, as it must
+            // be for a merge.
+            without_record(&pool, older).await;
+            as_history(
+                &pool,
+                "UPDATE agents SET key_kind = 'seed-derived' WHERE id = $1",
+                older,
+            )
+            .await;
+            let mut tx = pool.begin().await.expect("tx");
+            recorded_credit(&mut tx, older, who, ORCID_B, "10.9999/names-since", first).await;
+            tx.commit().await.expect("commit");
+        }
+        _ => {}
+    }
+    let newer = second_record(&pool, who, ORCID_B, &newest).await;
+    let by_id = json!([{"name": "Lena Orr", "agent_id": given}]);
     let (authors, choice) = match case {
         "orcid" => (known.clone(), VisibilityChoice::Public),
-        "agent_id" => (by_id, VisibilityChoice::Public),
+        "agent_id" | "merged agent_id" => (by_id, VisibilityChoice::Public),
         "group" => (by_id, VisibilityChoice::Private),
         _ => (json!([{"name": "Lena Orr"}]), VisibilityChoice::Public),
     };
@@ -1606,10 +1669,85 @@ async fn a_merge_waits_for_a_groups_ingest_that_gives_an_agent_id(pool: PgPool) 
     a_merge_waits(pool, "group").await;
 }
 
+/// Mutation: `epigraph_agent_merged_into` dropped from the look-up.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_waits_for_an_ingest_that_gives_a_merged_agent_id(pool: PgPool) {
+    a_merge_waits(pool, "merged agent_id").await;
+}
+
+/// Mutation: the records of the names dropped from the look-up.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_waits_for_an_ingest_of_a_name_a_private_credit_records(pool: PgPool) {
+    a_merge_waits(pool, "private credit").await;
+}
+
+/// Mutation: the holders of the names' keys dropped from the look-up.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_waits_for_an_ingest_of_a_name_only_a_key_says(pool: PgPool) {
+    a_merge_waits(pool, "key").await;
+}
+
 /// Mutation: the second look, under the paper row's lock, dropped.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_merge_waits_for_an_ingest_whose_document_was_being_listed(pool: PgPool) {
     a_merge_waits(pool, "listed meanwhile").await;
+}
+
+/// An ingest that finds an author it holds no lock for gives the paper's row
+/// back before it waits for that lock. Mutation: the savepoint of
+/// `hold_authors_and_paper_row` committed there, not rolled back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_waits_for_a_late_authors_lock_without_the_paper_row(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "late-lock").await;
+    let (first, doi) = ("10.9999/late-lock-first", "10.9999/late-lock");
+    let known = json!([{"name": "Lena Orr", "orcid": ORCID_B}]);
+    let author = node(&ingest(&pool, &server, who, first, known).await[0]);
+    // Another ingest is listing the author, and a person's merge holds its lock.
+    let mut earlier = pool.begin().await.expect("tx");
+    recorded_credit(&mut earlier, author, who, ORCID_B, doi, first).await;
+    let mut person = pool.begin().await.expect("tx");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended( \
+             'epigraph:author-merge:public:orcid:' || $1, 0))",
+    )
+    .bind(ORCID_B)
+    .execute(&mut *person)
+    .await
+    .expect("the merge's lock");
+
+    let run = ingest(&pool, &server, who, doi, json!([{"name": "Lena Orr"}]));
+    let steer = async {
+        waiting(&pool, 1, || false).await;
+        earlier.commit().await.expect("commit");
+        let mut at_the_lock = false;
+        for _ in 0..1200 {
+            at_the_lock = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d \
+                                    ON d.oid = l.database \
+                                 WHERE d.datname = current_database() AND NOT l.granted \
+                                   AND l.locktype = 'advisory')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("locks");
+            if at_the_lock {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let row = sqlx::query("SELECT 1 FROM papers WHERE doi = $1 FOR UPDATE NOWAIT")
+            .bind(doi)
+            .execute(&pool)
+            .await
+            .map(|r| r.rows_affected());
+        person.commit().await.expect("commit");
+        (at_the_lock, row)
+    };
+    let (report, (at_the_lock, row)) = tokio::join!(run, steer);
+    assert!(at_the_lock, "CALIBRATION: the ingest waits for the merge");
+    assert_eq!(row.expect("the row is free"), 1);
+    assert_eq!(node(&report[0]), author, "{report:?}");
 }
 
 /// Waits until a session waits at the gate.
