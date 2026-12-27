@@ -972,11 +972,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // caller's author-stamped transaction. write: the automatic challenge and
     // the record row; `ResolutionRepository::record` is 471's definer, which
     // re-derives the plan and the authority from the stamped principal.
+    // `ClaimRepository::lock_claim_author` is an advisory lock on the caller's own
+    // agent and reads no table (backlog 5ff7a0c9).
     (
         "epigraph-service/src/resolutions.rs",
         "resolve",
         &[
             "ChallengeRepository::create",
+            "ClaimRepository::lock_claim_author",
             "ResolutionRepository::record",
         ],
     ),
