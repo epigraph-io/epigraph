@@ -2650,6 +2650,7 @@ row written before they did, `retype-agents` stores it:
                        WHERE e.source_id = a.id AND e.source_type = 'agent'
                          AND e.target_type = 'paper'
                          AND lower(e.relationship) = 'authored')
+      AND NOT EXISTS (SELECT 1 FROM agent_merges m WHERE m.merged_agent_id = a.id)
       AND (a.properties ? 'llm_model' OR NOT epigraph_is_legacy_fleet_parent(a.id))
     ORDER BY a.created_at;
    ```

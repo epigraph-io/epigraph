@@ -437,6 +437,21 @@ async fn a_person_or_a_typed_agent_stops_the_whole_run(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("authored");
+    // Its papers went to the author it was merged into, and it has no ORCID.
+    let merged = agent(&pool, "merged away", None).await;
+    sqlx::query(
+        "INSERT INTO agent_merges \
+             (act, basis, merged_agent_id, merged_into, old_scoped_name_key, \
+              retired_scoped_name_key, from_group_id, reason, moved_edges, closed_edges, \
+              retired_edges, rewritten_records, moved_identity_links, disagreements) \
+         VALUES ('named', 'named', $1, $2, '\\x00', '\\x01', gen_random_uuid(), 'same person', \
+                 '[]', '[]', '[]', '[]', '[]', '[]')",
+    )
+    .bind(merged)
+    .bind(author)
+    .execute(&pool)
+    .await
+    .expect("merged");
     let role = agent(&pool, "a role", Some("role")).await;
     let unknown = Uuid::new_v4();
 
@@ -447,6 +462,7 @@ async fn a_person_or_a_typed_agent_stops_the_whole_run(pool: PgPool) {
         (principal, "the principal of a person's sign-in"),
         (orcid, "it has an ORCID"),
         (author, "it is an author of a paper"),
+        (merged, "it was merged into another author"),
         (role, "only a \"human\" row is retyped"),
         (unknown, "no agent has this id"),
     ] {
@@ -472,11 +488,11 @@ async fn a_person_or_a_typed_agent_stops_the_whole_run(pool: PgPool) {
         ["human", "human", "human", "human", "human", "human", "role"]
     );
     assert!(events(&pool).await.is_empty());
-    assert_eq!(types(&pool, &[stand_in]).await, ["human"]);
+    assert_eq!(types(&pool, &[stand_in, merged]).await, ["human"; 2]);
     let listed = b.candidates().await;
     assert!(listed.contains(&software), "the runbook lists it");
     for id in [
-        operator, signed_in, stand_in, principal, orcid, author, role,
+        operator, signed_in, stand_in, principal, orcid, author, merged, role,
     ] {
         assert!(!listed.contains(&id), "the runbook lists a refused {id}");
     }

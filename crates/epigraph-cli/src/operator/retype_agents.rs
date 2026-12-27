@@ -14,8 +14,9 @@
 //!   human-operator registration, a human OAuth client in any state (linked to
 //!   the agent, or the one whose id the agent's key repeats, as
 //!   `forget_convention` makes it), the principal label of a person's sign-in, an operator link that names it as
-//!   the operator, an ORCID, or authorship of a paper. The absence of all of
-//!   these proves nothing, so the dry run prints each row for the operator to
+//!   the operator, an ORCID, authorship of a paper, or a merge of it into
+//!   another author (which moves its papers there, migration 476), reverted or
+//!   not. The absence of all of these proves nothing, so the dry run prints each row for the operator to
 //!   read.
 //! * **All or nothing.** One listed id that breaks a rule is printed as
 //!   `REFUSED` and nothing is written, under `--apply` too (exit 3). An agent
@@ -176,6 +177,8 @@ const COLUMNS: &str = "a.id, a.display_name::text AS display_name, \
                      WHERE e.source_id = a.id AND e.source_type = 'agent' \
                        AND e.target_type = 'paper' AND lower(e.relationship) = 'authored') \
          THEN 'it is an author of a paper' \
+       WHEN EXISTS (SELECT 1 FROM public.agent_merges m WHERE m.merged_agent_id = a.id) \
+         THEN 'it was merged into another author' \
      END AS person";
 
 async fn set_lock_timeout(conn: &mut PgConnection) -> anyhow::Result<()> {
