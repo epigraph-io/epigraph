@@ -124,7 +124,7 @@ impl StandingCeremony {
 /// `DbError::QueryFailed` carrying `ELV06` / `ELV08` (the ticket or act is
 /// not live), `ELV02` (not a live passkey of its person), `22023` (an
 /// unknown code) or `22001` (a reason over 2000 characters).
-#[instrument(skip(conn, reason))]
+#[instrument(skip(conn, reason, id))]
 pub async fn record_standing_refusal(
     conn: &mut sqlx::PgConnection,
     ceremony: StandingCeremony,
@@ -281,7 +281,7 @@ impl ElevationCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the call fails.
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, ticket))]
     pub async fn live_ticket(
         conn: &mut sqlx::PgConnection,
         ticket: Uuid,
@@ -302,7 +302,7 @@ impl ElevationCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the call fails.
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, ticket))]
     pub async fn passkeys(
         conn: &mut sqlx::PgConnection,
         ticket: Uuid,
@@ -324,7 +324,7 @@ impl ElevationCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` carrying `ELV06` when the ticket is not live.
-    #[instrument(skip(conn, state))]
+    #[instrument(skip(conn, state, ticket))]
     pub async fn store_challenge(
         conn: &mut sqlx::PgConnection,
         ticket: Uuid,
@@ -345,7 +345,7 @@ impl ElevationCeremony {
     /// # Errors
     /// `DbError::QueryFailed` carrying `ELV06` when the ticket is not live and
     /// started, or its family is already elevated.
-    #[instrument(skip(conn, asserted))]
+    #[instrument(skip(conn, asserted, ticket))]
     pub async fn confirm(
         conn: &mut sqlx::PgConnection,
         ticket: Uuid,
@@ -372,7 +372,7 @@ impl ElevationCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the call fails.
-    #[instrument(skip(conn, secret_hash))]
+    #[instrument(skip(conn, secret_hash, ticket))]
     pub async fn redeem(
         conn: &mut sqlx::PgConnection,
         ticket: Uuid,
@@ -436,5 +436,149 @@ impl ElevationCeremony {
             .fetch_one(&mut *conn)
             .await?;
         Ok(ended)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repos::{AdminActCeremony, PasskeyCeremony};
+    use sqlx::postgres::{PgConnectOptions, PgSslMode};
+    use sqlx::ConnectOptions;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+
+    /// Every span created on this thread: its name, then its fields.
+    #[derive(Clone, Default)]
+    struct Spans(Arc<Mutex<Vec<String>>>);
+
+    struct Fields<'a>(&'a mut String);
+
+    impl Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {field}={value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for Spans {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let mut line = attrs.metadata().name().to_string();
+            attrs.record(&mut Fields(&mut line));
+            let mut spans = self.0.lock().unwrap();
+            spans.push(line);
+            Id::from_u64(spans.len() as u64)
+        }
+        fn record(&self, span: &Id, values: &Record<'_>) {
+            let mut spans = self.0.lock().unwrap();
+            values.record(&mut Fields(&mut spans[span.into_u64() as usize - 1]));
+        }
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// A connection to a listener that completes the PostgreSQL startup and
+    /// then hangs up: enough to call a repository function, whose span is
+    /// created before its statement fails. No database is involved.
+    async fn hung_up_connection() -> sqlx::PgConnection {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            // AuthenticationOk, then ReadyForQuery (idle).
+            let _ = stream.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I");
+            let _ = stream.read(&mut [0; 1024]);
+        });
+        PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(port)
+            .username("nobody")
+            .ssl_mode(PgSslMode::Disable)
+            .connect()
+            .await
+            .expect("the listener completes the startup")
+    }
+
+    /// A ceremony's id in its URL is one of its credentials (`serving.rs::
+    /// loggable_path` masks it), so no ceremony span records it.
+    #[tokio::test]
+    async fn ceremony_spans_record_no_ceremony_id() {
+        let mut conn = hung_up_connection().await;
+        let conn = &mut conn;
+        let id = Uuid::from_u128(0x5eed_5eed_5eed_5eed_5eed_5eed_5eed_5eed);
+        let client = Uuid::from_u128(7);
+        let state = serde_json::Value::Null;
+        let asserted = AssertedCredential {
+            credential_id: &[],
+            counter: 0,
+            backup_eligible: false,
+            evidence: &state,
+        };
+
+        let spans = Spans::default();
+        let guard = tracing::subscriber::set_default(spans.clone());
+        let failed = [
+            ElevationCeremony::live_ticket(conn, id).await.is_err(),
+            ElevationCeremony::passkeys(conn, id).await.is_err(),
+            ElevationCeremony::store_challenge(conn, id, &state)
+                .await
+                .is_err(),
+            ElevationCeremony::confirm(conn, id, asserted)
+                .await
+                .is_err(),
+            ElevationCeremony::redeem(conn, id, &[0; 32], client)
+                .await
+                .is_err(),
+            record_standing_refusal(
+                conn,
+                StandingCeremony::Elevation,
+                id,
+                client,
+                "marker-code",
+                None,
+            )
+            .await
+            .is_err(),
+            PasskeyCeremony::live_enrollment(conn, id).await.is_err(),
+            AdminActCeremony::live_act(conn, id).await.is_err(),
+        ];
+        drop(guard);
+        assert_eq!(failed, [true; 8], "nothing answers a statement here");
+
+        let spans = spans.0.lock().unwrap();
+        for name in [
+            "live_ticket",
+            "passkeys",
+            "store_challenge",
+            "confirm",
+            "redeem",
+            "record_standing_refusal",
+            "live_enrollment",
+            "live_act",
+        ] {
+            assert!(
+                spans.iter().any(|s| s.split(' ').next() == Some(name)),
+                "no span {name}: {spans:?}"
+            );
+        }
+        // The capture does see arguments.
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.starts_with("redeem") && s.contains(&client.to_string())),
+            "{spans:?}"
+        );
+        let recorded: Vec<_> = spans
+            .iter()
+            .filter(|s| s.contains(&id.to_string()))
+            .collect();
+        assert!(recorded.is_empty(), "{recorded:?}");
     }
 }

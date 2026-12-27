@@ -7918,8 +7918,8 @@ the commit that closes it. No block is open.
   declaration around each change of a node's scope. Registered in `tenancy_backfill`'s
   deferred-definer and EXECUTE registers. Pinned by `epigraph-db/tests/author_widening_476.rs` and,
   as the application role, `epigraph-mcp/tests/author_widening_app_role.rs`. Undo:
-  `docs/runbooks/476-undo.sql` (binary first; refuses while 479 is in place, whose undo runs
-  before it, and while a merge is not reverted or a pair is kept distinct; before the undos of
+  `docs/runbooks/476-undo.sql` (binary first; refuses while 479 or 503 is in place, whose undos
+  run before it, and while a merge is not reverted or a pair is kept distinct; before the undos of
   475, 472, 470, 456, 455, 406, 405 and 368). **Deploy order:** migrate before
   the binary, whose `get_agent` calls `epigraph_agent_merged_into`. **Validated on a throwaway
   database when written.**
@@ -8053,9 +8053,13 @@ the commit that closes it. No block is open.
   security with one bypass-only policy, `tasks_bypass_only`. The application role loses INSERT,
   UPDATE and DELETE (118 section 6's rule for a table without a writer) and keeps SELECT, reading
   zero rows, because `validate_edge_reference` runs as the caller. So an application session can no
-  longer insert or update an edge with a `task` end (23503); existing edges and their readers are
-  unchanged. No row, column or `tenancy_exempt` entry changes. Refuses (55000) over another policy or
-  a tenancy column on the table. A writer needs a new migration that gives the table an owner.
+  longer insert or update an edge with a `task` end (23503). Existing edges stay and keep their
+  readers, but their owner can no longer retract or patch them: count them before the deploy. No
+  row, column or `tenancy_exempt` entry changes. Refuses (55000) over another policy or a tenancy
+  column on the table. A writer needs a new migration that gives the table an owner. **Two
+  corrections to the file's header:** `workflow_id` is a foreign key, to `workflow_executions`; and
+  there is a third reader, `epigraph-api/src/routes/edges.rs::entity_exists`, which asks on the
+  caller's own session whether the task an edge names exists.
   Registered in `state.rs` (`FORCE_PROTECTED_SET`), `docs/runbooks/079-undo.sql` and the
   row-security ratchets. Pinned by `epigraph-db/tests/tasks_maintenance_only_485.rs`. Undo:
   `docs/runbooks/485-undo.sql` (roll the binary back FIRST; it shares no object with another undo).
@@ -8118,11 +8122,15 @@ the commit that closes it. No block is open.
   anything else). **A later migration that re-states one of the 14 writes `SET search_path =
   pg_catalog, pg_temp`.** Pinned by `epigraph-db/tests/definer_search_path_ratchet.rs`
   (`the_491_bodies_do_not_depend_on_public`, `migration_491_changes_only_its_paths_and_four_bodies`,
-  `migration_491_refuses_another_body_or_path`,
+  `migration_491_refuses_another_body_or_path`, `the_491_precheck_lists_five_functions_before_459`,
   `the_491_undo_restores_the_bodies_and_paths_below_it`,
   `the_role_attach_counts_with_the_built_in_from_491`). **Measure first:**
   `docs/runbooks/491-precheck.sql` (read-only) returns one row per function 491 would refuse, and
-  one per trigger function that pins no path; expect none. Undo: `docs/runbooks/491-undo.sql` (md5-guarded, idempotent), BEFORE 459-undo, 420-undo,
+  one per trigger function that pins no path. With 459 applied, expect none. Before 459 (a database
+  at 440 to 458), expect exactly the five 459 re-states: `epigraph_agent_prompt_history`,
+  `epigraph_record_legacy_succession`, `epigraph_register_agent_identity`,
+  `epigraph_role_agents_follow_lineage` and `epigraph_role_derived_memberships`. Any other name is
+  drift and stops the deploy. Undo: `docs/runbooks/491-undo.sql` (md5-guarded, idempotent), BEFORE 459-undo, 420-undo,
   271-undo, 267-undo and the older undos its header lists. **Deploy order:** after 459; no binary
   depends on it. **Validated on throwaway databases only.**
 
@@ -8137,9 +8145,10 @@ the commit that closes it. No block is open.
   Refused 55000, nothing changed, when a record's rows cannot be re-derived (a migrating role
   that does not read it): apply as a superuser or a maintenance login.
   Pinned by `epigraph-db/tests/external_identifiers_doi_case_493.rs`. Undo:
-  `docs/runbooks/493-undo.sql` (md5-guarded, idempotent; re-derives the rows as written), before
-  `429-undo.sql`. **Deploy order:** migrate, then the binaries at once: a binary without it looks
-  a DOI up as typed. Run the listing query first. **Validated on throwaway databases only.**
+  `docs/runbooks/493-undo.sql` (md5-guarded, idempotent; re-derives the rows as written; refused
+  55000, nothing changed, under a role that row security filters: run it as a superuser or a
+  maintenance login), before `429-undo.sql`. **Deploy order:** migrate, then the binaries at once:
+  a binary without it looks a DOI up as typed. Run the listing query first. **Validated on throwaway databases only.**
 - **494**: `run_columns` (backlog 4e639884, the columns that need no plan pin). An `experiments` row
   can describe a run: `kind`, `parent_run_id`, `conditions`, `operator_agent_ids`,
   `controller_agent_id`, `outcome`, `outcome_details`, an `idempotency_key` unique per owner group,
@@ -8214,8 +8223,109 @@ the commit that closes it. No block is open.
   and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/499-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
+- **500**: `relation_registry_agent_links` (backlog 0bd0d926, partial). The SQL mirror of the Rust
+  relation registry (416) gains `OPERATED_BY` and `MANUFACTURED_BY` (agent -> agent, belief-neutral,
+  no PROV-O term, structural verbs, enforced on write), and `associated_with` and `tests_hypothesis`
+  become enforced with the types 416 gave them. No `edges` row is changed. It refuses (55000, nothing
+  changed) while an edge of one of the four, retired or not, has other ends, naming the relation, the
+  types and the count (its header has the query that lists them), and refuses (42501) a role that
+  does not read every row of `edges`; the role must also own `relation_registry`, or be a superuser.
+  Pinned by `epigraph-db/tests/relation_registry_500.rs`,
+  `relation_registry_416.rs` and `relation_types_on_write.rs`. **Deploy order:** none against the
+  binaries, which read the Rust registry. Undo: `docs/runbooks/500-undo.sql`, in any order.
+  **Validated on a throwaway database when written.**
 
+- **503**: `author_merge_reason_codes` (backlog 34864fb5, in part). Three rules of 476's author
+  merge. REASONS: `epigraph_merge_authors` and `epigraph_revert_agent_merge` take one of the codes
+  of NEW `epigraph_author_merge_reasons('merge' | 'undo')` (maintenance only, SECURITY INVOKER)
+  and refuse anything else with `AGM02` (22023), which lists the codes and does not repeat what
+  was given. The merge of a publicize or a share is recorded as `same_orcid`; the act's own reason
+  is not touched. A person's `same_orcid` is refused (`AGM02`) unless both records carry the same
+  recorded ORCID. RELATIONS: `epigraph_author_move_edges` closes a moved edge the survivor already
+  held only when it is an authorship of a claim or a document (a name of
+  `epigraph_author_credit_names` but `amplified_by` and `interpreted_by`, which say that the agent
+  repeated or interpreted the work); any other relation is kept beside the one it resembles. UNDO:
+  `epigraph_revert_agent_merge` no longer leaves the survivor without a credit that a later standing
+  merge into it gave as well: for each edge in force it takes away, it reopens one that such a merge
+  closed as its repeat, unless one in force still says the same, and lists it in the report
+  (`reopened_for_survivor`). 371's identity link follows the same rule (`links_for_survivor`), and
+  after a chain of merges it goes back one step with each undo (`merge_links_renewed`). Re-states those three and
+  `epigraph_merge_author_node`, md5-guarded (55000 over any body but 476's); signatures, owners
+  and grants are unchanged. No row is changed: a merge recorded before it keeps its text and can
+  be undone, which restores what it closed. The codes are no CHECK on the tables, since a CHECK
+  would refuse that later update. No migration from 477 to 500 re-states one of the four.
+  `epigraph-operator merge-authors` lists the same codes. Pinned by section 9 of
+  `epigraph-db/tests/author_widening_476.rs` and by
+  `epigraph-cli/tests/operator_merge_authors.rs`. Undo: `docs/runbooks/503-undo.sql`, before
+  476's, which refuses (55000) while 503 is in place. **Deploy order:** after 476, none against
+  the binaries. **Validated on throwaway databases only.**
 
+- **504**: `groups_reseal_overdue_count`. NEW definer `epigraph_groups_reseal_overdue()`: how many
+  groups of the instance have a `reseal_required_at` more than seven days old, the number the
+  `epigraph_groups_reseal_required` gauge shows. It counts every group and returns that one number:
+  no id, no per-group answer, and no argument (the seven days are in the body and do not depend on
+  session settings). It returns NULL, not a count, when its owner is not a member of
+  `epigraph_maintenance`; the gauge shows that, and a failed read, as `-1`. The NULL does not cover a
+  later change to the policies on `groups`. EXECUTE for `epigraph_app` only. No row is changed. Pinned by
+  `epigraph-db/tests/groups_reseal_overdue_504.rs` and `epigraph-api/tests/tenancy_gauge.rs`.
+  **Deploy order:** none; a new API below 504 serves and shows `-1`, an older API never calls it.
+  Undo: `docs/runbooks/504-undo.sql` (idempotent), in any order. **Validated on a throwaway database
+  when written.**
+- **505**: `plan_claim_link_relationships` (follow-up to 482, backlog 63018764). Re-states 482's
+  `epigraph_add_plan_claim_link` alone, md5-guarded (55000), with three changes. A public link
+  already stored between two of the plan's claims is the answer whatever its relationship, so a new
+  generation may repeat every link its reused steps have. `alternative_of` and `shifted_to` join the
+  relationships it writes out of another group's step; a stored `alternative_of` is found in either
+  direction (042 and 091 hold one per pair), and the reverse of a stored `shifted_to` stays refused by
+  358's pair index. `WFO08` names the relationship and the accepted ones. Who may call it, which
+  claims it takes, who owns the link and the audit row are 482's, and the link tools stay refused
+  (`LNK01`). No table lock, no row change. Pinned by
+  `epigraph-db/tests/plan_claim_link_relationships_505.rs` and `workflow_plan_claim_link_482.rs`.
+  **No order against the binaries.** Undo: `docs/runbooks/505-undo.sql`, BEFORE `482-undo.sql`.
+  **Validated on throwaway databases only.**
+
+- **506**: `workflow_executions_no_app_delete` (backlog f4d3d65f, a follow-up of 485). The
+  application role loses DELETE on `workflow_executions`, because no code deletes an execution; it
+  keeps SELECT, INSERT and UPDATE. The maintenance role never had DELETE there, so a later job that
+  removes old executions needs its own grant. No row, policy or function changes. Pinned by
+  `epigraph-db/tests/tasks_maintenance_only_485.rs` and `app_role_table_lockdown.rs`. Undo:
+  `docs/runbooks/506-undo.sql`, in any order. **Deploy order:** none. **Validated on a throwaway
+  database when written.**
+
+- **507**: `restatement_log_quiet_failure` (backlog 8c1cd095, a follow-up of 486). Re-states 486's
+  `epigraph_edges_record_public_restatement()`: a record that fails is reported with a WARNING, so
+  the statement's text stays out of the server log at the default `log_min_error_statement`, and
+  `client_min_messages = error` on the function keeps it from the client. Which links are recorded,
+  the triggers, the table, the owner and the grants do not change; each recorded row still takes one
+  subtransaction, and the header says why. Refuses (55000) over a body that is neither 486's nor its
+  own; where 486 was undone it changes nothing. Pinned by
+  `epigraph-db/tests/public_restatement_log_486.rs`. Undo: `docs/runbooks/507-undo.sql`, before or
+  after 486's. **Deploy order:** after 486, in the same run or later; none against the binaries.
+  **Validated on throwaway databases only.**
+
+- **508**: `membership_cleanup_conflict_undoes_removal` (backlog 8d720490, part 3). Re-states 488's
+  `epigraph_community_member_clear_folds()` with one arm more: a deadlock, a serialization failure
+  or an unavailable lock (40P01, 40001, 55P03) in the cleanup is raised again, so the whole removal
+  is undone and can be repeated, as a cancelled statement (57014) already is. Any other error stays
+  a WARNING and the membership ends. What the cleanup deletes, the trigger, the owner and the ACL
+  are 488's. Refuses (55000, nothing changed) unless the live body is 488's. No row is changed.
+  Pinned by `epigraph-db/tests/membership_cleanup_conflict_508.rs` and
+  `epigraph-api/tests/community_membership_scope_test.rs`. **Deploy order:** none against the
+  binaries. Undo: `docs/runbooks/508-undo.sql`, before `488-undo.sql`. **Validated on throwaway
+  databases only.**
+
+- **514**: `widening_repair_record_maintenance_only` (backlog wave M1222-245). The maintenance
+  replay of a publicize, a share or a privatization plan's revert keeps the ids of the claims
+  downstream in two unattributed `security_events` rows: `cascade.widening_continued`, and
+  `cascade.belief_rederived_ids` of cause `widening`. Adds one RESTRICTIVE policy and re-states
+  none: `security_events_widening_repair_read` (SELECT of these rows needs `epigraph_bypass()`, the
+  maintenance session, whose replay is their one reader; no definer arm, as in 445). Rows of every
+  other cause, and the counts of a widening repair, read as before. Pinned by
+  `epigraph-api/tests/privatization_revert_beliefs.rs` (the readers of what a revert and a publicize
+  leave, and the undo) and `epigraph-db/tests/elevated_arms.rs` (an elevated custodian). Undo:
+  `docs/runbooks/514-undo.sql`. **Deploy order:** before, or with, the binary. Policy DDL under
+  `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a
+  throwaway database when written.**
 
 ## `-- no-transaction` migrations
 

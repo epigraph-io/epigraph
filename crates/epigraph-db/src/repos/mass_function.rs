@@ -525,6 +525,20 @@ pub fn ingest_template_predicate(mf: &str, f: &str) -> String {
     )
 }
 
+/// Which frame the one owner query (`MassFunctionRepository::resolve_cache_owner_frames`)
+/// picks. The exclusions (no cached combination, ingest template or frozen
+/// compound) are the same under every rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerRule {
+    /// What the next ordinary recompute elects.
+    Elect,
+    /// The recorded owner (`claims.belief_frame_id`) ahead of every other key.
+    KeepRecorded,
+    /// As `KeepRecorded`, over only the rows whose every derivation source
+    /// the viewer can read.
+    ViewerLens,
+}
+
 /// The placeholder [`MassFunctionRepository::cache_owner_frame_for_claim`]
 /// carries where [`with_frozen_compound_excluded`] installs the compound test.
 const NOT_FROZEN_COMPOUND_MARKER: &str = "/* {NOT_FROZEN_COMPOUND} */";
@@ -2413,7 +2427,7 @@ impl MassFunctionRepository {
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
     ) -> Result<Option<Uuid>, DbError> {
-        Self::resolve_cache_owner_frame(executor, viewer, claim_id, false).await
+        Self::resolve_cache_owner_frame(executor, viewer, claim_id, OwnerRule::Elect).await
     }
 
     /// The cache-owner frame for a claim whose audience an act has just
@@ -2441,7 +2455,24 @@ impl MassFunctionRepository {
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
     ) -> Result<Option<Uuid>, DbError> {
-        Self::resolve_cache_owner_frame(executor, viewer, claim_id, true).await
+        Self::resolve_cache_owner_frame(executor, viewer, claim_id, OwnerRule::KeepRecorded).await
+    }
+
+    /// The frame `viewer`'s lens of a claim folds on: the rule of
+    /// [`Self::cache_owner_frame_keeping_recorded`], over only the rows whose
+    /// every derivation source `viewer` can read
+    /// ([`super::derivation_scope::DerivationScopeRepository::viewer_derived`]).
+    /// `None` when there is no such row, whatever else the claim holds.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn viewer_lens_frame<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+    ) -> Result<Option<Uuid>, DbError> {
+        Self::resolve_cache_owner_frame(executor, viewer, claim_id, OwnerRule::ViewerLens).await
     }
 
     /// Lock `claim_id`'s row for a refold of its cached belief, until the
@@ -2519,17 +2550,37 @@ impl MassFunctionRepository {
         Ok(q.fetch_optional(executor).await?.flatten())
     }
 
-    /// The one owner query behind [`Self::cache_owner_frame_for_claim`] and
-    /// [`Self::cache_owner_frame_keeping_recorded`]. `keep_recorded` puts the
-    /// recorded owner (`claims.belief_frame_id`) ahead of every other key;
-    /// the candidate rows and exclusions are the same either way.
+    /// The one owner query behind [`Self::cache_owner_frame_for_claim`],
+    /// [`Self::cache_owner_frame_keeping_recorded`] and
+    /// [`Self::viewer_lens_frame`]; [`OwnerRule`] says what each changes.
     async fn resolve_cache_owner_frame<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
-        keep_recorded: bool,
+        rule: OwnerRule,
     ) -> Result<Option<Uuid>, DbError> {
-        let recorded_first = if keep_recorded {
+        let mut owner =
+            Self::resolve_cache_owner_frames(executor, viewer, &[claim_id], rule).await?;
+        Ok(owner.remove(&claim_id))
+    }
+
+    /// The owner query, run once per id of `claim_ids` in one statement. A
+    /// claim with no owner under `rule` is absent from the map.
+    async fn resolve_cache_owner_frames<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_ids: &[Uuid],
+        rule: OwnerRule,
+    ) -> Result<std::collections::HashMap<Uuid, Uuid>, DbError> {
+        if claim_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let viewer_derived = if rule == OwnerRule::ViewerLens {
+            format!("AND {}", super::derivation_scope::VIEWER_DERIVED_PREDICATE)
+        } else {
+            String::new()
+        };
+        let recorded_first = if rule != OwnerRule::Elect {
             r#"CASE
                        WHEN mf.frame_id = (
                            SELECT rc.belief_frame_id
@@ -2543,10 +2594,10 @@ impl MassFunctionRepository {
         } else {
             ""
         };
-        let sql = viewer.splice(
-            &with_frozen_compound_excluded(&with_ingest_template_excluded(
-                &with_cached_combination_excluded(
-                    r#"
+        // The builders below bind the claim as `$1`; here it is the page's row.
+        let per_claim = with_frozen_compound_excluded(&with_ingest_template_excluded(
+            &with_cached_combination_excluded(
+                r#"
             SELECT mf.frame_id
             FROM mass_functions mf
             JOIN frames f ON f.id = mf.frame_id
@@ -2555,6 +2606,7 @@ impl MassFunctionRepository {
               /* {NOT_INGEST_TEMPLATE} */
               /* {NOT_FROZEN_COMPOUND} */
               /* {VISIBILITY:mf} */ /* {VISIBILITY:f} */
+              {VIEWER_DERIVED}
             ORDER BY {RECORDED_FIRST}CASE
                        WHEN EXISTS (
                            SELECT 1 FROM claims ac
@@ -2577,25 +2629,46 @@ impl MassFunctionRepository {
                      mf.frame_id
             LIMIT 1
             "#,
-                    "mf.",
-                )
-                .replace(
-                    "{CACHE_ADMISSIBLE}",
-                    &super::derivation_scope::cache_admissible_predicate("mf", "ac"),
-                )
-                .replace("{RECORDED_FIRST}", recorded_first),
                 "mf.",
-                "f.",
-            )),
+            )
+            .replace(
+                "{CACHE_ADMISSIBLE}",
+                &super::derivation_scope::cache_admissible_predicate("mf", "ac"),
+            )
+            .replace("{RECORDED_FIRST}", recorded_first)
+            .replace("{VIEWER_DERIVED}", &viewer_derived),
+            "mf.",
+            "f.",
+        ))
+        .replace("$1", "page_claim.id");
+        let sql = viewer.splice(
+            &format!(
+                "SELECT page_claim.id, owner.frame_id \
+                   FROM unnest($1::uuid[]) AS page_claim(id) \
+                  CROSS JOIN LATERAL ({per_claim}) AS owner"
+            ),
             2,
         );
-        let mut vq = sqlx::query_scalar(&sql).bind(claim_id);
+        let mut vq = sqlx::query_as::<_, (Uuid, Uuid)>(&sql).bind(claim_ids);
         if let Some(g) = viewer.group_bind() {
             vq = vq.bind(g);
         }
-        let owner: Option<Uuid> = vq.fetch_optional(executor).await?;
+        Ok(vq.fetch_all(executor).await?.into_iter().collect())
+    }
 
-        Ok(owner)
+    /// [`Self::viewer_lens_frame`] for a page of claims, in one statement: the
+    /// same query, run once per id. A claim it answers `None` for is absent
+    /// from the map.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, claim_ids))]
+    pub async fn viewer_lens_frames<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Uuid>, DbError> {
+        Self::resolve_cache_owner_frames(executor, viewer, claim_ids, OwnerRule::ViewerLens).await
     }
 
     /// Whether `claim_id` holds a RETRACTED row (migration 184) that, were it

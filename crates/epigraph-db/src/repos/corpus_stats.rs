@@ -79,6 +79,16 @@ pub struct CorpusCounts {
     pub unsigned_claims: Option<i64>,
 }
 
+/// Which claims the cross-source sweep takes as seeds, as a condition on
+/// `claims`: current, embedded, and not structural. `$1` is
+/// [`STRUCTURAL_LEVELS`](crate::repos::match_candidate::STRUCTURAL_LEVELS).
+/// The default sweep (`select_due_seeds` in `epigraph-cli`) and
+/// [`CorpusStatsRepository::cross_source_sweep_status_conn`] both build on it,
+/// so a rule belongs here and not in either query.
+pub const CROSS_SOURCE_SEED_RULE: &str = "COALESCE(is_current, true) \
+     AND embedding IS NOT NULL \
+     AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($1::text[]))";
+
 /// How far the cross-source sweep has got through the claims a viewer reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CrossSourceSweepStatus {
@@ -209,11 +219,9 @@ impl CorpusStatsRepository {
 
     /// Viewer-scoped progress of the cross-source sweep.
     ///
-    /// `never_scanned` counts only claims the sweep can take: current,
-    /// embedded, and not structural
-    /// ([`STRUCTURAL_LEVELS`](crate::repos::match_candidate::STRUCTURAL_LEVELS)),
-    /// the rule of `select_due_seeds` in `epigraph-cli`. A claim outside it is
-    /// never stamped, so counting it would keep the number above zero for good.
+    /// `never_scanned` counts only claims the sweep can take
+    /// ([`CROSS_SOURCE_SEED_RULE`]). A claim outside that rule is never
+    /// stamped, so counting it would keep the number above zero for good.
     ///
     /// Separate from [`Self::tenant_counts_conn`], which `GET /api/v1/stats`
     /// also runs, so that only a caller reporting the sweep pays for the scan.
@@ -226,16 +234,15 @@ impl CorpusStatsRepository {
         viewer: &Viewer,
     ) -> Result<CrossSourceSweepStatus, DbError> {
         let sql = viewer.splice(
-            r"
+            &format!(
+                r"
             SELECT MAX(c.last_match_scan_at),
                    COUNT(*) FILTER (
-                     WHERE c.last_match_scan_at IS NULL
-                       AND COALESCE(c.is_current, true)
-                       AND c.embedding IS NOT NULL
-                       AND NOT (COALESCE(btrim(c.properties->>'level'), '') = ANY($1::text[])))
+                     WHERE c.last_match_scan_at IS NULL AND {CROSS_SOURCE_SEED_RULE})
               FROM claims c
-             WHERE true /* {VISIBILITY:c} */
-            ",
+             WHERE true /* {{VISIBILITY:c}} */
+            "
+            ),
             2,
         );
         let mut q = sqlx::query_as::<_, (Option<chrono::DateTime<chrono::Utc>>, i64)>(&sql)

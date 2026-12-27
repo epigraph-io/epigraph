@@ -8,6 +8,7 @@ from psycopg2 import sql
 
 from scripts import project_to_themes as P
 from tests.theme.conftest import make_embedding
+from tests.theme.test_label_excludes_intake import _group
 
 
 def test_theme_properties_records_lineage():
@@ -418,3 +419,38 @@ def test_main_exits_nonzero_on_a_refusal_without_a_traceback(monkeypatch, capsys
     assert exc.value.code == 1
     assert seen == {"rolled_back": True, "closed": True}
     assert "claim_themes: 4 themes" in capsys.readouterr().err
+
+
+def test_a_sealed_member_gets_no_theme_and_is_not_counted(db, script_db, seed_agent):
+    """A sealed claim keeps its claim_clusters row; the projection leaves it
+    unthemed and out of the theme's stored count, and themes its siblings."""
+    run_id, claim_ids = _seed_run(db, seed_agent)
+    sealed = claim_ids[0]
+    with db.cursor() as cur:
+        group = _group(cur, seed_agent)
+        cur.execute("UPDATE claims SET visibility = 'group', owner_group_id = %s WHERE id = %s",
+                    (group, sealed))
+        cur.execute("INSERT INTO group_key_epochs (group_id, epoch, status) "
+                    "VALUES (%s, 0, 'active')", (group,))
+        cur.execute(
+            "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, "
+            "encrypted_content) VALUES (%s, %s, 0, 'fully_private', '\\x00'::bytea)",
+            (sealed, group),
+        )
+    db.commit()
+    try:
+        P.project_run(script_db, run_id)
+        with db.cursor() as cur:
+            cur.execute("SELECT id::text FROM claims WHERE theme_id IS NULL AND id::text = ANY(%s)",
+                        (claim_ids,))
+            assert [r[0] for r in cur.fetchall()] == [sealed]
+            cur.execute("SELECT claim_count FROM claim_themes ORDER BY claim_count")
+            assert [r[0] for r in cur.fetchall()] == [2, 3]
+    finally:
+        db.rollback()
+        with db.cursor() as cur:
+            cur.execute("DELETE FROM claim_clusters WHERE claim_id = %s", (sealed,))
+            cur.execute("DELETE FROM claims WHERE id = %s", (sealed,))
+            cur.execute("SET LOCAL epigraph.allow_group_delete = 'yes'")
+            cur.execute("DELETE FROM groups WHERE id = %s", (group,))
+        db.commit()

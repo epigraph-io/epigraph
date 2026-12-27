@@ -94,7 +94,7 @@ pub fn cache_admissible_predicate(mf: &str, c: &str) -> String {
 /// from (the evidence it cites; for an edge-factor row, the edge and the
 /// edge's source claim) is visible to the viewer. Placeholders are
 /// `Viewer::splice`'s.
-const VIEWER_DERIVED_PREDICATE: &str = "(mf.evidence_id IS NULL \
+pub(crate) const VIEWER_DERIVED_PREDICATE: &str = "(mf.evidence_id IS NULL \
             OR EXISTS (SELECT 1 FROM evidence e \
                         WHERE e.id = mf.evidence_id /* {VISIBILITY:e} */)) \
        AND (mf.combination_method IS DISTINCT FROM 'edge_factor' \
@@ -469,6 +469,49 @@ impl DerivationScopeRepository {
         claim_id: Uuid,
         since: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, DbError> {
+        Self::cache_age_unproven(
+            executor,
+            viewer,
+            claim_id,
+            since,
+            "AND NOT EXISTS (SELECT 1 FROM security_events e \
+                   WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
+                     AND e.success \
+                     AND (e.details->'claim_ids') @> jsonb_build_array(c.id)) \
+             AND NOT EXISTS (SELECT 1 FROM privatization_audit a \
+                   WHERE a.entity_id = c.id AND a.kind = 'claim' \
+                     AND a.action IN ('item.reassign', 'item.revert'))",
+        )
+        .await
+    }
+
+    /// The first part of [`Self::cache_may_be_written_since`] alone: whether
+    /// the cached belief of `claim_id` may have been written since `since`, by
+    /// its fold time and its interval. The claim's moves are not asked about.
+    ///
+    /// `true` for a claim the viewer cannot read.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn cache_age_may_be_since<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_id: Uuid,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, DbError> {
+        Self::cache_age_unproven(executor, viewer, claim_id, since, "").await
+    }
+
+    /// Whether the claim row does not show a cache older than `since`, or
+    /// `unmoved` (a condition on the claim `c`, a literal of this module) does
+    /// not hold.
+    async fn cache_age_unproven<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_id: Uuid,
+        since: chrono::DateTime<chrono::Utc>,
+        unmoved: &'static str,
+    ) -> Result<bool, DbError> {
         // belief-profile: allow-literal (rounding tolerance for a certain interval)
         let sql = viewer.splice(
             &format!(
@@ -478,13 +521,7 @@ impl DerivationScopeRepository {
                        AND c.belief_folded_at < $2 \
                        AND COALESCE(c.belief, 0) < 1 - 1e-9 \
                        AND COALESCE(c.plausibility, 1) > 1e-9 \
-                       AND NOT EXISTS (SELECT 1 FROM security_events e \
-                             WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
-                               AND e.success \
-                               AND (e.details->'claim_ids') @> jsonb_build_array(c.id)) \
-                       AND NOT EXISTS (SELECT 1 FROM privatization_audit a \
-                             WHERE a.entity_id = c.id AND a.kind = 'claim' \
-                               AND a.action IN ('item.reassign', 'item.revert')) \
+                       {unmoved} \
                        /* {{VISIBILITY:c}} */)",
                 // Named in code, as in `cache_to_judge`, so the role-blind
                 // belief-read lint sees the role dispatch.

@@ -10882,7 +10882,17 @@ impl ClaimRepository {
         .await?;
 
         // Lock every source up front so a concurrent merge/supersede cannot
-        // interleave between validation and retirement.
+        // interleave between validation and retirement. In id order, as the
+        // other acts that lock several claims do (`lock_claims_then_edges`, a
+        // publicize, a privatization plan's revert), so two of them queue.
+        // The read below states no order, and has its locks by then.
+        sqlx::query(
+            r#"-- VISIBILITY-EXEMPT: WRITE path. It takes the locks of the read below and returns no column of a claim.
+            SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR UPDATE"#,
+        )
+        .bind(source_ids)
+        .execute(&mut *tx)
+        .await?;
         let locked = sqlx::query!(
             r#"
             -- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
@@ -11246,10 +11256,11 @@ impl ClaimRepository {
         )
         .await?;
         let mut tx = conn.begin().await?;
+        // In id order, as `consolidate_act_conn` locks them.
         let merged: Vec<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
             r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection; this read verifies the act the mutation follows.
             SELECT id, supersedes, COALESCE(is_current, true)
-              FROM claims WHERE id = ANY($1) FOR UPDATE"#,
+              FROM claims WHERE id = ANY($1) ORDER BY id FOR UPDATE"#,
         )
         .bind(source_ids)
         .fetch_all(&mut *tx)

@@ -21,6 +21,10 @@
 //! * 455 refuses (55000) over a foreign body, and `docs/runbooks/455-undo.sql`
 //!   returns the catalog below it, twice.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -630,6 +634,7 @@ fn up_to(max: i64) -> sqlx::migrate::Migrator {
 async fn migrate(pool: &PgPool, max: i64) -> Result<(), sqlx::migrate::MigrateError> {
     let mut conn = pool.acquire().await.expect("acquire");
     let done = up_to(max).run(&mut *conn).await;
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

@@ -67,6 +67,10 @@
 //! Uses the non-macro `sqlx::query` forms so the offline `.sqlx/` cache is not
 //! extended for one test.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -748,6 +752,7 @@ fn below(version: i64) -> Migrator {
 async fn migrate(pool: &PgPool, migrator: &Migrator) -> Result<(), sqlx::Error> {
     let mut conn = pool.acquire().await.expect("acquire");
     let r = migrator.run(&mut *conn).await.map_err(sqlx::Error::from);
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

@@ -32,7 +32,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `assign_unthemed_themes` | standing | Nightly: assigns every unthemed, embedded claim to its nearest theme. |
 | `recompute_theme_centroids` | standing | Nightly, after `scripts/maintain_themes.py` whatever that returned: recomputes each theme's centroid and count over every member claim. |
 | `atlas_nightly` | standing | The nightly Atlas refresh (`deploy/systemd/epigraph-atlas-nightly.timer`). |
-| `cross_source_sweep` | standing | Batch driver for the cross-source matcher over recently touched, unscanned claims; `--recent [--window 1d]` drains only never-scanned, embedded, non-status claims written within the window that pass the matcher's eligibility gate. `--max-model-calls` (default 100) bounds one run; the seeds it does not finish stay due. |
+| `cross_source_sweep` | standing | Batch driver for the cross-source matcher over recently touched, unscanned claims; `--recent [--window 1d]` drains only never-scanned, embedded, non-status claims written within the window that pass the matcher's eligibility gate, then claims with a pair to ask about again after a failed call. `--max-model-calls` (default 100) bounds one run; the seeds it does not finish stay due. |
 | `sweep_semantic_duplicates` | standing | Sweeps one page of the corpus for semantic near-duplicates; collapses exact restatements with `--apply`. |
 | `atomicity_sweep` | standing | Labels current atoms that still assert several things `compound-atom`, and unlabels claims that no longer qualify. |
 | `atom_faithfulness_audit` | standing | Samples atoms whose paragraph edge was written within the window (default one day), checks each against its paragraph with the NLI service, reports the failure rate, and labels the ones no visible paragraph entails `atom-unfaithful` with `--apply`. |
@@ -83,8 +83,8 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `calibrate_matcher` | experiment | SciFact-driven calibration harness for the cross-source matcher thresholds. |
 | `contamination_split` | experiment | Post-sweep contamination split of a cross-source run's pairs. |
 | `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. Needs `OPENAI_API_KEY`. |
-| `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. |
-| `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. |
+| `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. Runs as the agent named by `--agent-id` (or `EPIGRAPH_AGENT_ID`) on `DATABASE_URL`, and reads and writes only what that agent may. |
+| `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. Runs as the agent named by `--agent-id`, like `hypothesis`; `design --llm` and `search-methods` also need the maintenance DSN of `protocol_gen` and `method_search`. |
 | `method_search` | experiment | List the methods of a hypothesis's experiments that lack evidence and print unverified leads recalled by an LLM. Runs no search and stores nothing. |
 | `protocol_gen` | experiment | LLM-generated experimental protocol for a hypothesis, from the claims every reader of the hypothesis may read. Keeps an existing protocol unless `--overwrite` is given. |
 

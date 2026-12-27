@@ -119,3 +119,18 @@ fn a_well_formed_resource_metadata_url_gets_past_the_gates() {
         b.stderr
     );
 }
+
+/// A startup step that fails, as opposed to a gate that refuses, is a panic:
+/// exit status 101 and the step's text, not an `ERROR: ` line and status 1.
+#[test]
+fn a_failed_startup_step_panics_with_its_text() {
+    let b = unreachable_boot(&[("DATABASE_URL", "not-a-url")]);
+    assert_eq!(b.code, Some(101), "stdout {} stderr {}", b.stdout, b.stderr);
+    assert!(
+        b.stderr.contains("panicked at")
+            && b.stderr.contains("Failed to connect to PostgreSQL: ")
+            && !b.stderr.contains("ERROR: "),
+        "{}",
+        b.stderr
+    );
+}

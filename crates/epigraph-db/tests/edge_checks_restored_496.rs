@@ -5,6 +5,10 @@
 //! Three starting states: both present (a database built from 001), absent,
 //! and absent with rows that break them.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -34,6 +38,7 @@ fn up_to(max: i64) -> sqlx::migrate::Migrator {
 async fn migrate_to(pool: &PgPool, max: i64) -> Result<(), sqlx::migrate::MigrateError> {
     let mut conn = pool.acquire().await.expect("acquire");
     let ran = up_to(max).run(&mut *conn).await;
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

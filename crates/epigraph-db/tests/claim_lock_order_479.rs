@@ -25,6 +25,10 @@
 //!   claim's tenancy;
 //! * publicize is the function it was; the precondition and the undo.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -1543,6 +1547,7 @@ async fn migrate(pool: &PgPool, max: i64) -> Result<(), sqlx::migrate::MigrateEr
     };
     let mut conn = pool.acquire().await.expect("acquire");
     let done = some.run(&mut *conn).await;
+    release_migration_lock(&mut conn).await;
     conn.execute("RESET ALL").await.expect("RESET ALL");
     done
 }

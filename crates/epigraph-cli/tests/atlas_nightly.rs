@@ -1330,6 +1330,124 @@ async fn a_night_that_finds_a_newer_run_at_publish_writes_nothing(pool: PgPool) 
     );
 }
 
+/// A claim sealed while the nightly runs (after it read the map, before it
+/// published): the run it then publishes, and every stored run, hold neither
+/// the claim's text nor a name drawn from it, and are not served. The next
+/// night builds from that run, leaves the claim out, names the map again and
+/// is served.
+///
+/// Verified to fail: without the check at the publish the new run holds both.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_sealed_during_the_night_leaves_nothing_in_the_published_run(pool: PgPool) {
+    use sqlx::Connection;
+    const SECRET: &str = "TOKSECRET";
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    let sealed = c.t2c[0];
+    sqlx::query("UPDATE claims SET content = 'Measured ' || $2 || ' in the cell' WHERE id = $1")
+        .bind(sealed)
+        .bind(SECRET)
+        .execute(&pool)
+        .await
+        .unwrap();
+    build_all(&pool, &viewer, &c).await;
+    let a_map = AtlasMap::Team(c.a_team);
+    // Names a group that drew the claim after it, the others by their prompt.
+    let backend = RecordingBackend::new(|prompt: &str| {
+        let what = if prompt.contains(SECRET) {
+            SECRET.to_string()
+        } else {
+            prompt.len().to_string()
+        };
+        Ok(format!("{{\"name\": \"Topic {what}\"}}"))
+    });
+    night(&pool, &viewer, &backend, &opts()).await;
+    let t2_root = root_id(a_map, M, c.t2);
+    let before = latest(&pool, a_map).await;
+    let LevelDocument::Leaf(drawn) =
+        parse(&levels(&pool, before).await[&("meaning".to_string(), t2_root)].1)
+    else {
+        panic!("t2 is one leaf")
+    };
+    assert_eq!(
+        drawn.name.as_deref(),
+        Some("Topic TOKSECRET"),
+        "calibration"
+    );
+    // Whether the map's readers are served its latest run now.
+    let served = || async {
+        let mut conn = pool.acquire().await.unwrap();
+        AtlasMapRepository::level_for_viewer(&mut conn, &viewer, a_map, M, t2_root)
+            .await
+            .unwrap()
+            .expect("the root's level")
+            .nothing_left
+    };
+
+    claims(&pool, None, c.fa, Some(c.a_team), 1, 0).await;
+    let mut holder = pool.acquire().await.unwrap();
+    let mut tx = holder.begin().await.unwrap();
+    AtlasMapRepository::lock_map_for_publish(&mut tx, a_map)
+        .await
+        .unwrap();
+    let seal = async {
+        let mut waited = false;
+        for _ in 0..600 {
+            waited = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                   WHERE locktype = 'advisory' AND NOT granted)",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waited {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        fixture::seal_bare_claim(&mut tx, c.a_team, sealed).await;
+        tx.commit().await.unwrap();
+        waited
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let o = opts();
+    let (ran, waited) = tokio::join!(run_night(&mut conn, &viewer, &backend, &o), seal);
+    assert!(waited, "the nightly never waited for the publish lock");
+    let (summary, ok) = ran.expect("the night runs");
+    assert!(ok, "{summary:#}");
+    assert_eq!(map_report(&summary, a_map)["status"], "written");
+    let during = latest(&pool, a_map).await;
+    assert_ne!(during, before);
+    for run in [before, during] {
+        let stored = levels(&pool, run).await;
+        for (key, (_, payload)) in &stored {
+            parse(payload);
+            assert!(!payload.to_string().contains(SECRET), "{run} {key:?}");
+        }
+        let LevelDocument::Leaf(leaf) = parse(&stored[&("meaning".to_string(), t2_root)].1) else {
+            panic!("t2 is one leaf")
+        };
+        assert_eq!((leaf.name, leaf.needs_naming), (None, true));
+        let label = leaf.nodes.iter().find_map(|n| match n {
+            Node::Claim(n) if n.id == sealed => Some(n.label.clone()),
+            _ => None,
+        });
+        assert_eq!(label.as_deref(), Some("(no text)"), "{run}");
+        assert!(run_params(&pool, run).await.get("naming").is_none());
+    }
+    assert!(!served().await);
+
+    let summary = night(&pool, &viewer, &backend, &opts()).await;
+    assert_eq!(map_report(&summary, a_map)["status"], "written");
+    let after = levels(&pool, latest(&pool, a_map).await).await;
+    for (_, payload) in after.values() {
+        let text = payload.to_string();
+        assert!(!text.contains(SECRET) && !text.contains(&sealed.to_string()));
+        assert!(name_of(&parse(payload)).is_some(), "named again");
+    }
+    assert!(served().await);
+}
+
 /// Claims with no embedding are in no leaf; the map's summary counts them
 /// in EVERY theme (review finding: a theme with no embedded member, which
 /// has no tree, was not counted). Team A: one unembedded claim in `t1` and

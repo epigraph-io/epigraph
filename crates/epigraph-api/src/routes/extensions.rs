@@ -137,16 +137,23 @@ fn validate_name(name: &str) -> Result<(), ExtensionNameError> {
     }
 }
 
+/// The first name two of `extensions` share, if any. `boot::boot` refuses on it
+/// before it starts anything; [`mount_all`] panics on it.
+pub(crate) fn duplicate_name(extensions: &[RouterExtension]) -> Option<&str> {
+    let mut seen = std::collections::BTreeSet::new();
+    extensions
+        .iter()
+        .map(RouterExtension::name)
+        .find(|name| !seen.insert(*name))
+}
+
 /// Panic if two extensions share a name. A second registration under one
 /// prefix is a startup bug in the embedder, and refusing it loudly is the
 /// contract axum applies to an overlapping route.
 fn assert_unique_names(extensions: &[RouterExtension]) {
-    let mut seen = std::collections::BTreeSet::new();
-    for ext in extensions {
-        assert!(
-            seen.insert(ext.name.as_str()),
-            "router extension {:?} is registered twice; each name mounts exactly one prefix",
-            ext.name
+    if let Some(name) = duplicate_name(extensions) {
+        panic!(
+            "router extension {name:?} is registered twice; each name mounts exactly one prefix"
         );
     }
 }

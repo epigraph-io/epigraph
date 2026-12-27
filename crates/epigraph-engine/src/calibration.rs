@@ -225,9 +225,13 @@ impl CalibrationConfig {
     /// # Errors
     /// Returns [`CalibrationError`] if the file cannot be read or parsed.
     pub fn load(path: &Path) -> Result<Self, CalibrationError> {
+        Ok(Self::load_with_text(path)?.0)
+    }
+
+    fn load_with_text(path: &Path) -> Result<(Self, String), CalibrationError> {
         let contents = std::fs::read_to_string(path)?;
         let config: Self = toml::from_str(&contents)?;
-        Ok(config)
+        Ok((config, contents))
     }
 
     /// The process-wide calibration ([`Self::cached`]), cloned.
@@ -265,8 +269,15 @@ impl CalibrationConfig {
         &Self::cached_with_source().1
     }
 
-    fn cached_with_source() -> &'static (CalibrationConfig, CalibrationSource) {
-        static CACHED: std::sync::LazyLock<(CalibrationConfig, CalibrationSource)> =
+    /// The TOML text [`Self::cached`] was parsed from, byte for byte: what a
+    /// digest of the calibration in force is taken over.
+    #[must_use]
+    pub fn cached_text() -> &'static str {
+        &Self::cached_with_source().2
+    }
+
+    fn cached_with_source() -> &'static (CalibrationConfig, CalibrationSource, String) {
+        static CACHED: std::sync::LazyLock<(CalibrationConfig, CalibrationSource, String)> =
             std::sync::LazyLock::new(|| {
                 CalibrationConfig::resolve(std::env::var_os("CALIBRATION_PATH").map(PathBuf::from))
             });
@@ -274,18 +285,19 @@ impl CalibrationConfig {
     }
 
     /// Resolve the served calibration from an optional explicit path (the
-    /// value of `CALIBRATION_PATH`).
-    fn resolve(explicit: Option<PathBuf>) -> (Self, CalibrationSource) {
+    /// value of `CALIBRATION_PATH`), with the text it was parsed from.
+    fn resolve(explicit: Option<PathBuf>) -> (Self, CalibrationSource, String) {
         let Some(path) = explicit else {
             return (
                 Self::embedded(),
                 CalibrationSource::Embedded {
                     failed_override: None,
                 },
+                EMBEDDED_CALIBRATION.to_string(),
             );
         };
-        match Self::load(&path) {
-            Ok(cfg) => (cfg, CalibrationSource::Path(path)),
+        match Self::load_with_text(&path) {
+            Ok((cfg, text)) => (cfg, CalibrationSource::Path(path), text),
             Err(e) => {
                 tracing::error!(
                     path = %path.display(),
@@ -297,6 +309,7 @@ impl CalibrationConfig {
                     CalibrationSource::Embedded {
                         failed_override: Some((path, e.to_string())),
                     },
+                    EMBEDDED_CALIBRATION.to_string(),
                 )
             }
         }
@@ -1001,12 +1014,17 @@ mod tests {
     /// binary's process-wide cache.
     #[test]
     fn resolve_prefers_an_explicit_path_and_falls_back_to_embedded() {
-        let (cfg, src) = CalibrationConfig::resolve(Some(calibration_path()));
+        let (cfg, src, text) = CalibrationConfig::resolve(Some(calibration_path()));
         assert_eq!(src, CalibrationSource::Path(calibration_path()));
+        assert_eq!(
+            text.as_bytes(),
+            std::fs::read(calibration_path()).expect("the workspace file")
+        );
         assert!(CalibrationConfig::problems(&cfg, &src).is_empty());
 
         let missing = PathBuf::from("/nonexistent/7cb71243/calibration.toml");
-        let (cfg, src) = CalibrationConfig::resolve(Some(missing.clone()));
+        let (cfg, src, text) = CalibrationConfig::resolve(Some(missing.clone()));
+        assert_eq!(text, EMBEDDED_CALIBRATION, "the text that is served");
         assert_eq!(cfg.evidence_type_weights.get("empirical"), Some(&1.0));
         match &src {
             CalibrationSource::Embedded {
@@ -1018,7 +1036,7 @@ mod tests {
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("/nonexistent/7cb71243/calibration.toml"));
 
-        let (cfg, src) = CalibrationConfig::resolve(None);
+        let (cfg, src, _) = CalibrationConfig::resolve(None);
         assert_eq!(
             src,
             CalibrationSource::Embedded {
@@ -1066,7 +1084,7 @@ mod tests {
             "{warnings:?}"
         );
 
-        let (current, src) = CalibrationConfig::resolve(Some(calibration_path()));
+        let (current, src, _) = CalibrationConfig::resolve(Some(calibration_path()));
         assert!(CalibrationConfig::override_gaps(&current, &src).is_empty());
         let embedded = CalibrationSource::Embedded {
             failed_override: None,

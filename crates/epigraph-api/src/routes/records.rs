@@ -23,7 +23,10 @@
 //! claim and its hash in place, so a pin keeps resolving afterwards; the
 //! answer then names the successor in
 //! `Link: <…>; rel="successor-version"`, for a caller who may read it. The
-//! other kinds have no content hash that stays put, so a pin on one is 400.
+//! successor comes from the claim's typed retirement record; a superseded
+//! claim without one is answered with no `Link`. Sealing a claim replaces its
+//! hash: a pin taken before is 404 while it is sealed. The other kinds have
+//! no content hash that stays put, so a pin on one is 400.
 //!
 //! # What an answer discloses
 //!
@@ -57,17 +60,25 @@ pub const EXPLORER_BASE_URL_ENV: &str = "EPIGRAPH_EXPLORER_BASE_URL";
 /// Parse a configured [`EXPLORER_BASE_URL_ENV`].
 ///
 /// # Errors
-/// As [`RecordIriBase::parse`]; and when the value is not ASCII, which a
-/// `Location` header cannot carry.
+/// As [`RecordIriBase::parse`]; when the value is not ASCII, which a
+/// `Location` header cannot carry; and when its host or port is not one a
+/// browser can open.
 pub fn parse_explorer_base(raw: &str) -> Result<RecordIriBase, String> {
     let base = RecordIriBase::parse(raw)?;
-    if base.as_str().is_ascii() {
-        Ok(base)
-    } else {
-        Err(format!(
+    if !base.as_str().is_ascii() {
+        return Err(format!(
             "it must be ASCII to go in a Location header, got {raw:?}"
-        ))
+        ));
     }
+    let url = url::Url::parse(base.as_str())
+        .map_err(|e| format!("it is not a URL a browser can open ({e}), got {raw:?}"))?;
+    // What the URL parser lets through: `https://x:`, port 0, `https://a..b`.
+    let authority = base.as_str().split('/').nth(2).unwrap_or_default();
+    let host = url.host_str().unwrap_or_default();
+    if authority.ends_with(':') || url.port() == Some(0) || host.split('.').any(str::is_empty) {
+        return Err(format!("its host or port is incomplete, got {raw:?}"));
+    }
+    Ok(base)
 }
 
 /// How one kind of record is reached.
