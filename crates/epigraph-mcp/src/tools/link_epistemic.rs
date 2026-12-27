@@ -148,7 +148,8 @@ fn is_epistemic_relationship(s: &str) -> bool {
 /// preference, which `recall` applies by moving the source end below its
 /// successor. It is directional and keeps the directional writer: migration
 /// 358's `edges_shifted_to_pair_uniq` refuses the reversal as well as a
-/// duplicate (the designed `epigraph_db::SHIFTED_TO_PAIR_REFUSAL`, which
+/// duplicate (the designed `epigraph_db::SHIFTED_TO_PAIR_REFUSAL`, or
+/// `PAIR_LINK_REFUSAL` where the caller cannot read the link in the way, which
 /// `internal_error` passes through as written).
 pub const STRUCTURAL_RELATIONSHIPS: &[&str] = &[
     "cites",

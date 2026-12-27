@@ -277,8 +277,9 @@ async fn the_358_undo_drops_the_pair_index(pool: PgPool) {
 /// `shifted_to` verbatim, so after 358 an ingest that reverses (or, through a
 /// writer that dedups by direction only, duplicates) an in-force succession
 /// trips the index. Its writer must answer with the designed refusal, on the
-/// unsigned and on the signed (attested-at-INSERT) path alike, and an
-/// ordinary unique violation elsewhere keeps `DuplicateKey`.
+/// unsigned and on the signed (attested-at-INSERT) path alike. So must a
+/// second `alternative_of` (042's pair index), and an ordinary unique violation
+/// elsewhere keeps `DuplicateKey`.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_ingest_writer_answers_a_pair_collision_with_the_designed_refusal(pool: PgPool) {
     let signer = AgentSigner::from_bytes(&[0x58; 32]).expect("signer");
@@ -312,13 +313,12 @@ async fn the_ingest_writer_answers_a_pair_collision_with_the_designed_refusal(po
     });
     assert_designed_refusal(ingest_writer(&pool, key, b, a).await, "a signed reversal");
 
-    // Only THIS index is re-classified: a unique violation of another index
-    // (042's alternative_of pair key) is still `DuplicateKey`.
+    // 042's `alternative_of` pair key is the same class of refusal.
     let mut conn = pool.acquire().await.expect("acquire");
-    for (s, t) in [(a, b), (b, a)] {
+    for (s, t, key) in [(a, b, None), (b, a, None), (b, a, key)] {
         let res = EdgeRepository::create_signed_conn(
             &mut conn,
-            None,
+            key,
             s,
             "claim",
             t,
@@ -331,13 +331,27 @@ async fn the_ingest_writer_answers_a_pair_collision_with_the_designed_refusal(po
         .await;
         if s == b {
             assert!(
-                matches!(res, Err(DbError::DuplicateKey { .. })),
-                "another pair index keeps its classification: {res:?}"
+                matches!(&res, Err(DbError::Refused { kind: RefusalKind::State, message })
+                    if message == epigraph_db::ALTERNATIVE_OF_PAIR_REFUSAL),
+                "a second alternative_of the session can read: {res:?}"
             );
         } else {
             res.expect("the first alternative_of");
         }
     }
+
+    // Only the two pair indexes are re-classified: the primary key is not one.
+    let duplicate = sqlx::query(
+        "INSERT INTO edges (id, source_id, source_type, target_id, target_type, relationship) \
+         SELECT id, source_id, 'claim', target_id, 'claim', 'supports' FROM edges LIMIT 1",
+    )
+    .execute(&pool)
+    .await
+    .map_err(DbError::from);
+    assert!(
+        matches!(duplicate, Err(DbError::DuplicateKey { .. })),
+        "{duplicate:?}"
+    );
 }
 
 /// Review finding: the merge paths' pair guard sees claim/claim edges only,

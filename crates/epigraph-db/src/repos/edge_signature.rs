@@ -477,8 +477,9 @@ pub(crate) async fn insert_plan_members_by_definer_conn(
 ///
 /// # Errors
 /// `DbError::QueryFailed` carrying the definer's refusal (`WFO01` / `WFO07` /
-/// `WFO09` / `LNK01` / `AGS01`, 42501; `WFO08`, 22023); `DbError::InvalidData`
-/// if a stored row twice failed to recompute to the signed digest.
+/// `WFO09` / `LNK01` / `AGS01`, 42501; `WFO08`, 22023); `DbError::Refused` for a
+/// pair index's refusal; `DbError::InvalidData` if a stored row twice failed to
+/// recompute to the signed digest.
 pub(crate) async fn insert_plan_claim_link_by_definer_conn(
     conn: &mut sqlx::PgConnection,
     key: Option<EdgeSigningKey<'_>>,
@@ -511,7 +512,21 @@ pub(crate) async fn insert_plan_claim_link_by_definer_conn(
         .bind(admin.map(|x| x.token_jti))
         .bind(any_state)
         .fetch_one(&mut *sp)
-        .await?;
+        .await;
+        let row = match row {
+            Ok(row) => row,
+            Err(e) => {
+                sp.rollback().await?;
+                return crate::repos::edge::EdgeRepository::link_after_pair_refusal(
+                    conn,
+                    e.into(),
+                    link.source_id,
+                    link.target_id,
+                    &link.relationship,
+                )
+                .await;
+            }
+        };
         let created: bool = row.get("out_created");
         let mut stored = EdgeAttestation {
             id: row.get("out_id"),

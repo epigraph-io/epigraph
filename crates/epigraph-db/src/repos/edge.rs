@@ -71,7 +71,7 @@ pub const WEAKENING_RELATIONSHIPS: &[&str] = &["contradicts", "refutes"];
 /// on in-force claim/claim edges, through a partial unique index keyed on
 /// `(LEAST(source_id, target_id), GREATEST(source_id, target_id))`:
 ///
-/// - `alternative_of`: `edges_alternative_of_symmetric_uniq` (migration 042,
+/// - `alternative_of`: [`ALTERNATIVE_OF_PAIR_INDEX`] (migration 042,
 ///   narrowed to in-force rows by 091; it has no endpoint-type conjunct, so
 ///   it also covers a non-claim pair);
 /// - `shifted_to`: [`SHIFTED_TO_PAIR_INDEX`] (migration 358, claim/claim
@@ -106,18 +106,35 @@ pub const PAIR_UNIQUE_RELATIONSHIPS: &[&str] = &["alternative_of", "shifted_to"]
 
 /// Migration 358's anti-symmetric pair index on in-force claim/claim
 /// `shifted_to` edges. A unique violation of THIS index is a designed
-/// refusal, not a fault: `From<sqlx::Error> for DbError` answers it as
-/// [`DbError::Refused`] of kind `State` with [`SHIFTED_TO_PAIR_REFUSAL`],
-/// so every writer (the document ingest, which copies a caller's
-/// relationship verbatim, included) tells the caller why, rather than
-/// returning an opaque duplicate-key or internal error.
+/// refusal, not a fault, as one of [`ALTERNATIVE_OF_PAIR_INDEX`] is:
+/// `From<sqlx::Error> for DbError` answers both as [`DbError::Refused`] of
+/// kind `State` with [`PAIR_LINK_REFUSAL`], and a writer here that can read
+/// the link in the way says which rule it met
+/// ([`SHIFTED_TO_PAIR_REFUSAL`], [`ALTERNATIVE_OF_PAIR_REFUSAL`]).
 ///
 /// [`DbError::Refused`]: crate::DbError::Refused
 pub const SHIFTED_TO_PAIR_INDEX: &str = "edges_shifted_to_pair_uniq";
 
-/// The caller-facing text of a [`SHIFTED_TO_PAIR_INDEX`] refusal. It names
-/// no edge or claim id and does not say which direction holds: the colliding
-/// row may be one the caller cannot read.
+/// Migration 042's symmetric pair index on in-force `alternative_of` edges
+/// (narrowed by 091). It has no endpoint-type conjunct.
+pub const ALTERNATIVE_OF_PAIR_INDEX: &str = "edges_alternative_of_symmetric_uniq";
+
+/// The caller-facing text of a pair index refusal where the writer did not
+/// find the link in the way among the rows its session reads: one text for
+/// every [`PAIR_UNIQUE_RELATIONSHIPS`] entry, which says nothing about what
+/// is stored.
+pub const PAIR_LINK_REFUSAL: &str =
+    "this link could not be recorded between these two; leave it out";
+
+/// The caller-facing text of an [`ALTERNATIVE_OF_PAIR_INDEX`] refusal where
+/// the caller can read the link in the way. It names no id.
+pub const ALTERNATIVE_OF_PAIR_REFUSAL: &str =
+    "relationship `alternative_of` refused: these two already carry an in-force `alternative_of` \
+     edge, in one direction or the other, and a pair carries at most one";
+
+/// The caller-facing text of a [`SHIFTED_TO_PAIR_INDEX`] refusal where the
+/// caller can read the link in the way. It names no edge or claim id and does
+/// not say which direction holds.
 pub const SHIFTED_TO_PAIR_REFUSAL: &str =
     "relationship `shifted_to` refused: these two claims already carry an in-force `shifted_to` \
      edge, in one direction or the other, and a pair of claims carries at most one (a duplicate \
@@ -376,6 +393,11 @@ impl EdgeRefusal {
 pub const EDGE_RETRACT_DEFERRAL_REASON: &str =
     "the edge's owner withdrew it; any other writer's BBAs keyed on it are removed, and the \
      affected beliefs re-derived, by the maintenance replay (operator decision D1)";
+
+/// Whether `relationship`, in any spelling, is the symmetric `alternative_of`.
+fn is_alternative_of(relationship: &str) -> bool {
+    canonical_relationship(relationship) == "alternative_of"
+}
 
 /// How an application act left an edge, for [`EdgeRepository::withdraw_edge_bbas_conn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -773,10 +795,14 @@ impl EdgeRepository {
         valid_from: Option<chrono::DateTime<chrono::Utc>>,
         valid_to: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Uuid, DbError> {
+        use sqlx::Acquire;
         lock_executes_target(&mut *conn, relationship, target_type, target_id).await?;
         let Some(key) = key else {
-            return Self::create(
-                &mut *conn,
+            // A savepoint, as the attested INSERT has: after a pair index
+            // refusal the connection still reads.
+            let mut sp = conn.begin().await?;
+            let written = Self::create(
+                &mut *sp,
                 source_id,
                 source_type,
                 target_id,
@@ -787,6 +813,16 @@ impl EdgeRepository {
                 valid_to,
             )
             .await;
+            return match written {
+                Ok(id) => {
+                    sp.commit().await?;
+                    Ok(id)
+                }
+                Err(e) => {
+                    sp.rollback().await?;
+                    Err(Self::pair_refusal(conn, e, source_id, target_id, relationship).await?)
+                }
+            };
         };
         let a = new_attestation(
             source_id,
@@ -797,12 +833,91 @@ impl EdgeRepository {
             properties.unwrap_or(serde_json::json!({})),
             valid_from,
         );
-        insert_attested_conn(conn, key, a, valid_to, SymmetricGuard::None, false)
-            .await?
-            .map(|row| row.id)
-            .ok_or_else(|| DbError::InvalidData {
+        match insert_attested_conn(conn, key, a, valid_to, SymmetricGuard::None, false).await {
+            Ok(row) => row.map(|row| row.id).ok_or_else(|| DbError::InvalidData {
                 reason: "an unconditional attested edge INSERT returned no row".to_string(),
-            })
+            }),
+            Err(e) => Err(Self::pair_refusal(conn, e, source_id, target_id, relationship).await?),
+        }
+    }
+
+    /// The in-force link that holds the pair key of a [`PAIR_UNIQUE_RELATIONSHIPS`]
+    /// relationship, in either direction, if this SESSION can read it: row
+    /// security decides, so a link hidden from the caller is `None`.
+    async fn readable_pair_link(
+        conn: &mut sqlx::PgConnection,
+        a: Uuid,
+        b: Uuid,
+        relationship: &str,
+    ) -> Result<Option<EdgeRow>, DbError> {
+        let row: Option<SymmetricRow> = sqlx::query_as(
+            "-- VISIBILITY-EXEMPT: the row a WRITE of the caller's own pair collided with, \
+             read under the session's row security.\n\
+             SELECT id, source_id, source_type, target_id, target_type, \
+                    relationship, properties, valid_from, valid_to \
+               FROM edges \
+              WHERE ((source_id = $1 AND target_id = $2) \
+                  OR (source_id = $2 AND target_id = $1)) \
+                AND relationship = $3 AND valid_to IS NULL \
+              LIMIT 1",
+        )
+        .bind(a)
+        .bind(b)
+        .bind(canonical_relationship(relationship))
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(row.map(symmetric_edge_row))
+    }
+
+    /// `e`, or where it is a pair index's refusal and the caller can read the
+    /// link in the way, the refusal that says so. `conn` must be usable: the
+    /// failed INSERT ran in a savepoint of it.
+    async fn pair_refusal(
+        conn: &mut sqlx::PgConnection,
+        e: DbError,
+        a: Uuid,
+        b: Uuid,
+        relationship: &str,
+    ) -> Result<DbError, DbError> {
+        if !e.is_pair_link_refusal()
+            || Self::readable_pair_link(conn, a, b, relationship)
+                .await?
+                .is_none()
+        {
+            return Ok(e);
+        }
+        let message = match canonical_relationship(relationship) {
+            "shifted_to" => SHIFTED_TO_PAIR_REFUSAL,
+            _ => ALTERNATIVE_OF_PAIR_REFUSAL,
+        };
+        Ok(DbError::Refused {
+            kind: crate::RefusalKind::State,
+            message: message.to_string(),
+        })
+    }
+
+    /// The answer of a create-or-get whose INSERT failed with `e`. Where a pair
+    /// index refused it and the caller can read the link in the way, that link
+    /// is the answer if it states what was asked: the same ends, or for the
+    /// symmetric `alternative_of` either way round, with its own ends. (Another
+    /// session wrote it after the probe.) Anything else is [`Self::pair_refusal`]'s.
+    pub(crate) async fn link_after_pair_refusal(
+        conn: &mut sqlx::PgConnection,
+        e: DbError,
+        source_id: Uuid,
+        target_id: Uuid,
+        relationship: &str,
+    ) -> Result<(EdgeRow, bool), DbError> {
+        if e.is_pair_link_refusal() {
+            if let Some(row) =
+                Self::readable_pair_link(conn, source_id, target_id, relationship).await?
+            {
+                if row.source_id == source_id || is_alternative_of(relationship) {
+                    return Ok((row, false));
+                }
+            }
+        }
+        Err(Self::pair_refusal(conn, e, source_id, target_id, relationship).await?)
     }
 
     /// Like [`create`], but if an edge with the same
@@ -1547,6 +1662,10 @@ impl EdgeRepository {
 
     /// The one dedup probe + INSERT behind [`Self::create_if_not_exists_conn`]
     /// and [`Self::create_if_absent_including_retracted_conn`].
+    ///
+    /// `alternative_of` is symmetric and a pair holds one, so a stored one is
+    /// the answer either way round, with its own ends; every other
+    /// relationship matches its own direction only.
     #[allow(clippy::too_many_arguments)]
     async fn create_if_absent_conn(
         conn: &mut sqlx::PgConnection,
@@ -1575,25 +1694,31 @@ impl EdgeRepository {
         // grows a duplicate every time a caller without read access re-asserts
         // a link that is already there. PR-16 owns the write-side authorization
         // that decides whether the caller may create the edge at all.
+        let ends = if is_alternative_of(relationship) {
+            "((e.source_id = $1 AND e.target_id = $2) OR (e.source_id = $2 AND e.target_id = $1))"
+        } else {
+            "e.source_id = $1 AND e.target_id = $2"
+        };
         let sql = match probe {
             DedupProbe::InForce => format!(
                 "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (in-force rows).\n\
                  SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
                         e.relationship, e.properties, e.valid_from, e.valid_to \
                    FROM edges e \
-                  WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
+                  WHERE {ends} AND e.relationship = ANY($3) \
                     AND {EDGE_IN_FORCE} \
                   LIMIT 1"
             ),
-            DedupProbe::AnyState => "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path \
+            DedupProbe::AnyState => format!(
+                "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path \
                  (retracted rows included).\n\
                  SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
                         e.relationship, e.properties, e.valid_from, e.valid_to \
                    FROM edges e \
-                  WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
+                  WHERE {ends} AND e.relationship = ANY($3) \
                   ORDER BY (e.valid_to IS NULL OR e.valid_to > now()) DESC, e.created_at, e.id \
                   LIMIT 1"
-                .to_string(),
+            ),
             DedupProbe::IngestPrincipal(_) => {
                 let by = crate::repos::ingest_written::ingest_written_by_sql("e");
                 let marked = crate::repos::ingest_written::ingest_written_edge_sql("e");
@@ -1605,7 +1730,7 @@ impl EdgeRepository {
                      SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
                             e.relationship, e.properties, e.valid_from, e.valid_to \
                        FROM edges e \
-                      WHERE e.source_id = $1 AND e.target_id = $2 AND e.relationship = ANY($3) \
+                      WHERE {ends} AND e.relationship = ANY($3) \
                         AND ({stops} OR NOT {marked}) \
                       ORDER BY COALESCE({by} = $4, false) DESC, {EDGE_IN_FORCE} DESC, \
                                e.created_at, e.id \
@@ -1667,13 +1792,28 @@ impl EdgeRepository {
                 properties,
                 valid_from,
             );
-            let row = insert_attested_conn(&mut tx, key, a, valid_to, SymmetricGuard::None, false)
-                .await?
-                .ok_or_else(|| DbError::InvalidData {
-                    reason: "an unconditional attested edge INSERT returned no row".to_string(),
-                })?;
-            tx.commit().await?;
-            return Ok((row, true));
+            return match insert_attested_conn(
+                &mut tx,
+                key,
+                a,
+                valid_to,
+                SymmetricGuard::None,
+                false,
+            )
+            .await
+            {
+                Ok(row) => {
+                    let row = row.ok_or_else(|| DbError::InvalidData {
+                        reason: "an unconditional attested edge INSERT returned no row".to_string(),
+                    })?;
+                    tx.commit().await?;
+                    Ok((row, true))
+                }
+                Err(e) => {
+                    tx.rollback().await?;
+                    Self::link_after_pair_refusal(conn, e, source_id, target_id, relationship).await
+                }
+            };
         }
         crate::relation_types::check(relationship, source_type, target_type)?;
         let row = sqlx::query!(
@@ -1692,7 +1832,21 @@ impl EdgeRepository {
             valid_to,
         )
         .fetch_one(&mut *tx)
-        .await?;
+        .await;
+        let row = match row {
+            Ok(row) => row,
+            Err(e) => {
+                tx.rollback().await?;
+                return Self::link_after_pair_refusal(
+                    conn,
+                    e.into(),
+                    source_id,
+                    target_id,
+                    relationship,
+                )
+                .await;
+            }
+        };
         tx.commit().await?;
         Ok((
             EdgeRow {
@@ -2137,14 +2291,22 @@ impl EdgeRepository {
                AND {EDGE_IN_FORCE_UNALIASED}
              LIMIT 1"
         );
-        let existing: Uuid = sqlx::query_scalar(&probe)
+        let existing: Option<Uuid> = sqlx::query_scalar(&probe)
             .bind(a)
             .bind(b)
             .bind(relationship_spellings(relationship))
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-
-        Ok((existing, false))
+        match existing {
+            Some(id) => Ok((id, false)),
+            // `ON CONFLICT DO NOTHING` met a pair key whose row this session
+            // does not read.
+            None if is_alternative_of(relationship) => Err(DbError::Refused {
+                kind: crate::RefusalKind::State,
+                message: PAIR_LINK_REFUSAL.to_string(),
+            }),
+            None => Err(sqlx::Error::RowNotFound.into()),
+        }
     }
 
     /// Symmetric idempotent create that reports the STORED row's orientation.

@@ -781,9 +781,240 @@ async fn a_stored_alternative_is_found_in_either_direction(pool: PgPool) {
     )
     .await
     .expect_err("the reverse of a stored succession");
-    assert!(refused.is_shifted_to_pair_refusal(), "{refused:?}");
+    assert!(refused.is_pair_link_refusal(), "{refused:?}");
     drop(tx);
     assert_eq!(w.written().await, before, "nothing written");
+}
+
+/// `w` writes team `g`, so its links out of the team's steps are ordinary
+/// inserts; `z` writes no team, so its go through the definer. Each as `(caller,
+/// admin act)`.
+fn both_paths(w: &World) -> [(&'static str, Uuid, Option<PlanMemberAdminAct>); 2] {
+    [("ordinary", w.w, None), ("definer", w.z, act(w.z_client))]
+}
+
+impl World {
+    /// As [`Self::link`], signed or not, with the row and the error whole.
+    async fn state(
+        &self,
+        (agent, admin): (Uuid, Option<PlanMemberAdminAct>),
+        (source, target, relationship): (Uuid, Uuid, &str),
+        signed: bool,
+        any_state: bool,
+    ) -> Result<(epigraph_db::EdgeRow, bool), DbError> {
+        let viewer = Viewer::resolve(&self.pool, agent).await.expect("resolve");
+        let mut tx = self.scoped.begin_as(&viewer).await.expect("begin_as");
+        let out = EdgeRepository::create_plan_claim_link_signed_conn(
+            &mut tx,
+            signed.then_some(EdgeSigningKey {
+                signer: &self.signer,
+                signer_id: self.signer_id,
+            }),
+            self.wf,
+            source,
+            target,
+            relationship,
+            json!({}),
+            admin,
+            any_state,
+        )
+        .await;
+        // Refused or not, the caller's transaction is still usable.
+        sqlx::query("SELECT 1")
+            .execute(&mut *tx)
+            .await
+            .expect("the transaction survives the refusal");
+        tx.commit().await.expect("commit");
+        out
+    }
+}
+
+/// The ordinary insert finds a stored `alternative_of` either way round, as the
+/// definer does, and answers its own ends; a retired one is the answer for an
+/// ingest only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_ordinary_insert_finds_an_alternative_in_either_direction(pool: PgPool) {
+    let w = world(pool).await;
+    let stored = w.seed_link(w.two, w.one, "alternative_of", None).await;
+    let retired = w.seed_link(w.phase, w.one, "alternative_of", None).await;
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 minute' WHERE id = $1")
+        .bind(retired)
+        .execute(&w.pool)
+        .await
+        .expect("retire it");
+    for (source, target) in [(w.one, w.two), (w.two, w.one)] {
+        for (signed, any_state) in [(true, true), (false, true), (true, false), (false, false)] {
+            let (row, created) = w
+                .state(
+                    (w.w, None),
+                    (source, target, "alternative_of"),
+                    signed,
+                    any_state,
+                )
+                .await
+                .expect("the stored link is the answer");
+            assert_eq!(
+                (row.id, row.source_id, row.target_id, created),
+                (stored, w.two, w.one, false),
+                "signed {signed}, any_state {any_state}"
+            );
+        }
+    }
+    let (row, created) = w
+        .state((w.w, None), (w.one, w.phase, "alternative_of"), true, true)
+        .await
+        .expect("a retired pair repeated by an ingest");
+    assert_eq!((row.id, created), (retired, false));
+    assert_eq!(w.written().await, (2, 0), "nothing written");
+    // Every other relationship has a direction.
+    w.seed_link(w.two, w.one, "supports", None).await;
+    let (_, created) = w
+        .state((w.w, None), (w.one, w.two, "supports"), true, true)
+        .await
+        .expect("a link of the other direction");
+    assert!(created);
+}
+
+/// A link of the pair that the caller cannot read: one refusal for both
+/// relationships, on both paths, signed or not, in either direction. It names
+/// neither the relationship nor a stored link.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_link_the_caller_cannot_read_is_a_neutral_refusal(pool: PgPool) {
+    let w = world(pool).await;
+    for relationship in ["alternative_of", "shifted_to"] {
+        let hidden = w.seed_link(w.one, w.two, relationship, None).await;
+        sqlx::query("UPDATE edges SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+            .bind(hidden)
+            .bind(w.n_g)
+            .execute(&w.pool)
+            .await
+            .expect("another group's private link");
+    }
+    let before = w.written().await;
+    for (path, agent, admin) in both_paths(&w) {
+        for relationship in ["alternative_of", "shifted_to"] {
+            for (source, target) in [(w.one, w.two), (w.two, w.one)] {
+                for signed in [true, false] {
+                    let refused = w
+                        .state((agent, admin), (source, target, relationship), signed, true)
+                        .await
+                        .expect_err("the pair is taken");
+                    assert!(refused.is_pair_link_refusal(), "{path}: {refused:?}");
+                    let DbError::Refused { kind, message } = refused else {
+                        panic!("{path}: {refused:?}")
+                    };
+                    assert_eq!(kind, epigraph_db::RefusalKind::State);
+                    assert_eq!(
+                        message,
+                        epigraph_db::PAIR_LINK_REFUSAL,
+                        "{path} {relationship}"
+                    );
+                }
+            }
+        }
+    }
+    for word in ["already", "exist", "alternative_of", "shifted_to", "edge"] {
+        assert!(!epigraph_db::PAIR_LINK_REFUSAL.contains(word), "{word}");
+    }
+    assert_eq!(w.written().await, before, "nothing written");
+}
+
+/// Two sessions state one pair at once, the other way round: the second waits
+/// for the first. When the first commits, a second `alternative_of` is answered
+/// with the first's link, and a reversed `shifted_to` is refused by name; when
+/// it rolls back, the second writes its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn of_two_opposite_links_in_flight_one_is_stored(pool: PgPool) {
+    let w = world(pool).await;
+    let mut pairs = Vec::new();
+    for _ in 0..16 {
+        let a = member(&w.pool, w.w, w.g, "public", STEP, &[w.wf]).await;
+        let b = member(&w.pool, w.w, w.g, "public", STEP, &[w.wf]).await;
+        pairs.push((a, b));
+    }
+    for (path, agent, admin) in both_paths(&w) {
+        for relationship in ["alternative_of", "shifted_to"] {
+            for (commits, signed) in [(true, true), (true, false), (false, true), (false, false)] {
+                let what = format!(
+                    "{path} {relationship}, the first commits: {commits}, signed: {signed}"
+                );
+                let (a, b) = pairs.pop().expect("a fresh pair");
+                let viewer = Viewer::resolve(&w.pool, w.w).await.expect("resolve");
+                let mut first = w.scoped.begin_as(&viewer).await.expect("begin_as");
+                let (held, created) =
+                    EdgeRepository::create_if_absent_including_retracted_signed_conn(
+                        &mut first,
+                        None,
+                        a,
+                        "claim",
+                        b,
+                        "claim",
+                        relationship,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("the first session's link");
+                assert!(created, "{what}");
+                let second = w.state((agent, admin), (b, a, relationship), signed, true);
+                let release = async {
+                    a_session_waits(&w.pool).await;
+                    if commits {
+                        first.commit().await.expect("commit");
+                    } else {
+                        first.rollback().await.expect("rollback");
+                    }
+                };
+                let (second, ()) = tokio::join!(second, release);
+                match (second, commits, relationship) {
+                    (Ok((row, created)), true, "alternative_of") => assert_eq!(
+                        (row.id, row.source_id, row.target_id, created),
+                        (held.id, a, b, false),
+                        "{what}"
+                    ),
+                    (Err(DbError::Refused { message, .. }), true, "shifted_to") => {
+                        assert_eq!(message, epigraph_db::SHIFTED_TO_PAIR_REFUSAL, "{what}");
+                    }
+                    (Ok((row, created)), false, _) => assert!(
+                        created && (row.source_id, row.target_id) == (b, a),
+                        "{what}"
+                    ),
+                    (other, ..) => panic!("{what}: {other:?}"),
+                }
+                let stored: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM edges WHERE relationship = $1 \
+                        AND source_id IN ($2, $3) AND target_id IN ($2, $3)",
+                )
+                .bind(relationship)
+                .bind(a)
+                .bind(b)
+                .fetch_one(&w.pool)
+                .await
+                .expect("count");
+                assert_eq!(stored, 1, "{what}");
+            }
+        }
+    }
+}
+
+/// Returns once a session of this database waits for another's transaction.
+async fn a_session_waits(pool: &PgPool) {
+    for _ in 0..600 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
+                             WHERE a.datname = current_database() \
+                               AND cardinality(pg_blocking_pids(a.pid)) > 0)",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the waits");
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no session waited: the two writers never met");
 }
 
 /// The two relationships open nothing outside a plan edit: without authority
