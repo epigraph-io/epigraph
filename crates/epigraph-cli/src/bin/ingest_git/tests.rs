@@ -3739,6 +3739,7 @@ fn only_addresses_are_taken_out_of_the_text_of_a_run() {
     let own = [
         "ada@example.com",
         "ada@example.com.au",
+        "a@example.com",
         "éva@example.com",
         "cy@build",
         "12345+Dee@users.noreply.github.com",
@@ -3761,6 +3762,10 @@ fn only_addresses_are_taken_out_of_the_text_of_a_run() {
         "o&#39;neil@example.com",
         "12345&#43;dee@users.noreply.github.com",
         "dee at users.noreply.github.com",
+        // Of somebody else, whose address ends like that of an author.
+        "jane.ada @ example.com",
+        "jane.o'neil@example.com",
+        "lucy@build",
     ] {
         assert_eq!(
             filter.text(&format!("é {text}, é")),
@@ -3775,6 +3780,9 @@ fn only_addresses_are_taken_out_of_the_text_of_a_run() {
         "ADA@EXAMPLE.COM",
         "ÉVA@example.com",
         "cy@example.com",
+        "janeada@example.com",
+        "x-ada@example.com.au",
+        "ada@example.com.au",
         "cy@mail.example.com.au",
         "cy%40example.com",
         "cy&#64;example.com",

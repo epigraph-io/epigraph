@@ -224,8 +224,11 @@ an agent that is not linked stops the run: its claims would go to its own
 group, which the token's agent does not write.
 
 The check covers the authors, not each packet. A packet can still be refused
-later for its signature, for a scope the token lacks, or because a link or a
-membership changed during the run.
+later for its signature, for its size, for a scope the token lacks, because a link
+or a membership changed during the run, or because the claim it would repeat was
+retracted or replaced (see "Re-runs" below). Such a refusal comes after the first
+writes, and names the commit if it is a commit's packet. A repeat of the run
+stores nothing twice.
 
 ## Three worked entries
 
@@ -363,8 +366,9 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    - if it is the commit's own, or a corrected version of it, run again with
      `--commit-claim <full sha>=<claim id>` (once per commit; the refusal prints
      the value). When its text is not the commit's, add
-     `--commit-claim-differs <full sha>`. The commit keeps that claim. No record is
-     made, so a later run needs the options again;
+     `--commit-claim-differs <full sha>`. The commit keeps that claim. If several
+     claims are listed for one commit, confirm one: two for one commit are refused.
+     No record is made, so a later run needs the options again;
    - if it is not, take the commit's name out of it. The run's own token may do
      that, as a writer of the group: `PATCH /api/v1/claims/<claim id>` with
      `{"properties": {"commit_hash": null}}`. An admin of its group can retract the
@@ -373,6 +377,11 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    - if only the commit's own claim is listed, and nothing current replaced it,
      give another current claim the properties `source` = `git-history` and
      `commit_hash`, and confirm that one.
+
+   One case does not stop the run: a claim that is not the commit's own and was
+   replaced, but not by a current claim that this token writes. Nobody could confirm
+   it, so the commit gets a claim of its own as if this one did not name it, and a
+   `notice:` line says which claim was passed over. It does not say what replaced it.
 
    A retracted claim that is not the commit's own stops nothing. No claim that is
    not current can be confirmed. A commit that has its own current claim is not
@@ -383,7 +392,9 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    group, or one whose properties do not name the commit (they were edited, or it
    was stored for another commit with the same header), is not found, and if such a
    claim is the commit's own and not current, the server refuses the commit after
-   the repository and PR nodes were written. Two runs of one pull request at the
+   the repository and PR nodes were written, with a message that names the commit.
+   The PR node is not checked beforehand: when another client repeats a run whose PR
+   claim is no longer current, the server refuses that node. Two runs of one pull request at the
    same moment with tokens of different principals can still store a commit twice.
    A run without `--pr-ingest` does not ask.
 

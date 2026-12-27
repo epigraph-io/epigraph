@@ -274,10 +274,22 @@ impl Args {
                 }
                 "--commit-claim" => {
                     i += 1;
-                    commit_claims.push(parse_commit_claim(
+                    let (sha, claim) = parse_commit_claim(
                         args.get(i)
                             .ok_or("--commit-claim requires <sha>=<claim UUID>")?,
-                    )?);
+                    )?;
+                    // A refusal lists every claim that names a commit: passing
+                    // the whole list back must not settle it by its order.
+                    if let Some((_, other)) = commit_claims
+                        .iter()
+                        .find(|(named, other)| *named == sha && *other != claim)
+                    {
+                        return Err(format!(
+                            "--commit-claim gives commit {sha} two claims, {other} and {claim}: \
+                             a commit keeps one, so read both and confirm one"
+                        ));
+                    }
+                    commit_claims.push((sha, claim));
                 }
                 "--commit-claim-differs" => {
                     i += 1;
@@ -1661,6 +1673,9 @@ struct NamingClaim {
     is_current: bool,
     /// The current claim that replaced it, when it is not current.
     replaced_by: Option<ClaimBrief>,
+    /// Whether it was replaced at all. The server does not say by what when
+    /// this token does not write that claim.
+    replaced: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1680,6 +1695,11 @@ impl NamingClaim {
         } else {
             self.replaced_by.as_ref()
         }
+    }
+
+    /// Whether it was replaced, but by no current claim this token writes.
+    fn replaced_elsewhere(&self) -> bool {
+        self.replaced && self.replaced_by.is_none()
     }
 }
 
@@ -1987,6 +2007,20 @@ impl Settling<'_> {
             self.beside.push(format!(
                 "commit {} is also named by {claim}, which is not used",
                 prefix_on_char_boundary(&commit.hash, 12)
+            ));
+        }
+    }
+
+    /// Report the claims that name `commit` and were replaced by none that this
+    /// token writes. The operator cannot confirm one, so they do not stop the
+    /// run.
+    fn pass_over(&mut self, commit: &ParsedCommit, others: &[&NamingClaim]) {
+        for named in others.iter().filter(|c| c.replaced_elsewhere()) {
+            self.beside.push(format!(
+                "commit {} is also named by {}, which was replaced, but not by a current claim \
+                 that this token writes: it is not used and does not stop the run",
+                prefix_on_char_boundary(&commit.hash, 12),
+                named.claim
             ));
         }
     }
@@ -2363,7 +2397,7 @@ const EMAIL_WITHHELD: &str = "(email withheld)";
 /// - the addresses of the run's own git authors, in any case, also with spaces
 ///   or a line break around the `@`, with ` at ` for it, with `%2B` and the
 ///   like for a character of the user name, and a GitHub no-reply address with
-///   or without its number.
+///   or without its number. What precedes one in the same word goes with it.
 ///
 /// Other text with an `@` (`actions/checkout@v4`) is kept.
 struct EmailFilter {
@@ -2449,7 +2483,14 @@ impl EmailFilter {
         Ok(Self {
             own: match own.as_slice() {
                 [] => None,
-                own => Some(compile(&own.join("|"))?),
+                // With what stands before it in the same word: a longer address
+                // may end like an author's (`e@host` in `janedoe@host`), and its
+                // beginning is most of a name. As little as possible, so that
+                // the longest of the addresses still goes first.
+                own => Some(compile(&format!(
+                    r"[\p{{L}}\p{{N}}._%+'-]*?(?:{})",
+                    own.join("|")
+                ))?),
             },
             angled: compile(r"<\s*(?:mailto:)?[^\s<>:/@]+@[^\s<>:/]+\s*>")?,
             anyone: compile(&format!(
@@ -3614,15 +3655,22 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         if own.iter().any(|c| c.is_current) {
             credited.remove(&packet);
             settling.leave(commit, &others);
-        } else if (!own.is_empty() || others.iter().any(|c| c.standing().is_some()))
+            settling.pass_over(commit, &others);
+            continue;
+        }
+        let to_settle = !own.is_empty() || others.iter().any(|c| c.standing().is_some());
+        if (to_settle || others.iter().any(|c| c.replaced_elsewhere()))
             && !run_agents[0]
                 .0
                 .ask(&client, &args.endpoint, Some(&packet))
                 .await?
                 .stored
         {
-            credited.remove(&packet);
-            settling.settle(commit, &own, &others);
+            settling.pass_over(commit, &others);
+            if to_settle {
+                credited.remove(&packet);
+                settling.settle(commit, &own, &others);
+            }
         }
     }
     let settling = settling;
@@ -3726,7 +3774,8 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
                 &["source:git-history", "node:commit", &commit_label],
                 Some(&signer),
             )
-            .await?
+            .await
+            .map_err(|e| format!("commit {}: {e}", commit.hash))?
         };
         // PR --decomposes_to--> commit, stamped at commit time.
         link_edge(

@@ -495,6 +495,15 @@ class MainLoopTests(unittest.TestCase):
                      "--rev-range s9^1..s9^2"):
             self.assertIn(kept, log)
 
+    def test_the_search_for_an_address_is_bounded_in_a_long_word(self):
+        """256 characters before the `@` go with the address, and what precedes
+        them stays: an unbounded search is quadratic in the length of a word."""
+        for sign in ("@", "%40"):
+            for before, kept in ((1, 0), (256, 0), (257, 1), (5000, 4744)):
+                self.assertEqual(
+                    gir.without_addresses(f"to {'a' * before}{sign}example.com, x"),
+                    f"to {'a' * kept}(email withheld), x")
+
     def test_a_successful_ingest_logs_the_commits_it_credited_to_the_system_agent(self):
         """The credit is permanent, so an unattended run must leave a trace of it.
         A refused run logs them too: there they name whom to link."""
