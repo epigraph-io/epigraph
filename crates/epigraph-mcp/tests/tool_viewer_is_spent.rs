@@ -998,11 +998,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // caller's author-stamped transaction. write: the automatic challenge and
     // the record row; `ResolutionRepository::record` is 471's definer, which
     // re-derives the plan and the authority from the stamped principal.
+    // `ClaimRepository::lock_claim_author` is an advisory lock on the caller's own
+    // agent and reads no table (backlog 5ff7a0c9).
     (
         "epigraph-service/src/resolutions.rs",
         "resolve",
         &[
             "ChallengeRepository::create",
+            "ClaimRepository::lock_claim_author",
             "ResolutionRepository::record",
         ],
     ),
@@ -1465,11 +1468,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // row and takes its lineage's advisory lock on the evolve's own write transaction, between
     // two viewer-threaded `require_lineage_authority` passes (backlog bf2e9aa6); it returns
     // nothing. Nor does `lock_plans`, which takes the plan lock `add_step` and `delete_step`
-    // take for the plans each of those passes admitted, on the same transaction.
+    // take for the plans each of those passes admitted, on the same transaction, nor
+    // `ClaimRepository::lock_claim_any_visibility`, the dedup locks of the step about to be
+    // written (backlog 5ff7a0c9), which read no table.
     (
         "evolve_step.rs",
         "require_lineage_authority_locked",
         &[
+            "ClaimRepository::lock_claim_any_visibility",
             "WorkflowRepository::lock_step_lineage_for_evolve",
             "lock_plans",
             "lock_plans",
@@ -1532,9 +1538,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "public_name_nodes",
         &["IngestAuthorRepository::key_holder_conn", "holds_name"],
     ),
-    // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
-    // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk
-    // takes any claim row lock (backlog 5b587ae8, #1029); advisory locks only, it reads nothing.
+    // write (locks): `ClaimRepository::lock_new_claims` takes, in key order, the
+    // dedup lock of every NEW claim in the plan before the walk takes any claim row lock
+    // (backlog 5b587ae8, #1029); advisory locks only, it returns no row.
     // write: `ClaimIngestRepository::record_signed_conn`,
     // `ClaimRepository::set_properties_conn`, `ClaimRepository::update_labels_conn`,
     // `ClaimRepository::update_trace_id_conn`,
@@ -1593,7 +1599,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AuthoredByRepository::record_paper_ingest",
             "ClaimIngestRepository::record_signed_conn",
             "ClaimIngestRepository::record_signed_conn",
-            "ClaimRepository::lock_new_content_hash_agents",
+            "ClaimRepository::lock_new_claims",
             "ClaimRepository::set_properties_conn",
             "ClaimRepository::update_labels_conn",
             "ClaimRepository::update_trace_id_conn",
@@ -2316,7 +2322,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // caller's authority on the same stamped transaction with its own viewer:
     // `workflow_authority.rs::ReporterAuthority`) and
     // `require_outsider_write_group` (reads `epigraph_writer_group()`, the
-    // session's own write group, no tenant row).
+    // session's own write group, no tenant row). no row: `lock_outcome_companion`
+    // takes the advisory lock of the reporter's own companion.
     (
         "workflow_hierarchical.rs",
         "do_report_hierarchical_outcome_as",
@@ -2324,6 +2331,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "BehavioralExecutionRepository::create_reported",
             "require_outsider_write_group",
             "standing",
+            "workflow_outcome::lock_outcome_companion",
         ],
     ),
     // stamped: `WorkflowRunRepository::find_own` (migration 425's `workflow_runs`,
@@ -2540,7 +2548,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; authority:
     // `foreign_attach::is_foreign_public_claim`. The dispatch probe is
     // `WorkflowRepository::viewer_reads_row` on the caller's `read_as` (backlog 4cbd4192 removed
-    // the no-ScopedPool `WorkflowRepository::exists` fallback on `server.pool`).
+    // the no-ScopedPool `WorkflowRepository::exists` fallback on `server.pool`). no row:
+    // `workflow_outcome::lock_outcome_companion`, as in `do_report_hierarchical_outcome_as`.
     (
         "workflows.rs",
         "report_workflow_outcome",
@@ -2551,6 +2560,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
             "claim_helper::begin_author_stamped_tx",
             "foreign_attach::is_foreign_public_claim",
+            "workflow_outcome::lock_outcome_companion",
         ],
     ),
     // no SQL: `workflow_ingest::embed_created_workflow_claims`,

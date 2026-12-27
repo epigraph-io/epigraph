@@ -138,6 +138,22 @@ pub struct EdgeSigningKey<'a> {
     pub signer_id: Uuid,
 }
 
+impl EdgeSigningKey<'_> {
+    /// Attest a claim row about to be INSERTed with `digest` as its
+    /// `content_hash`: `(public key, v1 claim signature, signer_id)`, the shape
+    /// `ClaimRepository::create_with_id_if_absent_signed_conn` takes. It says
+    /// this server recorded the row; the author stays `claims.agent_id`.
+    #[must_use]
+    pub fn attest_claim(&self, digest: &[u8; 32]) -> ([u8; 32], [u8; 64], Uuid) {
+        (
+            self.signer.public_key(),
+            self.signer
+                .sign_entity(epigraph_crypto::SignedEntity::Claim, digest),
+            self.signer_id,
+        )
+    }
+}
+
 impl std::fmt::Debug for EdgeSigningKey<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The public half and the agent only; the signer holds a private key.

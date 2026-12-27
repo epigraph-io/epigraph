@@ -714,6 +714,67 @@ async fn a_resolver_waits_for_the_one_before_it(pool: PgPool) {
     assert_eq!(earlier(&two), Some(one.resolution_claim_id));
 }
 
+/// A resolver whose agent has a large ingest open waits for it BEFORE it locks
+/// the claims it resolves: the ingest can still update one of them and commit,
+/// and the resolution then goes on. Waiting with those rows locked, each would
+/// wait for the other (40P01).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_resolver_waits_for_its_own_ingest_holding_no_claims_row(pool: PgPool) {
+    use epigraph_db::ClaimRepository;
+    let w = world(pool).await;
+    let (a, b) = (w.public("a").await, w.public("b").await);
+    let settled = w.public("the settled claim").await;
+    let ch = w.challenge(w.stranger, settled).await;
+    let texts: Vec<_> = (0..=ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
+        .map(|n| {
+            let text = format!("claim {n} of a large ingest");
+            let hash = epigraph_crypto::ContentHasher::hash(text.as_bytes());
+            (None, hash.to_vec(), w.bob)
+        })
+        .collect();
+    for (subject, row) in [
+        (ResolutionSubject::Challenge(ch), settled),
+        (conflict(a, b, a), b),
+    ] {
+        let mut ingest = w.pool.begin().await.expect("begin");
+        let decl = epigraph_core::TenancyDecl::group(w.team);
+        ClaimRepository::lock_new_claims(&mut ingest, &texts, decl)
+            .await
+            .expect("the ingest's locks");
+
+        let act = w.act(w.bob, subject, "accepted", "because");
+        let ingest = async {
+            let mut waits = false;
+            for _ in 0..200 {
+                waits = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                      WHERE locktype = 'advisory' AND NOT granted AND objsubid = 2 \
+                        AND database = (SELECT oid FROM pg_database \
+                                         WHERE datname = current_database()) \
+                        AND classid::bigint = \
+                            (hashtext('epigraph.claim_dedup_agent')::bigint & 4294967295))",
+                )
+                .fetch_one(&w.pool)
+                .await
+                .expect("pg_locks");
+                if waits {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(waits, "{subject:?}: the resolver waits for the ingest");
+            sqlx::query("UPDATE claims SET updated_at = now() WHERE id = $1")
+                .bind(row)
+                .execute(&mut *ingest)
+                .await
+                .expect("the ingest updates the settled claim's row");
+            ingest.commit().await.expect("the ingest commits");
+        };
+        let (done, ()) = tokio::join!(act, ingest);
+        done.expect("the resolution goes on once the ingest is done");
+    }
+}
+
 // ---- the rows say what stands ---------------------------------------------
 
 impl World {

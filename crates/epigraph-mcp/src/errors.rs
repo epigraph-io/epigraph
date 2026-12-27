@@ -359,6 +359,11 @@ use epigraph_service::errors::{
 pub fn internal_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
     if let Some(text) = designed_refusal(&e) {
         log_designed_refusal(&e, &text);
+        // Not a fault, whichever helper the tool answers its errors with: the
+        // same call can be sent again.
+        if epigraph_core::lock_conflict::is_answer(&text) {
+            return refused(epigraph_db::errors::RefusalKind::State, text);
+        }
         return mcp_error(ErrorCode::INTERNAL_ERROR, designed_refusal_kind(&e), text);
     }
     tracing::error!(target: "mcp.internal_error", detail = %e, "internal error");

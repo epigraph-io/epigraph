@@ -609,6 +609,17 @@ impl DbError {
         matches!(self, Self::QueryFailed { source } if is_lock_conflict(source))
     }
 
+    /// `true` for the refusal of a write that waited too long for a lock
+    /// ([`lock_conflict_refusal`]). A front end that adds its own words to an
+    /// error, or answers it as a fault, sends this one as it is: a client
+    /// knows it by its whole text
+    /// ([`epigraph_core::lock_conflict::is_answer`]).
+    #[must_use]
+    pub fn is_lock_conflict_refusal(&self) -> bool {
+        matches!(self, Self::Refused { message, .. }
+            if epigraph_core::lock_conflict::is_answer(message))
+    }
+
     /// `true` for migration 105's two refusals of a personal-group provisioning
     /// call ([`Self::MembershipRevoked`], [`Self::PersonalGroupNotOwned`]): a
     /// denial the caller cannot fix, never a server fault. Every surface that
