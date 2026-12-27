@@ -726,7 +726,9 @@ pub async fn add_step_as(
     let (plan_group, plan_public_owner) = match plan_tenancy {
         Some((visibility, group)) if visibility == "group" => (Some(group), None),
         Some((_, owner)) => (None, Some(owner)),
-        None => (None, None),
+        // Read above, and not since the lock was granted: the workflow moved
+        // to a group the caller does not read while this waited.
+        None => return Err(StepOpError::WorkflowNotFound(canonical_name.to_string())),
     };
     if let Some(group) = plan_group {
         if !crate::owner::caller_writes_group_now(&mut *conn, caller, group).await? {

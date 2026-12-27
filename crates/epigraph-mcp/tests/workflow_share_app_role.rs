@@ -1452,6 +1452,49 @@ async fn a_share_locks_the_workflows_it_concerns_in_one_id_order(pool: PgPool) {
     assert_eq!(outcome_of(&done, low), "refused_plan_behind", "{done}");
 }
 
+/// A teammate's step that waited while the workflow was taken back is told
+/// that there is no such workflow, as for any the caller does not read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_teammates_step_during_the_take_back_finds_no_workflow(pool: PgPool) {
+    let c = cast(&pool, "wfj").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfj-take-back", 0).await;
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("share");
+    let v = viewer(&pool, c.alice).await;
+    let mut tx = c.s.scoped.begin_as(&v).await.expect("tx");
+    let claims: Vec<Uuid> = uuids(&done["undo"]["claim_ids"]).into_iter().collect();
+    epigraph_engine::visibility_act::narrow_claims(
+        &mut tx,
+        &v,
+        &claims,
+        epigraph_db::NarrowTo::Private,
+        "shared by mistake",
+        true,
+        &[wf],
+    )
+    .await
+    .expect("take back");
+    let step = add_step(&pool, &c.s, c.bob, "wfj-take-back", "a late step");
+    tokio::pin!(step);
+    until_it_waits(&pool, &mut step).await;
+    tx.commit().await.expect("commit");
+    let err = step.await.expect_err("bob no longer reads the workflow");
+    assert!(!err.message.contains("phase"), "{err:?}");
+    let missing = add_step(&pool, &c.s, c.bob, "wfj-no-such-workflow", "a step")
+        .await
+        .expect_err("no such workflow");
+    assert_eq!(
+        err.message.replace("wfj-take-back", "NAME"),
+        missing.message.replace("wfj-no-such-workflow", "NAME")
+    );
+    let plan = plan_claims(&pool, &[wf], false).await;
+    assert!(
+        plan.iter().all(|id| claims.contains(id)),
+        "nothing was written"
+    );
+}
+
 /// `ingest_workflow` of [`extraction`] that declares no tenancy.
 async fn extend(
     pool: &PgPool,
