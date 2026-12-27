@@ -63,8 +63,11 @@
 //!   `routes/webhooks.rs` (3 each). That is a LOWER bound — the needle only
 //!   sees a write whose verb appears on the same line as the pool access — so
 //!   a shard must classify its own sites rather than trusting this figure.
-//! * **Two files below must still NOT be converted, and the reason has
-//!   changed — read this before assuming it is stale.** `routes/webhooks.rs`
+//! * **`routes/webhooks.rs` must still NOT be converted, and the reason has
+//!   changed — read this before assuming it is stale.** (`routes/events.rs`
+//!   shared the hold until migration 538: its two readers are converted, because
+//!   `events` has row security that judges the session's groups. The text below
+//!   is kept as written for the file that remains.) `routes/webhooks.rs`
 //!   and `routes/events.rs` both suppress on
 //!   `ClaimRepository::hidden_claim_ids`, whose two arms need *different*
 //!   authority and got the same authority once RLS was FORCEd on an
@@ -75,9 +78,8 @@
 //!   the connection's session GUCs at all, and
 //!   `F-PR23-existence-probe-collapses-under-force` is closed.
 //!
-//!   **DO NOT convert `routes/webhooks.rs` or `routes/events.rs`. Closing the
-//!   probes did not make them safe to convert, and a shard must not read it that
-//!   way.** As of PR-25 the prohibition stands on reason (2) ALONE — reason (1)
+//!   **DO NOT convert `routes/webhooks.rs`. Closing the probes did not make it
+//!   safe to convert, and a shard must not read it that way.** As of PR-25 the prohibition stands on reason (2) ALONE — reason (1)
 //!   is closed and is kept, not deleted, because the hazard it names is general.
 //!   `docs/tenancy/progress.json`'s `prs.next` is worded to match — if the two
 //!   ever disagree about the FORCE of this rule, that disagreement is itself the
@@ -1020,7 +1022,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
 /// 25 -> 24 (backlog 02962931): `revoke_claim_signature` runs on the caller's
 /// `AppState::write_as` transaction (`routes/revoke_signature.rs` 1 -> 0, key
 /// DELETED: `HIGH_WATER_FILES` falls by one with it).
-const HIGH_WATER: usize = 24;
+/// 24 -> 21 (audit wave E-2, migration 538): `list_events` and `graph_snapshot`
+/// read on the caller's stamped connection (`routes/events.rs` 5 -> 2).
+const HIGH_WATER: usize = 21;
 /// Companion ceiling on the file count. See [`HIGH_WATER`].
 ///
 /// Shard 4 converted 19 sites and did NOT move this: none of its three files
@@ -1276,8 +1280,12 @@ const UNCONVERTED: &[(&str, usize)] = &[
     // caller's viewer before their first insert.
     // 6 -> 5 (backlog 8fcc36a0): `list_events` no longer merges an in-process
     // store, so its `retain_visible_events` call on `state.db_pool` is gone with
-    // it. Removed, not converted; the DO-NOT-CONVERT hold above stands.
-    ("routes/events.rs", 5),
+    // it. Removed, not converted.
+    // 5 -> 2 (audit wave E-2, migration 538): `list_events` and `graph_snapshot`
+    // read on the caller's stamped connection, because `events` now has row
+    // security. What stays is `create_event`: an INSERT every session may make,
+    // and a version number a SECURITY DEFINER function returns.
+    ("routes/events.rs", 2),
     // `routes/experiment_loop.rs` was 20 and is GONE (backlog 30c84267): its
     // five write handlers each run on ONE `AppState::write_as` transaction and
     // `list_experiments` reads on the caller's stamped connection.

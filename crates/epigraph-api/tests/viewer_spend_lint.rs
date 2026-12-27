@@ -1570,6 +1570,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "attributed_agent",
         &["AgentRepository::speaks_for"],
     ),
+    // version counter: one number over the whole event log, no row and no
+    // payload. It runs on the caller's stamped connection and calls migration
+    // 538's SECURITY DEFINER version function: a maximum over the rows
+    // the caller reads would move the snapshot's default version per caller.
+    // The rows themselves come from `list_query`, which takes the viewer.
+    (
+        "events.rs",
+        "graph_snapshot",
+        &["EventRepository::get_latest_version"],
+    ),
     // stamped: timeline.rs reads on the caller's stamped connection, and only
     // for the agent itself or a session the administrator probe admits
     // (backlog 02b9337d). `security_events` row security filters its half;
