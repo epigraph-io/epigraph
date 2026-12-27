@@ -84,6 +84,13 @@ pub struct AddMemberRequest {
     pub agent_id: Uuid,
     /// Member's wrapped key share (hex-encoded encrypted payload)
     pub wrapped_key_share: String,
+    /// The epoch the share was wrapped for: the group's `current_epoch`, as
+    /// given to `epigraph-group wrap --epoch`.
+    ///
+    /// The share is stored only while that epoch is current; otherwise the
+    /// request is refused (409). Required, with no default: every request here
+    /// carries a share, and the server cannot read the epoch out of one.
+    pub expected_epoch: i32,
     /// Role: "admin", "writer", or "reader".
     ///
     /// BREAKING (PR-01): "member" is no longer accepted. It was never storable
@@ -327,7 +334,12 @@ pub async fn create_group(
 /// Add a member to a group.
 ///
 /// The caller must have already wrapped the group base key for the new member
-/// using ECDH key exchange (`wrap_key_for_member`).
+/// using ECDH key exchange (`wrap_key_for_member`), and names the epoch it was
+/// wrapped for.
+///
+/// # Refusals
+/// 409 when that epoch is not the group's current one, naming both; nothing is
+/// written. Read the group again and wrap the current epoch's key.
 ///
 /// # Authorization
 /// `groups:admin` scope AND a live `role='admin'` membership in this group.
@@ -386,15 +398,13 @@ pub async fn add_member(
     // — on the member's machine, long after the admin who submitted it has
     // moved on. Reject at the boundary instead.
     //
-    // Length is all this can check, and the residual is wider than it used to
-    // be: a share is now bound to the group, the epoch and the member it was
-    // wrapped for, and the server holds no key with which to verify any of the
-    // three. A well-formed share bound to the wrong tuple is stored and fails
-    // closed on the member's machine. That is the cost of the server never
-    // holding a group key, not an oversight. Neither side verifies the tuple:
-    // the operator supplies it to the ceremony tool, which contacts no server
-    // and so cannot know the group's live state, and this route stamps the
-    // membership row with the epoch it reads from the database.
+    // Length is all this can check of the bytes: a share is bound to the group,
+    // the epoch and the member it was wrapped for, and the server holds no key
+    // with which to verify any of the three. The epoch is the one that moves,
+    // so the caller states it (`expected_epoch`) and it is compared below. A
+    // share bound to another group or member, or stated for the wrong epoch, is
+    // stored and fails closed on the member's machine. That is the cost of the
+    // server never holding a group key, not an oversight.
     const WRAPPED_KEY_SHARE_BYTES: usize = 12 + 32 + 16;
 
     let wrapped_key_bytes =
@@ -417,32 +427,16 @@ pub async fn add_member(
         }
     })?;
 
-    // Get current epoch. A group with no current epoch is a broken group — it
-    // cannot have been created by `create_group` (which writes epoch 0 in the
-    // same transaction), and pinning the new member to a fabricated epoch 0
-    // would hand them a share that decrypts nothing. "Current" and not "active":
-    // the row may be `rotating` while a removal's re-key obligation is
-    // outstanding, and a newcomer is pinned to it in that state too.
-    let current_epoch = GroupKeyEpochRepository::get_current_epoch_conn(&mut tx, group_id)
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to query current epoch: {e}"),
-        })?
-        .ok_or_else(|| ApiError::Conflict {
-            reason: "Group has no current key epoch; rotate or re-provision it \
-                 before adding members"
-                .to_string(),
-        })?;
-
-    let epoch = current_epoch.epoch;
-
-    // Persist membership
-    let membership_id = GroupMembershipRepository::add_member_conn(
+    // Persist the membership, if the share was wrapped for the epoch that is
+    // current once the locks a rotation takes are held. "Current" and not
+    // "active": the row may be `rotating` while a removal's re-key obligation
+    // is outstanding, and a newcomer is pinned to it in that state too.
+    let outcome = GroupMembershipRepository::add_member_conn(
         &mut tx,
         group_id,
         req.agent_id,
         &wrapped_key_bytes,
-        epoch,
+        req.expected_epoch,
         &req.role,
     )
     .await
@@ -464,6 +458,29 @@ pub async fn add_member(
             message: format!("Failed to add member: {other}"),
         },
     })?;
+    // Returning drops the transaction, which rolls it back.
+    let membership_id = match outcome {
+        epigraph_db::AddMemberOutcome::Added { membership_id } => membership_id,
+        // A group with no current epoch cannot have been created by
+        // `create_group`, which writes epoch 0 in the same transaction. There
+        // is no epoch to pin the newcomer to.
+        epigraph_db::AddMemberOutcome::NoCurrentEpoch => {
+            return Err(ApiError::Conflict {
+                reason: "Group has no current key epoch; rotate or re-provision it \
+                     before adding members"
+                    .to_string(),
+            });
+        }
+        epigraph_db::AddMemberOutcome::EpochMismatch { expected, current } => {
+            return Err(ApiError::Conflict {
+                reason: format!(
+                    "This share was wrapped for epoch {expected}, but the group's current \
+                     epoch is {current}. The member could not open it: wrap the key of epoch \
+                     {current} for this member and submit that share"
+                ),
+            });
+        }
+    };
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit membership: {e}"),
     })?;
@@ -485,7 +502,7 @@ pub async fn add_member(
             group_id,
             agent_id: req.agent_id,
             role: req.role,
-            epoch,
+            epoch: req.expected_epoch,
         }),
     ))
 }

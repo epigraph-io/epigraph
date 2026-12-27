@@ -19,8 +19,8 @@
 mod fixture;
 
 use epigraph_db::{
-    DbError, GroupKeyEpochRepository, GroupMembershipRepository, GroupRepository, RevokeOutcome,
-    RotateOutcome, ScopedPool, SessionGucMode, Viewer,
+    AddMemberOutcome, DbError, GroupKeyEpochRepository, GroupMembershipRepository, GroupRepository,
+    RevokeOutcome, RotateOutcome, ScopedPool, SessionGucMode, Viewer,
 };
 use sqlx::{Connection, PgConnection, PgPool};
 use std::time::Duration;
@@ -431,6 +431,111 @@ async fn a_concurrent_revoke_is_waited_for_and_honoured(pool: PgPool) {
         .await
         .expect("rotate_conn");
     assert_eq!(outcome, rotated(1));
+}
+
+/// The other order of the same pair of locks: a rotation that starts while an
+/// addition is uncommitted waits for it, and then finds the new member on the
+/// live roster. The rotation is refused for its roster instead of leaving that
+/// member at the epoch it retires.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_concurrent_addition_is_waited_for_and_on_the_roster(pool: PgPool) {
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "rotation-add-admin").await;
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "rotation-add-writer").await;
+    let (added, _) = fixture::seed_agent_with_group(&pool, "rotation-add-new").await;
+    let group = keyed_team(&pool, admin, writer).await;
+
+    let mut own = own_connection(&pool).await;
+    let mut addition = own.begin().await.expect("addition");
+    let outcome = GroupMembershipRepository::add_member_conn(
+        &mut addition,
+        group,
+        added,
+        b"added-share",
+        0,
+        "reader",
+    )
+    .await
+    .expect("add_member_conn");
+    assert!(
+        matches!(outcome, AddMemberOutcome::Added { .. }),
+        "{outcome:?}"
+    );
+
+    let rotation = tokio::spawn({
+        let pool = pool.clone();
+        async move { rotate_as(&pool, admin, group, shares(&[admin, writer])).await }
+    });
+    wait_until_blocked(&pool, &rotation).await;
+    addition.commit().await.expect("commit the addition");
+    assert_eq!(
+        finish(rotation).await,
+        RotateOutcome::RosterMismatch {
+            missing: vec![added],
+            unknown: vec![],
+        }
+    );
+    assert_eq!(epochs(&pool, group).await, [(0, "active".to_string())]);
+    assert_eq!(
+        held(&pool, group, added).await,
+        (0, b"added-share".to_vec())
+    );
+}
+
+/// An addition takes the roster before the epoch, as a removal does, so the two
+/// queue. With the epoch alone, a removal would hold the row that an addition of
+/// the same agent then waits for, while itself waiting for the epoch.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_addition_and_a_removal_queue_on_the_roster(pool: PgPool) {
+    let (admin, _) = fixture::seed_agent_with_group(&pool, "add-remove-admin").await;
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "add-remove-writer").await;
+    let (added, _) = fixture::seed_agent_with_group(&pool, "add-remove-new").await;
+    let group = keyed_team(&pool, admin, writer).await;
+
+    let mut own = own_connection(&pool).await;
+    let mut addition = own.begin().await.expect("addition");
+    GroupMembershipRepository::add_member_conn(
+        &mut addition,
+        group,
+        added,
+        b"added-share",
+        0,
+        "reader",
+    )
+    .await
+    .expect("the first addition takes the roster and epoch locks");
+    let removal = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            GroupMembershipRepository::revoke_member_unless_last_admin(&pool, group, writer).await
+        }
+    });
+    wait_until_blocked(&pool, &removal).await;
+    // The removal waits holding nothing this INSERT needs, so it returns: the
+    // live row is still there, and the insert is a duplicate.
+    let duplicate = tokio::time::timeout(
+        Duration::from_secs(20),
+        GroupMembershipRepository::add_member_conn(
+            &mut addition,
+            group,
+            writer,
+            b"again",
+            0,
+            "reader",
+        ),
+    )
+    .await
+    .expect("the addition must not wait for the removal");
+    assert!(
+        matches!(duplicate, Err(DbError::DuplicateKey { .. })),
+        "{duplicate:?}"
+    );
+    addition.rollback().await.expect("rollback");
+    let removed = tokio::time::timeout(Duration::from_secs(20), removal)
+        .await
+        .expect("the removal never unblocked")
+        .expect("removal task")
+        .expect("revoke");
+    assert_eq!(removed, RevokeOutcome::Revoked);
 }
 
 /// A member DERIVED from a role binding (165) holds no row to carry a share:

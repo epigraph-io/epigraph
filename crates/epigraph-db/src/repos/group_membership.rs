@@ -1,6 +1,7 @@
 //! Repository for the `group_memberships` table
 
 use crate::errors::DbError;
+use crate::repos::group_key_epoch::GroupKeyEpochRepository;
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 use tracing::instrument;
@@ -17,6 +18,26 @@ pub struct MembershipRow {
     pub role: String,
     pub joined_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// Outcome of [`GroupMembershipRepository::add_member_conn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddMemberOutcome {
+    /// The membership was inserted at the epoch the caller named.
+    Added {
+        /// The new row's id.
+        membership_id: Uuid,
+    },
+    /// The group has no current key epoch to hold a share for (409).
+    NoCurrentEpoch,
+    /// The share was wrapped for an epoch that is not the group's current one;
+    /// nothing was written (409).
+    EpochMismatch {
+        /// The epoch the caller wrapped the share for.
+        expected: i32,
+        /// The group's current epoch.
+        current: i32,
+    },
 }
 
 /// Outcome of [`GroupMembershipRepository::revoke_member_unless_last_admin`].
@@ -109,7 +130,11 @@ pub enum TeamAuthorityOutcome {
 pub struct GroupMembershipRepository;
 
 impl GroupMembershipRepository {
-    /// Add an agent to a group
+    /// Insert a membership row as given, with no check of `epoch`.
+    ///
+    /// No route or tool calls this: it seeds rosters. A path that stores a
+    /// share a caller wrapped uses [`Self::add_member_conn`], which compares
+    /// the epoch the share was wrapped for with the group's current one.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -123,7 +148,7 @@ impl GroupMembershipRepository {
         role: &str,
     ) -> Result<Uuid, DbError> {
         let mut conn = pool.acquire().await?;
-        Self::add_member_conn(
+        Self::insert_member(
             &mut conn,
             group_id,
             agent_id,
@@ -134,7 +159,7 @@ impl GroupMembershipRepository {
         .await
     }
 
-    /// [`Self::add_member`] over a borrowed connection.
+    /// Add an agent to a group with a key share wrapped for `expected_epoch`.
     ///
     /// `POST /api/v1/groups/:id/members` calls this on the caller's
     /// `ScopedPool::begin_as` transaction (backlog 323773fe), the same one its
@@ -143,10 +168,52 @@ impl GroupMembershipRepository {
     /// `epigraph_is_group_admin(group_id)`, which reads the CONNECTION's
     /// stamped principal; an unstamped connection is refused.
     ///
+    /// # The epoch the share was wrapped for
+    ///
+    /// A wrapped share is bound to its epoch (the wrap AAD) and the server
+    /// holds no key to check that with, so the caller states the epoch. It is
+    /// compared with the current one under the locks a rotation takes
+    /// (`GroupKeyEpochRepository::lock_current_epoch`), which are held until
+    /// the caller's transaction ends: a rotation cannot land between the
+    /// comparison and the row. A mismatch writes nothing.
+    ///
+    /// The locks last only as long as a transaction, so `conn` must be in one.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(conn, wrapped_key_share))]
     pub async fn add_member_conn(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+        agent_id: Uuid,
+        wrapped_key_share: &[u8],
+        expected_epoch: i32,
+        role: &str,
+    ) -> Result<AddMemberOutcome, DbError> {
+        let Some((_, current_epoch, _)) =
+            GroupKeyEpochRepository::lock_current_epoch(conn, group_id).await?
+        else {
+            return Ok(AddMemberOutcome::NoCurrentEpoch);
+        };
+        if expected_epoch != current_epoch {
+            return Ok(AddMemberOutcome::EpochMismatch {
+                expected: expected_epoch,
+                current: current_epoch,
+            });
+        }
+        let membership_id = Self::insert_member(
+            conn,
+            group_id,
+            agent_id,
+            wrapped_key_share,
+            current_epoch,
+            role,
+        )
+        .await?;
+        Ok(AddMemberOutcome::Added { membership_id })
+    }
+
+    async fn insert_member(
         conn: &mut sqlx::PgConnection,
         group_id: Uuid,
         agent_id: Uuid,
@@ -406,12 +473,12 @@ impl GroupMembershipRepository {
     /// still succeed; they serialise on the shared roster, and neither is
     /// refused.
     ///
-    /// `FOR UPDATE` does not prevent an `INSERT`, so a concurrent `add_member`
-    /// can still add an admin the lock set never saw. That direction is safe
-    /// here — it can only make the guard's `EXISTS` true, i.e. permit a removal
-    /// that leaves the group with the admin just added — and it is the same
-    /// pre-existing check-then-act in `add_member` that `rotate_conn` names.
-    /// This function does not close it and does not claim to.
+    /// [`Self::add_member_conn`] takes the same roster lock, so it queues with
+    /// this function. `FOR UPDATE` does not prevent an `INSERT` by a path that
+    /// takes no such lock (the team-group verbs), which can still add an admin
+    /// the lock set never saw. That direction is safe here: it can only make
+    /// the guard's `EXISTS` true, i.e. permit a removal that leaves the group
+    /// with the admin just added.
     ///
     /// # The operator-link lock comes first (backlog f1438bfb)
     ///

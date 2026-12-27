@@ -205,6 +205,7 @@ fn member_body(agent: Uuid, role: &str, seed: &str) -> Value {
     json!({
         "agent_id": agent,
         "wrapped_key_share": wrapped_share(seed),
+        "expected_epoch": 0,
         "role": role,
     })
 }
@@ -270,6 +271,53 @@ async fn a_creator_creates_a_group_and_adds_a_member_on_the_application_role(poo
     ];
     want.sort();
     assert_eq!(live_roster(&pool, group).await, want);
+}
+
+/// The application role takes the same locks and makes the same comparison: a
+/// share wrapped for an epoch the group has left is refused and not stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_for_a_retired_epoch_is_refused_on_the_application_role(pool: PgPool) {
+    let admin = seed_agent(&pool, "add-epoch-admin").await;
+    let member = seed_agent(&pool, "add-epoch-new").await;
+    let group = seeded_group(&pool, admin, "add-epoch").await;
+    for sql in [
+        "UPDATE group_key_epochs SET status = 'retired', retired_at = now() WHERE group_id = $1",
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 1, 'active')",
+    ] {
+        sqlx::query(sql)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .expect("advance the epoch");
+    }
+    let before = live_roster(&pool, group).await;
+
+    let uri = format!("/api/v1/groups/{group}/members");
+    let mut body = member_body(member, "reader", "add-epoch-share");
+    let (status, answer) = send(
+        app_role_router(&pool).await,
+        Method::POST,
+        &uri,
+        admin,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(live_roster(&pool, group).await, before, "no row written");
+
+    body["expected_epoch"] = json!(1);
+    let (status, answer) = send(
+        app_role_router(&pool).await,
+        Method::POST,
+        &uri,
+        admin,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert!(live_roster(&pool, group)
+        .await
+        .contains(&(member, "reader".to_string(), 1)));
 }
 
 /// The member route on its own, for an admin whose group was created out of

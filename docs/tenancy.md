@@ -2678,6 +2678,27 @@ key against its current epoch and wrap it for every live member; sending the
 same shares with another number would store shares nobody can unwrap. A retry
 after a lost answer gets the same `409` if the first attempt was applied.
 
+### A new member's share names its epoch too
+
+The body of `POST /api/v1/groups/:id/members` carries `expected_epoch`, the epoch
+the share was wrapped for: the group's `current_epoch`, the number given to
+`epigraph-group wrap --epoch`. It is required, and `epigraph-group wrap` and
+`rewrap` print it in `add_member_request`.
+
+```json
+{ "agent_id": "…", "wrapped_key_share": "…", "expected_epoch": 3, "role": "writer" }
+```
+
+It is compared with the current epoch under the locks a rotation takes, so a
+rotation and an addition on one group queue. When the epochs differ the answer is
+`409`, which names both, and no row is written: read the group again and wrap the
+current epoch's key for the member. When the addition comes first, a rotation
+prepared without that member is refused for its roster.
+
+These two routes are the only ones that store a share a caller wrapped. The
+team-group verbs, invitations, operator links, personal groups and communities
+write an empty share, so they take no epoch.
+
 ### Rotation is refused when the outgoing key is unrecoverable
 
 `POST /api/v1/groups/:id/rotate` answers `409` unless the epoch it is about to

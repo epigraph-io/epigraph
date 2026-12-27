@@ -212,6 +212,62 @@ impl GroupKeyEpochRepository {
         Ok(row)
     }
 
+    /// Lock `group_id`'s roster and then its current key epoch, for the life of
+    /// the caller's transaction, and return that epoch's `(id, epoch,
+    /// wrapped_key)`; `None` when the group has no current epoch.
+    ///
+    /// Everything that stores a caller's wrapped share goes through here before
+    /// it compares the epoch the share was wrapped for: [`Self::rotate_conn`]
+    /// and `GroupMembershipRepository::add_member_conn`. They therefore queue
+    /// on one group, and the epoch each one compares with cannot move before it
+    /// commits.
+    pub(crate) async fn lock_current_epoch(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+    ) -> Result<Option<(Uuid, i32, Option<Vec<u8>>)>, DbError> {
+        // THE UNREVOKED ROSTER IS LOCKED FIRST, and the order is load-bearing.
+        // `GroupMembershipRepository::revoke_member_unless_last_admin` locks
+        // `group_memberships` and then `group_key_epochs`; taking them the
+        // other way round here would let a caller holding the epoch row wait
+        // on a removal holding the roster while that removal waited on the
+        // epoch row.
+        //
+        // Every unrevoked row, lapsed ones INCLUDED: the removal path locks the
+        // same rows in the same order. Do not narrow this statement to live
+        // members; a rotation reads the live roster separately. Only the LOCK
+        // is wanted here, not the rows.
+        sqlx::query(
+            r#"
+            SELECT agent_id
+            FROM group_memberships
+            WHERE group_id = $1 AND revoked_at IS NULL
+            ORDER BY agent_id
+            FOR UPDATE
+            "#,
+        )
+        .bind(group_id)
+        .execute(&mut *conn)
+        .await?;
+
+        // A statement of its own, so that after a wait on the roster it sees
+        // the epoch the transaction ahead has just committed.
+        let current = sqlx::query_as(
+            r#"
+            SELECT id, epoch, wrapped_key
+            FROM group_key_epochs
+            WHERE group_id = $1 AND status IN ('active', 'rotating')
+            ORDER BY (status = 'active') DESC, epoch DESC
+            LIMIT 1
+            FOR UPDATE
+            "#,
+        )
+        .bind(group_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+        Ok(current)
+    }
+
     /// Retire epoch N, create epoch N+1 and re-wrap every live member's share —
     /// in ONE transaction, gated on the retiring epoch's key being recoverable.
     ///
@@ -304,11 +360,11 @@ impl GroupKeyEpochRepository {
     /// held, so what committed while this transaction waited is seen: a lapsed
     /// member's share is refused, and a member added meanwhile is `missing`.
     ///
-    /// The row lock does NOT close a concurrent `add_member`: row locks do not
-    /// prevent an INSERT, so a member added after that read lands at epoch
-    /// N and is not re-wrapped here. That is the pre-existing check-then-act in
-    /// `add_member`, not one this function introduces, and the guarantee is
-    /// therefore stated over the roster the transaction saw.
+    /// `GroupMembershipRepository::add_member_conn` takes the same two locks
+    /// before it stores a share, so an addition is either committed before that
+    /// read, and its member is on the roster here, or waits for this rotation
+    /// and is then refused for its epoch. The row lock does not stop an INSERT
+    /// by a path that takes no such lock; those paths store no share.
     ///
     /// The group creator's row is included, and that is deliberate:
     /// `GroupRepository::create_with_admin` writes their `wrapped_key_share`
@@ -339,44 +395,7 @@ impl GroupKeyEpochRepository {
         expected_epoch: i32,
         shares: &[(Uuid, Vec<u8>)],
     ) -> Result<RotateOutcome, DbError> {
-        // THE UNREVOKED ROSTER IS LOCKED FIRST, and the order is load-bearing.
-        // `GroupMembershipRepository::revoke_member_unless_last_admin` locks
-        // `group_memberships` and then `group_key_epochs`; taking them the
-        // other way round here would let a rotation holding the epoch row wait
-        // on a removal holding the roster while that removal waited on the
-        // epoch row.
-        //
-        // Every unrevoked row, lapsed ones INCLUDED: the removal path locks the
-        // same rows in the same order. Do not narrow this statement to live
-        // members; the live roster is read further down. Only the LOCK is
-        // wanted here, not the rows.
-        sqlx::query(
-            r#"
-            SELECT agent_id
-            FROM group_memberships
-            WHERE group_id = $1 AND revoked_at IS NULL
-            ORDER BY agent_id
-            FOR UPDATE
-            "#,
-        )
-        .bind(group_id)
-        .execute(&mut *conn)
-        .await?;
-
-        // The epoch being retired, locked for the life of the transaction.
-        let current: Option<(Uuid, i32, Option<Vec<u8>>)> = sqlx::query_as(
-            r#"
-            SELECT id, epoch, wrapped_key
-            FROM group_key_epochs
-            WHERE group_id = $1 AND status IN ('active', 'rotating')
-            ORDER BY (status = 'active') DESC, epoch DESC
-            LIMIT 1
-            FOR UPDATE
-            "#,
-        )
-        .bind(group_id)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let current = Self::lock_current_epoch(conn, group_id).await?;
 
         let Some((current_id, current_epoch, current_wrapped_key)) = current else {
             return Ok(RotateOutcome::NoCurrentEpoch);

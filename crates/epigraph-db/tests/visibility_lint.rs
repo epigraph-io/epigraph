@@ -4075,16 +4075,33 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "get_current_epoch_conn",
         "READ of `group_key_epochs`, which carries neither `visibility` nor `owner_group_id`. Its \
          control is migration 077 section 8's group_key_epochs_tenancy policy (live members of \
-         the group), which selects on the CONNECTION; the member and read routes call it on the \
-         stamped connection their membership check ran on.",
+         the group), which selects on the CONNECTION; the read route calls it on the stamped \
+         connection its membership check ran on.",
+    ),
+    (
+        "group_key_epoch.rs",
+        "lock_current_epoch",
+        "LOCK of one group's unrevoked `group_memberships` rows, then of its current \
+         `group_key_epochs` row, for `rotate_conn` and `add_member_conn` (crate-private). Neither \
+         table carries `visibility` or `owner_group_id`, and narrowing the lock to a viewer's \
+         rows would let a rotation and a member write pass each other. Both routes have checked \
+         group admin on the same stamped transaction, and migration 077's policies on the two \
+         tables select on that CONNECTION.",
     ),
     (
         "group_membership.rs",
         "add_member_conn",
         "WRITE. One `group_memberships` INSERT for POST /api/v1/groups/:id/members, on the \
-         caller's stamped transaction after `require_group_admin_conn` on the same connection. \
+         caller's stamped transaction after `require_group_admin_conn` on the same connection, \
+         once the roster and epoch locks are held and the named epoch is the current one. \
          group_memberships_tenancy's WITH CHECK (`epigraph_is_group_admin`, keyed on the \
          stamped principal) is the control; an INSERT has no read for a viewer marker to filter.",
+    ),
+    (
+        "group_membership.rs",
+        "insert_member",
+        "WRITE. The INSERT of `add_member_conn`, private to the repository and under the same \
+         control; `add_member`, which seeds rosters, is its other caller.",
     ),
     (
         "group_membership.rs",
