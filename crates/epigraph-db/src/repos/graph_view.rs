@@ -797,6 +797,7 @@ impl GraphViewRepository {
                     ($2::text[] IS NULL OR e.relationship = ANY($2::text[])) AS is_allowed
              FROM edges e
              WHERE e.source_id = ANY($1) AND e.target_id = ANY($1)
+               AND (e.valid_to IS NULL OR e.valid_to > now())
                /* {EDGE_VISIBILITY:e} */",
             3,
         );

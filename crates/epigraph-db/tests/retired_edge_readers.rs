@@ -300,3 +300,14 @@ async fn theme_neighborhood_weight_skips_a_retired_edge(pool: PgPool) {
         edges[0].weight
     );
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn cluster_node_edges_skip_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let viewer = public_viewer(&pool).await;
+    let rows = GraphViewRepository::cluster_node_edges(&pool, &viewer, &star.all(), None)
+        .await
+        .expect("cluster_node_edges");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
+    assert_eq!(got, star.in_force());
+}
