@@ -1068,7 +1068,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE through migration 207's principal-bound app-callable definer \
          `epigraph_submit_bug_report` on the reporter's STAMPED connection: the definer takes the \
          author from the stamped session and the owner group from the instance's settings row, \
-         never from an argument, and answers only the new row's id and timestamp. Nothing is \
+         never from an argument, and answers only the new row's id and timestamp. Before it, the \
+         stamped principal's own id is read to take that author's claim lock. Nothing is \
          read back to the caller; the viewer is spent on the stamp.",
     ),
     (

@@ -5,15 +5,18 @@
 //! lock `ClaimRepository::lock_content_hash_agent` takes for every Rust claim
 //! writer has to be taken there too, on the same key:
 //!
-//! * `both_sides_lock_the_same_key`: the advisory locks a report holds are the
-//!   Rust helper's for the same pair, modes included, plus 207's per-reporter one. Neither key
-//!   is written down here: a change of either side alone fails.
+//! * `both_sides_lock_the_same_key`: the advisory locks the function takes by
+//!   itself, and those a report holds, are the Rust helper's for the same pair,
+//!   modes included, plus 207's per-reporter one. Neither key is written down
+//!   here: a change of either side alone fails.
 //! * `a_create_or_get_waits_for_an_open_report_and_returns_it`: what the lock
 //!   is for. Two sessions of the application role, one text, one agent.
 //! * `a_report_waits_for_the_pair_before_its_reporter_lock`: the pair comes
 //!   before every other lock of the call, as in the Rust writers.
 //! * `a_report_waits_for_a_bulk_writer_of_its_agent`: a bulk writer's lock on
-//!   the agent stands in for its pairs, and a report respects it.
+//!   the agent stands in for its pairs, and the function respects it.
+//! * `a_report_behind_a_bulk_writer_is_refused_after_three_seconds`: through
+//!   `submit_conn` that wait is as short as any other single writer's.
 //! * `a_repeated_report_is_filed_again`: the lock adds no lookup. The answer
 //!   to a report that already exists is what it was: a new receipt.
 //! * `the_513_undo_and_redo`: `docs/runbooks/513-undo.sql` returns the catalog
@@ -100,6 +103,23 @@ async fn submit_as(pool: &PgPool, agent: Uuid, input: &BugReportInput) -> BugRep
         .expect("filed");
     tx.commit().await.expect("commit");
     r
+}
+
+/// Call the function alone, without what `submit_conn` does before it.
+async fn submit_by_sql(conn: &mut PgConnection, input: &BugReportInput) -> Uuid {
+    let content = input.content();
+    sqlx::query_scalar(
+        "SELECT claim_id FROM public.epigraph_submit_bug_report( \
+             $1, $2, NULL, NULL, NULL, NULL, $3, $4, $5, NULL)",
+    )
+    .bind(&input.title)
+    .bind(&input.description)
+    .bind(&content)
+    .bind(ContentHasher::hash(content.as_bytes()).as_slice())
+    .bind(ContentHasher::hash(input.evidence_text().as_bytes()).as_slice())
+    .fetch_one(conn)
+    .await
+    .expect("filed")
 }
 
 async fn pid_of(conn: &mut PgConnection) -> i32 {
@@ -192,25 +212,30 @@ async fn both_sides_lock_the_same_key(pool: PgPool) {
         let input = report(title);
         let hash = ContentHasher::hash(input.content().as_bytes());
         let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
-        let mut tx = scoped.begin_as(&viewer).await.expect("stamped");
-        let pid = pid_of(&mut tx).await;
-        assert_eq!(
-            advisory_locks(&pool, pid, true).await,
-            BTreeSet::new(),
-            "CALIBRATION: the stamped transaction holds no lock yet"
-        );
-        BugReportRepository::submit_conn(&mut tx, &input)
-            .await
-            .expect("filed");
-        let held = advisory_locks(&pool, pid, true).await;
-        tx.commit().await.expect("commit");
-
         let mut expected = rust_keys(&pool, hash.as_slice(), agent).await;
         expected.extend(reporter_keys(&pool, agent).await);
-        assert_eq!(
-            held, expected,
-            "{title}: the pair's lock and the reporter's"
-        );
+        for by_sql in [true, false] {
+            let mut tx = scoped.begin_as(&viewer).await.expect("stamped");
+            let pid = pid_of(&mut tx).await;
+            assert_eq!(
+                advisory_locks(&pool, pid, true).await,
+                BTreeSet::new(),
+                "CALIBRATION: the stamped transaction holds no lock yet"
+            );
+            if by_sql {
+                submit_by_sql(&mut tx, &input).await;
+            } else {
+                BugReportRepository::submit_conn(&mut tx, &input)
+                    .await
+                    .expect("filed");
+            }
+            let held = advisory_locks(&pool, pid, true).await;
+            tx.commit().await.expect("commit");
+            assert_eq!(
+                held, expected,
+                "{title} (by sql: {by_sql}): the pair's lock and the reporter's"
+            );
+        }
     }
 }
 
@@ -321,12 +346,9 @@ async fn a_report_waits_for_the_pair_before_its_reporter_lock(pool: PgPool) {
     );
 }
 
-/// A bulk writer holds one lock on its agent in place of its pairs. A report by
-/// that agent waits for it whatever the content; another agent's does not.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_report_waits_for_a_bulk_writer_of_its_agent(pool: PgPool) {
-    let (agent, _) = intake_reporter(&pool, "bdl-bulk").await;
-    let (other, _) = fixture::seed_human_operator(&pool, "bdl-bulk-other").await;
+/// A transaction that holds `agent`'s lock as a whole, as a bulk writer past the
+/// pair limit does.
+async fn bulk_writer_of(pool: &PgPool, agent: Uuid) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let pairs: Vec<(Vec<u8>, Uuid)> = (0..=ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
         .map(|i| {
             let hash = ContentHasher::hash(format!("bulk {i}").as_bytes());
@@ -337,6 +359,16 @@ async fn a_report_waits_for_a_bulk_writer_of_its_agent(pool: PgPool) {
     ClaimRepository::lock_content_hash_agents(&mut bulk, &pairs)
         .await
         .expect("lock the bulk");
+    bulk
+}
+
+/// A bulk writer holds one lock on its agent in place of its pairs. The function
+/// waits for it whatever the content; another agent's report does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_report_waits_for_a_bulk_writer_of_its_agent(pool: PgPool) {
+    let (agent, _) = intake_reporter(&pool, "bdl-bulk").await;
+    let (other, _) = fixture::seed_human_operator(&pool, "bdl-bulk-other").await;
+    let bulk = bulk_writer_of(&pool, agent).await;
 
     submit_as(&pool, other, &report("another agent's")).await;
 
@@ -346,9 +378,7 @@ async fn a_report_waits_for_a_bulk_writer_of_its_agent(pool: PgPool) {
     let task = tokio::spawn(async move {
         let mut tx = scoped.begin_as(&viewer).await.expect("stamped");
         pid_tx.send(pid_of(&mut tx).await).expect("send the pid");
-        BugReportRepository::submit_conn(&mut tx, &report("in no bulk pair"))
-            .await
-            .expect("filed");
+        submit_by_sql(&mut tx, &report("in no bulk pair")).await;
         tx.commit().await.expect("commit");
     });
     let pid = pid_rx.await.expect("the report's pid");
@@ -359,6 +389,50 @@ async fn a_report_waits_for_a_bulk_writer_of_its_agent(pool: PgPool) {
         .expect("the report ends")
         .expect("join");
     assert!(waited.is_some(), "the report waits for the bulk writer");
+}
+
+/// Through `submit_conn` a report gives up after `AGENT_LOCK_WAIT` with the
+/// refusal a caller can retry, and stores nothing. Sent again after the bulk
+/// writer's end, it is filed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_report_behind_a_bulk_writer_is_refused_after_three_seconds(pool: PgPool) {
+    let (agent, _) = intake_reporter(&pool, "bdl-refused").await;
+    let bulk = bulk_writer_of(&pool, agent).await;
+    let input = report("behind a large ingest");
+    let hash = ContentHasher::hash(input.content().as_bytes());
+    let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
+    let scoped = app(&pool).await;
+
+    let mut tx = scoped.begin_as(&viewer).await.expect("stamped");
+    let asked = std::time::Instant::now();
+    let refused = tokio::time::timeout(
+        Duration::from_secs(20),
+        BugReportRepository::submit_conn(&mut tx, &input),
+    )
+    .await
+    .expect("it gives up by itself")
+    .expect_err("refused");
+    let waited = asked.elapsed();
+    tx.rollback().await.expect("roll back");
+    assert!(refused.is_lock_conflict_refusal(), "{refused:?}");
+    let limit = ClaimRepository::AGENT_LOCK_WAIT;
+    assert_eq!(limit, Duration::from_secs(3));
+    assert!(
+        waited >= limit && waited < limit + Duration::from_secs(5),
+        "{waited:?}"
+    );
+    assert_eq!(
+        current_rows(&pool, hash.as_slice(), agent).await,
+        Vec::<Uuid>::new(),
+        "nothing was stored"
+    );
+
+    bulk.commit().await.expect("release");
+    let filed = submit_as(&pool, agent, &input).await;
+    assert_eq!(
+        current_rows(&pool, hash.as_slice(), agent).await,
+        vec![filed.claim_id]
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
