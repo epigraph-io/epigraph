@@ -429,7 +429,7 @@ async fn the_513_undo_and_redo(pool: PgPool) {
     let migration = repo_file("migrations/513_bug_report_dedup_lock.sql");
     let undo = repo_file("docs/runbooks/513-undo.sql");
 
-    migrate_to(&pool, 500).await;
+    migrate_to(&pool, 512).await;
     let below = functions(&pool).await;
     migrate_to(&pool, 513).await;
     let at = functions(&pool).await;
