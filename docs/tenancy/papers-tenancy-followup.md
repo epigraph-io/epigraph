@@ -339,8 +339,9 @@ publicize or share had taken out of that group. Its answer lists each one; `dry_
   records is not enough, since everybody sees the merge, nor is a value without an ORCID's form and
   check digit. The dry run lists the documents and writers that give each ORCID. The merged row
   stays public as it was, and the ingest finds the surviving node, because the authorships that
-  record the ORCID are there. The merge and a public ingest of that author wait for each other
-  (`IngestAuthorRepository::hold_identities_conn`), so no credit lands on the merged node. The undo
+  record the ORCID are there. The merge and an ingest that may credit that author, by ORCID, by
+  name or by `agent_id`, wait for each other (`IngestAuthorRepository::hold_identities_conn`), so no
+  credit lands on the merged node. An `agent_id` that was merged away names the survivor. The undo
   keeps the pair distinct, and the survivor from every other public node of that ORCID.
 * `epigraph_revert_agent_merge(merge id, code)`, maintenance only, puts every recorded row back.
   Edges written to the surviving node after the merge stay with it. If the group has ingested the

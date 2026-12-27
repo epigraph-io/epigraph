@@ -292,8 +292,14 @@ const QUEUED_WALK_PATIENCE: std::time::Duration = std::time::Duration::from_secs
 const QUEUED_WALK_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `walk`, run again after `pause` as long as it is refused over a lock
-/// ([`ServiceError::is_lock_conflict_refusal`]: nothing was written), until
-/// `patience` is over. Any other answer, and the last refusal, is returned.
+/// ([`ServiceError::is_lock_conflict_refusal`]) or ended to resolve a deadlock
+/// ([`ServiceError::is_deadlock`]), until `patience` is over. Any other answer,
+/// and the last of these, is returned.
+///
+/// Safe to repeat: the document walk is one transaction, both answers undo all
+/// of it, and after its commit it returns no error. Nothing outside the
+/// transaction is done before the commit, and the next run reads everything
+/// again.
 async fn again_while_refused<T, F>(
     patience: std::time::Duration,
     pause: std::time::Duration,
@@ -305,8 +311,14 @@ where
     let started = std::time::Instant::now();
     loop {
         match walk().await {
-            Err(e) if e.is_lock_conflict_refusal() && started.elapsed() < patience => {
-                tracing::info!("a queued document ingest waits for other large ingests to end");
+            Err(e)
+                if (e.is_lock_conflict_refusal() || e.is_deadlock())
+                    && started.elapsed() < patience =>
+            {
+                tracing::info!(
+                    deadlock = e.is_deadlock(),
+                    "a queued document ingest gave way to another writer and runs again"
+                );
                 tokio::time::sleep(pause).await;
             }
             answer => return answer,
@@ -618,10 +630,48 @@ fn queued_response(
 mod tests {
     use super::*;
 
-    /// A queued walk is run again after the retryable refusal, and only after
-    /// that one, until its patience ends.
+    /// A database error with this SQLSTATE.
+    #[derive(Debug)]
+    struct Coded(&'static str);
+
+    impl std::fmt::Display for Coded {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Coded {}
+
+    impl sqlx::error::DatabaseError for Coded {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn coded(code: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(Coded(code)))
+    }
+
+    /// A queued walk is run again after the retryable refusal and after a
+    /// deadlock, however the error reached it, and only after those, until its
+    /// patience ends.
     #[tokio::test]
-    async fn a_queued_walk_is_run_again_only_after_a_lock_refusal() {
+    async fn a_queued_walk_is_run_again_only_after_a_lock_refusal_or_a_deadlock() {
         use std::time::Duration;
         let busy = || internal_error(epigraph_db::bulk_claims_refusal());
         let tries = &std::cell::Cell::new(0);
@@ -642,10 +692,28 @@ mod tests {
         let long = Duration::from_secs(60);
         run(long, 2, busy).await.expect("the third try succeeds");
         assert_eq!(tries.get(), 3);
-        run(long, 2, || invalid_params("no"))
-            .await
-            .expect_err("another error ends it");
-        assert_eq!(tries.get(), 1);
+        for deadlock in [
+            (|| internal_error(coded("40P01"))) as fn() -> ServiceError,
+            || internal_error(epigraph_db::DbError::from(coded("40P01"))),
+            || crate::errors::db_caller_error(epigraph_db::DbError::from(coded("40P01"))),
+        ] {
+            run(long, 2, deadlock).await.expect("run again");
+            assert_eq!(tries.get(), 3);
+            run(Duration::ZERO, 2, deadlock)
+                .await
+                .expect_err("no patience");
+            assert_eq!(tries.get(), 1);
+        }
+        for other in [
+            (|| invalid_params("no")) as fn() -> ServiceError,
+            || internal_error(coded("40001")),
+            || internal_error(epigraph_db::DbError::from(coded("23514"))),
+        ] {
+            run(long, 2, other)
+                .await
+                .expect_err("another error ends it");
+            assert_eq!(tries.get(), 1);
+        }
         let last = run(Duration::ZERO, 2, busy).await.expect_err("no patience");
         assert!(last.is_lock_conflict_refusal());
         assert_eq!(tries.get(), 1);

@@ -7772,12 +7772,7 @@ impl ClaimRepository {
     /// (POST /claims, `create_or_get`, a consolidation, a supersession,
     /// `add_step`, `evolve_step`) takes its pair and its text's lock the same
     /// way, in one call and in key order, before its row locks, so it closes no
-    /// cycle either. The whole order is: a public ingest's shared lock against a
-    /// merge of its authors (`IngestAuthorRepository::hold_identities_conn`; the
-    /// merge takes it first and none of the locks below but agent rows), the
-    /// author agents an ingest creates (their identity locks, then their rows),
-    /// the pairs, then a workflow's plan lock, then claim rows in id order. Both
-    /// ingest walks create their authors before they lock the pairs. The
+    /// cycle either ("The order of all locks", below). The
     /// step writers therefore lock the pair before
     /// `WorkflowRepository::lock_for_plan_edit`, and an outcome report locks its
     /// companion's before the reported workflow's rows.
@@ -7794,6 +7789,39 @@ impl ClaimRepository {
     /// from rows it must lock first. It takes its agent's lock before them
     /// ([`Self::lock_claim_author`]); the text it writes is its own, so its pair
     /// is no wait.
+    ///
+    /// # The order of all locks
+    ///
+    /// A transaction takes those of these locks that it needs in this order,
+    /// each kind at once, and takes no shared one that it later raises:
+    ///
+    /// 1. The locks against a merge of an author
+    ///    (`'epigraph:author-merge:...'`), in byte order: a document ingest,
+    ///    whatever its scope, holds shared the ones of every public author it
+    ///    may credit (`IngestAuthorRepository::hold_identities_conn`), and a
+    ///    merge takes the ones of the record it closes exclusively.
+    /// 2. The document's `papers` row (`PaperRepository::get_or_create_stored`).
+    ///    If it then lists an author whose lock is not held, the ingest gives 1
+    ///    and 2 back and takes both again.
+    /// 3. For each author an ingest creates, its identity's lock, in byte order
+    ///    (`IngestAuthorRepository::lock_identities_conn`); then `agents` rows,
+    ///    in id order where several are locked.
+    /// 4. The bulk slots, ascending ("Bulk slots", below).
+    /// 5. The agents' locks, in key order ("Two levels", below).
+    /// 6. The pairs and the texts together, in key order.
+    /// 7. A workflow's plan lock (`WorkflowRepository::lock_for_plan_edit`).
+    /// 8. Claim rows, in id order, and what is written about them.
+    ///
+    /// A merge of two authors takes 1, the two rows of 3, and then the edges of
+    /// the record it closes: whoever holds one of those edges never waits for a
+    /// lock of 1, so the merge ends.
+    ///
+    /// The acts that change who reads a claim (publicize, share, take back) start
+    /// at the other end, because the claims tell them the rest: claim rows,
+    /// their edges, the document's row, its authors. One of them and an ingest
+    /// of the same document can therefore wait for each other. PostgreSQL then
+    /// ends one of the two (`40P01`), which has written nothing: the caller sends
+    /// it again, and a queued ingest runs again by itself.
     ///
     /// # Two levels: the pair, or the whole agent
     ///
@@ -7845,8 +7873,8 @@ impl ClaimRepository {
     /// waits for them in ascending order, at most [`Self::BULK_SLOT_WAIT`], and
     /// is then refused with [`crate::errors::bulk_claims_refusal`]: nothing was
     /// written and the caller retries. A waiting writer holds none of the locks
-    /// that the holder of a slot may still wait for, only its authors' (above)
-    /// and its paper's row, so no cycle closes. A transaction that already holds
+    /// that the holder of a slot may still wait for, only those before the slots
+    /// in the order above, so no cycle closes. A transaction that already holds
     /// a dedup lock and needs more slots never waits: it gets them at once or
     /// the refusal.
     ///
@@ -7881,8 +7909,7 @@ impl ClaimRepository {
     ///
     /// Two writers that ask for one pair's lock always meet: on the pair, or on
     /// the agent, whatever limit each of them had. The order is the agents'
-    /// locks in key order, then the pairs and the texts together in key order;
-    /// both come where "the pairs" are named above.
+    /// locks in key order, then the pairs and the texts together in key order.
     ///
     /// The creates that follow an exclusive lock must not take their pairs
     /// after all, so the transaction notes the agent in a transaction-local

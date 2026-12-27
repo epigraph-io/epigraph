@@ -101,6 +101,22 @@ impl ServiceError {
         matches!(self, Self::Repository(e) | Self::Write(e) | Self::Fault(Fault::Db(e))
             if e.is_lock_conflict_refusal())
     }
+
+    /// Whether PostgreSQL ended the call's transaction because it and another
+    /// one waited for each other (`40P01`,
+    /// [`epigraph_db::DbError::is_deadlock`]): nothing was written, and the
+    /// same call can be sent again.
+    #[must_use]
+    pub fn is_deadlock(&self) -> bool {
+        match self {
+            Self::Repository(e) | Self::Write(e) | Self::Fault(Fault::Db(e)) => e.is_deadlock(),
+            Self::Fault(Fault::Sqlx(e)) => e
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .is_some_and(|c| c == "40P01"),
+            _ => false,
+        }
+    }
 }
 
 /// The typed cause of a [`ServiceError::Fault`].

@@ -1494,8 +1494,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `agents_identity` on the walk's stamped transaction),
     // `AgentDisclosureRepository::disclosure` and `AgentDisclosureRepository::names`
     // (migration 309's rule on the walk's stamped transaction, a definer that applies its
-    // own audience); write (locks): `IngestAuthorRepository::hold_identities_conn`, shared
-    // advisory locks on the public identities about to be looked up, it reads nothing.
+    // own audience).
     (
         "epigraph-service/src/ingest_authors.rs",
         "resolve_document_authors",
@@ -1504,7 +1503,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AgentDisclosureRepository::names",
             "AgentLookupRepository::author_nodes",
             "AgentLookupRepository::exact_name_candidates",
-            "IngestAuthorRepository::hold_identities_conn",
             "SystemAgentRepository::registered_agent_ids",
             "attributions",
             "check_explicit_author_ids",
@@ -1548,16 +1546,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `ClaimRepository::update_trace_id_conn`,
     // `EdgeRepository::create_if_absent_including_retracted_signed_conn`,
     // `EdgeRepository::create_processed_by_stamp_if_absent_signed_conn`,
-    // `EvidenceRepository::create`, `PaperRepository::get_or_create_stored`,
-    // `ReasoningTraceRepository::create`,
+    // `EvidenceRepository::create`, `ReasoningTraceRepository::create`,
     // `epigraph_db::create_ingest_written_edge_if_absent_conn`,
     // `epigraph_db::create_ingest_author_edge_if_absent_conn`, `label_resolved_claim`,
     // `persist_planned_claim`; opener: `begin_ingest_tx`; authority:
     // `resolve_ingest_visibility`; stamped: `PaperRepository::licence`, read by the id the
-    // write returned on the same stamped transaction. Since
-    // migration 246 `PaperRepository::get_or_create_stored` writes `papers` in the ingest's declared
-    // scope on that stamped transaction (`begin_ingest_tx`), not on `server.pool`; since
-    // backlog b995f117 it is the only write of that row on the detached path too. The one
+    // write of the row returned (`hold_authors_and_paper_row`, below) on the same stamped
+    // transaction. Since backlog b995f117 that is the only write of that row on the
+    // detached path too. The one
     // document walk (backlog 3716a30b): the full ingests (`do_ingest_document_reporting`,
     // `ingest_document_walk`) and the spine ingest (`do_ingest_document_spine`) are thin
     // wrappers over it, with no SQL of their own; the spine level takes no atom lock and
@@ -1609,7 +1605,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_processed_by_stamp_if_absent_signed_conn",
             "EvidenceRepository::create",
             "PaperRepository::find_in_scope",
-            "PaperRepository::get_or_create_stored",
             "PaperRepository::licence",
             "ReasoningTraceRepository::create",
             "WorkflowRepository::exists",
@@ -1626,6 +1621,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_source_digest",
             "resolve_ingest_visibility",
             "write_claim_link",
+        ],
+    ),
+    // write (locks): `IngestAuthorRepository::hold_identities_conn`, shared advisory locks
+    // on the public identities the walk may credit (read through the viewer by
+    // `author_merge_locks`), it reads nothing; write:
+    // `PaperRepository::get_or_create_stored`, the `papers` row in the ingest's declared
+    // scope on the walk's stamped transaction, which returns that row's id and title.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "hold_authors_and_paper_row",
+        &[
+            "IngestAuthorRepository::hold_identities_conn",
+            "PaperRepository::get_or_create_stored",
         ],
     ),
     // stamped: `EdgeRepository::is_in_force` on an edge the walk just wrote or

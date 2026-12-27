@@ -1371,6 +1371,466 @@ async fn an_ingest_waits_for_a_merge_of_its_author(pool: PgPool) {
     assert!(waited, "the ingest waited for the merge");
 }
 
+/// Another public record of `orcid`, credited on a public document of its own
+/// beside `doi`'s, as a race of two ingests left it.
+async fn second_record(pool: &PgPool, by: Uuid, orcid: &str, doi: &str) -> Uuid {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind) \
+         VALUES (sha256(gen_random_uuid()::text::bytea), 'Same Person', 'seed-derived') \
+         RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("record");
+    let mut tx = pool.begin().await.expect("tx");
+    recorded_credit(&mut tx, id, by, orcid, &format!("{doi}-same"), doi).await;
+    tx.commit().await.expect("commit");
+    id
+}
+
+/// `author` credited by `by`'s ingest, by ORCID, on a new public document
+/// `doi` of the group that has `like`.
+async fn recorded_credit(
+    tx: &mut sqlx::PgConnection,
+    author: Uuid,
+    by: Uuid,
+    orcid: &str,
+    doi: &str,
+    like: &str,
+) {
+    sqlx::query("SELECT set_config('epigraph.ingest_written_edge', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("declare the ingest");
+    sqlx::query(
+        "WITH p AS (INSERT INTO papers (doi, title, visibility, owner_group_id) \
+                    SELECT $3, 'T', 'public', owner_group_id FROM papers WHERE doi = $4 \
+                    RETURNING id) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         SELECT $1, 'agent', p.id, 'paper', 'authored', $2 FROM p",
+    )
+    .bind(author)
+    .bind(json!({"position": 0, "ingest_written": {
+        "tool": "test", "by": by, "author_orcid": orcid, "author_spelling": "Lena Orr"}}))
+    .bind(doi)
+    .bind(like)
+    .execute(&mut *tx)
+    .await
+    .expect("its credit");
+}
+
+/// The gate an ingest of these tests stops at while [`shut`] holds it.
+const GATE: i64 = 4242;
+
+/// Where an ingest stops: once it has looked its authors up and before it
+/// credits them (a read of `system_agents` after the paper row's write), or
+/// right after that write.
+enum Stop {
+    BeforeTheCredits,
+    AfterThePaperRow,
+}
+
+async fn stop_ingests(pool: &PgPool, at: Stop) {
+    let reads_the_registry = "ALTER TABLE public.system_agents ENABLE ROW LEVEL SECURITY; \
+        ALTER TABLE public.system_agents DISABLE TRIGGER system_agents_guard_insert; \
+        INSERT INTO agents (public_key, display_name) VALUES (sha256('registry'), 'Registry'); \
+        INSERT INTO public.system_agents (role, agent_id, registered_public_key, reason) \
+          SELECT 'workflow-ingest', id, public_key, 'test' FROM agents \
+           WHERE display_name = 'Registry'; \
+        CREATE FUNCTION public.test_stop() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ \
+        BEGIN \
+          IF EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND granted \
+                        AND relation = 'public.papers'::regclass \
+                        AND mode = 'RowExclusiveLock') \
+          THEN PERFORM pg_advisory_xact_lock_shared(4242); END IF; \
+          RETURN true; \
+        END $$; \
+        CREATE POLICY test_stop ON public.system_agents FOR SELECT USING (public.test_stop())";
+    let writes_the_row = "CREATE FUNCTION public.test_stop() RETURNS trigger \
+        LANGUAGE plpgsql AS $$ \
+        BEGIN \
+          IF current_user = 'epigraph_app' THEN \
+            PERFORM pg_advisory_xact_lock_shared(4242); \
+          END IF; \
+          RETURN NULL; \
+        END $$; \
+        CREATE TRIGGER test_stop AFTER INSERT OR UPDATE ON public.papers \
+          FOR EACH ROW EXECUTE FUNCTION public.test_stop()";
+    sqlx::raw_sql(match at {
+        Stop::BeforeTheCredits => reads_the_registry,
+        Stop::AfterThePaperRow => writes_the_row,
+    })
+    .execute(pool)
+    .await
+    .expect("the stop");
+}
+
+async fn shut(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let mut gate = pool.acquire().await.expect("conn");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(GATE)
+        .execute(&mut *gate)
+        .await
+        .expect("shut");
+    gate
+}
+
+async fn open(mut gate: sqlx::pool::PoolConnection<sqlx::Postgres>) {
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(GATE)
+        .execute(&mut *gate)
+        .await
+        .expect("open");
+}
+
+/// Waits until `n` sessions of this database wait for a lock, or `done`.
+/// Whether they do.
+async fn waiting(pool: &PgPool, n: i64, done: impl Fn() -> bool) -> bool {
+    for _ in 0..1200 {
+        if done() {
+            return false;
+        }
+        let waits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("activity");
+        if waits >= n {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{n} sessions never waited");
+}
+
+fn merge(
+    pool: &PgPool,
+    canonical: Uuid,
+    duplicate: Uuid,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        sqlx::query("SELECT public.epigraph_merge_authors($1, $2, 'same_orcid')")
+            .bind(canonical)
+            .bind(duplicate)
+            .execute(&pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// A merge of the record that an ingest is about to credit, after it looked
+/// its authors up: the merge waits and moves the credit along. The author is
+/// known by ORCID, and `case` is what the document says: that ORCID, a name
+/// alone while the document lists the author by ORCID, an `agent_id`, that in a
+/// group's ingest, or a name alone while another ingest is still listing the
+/// author. Mutation of all: `hold_authors_and_paper_row` takes no lock.
+async fn a_merge_waits(pool: PgPool, case: &str) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "names-who").await;
+    stop_ingests(&pool, Stop::BeforeTheCredits).await;
+    let doi = "10.9999/names";
+    let known = json!([{"name": "Lena Orr", "orcid": ORCID_B}]);
+    // The document itself has the author already, or another one does.
+    let first = if case == "name" {
+        doi
+    } else {
+        "10.9999/names-first"
+    };
+    let older = node(&ingest(&pool, &server, who, first, known.clone()).await[0]);
+    let newer = second_record(&pool, who, ORCID_B, first).await;
+    let by_id = json!([{"name": "Lena Orr", "agent_id": older}]);
+    let (authors, choice) = match case {
+        "orcid" => (known.clone(), VisibilityChoice::Public),
+        "agent_id" => (by_id, VisibilityChoice::Public),
+        "group" => (by_id, VisibilityChoice::Private),
+        _ => (json!([{"name": "Lena Orr"}]), VisibilityChoice::Public),
+    };
+
+    let gate = shut(&pool).await;
+    // The other ingest has the paper's row before this one asks for it.
+    let mut earlier = None;
+    if case == "listed meanwhile" {
+        let mut tx = pool.begin().await.expect("tx");
+        recorded_credit(&mut tx, older, who, ORCID_B, doi, first).await;
+        earlier = Some(tx);
+    }
+    let extraction = doc(doi, authors);
+    let run = try_ingest(&pool, &server, who, &extraction, choice);
+    let steer = async {
+        if let Some(tx) = earlier {
+            waiting(&pool, 1, || false).await;
+            tx.commit().await.expect("commit");
+        }
+        at_the_gate(&pool).await;
+        let person = merge(&pool, newer, older);
+        let waited = waiting(&pool, 2, || person.is_finished()).await;
+        open(gate).await;
+        (waited, person)
+    };
+    let (out, (waited, person)) = tokio::join!(run, steer);
+    let out = out.expect("ingest");
+    person.await.expect("join").expect("merge");
+    assert_eq!(node(&out["authors"][0]), older, "{out}");
+    assert_eq!(credit(&pool, older, doi).await.0, 0, "no credit stays");
+    assert_eq!(credit(&pool, newer, doi).await.0, 1);
+    assert!(waited, "the merge waited for the ingest");
+    let next = ingest(&pool, &server, who, "10.9999/names-next", known).await;
+    assert_eq!(node(&next[0]), newer, "the one that stays");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_waits_for_an_ingest_that_gives_the_orcid(pool: PgPool) {
+    a_merge_waits(pool, "orcid").await;
+}
+
+/// Mutation: the document's listed authors dropped from `MayCredit`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_waits_for_an_ingest_that_gives_the_name_alone(pool: PgPool) {
+    a_merge_waits(pool, "name").await;
+}
+
+/// Mutation: the given agents dropped from `MayCredit`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_waits_for_an_ingest_that_gives_an_agent_id(pool: PgPool) {
+    a_merge_waits(pool, "agent_id").await;
+}
+
+/// Mutation: a group's ingest takes no such lock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_waits_for_a_groups_ingest_that_gives_an_agent_id(pool: PgPool) {
+    a_merge_waits(pool, "group").await;
+}
+
+/// Mutation: the second look, under the paper row's lock, dropped.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merge_waits_for_an_ingest_whose_document_was_being_listed(pool: PgPool) {
+    a_merge_waits(pool, "listed meanwhile").await;
+}
+
+/// Waits until a session waits at the gate.
+async fn at_the_gate(pool: &PgPool) {
+    for _ in 0..1200 {
+        let there: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+                             WHERE d.datname = current_database() AND NOT l.granted \
+                               AND l.locktype = 'advisory' AND l.objid::bigint = $1)",
+        )
+        .bind(GATE)
+        .fetch_one(pool)
+        .await
+        .expect("locks");
+        if there {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("nobody came to the gate");
+}
+
+/// An `agent_id` that was merged into another record since it was looked up
+/// names the one that stays, in a public ingest and in a group's; and an entry
+/// for each of the two is one author given twice.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_id_that_was_merged_away_is_the_one_that_stays(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "merged-id-who").await;
+    let first = "10.9999/merged-id-first";
+    let known = json!([{"name": "Lena Orr", "orcid": ORCID_B}]);
+    let older = node(&ingest(&pool, &server, who, first, known).await[0]);
+    let newer = second_record(&pool, who, ORCID_B, first).await;
+    merge(&pool, newer, older)
+        .await
+        .expect("join")
+        .expect("merge");
+    for choice in [VisibilityChoice::Public, VisibilityChoice::Private] {
+        let doi = format!("10.9999/merged-id-{choice:?}");
+        let given = json!({"name": "Lena Orr", "agent_id": older});
+        let twice = json!([given, {"name": "L. Orr", "agent_id": newer}]);
+        let e = try_ingest(&pool, &server, who, &doc(&doi, twice), choice)
+            .await
+            .expect_err("one author twice");
+        assert!(
+            e.contains("source.authors[0]") && e.contains("source.authors[1]"),
+            "{e}"
+        );
+        let out = try_ingest(&pool, &server, who, &doc(&doi, json!([given])), choice)
+            .await
+            .expect("ingest");
+        assert_eq!(node(&out["authors"][0]), newer, "{out}");
+        assert_eq!(credit(&pool, older, &doi).await.0, 0);
+        assert_eq!(credit(&pool, newer, &doi).await.0, 1);
+    }
+}
+
+/// A publication of a private copy, a re-ingest of the public document and a
+/// merge of its author meet, each holding what another needs next: all three
+/// succeed. Mutation: the authors' locks taken after the paper row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publication_a_re_ingest_and_an_author_merge_all_succeed(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (a, ga) = fixture::seed_human_operator(&pool, "three-a").await;
+    let doi = "10.9999/three";
+    let known = json!([{"name": "Lena Orr", "orcid": ORCID_B}]);
+    let older = node(&ingest(&pool, &server, a, doi, known.clone()).await[0]);
+    let newer = second_record(&pool, a, ORCID_B, doi).await;
+    // A's private copy with a finding of its own, credited to the same author.
+    let claim = fixture::seed_group_claim(&pool, a, ga, "a finding nobody has yet").await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query(
+        "SELECT set_config('epigraph.ingest_written_edge', 'on', true), \
+                set_config('epigraph.ingest_record_edge', 'on', true), \
+                set_config('epigraph.ingest_authorship_edge', 'on', true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("declare the ingest");
+    sqlx::query(
+        "WITH p AS (INSERT INTO papers (doi, title, visibility, owner_group_id) \
+                    VALUES ($1, 'T', 'group', $2) RETURNING id) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         SELECT p.id, 'paper', $3::uuid, 'claim', 'asserts', $5::jsonb FROM p \
+         UNION ALL SELECT $4::uuid, 'agent', $3, 'claim', 'asserts', $5",
+    )
+    .bind(doi)
+    .bind(ga)
+    .bind(claim)
+    .bind(older)
+    .bind(json!({"ingest_written": {"tool": "test", "by": a}}))
+    .execute(&mut *tx)
+    .await
+    .expect("the copy");
+    tx.commit().await.expect("commit");
+
+    stop_ingests(&pool, Stop::AfterThePaperRow).await;
+    let gate = shut(&pool).await;
+    let run = ingest_more(&pool, &server, a, doi, known, "New atom");
+    let steer = async {
+        at_the_gate(&pool).await;
+        let publication = tokio::spawn(publicize(pool.clone(), a, claim));
+        assert!(
+            waiting(&pool, 2, || publication.is_finished()).await,
+            "CALIBRATION: the publication wants the row"
+        );
+        let person = merge(&pool, newer, older);
+        assert!(
+            waiting(&pool, 3, || person.is_finished()).await,
+            "CALIBRATION: the merge waits"
+        );
+        open(gate).await;
+        (
+            publication.await.expect("join"),
+            person.await.expect("join"),
+        )
+    };
+    let (_, (publication, person)) = tokio::join!(run, steer);
+    assert_eq!(publication, Ok("publicized".to_string()));
+    assert_eq!(person, Ok(()));
+    assert_eq!(credit(&pool, older, doi).await.0, 0);
+    assert!(credit(&pool, newer, doi).await.0 > 0);
+}
+
+/// `agent` publicizes `claim` on the application role.
+async fn publicize(pool: PgPool, agent: Uuid, claim: Uuid) -> Result<String, String> {
+    let csv = |ids: &[Uuid]| {
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        ids.join(",")
+    };
+    let v = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let groups = csv(v.group_bind().expect("scoped viewer"));
+    let writable = csv(v.writable_groups());
+    fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
+        sqlx::query(
+            "SELECT set_config('epigraph.group_ids', $1, false), \
+                    set_config('epigraph.writable_group_ids', $2, false), \
+                    set_config('epigraph.principal_id', $3, false)",
+        )
+        .bind(&groups)
+        .bind(&writable)
+        .bind(agent.to_string())
+        .execute(&mut *conn)
+        .await
+        .expect("stamp the session");
+        let out = sqlx::query_scalar(
+            "SELECT outcome FROM public.epigraph_publicize_claims(ARRAY[$1], 'as asked')",
+        )
+        .bind(claim)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| e.to_string());
+        (conn, out)
+    })
+    .await
+}
+
+/// A queued ingest that the server ends to resolve a deadlock is run again and
+/// lands; nobody is there to send it again. Mutation: `again_while_refused`
+/// repeats a refusal only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_queued_ingest_that_lost_a_deadlock_still_lands(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "queued-deadlock").await;
+    let doi = "10.9999/queued-deadlock";
+    ingest(&pool, &server, who, doi, json!([{"name": "Ada Quill"}])).await;
+    stop_ingests(&pool, Stop::AfterThePaperRow).await;
+    let gate = shut(&pool).await;
+    let answer = tools::ingestion::ingest_document_inline(
+        &server,
+        &Viewer::resolve(&pool, who).await.expect("viewer"),
+        IngestDocumentInlineParams {
+            extraction: doc(doi, json!([{"name": "Ada Quill"}, {"name": "Lena Orr"}])),
+            wait: Some(false),
+            visibility: Some("public".to_string()),
+            group_id: None,
+            workflow_id: None,
+            refuse_other_scope_copy: None,
+        },
+        Some(&caller_token(who)),
+    )
+    .await
+    .expect("queued");
+    assert_eq!(text(&answer)["status"], "queued");
+    at_the_gate(&pool).await;
+    // Another writer is creating the new author, and wants the paper's row. The
+    // one that looks for a deadlock first ends, so it looks late.
+    let mut writer = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL deadlock_timeout = '1min'")
+        .execute(&mut *writer)
+        .await
+        .expect("the ingest gives way");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended( \
+             'epigraph:ingest-author:public:name:lena_orr', 0))",
+    )
+    .execute(&mut *writer)
+    .await
+    .expect("the author's lock");
+    let wants_the_row = tokio::spawn(async move {
+        sqlx::query("UPDATE papers SET title = title WHERE doi = $1")
+            .bind(doi)
+            .execute(&mut *writer)
+            .await
+            .expect("the ingest gave way");
+        writer.commit().await.expect("commit");
+    });
+    waiting(&pool, 2, || false).await;
+    open(gate).await;
+    wants_the_row.await.expect("join");
+    assert_eq!(authors_of(&pool, doi).await.len(), 1, "nothing written yet");
+    for _ in 0..80 {
+        if authors_of(&pool, doi).await.len() == 2 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    panic!("the queued ingest never landed");
+}
+
 /// Author nodes from before the records, whose key is still called `ed25519`:
 /// the ingest finds the ones it made, for the same document and for the next,
 /// whether or not it signed their edges.

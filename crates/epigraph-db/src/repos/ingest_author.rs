@@ -27,6 +27,23 @@ use uuid::Uuid;
 /// Reads (and the lock) behind the document ingest's author matching.
 pub struct IngestAuthorRepository;
 
+/// The authors a document ingest may credit, as far as its request and its
+/// document tell before they are looked up
+/// ([`IngestAuthorRepository::merge_identities_conn`]).
+#[derive(Debug, Default)]
+pub struct MayCredit {
+    /// The agents its entries give by id.
+    pub agents: Vec<Uuid>,
+    /// The document's row: every author it lists.
+    pub listed_on: Option<Uuid>,
+    /// The canonical ORCIDs its entries give.
+    pub orcids: Vec<String>,
+    /// The [`author_name_identity`] of its entries known by name only.
+    pub names: Vec<String>,
+    /// The public keys derived from those names.
+    pub keys: Vec<Vec<u8>>,
+}
+
 impl IngestAuthorRepository {
     /// The public author node the ingest recorded for this canonical ORCID.
     ///
@@ -344,11 +361,76 @@ impl IngestAuthorRepository {
         format!("{scope}:name:{identity}")
     }
 
+    /// The identities (as [`Self::name_lock`] writes them) under which the
+    /// public author records that `may` names are publicly recorded: the locks
+    /// migration 517's `epigraph_merge_authors` takes to merge any of them
+    /// away, which [`Self::hold_identities_conn`] takes shared. A record known
+    /// by an ORCID and by a name has both, so whichever of the two an ingest is
+    /// given, it and the merge meet. Whether or not the recording edge is in
+    /// force, as the merge reads them. One pass over the `authored` edges,
+    /// however many authors there are.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn merge_identities_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        may: &MayCredit,
+    ) -> Result<Vec<String>, DbError> {
+        let sql = viewer.splice(
+            &format!(
+                "WITH author AS ( \
+                     SELECT g.id FROM unnest($1::uuid[]) g(id) \
+                     UNION SELECT public.epigraph_agent_merged_into(g.id) \
+                             FROM unnest($1::uuid[]) g(id) \
+                     UNION SELECT e.source_id FROM edges e \
+                            WHERE e.target_id = $2 AND e.target_type = 'paper' \
+                              AND e.source_type = 'agent' AND e.relationship = 'authored' \
+                              /* {{EDGE_VISIBILITY:e}} */ \
+                     UNION SELECT a.id FROM agents a WHERE a.public_key = ANY($3::bytea[]) \
+                     UNION SELECT r.source_id FROM edges r \
+                            WHERE cardinality($4::text[]) + cardinality($5::text[]) > 0 \
+                              AND r.source_type = 'agent' AND r.target_type = 'paper' \
+                              AND r.relationship = 'authored' \
+                              AND (r.properties -> '{INGEST_WRITTEN_PROPERTY}' \
+                                     ->> '{AUTHOR_ORCID_FIELD}' = ANY($4) \
+                                OR r.properties -> '{INGEST_WRITTEN_PROPERTY}' \
+                                     ->> '{AUTHOR_NAME_FIELD}' = ANY($5)) \
+                              /* {{EDGE_VISIBILITY:r}} */) \
+                 SELECT DISTINCT 'public:' || i.kind || ':' || i.value \
+                   FROM author \
+                   JOIN agents a ON a.id = author.id AND a.scope_group_id IS NULL \
+                   JOIN edges p ON p.source_id = a.id AND p.source_type = 'agent' \
+                               AND p.target_type = 'paper' AND p.relationship = 'authored' \
+                               AND p.visibility = 'public' /* {{EDGE_VISIBILITY:p}} */ \
+                  CROSS JOIN LATERAL (VALUES \
+                        ('orcid', p.properties -> '{INGEST_WRITTEN_PROPERTY}' \
+                                    ->> '{AUTHOR_ORCID_FIELD}'), \
+                        ('name', p.properties -> '{INGEST_WRITTEN_PROPERTY}' \
+                                    ->> '{AUTHOR_NAME_FIELD}')) i(kind, value) \
+                  WHERE i.value IS NOT NULL"
+            ),
+            6,
+        );
+        let mut q = sqlx::query_scalar::<_, String>(&sql)
+            .bind(&may.agents)
+            .bind(may.listed_on)
+            .bind(&may.keys)
+            .bind(&may.orcids)
+            .bind(&may.names);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
     /// Hold off a person's merge of two public author records (migration 517's
-    /// `epigraph_merge_authors`) while this public ingest credits one of
-    /// `identities`, until `conn`'s transaction ends. Shared, so ingests do not
-    /// wait for each other; under a name of its own, so that none has to raise
-    /// it to the lock of [`Self::lock_identities_conn`]. Before the first
+    /// `epigraph_merge_authors`) while this ingest credits an author known by
+    /// one of `identities`, until `conn`'s transaction ends. Shared, so ingests
+    /// do not wait for each other; under a name of its own, so that none has to
+    /// raise it to the lock of [`Self::lock_identities_conn`]. The first lock of
+    /// an ingest, all of them in this one call ("The order of all locks" on
+    /// `ClaimRepository::lock_content_hash_agent`), and before the first
     /// look-up: a merge that was running is then committed and seen.
     ///
     /// # Errors

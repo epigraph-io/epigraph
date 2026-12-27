@@ -1848,6 +1848,60 @@ async fn the_516_undo_returns_the_catalog_below_516(pool: PgPool) {
     assert_eq!(catalog(&pool).await, at);
 }
 
+/// 516 notes which rows of the audit log were there before it, so a role that
+/// may own everything it touches but does not read every row of that log is
+/// refused, and nothing changes. A role that does read them applies it.
+/// Mutation: 516's `row_security_active` check dropped.
+#[sqlx::test(migrations = false)]
+async fn migration_516_refuses_a_role_that_does_not_read_every_row(pool: PgPool) {
+    migrate(&pool, &up_to(515)).await;
+    let before = catalog(&pool).await;
+    let owner: String = sqlx::query_scalar(
+        "SELECT relowner::regrole::text FROM pg_class \
+          WHERE oid = 'public.security_events'::regclass",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("owner");
+    // Roles are the server's, not the database's.
+    let role = format!("test_516_{}", Uuid::new_v4().simple());
+    let raw = |sql: String| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.expect("conn");
+            let done = sqlx::raw_sql(&sql).execute(&mut *conn).await;
+            sqlx::raw_sql("ROLLBACK; RESET SESSION AUTHORIZATION")
+                .execute(&mut *conn)
+                .await
+                .expect("reset");
+            done.map(|_| ()).map_err(|e| e.to_string())
+        }
+    };
+    raw(format!(
+        "CREATE ROLE {role} LOGIN NOSUPERUSER NOBYPASSRLS; GRANT {owner} TO {role}"
+    ))
+    .await
+    .expect("role");
+    let sql = repo_file("migrations/516_take_back_hides_authors.sql");
+    // The session's own role, not `SET ROLE`: 516 asks for that one too.
+    let as_role = format!("SET SESSION AUTHORIZATION {role}; BEGIN; {sql}; COMMIT;");
+    let refused = raw(as_role).await;
+    let after = catalog(&pool).await;
+    raw(format!("REVOKE {owner} FROM {role}; DROP ROLE {role}"))
+        .await
+        .expect("clean");
+    let refused = refused.expect_err("refused");
+    assert!(
+        refused.contains("516: role") && refused.contains(&role),
+        "{refused}"
+    );
+    assert_eq!(after, before, "nothing changed");
+    raw(format!("BEGIN; {sql}; COMMIT;"))
+        .await
+        .expect("a role that reads every row");
+    assert_ne!(catalog(&pool).await, before);
+}
+
 /// 476's undo drops what 516's narrowing calls, so it refuses while 516 is in
 /// place and says which undo comes first.
 #[sqlx::test(migrations = false)]
