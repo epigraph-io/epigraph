@@ -253,6 +253,25 @@ impl World {
             .expect("supersedes")
     }
 
+    /// Forgets the embedding jobs the setup queued.
+    async fn clear_jobs(&self) {
+        sqlx::query("DELETE FROM jobs")
+            .execute(&self.pool)
+            .await
+            .expect("clear jobs");
+    }
+
+    async fn embedding_jobs(&self, claim: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE state = 'pending' \
+                AND payload #>> '{EmbeddingGeneration,claim_id}' = $1::text",
+        )
+        .bind(claim)
+        .fetch_one(&self.pool)
+        .await
+        .expect("count embedding jobs")
+    }
+
     /// `(is_current, truth_value, embedding IS NOT NULL, marked)`.
     async fn state(&self, claim: Uuid) -> (bool, f64, bool, bool) {
         sqlx::query_as(
@@ -295,6 +314,7 @@ async fn a_new_generation_revives_the_steps_a_deprecation_retired(pool: PgPool) 
         "PRECONDITION: retired, unembedded and marked"
     );
 
+    w.clear_jobs().await;
     let gen1 = w.improve(&[KEEP, DROP], 1).await;
     assert_eq!(
         w.step(gen1, KEEP).await,
@@ -306,6 +326,8 @@ async fn a_new_generation_revives_the_steps_a_deprecation_retired(pool: PgPool) 
         (true, before.1, true, false),
         "the reused step is current, has its truth value back, is embedded and unmarked"
     );
+    // Queued by the revival's own transaction, before the inline embed.
+    assert_eq!(w.embedding_jobs(keep).await, 1);
 }
 
 /// `add_step` of a retired step's text onto the live head revives it.
@@ -326,6 +348,7 @@ async fn add_step_revives_a_step_a_deprecation_retired(pool: PgPool) {
         "PRECONDITION: retired, unembedded and marked"
     );
 
+    w.clear_jobs().await;
     let added = first_text(
         &tools::step_ops::add_step(
             &w.server,
@@ -362,6 +385,8 @@ async fn add_step_revives_a_step_a_deprecation_retired(pool: PgPool) {
         (true, before.1, true, false),
         "the reused step is current, has its truth value back, is embedded and unmarked"
     );
+    // Queued by the revival's own transaction, before the inline embed.
+    assert_eq!(w.embedding_jobs(dropped).await, 1);
 }
 
 /// An `evolve_step` supersede is not a deprecation's retirement: a new

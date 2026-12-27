@@ -62,6 +62,8 @@ use uuid::Uuid;
 const UNDO_368: &str = include_str!("../../../docs/runbooks/368-undo.sql");
 /// 475 re-states 368's function, so its undo runs first.
 const UNDO_475: &str = include_str!("../../../docs/runbooks/475-undo.sql");
+/// 476's acts ask 475's principal rule, so its undo runs before that.
+const UNDO_476: &str = include_str!("../../../docs/runbooks/476-undo.sql");
 /// The stale-edge measure the README sends an operator to, verbatim.
 const MEASURE_368: &str = include_str!("../../../docs/runbooks/368-measure.sql");
 
@@ -626,8 +628,20 @@ async fn the_368_measure_counts_an_edge_left_in_the_old_group(pool: PgPool) {
     );
 }
 
-#[sqlx::test(migrations = "../../migrations")]
+/// On a database at 476, the newest of the migrations it undoes: a later one's
+/// undo would have to run before 476's.
+#[sqlx::test(migrations = false)]
 async fn the_368_undo_takes_the_trigger_and_its_function_out(pool: PgPool) {
+    let mut to_476 = sqlx::migrate!("../../migrations");
+    to_476.migrations.to_mut().retain(|m| m.version <= 476);
+    let mut conn = pool.acquire().await.expect("acquire");
+    to_476.run(&mut *conn).await.expect("migrate");
+    // 001's pg_dump header leaves session-level SETs behind.
+    sqlx::query("RESET ALL")
+        .execute(&mut *conn)
+        .await
+        .expect("RESET ALL");
+    drop(conn);
     let present = |pool: PgPool| async move {
         let tg: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
@@ -662,6 +676,10 @@ async fn the_368_undo_takes_the_trigger_and_its_function_out(pool: PgPool) {
         "the definer is maintenance-owned"
     );
 
+    sqlx::raw_sql(UNDO_476)
+        .execute(&pool)
+        .await
+        .expect("476's undo first of all");
     sqlx::raw_sql(UNDO_475)
         .execute(&pool)
         .await

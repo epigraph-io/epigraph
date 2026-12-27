@@ -85,9 +85,10 @@
 //! written since (a write between the COMMIT and it) is named and makes the
 //! exit status 3. The whole transaction runs under `lock_timeout`, so a claim
 //! row another session holds is HELD and named rather than waited on. A
-//! revived claim has no embedding (the withdrawal nulled it): run
-//! `embed_backfill`, which fills `claims.embedding` (`reembed` does not),
-//! after a reversal. Running the reversal again changes nothing.
+//! revived claim has no embedding (the withdrawal nulled it): the reversal
+//! queues one embedding job for it (migration 480), which the next drain of
+//! the job queue carries out; `embed_backfill` fills `claims.embedding` at
+//! once (`reembed` does not). Running the reversal again changes nothing.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
@@ -898,8 +899,9 @@ pub async fn reverse<W: Write>(
     if !report.revived.is_empty() {
         writeln!(
             out,
-            "REEMBED: {} revived claim(s) have no embedding (the withdrawal nulled it); run \
-             embed_backfill for them.",
+            "REEMBED: {} revived claim(s) have no embedding (the withdrawal nulled it); an \
+             embedding job is queued for each that is embeddable, and embed_backfill fills them \
+             at once.",
             report.revived.len()
         )?;
     }

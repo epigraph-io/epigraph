@@ -10,6 +10,7 @@
 --
 -- Run `446-undo.sql` first when 446 is applied: its update trigger names the
 -- columns this drops, so the DROP COLUMN is refused (2BP01) until it is gone.
+-- Before that, run `489-undo.sql` when 489 is applied.
 --
 -- WHAT IT DISCARDS: every typed retirement record (`retired_kind`,
 -- `retired_into`, `retired_at`, `retired_by`). A claim retracted while 398

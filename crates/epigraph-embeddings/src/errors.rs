@@ -38,9 +38,10 @@ pub enum EmbeddingError {
     },
 
     /// API request failed
-    #[error("API request failed: {message}")]
+    #[error("API request failed{}: {message}", .status_code.map(|s| format!(" (HTTP {s})")).unwrap_or_default())]
     ApiError {
-        /// Error message from the API
+        /// What failed. Never the provider's response body, which can quote the
+        /// request (see `refusal`)
         message: String,
         /// Optional HTTP status code
         status_code: Option<u16>,

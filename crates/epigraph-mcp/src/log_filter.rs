@@ -76,8 +76,12 @@ use tracing_subscriber::EnvFilter;
 /// after a deploy. `epigraph_service=info` because the operations this server
 /// shares with the other front ends run in the service crate and log under
 /// its targets (`epigraph_service::ds_auto`'s warnings, backlog 9a826a1a;
-/// `epigraph_service::ctx`'s write-identity lines).
-pub const DEFAULT_DIRECTIVES: &str = "epigraph_mcp=info,epigraph_service=info,tenancy=info";
+/// `epigraph_service::ctx`'s write-identity lines). `mcp.internal_error=error`
+/// because that target alone carries the cause of a fault whose reply is
+/// redacted. `error` and not `warn`: its WARN lines are refusals the caller was
+/// already told, with the database's DETAIL added, which can quote a row.
+pub const DEFAULT_DIRECTIVES: &str =
+    "epigraph_mcp=info,epigraph_service=info,tenancy=info,mcp.internal_error=error";
 
 /// Target prefix capped at INFO (covers `rmcp::service`, `rmcp::transport::*`).
 pub const RMCP_TARGET: &str = "rmcp";

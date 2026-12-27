@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 /// Each must name one of [`DISCLOSURE_CALLS`] in its live SQL.
 const GATED: &[(&str, &str)] = &[
     ("epigraph-db/src/repos/sources.rs", "agents"),
+    ("epigraph-db/src/repos/sources.rs", "name_people"),
     ("epigraph-db/src/repos/paper.rs", "author_listing_columns"),
     ("epigraph-db/src/repos/agent.rs", "get_public_profile"),
     ("epigraph-db/src/repos/agent_lookup.rs", "author_nodes"),
@@ -100,6 +101,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          the rule's privileged arm admits; its report is the operator's own",
     ),
     (
+        "epigraph-cli/src/model_dependence_census.rs",
+        "agent_models",
+        "read-only operator census on the maintenance DSN (the binary refuses without it): reads \
+         each assessing agent's type and model fields, never a name, for the operator's own \
+         owner-only findings file",
+    ),
+    (
         "epigraph-cli/src/operator/backfill_markers.rs",
         "signers_statement",
         "operator backfill CLI on the maintenance DSN: identifies signer rows for a marker \
@@ -143,6 +151,20 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "an internal check of the document ingest's author matching: the stored name is compared \
          with the document's own spelling and never returned to a caller; the ingest reports an \
          agent id and the document's spelling only",
+    ),
+    (
+        "epigraph-cli/src/operator/merge_authors.rs",
+        "describe",
+        "operator merge-authors CLI on the maintenance DSN (spec 7.J): prints the two author \
+         records the operator named, so that they can tell which two they join; a privileged \
+         operator act",
+    ),
+    (
+        "epigraph-db/src/repos/claim_visibility.rs",
+        "author_outcomes_conn",
+        "only the ids migration 476's act reports as `widened`, which are author records of an \
+         ingest: `epigraph_author_hold` keeps a person or any other principal out of them. Read \
+         on the caller's own session, to say whose name the act makes readable",
     ),
     (
         "epigraph-cli/src/operator/author_orcid_report.rs",

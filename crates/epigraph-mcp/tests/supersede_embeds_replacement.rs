@@ -112,6 +112,7 @@ async fn supersede_claim_embeds_the_replacement(pool: PgPool) {
             content: "the claim, restated".into(),
             truth_value: 0.6,
             reason: "wording".into(),
+            cause: None,
         },
         Some(&auth),
     )

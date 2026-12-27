@@ -42,6 +42,7 @@ use uuid::Uuid;
 async fn events_of_type(event_type: &str) -> Vec<epigraph_api::routes::events::GraphEvent> {
     let store = _test_event_store();
     let filter = EventFilter {
+        after: None,
         event_type: Some(event_type.to_string()),
         since: None,
         after_id: None,

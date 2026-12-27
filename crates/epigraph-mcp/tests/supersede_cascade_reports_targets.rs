@@ -97,6 +97,7 @@ async fn supersede_reports_the_downstream_target_it_repaired(pool: PgPool) {
             content: format!("replacement for {a}"),
             truth_value: 0.5,
             reason: "observability fixture".to_string(),
+            cause: None,
         },
         Some(&auth),
     )
@@ -196,6 +197,7 @@ async fn sole_supporter_retraction_is_reported_as_unbacked_not_as_nothing_to_do(
             content: format!("replacement for {a}"),
             truth_value: 0.5,
             reason: "unbacked reporting fixture".to_string(),
+            cause: None,
         },
         Some(&auth),
     )
@@ -268,6 +270,7 @@ async fn cascade_errors_are_reported_not_propagated(pool: PgPool) {
             content: format!("replacement for {a}"),
             truth_value: 0.5,
             reason: "error reporting fixture".to_string(),
+            cause: None,
         },
         Some(&auth),
     )
@@ -417,6 +420,7 @@ async fn a_refused_downstream_target_fails_alone_on_the_stamped_cascade(pool: Pg
             content: format!("replacement for {a}"),
             truth_value: 0.5,
             reason: "savepoint isolation fixture".to_string(),
+            cause: None,
         },
         Some(&auth),
     )

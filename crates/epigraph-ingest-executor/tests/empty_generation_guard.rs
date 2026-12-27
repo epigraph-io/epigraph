@@ -27,7 +27,9 @@ use epigraph_ingest::workflow::builder::build_ingest_plan;
 use epigraph_ingest::workflow::schema::{Phase, Step, WorkflowSource};
 use epigraph_ingest::workflow::WorkflowExtraction;
 use epigraph_ingest_executor::error::IngestExecutorError;
-use epigraph_ingest_executor::{execute_workflow_ingest_plan, WorkflowIngestExecutionResult};
+use epigraph_ingest_executor::{
+    execute_workflow_ingest_plan, refuse_malformed_workflow_plan, WorkflowIngestExecutionResult,
+};
 
 fn extraction(canonical_name: &str, generation: u32) -> WorkflowExtraction {
     WorkflowExtraction {
@@ -214,4 +216,31 @@ async fn an_empty_reingest_of_a_processed_generation_is_refused_not_already_inge
         .expect_err("an empty re-ingest must be refused before the idempotency gate");
     assert_empty_generation(err, canonical, 1);
     assert_eq!(rows(&pool, canonical).await, 2, "nothing new written");
+}
+
+/// A step repeated in a row is refused by name, its places listed in document
+/// order (`steps[9]` before `steps[10]`). The same text further apart is not.
+#[test]
+fn a_step_repeated_in_a_row_is_refused_naming_both_places() {
+    let mut x = extraction("repeated-step", 0);
+    let step = x.phases[0].steps[0].clone();
+    x.phases[0].steps = (0..11)
+        .map(|i| Step {
+            compound: format!("step {}", if i == 10 { 9 } else { i }),
+            ..step.clone()
+        })
+        .collect();
+    match refuse_malformed_workflow_plan(&build_ingest_plan(&x), &x) {
+        Err(IngestExecutorError::RepeatedItem {
+            relationship,
+            items,
+        }) => {
+            assert_eq!(relationship, "step_follows");
+            assert_eq!(items, "phases[0].steps[9] and phases[0].steps[10]");
+        }
+        other => panic!("expected RepeatedItem, got {other:?}"),
+    }
+
+    x.phases[0].steps[10].compound = "step 0".to_string();
+    refuse_malformed_workflow_plan(&build_ingest_plan(&x), &x).expect("a repeat further apart");
 }

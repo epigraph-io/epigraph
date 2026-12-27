@@ -799,10 +799,14 @@ async fn compound_with_private_decomposition(w: &World) -> Uuid {
          WHERE id = $1",
     )
     .bind(edge)
-    .bind(w.other_group)
+    // The compound's OWN group owns the decomposition edge, so it is the
+    // owner's own decomposition and counts toward the compound role (migration
+    // 497); the child stays private to the other group, hidden from the owner.
+    // An edge owned by `w.other_group` would be an outsider's and be ignored.
+    .bind(owner_group)
     .execute(&w.pool)
     .await
-    .expect("make the edge private");
+    .expect("make the edge the owner's own, into a child hidden in another group");
     compound
 }
 
@@ -825,9 +829,11 @@ async fn set_sentinel(w: &World, claim: Uuid) {
 /// Backlog 0dc20fad over HTTP, on the application role: retracting and then
 /// un-retracting one of a compound's own two BBAs never refolds the
 /// compound's cache, although the owner's row security hides the compound's
-/// whole decomposition (its belief is a query over its leaves, not a fold of
-/// the BBAs on it). CALIBRATION: the standalone `w.claim`, holding the same
-/// two BBAs, IS refolded by the same retraction.
+/// child (the owner's own group owns the decomposition edge; its belief is a
+/// query over its leaves, not a fold of the BBAs on it). CALIBRATION: the
+/// standalone `w.claim`, holding the same two BBAs, IS refolded by the same
+/// retraction. An outsider's decomposition would not freeze the claim
+/// (migration 497); that is pinned in `assess_app_role` and the db layer.
 #[sqlx::test(migrations = "../../migrations")]
 async fn retract_and_unretract_leave_a_compound_whose_decomposition_is_hidden_unchanged(
     pool_opts: PgPoolOptions,

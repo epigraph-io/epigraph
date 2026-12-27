@@ -11,6 +11,7 @@
 //! | `POST /api/v1/admin/agents/:id/identity-links` (in `routes::agents`) | `link_agent_identity` |
 //! | `DELETE /api/v1/admin/agents/:id/identity-links/:link_id` (in `routes::agents`) | `unlink_agent_identity` |
 //! | `GET /api/v1/claims/:id/compare-methods?frame_id=&hypothesis_index=&perspective_id=` | `compare_methods` |
+//! | `GET /api/v1/claims/:id/bbas?frame_id=&after=&limit=` | `list_claim_bbas` |
 //! | `POST /api/v1/recall` | `recall` |
 //! | `POST /api/v1/recall/context` | `recall_with_context` |
 //! | `GET /api/v1/resolve/external?scheme=&id=&limit=` | `resolve_external_id` |
@@ -34,8 +35,9 @@
 //! (`epigraph_service::ingest::{structure_source_extraction,
 //! check_already_ingested_on}`, `epigraph_service::claims_read::{
 //! undecomposed_claims_page, verify_claim_report}`,
-//! `epigraph_service::alternative_sets::suggest_alternative_sets_on`;
-//! backlog 22c9321e, 36c354e5), deserializes the request into the tool's own
+//! `epigraph_service::alternative_sets::suggest_alternative_sets_on`,
+//! `epigraph_service::claim_bbas::list_claim_bbas_on`;
+//! backlog 22c9321e, 36c354e5, 5d0f3d49), deserializes the request into the tool's own
 //! parameter type and serializes the tool's own response type, both defined
 //! beside that function. The MCP server re-exports all of them, so this module
 //! needs nothing from it. A field
@@ -51,7 +53,7 @@
 //! (`routes::open_scoped_read`), as the tool's runs on
 //! `EpiGraphMcpFull::read_as`, and each handler requires the scope the tool's
 //! entry in the scope table names (`epigraph_service::catalog::SCOPE_MAP`:
-//! `claims:read` for all six, pinned by a unit test below), checked before
+//! `claims:read` for the read twins, pinned by a unit test below), checked before
 //! anything is read.
 //!
 //! # Errors
@@ -63,7 +65,7 @@
 //! whose detail stays in the server log. One deliberate difference:
 //! `verify_claim` reports a claim the caller cannot read (or that does not
 //! exist) as `invalid_params` "not found"; the route answers 404, the same for
-//! both cases. So does `compare_methods` (its engine error
+//! both cases. So do `list_claim_bbas` and `compare_methods` (its engine error
 //! `CompareRulesError::ClaimNotFound`).
 //!
 //! `recall` is the one twin whose core takes no connection: it opens its own
@@ -100,6 +102,7 @@ use epigraph_ingest::document::schema::DocumentExtraction;
 use epigraph_service::alternative_sets::{
     SuggestAlternativeSetsParams, SuggestAlternativeSetsResponse,
 };
+use epigraph_service::claim_bbas::{list_claim_bbas_on, ClaimBbaPage, ListClaimBbasParams};
 use epigraph_service::claims_read::{
     QueryUndecomposedClaimsParams, UndecomposedClaimResponse, VerifyClaimReport,
 };
@@ -147,6 +150,8 @@ pub const TWINS: &[(&str, &str)] = &[
     // Backlog 171acd37: the combination-rule comparison, on the engine
     // function the tool calls.
     ("GET /api/v1/claims/:id/compare-methods", "compare_methods"),
+    // Backlog 5d0f3d49: one claim's stored BBAs, on the core the tool calls.
+    ("GET /api/v1/claims/:id/bbas", "list_claim_bbas"),
     // Backlog 371a91aa: recall, on the core the tool calls (6c79d2df).
     ("POST /api/v1/recall", "recall"),
     // Backlog e4437f4d: recall_with_context, on the core the tool calls.
@@ -390,6 +395,44 @@ pub async fn compare_methods(
     .map_err(from_compare)?;
     super::finish_scoped_read(read, "compare_methods").await?;
     Ok(Json(comparison))
+}
+
+/// The query of `GET /api/v1/claims/:id/bbas`: the tool's parameters other
+/// than the claim, which is the path's.
+#[derive(Debug, serde::Deserialize)]
+pub struct ListClaimBbasQuery {
+    pub frame_id: String,
+    #[serde(flatten)]
+    pub paging: super::pagination::PageParams,
+}
+
+/// `GET /api/v1/claims/:id/bbas`: MCP `list_claim_bbas`. The claim's stored
+/// BBAs on one frame, those the caller may read, oldest first
+/// (`epigraph_service::claim_bbas`). A claim the caller may not read is a 404,
+/// exactly as one that does not exist.
+pub async fn list_claim_bbas(
+    ViewerExtractor(viewer): ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Path(claim_id): Path<String>,
+    Query(query): Query<ListClaimBbasQuery>,
+) -> Result<Json<ClaimBbaPage>, ApiError> {
+    require_claims_read(auth_ctx, "list_claim_bbas")?;
+    let params = ListClaimBbasParams {
+        claim_id,
+        frame_id: query.frame_id,
+        after: query.paging.after,
+        limit: query.paging.limit,
+    };
+    let mut read = super::open_scoped_read(&state, &viewer, "list_claim_bbas").await?;
+    let page = list_claim_bbas_on(&mut read, &viewer, &params)
+        .await
+        .map_err(from_service)?;
+    super::finish_scoped_read(read, "list_claim_bbas").await?;
+    page.map(Json).ok_or_else(|| ApiError::NotFound {
+        entity: "Claim".to_string(),
+        id: params.claim_id,
+    })
 }
 
 /// What the HTTP front end lends the recall core: the viewer-stamped read

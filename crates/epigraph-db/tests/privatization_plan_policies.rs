@@ -36,9 +36,11 @@ use sqlx::PgPool;
 use uuid::Uuid;
 use viewer_fixture as fixture;
 
+use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::repos::privatization::{
-    ClosureDirection, ClosureRequest, NewPlan, PrivatizationRepository, SelectedClaim,
-    SelectionError, SelectionRefusal, UnfilteredSelection, MAX_NODE_CAP, MAX_TRAVERSAL_DEPTH,
+    ClosureDirection, ClosureRequest, NewPlan, PlanItemFilter, PrivatizationRepository,
+    SelectedClaim, SelectionError, SelectionRefusal, UnfilteredSelection, MAX_NODE_CAP,
+    MAX_TRAVERSAL_DEPTH,
 };
 use epigraph_db::visibility::Viewer;
 
@@ -79,9 +81,16 @@ async fn a_plan_persists_on_maintenance_and_reads_back_for_the_target_groups_adm
         "the stored digest must be the one the selection computed; an apply echoes it"
     );
 
-    let items = PrivatizationRepository::load_plan_items_conn(&mut conn, frozen.plan_id, 0, 100)
-        .await
-        .expect("load_plan_items");
+    let everything = PlanItemFilter::default();
+    let items = PrivatizationRepository::load_plan_items_conn(
+        &mut conn,
+        frozen.plan_id,
+        everything,
+        0,
+        100,
+    )
+    .await
+    .expect("load_plan_items");
     assert_eq!(items.len(), 2, "the frozen item set reads back complete");
     assert!(
         items
@@ -94,7 +103,7 @@ async fn a_plan_persists_on_maintenance_and_reads_back_for_the_target_groups_adm
         "the seed must be recorded at depth 0"
     );
 
-    let listed = PrivatizationRepository::list_plans_conn(&mut conn, None, None, 50)
+    let listed = PrivatizationRepository::list_plans_conn(&mut conn, None, None, None, 50)
         .await
         .expect("list_plans");
     assert!(
@@ -160,15 +169,21 @@ async fn an_instance_admin_who_does_not_administer_the_target_group_reads_no_pla
         "instance:admin alone must not reach another admin's plan"
     );
     assert!(
-        PrivatizationRepository::load_plan_items_conn(&mut conn, frozen.plan_id, 0, 100)
-            .await
-            .expect("load_plan_items")
-            .is_empty(),
+        PrivatizationRepository::load_plan_items_conn(
+            &mut conn,
+            frozen.plan_id,
+            PlanItemFilter::default(),
+            0,
+            100
+        )
+        .await
+        .expect("load_plan_items")
+        .is_empty(),
         "instance:admin alone must not reach the frozen item set — it is a complete index of \
          every entity the plan would privatize"
     );
     assert!(
-        PrivatizationRepository::list_plans_conn(&mut conn, None, None, 50)
+        PrivatizationRepository::list_plans_conn(&mut conn, None, None, None, 50)
             .await
             .expect("list_plans")
             .is_empty(),
@@ -212,13 +227,75 @@ async fn the_plan_list_is_narrowed_by_its_own_predicate_and_not_only_by_the_poli
     );
 
     assert!(
-        PrivatizationRepository::list_plans_conn(&mut conn, None, None, 50)
+        PrivatizationRepository::list_plans_conn(&mut conn, None, None, None, 50)
             .await
             .expect("list_plans_conn")
             .is_empty(),
         "the list statement's own §6.6 predicate must refuse a connection with no stamped \
          principal, independently of whether the policy is filtering"
     );
+}
+
+/// **A list position moves where the read starts and widens nothing.** A caller
+/// who may not read a plan reads nothing from any position around it, including
+/// one that names it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_list_position_does_not_widen_what_the_caller_reads(pool: PgPool) {
+    let world = World::seed(&pool).await;
+    let frozen = world.freeze_a_plan(&pool).await;
+    let (outsider, _own_group) = fixture::seed_agent_with_group(&pool, "pp-outsider").await;
+    fixture::make_custodian(&pool, outsider).await;
+
+    let mut conn = stamped_admin_conn(&pool, world.actor).await;
+    let plan = PrivatizationRepository::load_plan_conn(&mut conn, frozen.plan_id)
+        .await
+        .expect("load_plan")
+        .expect("the plan");
+    let named = KeysetPosition {
+        created_at: plan.created_at,
+        id: plan.id,
+    };
+    let before = KeysetPosition {
+        created_at: plan.created_at + chrono::Duration::seconds(1),
+        id: Uuid::nil(),
+    };
+
+    let from_before =
+        PrivatizationRepository::list_plans_conn(&mut conn, None, None, Some(before), 50)
+            .await
+            .expect("list_plans");
+    assert_eq!(
+        from_before.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![frozen.plan_id],
+        "CALIBRATION: the plan lies after this position for its own admin"
+    );
+    assert!(
+        PrivatizationRepository::list_plans_conn(&mut conn, None, None, Some(named), 50)
+            .await
+            .expect("list_plans")
+            .is_empty(),
+        "the position is exclusive: the row it names is not served again"
+    );
+
+    // Once under the policy, and once on the test pool's superuser, where the
+    // policy admits every row and the statement's own predicate is alone.
+    let mut without_policy = pool.acquire().await.expect("acquire the test pool");
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1::text, false)")
+        .bind(outsider)
+        .execute(&mut *without_policy)
+        .await
+        .expect("stamp the outsider");
+    for mut conn in [stamped_admin_conn(&pool, outsider).await, without_policy] {
+        for position in [before, named] {
+            assert!(
+                PrivatizationRepository::list_plans_conn(&mut conn, None, None, Some(position), 50)
+                    .await
+                    .expect("list_plans")
+                    .is_empty(),
+                "no position reaches a plan the caller does not administer"
+            );
+        }
+    }
 }
 
 /// A group admin of the target group who is NOT an instance admin reads nothing
@@ -251,6 +328,35 @@ async fn a_group_admin_who_is_not_an_instance_admin_reads_no_plan(pool: PgPool) 
         "administering the target group is necessary and not sufficient; the instance grant is \
          the other conjunct"
     );
+}
+
+/// The plan list serves a group admin of the target group nothing until they are
+/// an instance admin too. On the test pool's superuser the policy admits every
+/// row, so this is the statement's own predicate.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_plan_list_serves_a_group_admin_only_once_they_are_an_instance_admin(pool: PgPool) {
+    let world = World::seed(&pool).await;
+    let frozen = world.freeze_a_plan(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire the test pool");
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1::text, false)")
+        .bind(world.co_admin)
+        .execute(&mut *conn)
+        .await
+        .expect("stamp the co-admin");
+
+    for (instance_admin, expected) in [(false, vec![]), (true, vec![frozen.plan_id])] {
+        if instance_admin {
+            fixture::make_custodian(&pool, world.co_admin).await;
+        }
+        let served: Vec<Uuid> =
+            PrivatizationRepository::list_plans_conn(&mut conn, None, None, None, 50)
+                .await
+                .expect("list_plans")
+                .iter()
+                .map(|p| p.id)
+                .collect();
+        assert_eq!(served, expected, "instance admin: {instance_admin}");
+    }
 }
 
 /// The app role cannot write a plan, by two independent controls.
@@ -514,9 +620,15 @@ async fn every_rendering_primitive_names_only_what_the_reader_can_read_under_the
     let mut rows_seen = Vec::new();
     let mut named = Vec::new();
     for offset in 0..8 {
-        let page = PrivatizationRepository::load_plan_items_conn(&mut conn, plan_id, offset, 1)
-            .await
-            .expect("load_plan_items_conn under the policy");
+        let page = PrivatizationRepository::load_plan_items_conn(
+            &mut conn,
+            plan_id,
+            PlanItemFilter::default(),
+            offset,
+            1,
+        )
+        .await
+        .expect("load_plan_items_conn under the policy");
         if page.is_empty() {
             break;
         }

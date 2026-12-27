@@ -80,7 +80,9 @@ other gated job (`test-extra`, `lint-features`, the NON_LIGHT_JOBS, and the
 ci.yml jobs that read the plan's `mode` output). The diff is not consulted, so a migration or a
 `.github/` change on such a head is still light. These PRs reach `main` only
 through a staging PR (FULL_BRANCHES), whose full run is the authoritative
-one. The FULL_LABEL label still runs every shard on a light head. `check`
+one: ci.yml names a light run's gate `test (light plan)`, not `test`, so a
+light run never satisfies the required check. The FULL_LABEL label still runs
+every shard on a light head. `check`
 fails if a LIGHT_TARGETS entry is not a test target of its package.
 """
 
@@ -95,12 +97,18 @@ import sys
 # Packages whose tests need the shared, migrated DATABASE_URL database or are
 # simply too long for one job. `threads` is passed as `--test-threads`; see the
 # comments in ci.yml for why each package has the value it has.
+#
+# `shards` keeps a shard's expected time near an hour on a typical runner,
+# because runners up to 1.49 times slower than typical have been measured and
+# the job is cancelled at 90 minutes. Setup and build take about 17 minutes in
+# every shard whatever its size, so each added shard costs that much runner
+# time: add one for margin under the limit, not to save runner time.
 SHARDED = [
     # (package, shards, test threads)
-    ("epigraph-cli", 2, 1),
-    ("epigraph-db", 2, 4),
-    ("epigraph-api", 4, 1),
-    ("epigraph-mcp", 3, 1),
+    ("epigraph-cli", 3, 1),
+    ("epigraph-db", 3, 4),
+    ("epigraph-api", 5, 1),
+    ("epigraph-mcp", 4, 1),
 ]
 # Packages small enough to share one job, run by one `cargo test` invocation.
 GROUPED = [
@@ -153,6 +161,7 @@ LIGHT_TARGETS = {
         "bba_retract_read_lint",
         "definer_search_path_ratchet",
         "edge_writer_signing_ratchet",
+        "lineage_hull_callers_ratchet",
         "maintenance_surface_register",
         "no_unscoped_pool",
         "personal_group_mint_ratchet",
@@ -227,6 +236,12 @@ WALKERS = {
         "crates/*/src/*",
         "tests/engine-integration/*",
     ),
+    # No type with a secret field derives `Debug`: every crate's and service's
+    # src.
+    "crates/epigraph-core/tests/secret_fields_have_no_derived_debug.rs": (
+        "crates/*/src/*",
+        "services/*/src/*",
+    ),
     # Every member's manifest: crates/ and tests/engine-integration.
     "crates/epigraph-core/tests/workspace_layout.rs": ("crates/*/Cargo.toml", "tests/*/Cargo.toml"),
     "crates/epigraph-crypto/tests/entity_signing_sites.rs": ("crates/*/src/*",),
@@ -240,6 +255,20 @@ WALKERS = {
     "crates/epigraph-db/tests/custodian_role.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/edge_writer_signing_ratchet.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/elevated_access.rs": ("migrations/*",),
+    # Every production source that could call the content-lineage hull.
+    # It also reads tools/, not declared: no other test reads the Python there,
+    # so such a change runs no shard. A call there is caught by a full run.
+    "crates/epigraph-db/tests/lineage_hull_callers_ratchet.rs": (
+        ".github/*",
+        "crates/*/src/*",
+        "deploy/*",
+        "docs/runbooks/*",
+        "experiments/*",
+        "migrations/*",
+        "ops/*",
+        "scripts/*",
+        "services/*",
+    ),
     # Every Cargo.toml in the repository.
     "crates/epigraph-db/tests/locked_decisions.rs": ("*Cargo.toml",),
     "crates/epigraph-db/tests/maintenance_surface_register.rs": (),
@@ -252,9 +281,11 @@ WALKERS = {
     # Every coded refusal in every crate's src against the refusal_codes
     # registry (#1168).
     "crates/epigraph-db/tests/refusal_code_matches_ratchet.rs": ("crates/*/src/*",),
+    # Every event type every crate's src writes, and that no migration writes one.
+    "crates/epigraph-db/tests/server_event_types_classified.rs": ("crates/*/src/*", "migrations/*"),
     # The walk of shared_test_pool_ratchet.rs (every Rust source under crates/
     # and the workspace tests/, backlog d69abba9) and write_gate_crates_lint.rs
-    # (three crates' src, 47576915).
+    # (four crates' src, 47576915).
     "crates/epigraph-db/tests/rust_source/mod.rs": ("crates/*.rs", "tests/*.rs"),
     "crates/epigraph-db/tests/schema_contract.rs": (),
     # Every vector writer in every crate's src.
@@ -327,8 +358,9 @@ EXTRA_JOBS = {
 # tests/, services/ and migrations/ and drive three binaries, so it runs on
 # every full and affected plan (as it did while advisory) and is off only
 # where a light plan turns every such job off. Promoted from advisory to a
-# gate once it had been green on main (backlog 4ea6edba).
-NON_LIGHT_JOBS = ("python",)
+# gate once it had been green on main (backlog 4ea6edba). `kanban` runs the
+# tools/kanban suite under the same rule (backlog 360374dc).
+NON_LIGHT_JOBS = ("python", "kanban")
 
 # The runner for the shards when the SHARD_RUNS_ON variable is unset or
 # unusable, and always for a pull request from a fork.
