@@ -169,6 +169,18 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
     ] {
         assert!(blanked.contains(needle), "{needle:?}: {blanked}");
     }
+    let stays = effects
+        .stays_plaintext
+        .expect("the seal preview must say what stays in plaintext")
+        .join("\n");
+    for needle in [
+        "a former group of the claim still holds",
+        "properties of the edges",
+        "provenance-log rows about those edges",
+        "is not searched for",
+    ] {
+        assert!(stays.contains(needle), "{needle:?}: {stays}");
+    }
 
     let plan = preview.0.plan_id;
     let scoped = fx::scoped(pool).await;

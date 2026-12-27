@@ -357,6 +357,9 @@ pub struct SideEffects {
     /// every resolution that goes with a sealed claim (migration 471).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blanks_resolutions: Option<&'static str>,
+    /// **Seal mode only.** What stays in plaintext, a sentence for each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stays_plaintext: Option<&'static [&'static str]>,
     /// **Seal mode only.** That the server cannot undo this by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<&'static str>,
@@ -419,6 +422,16 @@ pub const SEAL_BLANKS_RESOLUTIONS: &str = "every resolution claim about a sealed
      only: when the other claim is sealed its words stay in plaintext, readable to that side's \
      readers; its author, date and what it decided stay, and an unseal does not bring the words \
      back";
+
+/// What a seal leaves in plaintext, besides [`SEAL_KEPT_ROWS`].
+pub const SEAL_STAYS_PLAINTEXT: &[&str] = &[
+    "a seal covers the rows of a claim that its owning group holds. Evidence and provenance-log \
+     rows that a former group of the claim still holds stay as they are, readable to that group",
+    "the properties of the edges to and from a sealed claim, and the provenance-log rows about \
+     those edges, stay as they are, readable to whoever can read them now",
+    "text that people or programs wrote elsewhere, in other claims, comments, reasons, events or \
+     workflow runs, is not searched for words of a sealed claim and stays as it is",
+];
 
 /// What a seal costs that a restrict does not.
 const SEAL_NOT_SERVER_REVERSIBLE: &str = "a seal is not server-reversible: the server holds no \
@@ -1459,6 +1472,7 @@ pub async fn create_plan(
             keeps_writer_owned_rows: (mode == "seal").then_some(SEAL_KEEPS),
             kept_rows: (mode == "seal").then_some(SEAL_KEPT_ROWS),
             blanks_resolutions: (mode == "seal").then_some(SEAL_BLANKS_RESOLUTIONS),
+            stays_plaintext: (mode == "seal").then_some(SEAL_STAYS_PLAINTEXT),
             reversibility: (mode == "seal").then_some(SEAL_NOT_SERVER_REVERSIBLE),
         },
     };
