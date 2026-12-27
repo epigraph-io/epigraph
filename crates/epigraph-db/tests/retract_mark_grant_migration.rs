@@ -9,6 +9,10 @@
 //! Uses the non-macro `sqlx::query` forms so the offline `.sqlx/` cache is not
 //! extended.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 use sqlx::migrate::Migrator;
 use sqlx::{Executor, PgPool};
 use std::borrow::Cow;
@@ -108,6 +112,7 @@ async fn migrate_below_274(pool: &PgPool) {
 async fn migrate_rest(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     let mut conn = pool.acquire().await.expect("acquire");
     let r = MIGRATOR.run(&mut *conn).await;
+    release_migration_lock(&mut conn).await;
     conn.execute("RESET ALL").await.expect("RESET ALL");
     r
 }

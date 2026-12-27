@@ -1,7 +1,7 @@
 //! A document's authors when its claims are published (migration 476, backlog
 //! 34864fb5; docs/tenancy/papers-tenancy-followup.md part 10), measured on the
 //! APPLICATION ROLE through the MCP tools: real ingests, `publicize_claims`,
-//! `find_agent`, `get_agent`.
+//! `find_agent`, `get_agent`, `get_neighborhood`, `traverse`.
 //!
 //! Both server pools are `epigraph_app` (row security enforced). The harness
 //! superuser seeds people and teams, reverts merges as the maintenance act
@@ -279,7 +279,7 @@ async fn card(
 
 async fn revert_merge_of(pool: &PgPool, node: Uuid) {
     let _: Value = sqlx::query_scalar(
-        "SELECT public.epigraph_revert_agent_merge(id, 'two people') FROM agent_merges \
+        "SELECT public.epigraph_revert_agent_merge(id, 'different_people') FROM agent_merges \
           WHERE merged_agent_id = $1 AND reverted_at IS NULL",
     )
     .bind(node)
@@ -410,6 +410,169 @@ async fn a_merged_author_answers_as_the_one_it_was_merged_into(pool: PgPool) {
         "a merged record is no candidate"
     );
     assert_eq!(candidates[0].1, 1, "nor counted");
+}
+
+/// `get_neighborhood` and `traverse` of `id`, as `person`.
+async fn graph_of(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    person: Uuid,
+    id: Uuid,
+) -> (Value, Value) {
+    let v = viewer(pool, person).await;
+    let near = serde_json::from_value(serde_json::json!({"node_id": id, "limit": 200}));
+    let walk = serde_json::from_value(serde_json::json!({"start_id": id, "limit": 100}));
+    (
+        json_of(
+            &tools::graph::get_neighborhood(server, &v, near.expect("params"))
+                .await
+                .expect("get_neighborhood"),
+        ),
+        json_of(
+            &tools::graph::traverse(server, &v, walk.expect("params"))
+                .await
+                .expect("traverse"),
+        ),
+    )
+}
+
+/// Both tools answer `person` about `id` as about an id that names nothing.
+async fn assert_names_nothing(pool: &PgPool, server: &EpiGraphMcpFull, person: Uuid, id: Uuid) {
+    let ghost = Uuid::new_v4();
+    let (near, walk) = graph_of(pool, server, person, id).await;
+    let as_ghost = |v: Value| v.to_string().replace(&id.to_string(), &ghost.to_string());
+    let (near_ghost, walk_ghost) = graph_of(pool, server, person, ghost).await;
+    assert_eq!(as_ghost(near), near_ghost.to_string());
+    assert_eq!(as_ghost(walk), walk_ghost.to_string());
+}
+
+/// Both tools answer the old id of a merged author with the surviving record's
+/// edges, naming the id asked for in `resolved_from`, to a caller who reads
+/// both; to a stranger it names nothing; after the undo it answers for itself.
+/// Mutation: drop `AgentRepository::merged_into` from either tool.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_graph_tools_follow_a_merged_authors_old_id(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let who = ("Ysolde Marchbank-Tenaway", Some(ORCID));
+    let team = VisibilityChoice::Team(Some(p.team));
+    let open = VisibilityChoice::Public;
+    let public = ingest(&pool, &server, p.stranger, "gopen", who, open).await;
+    let node = ingest(&pool, &server, p.admin, "gown", who, team).await;
+    let own = graph_of(&pool, &server, p.member, node).await;
+    assert_eq!(own.0["node_id"], node.to_string());
+    assert!(own.0.get("resolved_from").is_none(), "{}", own.0);
+    publicize(&pool, &server, p.admin, "gown", false).await;
+
+    for person in [p.admin, p.member, p.by_role] {
+        let direct = graph_of(&pool, &server, person, public).await;
+        let mut old = graph_of(&pool, &server, person, node).await;
+        for (answer, asked) in [(&mut old.0, "node_id"), (&mut old.1, "start_id")] {
+            let from = answer
+                .as_object_mut()
+                .expect("object")
+                .remove("resolved_from");
+            assert_eq!(from, Some(serde_json::json!(node)), "{answer}");
+            assert_eq!(answer[asked], public.to_string());
+        }
+        assert_eq!(old, direct);
+        assert!(direct.0["edge_count"].as_u64() > own.0["edge_count"].as_u64());
+    }
+    assert_names_nothing(&pool, &server, p.stranger, node).await;
+
+    revert_merge_of(&pool, node).await;
+    let again = graph_of(&pool, &server, p.member, node).await;
+    assert_eq!(again.0["node_id"], node.to_string());
+    assert!(again.0.get("resolved_from").is_none(), "{}", again.0);
+    assert_eq!(again.0["edge_count"], own.0["edge_count"]);
+}
+
+/// A caller who reads the merged record but not the one it was merged into
+/// learns of neither the merge nor the other record. Mutation: answer the
+/// redirect without the read check.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_graph_tools_name_no_record_the_caller_cannot_read(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let other = fixture::verb_team_group(&pool, "the other team", p.admin).await;
+    let who = ("Ysolde Marchbank-Tenaway", None);
+    let theirs = VisibilityChoice::Team(Some(other));
+    let survivor = ingest(&pool, &server, p.admin, "gother", who, theirs).await;
+    let bare: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind, scope_group_id, \
+                             scoped_name_key) \
+         VALUES (sha256('bare-row'), 'Y. Marchbank-Tenaway', 'seed-derived', $1, \
+                 sha256('bare-key')) RETURNING id",
+    )
+    .bind(p.team)
+    .fetch_one(&pool)
+    .await
+    .expect("the team's own record");
+    sqlx::query("SELECT public.epigraph_merge_authors($1, $2, 'author_confirmed')")
+        .bind(survivor)
+        .bind(bare)
+        .execute(&pool)
+        .await
+        .expect("merge");
+
+    assert_names_nothing(&pool, &server, p.member, bare).await;
+    assert_names_nothing(&pool, &server, p.stranger, bare).await;
+    assert_eq!(card(&pool, &server, p.member, bare).await, Ok(bare));
+    assert!(card(&pool, &server, p.member, survivor).await.is_err());
+    let (near, _) = graph_of(&pool, &server, p.admin, bare).await;
+    assert_eq!(
+        near["node_id"],
+        survivor.to_string(),
+        "CONTROL: a reader of both"
+    );
+}
+
+/// `find_agent` searches the ORCID on an agent's own record and not the one a
+/// document gives for its author, and its descriptions say so. Mutation: the
+/// earlier wording ("or by exact ORCID / ROR id").
+#[sqlx::test(migrations = "../../migrations")]
+async fn find_agent_says_which_orcid_it_searches(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    let name = "Ysolde Marchbank-Tenaway";
+    let node = ingest(
+        &pool,
+        &server,
+        p.stranger,
+        "orcid",
+        (name, Some(ORCID)),
+        VisibilityChoice::Public,
+    )
+    .await;
+    assert_eq!(find(&pool, &server, p.member, name).await, [node]);
+    assert!(find(&pool, &server, p.member, ORCID).await.is_empty());
+    sqlx::query("UPDATE agents SET orcid = $2 WHERE id = $1")
+        .bind(node)
+        .bind(ORCID)
+        .execute(&pool)
+        .await
+        .expect("the record's own ORCID");
+    assert_eq!(find(&pool, &server, p.member, ORCID).await, [node]);
+
+    let tools = EpiGraphMcpFull::all_tools_json();
+    let tool = tools
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|t| t["name"] == "find_agent")
+        .expect("find_agent");
+    let described = tool["description"].as_str().expect("described");
+    let param = tool["inputSchema"]["properties"]["name"]["description"]
+        .as_str()
+        .expect("name is described");
+    assert!(
+        described.contains("the ORCID a document gives for an author is not searched"),
+        "{described}"
+    );
+    assert!(
+        param.contains("on the agent's own record (not one a document gives for its author)"),
+        "{param}"
+    );
 }
 
 /// A merge that was reverted stays reverted through ordinary use: a new public

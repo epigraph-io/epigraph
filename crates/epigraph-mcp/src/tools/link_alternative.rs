@@ -190,7 +190,13 @@ pub async fn do_link_alternative(
         Value::Object(props),
     )
     .await
-    .map_err(internal_error)?;
+    .map_err(|e| {
+        if e.is_pair_link_refusal() {
+            crate::errors::db_caller_error(e)
+        } else {
+            internal_error(e)
+        }
+    })?;
     for (workflow_id, grant) in grants {
         crate::tools::workflow_authority::record_workflow_write(
             &mut tx,

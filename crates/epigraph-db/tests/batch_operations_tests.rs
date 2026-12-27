@@ -977,3 +977,84 @@ async fn test_evidence_writers_store_a_document_url_and_no_testimony_source(pool
         "a Testimony's free-text source must never be copied into the URL column"
     );
 }
+
+/// `ClaimThemeRepository::bulk_assign` takes its row locks in id order, also
+/// where the rows lie the other way round on disk: waiting for the lowest id it
+/// holds no higher one yet, so it queues with a writer that locks by id.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_bulk_theme_assignment_locks_in_id_order(pool: PgPool) {
+    let agent = AgentRepository::create(&pool, &make_agent(Some("Lock order")))
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let claim = create_test_claim_entity(agent.id, &format!("lock order {i}"), 0.5);
+        ClaimRepository::create(&pool, &claim, epigraph_core::TenancyDecl::Inherited)
+            .await
+            .expect("Create should succeed");
+        ids.push(uuid::Uuid::from(claim.id));
+    }
+    ids.sort();
+    let (low, high) = (ids[0], ids[1]);
+    let theme: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO claim_themes (label) VALUES ('lock order') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut reversed = false;
+    for _ in 0..50 {
+        sqlx::query("UPDATE claims SET updated_at = now() WHERE id = $1")
+            .bind(low)
+            .execute(&pool)
+            .await
+            .unwrap();
+        reversed = sqlx::query_scalar(
+            "SELECT (SELECT ctid FROM claims WHERE id = $1) \
+                  > (SELECT ctid FROM claims WHERE id = $2)",
+        )
+        .bind(low)
+        .bind(high)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if reversed {
+            break;
+        }
+    }
+    assert!(reversed, "PREMISE: the higher id is first on disk");
+
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(low)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let task = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            epigraph_db::ClaimThemeRepository::bulk_assign(&pool, &[low, high], theme).await
+        })
+    };
+    let mut waits = false;
+    for _ in 0..200 {
+        waits = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waits {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waits, "PREMISE: the assignment waits for the lowest id");
+    let free = sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(high)
+        .execute(&mut *holder)
+        .await;
+    assert!(free.is_ok(), "the assignment holds the higher id: {free:?}");
+    holder.rollback().await.unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), 2);
+}

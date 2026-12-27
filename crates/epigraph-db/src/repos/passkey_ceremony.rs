@@ -149,7 +149,7 @@ impl PasskeyCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the call fails.
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, enrollment))]
     pub async fn live_enrollment(
         conn: &mut sqlx::PgConnection,
         enrollment: Uuid,
@@ -171,7 +171,7 @@ impl PasskeyCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the call fails (42883 before migration 200).
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, enrollment))]
     pub async fn anchor(
         conn: &mut sqlx::PgConnection,
         enrollment: Uuid,
@@ -197,7 +197,7 @@ impl PasskeyCeremony {
     /// # Errors
     /// `DbError::QueryFailed` carrying `ELV04` when the enrollment is not
     /// live.
-    #[instrument(skip(conn, state))]
+    #[instrument(skip(conn, state, enrollment))]
     pub async fn store_challenge(
         conn: &mut sqlx::PgConnection,
         enrollment: Uuid,
@@ -219,7 +219,7 @@ impl PasskeyCeremony {
     /// `DbError::QueryFailed` carrying `ELV04` (not live, or no ceremony
     /// started), `ELV01` (the subject is no longer eligible) or `ELV03`;
     /// `DbError::DuplicateKey` for a credential already registered.
-    #[instrument(skip(conn, passkey))]
+    #[instrument(skip(conn, passkey, enrollment))]
     pub async fn complete(
         conn: &mut sqlx::PgConnection,
         enrollment: Uuid,
@@ -246,7 +246,7 @@ impl PasskeyCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the call fails (42883 before migration 387).
-    #[instrument(skip(conn))]
+    #[instrument(skip(conn, enrollment))]
     pub async fn pending(
         conn: &mut sqlx::PgConnection,
         enrollment: Uuid,
@@ -272,7 +272,7 @@ impl PasskeyCeremony {
     /// credential is already pending, no registration challenge, or not an
     /// act enrollment); `DbError::DuplicateKey` for a credential already
     /// registered.
-    #[instrument(skip(conn, passkey))]
+    #[instrument(skip(conn, passkey, enrollment))]
     pub async fn store_pending(
         conn: &mut sqlx::PgConnection,
         enrollment: Uuid,
@@ -298,7 +298,7 @@ impl PasskeyCeremony {
     ///
     /// # Errors
     /// `DbError::QueryFailed` carrying `ELV04` (not live, or nothing pending).
-    #[instrument(skip(conn, state))]
+    #[instrument(skip(conn, state, enrollment))]
     pub async fn store_anchor_challenge(
         conn: &mut sqlx::PgConnection,
         enrollment: Uuid,
@@ -329,7 +329,7 @@ impl PasskeyCeremony {
     /// `DbError::QueryFailed` carrying `ELV04` (not live, nothing pending, no
     /// anchor ceremony, or the anchor revoked), `ELV01` / `ELV03` (124's
     /// guards).
-    #[instrument(skip(conn, evidence, anchor_state))]
+    #[instrument(skip(conn, evidence, anchor_state, enrollment))]
     pub async fn admit(
         conn: &mut sqlx::PgConnection,
         enrollment: Uuid,

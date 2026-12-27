@@ -278,6 +278,7 @@ def project_run(conn, run_id, *, confirm_full_rebuild=False):
                 JOIN claim_clusters cc ON cc.claim_id = c.id
                 WHERE cc.cluster_run_id = %s AND cc.cluster_id = %s
                   AND c.embedding IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = c.id)
                 HAVING count(*) > 0
                 RETURNING id
             """, (label, json.dumps(theme_properties(run_id, cluster_id)), run_id, cluster_id))
@@ -288,11 +289,14 @@ def project_run(conn, run_id, *, confirm_full_rebuild=False):
                 continue
             theme_id = row[0]
 
-            # Point member claims at the new theme.
+            # Point member claims at the new theme. A sealed claim has none
+            # (PrivatizationRepository::seal_claims_conn).
             cur.execute("""
                 UPDATE claims SET theme_id = %s, updated_at = NOW()
                 WHERE id IN (SELECT claim_id FROM claim_clusters
                              WHERE cluster_run_id = %s AND cluster_id = %s)
+                  AND NOT EXISTS (SELECT 1 FROM claim_encryption ce
+                                  WHERE ce.claim_id = claims.id)
             """, (theme_id, run_id, cluster_id))
             created += 1
 

@@ -11,6 +11,7 @@
 mod viewer_fixture;
 
 use epigraph_core::{ClaimId, TruthValue};
+use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::{
     ClaimRepository, ClaimVectorRepository, ConsolidateMode, SupersedeActor, SupersedeTool,
 };
@@ -40,16 +41,17 @@ async fn embedded_claim(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) 
     claim
 }
 
+const STATE: &str =
+    "SELECT is_current, (SELECT count(*) FROM claim_embeddings v WHERE v.claim_id = c.id) \
+       FROM claims c WHERE id = $1";
+
 /// (is_current, per-space vectors) of `claim`.
 async fn state(pool: &PgPool, claim: Uuid) -> (bool, i64) {
-    sqlx::query_as(
-        "SELECT is_current, (SELECT count(*) FROM claim_embeddings v WHERE v.claim_id = c.id) \
-           FROM claims c WHERE id = $1",
-    )
-    .bind(claim)
-    .fetch_one(pool)
-    .await
-    .expect("read claim")
+    sqlx::query_as(STATE)
+        .bind(claim)
+        .fetch_one(pool)
+        .await
+        .expect("read claim")
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -177,8 +179,7 @@ async fn the_application_role_retires_an_embedded_claim_of_its_own_group_only(po
 
     let retire = |principal: Uuid, writes: Uuid| {
         viewer_fixture::as_role(&pool, "epigraph_app", move |mut conn| async move {
-            use sqlx::Executor;
-            conn.execute("BEGIN").await.expect("begin");
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
             sqlx::query(
                 "SELECT set_config('epigraph.principal_id', $1, true), \
                         set_config('epigraph.group_ids', $2, true), \
@@ -186,19 +187,16 @@ async fn the_application_role_retires_an_embedded_claim_of_its_own_group_only(po
             )
             .bind(principal.to_string())
             .bind(writes.to_string())
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await
             .expect("stamp");
             let retired =
-                ClaimRepository::deprecate_claim(&mut *conn, ClaimId::from_uuid(claim)).await;
-            let ended = conn
-                .execute(if retired.is_ok() {
-                    "COMMIT"
-                } else {
-                    "ROLLBACK"
-                })
-                .await
-                .map(drop);
+                ClaimRepository::deprecate_claim(&mut *tx, ClaimId::from_uuid(claim)).await;
+            let ended = if retired.is_ok() {
+                tx.commit().await
+            } else {
+                tx.rollback().await
+            };
             (conn, (retired, ended))
         })
     };
@@ -234,8 +232,10 @@ async fn every_other_path_retires_an_embedded_claim_as_the_application_role(pool
         let other = embedded_claim(&pool, agent, group, &format!("other of {case}")).await;
         let result: Result<(), String> =
             viewer_fixture::as_role(&pool, "epigraph_app", move |mut conn| async move {
-                use sqlx::Executor;
-                conn.execute("BEGIN").await.expect("begin");
+                // Opened through sqlx, as every caller of these acts opens it:
+                // an act takes savepoints, and sqlx nests one only in a
+                // transaction it opened itself.
+                let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
                 sqlx::query(
                     "SELECT set_config('epigraph.principal_id', $1, true), \
                             set_config('epigraph.group_ids', $2, true), \
@@ -243,7 +243,7 @@ async fn every_other_path_retires_an_embedded_claim_as_the_application_role(pool
                 )
                 .bind(agent.to_string())
                 .bind(group.to_string())
-                .execute(&mut *conn)
+                .execute(&mut *tx)
                 .await
                 .expect("stamp");
                 let id = ClaimId::from_uuid(claim);
@@ -251,7 +251,7 @@ async fn every_other_path_retires_an_embedded_claim_as_the_application_role(pool
                 let text = format!("successor of {case}");
                 let act = match case {
                     "supersede" => ClaimRepository::supersede_act_conn(
-                        &mut conn,
+                        &mut tx,
                         None,
                         id,
                         &text,
@@ -262,7 +262,7 @@ async fn every_other_path_retires_an_embedded_claim_as_the_application_role(pool
                     .await
                     .map(drop),
                     "evolve_step" => ClaimRepository::evolve_step_conn(
-                        &mut conn,
+                        &mut tx,
                         None,
                         id,
                         &text,
@@ -274,20 +274,20 @@ async fn every_other_path_retires_an_embedded_claim_as_the_application_role(pool
                     .await
                     .map(drop),
                     "deprecate_claim_if_current" => {
-                        ClaimRepository::deprecate_claim_if_current(&mut *conn, id)
+                        ClaimRepository::deprecate_claim_if_current(&mut *tx, id)
                             .await
                             .map(drop)
                     }
                     "retire_for_workflow_deprecation" => {
-                        ClaimRepository::retire_for_workflow_deprecation(&mut *conn, id)
+                        ClaimRepository::retire_for_workflow_deprecation(&mut *tx, id)
                             .await
                             .map(drop)
                     }
                     "mark_duplicate" => {
-                        ClaimRepository::mark_duplicate_act_conn(&mut conn, id, into).await
+                        ClaimRepository::mark_duplicate_act_conn(&mut tx, id, into).await
                     }
                     "consolidate merge" => ClaimRepository::consolidate_act_conn(
-                        &mut conn,
+                        &mut tx,
                         None,
                         &[claim, other],
                         &text,
@@ -299,7 +299,7 @@ async fn every_other_path_retires_an_embedded_claim_as_the_application_role(pool
                     .await
                     .map(drop),
                     "retract" => ClaimRepository::retract_act_conn(
-                        &mut conn,
+                        &mut tx,
                         None,
                         id,
                         into,
@@ -311,13 +311,9 @@ async fn every_other_path_retires_an_embedded_claim_as_the_application_role(pool
                     other => unreachable!("{other}"),
                 };
                 let result = match act {
-                    Ok(()) => conn
-                        .execute("COMMIT")
-                        .await
-                        .map(drop)
-                        .map_err(|e| format!("commit: {e}")),
+                    Ok(()) => tx.commit().await.map_err(|e| format!("commit: {e}")),
                     Err(e) => {
-                        conn.execute("ROLLBACK").await.expect("rollback");
+                        tx.rollback().await.expect("rollback");
                         Err(format!("act: {e}"))
                     }
                 };
@@ -333,6 +329,80 @@ async fn every_other_path_retires_an_embedded_claim_as_the_application_role(pool
     }
     assert!(failures.is_empty(), "{failures:#?}");
     assert_eq!(state(&pool, kept).await, (true, 2), "the kept claim");
+}
+
+/// A supersede the database refuses at its LAST statement, the act's `AUTHORED`
+/// edge, retires nothing once its transaction is rolled back: the claim is
+/// current with both vectors and has no successor, with an unsigned act and an
+/// attested one. The act is named to an agent the session is not, which the
+/// authored source guard refuses (`AUT02`).
+///
+/// The read inside the transaction is the control: at the refusal the claim WAS
+/// already retired and its vectors deleted, so the rollback is what restores it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_refused_supersede_leaves_the_claim_current_with_its_vectors(pool: PgPool) {
+    viewer_fixture::grant_app_privileges(&pool, "epigraph_app").await;
+    let (agent, group) = viewer_fixture::seed_agent_with_group(&pool, "emb-refused").await;
+    let (other, _) = viewer_fixture::seed_agent_with_group(&pool, "emb-refused-other").await;
+    for signed in [false, true] {
+        let text = format!("restated for another agent, signed = {signed}");
+        let claim = embedded_claim(&pool, agent, group, &format!("kept, signed = {signed}")).await;
+        let successor = text.clone();
+        let (refused, inside) =
+            viewer_fixture::as_role(&pool, "epigraph_app", move |mut conn| async move {
+                let signer = epigraph_crypto::AgentSigner::generate();
+                let key = signed.then_some(EdgeSigningKey {
+                    signer: &signer,
+                    signer_id: agent,
+                });
+                let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+                sqlx::query(
+                    "SELECT set_config('epigraph.principal_id', $1, true), \
+                            set_config('epigraph.group_ids', $2, true), \
+                            set_config('epigraph.writable_group_ids', $2, true)",
+                )
+                .bind(agent.to_string())
+                .bind(group.to_string())
+                .execute(&mut *tx)
+                .await
+                .expect("stamp");
+                let refused = ClaimRepository::supersede_act_conn(
+                    &mut tx,
+                    key,
+                    ClaimId::from_uuid(claim),
+                    &successor,
+                    TruthValue::new(0.6).expect("truth"),
+                    "test",
+                    SupersedeActor::new(other, SupersedeTool::SupersedeClaim),
+                )
+                .await;
+                let inside: (bool, i64) = sqlx::query_as(STATE)
+                    .bind(claim)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("the refusal left the transaction readable");
+                tx.rollback().await.expect("rollback");
+                (conn, (refused, inside))
+            })
+            .await;
+        assert!(
+            matches!(&refused, Err(epigraph_db::DbError::Refused { message, .. })
+                     if message.starts_with("AUT02: ")),
+            "signed = {signed}: {refused:?}"
+        );
+        assert_eq!(inside, (false, 0), "signed = {signed}: at the refusal");
+        assert_eq!(
+            state(&pool, claim).await,
+            (true, 2),
+            "signed = {signed}: after the rollback"
+        );
+        let successors: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE content = $1")
+            .bind(&text)
+            .fetch_one(&pool)
+            .await
+            .expect("count successors");
+        assert_eq!(successors, 0, "signed = {signed}: no successor");
+    }
 }
 
 /// Returns once a session of this database waits for a lock.

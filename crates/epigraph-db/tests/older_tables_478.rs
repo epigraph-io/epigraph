@@ -5,6 +5,10 @@
 //! without its signature rule, and a `source_artifacts` with other columns.
 //! `epigraph-cli/tests/older_tables_verbs.rs` runs the product's verbs on it.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -53,6 +57,7 @@ async fn migrate_to(pool: &PgPool, max: i64) -> Result<(), sqlx::migrate::Migrat
             .await
             .expect("ROLLBACK");
     }
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await
@@ -419,6 +424,34 @@ async fn a_busy_table_fails_478_cleanly(pool: PgPool) {
     assert!(column(&pool).await.is_some() && rule(&pool).await.is_some());
 }
 
+/// A refused run leaves the migration lock with nobody. Its connection stays in
+/// use here during the next run, as it did when the reader of the test above
+/// was handed it: with the lock left behind, that run waits for ever.
+#[sqlx::test(migrations = false)]
+async fn a_refused_run_does_not_block_the_next_one(pool: PgPool) {
+    older_database(&pool, 477).await;
+    let mut reader = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE edges IN ACCESS SHARE MODE")
+        .execute(&mut *reader)
+        .await
+        .expect("a reader");
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("a pool of one connection");
+    migrate_to(&one, 478).await.expect_err("the lock is taken");
+    reader.rollback().await.expect("rollback");
+
+    let in_use = one.acquire().await.expect("the refused run's connection");
+    tokio::time::timeout(std::time::Duration::from_secs(60), migrate_to(&pool, 478))
+        .await
+        .expect("the refused run still holds the migration lock")
+        .expect("a free table");
+    drop(in_use);
+    one.close().await;
+}
+
 /// Every function, trigger, constraint, index and column of `public`, one line
 /// each. `edges.prov_type` is left out: 478's undo keeps it.
 async fn schema(pool: &PgPool) -> std::collections::BTreeSet<String> {
@@ -497,4 +530,83 @@ async fn apply_and_undo_476_to_484(pool: &PgPool, shape: &str) {
     let after = schema(pool).await;
     let left: Vec<_> = after.symmetric_difference(&at_475).collect();
     assert!(left.is_empty(), "{shape}: {left:#?}");
+}
+
+/// 500 to head apply over 499 and their undos, the highest number first,
+/// return the schema 499 left; 499 to 476 are then undone in the same order.
+/// 476's undo refuses while 503 stands, which the run to 484 above never meets.
+#[sqlx::test(migrations = false)]
+async fn migrations_from_476_to_head_and_their_undos_run_on_a_new_database(pool: PgPool) {
+    migrate_to(&pool, 475).await.expect("migrate to 475");
+    apply_and_undo_476_to_head(&pool, "built from 001").await;
+}
+
+/// The same on an older database.
+#[sqlx::test(migrations = false)]
+async fn migrations_from_476_to_head_and_their_undos_run_on_an_older_database(pool: PgPool) {
+    older_database(&pool, 475).await;
+    apply_and_undo_476_to_head(&pool, "older").await;
+}
+
+/// The undo file of `version`, where it has one.
+fn undo_file(version: i64) -> Option<String> {
+    let rel = format!("docs/runbooks/{version}-undo.sql");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    root.join(&rel).exists().then(|| repo_file(&rel))
+}
+
+/// Undo every migration in `versions` that has an undo file, the highest
+/// number first, and return the numbers of those that have none.
+async fn undo_down(pool: &PgPool, versions: std::ops::RangeInclusive<i64>) -> Vec<i64> {
+    let mut without = Vec::new();
+    let mut applied: Vec<i64> = MIGRATOR.migrations.iter().map(|m| m.version).collect();
+    applied.sort_unstable();
+    for version in applied.into_iter().rev().filter(|v| versions.contains(v)) {
+        match undo_file(version) {
+            Some(sql) => {
+                if let Err(e) = sqlx::raw_sql(&sql).execute(pool).await {
+                    panic!("{version}-undo.sql: {e}");
+                }
+            }
+            None => without.push(version),
+        }
+    }
+    without
+}
+
+async fn apply_and_undo_476_to_head(pool: &PgPool, shape: &str) {
+    let at_475 = schema(pool).await;
+    migrate_to(pool, 499).await.expect("476 to 499 apply");
+    let at_499 = schema(pool).await;
+    migrate_to(pool, i64::MAX).await.expect("500 to head apply");
+    let at_head = schema(pool).await;
+    for added in [
+        "epigraph_author_merge_reasons",
+        "epigraph_groups_reseal_overdue",
+    ] {
+        assert!(
+            at_head.iter().any(|l| l.contains(added)) && !at_499.iter().any(|l| l.contains(added)),
+            "PREMISE ({shape}): {added} is new"
+        );
+    }
+
+    let without = undo_down(pool, 500..=i64::MAX).await;
+    assert!(without.is_empty(), "{shape}: no undo file for {without:?}");
+    let after = schema(pool).await;
+    let left: Vec<_> = after.symmetric_difference(&at_499).collect();
+    assert!(left.is_empty(), "{shape}, down to 499: {left:#?}");
+
+    let without = undo_down(pool, 476..=499).await;
+    assert_eq!(without, [497], "{shape}: migrations without an undo file");
+    let after = schema(pool).await;
+    // 497 has no undo file, so its one function keeps 497's text; 486's undo
+    // keeps its log table and the rows in it.
+    let left: Vec<_> = after
+        .symmetric_difference(&at_475)
+        .filter(|l| {
+            !l.starts_with("function|epigraph_claim_is_compound(")
+                && !(at_499.contains(*l) && l.contains("public_restatement_log"))
+        })
+        .collect();
+    assert!(left.is_empty(), "{shape}, down to 475: {left:#?}");
 }

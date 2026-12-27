@@ -264,8 +264,14 @@ async fn an_analysis_names_only_readable_inputs_and_conclusions(pool: PgPool) {
     let secret = seed_group_claim(&pool, member, group, "ana by id private").await;
     let open_ev = seed_evidence(&pool, open, "document").await;
     let secret_ev = seed_evidence(&pool, secret, "document").await;
+    let moved = seed_public_claim(&pool, member, "ana by id moved").await;
+    let moved_ev = seed_evidence(&pool, moved, "document").await;
     let id = analysis(&pool, member, "method", &[open]).await;
-    for (evidence, tenancy) in [(open_ev, world), (secret_ev, ("group", group))] {
+    for (evidence, tenancy) in [
+        (open_ev, world),
+        (secret_ev, ("group", group)),
+        (moved_ev, world),
+    ] {
         edge(
             &pool,
             (evidence, "evidence"),
@@ -276,6 +282,13 @@ async fn an_analysis_names_only_readable_inputs_and_conclusions(pool: PgPool) {
         )
         .await;
     }
+    // The evidence follows its claim to the group; the link stays public.
+    sqlx::query("UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1")
+        .bind(moved)
+        .bind(group)
+        .execute(&pool)
+        .await
+        .expect("move the claim to the group");
     for claim in [open, secret] {
         // Both edges readable: the claim's own tenancy decides.
         edge(
@@ -293,8 +306,8 @@ async fn an_analysis_names_only_readable_inputs_and_conclusions(pool: PgPool) {
         ids.sort();
         ids
     };
-    let both = |a: Uuid, b: Uuid| {
-        let mut v = vec![a, b];
+    let all = |ids: &[Uuid]| {
+        let mut v = ids.to_vec();
         v.sort();
         v
     };
@@ -303,10 +316,10 @@ async fn an_analysis_names_only_readable_inputs_and_conclusions(pool: PgPool) {
         let mine = served(app, member, &path).await;
         assert_eq!(
             sorted(&mine["input_evidence_ids"]),
-            both(open_ev, secret_ev),
+            all(&[open_ev, secret_ev, moved_ev]),
             "{label}"
         );
-        assert_eq!(sorted(&mine["claim_ids"]), both(open, secret), "{label}");
+        assert_eq!(sorted(&mine["claim_ids"]), all(&[open, secret]), "{label}");
         let theirs = served(app, stranger, &path).await;
         assert_eq!(theirs["input_evidence_ids"], json!([open_ev]), "{label}");
         assert_eq!(theirs["claim_ids"], json!([open]), "{label}");

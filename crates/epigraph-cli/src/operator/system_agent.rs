@@ -252,8 +252,8 @@ pub async fn create_and_register(
     key.extend_from_slice(Uuid::new_v4().as_bytes());
     key.extend_from_slice(Uuid::new_v4().as_bytes());
     sqlx::query(
-        "INSERT INTO public.agents (id, public_key, display_name, labels) \
-         VALUES ($1, $2, $3, ARRAY['system']::text[])",
+        "INSERT INTO public.agents (id, public_key, display_name, agent_type, labels) \
+         VALUES ($1, $2, $3, 'software_agent', ARRAY['system']::text[])",
     )
     .bind(id)
     .bind(&key)

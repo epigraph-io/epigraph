@@ -611,7 +611,8 @@ pub async fn atlas_map_theme_claims(
 
 /// `GET /api/v1/atlas/maps/:map/themes/:theme_id/sources`: the body of
 /// `GET /api/v1/sources/overview`, over the claims the map draws, with the
-/// people behind each agent and under the same time bound.
+/// people behind each agent. The time bounds of `routes::sources` cover the
+/// page's statements, not the read before them of the claims the map draws.
 pub async fn atlas_map_theme_sources(
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,

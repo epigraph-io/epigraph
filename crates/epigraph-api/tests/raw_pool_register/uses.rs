@@ -218,7 +218,7 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
         "decide",
         Wiring, SIGNER),
     ("edge_signer.rs", "resolve_signer", 2,
-        "AgentRepository::create; find_signer",
+        "AgentRepository::create_signer; find_signer",
         Wiring, SIGNER),
     ("edge_signer.rs", "resolve_signer_agent", 1,
         "resolve_signer",
@@ -338,8 +338,8 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
         "epigraph_db::CorpusStatsRepository::undeclared_writes_today",
         ReadOnly, GAUGE),
     ("tenancy_gauge.rs", "sample_reseal_required", 1,
-        "epigraph_db::GroupRepository::count_reseal_required_older_than",
-        ReadOnly, "reads `groups` for one number, the metric of re-keys past their deadline; no row, name or id of a group leaves it"),
+        "epigraph_db::GroupRepository::count_reseal_overdue",
+        ReadOnly, "asks a definer (migration 504) for one number, the metric of re-keys past their deadline; no row, name or id of a group leaves it"),
 ];
 
 /// The sum of [`OTHER_POOLS`]. It falls with the rows; a rise is the

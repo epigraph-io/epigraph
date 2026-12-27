@@ -17,6 +17,10 @@
 //!   invisible to a stranger; and re-tenanting a claim that a group paper
 //!   asserts never re-meets that edge as if the paper were public.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -105,6 +109,7 @@ async fn migration_246_refuses_a_surviving_unique_doi_key(pool: PgPool) {
         .run(&mut *conn)
         .await
         .expect_err("246 must refuse while a unique key over doi survives its DROPs");
+    release_migration_lock(&mut conn).await;
     drop(conn);
     let msg = format!("{err:?}");
     assert!(

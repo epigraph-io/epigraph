@@ -106,6 +106,8 @@ async fn add_member_as(
                 d.message().to_string(),
             ))
         }
+        // Registered for 22023 alone, so it carries its message only.
+        Err(e) if e.is_plan_shape_refusal() => Err(("22023".into(), e.to_string())),
         Err(e) => panic!("an unexpected error: {e}"),
     }
 }

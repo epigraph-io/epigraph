@@ -89,7 +89,7 @@ impl std::fmt::Debug for SealedWebhookSecret {
 /// (migration 085). The signing secret is held SEALED
 /// ([`SealedWebhookSecret`], migration 408) and is excluded from JSON in both
 /// directions, so it can never appear in an API response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WebhookSubscription {
     /// Unique identifier for this subscription
     pub id: Uuid,
@@ -124,6 +124,30 @@ pub struct WebhookSubscription {
     /// migration 085 is `NOT NULL`, so no persisted row can produce one.
     #[serde(skip_serializing, default)]
     pub agent_id: Option<Uuid>,
+}
+
+/// The URL without its path and query: a receiver may keep a credential there.
+impl std::fmt::Debug for WebhookSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            id,
+            url,
+            event_types,
+            created_at,
+            active,
+            sealed_secret,
+            agent_id,
+        } = self;
+        f.debug_struct("WebhookSubscription")
+            .field("id", id)
+            .field("url", &epigraph_jobs::egress::url_for_log(url))
+            .field("event_types", event_types)
+            .field("created_at", created_at)
+            .field("active", active)
+            .field("sealed_secret", sealed_secret)
+            .field("agent_id", agent_id)
+            .finish()
+    }
 }
 
 /// Thread-safe in-memory webhook subscription store.
@@ -1147,12 +1171,16 @@ pub enum RlsVerdict {
 /// # THE PARTIAL-FORCE CHECK IS IDENTITY-INDEPENDENT
 ///
 /// Zero FORCEd relations is a pre-079 or rolled-back database and is inert; all
-/// of them is the armed state; **a strict subset has no legitimate cause** — it
-/// is a half-applied 079 or a half-applied `079-undo.sql`, and it means some
-/// protected tables are enforcing against their owner and others are not. That
-/// refusal fires whatever role is connecting, because a half-applied flip is
-/// wrong for all of them. `docs/runbooks/079-undo.sql` loops the same array as
-/// `079_rls_force.sql` so the rollback cannot create this state.
+/// of them is the armed state; **no strict subset is a state to serve in**. It
+/// is a database behind this binary, one table's migration taken back with its
+/// own undo file while this binary still lists the table, or a half-applied
+/// `079-undo.sql`, and it means some protected tables are enforcing against
+/// their owner and others are not. That refusal fires whatever role is
+/// connecting, because the state is wrong for all of them. The remedies differ,
+/// so the message names each: `epigraph-migrate` skips a version that
+/// `_sqlx_migrations` records, and `079-undo.sql` un-FORCEs every table.
+/// `docs/runbooks/079-undo.sql` loops the same array as `079_rls_force.sql` so
+/// the rollback cannot create this state.
 ///
 /// # Errors
 /// `DbError::InvalidData` when a refusal fires. Each message names the fix.
@@ -1164,11 +1192,13 @@ pub fn rls_verdict(p: &RlsPosture) -> Result<RlsVerdict, epigraph_db::DbError> {
     if p.forced_count > 0 && p.forced_count < p.protected_count {
         return Err(refuse(format!(
             "refusing to serve: FORCE ROW LEVEL SECURITY is applied to {} of the {} protected \
-             tables. A strict subset has no legitimate cause — it is a half-applied migration \
-             079 or a half-applied docs/runbooks/079-undo.sql, and it leaves some protected \
-             tables enforcing against their owner while others are not. Finish the flip by \
-             re-running epigraph-migrate, or complete the rollback with \
-             docs/runbooks/079-undo.sql, then restart.",
+             tables. This process does not serve on a strict subset: some protected tables \
+             enforce against their owner and others do not. If migrations are missing, run \
+             epigraph-migrate. If one table's migration was taken back with its own undo file \
+             (docs/runbooks/<version>-undo.sql), epigraph-migrate does not bring it back while \
+             _sqlx_migrations records it: serve with a binary older than that migration, or \
+             apply the migration's file again by hand, in one transaction. Only to finish a \
+             rollback of FORCE on EVERY table, run docs/runbooks/079-undo.sql. Then restart.",
             p.forced_count, p.protected_count
         )));
     }
@@ -3556,9 +3586,9 @@ mod rls_verdict_tests {
         ));
     }
 
-    /// A strict subset FORCEd is a half-applied 079 or a half-applied undo. It
-    /// has no legitimate cause and it refuses whatever role is connecting,
-    /// because the state is wrong for all of them.
+    /// A strict subset FORCEd refuses whatever role is connecting, because the
+    /// state is wrong for all of them. The message names the remedy for each
+    /// cause, a single table's undo file included.
     #[test]
     fn a_partially_forced_set_refuses_for_any_role() {
         for user in [EXPECTED_APP_ROLE, "epigraph", "epigraph_admin"] {
@@ -3570,6 +3600,12 @@ mod rls_verdict_tests {
             assert!(
                 msg.contains("079-undo") && msg.contains("subset"),
                 "the refusal must name both directions of the fix: {msg}"
+            );
+            assert!(
+                msg.contains("<version>-undo.sql")
+                    && msg.contains("epigraph-migrate does not bring it back")
+                    && msg.contains("older than that migration"),
+                "the refusal must say what to do after one table's undo: {msg}"
             );
         }
     }

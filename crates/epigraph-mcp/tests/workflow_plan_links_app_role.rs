@@ -99,6 +99,8 @@ fn extraction(steps: &[&str], generation: u32) -> epigraph_ingest::workflow::Wor
 struct Cast {
     pool: PgPool,
     server: EpiGraphMcpFull,
+    /// Another application-role pool, for a second session.
+    scoped: ScopedPool,
     team: Uuid,
     writer: Uuid,
     outsider: Uuid,
@@ -130,9 +132,17 @@ async fn cast(pool: PgPool) -> Cast {
     .await
     .expect("PREMISE: the team's plan");
     let (admin, admin_viewer) = common::granted_server_admin(&server, &pool).await;
+    let scoped = ScopedPool::connect_downgraded_for_tests(
+        &fixture::database_url_for(&pool).await,
+        SessionGucMode::Session,
+        "epigraph_app",
+    )
+    .await
+    .expect("app-role ScopedPool");
     Cast {
         pool,
         server,
+        scoped,
         team,
         writer,
         outsider,
@@ -600,12 +610,399 @@ async fn the_link_tools_keep_the_rule_between_a_plans_claims(pool: PgPool) {
         Some(&admin),
     )
     .await;
+    let succession = tools::link_epistemic::link_epistemic(
+        &c.server,
+        &c.admin_viewer,
+        LinkEpistemicParams {
+            source_claim_id: phase.to_string(),
+            target_claim_id: second.to_string(),
+            relationship: "shifted_to".to_string(),
+            properties: None,
+        },
+        Some(&admin),
+    )
+    .await;
+    let alternative = tools::link_alternative::link_alternative(
+        &c.server,
+        &c.admin_viewer,
+        serde_json::from_value(json!({
+            "claim_a": phase.to_string(),
+            "claim_b": second.to_string(),
+        }))
+        .expect("params"),
+        Some(&admin),
+    )
+    .await;
     for (tool, outcome) in [
         ("link_hierarchical", hierarchical),
         ("link_epistemic", epistemic),
+        ("link_epistemic shifted_to", succession),
+        ("link_alternative", alternative),
     ] {
         let refused = outcome.expect_err(tool);
         assert!(refused.message.contains("LNK01"), "{tool}: {refused:?}");
     }
     assert_eq!(c.rows().await, before, "nothing written");
+}
+
+/// A cross-reference of an extraction, from step `source` to step `target`.
+fn cross_reference(
+    mut e: epigraph_ingest::workflow::WorkflowExtraction,
+    source: usize,
+    target: usize,
+    relationship: &str,
+) -> epigraph_ingest::workflow::WorkflowExtraction {
+    e.relationships = vec![serde_json::from_value(json!({
+        "source_path": format!("phases/0/steps/{source}"),
+        "target_path": format!("phases/0/steps/{target}"),
+        "relationship": relationship,
+        "rationale": "stated",
+    }))
+    .expect("relationship")];
+    e
+}
+
+/// A new generation repeats the links its reused steps already have, in
+/// whatever relationship the team wrote them. A NEW link in a relationship the
+/// definer does not write is the caller's payload error: `INVALID_PARAMS`
+/// naming the relationship and the accepted ones, nothing written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_generation_repeats_a_stored_cross_reference(pool: PgPool) {
+    let c = cast(pool).await;
+    let improve =
+        |parent: &str, steps: &[&str], link: (usize, usize, &str)| ImproveWorkflowHierarchyParams {
+            parent_canonical_name: parent.to_string(),
+            extraction: cross_reference(extraction(steps, 0), link.0, link.1, link.2),
+        };
+    let steps = ["The first step", "The second step", "A third step"];
+    let viewer = Viewer::resolve(&c.pool, c.writer).await.expect("viewer");
+    tools::workflow_ingest::improve_workflow_hierarchy(
+        &c.server,
+        &viewer,
+        improve(NAME, &steps, (0, 1, "enables")),
+        Some(&token(c.writer)),
+    )
+    .await
+    .expect("the team's own generation");
+    let stored = |links: Vec<Link>| -> Vec<Uuid> {
+        links
+            .into_iter()
+            .filter(|l| l.1 == "enables")
+            .map(|l| l.0)
+            .collect()
+    };
+    let before = stored(c.links().await);
+    assert_eq!(before.len(), 1, "PREMISE: the team wrote the link");
+
+    let steps = [steps[0], steps[1], steps[2], "The admin's step"];
+    tools::workflow_ingest::improve_workflow_hierarchy(
+        &c.server,
+        &c.admin_viewer,
+        improve(NAME, &steps, (0, 1, "enables")),
+        Some(&c.admin),
+    )
+    .await
+    .expect("the admin's generation repeats it");
+    assert_eq!(stored(c.links().await), before, "one link, the team's");
+
+    let rows = c.rows().await;
+    let refused = tools::workflow_ingest::improve_workflow_hierarchy(
+        &c.server,
+        &c.admin_viewer,
+        improve(NAME, &steps, (1, 0, "enables")),
+        Some(&c.admin),
+    )
+    .await
+    .expect_err("a new link in that relationship");
+    assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    for text in ["WFO08", "\"enables\"", "supports", "relates_to"] {
+        assert!(refused.message.contains(text), "{text}: {refused:?}");
+    }
+    assert_eq!(c.rows().await, rows, "nothing written");
+}
+
+/// An admin's new generation states an alternative and a succession between two
+/// of the team's reused steps: each link is the team's. The next generation
+/// states the alternative the other way round and finds the same link; the
+/// succession reversed contradicts the stored one, and the caller reads why.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_generation_states_alternatives_and_successions(pool: PgPool) {
+    let c = cast(pool).await;
+    let steps = ["The first step", "The second step", "A third step"];
+    let improve = |steps: &[&str], links: &[(usize, usize, &str)]| {
+        let relationships: Vec<_> = links
+            .iter()
+            .flat_map(|l| cross_reference(extraction(steps, 0), l.0, l.1, l.2).relationships)
+            .collect();
+        let mut e = extraction(steps, 0);
+        e.relationships = relationships;
+        tools::workflow_ingest::improve_workflow_hierarchy(
+            &c.server,
+            &c.admin_viewer,
+            ImproveWorkflowHierarchyParams {
+                parent_canonical_name: NAME.to_string(),
+                extraction: e,
+            },
+            Some(&c.admin),
+        )
+    };
+    let pair_links = |links: Vec<Link>| -> Vec<Link> {
+        links
+            .into_iter()
+            .filter(|l| l.1 == "alternative_of" || l.1 == "shifted_to")
+            .collect()
+    };
+    let before = c.links().await;
+    improve(&steps, &[(0, 1, "alternative_of"), (0, 1, "shifted_to")])
+        .await
+        .expect("the admin's generation");
+    let new = c.new_links(&before).await;
+    for relationship in ["alternative_of", "shifted_to"] {
+        let link = written(relationship, "The first step", c.team);
+        assert!(new.contains(&link), "{link:?} in {new:?}");
+    }
+    let stored = pair_links(c.links().await);
+    assert_eq!(stored.len(), 2, "PREMISE: {stored:?}");
+
+    let steps = [steps[0], steps[1], steps[2], "A fourth step"];
+    improve(&steps, &[(1, 0, "alternative_of"), (0, 1, "shifted_to")])
+        .await
+        .expect("the same pair, stated the other way round");
+    assert_eq!(pair_links(c.links().await), stored, "one link each");
+
+    let rows = c.rows().await;
+    let steps = [steps[0], steps[1], steps[2], steps[3], "A fifth step"];
+    let refused = improve(&steps, &[(1, 0, "shifted_to")])
+        .await
+        .expect_err("a succession stated both ways");
+    assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+    assert!(
+        refused
+            .message
+            .contains("already carry an in-force `shifted_to`"),
+        "{refused:?}"
+    );
+    assert_eq!(c.rows().await, rows, "nothing written");
+}
+
+const PAIR: [&str; 2] = ["The first step", "The second step"];
+
+impl Cast {
+    /// A new generation of `NAME` with `steps` and one cross-reference, by the
+    /// team's writer (the ordinary insert) or the admin (the definer).
+    async fn state(
+        &self,
+        admin: bool,
+        steps: &[&str],
+        (source, target, relationship): (usize, usize, &str),
+    ) -> Result<CallToolResult, McpError> {
+        let params = ImproveWorkflowHierarchyParams {
+            parent_canonical_name: NAME.to_string(),
+            extraction: cross_reference(extraction(steps, 0), source, target, relationship),
+        };
+        let writer = token(self.writer);
+        let writer_viewer = Viewer::resolve(&self.pool, self.writer)
+            .await
+            .expect("viewer");
+        let (viewer, auth) = if admin {
+            (&self.admin_viewer, &self.admin)
+        } else {
+            (&writer_viewer, &writer)
+        };
+        tools::workflow_ingest::improve_workflow_hierarchy(&self.server, viewer, params, Some(auth))
+            .await
+    }
+
+    /// The source of every `alternative_of` link.
+    async fn alternatives(&self) -> Vec<String> {
+        self.links()
+            .await
+            .into_iter()
+            .filter(|l| l.1 == "alternative_of")
+            .map(|l| l.2)
+            .collect()
+    }
+}
+
+/// `alternative_of` stated the other way round finds the stored link, by the
+/// team's writer as by the admin.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_alternative_stated_the_other_way_round_is_the_stored_one(pool: PgPool) {
+    let c = cast(pool).await;
+    for (i, (admin, source, target)) in [(false, 0, 1), (false, 1, 0), (true, 1, 0), (true, 0, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let own = format!("Step of call {i}");
+        c.state(
+            admin,
+            &[PAIR[0], PAIR[1], &own],
+            (source, target, "alternative_of"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("call {i}: {e:?}"));
+        assert_eq!(c.alternatives().await, [PAIR[0]], "call {i}");
+    }
+}
+
+/// A link of the pair the caller cannot read: one `INVALID_REQUEST` conflict
+/// for both relationships, from the ingest on both write paths and from the
+/// link tools, that does not say a link is stored; nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pair_link_the_caller_cannot_read_is_a_neutral_conflict(pool: PgPool) {
+    let c = cast(pool).await;
+    let (first, second) = (c.claim(PAIR[0]).await, c.claim(PAIR[1]).await);
+    for relationship in ["alternative_of", "shifted_to"] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
+        )
+        .bind(first)
+        .bind(second)
+        .bind(relationship)
+        .fetch_one(&c.pool)
+        .await
+        .expect("a link");
+        let sealed: String = sqlx::query_scalar(
+            "UPDATE edges SET visibility = 'group', owner_group_id = \
+                    (SELECT g.id FROM groups g \
+                      WHERE g.kind = 'personal' AND g.created_by_agent_id = $2) \
+              WHERE id = $1 RETURNING visibility::text",
+        )
+        .bind(id)
+        .bind(c.outsider)
+        .fetch_one(&c.pool)
+        .await
+        .expect("the outsider's private link");
+        assert_eq!(sealed, "group", "PREMISE");
+    }
+    let before = c.rows().await;
+    let check = |what: String, refused: McpError| {
+        assert_eq!(
+            refused.code,
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            "{what}: {refused:?}"
+        );
+        assert_eq!(
+            refused.data.as_ref().map(|d| d["kind"].clone()),
+            Some(json!("conflict")),
+            "{what}"
+        );
+        assert!(
+            refused.message.ends_with(epigraph_db::PAIR_LINK_REFUSAL),
+            "{what}: {refused:?}"
+        );
+        for word in ["already", "alternative_of", "shifted_to", "uniq"] {
+            assert!(!refused.message.contains(word), "{what}: {refused:?}");
+        }
+        refused.message.to_string()
+    };
+    let mut texts = std::collections::BTreeSet::new();
+    for admin in [false, true] {
+        for relationship in ["alternative_of", "shifted_to"] {
+            for (source, target) in [(0, 1), (1, 0)] {
+                let refused = c
+                    .state(
+                        admin,
+                        &[PAIR[0], PAIR[1], "Another step"],
+                        (source, target, relationship),
+                    )
+                    .await
+                    .expect_err("the pair is taken");
+                let what = format!("admin {admin} {relationship} {source} > {target}");
+                texts.insert(check(what, refused));
+            }
+        }
+    }
+    assert_eq!(texts.len(), 1, "one answer for all: {texts:?}");
+
+    let viewer = Viewer::resolve(&c.pool, c.writer).await.expect("viewer");
+    let alternative = tools::link_alternative::link_alternative(
+        &c.server,
+        &viewer,
+        serde_json::from_value(json!({
+            "claim_a": first.to_string(),
+            "claim_b": second.to_string(),
+        }))
+        .expect("params"),
+        Some(&token(c.writer)),
+    )
+    .await
+    .expect_err("link_alternative");
+    let succession = tools::link_epistemic::link_epistemic(
+        &c.server,
+        &viewer,
+        LinkEpistemicParams {
+            source_claim_id: second.to_string(),
+            target_claim_id: first.to_string(),
+            relationship: "shifted_to".to_string(),
+            properties: None,
+        },
+        Some(&token(c.writer)),
+    )
+    .await
+    .expect_err("link_epistemic");
+    assert_eq!(
+        check("link_alternative".into(), alternative),
+        check("link_epistemic".into(), succession)
+    );
+    assert_eq!(c.rows().await, before, "nothing written");
+}
+
+/// An ingest that meets the opposite `alternative_of` of a session still in
+/// flight waits, then finds that link.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_waits_for_the_opposite_alternative_in_flight(pool: PgPool) {
+    let c = cast(pool).await;
+    let (first, second) = (c.claim(PAIR[0]).await, c.claim(PAIR[1]).await);
+    let viewer = Viewer::resolve(&c.pool, c.writer).await.expect("viewer");
+    for admin in [false, true] {
+        sqlx::query("DELETE FROM edges WHERE relationship = 'alternative_of'")
+            .execute(&c.pool)
+            .await
+            .expect("a pair with no link");
+        let mut held = c.scoped.begin_as(&viewer).await.expect("begin_as");
+        epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
+            &mut held,
+            None,
+            first,
+            "claim",
+            second,
+            "claim",
+            "alternative_of",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the link in flight");
+        let own = format!("Step, admin {admin}");
+        let steps = [PAIR[0], PAIR[1], own.as_str()];
+        let release = async {
+            a_session_waits(&c.pool).await;
+            held.commit().await.expect("commit");
+        };
+        let (stated, ()) = tokio::join!(c.state(admin, &steps, (1, 0, "alternative_of")), release);
+        stated.unwrap_or_else(|e| panic!("admin {admin}: {e:?}"));
+        assert_eq!(c.alternatives().await, [PAIR[0]], "admin {admin}");
+    }
+}
+
+/// Returns once a session of this database waits for another's transaction.
+async fn a_session_waits(pool: &PgPool) {
+    for _ in 0..600 {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a \
+                             WHERE a.datname = current_database() \
+                               AND cardinality(pg_blocking_pids(a.pid)) > 0)",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the waits");
+        if blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no session waited: the two writers never met");
 }

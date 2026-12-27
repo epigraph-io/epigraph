@@ -739,38 +739,41 @@ async fn promote_and_reject_still_refuse_an_already_decided_candidate(pool: PgPo
 }
 
 /// The HTTP twin of MCP `decide_match_candidate`'s refusal: a candidate the
-/// verifier declined, without a verdict, is refused with 422 and the named code,
-/// and nothing is written.
+/// verifier declined, or whose last call to it failed, is refused with 422 and
+/// the named code, and nothing is written.
 #[sqlx::test(migrations = "../../migrations")]
-async fn promote_refuses_a_candidate_the_verifier_declined(pool: PgPool) {
+async fn promote_refuses_a_candidate_the_verifier_gave_no_verdict_on(pool: PgPool) {
     let agent = insert_agent(&pool).await;
-    let (x, y) = (
-        insert_claim(&pool, agent).await,
-        insert_claim(&pool, agent).await,
-    );
-    let candidate = insert_pending_candidate(&pool, x, y).await;
-    epigraph_db::MatchCandidateRepo::new(pool.clone())
-        .note_declined(
-            (x.min(y), x.max(y)),
-            0.9,
-            serde_json::json!({}),
-            Uuid::new_v4(),
-            "digest",
-        )
-        .await
-        .unwrap();
-    let token = decide_bearer_token(Uuid::new_v4(), Some(agent), "agent");
+    let repo = epigraph_db::MatchCandidateRepo::new(pool.clone());
+    for code in ["VERIFIER_DECLINED", "VERIFIER_FAILED"] {
+        let (x, y) = (
+            insert_claim(&pool, agent).await,
+            insert_claim(&pool, agent).await,
+        );
+        let candidate = insert_pending_candidate(&pool, x, y).await;
+        let (pair, features) = ((x.min(y), x.max(y)), serde_json::json!({}));
+        if code == "VERIFIER_FAILED" {
+            repo.note_failed(pair, 0.9, features, Uuid::new_v4(), "digest")
+                .await
+                .unwrap();
+        } else {
+            repo.note_declined(pair, 0.9, features, Uuid::new_v4(), "digest")
+                .await
+                .unwrap();
+        }
+        let token = decide_bearer_token(Uuid::new_v4(), Some(agent), "agent");
 
-    let resp = post_decide(pool.clone(), candidate, &token, "promote").await;
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let body: serde_json::Value =
-        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["details"]["code"], "VERIFIER_DECLINED", "{body}");
-    assert_eq!(status_of(&pool, candidate).await, "pending");
-    assert_eq!(matcher_edge_footprint(&pool, x, y).await.0, 0);
+        let resp = post_decide(pool.clone(), candidate, &token, "promote").await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["details"]["code"], code, "{body}");
+        assert_eq!(status_of(&pool, candidate).await, "pending");
+        assert_eq!(matcher_edge_footprint(&pool, x, y).await.0, 0);
 
-    let resp = post_decide(pool.clone(), candidate, &token, "reject").await;
-    assert_eq!(resp.status(), StatusCode::OK, "it can still be rejected");
+        let resp = post_decide(pool.clone(), candidate, &token, "reject").await;
+        assert_eq!(resp.status(), StatusCode::OK, "it can still be rejected");
+    }
 }
 
 /// Backlog 642a3c93, the HTTP twin of MCP `decide_match_candidate`'s

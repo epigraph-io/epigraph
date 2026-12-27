@@ -154,13 +154,15 @@ const USAGE_DETAIL: &[(&str, &str, &str)] = &[
     ),
     (
         "patch_claim",
-        "FAST PATH — does NOT emit provenance",
-        "the no-provenance trade-off",
+        "leaves a provenance_log row holding each changed field's value before and after; \
+         a stdio call has no token and leaves none",
+        "that the values before and after are recorded, and when not",
     ),
     (
         "patch_claim",
-        "Use REST PATCH /api/v1/claims/:id if audit trail required",
-        "the neighbouring call that keeps provenance",
+        "REST PATCH /api/v1/claims/:id leaves the same row and refuses the patch when the \
+         row is refused",
+        "the neighbouring call that never patches without its row",
     ),
     (
         "patch_edge",
