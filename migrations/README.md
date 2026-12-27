@@ -8222,7 +8222,7 @@ the commit that closes it. No block is open.
   direction (042 and 091 hold one per pair), and the reverse of a stored `shifted_to` stays refused by
   358's pair index. `WFO08` names the relationship and the accepted ones. Who may call it, which
   claims it takes, who owns the link and the audit row are 482's, and the link tools stay refused
-  (`LNK01`). No table lock, no row change. **Known limit** (482's): the header, section 2. Pinned by
+  (`LNK01`). No table lock, no row change. Pinned by
   `epigraph-db/tests/plan_claim_link_relationships_505.rs` and `workflow_plan_claim_link_482.rs`.
   **No order against the binaries.** Undo: `docs/runbooks/505-undo.sql`, BEFORE `482-undo.sql`.
   **Validated on throwaway databases only.**

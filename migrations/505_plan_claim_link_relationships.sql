@@ -36,12 +36,7 @@
 --     (`LNK01`).
 --   * Its twin `epigraph_remove_plan_step_link`, and every stored row.
 --
--- KNOWN LIMIT (482's, unchanged). Authority is asked over the generation the
--- edit names, by that generation's owner group, not over the groups that own
--- earlier generations. Where an admin has made a generation that another group
--- owns, that group's writers edit it, links out of the steps it reuses
--- included. Such a link belongs to the group that owns the step, which can
--- retire it, and each one is recorded in `security_events`.
+-- Authority is 482's rule, unchanged; `docs/tenancy.md` describes it.
 --
 -- ===================================================================
 -- 3. DEPLOY AND UNDO
