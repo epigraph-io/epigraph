@@ -945,10 +945,14 @@ async fn writer_scope_catalog(
 async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
     let undo = repo_text("docs/runbooks/361-undo.sql");
     let migration = repo_text("migrations/361_direct_writer_scope_read_committed.sql");
+    sqlx::raw_sql(&repo_text("docs/runbooks/516-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("516's undo applies first of all (516 re-states 455's narrowing)");
     sqlx::raw_sql(&repo_text("docs/runbooks/484-undo.sql"))
         .execute(&pool)
         .await
-        .expect("484's undo applies first of all (484 re-states 479's attach trigger)");
+        .expect("484's undo applies next (484 re-states 479's attach trigger)");
     sqlx::raw_sql(&repo_text("docs/runbooks/479-undo.sql"))
         .execute(&pool)
         .await

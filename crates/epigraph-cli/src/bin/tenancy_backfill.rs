@@ -6623,6 +6623,17 @@ mod definer_register_tests {
         "epigraph_merge_author_node",
         "epigraph_author_follow_merge",
         "epigraph_author_record_replay",
+        // 516: the steps of the narrowing that take the author records an act
+        // opened back, and the trigger that keeps where such a record came from.
+        // Each runs as the maintenance owner of `epigraph_narrow_claims` or
+        // `epigraph_widen_act_authors`, both registered above; no other role holds
+        // EXECUTE.
+        "epigraph_agent_scope_left",
+        "epigraph_author_take_back_candidates",
+        "epigraph_author_opened_affiliations",
+        "epigraph_affiliation_still_credited",
+        "epigraph_narrow_act_authors_lock",
+        "epigraph_narrow_act_authors",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

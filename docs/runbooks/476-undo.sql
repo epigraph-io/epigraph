@@ -6,6 +6,7 @@
 --
 -- ROLL THE BINARY BACK FIRST: `get_agent` and `GET /api/v1/agents/:id` call
 -- `epigraph_agent_merged_into`, and `find_agent` reads the merged rows' keys.
+-- Then docs/runbooks/516-undo.sql (516's narrowing reads tables this one drops).
 -- Then docs/runbooks/479-undo.sql (479's share calls functions this one drops).
 -- Then this undo, then those of 475 (it refuses while 476 stands, whose acts ask
 -- 475's principal rule), 472, 470, 456, 455, 406 (whose undo drops the function
@@ -17,6 +18,8 @@
 --   * drops the functions 476 added and the tables `agent_merges` and
 --     `agent_kept_distinct`;
 --   * REFUSES, changing nothing:
+--       - while migration 516 is in place, that is while its
+--         `epigraph_narrow_act_authors` is installed: run 516-undo.sql first;
 --       - while migration 479 is in place, that is while its
 --         `epigraph_share_lock_set` is installed, whatever `_sqlx_migrations`
 --         says: run 479-undo.sql first. Where 479 was never applied, or is
@@ -47,6 +50,14 @@ SET LOCAL lock_timeout = '3s';
 DO $$
 DECLARE v_src text; v_live bigint := 0; v_kept bigint := 0;
 BEGIN
+    -- By name: 516's narrowing calls it, and it reads the tables dropped below.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+                WHERE p.pronamespace = 'public'::regnamespace
+                  AND p.proname = 'epigraph_narrow_act_authors') THEN
+        RAISE EXCEPTION '476-undo: migration 516 is in place. Run 516-undo.sql first; nothing '
+                        'was changed'
+              USING ERRCODE = '55000';
+    END IF;
     -- By name, whatever its arguments: 479's share calls it, and it calls two
     -- functions dropped below.
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p

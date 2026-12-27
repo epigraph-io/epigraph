@@ -8214,6 +8214,25 @@ the commit that closes it. No block is open.
   and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/499-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
+- **516**: `take_back_hides_authors` (backlog 34864fb5). `epigraph_narrow_claims` (455's body plus
+  three statements; md5 precondition, 55000) takes the author records and organizations that 476
+  had opened with the claims back to the group they came from, each only while nothing else names it
+  to that audience (475's count, `epigraph_agent_foreign_references`): `hidden`, or `kept` with
+  `still_named`, `principal` or `declared_edge`. A record that was public from the start never
+  moves; merges and kept-distinct marks are untouched, and a record another group's was merged into
+  stays. A trigger on `agents` (`agents_scope_left`) keeps the group and the group key a widening
+  takes from a record in one unattributed `author.scope_left` audit row, so that the group's next
+  ingest finds it again; `security_events_author_act_privileged` (RESTRICTIVE) keeps the three
+  `author.*` types to the definers. The answer is the transaction setting
+  `epigraph.author_narrowing_report`; one `author.narrowed` audit row per act. **Locks:** `edges`
+  against writers and the records, after the claims (479's order), 3 s at most, else AGM12 (retry).
+  Not covered: a document published or shared with its claims stays so (406) and goes on naming its
+  authors; an administrator's narrowing moves no author. The six helpers are INVOKER functions
+  registered in `tenancy_backfill`. Pinned by `epigraph-db/tests/author_take_back_516.rs` and, as
+  the application role, `epigraph-mcp/tests/author_widening_app_role.rs` and
+  `epigraph-api/tests/claim_visibility_http.rs`. Undo: `docs/runbooks/516-undo.sql`, before 476's
+  (which refuses while 516 stands), 475's and 455's. **Deploy order:** none against the binaries.
+  **Validated on a throwaway database when written.**
 
 
 

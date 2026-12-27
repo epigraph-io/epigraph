@@ -913,7 +913,17 @@ async fn no_public_hnsw_index_exists(pool: PgPool) {
 /// that after the undos of the later re-statements, newest first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_062_is_idempotent(pool: PgPool) {
-    // 484 re-states 479's attach trigger, so its undo runs first of all.
+    // 516 re-states 455's narrowing and calls 476's functions, so its undo runs
+    // before theirs.
+    let undo_516 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/516-undo.sql"),
+    )
+    .expect("516-undo.sql");
+    sqlx::raw_sql(&undo_516)
+        .execute(&pool)
+        .await
+        .expect("the 516 undo applies at head");
+    // 484 re-states 479's attach trigger, so its undo runs next.
     let undo_484 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/484-undo.sql"),
     )
