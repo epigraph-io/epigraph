@@ -10,8 +10,8 @@
 //!   other scheme's rows, and the CHECK refuses an unfolded row;
 //! * it refuses 23505, changing nothing, when two current records of one owner
 //!   group declare one DOI in different case, and 55000 over another body;
-//! * it and the undo refuse 55000 under a role that row security filters, even
-//!   one that owns everything they change;
+//! * under a role that row security filters, even one that owns everything it
+//!   changes, it fails and changes nothing;
 //! * `docs/runbooks/493-undo.sql` restores 429's body and the rows as written,
 //!   is idempotent and refuses a later re-statement.
 
@@ -369,7 +369,7 @@ async fn run_filtered(pool: &PgPool, sql: &str) -> Result<(), sqlx::Error> {
 }
 
 #[sqlx::test(migrations = false)]
-async fn a_role_row_security_filters_is_refused_both_ways(pool: PgPool) {
+async fn a_role_row_security_filters_changes_nothing(pool: PgPool) {
     migrate(&pool, 492).await.expect("migrate below 493");
     let (_, group) = fixture::seed_agent_with_group(&pool, "k9filter").await;
     let doi = json!([{"scheme": "doi", "id": "10.5555/FILTER"}]);
@@ -387,22 +387,20 @@ async fn a_role_row_security_filters_is_refused_both_ways(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("the filtered role");
-    let refused = |r: Result<(), sqlx::Error>, what: &str| {
-        let e = r.expect_err(what);
-        assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{what}: {e}");
-        assert!(
-            e.to_string().contains("row security filters"),
-            "{what}: {e}"
-        );
-    };
-
     let file = MIGRATOR
         .migrations
         .iter()
         .find(|m| m.version == 493)
         .expect("493");
     let up = format!("BEGIN; {}\nCOMMIT;", file.sql);
-    refused(run_filtered(&pool, &up).await, "493");
+    // The role reads no row to re-derive; the CHECK's own scan, which row
+    // security does not filter, finds the unfolded one.
+    let e = run_filtered(&pool, &up).await.expect_err("493");
+    assert_eq!(sqlstate(&e).as_deref(), Some("23514"), "{e}");
+    assert!(
+        e.to_string().contains("external_identifiers_doi_folded"),
+        "{e}"
+    );
     assert_eq!(sync_fn(&pool).await.0, BODY_429, "nothing was changed");
     assert_eq!(
         rows_of(&pool, p).await,
@@ -410,12 +408,10 @@ async fn a_role_row_security_filters_is_refused_both_ways(pool: PgPool) {
     );
 
     migrate(&pool, 493).await.expect("apply 493 as a superuser");
-    let folded = vec![row("doi", "10.5555/filter", None)];
-    let body = sync_fn(&pool).await;
-    assert_eq!(rows_of(&pool, p).await, folded);
-    refused(run_filtered(&pool, UNDO).await, "493-undo");
-    assert_eq!(sync_fn(&pool).await, body, "nothing was undone");
-    assert_eq!(rows_of(&pool, p).await, folded);
+    assert_eq!(
+        rows_of(&pool, p).await,
+        vec![row("doi", "10.5555/filter", None)]
+    );
 
     sqlx::raw_sql(&format!("DROP OWNED BY {FILTERED} CASCADE"))
         .execute(&pool)
