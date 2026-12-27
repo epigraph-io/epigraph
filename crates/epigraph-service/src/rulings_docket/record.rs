@@ -46,8 +46,8 @@ pub const RESOLVED_BY: &str = "RESOLVED_BY";
 pub const RELATES_TO: &str = "relates_to";
 /// `legacy ruling claim -derived_from-> ruling`: origin to descendant
 /// (`source_id` = the older claim), the direction lowercase `derived_from` is
-/// read in by `LineageRepository`'s ancestor walk, the PROV-O export
-/// (`ruling prov:wasDerivedFrom legacy`) and its `directional_support` factor.
+/// read in by `LineageRepository`'s ancestor walk and the PROV-O export
+/// (`ruling prov:wasDerivedFrom legacy`). It mints no belief factor.
 /// (Uppercase `DERIVED_FROM` is the other spelling, descendant to origin.)
 pub const DERIVED_FROM: &str = "derived_from";
 
