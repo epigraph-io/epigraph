@@ -3179,8 +3179,10 @@ impl ClaimRepository {
         claim_id: ClaimId,
         properties: serde_json::Value,
     ) -> Result<(), DbError> {
-        let mut conn = pool.acquire().await?;
-        Self::set_properties_conn(&mut conn, claim_id, properties).await
+        let mut tx = pool.begin().await?;
+        Self::set_properties_conn(&mut tx, claim_id, properties).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// [`Self::set_properties`] on a connection the caller owns, so an ingest's
@@ -3189,6 +3191,9 @@ impl ClaimRepository {
     /// more on a stamped connection than it did on the pool: an `UPDATE` that
     /// `claims_tenancy`'s USING hides matches zero rows WITHOUT raising, so this
     /// check is what keeps an invisible target from reading as success.
+    ///
+    /// `conn` must be inside a transaction: the claim's row is locked first and
+    /// asked whether it is sealed under that lock.
     ///
     /// # Errors
     /// As [`Self::set_properties`], and the [`CLAIM_SEALED`] refusal of a
@@ -3199,18 +3204,20 @@ impl ClaimRepository {
         properties: serde_json::Value,
     ) -> Result<(), DbError> {
         let id: Uuid = claim_id.into();
-        let result = sqlx::query(&format!(
-            "UPDATE claims AS c SET properties = $2, updated_at = NOW() \
-              WHERE c.id = $1 AND {}",
-            not_sealed_sql("c")
-        ))
-        .bind(id)
-        .bind(properties)
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        refuse_sealed_edit_conn(&mut *conn, id).await?;
+        let result = sqlx::query!(
+            "UPDATE claims SET properties = $2, updated_at = NOW() WHERE id = $1",
+            id,
+            properties
+        )
         .execute(&mut *conn)
         .await?;
 
         if result.rows_affected() == 0 {
-            refuse_sealed_edit_conn(&mut *conn, id).await?;
             return Err(DbError::NotFound {
                 entity: "Claim".to_string(),
                 id,
