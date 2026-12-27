@@ -87,9 +87,9 @@ pub use corroborated_act::{
     CORROBORATED_ACT_ONLY_REFUSAL, CORROBORATED_RELATIONSHIP,
 };
 pub use errors::{
-    is_lock_conflict, lock_conflict_refusal, names_lock_conflict, DbError, RefusalKind,
-    DEADLOCK_RETRY, LOCK_CONFLICT_DETAIL, LOCK_CONFLICT_RETRY, OPERATOR_LINK_FIX,
-    OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED, PERSONAL_GROUP_NOT_OWNED,
+    bulk_claims_refusal, is_lock_conflict, lock_conflict_refusal, names_lock_conflict, DbError,
+    RefusalKind, BULK_CLAIMS_RETRY, DEADLOCK_RETRY, LOCK_CONFLICT_DETAIL, LOCK_CONFLICT_RETRY,
+    OPERATOR_LINK_FIX, OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED, PERSONAL_GROUP_NOT_OWNED,
     PERSONAL_MEMBERSHIP_REVOKED, ROLE_HOLDER_REQUIRED,
 };
 pub use label_validation::{

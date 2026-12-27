@@ -3760,7 +3760,8 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
         epigraph_ingest_executor::IngestExecutorError::Repository(db)
             if db.is_write_authority_refusal()
                 || db.is_agent_scope_refusal()
-                || db.is_source_claim_link_refusal() =>
+                || db.is_source_claim_link_refusal()
+                || db.is_lock_conflict_refusal() =>
         {
             ApiError::from(db)
         }
@@ -6813,6 +6814,10 @@ mod tests {
         assert!(matches!(
             workflow_ingest_error(X::AgentCreation("preflight".into())),
             ApiError::InternalError { .. }
+        ));
+        assert!(matches!(
+            workflow_ingest_error(X::Repository(epigraph_db::bulk_claims_refusal())),
+            ApiError::Conflict { reason } if reason == epigraph_db::BULK_CLAIMS_RETRY
         ));
         assert!(matches!(
             map_step_err(S::Repo(revoked())),

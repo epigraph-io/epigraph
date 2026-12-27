@@ -145,14 +145,21 @@ async fn ingest_answer(
             .map_err(from_service)
     })
     .await
-    .map_err(|e| McpError {
-        code: e.code,
-        message: std::borrow::Cow::from(format!(
-            "{}. {}",
-            e.message,
-            prepared.nothing_written_note()
-        )),
-        data: e.data,
+    .map_err(|e| {
+        // It says itself that nothing was written, and a client knows it by its
+        // whole text.
+        if epigraph_core::lock_conflict::is_answer(&e.message) {
+            return e;
+        }
+        McpError {
+            code: e.code,
+            message: std::borrow::Cow::from(format!(
+                "{}. {}",
+                e.message,
+                prepared.nothing_written_note()
+            )),
+            data: e.data,
+        }
     })?;
     success_json(&answer)
 }

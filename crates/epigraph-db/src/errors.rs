@@ -502,7 +502,7 @@ impl From<sqlx::Error> for DbError {
 // What a caller is told of [`DbError::is_deadlock`] and by
 // [`lock_conflict_refusal`]. Defined with the code both answers carry, in the
 // crate that also builds without a database.
-pub use epigraph_core::lock_conflict::{DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
+pub use epigraph_core::lock_conflict::{BULK_CLAIMS_RETRY, DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
 
 /// The refusal that says [`LOCK_CONFLICT_RETRY`]: the state refusal the
 /// publish and share acts answer a lost lock conflict with.
@@ -511,6 +511,18 @@ pub fn lock_conflict_refusal() -> DbError {
     DbError::Refused {
         kind: RefusalKind::State,
         message: LOCK_CONFLICT_RETRY.to_string(),
+    }
+}
+
+/// The refusal that says [`BULK_CLAIMS_RETRY`]: a run of many new claims that
+/// waited too long for its share of the lock table. A lock conflict like
+/// [`lock_conflict_refusal`], in words of its own
+/// ([`DbError::is_lock_conflict_refusal`] is `true` for both).
+#[must_use]
+pub fn bulk_claims_refusal() -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::State,
+        message: BULK_CLAIMS_RETRY.to_string(),
     }
 }
 
@@ -610,9 +622,9 @@ impl DbError {
     }
 
     /// `true` for the refusal of a write that waited too long for a lock
-    /// ([`lock_conflict_refusal`]). A front end that adds its own words to an
-    /// error, or answers it as a fault, sends this one as it is: a client
-    /// knows it by its whole text
+    /// ([`lock_conflict_refusal`], [`bulk_claims_refusal`]). A front end that
+    /// adds its own words to an error, or answers it as a fault, sends this one
+    /// as it is: a client knows it by its whole text
     /// ([`epigraph_core::lock_conflict::is_answer`]).
     #[must_use]
     pub fn is_lock_conflict_refusal(&self) -> bool {

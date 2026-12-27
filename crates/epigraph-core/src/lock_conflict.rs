@@ -32,6 +32,12 @@ pub const LOCK_CONFLICT_RETRY: &str =
     "another change to the same claims was running at the same time, so the database stopped this \
      one; nothing was changed: retry the call";
 
+/// What a caller is told whose ingest has many new claims, when others like it
+/// left too little room in the database's lock table for as long as it waited.
+pub const BULK_CLAIMS_RETRY: &str =
+    "other large ingests are running and the database takes only so many new claims at a time; \
+     nothing was changed: retry the call when they are done";
+
 /// What migration 479's `epigraph_lock_claims_for_share` raises (`40001`) when
 /// another change holds a claim that was joined to a share after the share
 /// took its locks. The words are the migration's, and must equal them. The
@@ -45,7 +51,13 @@ pub const SHARE_LATE_CLAIM_RETRY: &str =
 /// a longer text that quotes one is another answer.
 #[must_use]
 pub fn is_answer(message: &str) -> bool {
-    [LOCK_CONFLICT_RETRY, DEADLOCK_RETRY, SHARE_LATE_CLAIM_RETRY].contains(&message)
+    [
+        LOCK_CONFLICT_RETRY,
+        DEADLOCK_RETRY,
+        BULK_CLAIMS_RETRY,
+        SHARE_LATE_CLAIM_RETRY,
+    ]
+    .contains(&message)
 }
 
 /// Adds `code` ([`LOCK_CONFLICT_CODE`]) and `retryable: true` to `details`
@@ -64,7 +76,12 @@ mod tests {
 
     #[test]
     fn only_a_lost_lock_conflict_is_marked() {
-        for message in [LOCK_CONFLICT_RETRY, DEADLOCK_RETRY, SHARE_LATE_CLAIM_RETRY] {
+        for message in [
+            LOCK_CONFLICT_RETRY,
+            DEADLOCK_RETRY,
+            BULK_CLAIMS_RETRY,
+            SHARE_LATE_CLAIM_RETRY,
+        ] {
             let mut details = Map::new();
             details.insert("code".into(), Value::Null);
             mark(message, &mut details);

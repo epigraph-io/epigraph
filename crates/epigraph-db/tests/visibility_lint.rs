@@ -1618,8 +1618,20 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "claim.rs",
         "agents_past_the_pair_limit",
         "NO ROW READ. Decides which agents lock_pairs_in_key_order locks as a whole, from the \
-         lock-table settings and this session's own entries in pg_locks, and tries one advisory \
-         lock (a bulk slot). It reads no table of this schema.",
+         lock-table settings and this session's own entries in pg_locks, and takes the bulk slots \
+         of the locks that are left. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "try_bulk_slots",
+        "NO ROW READ. Tries advisory locks (the bulk slots) for agents_past_the_pair_limit, all \
+         or none. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "wait_for_bulk_slots",
+        "NO ROW READ. Waits for advisory locks (the bulk slots) for agents_past_the_pair_limit, \
+         picking them by who holds them in pg_locks. It reads no table of this schema.",
     ),
     (
         "claim.rs",

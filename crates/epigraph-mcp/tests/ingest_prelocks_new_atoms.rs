@@ -297,9 +297,9 @@ async fn locks_held_by(pool: &PgPool, title: &str) -> (i64, i64, i64, i64) {
 /// A private document with more new claims than the limit ends its walk holding a
 /// handful of advisory locks, not one (or two, with its evidence) per claim. A
 /// small one holds one per new claim and one on its agent; one between the two
-/// also holds a bulk slot. Four ingests of the largest size that takes pair
-/// locks fit a server's default lock table (64 entries x 100 connections),
-/// their relation locks included; the bulk slots admit fewer.
+/// also holds a bulk slot per 128 claims. Four ingests of the largest size that
+/// takes pair locks fit a server's default lock table (64 entries x 100
+/// connections), their relation locks included.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -363,9 +363,11 @@ async fn a_large_ingest_holds_a_bounded_number_of_advisory_locks(pool: PgPool) {
         others.push(other);
     }
     assert_eq!(pair_locks[1], limit, "the full number of pairs");
-    assert!(
-        others.iter().all(|other| *other <= others[0] + 1),
-        "the walk's other advisory locks do not grow with the document: {others:?}"
+    let slots = limit / i64::from(ClaimRepository::LOCKS_PER_BULK_SLOT);
+    assert_eq!(
+        others,
+        [others[0], others[0] + slots, others[0]],
+        "but for the bulk slots, the walk's other advisory locks do not grow with the document"
     );
 }
 
@@ -407,4 +409,100 @@ async fn a_large_public_ingest_holds_one_lock_per_new_text(pool: PgPool) {
         (i64::try_from(keys.len()).expect("count"), 0),
         "the texts' locks alone"
     );
+}
+
+/// A transaction that holds every bulk slot of this server.
+async fn hold_every_slot(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut holder = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('epigraph.claim_dedup_bulk'), i)::text \
+           FROM generate_series(1, (SELECT current_setting('max_locks_per_transaction')::int4 \
+                * (current_setting('max_connections')::int4 \
+                   + current_setting('max_prepared_transactions')::int4) / 2 / $1)) AS i",
+    )
+    .bind(i32::try_from(ClaimRepository::LOCKS_PER_BULK_SLOT).expect("slot"))
+    .execute(&mut *holder)
+    .await
+    .expect("hold every slot");
+    holder
+}
+
+async fn papers(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM papers")
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+/// A document that gets no bulk slots is refused with the retryable conflict,
+/// word for word, and leaves nothing. Sent again when they are free, it lands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_large_ingest_without_slots_answers_a_retryable_conflict(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
+    let holder = hold_every_slot(&pool).await;
+    let doi = "10.9999/no-slots";
+    let atoms: Vec<String> = (0..130).map(|n| format!("No slots atom {n}")).collect();
+    let send = || {
+        let params = serde_json::from_value(serde_json::json!({
+            "extraction": extraction(doi, &atoms), "visibility": "private"
+        }))
+        .expect("params");
+        epigraph_mcp::tools::ingestion::ingest_document_inline(&server, &viewer, params, None)
+    };
+    let refused = send().await.expect_err("no slots");
+    assert_eq!(refused.message, epigraph_db::BULK_CLAIMS_RETRY);
+    assert_eq!(
+        refused.data.as_ref().map(|d| (&d["code"], &d["retryable"])),
+        Some((
+            &serde_json::json!("lock_conflict"),
+            &serde_json::json!(true)
+        )),
+        "{refused:?}"
+    );
+    assert_eq!(papers(&pool).await, 0, "nothing was written");
+    holder.rollback().await.expect("free the slots");
+    send().await.expect("the same call lands");
+    assert_eq!(papers(&pool).await, 1);
+}
+
+/// A queued ingest was already answered `queued`, so nobody would see that
+/// refusal. It tries again by itself, and lands once the slots are free.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_queued_ingest_without_slots_tries_again_by_itself(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
+    let holder = hold_every_slot(&pool).await;
+    let atoms: Vec<String> = (0..130).map(|n| format!("Queued atom {n}")).collect();
+    let params = serde_json::from_value(serde_json::json!({
+        "extraction": extraction("10.9999/queued-no-slots", &atoms),
+        "visibility": "private", "wait": false
+    }))
+    .expect("params");
+    epigraph_mcp::tools::ingestion::ingest_document_inline(&server, &viewer, params, None)
+        .await
+        .expect("queued");
+    // Past the first try's wait.
+    tokio::time::sleep(ClaimRepository::BULK_SLOT_WAIT + Duration::from_secs(4)).await;
+    let atoms_stored = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM claims WHERE content LIKE 'Queued atom %'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count")
+    };
+    assert_eq!(atoms_stored().await, 0);
+    holder.rollback().await.expect("free the slots");
+    for _ in 0..120 {
+        if atoms_stored().await == 130 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the queued ingest never landed");
 }
