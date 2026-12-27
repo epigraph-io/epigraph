@@ -181,7 +181,10 @@ async fn main() {
     let out = require_env("SNAPSHOT_OUT");
     let delta_out = require_env("DELTA_OUT");
     let pool = PgPool::connect(&url).await.expect("connect");
-    sqlx::migrate!("../../migrations").run(&pool).await.ok();
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .expect("migrate the database");
 
     let pkg = read(&pkg_path);
     let cluster = pkg.get("cluster").expect("cluster");
