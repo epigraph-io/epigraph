@@ -467,3 +467,42 @@ async fn a_large_ingest_without_slots_answers_a_retryable_conflict(pool: PgPool)
     send().await.expect("the same call lands");
     assert_eq!(papers(&pool).await, 1);
 }
+
+/// A queued ingest was already answered `queued`, so nobody would see that
+/// refusal. It tries again by itself, and lands once the slots are free.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_queued_ingest_without_slots_tries_again_by_itself(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
+    let holder = hold_every_slot(&pool).await;
+    let atoms: Vec<String> = (0..130).map(|n| format!("Queued atom {n}")).collect();
+    let params = serde_json::from_value(serde_json::json!({
+        "extraction": extraction("10.9999/queued-no-slots", &atoms),
+        "visibility": "private", "wait": false
+    }))
+    .expect("params");
+    epigraph_mcp::tools::ingestion::ingest_document_inline(&server, &viewer, params, None)
+        .await
+        .expect("queued");
+    // Past the first try's wait.
+    tokio::time::sleep(ClaimRepository::BULK_SLOT_WAIT + Duration::from_secs(4)).await;
+    let atoms_stored = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM claims WHERE content LIKE 'Queued atom %'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count")
+    };
+    assert_eq!(atoms_stored().await, 0);
+    holder.rollback().await.expect("free the slots");
+    for _ in 0..120 {
+        if atoms_stored().await == 130 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the queued ingest never landed");
+}
