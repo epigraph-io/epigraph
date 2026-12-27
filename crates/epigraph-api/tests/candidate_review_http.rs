@@ -54,7 +54,7 @@ async fn world(pool: &PgPool) -> World {
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("app-role ScopedPool");
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback();
     state
         .load_entity_type_cache()
         .await

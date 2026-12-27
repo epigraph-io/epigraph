@@ -30,10 +30,10 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn router(pool: &PgPool) -> Router {
-    create_router(AppState::with_scoped_pool(
-        fixture::scoped_pool(pool).await,
-        ApiConfig::default(),
-    ))
+    create_router(
+        AppState::with_scoped_pool(fixture::scoped_pool(pool).await, ApiConfig::default())
+            .with_dev_jwt_fallback(),
+    )
 }
 
 /// A token for a principal with no group memberships: it reads exactly the

@@ -124,7 +124,7 @@ async fn world(pool_opts: PgPoolOptions, conn_opts: PgConnectOptions) -> World {
     let claim = seed_claim(&pool, owner, group, "claim").await;
     let twin = seed_claim(&pool, owner, group, "twin").await;
 
-    let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+    let mut state = AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(app_role_scoped(&pool).await);
     state
         .load_entity_type_cache()

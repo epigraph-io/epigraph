@@ -170,7 +170,9 @@ struct World {
 
 async fn world(pool: &PgPool) -> World {
     let d = delegation::live_delegation(pool, "webhooks").await;
-    let state = AppState::with_db(pool.clone(), config()).with_run_tokens(RunTokens::On);
+    let state = AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
+        .with_run_tokens(RunTokens::On);
     let operator_sub = seed_subscription(&state, pool, d.operator, "operator").await;
     let delegator_sub = seed_subscription(&state, pool, d.delegator, "delegator").await;
     let principal_sub = seed_subscription(&state, pool, d.principal, "principal").await;

@@ -756,6 +756,7 @@ async fn api(
     .expect("relying party");
     let state =
         epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_passkeys(Some(std::sync::Arc::new(rp)));
     let jwt = state.jwt_config.clone();
     let app = epigraph_api::create_router(state);

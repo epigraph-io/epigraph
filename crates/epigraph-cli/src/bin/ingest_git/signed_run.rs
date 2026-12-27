@@ -193,6 +193,7 @@ async fn serve(pool: &PgPool, fx: &Fx) -> (String, String) {
         ..ApiConfig::default()
     };
     let mut state = AppState::with_db(raw, config)
+        .with_dev_jwt_fallback()
         .with_edge_signer(Some(Arc::new(ApiEdgeSigner::new(signer, signer_id))));
     state.scoped = Some(scoped);
     state

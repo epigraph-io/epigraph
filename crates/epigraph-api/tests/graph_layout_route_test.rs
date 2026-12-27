@@ -40,10 +40,10 @@ use uuid::Uuid;
 const DIM: usize = 1536;
 
 async fn router(pool: &PgPool) -> Router {
-    create_router(AppState::with_scoped_pool(
-        fixture::scoped_pool(pool).await,
-        ApiConfig::default(),
-    ))
+    create_router(
+        AppState::with_scoped_pool(fixture::scoped_pool(pool).await, ApiConfig::default())
+            .with_dev_jwt_fallback(),
+    )
 }
 
 fn token(agent: Uuid) -> String {

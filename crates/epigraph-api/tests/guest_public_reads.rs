@@ -60,7 +60,7 @@ async fn production_state(pool: &PgPool) -> AppState {
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("epigraph_app ScopedPool");
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback();
 
     let (user, privileged): (String, bool) = sqlx::query_as(
         "SELECT current_user::text, rolsuper OR rolbypassrls \
@@ -683,6 +683,7 @@ async fn guest_routes_are_rate_limited_per_address() {
     });
     let router = create_router(
         AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_rate_limiter(limiter)
             .with_guest_reads(GuestReads::On),
     );
@@ -768,6 +769,7 @@ async fn the_guest_default_limiter_limits_the_guest_routes_only() {
         .expect("lazy pool");
     let router = create_router(
         AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_guest_reads(GuestReads::On)
             .with_guest_rate_limiter(limiter_of(LIMIT)),
     );
@@ -833,6 +835,7 @@ async fn the_guest_default_keys_on_the_address_and_leaves_authenticated_routes_u
 ) {
     const LIMIT: u32 = 3;
     let state = AppState::with_db(pool, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_guest_reads(GuestReads::On)
         .with_guest_rate_limiter(limiter_of(LIMIT));
     let router = create_router(state.clone());
@@ -901,6 +904,7 @@ async fn a_configured_limiter_replaces_the_guest_default() {
         .expect("lazy pool");
     let router = create_router(
         AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_guest_reads(GuestReads::On)
             .with_rate_limiter(limiter_of(3))
             .with_guest_rate_limiter(limiter_of(1)),
@@ -937,7 +941,9 @@ async fn explicit_off_leaves_the_guest_routes_unlimited() {
         .connect_lazy("postgres://ratelimit:unused@127.0.0.1:1/unused")
         .expect("lazy pool");
     let router = create_router(
-        AppState::with_db(pool, ApiConfig::default()).with_guest_reads(GuestReads::On),
+        AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
+            .with_guest_reads(GuestReads::On),
     );
     let path = format!("/api/v1/guest/claims/{}", Uuid::new_v4());
     for i in 0..20 {

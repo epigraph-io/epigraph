@@ -74,11 +74,11 @@ async fn spawn_app_shaped(pool: &PgPool, raw_superuser: bool) -> (SocketAddr, on
             .await
             .expect("app-role ScopedPool");
     let state = if raw_superuser {
-        let mut st = AppState::with_db(pool.clone(), ApiConfig::default());
+        let mut st = AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
         st.scoped = Some(scoped);
         st
     } else {
-        AppState::with_scoped_pool(scoped, ApiConfig::default())
+        AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback()
     };
     state
         .load_entity_type_cache()

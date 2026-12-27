@@ -36,7 +36,8 @@ fn app(pool: &PgPool) -> (Router, AppState) {
             max_request_size: BODY_LIMIT,
             ..ApiConfig::default()
         },
-    );
+    )
+    .with_dev_jwt_fallback();
 
     // Own-state extension: a read, a write with a path parameter, a body
     // reader, a scope-gated route, and its own fallback.
@@ -319,7 +320,7 @@ fn create_router_with_extensions_panics_on_duplicate_names() {
     let _guard = rt.enter();
     let pool = PgPool::connect_lazy("postgres://nobody:nobody@127.0.0.1:1/nobody")
         .expect("connect_lazy only parses the DSN; it never connects");
-    let state = AppState::with_db(pool, ApiConfig::default());
+    let state = AppState::with_db(pool, ApiConfig::default()).with_dev_jwt_fallback();
 
     let a = RouterExtension::new("demo", Router::new()).expect("valid name");
     let b = RouterExtension::new("demo", Router::new()).expect("valid name");

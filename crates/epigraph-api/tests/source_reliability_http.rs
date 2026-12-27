@@ -59,7 +59,8 @@ async fn router(pool: &PgPool) -> axum::Router {
     let mut state = epigraph_api::state::AppState::with_db(
         pool.clone(),
         epigraph_api::state::ApiConfig::default(),
-    );
+    )
+    .with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
         .load_entity_type_cache()

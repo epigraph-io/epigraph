@@ -74,6 +74,7 @@ async fn world(pool: &PgPool) -> World {
             .expect("app-role ScopedPool");
     let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
     let mut state = AppState::with_db(raw, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_edge_signer(Some(Arc::new(ApiEdgeSigner::new(key, signer))));
     state.scoped = Some(scoped);
     state

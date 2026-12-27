@@ -91,6 +91,7 @@ async fn app(pool: &PgPool) -> Router {
         .await
         .expect("the API signer agent");
     let mut state = AppState::with_db(raw, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_edge_signer(Some(Arc::new(ApiEdgeSigner::new(key, signer))))
         .with_embedding_service(Arc::new(MockProvider::new(EmbeddingConfig::openai(1536))));
     state.scoped = Some(scoped);

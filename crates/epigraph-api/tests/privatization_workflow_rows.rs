@@ -836,7 +836,8 @@ async fn evolve_step(
     )
     .await
     .expect("app-role ScopedPool");
-    let state = epigraph_api::AppState::with_scoped_pool(scoped, Default::default());
+    let state = epigraph_api::AppState::with_scoped_pool(scoped, Default::default())
+        .with_dev_jwt_fallback();
     state
         .load_entity_type_cache()
         .await

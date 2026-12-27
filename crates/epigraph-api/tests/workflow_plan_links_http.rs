@@ -90,6 +90,7 @@ async fn cast(pool: PgPool) -> Cast {
     .await
     .expect("app-role ScopedPool");
     let state = AppState::with_scoped_pool(scoped.clone(), ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_admin_scope_arming_ttl(std::time::Duration::ZERO);
     state
         .load_entity_type_cache()

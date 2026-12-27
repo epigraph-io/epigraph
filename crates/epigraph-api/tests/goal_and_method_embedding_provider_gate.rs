@@ -68,6 +68,7 @@ async fn router(pool: &PgPool, provider: EmbeddingProviderKind) -> axum::Router 
         std::sync::Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
     let state =
         epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_embedding_service(service)
             .with_embedding_provider(provider);
     epigraph_api::routes::create_router(state)

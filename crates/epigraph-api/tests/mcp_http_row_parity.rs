@@ -83,7 +83,7 @@ async fn predicate_only(pool: &PgPool) -> Surfaces {
 }
 
 async fn surfaces(state: &'static str, raw: PgPool, scoped: ScopedPool) -> Surfaces {
-    let mut app = AppState::with_db(raw.clone(), ApiConfig::default());
+    let mut app = AppState::with_db(raw.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     app.scoped = Some(scoped.clone());
     let jwt = app.jwt_config.clone();
     Surfaces {

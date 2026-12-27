@@ -42,8 +42,9 @@ async fn router(pool: &PgPool) -> Router {
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("epigraph_app ScopedPool");
-    let state =
-        AppState::with_scoped_pool(scoped, ApiConfig::default()).with_guest_reads(GuestReads::On);
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_guest_reads(GuestReads::On);
     let privileged: bool = sqlx::query_scalar(
         "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
     )

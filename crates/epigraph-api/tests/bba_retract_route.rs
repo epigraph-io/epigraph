@@ -41,7 +41,7 @@ async fn spawn_app(pool: &PgPool) -> (SocketAddr, oneshot::Sender<()>) {
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("app-role ScopedPool");
-    let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+    let mut state = AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
         .load_entity_type_cache()

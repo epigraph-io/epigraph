@@ -82,7 +82,7 @@ async fn spawn_app_role(pool: &PgPool) -> (SocketAddr, oneshot::Sender<()>) {
             .await
             .expect("app-role ScopedPool");
     let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
         .load_entity_type_cache()
@@ -97,7 +97,7 @@ async fn spawn_seeding_app(pool: &PgPool) -> (SocketAddr, oneshot::Sender<()>) {
     let scoped = ScopedPool::connect(&url, SessionGucMode::Session)
         .await
         .expect("ScopedPool::connect");
-    serve(AppState::with_scoped_pool(scoped, ApiConfig::default())).await
+    serve(AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback()).await
 }
 
 async fn ensure_frame(pool: &PgPool, name: &str) -> Uuid {

@@ -54,9 +54,10 @@ async fn spawn_app_with(pool: &PgPool, server_shaped: bool) -> (SocketAddr, ones
             .await
             .expect("app-role ScopedPool");
     let state = if server_shaped {
-        AppState::with_scoped_pool(scoped, ApiConfig::default())
+        AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback()
     } else {
-        let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+        let mut state =
+            AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
         state.scoped = Some(scoped);
         state
     };

@@ -108,6 +108,7 @@ async fn app_state(pool: &PgPool, run_tokens: RunTokens, models: &[&str]) -> App
     .expect("app-role ScopedPool");
     let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
     let mut state = AppState::with_db(raw, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_run_tokens(run_tokens)
         .with_run_token_models(RunTokenModels::parse(Some(&models.join(","))));
     state.scoped = Some(scoped);

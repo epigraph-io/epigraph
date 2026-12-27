@@ -331,7 +331,7 @@ async fn app_role_pool(pool: &PgPool) -> PgPool {
 
 /// The router on the application role, plus the `JwtConfig` it mints with.
 async fn app(pool: &PgPool) -> (axum::Router, Arc<JwtConfig>) {
-    let state = AppState::with_db(app_role_pool(pool).await, config());
+    let state = AppState::with_db(app_role_pool(pool).await, config()).with_dev_jwt_fallback();
     let jwt = state.jwt_config.clone();
     (create_router(state), jwt)
 }
@@ -676,6 +676,7 @@ fn google_registry(fx: &ProviderFixture) -> Arc<ProviderRegistry> {
 async fn the_external_grant_stamps_the_family_of_the_refresh_it_issues(pool: PgPool) {
     let fx = ProviderFixture::new().await;
     let state = AppState::with_db(app_role_pool(&pool).await, config())
+        .with_dev_jwt_fallback()
         .with_providers(google_registry(&fx));
     let jwt = state.jwt_config.clone();
     let now = chrono::Utc::now().timestamp();

@@ -89,7 +89,11 @@ fn app(pool: &PgPool, token_endpoint: String) -> axum::Router {
             Some(provider as Arc<dyn OidcRedirectFlow>),
         )
         .expect("register google");
-    create_router(AppState::with_db(pool.clone(), config()).with_providers(Arc::new(registry)))
+    create_router(
+        AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
+            .with_providers(Arc::new(registry)),
+    )
 }
 
 /// A token whose header decodes and names a `kid`, so validation reaches the
@@ -274,7 +278,11 @@ fn stub_app(pool: &PgPool, idp: FailingIdp) -> axum::Router {
             Some(idp as Arc<dyn OidcRedirectFlow>),
         )
         .expect("register the stub provider");
-    create_router(AppState::with_db(pool.clone(), config()).with_providers(Arc::new(registry)))
+    create_router(
+        AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
+            .with_providers(Arc::new(registry)),
+    )
 }
 
 fn exchange_request() -> Request<Body> {

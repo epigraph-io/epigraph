@@ -43,7 +43,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
         ("epigraph_app", false),
         "CALIBRATION: the application role, subject to row security"
     );
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
 }

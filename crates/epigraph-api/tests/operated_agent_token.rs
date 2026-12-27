@@ -119,7 +119,7 @@ fn assertion(key: &SigningKey) -> String {
 }
 
 async fn assertion_grant(pool: &PgPool, client_id: &str, key: &SigningKey) -> (StatusCode, Value) {
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
     let body = json!({
         "grant_type": "client_credentials",
         "client_id": client_id,
@@ -224,7 +224,7 @@ async fn refresh_grant(
     refresh_token: &str,
     credential: Value,
 ) -> (StatusCode, Value) {
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
     let mut body = json!({
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
@@ -394,7 +394,7 @@ async fn a_token_minted_before_the_link_is_refused_by_the_viewer(pool: PgPool) {
     let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
     let key = SigningKey::from_bytes(&[0x46; 32]);
     let (agent, client_id) = agent_with_active_client(&pool, &key).await;
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
 
     let mint = json!({
         "grant_type": "client_credentials",
@@ -484,7 +484,7 @@ async fn a_token_minted_before_the_link_is_refused_by_the_viewer(pool: PgPool) {
         .as_str()
         .expect("access token")
         .to_string();
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
     let (status, body) = read(app.clone(), retired_access.clone()).await;
     assert!(
         body.contains("scoped connection"),
@@ -573,7 +573,7 @@ async fn post_token(state: AppState, body: Value) -> (StatusCode, Value) {
 
 async fn redeem(pool: &PgPool, client_id: &str, code: &str) -> (StatusCode, Value) {
     post_token(
-        AppState::with_db(pool.clone(), config()),
+        AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback(),
         json!({
             "grant_type": "authorization_code",
             "code": code,
@@ -689,7 +689,11 @@ async fn an_operated_agent_cannot_mint_through_an_external_provider(pool: PgPool
             })),
         })
     };
-    let state = || AppState::with_db(pool.clone(), config()).with_providers(registry.clone());
+    let state = || {
+        AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
+            .with_providers(registry.clone())
+    };
 
     // CALIBRATION: the first grant provisions and mints.
     let (status, body) = post_token(state(), grant()).await;
@@ -757,7 +761,7 @@ async fn service_client(pool: &PgPool, name: &str) -> (Uuid, String, String) {
 
 async fn secret_grant(pool: &PgPool, client_id: &str, secret: &str) -> (StatusCode, Value) {
     post_token(
-        AppState::with_db(pool.clone(), config()),
+        AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback(),
         json!({
             "grant_type": "client_credentials",
             "client_id": client_id,
@@ -810,7 +814,7 @@ async fn agent_of_client(pool: &PgPool, client: Uuid) -> Uuid {
 /// extractor shows as the handler's own "scoped connection" 500 on this
 /// harness (see `a_token_minted_before_the_link_is_refused_by_the_viewer`).
 async fn evidence_read(pool: &PgPool, access: &str) -> (StatusCode, String) {
-    let resp = create_router(AppState::with_db(pool.clone(), config()))
+    let resp = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback())
         .oneshot(
             Request::builder()
                 .method(Method::GET)

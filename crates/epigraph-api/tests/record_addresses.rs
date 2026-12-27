@@ -39,6 +39,7 @@ async fn routers(pool: &PgPool) -> [(&'static str, Router); 2] {
     let harness = scoped_pool(pool).await;
     [("app role", app_role), ("predicate only", harness)].map(|(label, scoped)| {
         let mut state = AppState::with_db(raw.clone(), ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_explorer_base(Some(parse_explorer_base(EXPLORER).unwrap()));
         state.scoped = Some(scoped);
         (label, epigraph_api::routes::create_router(state))

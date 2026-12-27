@@ -61,7 +61,7 @@ async fn app_state(pool: &PgPool) -> AppState {
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("epigraph_app ScopedPool");
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback();
     let (user, privileged): (String, bool) = sqlx::query_as(
         "SELECT current_user::text, rolsuper OR rolbypassrls \
            FROM pg_roles WHERE rolname = current_user",
@@ -77,6 +77,7 @@ async fn app_state(pool: &PgPool) -> AppState {
 /// The same state on the superuser harness: no policy filters anything.
 async fn superuser_state(pool: &PgPool) -> AppState {
     AppState::with_scoped_pool(fixture::scoped_pool(pool).await, ApiConfig::default())
+        .with_dev_jwt_fallback()
 }
 
 async fn viewer(pool: &PgPool, agent: Uuid) -> ViewerExtractor {

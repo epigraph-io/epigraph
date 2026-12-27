@@ -45,6 +45,7 @@ async fn spawn(pool: &PgPool) -> (SocketAddr, Arc<epigraph_auth::JwtConfig>) {
         .await
         .expect("resolve the API signer agent");
     let mut state = AppState::with_db(raw, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_edge_signer(Some(Arc::new(ApiEdgeSigner::new(signer, signer_id))));
     state.scoped = Some(scoped);
     state
