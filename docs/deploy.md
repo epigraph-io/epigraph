@@ -6503,7 +6503,9 @@ There is no `sqlx migrate revert` in this tree, and `migrations/` holds no
 undos on the migration DSN, in one transaction unless the script says
 otherwise. Before each one, roll back the binaries its header names. A
 `_sqlx_migrations` row usually stays after an undo, so re-introducing the
-change is a new migration.
+change is a new migration. While the row stays, `epigraph-tenancy-backfill
+verify` fails for each function it checks that the undo dropped: that is the
+undo, not damage.
 
 | Script | Undoes | Run it before | Notes |
 |---|---|---|---|

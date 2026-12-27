@@ -5,6 +5,11 @@
 -- AFTER rolling back every binary built with 318 (none calls these functions; the trigger does).
 -- Nothing the reconcile pass moved is reversed: it only ever re-owned genuine projections into
 -- their team-only owner. CREATE OR REPLACE keeps the owner and ACL. Idempotent.
+--
+-- WHAT IT LEAVES: 318's `_sqlx_migrations` row, so `epigraph-migrate` does not run 318
+-- again: bringing the change back is a NEW migration.
+-- While the row stays, `epigraph-tenancy-backfill verify` fails and names the dropped
+-- function.
 CREATE OR REPLACE FUNCTION public.epigraph_group_role_bindings_reown_role_edges()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER

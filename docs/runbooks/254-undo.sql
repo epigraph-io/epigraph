@@ -3,4 +3,9 @@
 -- `EdgeRepository::reaches_in_force_conn` walks inline: a 254 binary refuses every
 -- cycle-checked `link_hierarchical` call (42883) without it. Idempotent. Afterwards the
 -- cycle guard is per viewer again (a cycle closed through an unreadable edge is admitted).
+--
+-- WHAT IT LEAVES: 254's `_sqlx_migrations` row, so `epigraph-migrate` does not run 254
+-- again: bringing the change back is a NEW migration.
+-- While the row stays, `epigraph-tenancy-backfill verify` fails and names the dropped
+-- function.
 DROP FUNCTION IF EXISTS public.epigraph_edges_reach(uuid, uuid, text[]);

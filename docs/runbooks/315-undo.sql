@@ -5,6 +5,11 @@
 -- the projection edges stay team-only (re-publishing them is exactly what the operator's
 -- ruling forbids). New projections written after this undo are public again, as under 130.
 -- CREATE OR REPLACE keeps the owner and ACL. Idempotent.
+--
+-- WHAT IT LEAVES: 315's `_sqlx_migrations` row, so `epigraph-migrate` does not run 315
+-- again: bringing the change back is a NEW migration.
+-- While the row stays, `epigraph-tenancy-backfill verify` fails and names the dropped
+-- functions.
 DROP TRIGGER IF EXISTS group_role_bindings_reown_role_edges ON public.group_role_bindings;
 DROP FUNCTION IF EXISTS public.epigraph_group_role_bindings_reown_role_edges();
 
