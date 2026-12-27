@@ -94,9 +94,14 @@ pub async fn get_neighborhood(
     }
     let truncated = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
+    let edge_ids: Vec<uuid::Uuid> = rows.iter().map(|e| e.id).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, viewer, &[], &edge_ids)
+            .await
+            .map_err(internal_error)?;
     let edges: Vec<NeighborhoodEdge> = rows
         .into_iter()
-        .map(|e| neighborhood_edge(e, now))
+        .map(|e| neighborhood_edge(e, now, &uncommitted))
         .collect();
 
     success_json(&NeighborhoodResponse {
@@ -115,7 +120,11 @@ pub async fn get_neighborhood(
 /// still fill a page; a cut sets `truncated`.
 pub const TRAVERSE_MAX_EDGES_PER_NODE: i64 = 200;
 
-fn neighborhood_edge(e: EdgeRow, now: chrono::DateTime<chrono::Utc>) -> NeighborhoodEdge {
+fn neighborhood_edge(
+    e: EdgeRow,
+    now: chrono::DateTime<chrono::Utc>,
+    uncommitted: &epigraph_db::UncommittedRows,
+) -> NeighborhoodEdge {
     let retired = e.retired_at(now);
     NeighborhoodEdge {
         edge_id: e.id.to_string(),
@@ -126,6 +135,7 @@ fn neighborhood_edge(e: EdgeRow, now: chrono::DateTime<chrono::Utc>) -> Neighbor
         relationship: e.relationship,
         valid_to: e.valid_to.map(|t| t.to_rfc3339()),
         retired,
+        candidate_state: uncommitted.state_of(e.id),
     }
 }
 
@@ -144,13 +154,13 @@ pub async fn traverse(
     // Ids pushed into `nodes`. Not `visited`, which also holds nodes that were
     // queued but never admitted (node cap) or were dropped by `min_truth`.
     let mut admitted: HashSet<uuid::Uuid> = HashSet::new();
-    // Every edge followed during the walk, as raw (source, target, relationship).
+    // Every edge followed during the walk, as raw (id, source, target, relationship).
     // Filtered to edges between ADMITTED nodes only after the walk (backlog
     // cdd8d097): the node cap and `min_truth` bound `nodes`, but each expanded
     // node contributes up to `TRAVERSE_MAX_EDGES_PER_NODE` edges here, and the
     // BFS admits a target only after the edge to it was collected, so the
     // filter cannot run at push time.
-    let mut collected: Vec<(uuid::Uuid, uuid::Uuid, String)> = Vec::new();
+    let mut collected: Vec<(uuid::Uuid, uuid::Uuid, uuid::Uuid, String)> = Vec::new();
     // Each queued node carries the endpoint type(s) it is known by (backlog
     // aedde855). A node reached over an edge takes that edge's `target_type`;
     // the start node's are read from its visible edges. The walk used to
@@ -259,6 +269,7 @@ pub async fn traverse(
             // now and is resolved in one batch after the walk.
             belief_score,
             depth,
+            candidate_state: None,
         });
 
         if depth < max_depth {
@@ -294,7 +305,7 @@ pub async fn traverse(
                 }
 
                 for e in outgoing {
-                    collected.push((e.source_id, e.target_id, e.relationship));
+                    collected.push((e.id, e.source_id, e.target_id, e.relationship));
 
                     if visited.insert(e.target_id) {
                         queue.push_back((e.target_id, depth + 1, vec![e.target_type]));
@@ -334,17 +345,30 @@ pub async fn traverse(
         }
     }
 
+    // Mark the claims and edges that are not committed.
+    let claim_ids: Vec<uuid::Uuid> = admitted.iter().copied().collect();
+    let edge_ids: Vec<uuid::Uuid> = collected.iter().map(|(id, ..)| *id).collect();
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read, viewer, &claim_ids, &edge_ids,
+    )
+    .await
+    .map_err(internal_error)?;
+    for node in &mut nodes {
+        node.candidate_state = node.id.parse().ok().and_then(|id| uncommitted.state_of(id));
+    }
+
     // Keep only edges whose endpoints were both admitted. An edge to a node
     // beyond the node cap, or to one `min_truth` dropped, would otherwise
     // dangle; `edges_omitted` counts them.
     let collected_count = collected.len();
     let edges: Vec<TraverseEdge> = collected
         .into_iter()
-        .filter(|(source, target, _)| admitted.contains(source) && admitted.contains(target))
-        .map(|(source, target, relationship)| TraverseEdge {
+        .filter(|(_, source, target, _)| admitted.contains(source) && admitted.contains(target))
+        .map(|(id, source, target, relationship)| TraverseEdge {
             source_id: source.to_string(),
             target_id: target.to_string(),
             relationship,
+            candidate_state: uncommitted.state_of(id),
         })
         .collect();
     let edges_omitted = collected_count - edges.len();

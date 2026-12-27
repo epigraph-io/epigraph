@@ -427,6 +427,16 @@ pub async fn batch_link_epistemic(
     let mut touched: HashMap<Uuid, usize> = HashMap::new();
     let mut warned: Vec<PartialContradictionRisk> = Vec::new();
     let links: Vec<&CheckedLink> = valid.iter().map(|v| &v.link).collect();
+    // Every row's link locks before the first row is written: a row locks its
+    // target claim, and the commit of a candidate claim holds that claim's link
+    // lock while it waits for the claims its links target.
+    let ends: Vec<Uuid> = links
+        .iter()
+        .flat_map(|link| [link.source_id, link.target_id])
+        .collect();
+    EdgeRepository::lock_link_endpoints_shared(&mut tx, &ends)
+        .await
+        .map_err(internal_error)?;
     for v in write_order(&links).into_iter().map(|i| &valid[i]) {
         // `per_edge` writes each row in its own SAVEPOINT so a refused row
         // rolls back alone. `all_or_nothing` writes on the transaction itself:

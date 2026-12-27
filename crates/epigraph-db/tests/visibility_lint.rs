@@ -896,6 +896,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          audience for a viewer to bound.",
     ),
     (
+        "candidate_state.rs",
+        "disarm_candidate_writes",
+        "No table read or write: one `set_config` putting `arm_candidate_writes`' \
+         transaction-local setting back to its default, so the transaction's later INSERTs \
+         are ordinary writes, each bounded by its own writer's viewer. It returns no row.",
+    ),
+    (
         "edge.rs",
         "lock_in_force",
         "`is_in_force` on the row held FOR SHARE: READ of one `edges` row by primary key, \
@@ -3064,8 +3071,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_link_endpoints_shared",
+        "WRITE-PATH LOCK (backlogs 54ae8f50, d24e7189): the shared half of the per-claim advisory \
+         link lock on each named claim, in id order, on the writer's own transaction. Names no \
+         table, reads nothing back and returns nothing.",
+    ),
+    (
+        "edge.rs",
         "lock_link_endpoint_for_repoint",
-        "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the supersession cascade: the \
+        "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the supersession cascade and the \
+         commit of a candidate claim: the \
          exclusive half of the per-claim advisory link lock on the claim it re-points edges onto, \
          on the cascade's own privileged transaction. Names no table, reads nothing back and \
          returns nothing.",
@@ -3527,6 +3542,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "create_signed_legacy_conn",
+        "WRITE. The one body of create_signed_reporting_conn and create_signed_converging_conn, which differ only in what a dedup hit on a candidate waiting for review does (backlog d24e7189). Same argument as create_signed_reporting_conn.",
+    ),
+    (
+        "claim.rs",
+        "create_signed_converging_conn",
+        "WRITE. create_signed_reporting_conn for the document walk, which points at a claim waiting for review instead of refusing (backlog d24e7189): the same probes and INSERT, authorised by claims_tenancy's WITH CHECK on the caller's stamped connection.",
+    ),
+    (
+        "claim.rs",
+        "refuse_waiting_claim",
+        "WRITE-PATH READ. Whether the row a dedup probe just returned to this caller is a candidate waiting for review (backlog d24e7189): one boolean by the id the caller already holds. The probe that found the id is the filtered or exempt read; this adds no row to it.",
+    ),
+    (
+        "claim.rs",
         "set_properties_conn",
         "WRITE. `UPDATE claims SET properties` by primary key on a claim the same transaction \
          just created — the ingest walk's hierarchy metadata. Authorised by claims_tenancy's \
@@ -3556,7 +3586,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          INSERT, the `supersedes` edge and the actor's `AUTHORED` edge; authorised by \
          claims_tenancy's / edges_tenancy's USING and WITH CHECK. A row lock of the old claim \
          runs first and returns nothing to the caller, then \
-         refuse_sealed_predecessor (its own entry). Its other read runs only when \
+         refuse_sealed_predecessor and refuse_uncommitted_claims (their own entries). Its other read runs only when \
          that UPDATE matched no row: `SELECT is_current` of the old claim under the caller's \
          row security, to classify the refusal. No row is NotFound, so a claim the caller \
          cannot read refuses exactly as a missing one; a readable retired claim is the State \
@@ -3571,6 +3601,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          is about to supersede it (supersede_act_conn, evolve_step_conn, a merging \
          consolidate_act_conn): is the claim current and sealed. Read under the caller's row security, so it says nothing of a claim or a \
          seal the caller cannot read.",
+    ),
+    (
+        "claim.rs",
+        "refuse_uncommitted_claims",
+        "WRITE path: under the claims' row locks, on the transaction of the act that is about to \
+         supersede or consolidate them (supersede_act_conn, evolve_step_conn, \
+         consolidate_act_conn, lock_dedup_sources_conn): the id of the first current one that \
+         is not committed, and whether it was rejected. Read under the caller's row security, so \
+         it names only a claim the caller can read, among the ids the caller sent.",
     ),
     (
         "claim.rs",
@@ -3950,6 +3989,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          at INSERT by the caller's key (backlog dae795f8): the same any-state dedup and bare \
          ON CONFLICT DO NOTHING, on the caller's connection; authorised by edges_tenancy's \
          WITH CHECK. It reads no row back to a caller.",
+    ),
+    (
+        "edge.rs",
+        "refuse_waiting_link",
+        "WRITE-PATH READ. The dedup probe's second question, asked when an INSERT was suppressed or is about to repeat a link: is the row in the way a candidate waiting for review (backlog d24e7189)? It runs on the caller's stamped connection, whose row security decides which rows it sees, and answers a refusal naming only such a row.",
+    ),
+    (
+        "edge.rs",
+        "refuse_waiting_claim_link_conn",
+        "WRITE-PATH READ. refuse_waiting_link for `POST /api/v1/edges` without `if_not_exists`, ahead of its INSERT on the same stamped transaction (backlog d24e7189). Same argument.",
     ),
     (
         "edge.rs",
@@ -7281,6 +7330,37 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "withdraw_as_challenger",
         &["sqlx::query(SELECT).execute"],
     ),
+    // session: the per-claim link lock on the writer's own transaction, a key and nothing read;
+    // the claims it is taken on are the caller's source, or ids a viewer-spliced read returned.
+    (
+        "candidate_state.rs",
+        "edge_wire_blocked",
+        &["EdgeRepository::lock_link_endpoints_shared"],
+    ),
+    // session: as `edge_wire_blocked` (above).
+    (
+        "candidate_state.rs",
+        "lock_claims_for_commit",
+        &["EdgeRepository::lock_link_endpoint_for_repoint"],
+    ),
+    // session: as `edge_wire_blocked` (above).
+    (
+        "candidate_state.rs",
+        "lock_edges_for_commit",
+        &["EdgeRepository::lock_link_endpoints_shared"],
+    ),
+    // write: the viewer's spliced probe found the row; `refuse_waiting_claim` asks one boolean
+    // about that id, and refuses the write when it is a candidate waiting for review.
+    (
+        "claim.rs",
+        "find_by_content_hash_and_agent",
+        &["Self::refuse_waiting_claim"],
+    ),
+    (
+        "claim.rs",
+        "find_current_by_content_hash_and_owner",
+        &["Self::refuse_waiting_claim"],
+    ),
     // write: the advisory lock on (content hash, agent) and the strict insert; the existing-row
     // probe takes the viewer.
     (
@@ -7615,7 +7695,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::withdraw_edge_bbas_conn",
             "lock_identity",
             "sqlx::query_as(dynamic).fetch_all",
-            "sqlx::query_scalar(dynamic).fetch_optional",
+            "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_scalar(dynamic).fetch_optional",
         ],
     ),

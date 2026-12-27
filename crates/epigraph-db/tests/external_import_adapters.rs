@@ -863,3 +863,54 @@ async fn a_paper_import_fills_reports_and_never_overwrites(pool: PgPool) {
         );
     }
 }
+
+/// A waiting link counts for an import as for every other link writer
+/// (migration 417): the importer's own to decide refuses it by id, another
+/// group's is passed and a live link is written beside it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_import_meets_a_waiting_link_as_every_writer_does(pool: PgPool) {
+    let to = Importer::new(&pool, "k9wait").await;
+    let other = Importer::new(&pool, "k9wait-other").await;
+    // One relationship with a direction, one without.
+    for relationship in ["supports", "contradicts"] {
+        for (owner, own) in [(to.group, true), (other.group, false)] {
+            let case = format!("{relationship}, own {own}");
+            // Public, so the importer reads the other group's link as well.
+            let a = fixture::seed_public_claim(&pool, to.agent, &format!("a {case}")).await;
+            let b = fixture::seed_public_claim(&pool, to.agent, &format!("b {case}")).await;
+            let waiting: Uuid = sqlx::query_scalar(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                    candidate_state) \
+                 VALUES ($1, 'claim', $2, 'claim', $3, 'candidate') RETURNING id",
+            )
+            .bind(a)
+            .bind(b)
+            .bind(relationship)
+            .fetch_one(&pool)
+            .await
+            .expect("stage a link");
+            // The insert trigger derives the owner from the ends.
+            let seen: String = sqlx::query_scalar(
+                "UPDATE edges SET owner_group_id = $2 WHERE id = $1 RETURNING visibility::text",
+            )
+            .bind(waiting)
+            .bind(owner)
+            .fetch_one(&pool)
+            .await
+            .expect("set the owner");
+            assert_eq!(seen, "public", "PREMISE: {case}");
+
+            let id = ext("nanopub", &format!("RA{relationship}{own}"), None);
+            let imported = to.edge(&id, (a, relationship, b), None).await;
+            if own {
+                let refused = imported.expect_err("the importer's own waiting link");
+                assert_eq!(refused.waiting_candidate_id(), Some(waiting), "{case}");
+            } else {
+                let Ok(ExternalEdgeImport::Inserted { edge_id, .. }) = imported else {
+                    panic!("{case}: {imported:?}");
+                };
+                assert_ne!(edge_id, waiting, "{case}");
+            }
+        }
+    }
+}

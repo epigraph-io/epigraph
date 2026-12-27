@@ -8239,6 +8239,19 @@ the commit that closes it. No block is open.
   which call it. Undo: `docs/runbooks/510-undo.sql`, before 396's, 363's, 240's and 183's.
   **Validated on throwaway databases only.**
 
+- **511**: `idx_claims_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
+  `claims (created_at, id) WHERE candidate_state = 'candidate'`, which serves the claims arm of the
+  review queue's page, as 512 serves the edge arm. Undo: `docs/runbooks/511-undo.sql`.
+  **Deploy order:** after 417; no binary depends on it. **Validated on a throwaway database when
+  written.**
+
+- **512**: `idx_edges_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
+  `edges (created_at, id) WHERE candidate_state = 'candidate'`, which serves the edge arm of the
+  review queue's page (`CandidateStateRepository::list_queue`). It holds only the edges waiting for
+  review. The claims arm's index is 511's: an index file holds one statement (below). Undo:
+  `docs/runbooks/512-undo.sql`. **Deploy order:** after 417; no binary depends on it. **Validated on
+  a throwaway database when written.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

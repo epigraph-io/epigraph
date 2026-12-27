@@ -1,0 +1,307 @@
+//! A link and its source claim committed at the same time (backlog d24e7189;
+//! migration 417): the link is wired exactly once, whichever comes first.
+//!
+//! Each case runs two real transactions on two connections. The first does its
+//! work and stays open; the second starts, and must WAIT for the first (a
+//! statement of its own reads neither the other's uncommitted link nor its
+//! uncommitted claim state, so without the wait each leaves the wire to the
+//! other). Then the first commits and the second finishes. Afterwards the link
+//! carries one edge-slot BBA and one factor, as the same two steps one after
+//! the other leave it.
+//!
+//! The waits are the per-claim link lock's
+//! (`CandidateStateRepository::lock_claims_for_commit` states the order).
+
+#[path = "viewer_fixture.rs"]
+mod fixture;
+
+use std::future::Future;
+use std::time::Duration;
+
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{CandidateStateRepository, EdgeRepository, ScopedPool, SessionGucMode};
+use epigraph_engine::candidate_review::{commit_claims, commit_edges};
+use epigraph_engine::edge_factor::auto_wire_edge_if_epistemic;
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+struct World {
+    pool: PgPool,
+    author: Uuid,
+    group: Uuid,
+    viewer: Viewer,
+    app: ScopedPool,
+}
+
+async fn world(pool: PgPool) -> World {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "d24e7189-races").await;
+    let viewer = Viewer::resolve(&pool, author).await.expect("viewer");
+    let url = fixture::database_url_for(&pool).await;
+    let app =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    World {
+        pool,
+        author,
+        group,
+        viewer,
+        app,
+    }
+}
+
+/// How a link is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    /// `link_epistemic`'s create-or-get, which takes the link locks before its
+    /// INSERT.
+    CreateOrGet,
+    /// An unconditional INSERT that takes none: only the wire's own check
+    /// waits.
+    Unlocked,
+}
+
+impl World {
+    /// A public claim the group owns, with a belief interval to restrict.
+    async fn claim(&self, state: &str) -> Uuid {
+        let content = format!("d24e7189 race {}", Uuid::new_v4());
+        sqlx::query_scalar(
+            "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                                 visibility, owner_group_id, candidate_state, belief, plausibility) \
+             VALUES ($1, sha256($1::bytea), 0.6, $2, true, 'public', $3, \
+                     $4::epigraph_candidate_state, 0.7, 0.9) RETURNING id",
+        )
+        .bind(&content)
+        .bind(self.author)
+        .bind(self.group)
+        .bind(state)
+        .fetch_one(&self.pool)
+        .await
+        .expect("seed claim")
+    }
+
+    /// Write and wire `source -corroborates-> target` on `conn`.
+    async fn link(
+        &self,
+        conn: &mut PgConnection,
+        writer: Writer,
+        source: Uuid,
+        target: Uuid,
+    ) -> Uuid {
+        const REL: &str = "corroborates";
+        let edge = match writer {
+            Writer::CreateOrGet => {
+                let up = EdgeRepository::create_symmetric_if_absent_oriented_conn(
+                    &mut *conn,
+                    source,
+                    target,
+                    REL,
+                    serde_json::json!({}),
+                )
+                .await
+                .expect("write the link");
+                assert!(up.was_created, "PREMISE: a fresh link");
+                up.edge_id
+            }
+            Writer::Unlocked => EdgeRepository::create_signed_conn(
+                &mut *conn, None, source, "claim", target, "claim", REL, None, None, None,
+            )
+            .await
+            .expect("write the link"),
+        };
+        auto_wire_edge_if_epistemic(
+            conn,
+            &self.viewer,
+            true,
+            edge,
+            source,
+            "claim",
+            target,
+            "claim",
+            REL,
+            self.author,
+        )
+        .await;
+        edge
+    }
+
+    async fn staged_link(&self, source: Uuid, target: Uuid) -> Uuid {
+        let mut tx = self.app.begin_as(&self.viewer).await.expect("begin");
+        CandidateStateRepository::arm_candidate_writes(&mut tx)
+            .await
+            .expect("arm");
+        let edge = self
+            .link(&mut tx, Writer::CreateOrGet, source, target)
+            .await;
+        tx.commit().await.expect("commit the staged link");
+        edge
+    }
+
+    async fn commit_claim(&self, conn: &mut PgConnection, claim: Uuid) {
+        let out = commit_claims(conn, &self.viewer, &[claim], None)
+            .await
+            .expect("commit the claim");
+        assert_eq!(out.decided, [claim]);
+    }
+
+    async fn commit_link(&self, conn: &mut PgConnection, edge: Uuid) {
+        let out = commit_edges(conn, &self.viewer, &[edge], None)
+            .await
+            .expect("commit the link");
+        assert_eq!(out.decided, [edge]);
+    }
+
+    /// (edge-slot BBAs on the target, factors) of the link.
+    async fn wired(&self, edge: Uuid, target: Uuid) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM mass_functions \
+                      WHERE slot_kind = 'edge' AND slot_id = $1 AND claim_id = $2 \
+                        AND retracted_at IS NULL), \
+                    (SELECT count(*) FROM factors \
+                      WHERE properties->>'source_edge_id' = $1::text)",
+        )
+        .bind(edge)
+        .bind(target)
+        .fetch_one(&self.pool)
+        .await
+        .expect("read the wiring")
+    }
+}
+
+/// `second` starts while `first` is open, must wait for it, and ends after it
+/// commits.
+async fn waits_for<T>(
+    w: &World,
+    case: &str,
+    first: epigraph_db::ScopedTx<'_>,
+    second: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(second);
+    let blocked = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                 WHERE datname = current_database() \
+                                   AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&w.pool)
+            .await
+            .expect("read the waits");
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut second => panic!("{case}: the second did not wait for the first"),
+        () = blocked => {}
+    }
+    first.commit().await.expect("commit the first");
+    second.await
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_and_its_source_committed_together_are_wired_once_in_either_order(pool: PgPool) {
+    let w = world(pool).await;
+    for link_first in [true, false] {
+        let case = if link_first {
+            "the link, then the claim"
+        } else {
+            "the claim, then the link"
+        };
+        let source = w.claim("candidate").await;
+        let target = w.claim("committed").await;
+        let edge = w.staged_link(source, target).await;
+
+        let mut first = w.app.begin_as(&w.viewer).await.expect("begin");
+        if link_first {
+            w.commit_link(&mut first, edge).await;
+        } else {
+            w.commit_claim(&mut first, source).await;
+        }
+        waits_for(&w, case, first, async {
+            let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+            if link_first {
+                w.commit_claim(&mut tx, source).await;
+            } else {
+                w.commit_link(&mut tx, edge).await;
+            }
+            tx.commit().await.expect("commit the second");
+        })
+        .await;
+        assert_eq!(w.wired(edge, target).await, (1, 1), "{case}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_link_out_of_a_claim_being_committed_is_wired_once_in_either_order(pool: PgPool) {
+    let w = world(pool).await;
+    for writer in [Writer::CreateOrGet, Writer::Unlocked] {
+        // A writer that takes no lock before its INSERT is not told of the
+        // claim's commit until its wire: the BBA is what that wait protects.
+        let expected = |(bbas, factors)| match writer {
+            Writer::CreateOrGet => assert_eq!((bbas, factors), (1, 1)),
+            Writer::Unlocked => assert_eq!(bbas, 1),
+        };
+
+        let source = w.claim("candidate").await;
+        let target = w.claim("committed").await;
+        let mut first = w.app.begin_as(&w.viewer).await.expect("begin");
+        w.commit_claim(&mut first, source).await;
+        let edge = waits_for(&w, "the claim, then the live link", first, async {
+            let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+            let edge = w.link(&mut tx, writer, source, target).await;
+            tx.commit().await.expect("commit the second");
+            edge
+        })
+        .await;
+        expected(w.wired(edge, target).await);
+
+        let source = w.claim("candidate").await;
+        let target = w.claim("committed").await;
+        let mut first = w.app.begin_as(&w.viewer).await.expect("begin");
+        let edge = w.link(&mut first, writer, source, target).await;
+        waits_for(&w, "the live link, then the claim", first, async {
+            let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+            w.commit_claim(&mut tx, source).await;
+            tx.commit().await.expect("commit the second");
+        })
+        .await;
+        expected(w.wired(edge, target).await);
+    }
+}
+
+/// The factor needs both ends committed, so the commits of the two ends see
+/// each other too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_links_two_ends_committed_together_mint_its_factor_once(pool: PgPool) {
+    let w = world(pool).await;
+    for source_first in [true, false] {
+        let source = w.claim("candidate").await;
+        let target = w.claim("candidate").await;
+        let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+        let edge = w.link(&mut tx, Writer::CreateOrGet, source, target).await;
+        tx.commit().await.expect("commit the link");
+        assert_eq!(w.wired(edge, target).await, (0, 0), "PREMISE: it waits");
+
+        let (one, other) = if source_first {
+            (source, target)
+        } else {
+            (target, source)
+        };
+        let mut first = w.app.begin_as(&w.viewer).await.expect("begin");
+        w.commit_claim(&mut first, one).await;
+        waits_for(&w, "the two ends", first, async {
+            let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+            w.commit_claim(&mut tx, other).await;
+            tx.commit().await.expect("commit the second");
+        })
+        .await;
+        assert_eq!(
+            w.wired(edge, target).await,
+            (1, 1),
+            "source first: {source_first}"
+        );
+    }
+}

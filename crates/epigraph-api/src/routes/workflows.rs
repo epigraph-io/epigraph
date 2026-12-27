@@ -2281,8 +2281,9 @@ pub struct EvolveStepResponse {
 /// Refusals write nothing: 400 for a `level` other than 2 or 3, blank
 /// `content` or an `edge_type` other than `supersedes` / `revises`; 404 for a
 /// parent that does not exist or that the caller cannot see; 409 for
-/// `supersedes` on a parent that is no longer current or is sealed (`SEAL01`)
-/// (`revises` may still branch from either), and for a call that gave way to
+/// `supersedes` on a parent that is no longer current, is sealed (`SEAL01`),
+/// waits for review or was rejected in review
+/// (`revises` may still branch from any of them), and for a call that gave way to
 /// another change of the same steps (the text says to retry); 403 for a
 /// `supersedes` whose retire of the parent changed no row.
 #[cfg(feature = "db")]

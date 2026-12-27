@@ -2972,6 +2972,10 @@ pub struct NeighborhoodEdge {
     /// database clock at read time (backlog c7b9d39f). Only
     /// `include_retired: true` returns such an edge.
     pub retired: bool,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3012,6 +3016,10 @@ pub struct TraverseNode {
     /// one `recall` reports as `belief_score` for the same claim and caller.
     pub belief_score: Option<f64>,
     pub depth: i32,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3019,6 +3027,10 @@ pub struct TraverseEdge {
     pub source_id: String,
     pub target_id: String,
     pub relationship: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3120,6 +3132,10 @@ pub struct DsEvidenceResponse {
 #[derive(Debug, Serialize)]
 pub struct BeliefResponse {
     pub claim_id: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
     pub belief: f64,
     pub plausibility: f64,
     pub ignorance: f64,
@@ -4235,6 +4251,32 @@ pub struct DecideMatchCandidateParams {
         description = "Decision: 'promote' (records the edge the row's verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts; refused for distinct) or 'reject'. To undo a promotion use the separate `retire_match_candidate` tool — it requires claims:admin because it withdraws another principal's assertion."
     )]
     pub verdict: String,
+}
+
+/// Params for `list_candidates` (backlog d24e7189).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListCandidatesParams {
+    #[schemars(description = "Optional: 'claim' or 'edge' to list one kind; both when omitted")]
+    pub kind: Option<String>,
+    #[schemars(description = "Rows per page (default 50, clamped to 1..=500)")]
+    pub limit: Option<i64>,
+    #[schemars(description = "The next_cursor of the page before, to read the next one")]
+    pub after: Option<String>,
+}
+
+/// Params for `decide_candidate_claims` and `decide_candidate_edges`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecideCandidatesParams {
+    #[schemars(
+        description = "1 to 500 candidate UUIDs of this tool's kind, from list_candidates. A repeated id counts once."
+    )]
+    pub ids: Vec<String>,
+    #[schemars(description = "'commit' or 'reject', applied to every id")]
+    pub decision: String,
+    #[schemars(
+        description = "Why, up to 2000 characters, stored with each row. Required to reject; optional to commit."
+    )]
+    pub reason: Option<String>,
 }
 
 /// Params for `retire_match_candidate`.

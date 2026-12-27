@@ -893,13 +893,18 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // transaction (`WriteRecord`, backlogs 8fcc36a0, 49efaec1).
     (
         "edges.rs",
-        "create_edge",
+        "create_edge_core",
         &[
             "AgentRepository::speaks_for",
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
             "EdgeRepository::create_if_not_exists_signed_conn",
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_symmetric_if_absent_row_signed_conn",
             "EdgeRepository::owned_by_session",
+            // backlog d24e7189: the unconditional arm's dedup question, on the
+            // same stamped transaction: does this link wait for review?
+            "EdgeRepository::refuse_waiting_claim_link_conn",
             "WriteRecord::edge_created",
             // backlog b4c2fc2f: the compound-target decomposition test for a
             // `contradicts` / `refutes` edge, read on the caller-stamped
@@ -1854,6 +1859,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "create_claim_core",
         &[
             "AgentRepository::get_by_id",
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
             "ClaimRepository::create_strict_signed",
             "ClaimRepository::lock_claim_create",
             "ClaimRepository::resolve_write_decl",

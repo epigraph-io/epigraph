@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use epigraph_db::{
-    id_prefix_bounds, ClaimIdPrefixMatch, ExternalIdMatch, ExternalIdentityRepository, ExternalRef,
-    IdPrefixKind, IdPrefixRepository,
+    id_prefix_bounds, CandidateStateRepository, ClaimIdPrefixMatch, ExternalIdMatch,
+    ExternalIdentityRepository, ExternalRef, IdPrefixKind, IdPrefixRepository,
 };
 
 use crate::errors::{db_fault, invalid_params, ServiceError};
@@ -123,6 +123,10 @@ pub struct PrefixMatch {
     pub content: String,
     pub content_truncated: bool,
     pub is_current: bool,
+    /// `candidate` (waiting for review) or `rejected` (migration 417) on a
+    /// claim or an edge; absent on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 impl From<ClaimIdPrefixMatch> for PrefixMatch {
@@ -132,6 +136,7 @@ impl From<ClaimIdPrefixMatch> for PrefixMatch {
             content: m.content,
             content_truncated: m.content_truncated,
             is_current: m.is_current,
+            candidate_state: None,
         }
     }
 }
@@ -178,11 +183,27 @@ pub async fn resolve_id_prefix_on(
         .map_err(db_fault)?;
     let truncated = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
     rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let (claims, edges): (&[Uuid], &[Uuid]) = match kind {
+        IdPrefixKind::Claim => (&ids, &[]),
+        IdPrefixKind::Edge => (&[], &ids),
+        _ => (&[], &[]),
+    };
+    let uncommitted =
+        CandidateStateRepository::uncommitted_among(&mut *conn, viewer, claims, edges)
+            .await
+            .map_err(db_fault)?;
     Ok(PrefixResolution {
         prefix: params.prefix.trim().to_ascii_lowercase(),
         kind: (kind != IdPrefixKind::Claim).then_some(kind.as_str()),
         ambiguous: rows.len() > 1,
         truncated,
-        matches: rows.into_iter().map(PrefixMatch::from).collect(),
+        matches: rows
+            .into_iter()
+            .map(|row| PrefixMatch {
+                candidate_state: uncommitted.state_of(row.id),
+                ..PrefixMatch::from(row)
+            })
+            .collect(),
     })
 }

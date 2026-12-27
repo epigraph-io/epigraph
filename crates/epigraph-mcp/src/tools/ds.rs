@@ -1248,11 +1248,21 @@ pub async fn get_belief_in_mode(
 
     let shadow =
         epigraph_engine::belief_query::shadow_belief_conn(&mut read, viewer, claim_id, mode).await;
+    let candidate_state = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read,
+        viewer,
+        &[claim_id],
+        &[],
+    )
+    .await
+    .map_err(internal_error)?
+    .state_of(claim_id);
     read.commit().await.map_err(internal_error)?;
 
     let ignorance = interval.plausibility - interval.belief;
     success_json(&BeliefResponse {
         claim_id: claim_id.to_string(),
+        candidate_state,
         belief: interval.belief,
         plausibility: interval.plausibility,
         ignorance,

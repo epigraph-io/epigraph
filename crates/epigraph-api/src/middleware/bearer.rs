@@ -423,7 +423,9 @@ macro_rules! require_scope_extractor {
 }
 
 require_scope_extractor!(RequireScopeAdmin, "claims:admin");
+require_scope_extractor!(RequireScopeRead, "claims:read");
 require_scope_extractor!(RequireScopeWrite, "claims:write");
+require_scope_extractor!(RequireScopeEdgesWrite, "edges:write");
 require_scope_extractor!(RequireScopeWebhooksWrite, "webhooks:write");
 require_scope_extractor!(RequireScopeAgentsRead, "agents:read");
 require_scope_extractor!(RequireScopeAgentsWrite, "agents:write");

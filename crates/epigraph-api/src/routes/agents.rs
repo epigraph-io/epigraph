@@ -1285,6 +1285,10 @@ pub async fn agent_claims(
             message: format!("agent_claims: failed to read the claims' labels: {e}"),
         })?;
 
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &ids, &[])
+            .await?;
+
     let items: Vec<AttributedClaimResponse> = rows
         .into_iter()
         .map(|row| {
@@ -1304,6 +1308,7 @@ pub async fn agent_claims(
                 was_created: false,
                 authored_by: None,
                 retirement: None,
+                candidate_state: uncommitted.state_of(row.id),
                 visibility: None,
                 owner_group_id: None,
                 visibility_note: None,
@@ -1941,6 +1946,7 @@ mod tests {
                 was_created: false,
                 authored_by: None,
                 retirement: None,
+                candidate_state: None,
                 visibility: None,
                 owner_group_id: None,
                 visibility_note: None,

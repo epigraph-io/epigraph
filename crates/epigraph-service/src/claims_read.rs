@@ -37,6 +37,10 @@ pub struct ClaimResponse {
     /// authored value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub belief_score: Option<f64>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -125,6 +129,10 @@ pub async fn undecomposed_claims_page(
     let labels_map = ClaimRepository::labels_by_ids(&mut *conn, viewer, &ids)
         .await
         .map_err(db_fault)?;
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(conn, viewer, &ids, &[])
+            .await
+            .map_err(db_fault)?;
 
     // `looks_atomic`: the same heuristic `decompose_claims` skips on, so an
     // agent can tell the terminal-by-policy rows (U073, backlog `5e1debbc`)
@@ -159,6 +167,7 @@ pub async fn undecomposed_claims_page(
                 // `list_undecomposed` projects and post-fixes it.
                 supersedes: c.supersedes.map(|s| s.as_uuid().to_string()),
                 belief_score: None,
+                candidate_state: uncommitted.state_of(id),
             };
             UndecomposedClaimResponse {
                 claim,
