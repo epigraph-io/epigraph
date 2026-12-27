@@ -9936,7 +9936,7 @@ impl ClaimRepository {
     const MAX_EXPANSION_VISITS: usize = 1_000;
 
     /// Bounded multi-hop BFS from a set of seed claims, following outgoing
-    /// edges whose relationship is in [`EXPANSION_RELATIONSHIPS`].
+    /// edges in force whose relationship is in [`EXPANSION_RELATIONSHIPS`].
     ///
     /// Mirrors what the `traverse` MCP tool does internally (BFS over
     /// `EdgeRepository::get_by_source`, filtering relationship in Rust) rather
@@ -10050,6 +10050,9 @@ impl ClaimRepository {
         let mut frontier: Vec<Uuid> = seed_ids.to_vec();
         let mut depth = 0;
         let mut stop = false;
+        // `get_by_source` returns retired edges too; the walk crosses only the
+        // ones in force on the database clock.
+        let now = crate::repos::edge::EdgeRepository::db_now(&mut *conn).await?;
 
         while depth < max_depth && !frontier.is_empty() && !stop {
             depth += 1;
@@ -10061,7 +10064,9 @@ impl ClaimRepository {
                 )
                 .await?;
                 for e in outgoing {
-                    if !EXPANSION_RELATIONSHIPS.contains(&e.relationship.as_str()) {
+                    if e.retired_at(now)
+                        || !EXPANSION_RELATIONSHIPS.contains(&e.relationship.as_str())
+                    {
                         continue;
                     }
                     if visited.insert(e.target_id) {

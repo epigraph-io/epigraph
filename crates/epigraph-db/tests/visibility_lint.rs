@@ -7285,6 +7285,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "find_claims_missing",
         &["sqlx::query_as(dynamic).fetch_all"],
     ),
+    // no table: `EdgeRepository::db_now` (`SELECT now()`, the database clock `retired_at`
+    // compares each expanded edge's `valid_to` with). The edges are read through the viewer.
+    (
+        "claim.rs",
+        "graph_expand_seeds_since_conn",
+        &["EdgeRepository::db_now"],
+    ),
     // privileged: refuses unless the session is the privileged maintenance session, then
     // re-points the superseded claim's edges to the head of the chain the spliced read admitted;
     // the two locks are advisory or `FOR KEY SHARE`, on that head, and read nothing back.

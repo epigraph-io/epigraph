@@ -459,3 +459,23 @@ async fn suggested(pool: &PgPool, viewer: &Viewer, target: Uuid) -> usize {
         .expect("scan_candidates")
         .len()
 }
+
+/// The graph expansion behind `recall_with_context` crosses only edges in
+/// force: neither the claim behind a retired edge nor one reached through it
+/// joins the page.
+#[sqlx::test(migrations = "../../migrations")]
+async fn graph_expansion_does_not_cross_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let agent = agent(&pool).await;
+    let behind = seed_public_claim(&pool, agent, "behind the retired edge").await;
+    edge(&pool, star.retired, behind, "supports", LIVE).await;
+    let viewer = public_viewer(&pool).await;
+    for depth in [1, 2] {
+        let hits =
+            ClaimRepository::graph_expand_seeds_since(&pool, &viewer, &[star.centre], depth, None)
+                .await
+                .expect("graph_expand_seeds_since");
+        let got: BTreeSet<Uuid> = hits.iter().map(|h| h.claim_id).collect();
+        assert_eq!(got, star.in_force(), "depth {depth}");
+    }
+}
