@@ -593,6 +593,8 @@ const PROTECTED: &[&str] = &[
     "experiment_entities",
     // Migration 485 (backlog f4d3d65f): 442's posture.
     "tasks",
+    // Migration 537 (backlog 75d6dd3c): 442's posture.
+    "source_artifacts",
     // Migration 449 (backlog 770e32e0): a vector carries its evidence row's
     // tenancy.
     "evidence_embeddings",

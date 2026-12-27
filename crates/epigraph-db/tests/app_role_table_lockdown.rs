@@ -90,7 +90,6 @@ const COMMUNITY: &str = "rows written by 106's community definer; removal delete
     caller's statement because the maintenance role holds no DELETE (106)";
 
 const ALLOWLIST: &[(&str, &str)] = &[
-    ("activities", OPERATIONAL),
     ("agent_spans", OPERATIONAL),
     ("claim_themes", DERIVED_CLUSTER),
     ("cluster_centroids", SCRIPT_UPSERT),
@@ -210,6 +209,7 @@ const NO_WRITE: &[&str] = &[
     // Migration 416: the SQL mirror of the Rust relation registry, written
     // only by migration; the application role holds SELECT only.
     "relation_registry",
+    // 118; maintenance-only since 537 (row security shows the application none).
     "source_artifacts",
     // Migration 485: its routes are deleted and nothing else writes it; the
     // application role holds SELECT only (and row security shows it nothing).

@@ -680,7 +680,7 @@ table | role_agents | owner=<migrator> | rls=true | force_rls=true
 table | role_assignments | owner=<migrator> | rls=true | force_rls=true
 table | security_events | owner=<migrator> | rls=true | force_rls=true
 table | share_settings | owner=<migrator> | rls=false | force_rls=false
-table | source_artifacts | owner=<migrator> | rls=false | force_rls=false
+table | source_artifacts | owner=<migrator> | rls=true | force_rls=true
 table | submit_idempotency_records | owner=<migrator> | rls=true | force_rls=true
 table | system_agents | owner=<migrator> | rls=false | force_rls=false
 table | tasks | owner=<migrator> | rls=true | force_rls=true
@@ -1048,6 +1048,7 @@ policy | security_events | security_events_system_agent_privileged | RESTRICTIVE
 policy | security_events | security_events_team_authority_privileged | RESTRICTIVE | INSERT | roles=public | using=- | with_check=((lower("left"(btrim((event_type)::text), 15)) <> 'team_authority.'::text) OR ((( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)) AND (created_at = now())))
 policy | security_events | security_events_visibility_act_privileged | RESTRICTIVE | INSERT | roles=public | using=- | with_check=((lower(btrim((event_type)::text)) <> ALL (ARRAY['claim.publicized'::text, 'claim.shared_with_team'::text, 'claim.narrowed'::text])) OR (( SELECT epigraph_bypass() AS epigraph_bypass) AND (created_at = now())) OR (( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) AND (created_at = now())))
 policy | security_events | security_events_widening_repair_read | RESTRICTIVE | SELECT | roles=public | using=(((lower(btrim((event_type)::text)) <> 'cascade.widening_continued'::text) AND ((lower(btrim((event_type)::text)) <> 'cascade.belief_rederived_ids'::text) OR ((details ->> 'cause'::text) IS DISTINCT FROM 'widening'::text))) OR ( SELECT epigraph_bypass() AS epigraph_bypass)) | with_check=-
+policy | source_artifacts | source_artifacts_bypass_only | PERMISSIVE | ALL | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass))
 policy | submit_idempotency_records | submit_idempotency_records_elevated_no_delete | RESTRICTIVE | DELETE | roles=epigraph_app | using=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated)) | with_check=-
 policy | submit_idempotency_records | submit_idempotency_records_elevated_no_insert | RESTRICTIVE | INSERT | roles=epigraph_app | using=- | with_check=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated))
 policy | submit_idempotency_records | submit_idempotency_records_elevated_no_update | RESTRICTIVE | UPDATE | roles=epigraph_app | using=(NOT ( SELECT epigraph_is_elevated() AS epigraph_is_elevated)) | with_check=-
@@ -1080,6 +1081,8 @@ policy | workflows | workflows_insert | PERMISSIVE | INSERT | roles=public | usi
 policy | workflows | workflows_read | PERMISSIVE | SELECT | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((visibility)::text = 'public'::text) OR (owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[]))) | with_check=-
 policy | workflows | workflows_update | PERMISSIVE | UPDATE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((visibility)::text = 'public'::text) OR (owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[]))) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR ((visibility)::text = 'public'::text) OR (owner_group_id = ANY (( SELECT epigraph_session_groups() AS epigraph_session_groups)::uuid[])))
 policy | workflows | workflows_update_owner | RESTRICTIVE | UPDATE | roles=public | using=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[]))) | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (owner_group_id = ANY (( SELECT epigraph_writable_groups() AS epigraph_writable_groups)::uuid[])))
+grant | column | activities.ended_at | epigraph_app | UPDATE
+grant | column | activities.properties | epigraph_app | UPDATE
 grant | column | admin_scope_enforcement.armed | epigraph_maintenance | UPDATE
 grant | column | admin_scope_enforcement.reason | epigraph_maintenance | UPDATE
 grant | column | agent_identity_links.revoke_reason | epigraph_maintenance | UPDATE
@@ -1802,7 +1805,7 @@ grant | sequence | privatization_audit_id_seq | epigraph_app | SELECT,USAGE
 grant | sequence | privatization_audit_id_seq | epigraph_maintenance | SELECT,USAGE
 grant | table | _sqlx_migrations | epigraph_app | SELECT
 grant | table | _sqlx_migrations | epigraph_maintenance | SELECT
-grant | table | activities | epigraph_app | DELETE,INSERT,SELECT,UPDATE
+grant | table | activities | epigraph_app | INSERT,SELECT
 grant | table | activities | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | admin_borrow_acts | epigraph_maintenance | INSERT,SELECT
 grant | table | admin_scope_enforcement | epigraph_app | SELECT
