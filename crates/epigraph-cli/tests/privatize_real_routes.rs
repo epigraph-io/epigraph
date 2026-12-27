@@ -480,3 +480,110 @@ async fn a_mistyped_key_seals_nothing(pool: PgPool) {
     assert_eq!(rig.epochs().await, [Some(0), Some(0)]);
     rig.assert_opens_with(0).await;
 }
+
+/// The ledger, every column, as JSON text by row id.
+async fn ledger(pool: &PgPool) -> Vec<(Uuid, String)> {
+    sqlx::query_as("SELECT id, to_jsonb(p)::text FROM provenance_log p ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .expect("read the ledger")
+}
+
+/// A claim's labels and properties change through the patch write, are sealed,
+/// re-sealed under a new epoch and unsealed by the real client: while sealed no
+/// earlier value is in the ledger, and afterwards every ledger row, and the
+/// claim's properties, are as they were.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_a_reseal_and_an_unseal_keep_the_ledger_rows(pool: PgPool) {
+    let rig = Rig::new(&pool, 2).await;
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, created_at, updated_at) \
+         VALUES ($1, $1::text, 'seal-ledger-client', 'human', ARRAY['claims:write'], \
+                 ARRAY['claims:write'], 'active', now(), now())",
+    )
+    .bind(client)
+    .execute(&pool)
+    .await
+    .expect("an oauth client");
+    let claim = rig.claims[0];
+    let own = serde_json::json!({"now": true});
+    sqlx::query("UPDATE claims SET properties = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(&own)
+        .execute(&pool)
+        .await
+        .expect("properties");
+    let evidence: Uuid = sqlx::query_scalar("SELECT id FROM evidence WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the evidence");
+    let patch = serde_json::json!([
+        {"field": "properties", "before": {"was": "an earlier value"}, "after": own},
+        {"field": "labels", "before": ["an earlier value"], "after": []},
+    ]);
+    for (kind, record, action, payload) in [
+        ("claim", claim, "create", None),
+        ("claim", claim, "patch", Some(&patch)),
+        ("evidence", evidence, "create", None),
+    ] {
+        epigraph_db::ProvenanceRepository::append(
+            &pool,
+            kind,
+            record,
+            action,
+            client,
+            client,
+            &[client],
+            "auto_policy",
+            &[7; 32],
+            &[],
+            Uuid::new_v4(),
+            &["claims:write".to_string()],
+            payload,
+        )
+        .await
+        .expect("a ledger row");
+    }
+    let before = ledger(&pool).await;
+    assert_eq!(before.len(), 3, "PREMISE");
+
+    let assert_sealed = |rows: &[(Uuid, String)]| {
+        for (id, row) in rows {
+            assert!(!row.contains("an earlier value"), "{row}");
+            assert!(!row.contains(&"07".repeat(32)), "{row}");
+            assert!(before.iter().any(|(b, _)| b == id));
+        }
+    };
+    rig.run_ok(
+        "seal",
+        &[("--base-key-hex", key(0)), ("--first-use", name(0))],
+    )
+    .await;
+    assert_sealed(&ledger(&pool).await);
+
+    rotate(&pool, rig.group, 1).await;
+    rig.run_ok(
+        "reseal",
+        &[
+            ("--old-base-key-hex", key(0)),
+            ("--new-base-key-hex", key(1)),
+            ("--first-use", name(1)),
+        ],
+    )
+    .await;
+    assert_eq!(rig.epochs().await, [Some(1), Some(1)]);
+    assert_sealed(&ledger(&pool).await);
+
+    rig.assert_opens_with(1).await;
+    assert_eq!(ledger(&pool).await, before);
+    let after: serde_json::Value =
+        sqlx::query_scalar("SELECT properties FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("properties");
+    assert_eq!(after, own);
+}

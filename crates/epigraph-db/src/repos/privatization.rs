@@ -210,6 +210,7 @@ use uuid::Uuid;
 
 use crate::errors::DbError;
 use crate::repos::claim::KeysetPosition;
+use crate::repos::seal_ledger;
 use crate::visibility::Viewer;
 
 /// Edge relationships that point at CONTAINERS rather than at restated content.
@@ -1286,7 +1287,7 @@ pub const PRIVATIZATION_LOCK_KEY: &str = "epigraph.privatization";
 /// commit's TCB shape ([`PrivatizationRepository::seal_commit_rows_conn`]) and the
 /// mutation ([`PrivatizationRepository::seal_claims_conn`]) all apply it, so the
 /// set served, the set the commit must cover and the set sealed are one set.
-const SEAL_EVIDENCE_OWNER_PREDICATE: &str = "e.owner_group_id = c.owner_group_id";
+pub(crate) const SEAL_EVIDENCE_OWNER_PREDICATE: &str = "e.owner_group_id = c.owner_group_id";
 
 /// The key under which a seal manifest carries an evidence row's
 /// `evidence.content_hash` (lowercase hex) inside that row's `properties`.
@@ -1475,7 +1476,8 @@ pub struct SealManifestItem {
     pub content: String,
     /// `claims.labels`.
     pub labels: Vec<String>,
-    /// `claims.properties`.
+    /// `claims.properties`, carrying the claim's provenance-ledger rows
+    /// ([`crate::repos::seal_ledger`]).
     pub properties: serde_json::Value,
     /// Every `claim_versions` row for this claim.
     pub versions: Vec<SealManifestVersion>,
@@ -1588,7 +1590,8 @@ pub struct UnsealCommitItem {
     pub content_hash: Vec<u8>,
     /// The restored `claims.labels`.
     pub labels: Vec<String>,
-    /// The restored `claims.properties`.
+    /// The restored `claims.properties`, whole as the seal manifest served
+    /// them: the ledger rows they carry are restored too.
     pub properties: serde_json::Value,
     /// The restored `claim_versions` rows.
     pub versions: Vec<UnsealCommitVersion>,
@@ -4747,7 +4750,8 @@ impl PrivatizationRepository {
         Self::seal_manifest_items_conn(conn, heads, "FOR NO KEY UPDATE").await
     }
 
-    /// Add the version and evidence rows to `heads`. `lock` is a row-locking
+    /// Add the version, evidence and provenance-ledger rows to `heads`, the last
+    /// inside the claim's `properties` ([`crate::repos::seal_ledger`]). `lock` is a row-locking
     /// clause, or empty; one body serves the manifest and the commit so the two
     /// cannot come to describe different sets of columns.
     async fn seal_manifest_items_conn(
@@ -4806,13 +4810,24 @@ impl PrivatizationRepository {
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
 
+        // After the evidence rows are locked (at the commit), so no ledger row
+        // about them, or about the claims, can be added from here on.
+        let mut ledger: std::collections::HashMap<Uuid, Vec<seal_ledger::LedgerRow>> =
+            std::collections::HashMap::new();
+        for (claim_id, row) in seal_ledger::ledger_rows_conn(conn, &claim_ids).await? {
+            ledger.entry(claim_id).or_default().push(row);
+        }
+
         Ok(heads
             .into_iter()
             .map(|(claim_id, content, labels, properties)| SealManifestItem {
                 claim_id,
                 content,
                 labels,
-                properties,
+                properties: seal_ledger::fold_ledger_rows(
+                    &properties,
+                    ledger.get(&claim_id).map_or(&[], Vec::as_slice),
+                ),
                 versions: versions
                     .iter()
                     .filter(|(cid, ..)| *cid == claim_id)
@@ -4987,6 +5002,9 @@ impl PrivatizationRepository {
     ///    selected by one read first, whatever evidence the commit names.
     ///    Then the rows of [`SEAL_DELETE_EVIDENCE_TABLES`] for the same
     ///    evidence, which the blanking UPDATE does not reach.
+    ///    Statement 6b then puts the provenance ledger's rows about the claim
+    ///    and that evidence in their sealed form
+    ///    ([`crate::repos::seal_ledger`], migration 519).
     /// 7. The derived-extraction DELETEs, over
     ///    [`SEAL_DELETE_TABLES`], keeping the writer-owned rows of
     ///    [`SEAL_KEEPS_WRITER_OWNED`] (an outsider's challenge, ruling R-5).
@@ -5539,6 +5557,10 @@ impl PrivatizationRepository {
             }
         }
 
+        // 6b. The provenance ledger's rows about these claims and this evidence,
+        //     whose values are in the ciphertext of statement 1.
+        seal_ledger::seal_ledger_rows_conn(conn, &sealed).await?;
+
         // 7. The derived extractions. Deleted, not encrypted. EXCEPT an
         //    outsider's challenge (ruling R-5): see [`SEAL_KEEPS_WRITER_OWNED`].
         for table in SEAL_DELETE_TABLES {
@@ -5809,6 +5831,13 @@ impl PrivatizationRepository {
     /// for the stashed original) comes back unsigned: restoring would undo the
     /// revocation.
     ///
+    /// # The provenance ledger IS restored
+    ///
+    /// Every ledger row the seal put in its sealed form gets back the payload
+    /// and digest the properties carried ([`crate::repos::seal_ledger`]). If
+    /// they do not cover all of them, the call is refused
+    /// (`DbError::Conflict`) after its first writes: the caller must roll back.
+    ///
     /// # What unseal does NOT restore
     ///
     /// The deleted extractions. They are stated in the seal preview, and
@@ -5856,8 +5885,15 @@ impl PrivatizationRepository {
             .iter()
             .map(|i| serde_json::Value::from(i.labels.clone()))
             .collect();
-        let properties: Vec<serde_json::Value> =
-            items.iter().map(|i| i.properties.clone()).collect();
+        // The seal folded the claims' ledger rows into the encrypted properties;
+        // split them back out.
+        let mut properties: Vec<serde_json::Value> = Vec::with_capacity(items.len());
+        let mut ledger: Vec<(Uuid, seal_ledger::LedgerRow)> = Vec::new();
+        for item in &items {
+            let (own, rows) = seal_ledger::split_ledger_rows(&item.properties);
+            properties.push(own);
+            ledger.extend(rows.into_iter().map(|row| (item.claim_id, row)));
+        }
 
         // Bounded to rows that carry a ciphertext row BOUND TO THIS GROUP, so an
         // unseal can neither rewrite a claim that was never sealed nor reach a
@@ -6053,6 +6089,11 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
         }
+
+        // The provenance ledger, while the ciphertext rows are still there:
+        // migration 519 admits the change only for a sealed record.
+        ledger.retain(|(claim_id, _)| restored.contains(claim_id));
+        seal_ledger::restore_ledger_rows_conn(conn, &restored, &ledger).await?;
 
         // The ciphertext rows go LAST. `claim_encryption` is the predicate the
         // claims UPDATE above bounds itself on, and it is also what
