@@ -471,6 +471,10 @@ def stderr_for_log(stderr: str, limit: int = STDERR_LOG_CHARS) -> str:
         kept.append(f"[{later} later lines not shown]")
     return "\n".join(kept)
 
+# How `ingest_git --pr-ingest` begins the line on each commit it credits to the
+# system agent because its author has no linked agent.
+INGEST_NOTICE_PREFIX = "notice:"
+
 def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,
               ingest_git_bin="ingest_git", dry_run=False, author_key_file=None,
               orchestrator_key_file=None) -> int:
@@ -478,8 +482,8 @@ def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,
     `ingest_git` with `env` (from `ingest_env`; None inherits the reconciler's).
     `github_env` (from `gh_env`) lets a one-parent merge read the PR commits
     API to tell a rebase merge from a squash; None skips the call and treats it
-    as a squash. Returns the subprocess return code; logs (not raises) on a
-    non-zero exit so the caller can isolate per-PR failures."""
+    as a squash. Logs the run's notices. Returns the subprocess return code;
+    logs (not raises) on a non-zero exit so the caller can isolate per-PR failures."""
     commits = None
     if github_env is not None:
         commits = lambda: fetch_pr_commits(slug, pr.number, github_env)  # noqa: E731
@@ -490,6 +494,9 @@ def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,
                              orchestrator_key_file=orchestrator_key_file)
     LOG.info("ingest PR #%s (%s): %s", pr.number, slug, " ".join(argv))
     res = subprocess.run(argv, capture_output=True, text=True, env=env)
+    for line in res.stderr.splitlines():
+        if line.startswith(INGEST_NOTICE_PREFIX):
+            LOG.info("ingest PR #%s: %s", pr.number, line)
     if res.returncode != 0:
         LOG.error("ingest PR #%s failed (%s): %s", pr.number, res.returncode,
                   stderr_for_log(res.stderr))
