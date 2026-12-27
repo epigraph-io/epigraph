@@ -274,7 +274,7 @@ impl AnalysisRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// Find all claims produced by an analysis (via `concludes` edges).
+    /// Find all claims produced by an analysis (via `concludes` edges in force).
     pub async fn get_claims_for_analysis<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &crate::visibility::Viewer,
@@ -293,6 +293,7 @@ impl AnalysisRepository {
                    AND e.relationship = 'concludes' \
                    AND e.source_type = 'analysis' \
                    AND e.target_type = 'claim' \
+                   AND (e.valid_to IS NULL OR e.valid_to > now()) \
                    /* {{VISIBILITY:c}} */ /* {{EDGE_VISIBILITY:e}} */ \
                  ORDER BY {compound}, \
                           CASE WHEN {compound} THEN NULL ELSE c.truth_value END DESC, \

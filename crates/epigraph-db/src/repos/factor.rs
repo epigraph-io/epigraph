@@ -628,8 +628,8 @@ impl FactorRepository {
     /// of `ids` that has one, as CDST BP's `AltSetMembership`:
     /// `(claim, the other claims it is mutually exclusive with)`.
     ///
-    /// Seeded from `ids` and walked over `alternative_of` edges `viewer` can
-    /// read, stepping only onto claims `viewer` can read. The view it
+    /// Seeded from `ids` and walked over the in-force `alternative_of` edges
+    /// `viewer` can read (as the factors loaded beside it are), stepping only onto claims `viewer` can read. The view it
     /// replaces computed the transitive closure of every `alternative_of`
     /// edge in the corpus on every CDST run, and through the raw pool it saw
     /// only public edges (it is `security_invoker`), so a member's own
@@ -655,6 +655,7 @@ impl FactorRepository {
                    JOIN edges e ON (e.source_id = cl.b OR e.target_id = cl.b) \
                   WHERE e.relationship = 'alternative_of' \
                     AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                    AND (e.valid_to IS NULL OR e.valid_to > now()) \
                     /* {EDGE_VISIBILITY:e} */ \
                     AND EXISTS (SELECT 1 FROM claims m \
                                  WHERE m.id = CASE WHEN e.source_id = cl.b THEN e.target_id \

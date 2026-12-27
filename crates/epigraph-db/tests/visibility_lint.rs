@@ -67,7 +67,7 @@
 //! **Where** the marker sits. A marker in the wrong clause — inside a `LEFT
 //! JOIN`'s ON versus its WHERE, say — is a semantic question this lint cannot
 //! answer, and pretending otherwise would be the same over-claim that got the
-//! previous citations into trouble. `repos/claim.rs::count_all_evidence_for_claim`
+//! previous citations into trouble. `repos/graph_view.rs::compound_neighbors`
 //! carries a comment explaining its placement for that reason. What this lint
 //! guarantees is the weaker but checkable property: **a viewer parameter is
 //! never silently ignored**.
@@ -7468,6 +7468,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "claim_embedding.rs",
         "find_claims_missing",
         &["sqlx::query_as(dynamic).fetch_all"],
+    ),
+    // no table: `EdgeRepository::db_now` (`SELECT now()`, the database clock `retired_at`
+    // compares each expanded edge's `valid_to` with). The edges are read through the viewer.
+    (
+        "claim.rs",
+        "graph_expand_seeds_since_conn",
+        &["EdgeRepository::db_now"],
     ),
     // privileged: refuses unless the session is the privileged maintenance session, then
     // re-points the superseded claim's edges to the head of the chain the spliced read admitted;

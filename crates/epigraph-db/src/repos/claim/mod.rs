@@ -2806,6 +2806,7 @@ impl ClaimRepository {
                     AND e.target_type = 'claim'
                     AND e.source_type IN ('paper', 'evidence', 'analysis')
                     AND e.relationship IN ('asserts', 'SUPPORTS', 'supports', 'concludes', 'provides_evidence')
+                    AND (e.valid_to IS NULL OR e.valid_to > now())
                     /* {EDGE_VISIBILITY:e} */
                     AND (e.visibility = 'public'
                          OR (e.owner_group_id = $5
@@ -4558,7 +4559,7 @@ impl ClaimRepository {
     ///
     /// `edge_count` is returned to the caller (`rag::rag_context` maps it to
     /// `RagContextResult::edge_count` as `Some(..)`), so it counts only edges
-    /// the viewer can read: the subquery carries `/* {EDGE_VISIBILITY:e} */`
+    /// in force that the viewer can read: the subquery carries `/* {EDGE_VISIBILITY:e} */`
     /// (`F-edges-unfiltered`, closed here by backlog batch B08). The
     /// `source_id = c.id OR target_id = c.id` test is parenthesized because the
     /// spliced fragment starts with `AND`, which would otherwise bind only to
@@ -4602,6 +4603,7 @@ impl ClaimRepository {
                         SELECT COUNT(*)
                         FROM edges e
                         WHERE (e.source_id = c.id OR e.target_id = c.id)
+                          AND (e.valid_to IS NULL OR e.valid_to > now())
                           /* {{EDGE_VISIBILITY:e}} */
                     ), 0) as edge_count,
                     {compound} AS is_compound
@@ -5941,7 +5943,7 @@ impl ClaimRepository {
     ///
     /// `evidence_type` is a stored `evidence.evidence_type`
     /// (`epigraph_core::STORED_EVIDENCE_TYPES`). With `min_strength`, that
-    /// evidence row must also hold an edge onto the claim, readable to
+    /// evidence row must also hold an edge in force onto the claim, readable to
     /// `viewer`, whose numeric `properties.strength` is at least that value;
     /// evidence with no recorded strength then does not match.
     ///
@@ -5983,6 +5985,7 @@ impl ClaimRepository {
                     SELECT 1 FROM edges ed
                     WHERE ed.source_id = ev.id AND ed.source_type = 'evidence'
                       AND ed.target_id = claims.id AND ed.target_type = 'claim'
+                      AND (ed.valid_to IS NULL OR ed.valid_to > now())
                       /* {{EDGE_VISIBILITY:ed}} */
                       AND CASE WHEN jsonb_typeof(ed.properties->'strength') = 'number'
                                THEN (ed.properties->>'strength')::numeric >= $3::float8::numeric
@@ -8311,42 +8314,13 @@ pub struct ClaimPairDistance {
 }
 
 impl ClaimRepository {
-    /// Count all evidence for a claim, including inherited evidence (via derived_from edges).
-    pub async fn count_all_evidence_for_claim<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        viewer: &crate::visibility::Viewer,
-        claim_id: Uuid,
-    ) -> Result<i64, DbError> {
-        // PARENTHESES: the WHERE is an OR, and AND binds tighter. The `edges`
-        // marker sits in the LEFT JOIN's ON clause so it cannot null-filter the
-        // outer side into an inner join.
-        let sql = viewer.splice(
-            "SELECT COUNT(DISTINCT e.id) \
-             FROM evidence e \
-             LEFT JOIN edges ed ON ed.target_id = e.id \
-                AND ed.target_type = 'evidence' \
-                AND ed.source_id = $1 \
-                AND ed.source_type = 'claim' \
-                AND ed.relationship = 'derived_from' \
-                /* {EDGE_VISIBILITY:ed} */ \
-             WHERE (e.claim_id = $1 OR ed.id IS NOT NULL) /* {VISIBILITY:e} */",
-            2,
-        );
-        let mut q = sqlx::query_as::<_, (i64,)>(&sql).bind(claim_id);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        let row: (i64,) = q.fetch_one(executor).await?;
-
-        Ok(row.0)
-    }
-
     /// Check whether a claim has grounded evidence — i.e., at least one
     /// non-claim provenance chain (published paper, experimental evidence,
     /// or analysis with data). Claims supported only by other claims
     /// (claim-to-claim propagation) are NOT considered grounded.
     ///
-    /// Grounded evidence means at least one of:
+    /// Grounded evidence means at least one of these edges, in force (a link
+    /// retired through `valid_to` no longer grounds):
     /// - `paper  --asserts-->          claim`
     /// - `evidence --SUPPORTS-->       claim` (either spelling, `SUPPORTS` or `supports`)
     /// - `analysis --concludes-->      claim`
@@ -8383,6 +8357,7 @@ impl ClaimRepository {
                   AND target_type = 'claim'
                   AND source_type IN ('paper', 'evidence', 'analysis')
                   AND relationship IN ('asserts', 'SUPPORTS', 'supports', 'concludes', 'provides_evidence')
+                  AND (valid_to IS NULL OR valid_to > now())
                   /* {EDGE_VISIBILITY:edges} */
                   AND NOT EXISTS (
                       SELECT 1 FROM evidence pe
@@ -9990,7 +9965,7 @@ impl ClaimRepository {
     const MAX_EXPANSION_VISITS: usize = 1_000;
 
     /// Bounded multi-hop BFS from a set of seed claims, following outgoing
-    /// edges whose relationship is in [`EXPANSION_RELATIONSHIPS`].
+    /// edges in force whose relationship is in [`EXPANSION_RELATIONSHIPS`].
     ///
     /// Mirrors what the `traverse` MCP tool does internally (BFS over
     /// `EdgeRepository::get_by_source`, filtering relationship in Rust) rather
@@ -10104,6 +10079,9 @@ impl ClaimRepository {
         let mut frontier: Vec<Uuid> = seed_ids.to_vec();
         let mut depth = 0;
         let mut stop = false;
+        // `get_by_source` returns retired edges too; the walk crosses only the
+        // ones in force on the database clock.
+        let now = crate::repos::edge::EdgeRepository::db_now(&mut *conn).await?;
 
         while depth < max_depth && !frontier.is_empty() && !stop {
             depth += 1;
@@ -10115,7 +10093,9 @@ impl ClaimRepository {
                 )
                 .await?;
                 for e in outgoing {
-                    if !EXPANSION_RELATIONSHIPS.contains(&e.relationship.as_str()) {
+                    if e.retired_at(now)
+                        || !EXPANSION_RELATIONSHIPS.contains(&e.relationship.as_str())
+                    {
                         continue;
                     }
                     if visited.insert(e.target_id) {

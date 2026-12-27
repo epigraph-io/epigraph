@@ -468,7 +468,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // first); the reads are the gated claim's own columns, its agent's
     // properties (agents), neighbour truth values for ids that came from
     // viewer-filtered edges, and best-effort derived rows (the silence
-    // alarm) that reach no response field. narrows: the source count
+    // alarm) that reach no response field. no table: `EdgeRepository::db_now`
+    // (`SELECT now()`, the clock a retired neighbour edge is judged by).
+    // narrows: the source count
     // keeps only the cache-admissible rows of `get_for_claim_frame`, read
     // through the viewer just before it. write (backlog 8fcc36a0): the
     // submission's events INSERT into `events` (no tenancy columns, no row
@@ -480,6 +482,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "submit_evidence",
         &[
             "ConflictDensityRepository::for_frames",
+            "EdgeRepository::db_now",
             "EventRepository::publish_or_log_conn",
             "MassFunctionRepository::store_with_perspective",
             "ScopedBeliefRepository::upsert",

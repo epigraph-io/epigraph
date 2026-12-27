@@ -41,8 +41,7 @@
 //!   line and listed in `epigraph_cli::operator::hide`'s B-H3 section. Stage-3
 //!   review audited the other unlisted read sites; all splice the viewer
 //!   predicate (`lineage.rs`, `agent_profile.rs::get_agent_evidence_distribution`,
-//!   `corpus_stats.rs`, `claim.rs::{count_all_evidence_for_claim,
-//!   claim_ids_by_evidence_type}`).
+//!   `corpus_stats.rs`, `claim.rs::claim_ids_by_evidence_type`).
 //! * Maintenance and operator binaries on a privileged pool, which see every
 //!   row by design: `epigraph-cli`'s `analyze_graph`, `backfill_factors`,
 //!   `ingest_literature::build_packets`, `reembed`, and

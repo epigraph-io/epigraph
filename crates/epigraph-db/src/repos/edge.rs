@@ -4209,7 +4209,10 @@ impl EdgeRepository {
             .collect())
     }
 
-    /// List all edges, optionally filtered by source_type and target_type
+    /// The newest `limit` edges in force ([`EDGE_IN_FORCE`]) that `viewer` can
+    /// read. The graph views built on it (`GET /api/v1/graph/edges` and
+    /// `/graph/full`) report no `valid_to`, so a retired edge must not reach
+    /// them.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -4235,6 +4238,7 @@ impl EdgeRepository {
                    OR (owner_group_id = ANY($3::uuid[])
                        AND (co_owner_group_id IS NULL
                             OR co_owner_group_id = ANY($3::uuid[]))))
+              AND (valid_to IS NULL OR valid_to > now())
             ORDER BY created_at DESC
             LIMIT $1
             "#,
@@ -4670,7 +4674,7 @@ impl EdgeRepository {
 
     /// Get claims attributed to an agent via ATTRIBUTED_TO edges.
     ///
-    /// Traverses `ATTRIBUTED_TO` edges (claim → agent) to find all claims
+    /// Traverses in-force `ATTRIBUTED_TO` edges (claim → agent) to find all claims
     /// attributed to the given agent. Supports pagination and minimum truth
     /// value filtering.
     ///
@@ -4713,6 +4717,7 @@ impl EdgeRepository {
               AND e.target_type = 'agent'
               AND e.source_type = 'claim'
               AND e.relationship IN ('attributed_to', 'ATTRIBUTED_TO')
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND {gate}
               /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:c}} */
             ORDER BY c.created_at DESC
@@ -4757,6 +4762,7 @@ impl EdgeRepository {
               AND e.target_type = 'agent'
               AND e.source_type = 'claim'
               AND e.relationship IN ('attributed_to', 'ATTRIBUTED_TO')
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND {gate}
               /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:c}} */
             "#,
