@@ -183,8 +183,8 @@ fn workflow_refusal_text(outcome: &str) -> &'static str {
              you can read); an operator moves it"
         }
         "refused_records_unknown" => {
-            "SHR13 built on: maintenance only: your share did not list the run records and \
-             outcome reports the workflow had, so the ones filed since cannot be told apart; an \
+            "SHR13 built on: maintenance only: your share did not list the run records, outcome \
+             reports and links the workflow had, so the ones made since cannot be told apart; an \
              operator moves it"
         }
         "refused_needs_own_sign_in" => {

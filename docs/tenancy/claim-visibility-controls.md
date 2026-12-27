@@ -661,10 +661,12 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
   refused once the workflow was built on: a generation, a step or another link added since. A link
   names its signer, which for a tool's link is the server and not the person who drew it. So a link
   that is unsigned, or signed by an agent that does not read the home group, counts whoever drew it:
-  the sharer's own later `add_step` too. It is also refused (`refused_records_since`) once the workflow has a run record or
+  the sharer's own later `add_step` too. "Since" is decided by a list of the rows' links in the
+  share's audit row. That row is the sharer's to read, so it holds only links the sharer reads, and
+  a link it leaves out for that reason counts by its time. It is also refused (`refused_records_since`) once the workflow has a run record or
   an outcome report that the share's audit row does not list, whoever filed it, the sharer
   included: `records_since` counts them and `records_since_ids` names the ones the caller reads. A
-  share whose audit row has no such list is refused as `refused_records_unknown`.
+  share whose audit row has no such lists is refused as `refused_records_unknown`.
 * **Without the person's own sign-in** (a stdio session, an agent client's token) `narrow_claims`
   moves no row. The rows whose plan claims it took to another group are listed in `workflows` as
   `refused_needs_own_sign_in`.

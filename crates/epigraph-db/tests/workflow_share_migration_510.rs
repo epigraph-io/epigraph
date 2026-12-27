@@ -86,6 +86,7 @@ async fn it_refuses_where_something_it_uses_is_missing(pool: PgPool) {
         ("workflow_outcome_reports", "created_at"),
         ("behavioral_executions", "reporter_owned"),
         ("share_settings", "undo_window"),
+        ("edges", "co_owner_group_id"),
     ] {
         let gone = format!("ALTER TABLE public.{table} RENAME COLUMN {column} TO gone_510");
         let (code, message) = apply_after(&pool, &gone)

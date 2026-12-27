@@ -1452,6 +1452,116 @@ async fn a_share_locks_the_workflows_it_concerns_in_one_id_order(pool: PgPool) {
     assert_eq!(outcome_of(&done, low), "refused_plan_behind", "{done}");
 }
 
+/// The rows' links are compared with the list the share made, whenever the
+/// transaction that wrote one began. A link the sharer cannot read is not in
+/// the list, which the sharer can read, and counts by its time.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_the_share_did_not_list_refuses_the_undo(pool: PgPool) {
+    let c = cast(&pool, "wfg").await;
+    let (_, elsewhere) = fixture::seed_agent_with_group(&pool, "wfg-elsewhere").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfg-links", 0).await;
+    let note = |group: Uuid| {
+        sqlx::query_scalar::<_, Uuid>(
+            "WITH n AS (SELECT gen_random_uuid() AS id) \
+             INSERT INTO claims (id, content, content_hash, truth_value, agent_id, visibility, \
+                                 owner_group_id) \
+             SELECT id, 'a note ' || id, sha256(id::text::bytea), 0.7, $1, 'group', $2 FROM n \
+             RETURNING id",
+        )
+        .bind(c.bob)
+        .bind(group)
+        .fetch_one(&pool)
+    };
+    let link = "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+                VALUES ($1, 'claim', $2, 'workflow', 'relates_to') RETURNING id";
+    // Two links from before: one alice reads, one she does not.
+    let (ours, theirs) = (
+        note(c.home).await.expect("note"),
+        note(elsewhere).await.expect("note"),
+    );
+    let mut early = Vec::new();
+    for from in [ours, theirs] {
+        let id: Uuid = sqlx::query_scalar(link)
+            .bind(from)
+            .bind(wf)
+            .fetch_one(&pool)
+            .await
+            .expect("an earlier link");
+        early.push(id);
+    }
+
+    let late_note = note(c.team).await.expect("note");
+    let mut late = pool.begin().await.expect("tx");
+    sqlx::query("SELECT now()")
+        .execute(&mut *late)
+        .await
+        .expect("begun");
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("share");
+    let logged = audits(&pool, "workflow.shared_with_team").await;
+    let listed = uuids(&logged[0].1["link_ids"]);
+    assert!(listed.contains(&early[0]), "{logged:?}");
+    assert!(!listed.contains(&early[1]), "not hers to read: {logged:?}");
+    let executed: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM edges WHERE source_id = $1")
+        .bind(wf)
+        .fetch_all(&pool)
+        .await
+        .expect("edges");
+    assert!(
+        !executed.is_empty() && executed.iter().all(|e| listed.contains(e)),
+        "{logged:?}"
+    );
+
+    let since: Uuid = sqlx::query_scalar(link)
+        .bind(late_note)
+        .bind(wf)
+        .fetch_one(&mut *late)
+        .await
+        .expect("a link");
+    late.commit().await.expect("commit");
+    let undo = || {
+        take_back(
+            &pool,
+            &c.s,
+            c.alice,
+            strings(&done["undo"]["claim_ids"]),
+            strings(&done["undo"]["workflow_ids"]),
+        )
+    };
+    let before = image(&pool).await;
+    let err = undo().await.expect_err("a link was added");
+    assert!(err.message.contains("built on"), "{err:?}");
+    assert_eq!(image(&pool).await, before, "nothing was changed");
+    let delete = "DELETE FROM edges WHERE id = $1";
+    sqlx::query(delete)
+        .bind(since)
+        .execute(&pool)
+        .await
+        .expect("delete");
+
+    // A share without the list cannot tell.
+    let share_event: Uuid = sqlx::query_scalar(
+        "SELECT id FROM security_events WHERE event_type = 'workflow.shared_with_team'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("event");
+    let swap = "UPDATE security_events SET details = \
+                  CASE WHEN details ? 'link_ids' \
+                       THEN (details - 'link_ids') || jsonb_build_object('kept', details -> 'link_ids') \
+                       ELSE (details - 'kept') || jsonb_build_object('link_ids', details -> 'kept') \
+                  END WHERE id = $1 AND $2 IS NOT NULL";
+    past_the_triggers(&pool, swap, share_event, wf).await;
+    let err = undo().await.expect_err("an unlisted share");
+    assert!(err.message.contains("did not list"), "{err:?}");
+    past_the_triggers(&pool, swap, share_event, wf).await;
+
+    // CONTROL: the two earlier links, listed or not, keep nothing.
+    let back = undo().await.expect("undo");
+    assert_eq!(outcome_of(&back, wf), "returned", "{back}");
+}
+
 /// A teammate's step that waited while the workflow was taken back is told
 /// that there is no such workflow, as for any the caller does not read.
 #[sqlx::test(migrations = "../../migrations")]

@@ -38,7 +38,11 @@
 --      once the workflow has an execution record or outcome report its share
 --      did not list, and while a plan claim is still private to another group.
 --      The share's audit row lists the records that moved with the rows. The
---      ones their reporter owns do not move, so they are not listed.
+--      ones their reporter owns do not move, so they are not listed. It lists
+--      the rows' edges too, those the sharer reads (the sharer can read the
+--      audit row): an edge counts as added since when it is not in that list
+--      and the sharer reads it, or when it is not in it and was made after the
+--      share.
 --   4. The audit events of both are the definers' to write, as 396 did for the
 --      claim acts: (3) decides on them.
 --
@@ -95,7 +99,8 @@ BEGIN
                 ('claims', ARRAY['id', 'properties', 'step_lineage_id', 'candidate_state',
                                  'visibility', 'owner_group_id']),
                 ('edges', ARRAY['id', 'source_id', 'source_type', 'target_id', 'target_type',
-                                'relationship', 'valid_to', 'created_at', 'signer_id']),
+                                'relationship', 'valid_to', 'created_at', 'signer_id',
+                                'visibility', 'owner_group_id', 'co_owner_group_id']),
                 ('edge_encryption', ARRAY['edge_id']),
                 ('groups', ARRAY['id', 'did_key', 'kind']),
                 ('security_events', ARRAY['id', 'event_type', 'agent_id', 'success',
@@ -194,6 +199,7 @@ DECLARE
     v_go uuid[];
     v_runs uuid[] := ARRAY[]::uuid[];
     v_reports uuid[] := ARRAY[]::uuid[];
+    v_links uuid[] := ARRAY[]::uuid[];
     v_unread boolean := false;
 BEGIN
     IF v_principal IS NULL THEN
@@ -354,6 +360,14 @@ BEGIN
         SELECT COALESCE(array_agg(r.id ORDER BY r.id), ARRAY[]::uuid[]) INTO v_reports
           FROM public.workflow_outcome_reports r
          WHERE r.workflow_id = ANY(v_go) AND NOT r.reporter_owned;
+        -- And which links the rows had, of those the sharer reads.
+        SELECT COALESCE(array_agg(e.id ORDER BY e.id), ARRAY[]::uuid[]) INTO v_links
+          FROM public.edges e
+         WHERE ((e.source_type = 'workflow' AND e.source_id = ANY(v_go))
+                OR (e.target_type = 'workflow' AND e.target_id = ANY(v_go)))
+           AND (e.visibility::text = 'public'
+                OR (e.owner_group_id = ANY(v_readable)
+                    AND (e.co_owner_group_id IS NULL OR e.co_owner_group_id = ANY(v_readable))));
         INSERT INTO public.security_events (event_type, agent_id, success, details)
         VALUES ('workflow.shared_with_team', v_principal, true,
                 jsonb_build_object('workflow_ids', to_jsonb(v_go),
@@ -362,6 +376,7 @@ BEGIN
                                    'records_moved', cardinality(v_runs) + cardinality(v_reports),
                                    'run_record_ids', to_jsonb(v_runs),
                                    'outcome_report_ids', to_jsonb(v_reports),
+                                   'link_ids', to_jsonb(v_links),
                                    'migration', 510, 'session_user', session_user::text));
         PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     END IF;
@@ -505,6 +520,7 @@ BEGIN
                l.created_at AS at,
                CASE WHEN jsonb_typeof(l.details -> 'run_record_ids') = 'array'
                      AND jsonb_typeof(l.details -> 'outcome_report_ids') = 'array'
+                     AND jsonb_typeof(l.details -> 'link_ids') = 'array'
                     THEN l.details END AS listed
           FROM public.workflows w
           LEFT JOIN LATERAL (
@@ -581,7 +597,15 @@ BEGIN
                         SELECT 1 FROM public.edges e
                          WHERE ((e.source_type = 'workflow' AND e.source_id = a.id)
                                 OR (e.target_type = 'workflow' AND e.target_id = a.id))
-                           AND e.created_at >= a.at
+                           -- `created_at` is when the link's transaction
+                           -- began, which may be before the share.
+                           AND NOT (a.listed -> 'link_ids')
+                                   @> pg_catalog.to_jsonb(e.id::text)
+                           AND (e.created_at >= a.at
+                                OR e.visibility::text = 'public'
+                                OR (e.owner_group_id = ANY(v_readable)
+                                    AND (e.co_owner_group_id IS NULL
+                                         OR e.co_owner_group_id = ANY(v_readable))))
                            AND (e.signer_id IS NULL
                                 OR NOT public.epigraph_reads_group(e.signer_id, v_home)))
                    THEN 'refused_built_on'
