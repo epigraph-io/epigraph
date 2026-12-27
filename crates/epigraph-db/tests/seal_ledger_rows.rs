@@ -406,7 +406,9 @@ async fn an_unseal_that_does_not_restore_every_ledger_row_is_refused(pool: PgPoo
     let w = world(&pool).await;
     let a = subject(&pool, &w, "a").await;
     let b = subject(&pool, &w, "b").await;
-    let items = manifest(&pool, &[a.claim, b.claim]).await;
+    // The manifest is ordered by claim id: put `a` first.
+    let mut items = manifest(&pool, &[a.claim, b.claim]).await;
+    items.sort_by_key(|item| item.claim_id != a.claim);
     let sealed: Vec<SealCommitItem> = items.iter().map(sealed_form).collect();
     try_seal(&pool, &w, &sealed).await.expect("seal");
     let state = ledger(&pool).await;
@@ -455,8 +457,9 @@ async fn an_unseal_that_does_not_restore_every_ledger_row_is_refused(pool: PgPoo
         .await
         .expect("unseal");
     let after = ledger(&pool).await;
+    assert_eq!(state.len(), after.len());
     for ((id, was), (_, is)) in state.iter().zip(&after) {
-        assert_eq!(was == is, b.rows.contains(id), "{id}");
+        assert_eq!(was == is, b.rows.contains(id), "was {was}\nis {is}");
     }
 }
 

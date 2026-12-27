@@ -4730,6 +4730,88 @@ async fn an_evidence_row_in_flight_at_the_commit_makes_it_stale(pool: PgPool) {
     assert_eq!(plain, 0);
 }
 
+/// A provenance row another session is adding when the commit arrives, about
+/// the claim or about its evidence, is waited for and then seen: the seal takes
+/// no ledger row the client did not encrypt.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_ledger_row_in_flight_at_the_commit_makes_it_stale(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "a subject that gains a ledger row").await;
+    let evidence: Uuid = sqlx::query_scalar("SELECT id FROM evidence WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the subject's evidence");
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    let client = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, created_at, updated_at) \
+         VALUES ($1, $1::text, 'ledger-writer', 'human', ARRAY['claims:write'], \
+                 ARRAY['claims:write'], 'active', now(), now())",
+    )
+    .bind(client)
+    .execute(&pool)
+    .await
+    .expect("an oauth client");
+
+    for (kind, record) in [("claim", claim), ("evidence", evidence)] {
+        let manifest = fetch_seal_manifest(&pool, &world, plan)
+            .await
+            .expect("seal manifest");
+        let body = seal_body(&manifest).await;
+
+        let mut writer = pool.begin().await.expect("begin the ledger writer");
+        let row: Uuid = sqlx::query_scalar(
+            "INSERT INTO provenance_log \
+                 (record_type, record_id, action, submitted_by, principal_id, \
+                  authorization_chain, authorization_type, content_hash, provenance_sig, \
+                  token_jti, scopes_used, patch_payload) \
+             VALUES ($1, $2, 'patch', $3, $3, ARRAY[$3], 'auto_policy', '\\x07'::bytea, \
+                     '\\x'::bytea, gen_random_uuid(), ARRAY['claims:write'], '[7]') RETURNING id",
+        )
+        .bind(kind)
+        .bind(record)
+        .bind(client)
+        .fetch_one(&mut *writer)
+        .await
+        .expect("a ledger row, uncommitted");
+        let commit = until_it_waits(&pool, post_seal_commit(&pool, &world, plan, body)).await;
+        writer.commit().await.expect("the ledger row commits first");
+
+        let err = in_time("the commit, once the other writer was done", commit)
+            .await
+            .expect_err("the set grew");
+        assert!(
+            matches!(&err, ApiError::Conflict { reason } if reason.contains("digest")),
+            "{kind}: expected a stale-digest 409, got {err:?}"
+        );
+        assert_eq!(sealed_rows(&pool, &[claim]).await, 0, "{kind}");
+        let kept: bool = sqlx::query_scalar(
+            "SELECT patch_payload = '[7]' AND content_hash = '\\x07' FROM provenance_log \
+              WHERE id = $1",
+        )
+        .bind(row)
+        .fetch_one(&pool)
+        .await
+        .expect("the late row");
+        assert!(kept, "{kind}: a refused commit changes no ledger row");
+    }
+
+    // CONTROL: a fresh manifest carries both rows, and the seal takes them.
+    seal_through_routes(&pool, &world, plan, 1).await;
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provenance_log \
+          WHERE record_id = ANY($1) AND patch_payload = '[7]'",
+    )
+    .bind(vec![claim, evidence])
+    .fetch_one(&pool)
+    .await
+    .expect("count the ledger rows");
+    assert_eq!(open, 0);
+}
+
 /// A commit delivered twice seals once and says so.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seal_commit_delivered_twice_is_a_no_op_the_second_time(pool: PgPool) {
