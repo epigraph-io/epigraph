@@ -2901,6 +2901,7 @@ a future change to any of these tables can be checked against it.
 | `evidence.embedding_3072` | → `NULL` | **not restored** — see the gap below |
 | `evidence_embeddings` (per-space vectors, migration 449) | rows **DELETED** | **no** |
 | `evidence.properties` | → `'{}'`; ciphertext to `evidence_encryption.encrypted_properties` | yes |
+| `provenance_log.patch_payload`, `.content_hash` of the rows about the claim and its sealed evidence that the claim's owner group holds | → a placeholder derived from the row's id; ciphertext inside `claim_encryption.encrypted_properties` | yes, and only with the server's signature over the values the seal took (`repos::seal_ledger`); who acted, when and the kind of act never change. Each change into or out of the placeholder is a `security_events` row, `provenance_log.sealed_form` (migration 519) |
 | `triples`, `entity_mentions`, `experiment_entity_mentions`, `reasoning_traces`, `challenges`, `experiment_triples` | rows **DELETED** | **no** — re-extraction is a separate, explicit operation |
 | `harvester_fragments.content_text`, `.context_window` (before migration 354 only) | blanked, including a fragment cited by claims outside the plan | **no, and not recoverable** — the fragment text *is* the source. Since 354 the table is dropped and the seal has no such step. |
 
@@ -2935,6 +2936,14 @@ plaintext is one `pg_dump` away.
   encrypted successor, and those paths store plaintext. Unseal the claim first.
   `evolve_step` with `revises` and `consolidate_claims` with `mode=abstract`
   retire nothing and are admitted: the sealed claim stays current.
+- **A sealed claim is not edited in place.** A write of its labels or
+  properties is refused with `claim_sealed` (HTTP 409, `details.code`; MCP
+  `INVALID_REQUEST`, `data.code`) and writes nothing, on every route and tool,
+  the audited `claims:admin` path included. The claim row decides it under its
+  own lock, so an edit that waited for a seal is refused by it. Unseal the claim
+  first. A document ingest that resolves to a sealed claim adds no label to it
+  and goes on. Its truth value, its trace link and its belief are not sealed and
+  stay writable.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.
@@ -2959,6 +2968,16 @@ group; no more than one page is ever in that state.
   page carries `active_epoch` and `seal_refusal`, and the client stops on a
   refusal before it opens the page. It also decrypts the whole page before it
   posts anything, so a wrong or missing old key opens nothing.
+- **Size counts.** A claim's seal is one request, so it has to fit in
+  `EPIGRAPH_MAX_REQUEST_BYTES` (10 MiB by default), encrypted, padded and in
+  base64. Both manifests name that limit (`max_request_bytes`). The client splits a
+  page into as many requests as it needs and makes a claim's new ciphertext before
+  it opens the claim; the server measures the claim again with the rows recorded
+  about it since, keeps a sixteenth of the limit in hand, and refuses the unseal
+  with `409`, `SLP04`. A claim that does not fit stays sealed under its older epoch
+  and the run ends with an error that names it, after it has moved the others:
+  raise the limit and run it again. A first `seal` passes such a claim over the
+  same way and leaves it in plaintext, named.
 - **A ciphertext is labelled with the epoch of the key that made it.** Every key is
   given with its epoch, and the client stops when the group's active epoch is another
   one: a rotation in the middle of a run ends it. The server refuses a seal-commit

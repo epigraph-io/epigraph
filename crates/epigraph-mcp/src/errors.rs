@@ -116,9 +116,13 @@ impl McpErrorKind {
 }
 
 /// The refusal code `message` opens with (`OPL02` of `"OPL02: ..."`), in the
-/// grammar [`coded`] admits, or `None`.
+/// grammar [`coded`] admits, or the `claim_sealed` of a refused in-place edit
+/// of a sealed claim, or `None`.
 #[must_use]
 pub fn refusal_code(message: &str) -> Option<&str> {
+    if let Some(code) = epigraph_db::claim_sealed_code(message) {
+        return Some(code);
+    }
     if !coded(message) {
         return None;
     }
@@ -865,6 +869,13 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
             epigraph_db::DbError::Refused { kind, message } => refused(kind, message),
             other => internal_error(other),
         },
+        // A sealed claim is not edited in place (`claim_sealed`): the caller's
+        // error, answered as a sealed claim's refused supersession is.
+        epigraph_db::DbError::Refused { kind, message }
+            if epigraph_db::claim_sealed_code(&message).is_some() =>
+        {
+            refused(kind, message)
+        }
         other => internal_error(other),
     }
 }
@@ -2326,6 +2337,10 @@ mod tests {
     fn refusal_code_reads_only_a_leading_code() {
         assert_eq!(refusal_code("OPL02: the write is outside"), Some("OPL02"));
         assert_eq!(refusal_code("FA07: x"), Some("FA07"));
+        assert_eq!(
+            refusal_code("claim_sealed: claim x is sealed"),
+            Some("claim_sealed")
+        );
         assert_eq!(refusal_code("claim abc: not found"), None);
         assert_eq!(refusal_code("supersede: SR09: nested"), None);
         assert_eq!(refusal_code("Forbidden: tool"), None);

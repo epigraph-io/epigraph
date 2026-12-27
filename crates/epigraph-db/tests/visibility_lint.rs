@@ -2110,6 +2110,11 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "require_ledger_proof_conn",
+        "`seal_ledger::ledger_proof_refusal_conn`, below, as an error. Private to the repo.",
+    ),
+    (
+        "privatization.rs",
         "seal_manifest_items_conn",
         "READ of `claim_versions` and `evidence` for claim rows its two callers already read: \
          `seal_manifest_page_conn`, which carries the bypass witness, and \
@@ -2226,6 +2231,43 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          the server does not hold. There is no plaintext for a predicate to protect. Their tenancy \
          backstop is migration 077's `enc` policy loop, which selects on the CONNECTION; the \
          authority for knowing WHICH claims are sealed is §6.6's, checked in the route.",
+    ),
+    (
+        "seal_ledger.rs",
+        "ledger_rows_conn",
+        "READ of the `provenance_log` rows a seal covers: those about the claims named and about \
+         their evidence that the claim's owner group holds. Reached only through \
+         `seal_manifest_items_conn`, whose entry gives the authority: the admin of a seal plan \
+         encrypts every such row, so a viewer's predicate must not narrow the set.",
+    ),
+    (
+        "seal_ledger.rs",
+        "ledger_proof_refusal_conn",
+        "READ of whether any `provenance_log` row is about the claims of a seal, one bit that \
+         decides if the server must sign, plus the public keys of the server's own signer. Its \
+         callers are the seal, its manifest and a re-seal, each authorised for those claims.",
+    ),
+    (
+        "seal_ledger.rs",
+        "verify_carried_conn",
+        "READ of the signer and seal time of the claims an unseal is about to restore, and of \
+         whether they have a sealed ledger row. Called only by `unseal_claims_conn` in its \
+         maintenance transaction, bounded to claims sealed for its group; it returns only a \
+         refusal.",
+    ),
+    (
+        "seal_ledger.rs",
+        "seal_ledger_rows_conn",
+        "WRITE: puts the rows `ledger_rows_conn` serves in their sealed form. Called only by \
+         `seal_claims_conn`, bounded to the claims it sealed, in its maintenance transaction; \
+         migration 519's trigger admits the change only for a sealed record.",
+    ),
+    (
+        "seal_ledger.rs",
+        "restore_ledger_rows_conn",
+        "WRITE: puts back the rows an unseal carries, bounded to the claims it restored, and \
+         refuses when a sealed row of those claims is left. Called only by `unseal_claims_conn` in \
+         its maintenance transaction. It returns nothing a viewer could be shown.",
     ),
     (
         "privatization.rs",
@@ -3572,6 +3614,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          is about to supersede it (supersede_act_conn, evolve_step_conn, a merging \
          consolidate_act_conn): is the claim current and sealed. Read under the caller's row security, so it says nothing of a claim or a \
          seal the caller cannot read.",
+    ),
+    (
+        "claim.rs",
+        "refuse_sealed_edit_conn",
+        "WRITE path: two booleans of ONE claim, on the transaction of the edit of its labels or \
+         properties, under its row lock or after an UPDATE that matched nothing: is the claim \
+         sealed. Read under the caller's row security, so it says nothing of a claim or a seal \
+         the caller cannot read; it projects no row content.",
+    ),
+    (
+        "claim.rs",
+        "either_sealed_conn",
+        "WRITE path: one boolean about the TWO claims a duplicate mark or a retraction links, on \
+         the act's own transaction after it locked the claim it retires: is either sealed. It \
+         decides whether the act's record keeps the caller's reason. Read under the caller's row \
+         security; it projects no row content.",
     ),
     (
         "claim.rs",
@@ -7491,6 +7549,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "unmark_duplicate_with_reversal_conn",
         &["require_privileged_session", "reverse_marked_duplicate"],
     ),
+    // write: classifies an `{WRITABLE}` update that matched no row (the claim is
+    // sealed, or not); it answers a refusal, never the row.
+    ("claim.rs", "merge_properties", &["refuse_sealed_edit_conn"]),
     // exempt: corpus-wide maintenance, in EXPECTED_EXEMPTIONS.
     (
         "claim_theme.rs",
@@ -7670,8 +7731,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // cannot read) and the read-back of the claim just written, each only
     // compared to decide the import; and the two writes, whose WITH CHECK
     // judges the stamp. The declaration itself (`declare_conn`) is spliced,
-    // after a row lock on the import's own claims (`lock_claims`).
-    ("external_identity.rs", "declare_conn", &["lock_claims"]),
+    // after a row lock on the import's own claims (`lock_claims`); an update that
+    // matched no row is classified, sealed or not, and answers a refusal only.
+    (
+        "external_identity.rs",
+        "declare_conn",
+        &["lock_claims", "refuse_sealed_edit_conn"],
+    ),
     (
         "external_identity.rs",
         "import_claim_conn",
@@ -7684,6 +7750,20 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_scalar(dynamic).fetch_one",
         ],
+    ),
+    // write: classifies an `{WRITABLE}` update that matched no row (the claim is
+    // sealed, or not); it answers a refusal, never the row.
+    (
+        "hypothesis.rs",
+        "mark_promoted_conn",
+        &["refuse_sealed_edit_conn"],
+    ),
+    // write: classifies an `{WRITABLE}` update that matched no row (the claim is
+    // sealed, or not); it answers a refusal, never the row.
+    (
+        "hypothesis.rs",
+        "set_voi_score_conn",
+        &["refuse_sealed_edit_conn"],
     ),
     // write (backlog 16f30831, K9 import), as above, after a spliced read of
     // both ends: the lock, the identity's records in the declared owner group,

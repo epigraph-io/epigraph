@@ -108,13 +108,17 @@ pub struct Retraction {
     pub retracted_by: Uuid,
     /// The `retracted_by` edge.
     pub edge_id: Uuid,
+    /// A reason was given and not kept, because one of the two claims is
+    /// sealed ([`super::claim::REASON_WITHHELD_NOTICE`]).
+    pub reason_withheld: bool,
 }
 
 impl ClaimRepository {
     /// Retire `retracted` as RETRACTED by the current claim `retracted_by`,
     /// on the caller's stamped connection (see the module docs). `tool` names
     /// the surface (`retract_claim`, `http:retract_claim`); `reason` is the
-    /// caller's text, recorded on the edge.
+    /// caller's text, recorded on the edge. With either claim sealed the edge
+    /// records that a reason was given and withheld, not its text.
     ///
     /// Write authority is the stamped session's row security (the caller's
     /// stamp, or the server agent's on the MCP `claims:admin` borrow), as for
@@ -255,6 +259,11 @@ impl ClaimRepository {
             });
         }
 
+        // The caller's words about a sealed claim are not kept. `x` is locked
+        // above; the check waits for a seal of `y` in flight.
+        let reason_withheld =
+            !reason.is_empty() && super::claim::either_sealed_conn(&mut tx, [x, y]).await?;
+
         // THE RECORD as a traversable graph fact, built by the database on
         // this transaction from the row it just wrote.
         let properties: serde_json::Value = sqlx::query_scalar(
@@ -263,13 +272,16 @@ impl ClaimRepository {
                        'retracted_by_agent', c.retired_by,
                        'tool', $3::text,
                        'reason', NULLIF($4::text, ''),
+                       $5::text, $6::text,
                        'retracted_at', c.retired_at)))
               FROM claims c WHERE c.id = $1"#,
         )
         .bind(x)
         .bind(RETRACTION_PROPERTY)
         .bind(tool)
-        .bind(reason)
+        .bind(if reason_withheld { "" } else { reason })
+        .bind(super::claim::REASON_WITHHELD_KEY)
+        .bind(reason_withheld.then_some(super::claim::CLAIM_SEALED))
         .fetch_one(&mut *tx)
         .await?;
         let edge_id = crate::repos::edge::EdgeRepository::create_signed_conn(
@@ -290,6 +302,7 @@ impl ClaimRepository {
             retracted: x,
             retracted_by: y,
             edge_id,
+            reason_withheld,
         })
     }
 

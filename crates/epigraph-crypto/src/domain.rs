@@ -16,7 +16,8 @@
 //! Version 1 signs a TAGGED message, never the digest itself:
 //!
 //! ```text
-//! b"epigraph-sig-v1:" || <kind> || b":" || digest      kind ∈ {claim, evidence, edge, dataset, run}
+//! b"epigraph-sig-v1:" || <kind> || b":" || digest      kind ∈ {claim, evidence, edge, dataset, run,
+//!                                                               sealed-ledger}
 //! ```
 //!
 //! Only the signed message changes. The stored `content_hash`, every content
@@ -58,6 +59,10 @@ pub enum SignedEntity {
     /// the digest is `epigraph_db::repos::run::revision_digest`, which binds
     /// the run's id.
     Run,
+    /// The provenance-ledger rows a seal of one claim took;
+    /// the digest is `epigraph_db::repos::seal_ledger::ledger_digest`, which
+    /// binds the claim's id.
+    SealedLedger,
 }
 
 impl SignedEntity {
@@ -70,6 +75,7 @@ impl SignedEntity {
             Self::Edge => "edge",
             Self::Dataset => "dataset",
             Self::Run => "run",
+            Self::SealedLedger => "sealed-ledger",
         }
     }
 }
@@ -155,8 +161,8 @@ pub const OAUTH_ASSERTION_TAG: &str = "oauth-assertion";
 /// any other purpose were an assertion too (backlog 950696a1). This message is
 /// in the signing domain ([`SIGNING_DOMAIN_V1`]) under a kind of its own, so it
 /// never equals an entity message (whose tag is `claim`, `evidence`, `edge`,
-/// `dataset` or `run`), a legacy bare digest (32 bytes) or a version-1 assertion (24
-/// bytes), and it names the one server it is good at. The trailing 24 bytes are
+/// `dataset`, `run` or `sealed-ledger`), a legacy bare digest (32 bytes) or a
+/// version-1 assertion (24 bytes), and it names the one server it is good at. The trailing 24 bytes are
 /// fixed-width, so the message parses unambiguously from its end whatever the
 /// issuer contains.
 #[must_use]
@@ -223,6 +229,7 @@ mod tests {
             SignedEntity::Edge,
             SignedEntity::Dataset,
             SignedEntity::Run,
+            SignedEntity::SealedLedger,
         ] {
             let entity = signing_message(kind, &[0u8; HASH_SIZE]);
             let entity_prefix = &entity[..entity.len() - HASH_SIZE];
@@ -289,6 +296,7 @@ mod tests {
             SignedEntity::Edge,
             SignedEntity::Dataset,
             SignedEntity::Run,
+            SignedEntity::SealedLedger,
         ];
         for signed_as in kinds {
             let sig = s.sign_entity(signed_as, &h);
@@ -365,6 +373,10 @@ mod tests {
         let mut want = b"epigraph-sig-v1:run:".to_vec();
         want.extend_from_slice(&h);
         assert_eq!(signing_message(SignedEntity::Run, &h), want);
+
+        let mut want = b"epigraph-sig-v1:sealed-ledger:".to_vec();
+        want.extend_from_slice(&h);
+        assert_eq!(signing_message(SignedEntity::SealedLedger, &h), want);
     }
 
     #[test]

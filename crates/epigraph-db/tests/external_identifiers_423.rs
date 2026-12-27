@@ -961,3 +961,43 @@ async fn a_changed_import_does_not_supersede_a_sealed_holder(pool: PgPool) {
     );
     tx.commit().await.expect("commit");
 }
+
+/// A new identity whose content the content dedup finds on a sealed claim (the
+/// ciphertext row alone, as [`seal`] leaves it) is not declared there: the
+/// identity lives in the claim's properties, and a sealed claim is not edited
+/// in place (`claim_sealed`). Once unsealed, the same import declares it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_identity_is_not_declared_on_a_sealed_claim(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "k9sealednew").await;
+    let text = "one text under two identities";
+    let ExternalImport::Inserted { claim_id: held, .. } =
+        import_as(&pool, agent, group, &ext("doi", "10.5555/one"), text).await
+    else {
+        panic!("a new identity inserts");
+    };
+    let before = rows_of(&pool, held).await.len();
+    seal(&pool, held, group).await;
+
+    let second = ext("doi", "10.5555/two");
+    let out = try_import_as(&pool, agent, group, &second, text).await;
+    let Err(DbError::Refused { message, .. }) = &out else {
+        panic!("a sealed claim declares no new identity: {out:?}");
+    };
+    assert!(message.starts_with("claim_sealed: "), "{message}");
+    assert_eq!(rows_of(&pool, held).await.len(), before);
+
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(held)
+        .execute(&pool)
+        .await
+        .expect("unseal");
+    assert_eq!(
+        import_as(&pool, agent, group, &second, text).await,
+        ExternalImport::Inserted {
+            claim_id: held,
+            created: false
+        },
+        "control: unsealed"
+    );
+    assert_eq!(rows_of(&pool, held).await.len(), before + 1);
+}

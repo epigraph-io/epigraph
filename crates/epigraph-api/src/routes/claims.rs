@@ -2353,14 +2353,15 @@ pub async fn update_claim(
 
     // Update properties if provided
     if let Some(ref properties) = request.properties {
-        sqlx::query("UPDATE claims SET properties = $1 WHERE id = $2")
-            .bind(properties)
-            .bind(id)
-            .execute(&mut *tx)
+        ClaimRepository::set_properties_conn(&mut tx, claim_id, properties.clone())
             .await
             .map_err(|e| {
-                let e = epigraph_db::DbError::from(e);
-                if crate::errors::db_is_insufficient_privilege(&e) {
+                // The coded refusal of a sealed claim is a 409 with its
+                // reason; the transaction is dropped, so nothing else in this
+                // request is written either.
+                if crate::errors::db_is_insufficient_privilege(&e)
+                    || matches!(e, epigraph_db::DbError::Refused { .. })
+                {
                     return refused(e);
                 }
                 ApiError::DatabaseError {
@@ -2438,6 +2439,7 @@ pub async fn update_claim(
         (status = 401),
         (status = 403),
         (status = 404),
+        (status = 409, description = "The claim is sealed (`claim_sealed`)"),
     ),
     security(("ed25519_signature" = [])),
     tag = "claims"
@@ -2591,6 +2593,8 @@ pub async fn patch_claim(
                     field: "add_labels".to_string(),
                     reason,
                 },
+                // A sealed claim is not edited in place: 409 `claim_sealed`.
+                e @ epigraph_db::DbError::Refused { .. } => e.into(),
                 // 42501: `claims_tenancy`'s WITH CHECK refused the caller's
                 // stamp, so the caller cannot write the owning group. The
                 // transaction is dropped uncommitted: nothing was written.
@@ -2676,6 +2680,8 @@ fn admin_patch_error(e: epigraph_db::DbError, id: Uuid) -> ApiError {
                     .to_string(),
             }
         }
+        // A sealed claim is not edited in place: 409 `claim_sealed`.
+        (e @ epigraph_db::DbError::Refused { .. }, _) => e.into(),
         (other, _) => ApiError::DatabaseError {
             message: other.to_string(),
         },
@@ -2729,6 +2735,7 @@ pub struct UpdateLabelsResponse {
         (status = 401),
         (status = 403),
         (status = 404),
+        (status = 409, description = "The claim is sealed (`claim_sealed`)"),
     ),
     security(("ed25519_signature" = [])),
     tag = "claims"
@@ -2896,6 +2903,8 @@ pub async fn update_labels(
                         .to_string(),
                 }
             }
+            // A sealed claim is not edited in place: 409 `claim_sealed`.
+            e @ epigraph_db::DbError::Refused { .. } => e.into(),
             other => ApiError::DatabaseError {
                 message: other.to_string(),
             },
@@ -2946,6 +2955,8 @@ pub async fn update_labels(
                         .to_string(),
                 }
             }
+            // A sealed claim is not edited in place: 409 `claim_sealed`.
+            e @ epigraph_db::DbError::Refused { .. } => e.into(),
             other => ApiError::DatabaseError {
                 message: other.to_string(),
             },

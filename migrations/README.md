@@ -8339,6 +8339,23 @@ the commit that closes it. No block is open.
   `docs/runbooks/518-undo.sql` (518 before 417). **Deploy order:** none against the binaries.
   **Validated on a throwaway database when written.**
 
+- **519**: `ledger_rows_of_sealed_claims`. A seal covers the `provenance_log` rows about the claim
+  and about its sealed evidence that the claim's owner group holds: `patch_payload` and
+  `content_hash` travel in the claim's encrypted properties, the row keeps a placeholder of each
+  (its sealed form, a function of the row id), and an unseal restores both. Re-states 421's
+  `epigraph_provenance_log_append_only()` (md5-guarded) to admit that one change of those two
+  columns, into or out of the sealed form, while the record has a `claim_encryption` or
+  `evidence_encryption` row; DELETE and every other UPDATE stay refused. Each admitted change writes
+  one `security_events` row (`provenance_log.sealed_form`) with no payload and no digest. The new
+  trigger `provenance_log_not_sealed_at_insert` refuses an INSERT of a row in its sealed form. No row
+  is read or changed; no grant or policy. **Lock:** SHARE ROW EXCLUSIVE on `provenance_log`
+  (`lock_timeout` 3s): ledger writers wait, readers do not. Pinned by
+  `epigraph-db/tests/seal_ledger_rows.rs` and `epigraph-cli/tests/privatize_real_routes.rs`.
+  **Deploy order:** before the binaries built with it; without it such a binary fails the seal of a
+  claim that has ledger rows (P0001), nothing written. Undo: unseal the sealed claims with a binary
+  built with 519, then roll the binary back, then `docs/runbooks/519-undo.sql`, then 421's; it refuses
+  (55000) while a ledger row is in its sealed form. **Validated on throwaway databases only.**
+
 - **524**: `workflow_rows_follow_share` (backlogs 159c1462, b40a1dfc). A workflow's rows move with
   its plan claims. NEW `epigraph_workflow_plan_claims(uuid[])` (SECURITY INVOKER) states what a plan
   is: the claims a row executes over an edge in force and the other versions of its steps, with

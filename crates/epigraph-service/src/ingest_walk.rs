@@ -362,7 +362,8 @@ async fn resolve_ingest_visibility(
 /// savepoint the refused statement would abort the whole transaction, and the
 /// eventual COMMIT would be answered with ROLLBACK and no error — the ingest
 /// reporting success having written nothing. Only an RLS refusal (SQLSTATE
-/// 42501) is swallowed; every other error propagates and fails the document.
+/// 42501) and the `claim_sealed` refusal of a sealed claim are swallowed; every
+/// other error propagates and fails the document.
 async fn label_resolved_claim(
     conn: &mut sqlx::PgConnection,
     claim_id: Uuid,
@@ -383,6 +384,19 @@ async fn label_resolved_claim(
                 labels = ?labels,
                 "ingest resolved to an existing claim owned by a group this agent cannot write; \
                  its document labels were NOT added (the paper still asserts it)"
+            );
+            Ok(false)
+        }
+        // The same narrow outcome for a sealed claim, which is not edited in
+        // place: it keeps no label of this document.
+        Err(epigraph_db::DbError::Refused { message, .. })
+            if epigraph_db::claim_sealed_code(&message).is_some() =>
+        {
+            sp.rollback().await.map_err(internal_error)?;
+            tracing::warn!(
+                claim_id = %claim_id,
+                "ingest resolved to a sealed claim; its document labels were NOT added \
+                 (the paper still asserts it)"
             );
             Ok(false)
         }

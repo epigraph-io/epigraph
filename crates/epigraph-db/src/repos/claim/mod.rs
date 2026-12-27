@@ -17,10 +17,15 @@ use uuid::Uuid;
 
 mod dedup;
 mod retire;
+mod sealed;
 mod search;
 mod supersede_cause;
 
 pub use retire::{SupersedeActor, SupersedeTool};
+pub use sealed::{
+    claim_sealed_code, either_sealed_conn, not_sealed_sql, refuse_sealed_edit_conn, CLAIM_SEALED,
+    REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+};
 pub use search::{EmbeddingPage, HybridCandidates};
 pub use supersede_cause::SupersedeCause;
 
@@ -1452,6 +1457,20 @@ pub struct DuplicateProvenance {
     /// The caller's free-text reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// [`CLAIM_SEALED`] when a reason was given and not kept, because one of
+    /// the two claims is sealed. The act sets it, not the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_withheld: Option<String>,
+}
+
+/// What the duplicate mark's act wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkedDuplicate {
+    /// The `same_as` identity edge.
+    pub identity_edge: Uuid,
+    /// A reason was given and not kept, because one of the two claims is
+    /// sealed ([`REASON_WITHHELD_NOTICE`]).
+    pub reason_withheld: bool,
 }
 
 impl DuplicateProvenance {
@@ -1472,6 +1491,7 @@ impl DuplicateProvenance {
             plan_hash: None,
             marked_by: None,
             reason: None,
+            reason_withheld: None,
         }
     }
 
@@ -3177,8 +3197,10 @@ impl ClaimRepository {
         claim_id: ClaimId,
         properties: serde_json::Value,
     ) -> Result<(), DbError> {
-        let mut conn = pool.acquire().await?;
-        Self::set_properties_conn(&mut conn, claim_id, properties).await
+        let mut tx = pool.begin().await?;
+        Self::set_properties_conn(&mut tx, claim_id, properties).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// [`Self::set_properties`] on a connection the caller owns, so an ingest's
@@ -3188,14 +3210,23 @@ impl ClaimRepository {
     /// `claims_tenancy`'s USING hides matches zero rows WITHOUT raising, so this
     /// check is what keeps an invisible target from reading as success.
     ///
+    /// `conn` must be inside a transaction: the claim's row is locked first and
+    /// asked whether it is sealed under that lock.
+    ///
     /// # Errors
-    /// As [`Self::set_properties`].
+    /// As [`Self::set_properties`], and the [`CLAIM_SEALED`] refusal of a
+    /// sealed claim ([`refuse_sealed_edit_conn`]).
     pub async fn set_properties_conn(
         conn: &mut sqlx::PgConnection,
         claim_id: ClaimId,
         properties: serde_json::Value,
     ) -> Result<(), DbError> {
         let id: Uuid = claim_id.into();
+        sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        refuse_sealed_edit_conn(&mut *conn, id).await?;
         let result = sqlx::query!(
             "UPDATE claims SET properties = $2, updated_at = NOW() WHERE id = $1",
             id,
@@ -4622,7 +4653,8 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` on database errors, and
-    /// `DbError::RoleHolderRequired` when the role-holder rule refuses.
+    /// `DbError::RoleHolderRequired` when the role-holder rule refuses, and the
+    /// [`CLAIM_SEALED`] refusal of a sealed claim ([`refuse_sealed_edit_conn`]).
     #[instrument(skip(conn, viewer, patch))]
     pub async fn merge_properties(
         conn: &mut sqlx::PgConnection,
@@ -4631,9 +4663,13 @@ impl ClaimRepository {
         patch: &serde_json::Value,
     ) -> Result<bool, DbError> {
         let sql = viewer.splice_write(
-            "UPDATE claims AS c \
-                SET properties = COALESCE(c.properties, '{}'::jsonb) || $2, updated_at = NOW() \
-              WHERE c.id = $1 /* {WRITABLE:c} */",
+            &format!(
+                "UPDATE claims AS c \
+                    SET properties = COALESCE(c.properties, '{{}}'::jsonb) || $2, \
+                        updated_at = NOW() \
+                  WHERE c.id = $1 AND {} /* {{WRITABLE:c}} */",
+                not_sealed_sql("c")
+            ),
             3,
         );
         let mut q = sqlx::query(&sql).bind(Uuid::from(claim_id)).bind(patch);
@@ -4641,7 +4677,11 @@ impl ClaimRepository {
         if let Some(w) = viewer.writable_bind() {
             q = q.bind(w);
         }
-        Ok(q.execute(&mut *conn).await?.rows_affected() > 0)
+        if q.execute(&mut *conn).await?.rows_affected() > 0 {
+            return Ok(true);
+        }
+        refuse_sealed_edit_conn(&mut *conn, claim_id.into()).await?;
+        Ok(false)
     }
 
     /// Create a new claim within an existing transaction (LEGACY — implicit content-hash dedup)
@@ -9817,6 +9857,11 @@ impl ClaimRepository {
     /// transaction. The FOR UPDATE read and the (at most two) UPDATEs therefore land
     /// together in both shapes. A `&mut Transaction` caller still compiles
     /// unchanged through deref coercion.
+    ///
+    /// # Errors
+    /// `DbError::NotFound` for a missing claim, `DbError::InvalidData` for a
+    /// label carrying unexpanded shell syntax, and the [`CLAIM_SEALED`] refusal
+    /// of a sealed claim's labels or properties ([`refuse_sealed_edit_conn`]).
     pub async fn patch_claim_atomic_conn(
         conn: &mut sqlx::PgConnection,
         id: ClaimId,
@@ -9837,6 +9882,15 @@ impl ClaimRepository {
         let before_labels: Vec<String> = row.get("labels");
         let before_props: serde_json::Value = row.get("properties");
         let before_trace: Option<Uuid> = row.get("trace_id");
+
+        // Under the row lock just taken, so a seal that was in flight is seen.
+        // A patch of the trace alone edits none of what a seal covers.
+        if patch.properties.is_some()
+            || !patch.add_labels.is_empty()
+            || !patch.remove_labels.is_empty()
+        {
+            refuse_sealed_edit_conn(&mut tx, id_uuid).await?;
+        }
 
         // trace_id and properties land in ONE statement, issued only when the
         // patch sets either. `PatchClaimInput::trace_id` is `Option<Uuid>` and
@@ -10281,8 +10335,10 @@ impl ClaimRepository {
     /// labels already corrupted in the graph.
     ///
     /// # Errors
-    /// Returns `DbError::NotFound` if the claim doesn't exist, or
-    /// `DbError::InvalidData` if an added label carries unexpanded shell syntax.
+    /// Returns `DbError::NotFound` if the claim doesn't exist,
+    /// `DbError::InvalidData` if an added label carries unexpanded shell
+    /// syntax, or the [`CLAIM_SEALED`] refusal of a sealed claim
+    /// ([`refuse_sealed_edit_conn`]).
     #[instrument(skip(pool))]
     pub async fn update_labels(
         pool: &PgPool,
@@ -10290,44 +10346,10 @@ impl ClaimRepository {
         add: &[String],
         remove: &[String],
     ) -> Result<Vec<String>, DbError> {
-        crate::label_validation::reject_unexpanded_labels(add)?;
-
-        let row: Option<(Vec<String>,)> = sqlx::query_as(
-            r#"
-            -- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
-            WITH current AS (
-                SELECT id, labels FROM claims WHERE id = $1
-            ),
-            updated AS (
-                SELECT COALESCE(
-                    array_agg(DISTINCT lbl ORDER BY lbl),
-                    ARRAY[]::text[]
-                ) AS new_labels
-                FROM (
-                    SELECT unnest(c.labels) AS lbl FROM current c
-                    UNION
-                    SELECT unnest($2::text[])
-                ) all_labels
-                WHERE lbl != ALL($3::text[])
-            )
-            UPDATE claims SET labels = (SELECT new_labels FROM updated)
-            WHERE id = $1
-            RETURNING labels
-            "#,
-        )
-        .bind(claim_id)
-        .bind(add)
-        .bind(remove)
-        .fetch_optional(pool)
-        .await?;
-
-        match row {
-            Some((labels,)) => Ok(labels),
-            None => Err(DbError::NotFound {
-                entity: "Claim".to_string(),
-                id: claim_id,
-            }),
-        }
+        let mut tx = pool.begin().await?;
+        let labels = Self::update_labels_conn(&mut tx, claim_id, add, remove).await?;
+        tx.commit().await?;
+        Ok(labels)
     }
 
     /// Update labels using an existing connection (e.g. inside a transaction).
@@ -10337,8 +10359,10 @@ impl ClaimRepository {
     /// and MCP `patch_claim`) calls, so the rejection reaches those too.
     ///
     /// # Errors
-    /// Returns `DbError::NotFound` if the claim doesn't exist, or
-    /// `DbError::InvalidData` if an added label carries unexpanded shell syntax.
+    /// Returns `DbError::NotFound` if the claim doesn't exist,
+    /// `DbError::InvalidData` if an added label carries unexpanded shell
+    /// syntax, or the [`CLAIM_SEALED`] refusal of a sealed claim
+    /// ([`refuse_sealed_edit_conn`]).
     pub async fn update_labels_conn(
         conn: &mut sqlx::PgConnection,
         claim_id: Uuid,
@@ -10348,7 +10372,7 @@ impl ClaimRepository {
         crate::label_validation::reject_unexpanded_labels(add)?;
 
         use sqlx::Row;
-        let row: Option<sqlx::postgres::PgRow> = sqlx::query(
+        let row: Option<sqlx::postgres::PgRow> = sqlx::query(&format!(
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
                WITH current AS (
                    SELECT id, labels FROM claims WHERE id = $1
@@ -10365,10 +10389,11 @@ impl ClaimRepository {
                    ) all_labels
                    WHERE lbl != ALL($3::text[])
                )
-               UPDATE claims SET labels = (SELECT new_labels FROM updated)
-               WHERE id = $1
-               RETURNING labels"#,
-        )
+               UPDATE claims AS c SET labels = (SELECT new_labels FROM updated)
+               WHERE c.id = $1 AND {not_sealed}
+               RETURNING c.labels"#,
+            not_sealed = not_sealed_sql("c"),
+        ))
         .bind(claim_id)
         .bind(add)
         .bind(remove)
@@ -10377,10 +10402,13 @@ impl ClaimRepository {
 
         match row {
             Some(row) => Ok(row.get::<Vec<String>, _>("labels")),
-            None => Err(DbError::NotFound {
-                entity: "Claim".to_string(),
-                id: claim_id,
-            }),
+            None => {
+                refuse_sealed_edit_conn(&mut *conn, claim_id).await?;
+                Err(DbError::NotFound {
+                    entity: "Claim".to_string(),
+                    id: claim_id,
+                })
+            }
         }
     }
 
@@ -10407,6 +10435,9 @@ impl ClaimRepository {
     /// * `DbError::QueryFailed` with SQLSTATE `42501` when the function refuses
     ///   the admin (`ADM01` no principal, `ADM02` no live `claims:admin` grant),
     ///   `P0002` when the claim does not exist (`ADM04`).
+    /// * the [`CLAIM_SEALED`] refusal of a sealed claim's labels or properties
+    ///   ([`refuse_sealed_edit_conn`]). The caller drops its transaction, as on
+    ///   every error here.
     #[allow(clippy::too_many_arguments)]
     pub async fn admin_patch_claim_conn(
         conn: &mut sqlx::PgConnection,
@@ -10432,6 +10463,13 @@ impl ClaimRepository {
         .bind(trace_id)
         .fetch_one(&mut *conn)
         .await?;
+        // Asked after the definer, whose row lock this transaction now holds:
+        // the admin does not write the claim's group, so it cannot take that
+        // lock itself. The refusal ends the caller's transaction, and the
+        // write and its audit row with it.
+        if properties.is_some() || !add_labels.is_empty() || !remove_labels.is_empty() {
+            refuse_sealed_edit_conn(&mut *conn, claim_id).await?;
+        }
         let labels = |key: &str| -> Vec<String> {
             out.get(key)
                 .and_then(serde_json::Value::as_array)

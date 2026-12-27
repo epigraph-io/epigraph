@@ -1565,6 +1565,10 @@ pub async fn report_outcome(
         if crate::errors::db_is_insufficient_privilege(&e) {
             return refused(&e);
         }
+        // A sealed claim is not edited in place: 409 `claim_sealed`.
+        if matches!(e, epigraph_db::DbError::Refused { .. }) {
+            return e.into();
+        }
         ApiError::InternalError {
             message: format!("Failed to update the workflow's counters: {e}"),
         }

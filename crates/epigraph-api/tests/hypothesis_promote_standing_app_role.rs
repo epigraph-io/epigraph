@@ -465,6 +465,39 @@ async fn a_non_reader_is_404_and_nothing_is_written(pool: PgPool) {
     assert_nothing_moved(&w, "non-reader").await;
 }
 
+/// A sealed claim is not edited in place, and the status lives in the claim's
+/// properties: the owner's promotion of a ready hypothesis that carries a
+/// ciphertext row is 409 `claim_sealed`, and nothing moved. (A seal by a plan
+/// also empties the properties the standing is read from; the row alone leaves
+/// the hypothesis ready, so what answers is the status write.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_hypothesis_is_409_claim_sealed(pool: PgPool) {
+    let w = world(pool, "sealed-hypothesis").await;
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) \
+         SELECT owner_group_id, 0, 'active' FROM claims WHERE id = $1 ON CONFLICT DO NOTHING",
+    )
+    .bind(w.claim)
+    .execute(&w.pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         SELECT id, owner_group_id, 0, 'fully_private', decode('0badc0de', 'hex') \
+           FROM claims WHERE id = $1",
+    )
+    .bind(w.claim)
+    .execute(&w.pool)
+    .await
+    .expect("the ciphertext row");
+
+    let (status, body) = promote(w.addr, w.owner, w.claim).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["details"]["code"], "claim_sealed", "{body}");
+    assert_ne!(hypothesis_status(&w).await.as_deref(), Some("promoted"));
+    assert_nothing_moved(&w, "sealed").await;
+}
+
 /// A writer whose promotion queues behind another transaction's promotion of
 /// the same hypothesis, which then commits, loses the race: 409 naming the
 /// concurrent promotion, and nothing of its own is written.

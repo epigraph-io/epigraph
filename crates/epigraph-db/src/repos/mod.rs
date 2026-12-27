@@ -114,6 +114,7 @@ pub mod role_assignment;
 pub mod rulings_docket;
 pub mod run;
 pub mod scoped_belief;
+pub mod seal_ledger;
 pub mod seal_map_rows;
 pub mod security_event;
 pub mod seed_posture;
@@ -200,23 +201,24 @@ pub use candidate_state::{
 };
 pub use challenge::{ChallengeRepository, ChallengeRow, GapChallengeRow};
 pub use claim::{
-    carries_dedup_identity_key, is_telemetry_shaped, reserved_edge_property_refusal,
-    workflow_source_edge_refusal, AdminClaimAction, AdminClaimWrite, AdminToken,
-    BeliefBoundedClaimHit, BeliefSort, BetaTrackInput, ClaimBeliefColumns, ClaimDispute,
-    ClaimEmbeddingHit, ClaimListFilter, ClaimNeighbor, ClaimPairDistance, ClaimRepository,
-    ClaimSortField, ClaimSortOrder, ConsolidateEdgeMigration, ConsolidateMode, ConsolidateResult,
-    CreatedWindow, DedupRepair, DedupReversal, DedupRevert, DuplicateProvenance, EdgeTenancy,
-    EmbeddingPage, EmbeddingSeedScope, EvolveStepResult, FlatPage, FlatRanking,
-    FrameClaimBeliefHit, GraphExpansionHit, GroundedNeighbor, HybridCandidates, HybridHit,
-    HybridPage, LabelQuery, LevelAndSourceType, LineageHead, MarkedDuplicateRow, MarkedDuplicates,
-    MovedBba, NearestClaimHit, PatchClaimDiff, PatchClaimInput, PromotionStanding,
-    SemanticFlatPage, SemanticSelectedClaim, SortDirection, SupersedeActor, SupersedeCause,
-    SupersedeEdgeMigration, SupersedeTool, SweepCandidate, UnmarkedDuplicate,
-    CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES, DEDUP_IDENTITY_KEY_RESERVED,
-    DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
-    EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM, RESERVED_EDGE_PROPERTIES,
-    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
-    TEXT_LOCK_HOLDER,
+    carries_dedup_identity_key, claim_sealed_code, either_sealed_conn, is_telemetry_shaped,
+    reserved_edge_property_refusal, workflow_source_edge_refusal, AdminClaimAction,
+    AdminClaimWrite, AdminToken, BeliefBoundedClaimHit, BeliefSort, BetaTrackInput,
+    ClaimBeliefColumns, ClaimDispute, ClaimEmbeddingHit, ClaimListFilter, ClaimNeighbor,
+    ClaimPairDistance, ClaimRepository, ClaimSortField, ClaimSortOrder, ConsolidateEdgeMigration,
+    ConsolidateMode, ConsolidateResult, CreatedWindow, DedupRepair, DedupReversal, DedupRevert,
+    DuplicateProvenance, EdgeTenancy, EmbeddingPage, EmbeddingSeedScope, EvolveStepResult,
+    FlatPage, FlatRanking, FrameClaimBeliefHit, GraphExpansionHit, GroundedNeighbor,
+    HybridCandidates, HybridHit, HybridPage, LabelQuery, LevelAndSourceType, LineageHead,
+    MarkedDuplicate, MarkedDuplicateRow, MarkedDuplicates, MovedBba, NearestClaimHit,
+    PatchClaimDiff, PatchClaimInput, PromotionStanding, SemanticFlatPage, SemanticSelectedClaim,
+    SortDirection, SupersedeActor, SupersedeCause, SupersedeEdgeMigration, SupersedeTool,
+    SweepCandidate, UnmarkedDuplicate, CLAIM_SEALED, CONSOLIDATE_MAX_SOURCES,
+    CONSOLIDATE_MIN_SOURCES, DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING,
+    DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS,
+    NOT_EMBED_OPTED_OUT_PLAN_CLAIM, REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+    RESERVED_EDGE_PROPERTIES, SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY,
+    SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS, TEXT_LOCK_HOLDER,
 };
 pub use claim_context::{
     ClaimContextRepository, ContextClaimRow, ContextEdgeRow, ContextEdgeTally, ContextPage,

@@ -290,7 +290,14 @@ const ERRORS: &str = "crates/epigraph-db/src/errors.rs";
 ///   on `epigraph-db`). The registry lists `CX03` too, so a coverage test over
 ///   the registry sees it; [`the_exemptions_are_live_and_registered`] ties the
 ///   two.
-const EXEMPT: &[(&str, &str)] = &[("crates/epigraph-auth/src/claim_act.rs", "CX03")];
+/// * `SLP04` in `epigraph-cli`'s `privatize.rs`: the client half of the seal
+///   ceremony reads it in the server's HTTP answer. That source names no
+///   database type (`epigraph-cli/Cargo.toml`), so it cannot ask the registry,
+///   which lists the code for the same reason as `CX03`.
+const EXEMPT: &[(&str, &str)] = &[
+    ("crates/epigraph-auth/src/claim_act.rs", "CX03"),
+    ("crates/epigraph-cli/src/bin/privatize.rs", "SLP04"),
+];
 
 fn exempt(file: &str, finding: &str) -> bool {
     EXEMPT

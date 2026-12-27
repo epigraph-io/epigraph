@@ -1078,7 +1078,10 @@ one claim restating another is `mark_duplicate`. HTTP twin:
   clock, whatever the statement supplied);
 - one `retracted_by` edge, claim -> retracting claim, attested with the
   server's key, whose `properties.retraction` records `retracted_by_agent`,
-  `tool`, `reason` and `retracted_at`.
+  `tool`, `reason` and `retracted_at`. When either claim is sealed the act
+  stands and the text of the reason is not kept: the edge carries
+  `reason_withheld: "claim_sealed"` in its place, and the answer carries
+  `reason_withheld`, which says so, and no `reason`.
 
 The retracting claim is untouched, and no claim is created.
 
@@ -1398,6 +1401,12 @@ when its own `supersedes` is empty: the claim keeps the retirement record it
 has, and an un-mark cannot make a retracted claim current again. This refusal,
 "already superseded" and "canonical ... is not current" are caller errors:
 `INVALID_REQUEST` with `data.kind = "conflict"` and `data.retryable = false`.
+
+**A sealed claim.** When the duplicate or the canonical is sealed the mark
+stands and the text of the reason is not kept: `properties.dedup` carries
+`reason_withheld: "claim_sealed"` in its place, and the answer carries
+`reason_withheld`, which says so. The HTTP twin (`POST /api/v1/claims/{id}/dedup`)
+and `consolidate_claims` in mode identity do the same.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
@@ -2697,6 +2706,11 @@ successor, and this tool stores its replacement in plaintext, so it answers
 `INVALID_REQUEST` with `data.kind="conflict"` and `data.code="SEAL01"`, and
 nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
 and `consolidate_claims` with `mode=merge` answer a sealed claim the same way.
+
+A sealed claim is not edited in place either: `patch_claim` with labels or
+properties, `update_labels`, `update_with_evidence` with labels,
+`resolve_backlog_item` and `refresh_workflow_promotion` answer it the same way
+with `data.code="claim_sealed"`.
 
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`

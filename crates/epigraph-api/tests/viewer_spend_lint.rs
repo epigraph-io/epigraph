@@ -600,9 +600,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "claims.rs",
         "update_claim",
         &[
+            "ClaimRepository::set_properties_conn",
             "ClaimRepository::update_trace_id_conn",
             "ClaimRepository::update_truth_value_conn",
-            "sqlx::query(UPDATE).execute",
         ],
     ),
     // gated (`write_target_of`) then write, stamped from the author's viewer on
@@ -1431,6 +1431,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PrivatizationRepository::lock_claims_for_seal_conn",
             "PrivatizationRepository::plan_contains_conn",
             "PrivatizationRepository::record_seal_audit_conn",
+            // The claims this transaction has just restored, read back in it for the
+            // size of their seal; an answer names only ids the request holds.
+            "PrivatizationRepository::seal_commit_rows_conn",
             "PrivatizationRepository::unseal_claims_conn",
             "PrivatizationRepository::unseal_commit_rows_conn",
             "enqueue_reseal_check",

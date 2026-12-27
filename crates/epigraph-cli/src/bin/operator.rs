@@ -114,7 +114,8 @@
 //! `legacy-dedup-residue --apply` and `reconcile-hash-agent-duplicates --apply`
 //! exit 2 when a batch failed or a pair's act or cascade failed (earlier
 //! batches and pairs stand); `reverse-legacy-dedup-residue` exits 3 when it
-//! held at least one claim (changed since the strip; not fully restored).
+//! held at least one claim (changed or sealed since the strip; not fully
+//! restored).
 //! `merge-papers` exits 1 when its dry run reports a REFUSED line (the pair may
 //! not be merged; nothing is written).
 //! `clear-belief-cache` exits 3 when a listed claim was missing or held
