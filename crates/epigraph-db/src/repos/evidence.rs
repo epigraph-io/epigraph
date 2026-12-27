@@ -1090,8 +1090,11 @@ impl EvidenceRepository {
     /// widened the predicate to the `tier_a` projections for exactly this
     /// reason.
     ///
-    /// The `edges` marker sits in the JOIN's ON clause, matching
-    /// [`crate::ClaimRepository::count_all_evidence_for_claim`]. It is the
+    /// The link counts while it was in force at `as_of`: a `valid_to` at or
+    /// before that moment had retired it, a later one had not, even if it has
+    /// passed since. So the comparison is with `as_of`, not `now()`.
+    ///
+    /// The `edges` marker sits in the JOIN's ON clause. It is the
     /// `/* {EDGE_VISIBILITY:ed} */` spelling (PR-13) while `e` — `evidence`, not
     /// `edges` — keeps the plain one. This statement is the reason the edge
     /// fragment needs its own marker rather than an alias-keyed dispatch: `e`
@@ -1112,6 +1115,7 @@ impl EvidenceRepository {
              JOIN edges ed ON ed.source_id = e.id \
                 AND ed.target_type = 'claim' \
                 AND ed.target_id = $1 \
+                AND (ed.valid_to IS NULL OR ed.valid_to > $2) \
                 /* {EDGE_VISIBILITY:ed} */ \
              WHERE e.created_at <= $2 \
                /* {VISIBILITY:e} */ \

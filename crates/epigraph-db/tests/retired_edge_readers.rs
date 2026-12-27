@@ -1060,3 +1060,49 @@ async fn evidence_strength_filter_skips_a_retired_link(pool: PgPool) {
         assert_eq!(got, want, "min_strength {min_strength:?}");
     }
 }
+
+/// `belief_at_time` replays the evidence linked at the asked moment: a link
+/// retired since then still counts, one retired before it does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_as_of_a_date_compares_valid_to_with_that_date(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let claim = seed_public_claim(&pool, agent, "the claim").await;
+    let mut evidence = Vec::new();
+    for (kind, offset) in [
+        ("observation", LIVE),
+        ("testimony", Some("-2 days")),
+        ("computation", SCHEDULED),
+    ] {
+        let id = viewer_fixture::seed_evidence(&pool, claim, kind).await;
+        typed_edge(
+            &pool,
+            (id, "evidence"),
+            (claim, "claim"),
+            "supports",
+            offset,
+        )
+        .await;
+        evidence.push(id);
+    }
+    sqlx::query("UPDATE evidence SET created_at = now() - interval '10 days' WHERE id = ANY($1)")
+        .bind(&evidence)
+        .execute(&pool)
+        .await
+        .expect("age the evidence");
+    let now = EdgeRepository::db_now(&pool).await.expect("db_now");
+    let [live, past, ahead] = evidence[..] else {
+        unreachable!("three rows");
+    };
+    for (days_ago, want) in [
+        (3, BTreeSet::from([live, past, ahead])),
+        (1, BTreeSet::from([live, ahead])),
+    ] {
+        let as_of = now - chrono::Duration::days(days_ago);
+        let rows = EvidenceRepository::provided_for_claim_as_of(&pool, &viewer, claim, as_of)
+            .await
+            .expect("provided_for_claim_as_of");
+        let got: BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(got, want, "as of {days_ago} days ago");
+    }
+}
