@@ -376,6 +376,7 @@ async fn take_back(
             workflow_ids: workflows,
             to: "private".to_string(),
             reason: "shared by mistake".to_string(),
+            dry_run: None,
         },
         Some(&token(agent)),
     )
@@ -1836,6 +1837,7 @@ async fn a_narrowing_without_a_sign_in_lists_the_rows_that_stay(pool: PgPool) {
                         workflow_ids: vec![],
                         to: "private".to_string(),
                         reason: "mine alone".to_string(),
+                        dry_run: None,
                     },
                     Some(auth),
                 )

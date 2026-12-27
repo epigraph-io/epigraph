@@ -680,6 +680,7 @@ async fn narrow(
             &viewer(pool, person).await,
             epigraph_mcp::types::NarrowClaimsParams {
                 claim_ids,
+                workflow_ids: vec![],
                 to: "group".to_string(),
                 reason: "not yet".to_string(),
                 dry_run,
