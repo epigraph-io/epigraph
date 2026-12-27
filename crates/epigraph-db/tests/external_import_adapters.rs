@@ -16,7 +16,11 @@
 //!   the source went back to;
 //! * an end the importer cannot read answers like one that does not exist;
 //! * a link or document already stored without the identity is reported, never
-//!   doubled.
+//!   doubled, whatever letter case a DOI is written in;
+//! * a changed link never leaves its old edge in force;
+//! * imports of one identity wait for each other, and two sources declaring
+//!   their identities on one claim at once both keep them;
+//! * a paper is filled only by a caller who writes its owner group.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -28,10 +32,12 @@ use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     ClaimImport, ClaimRepository, DbError, EdgeImport, ExternalEdgeImport,
     ExternalIdentityRepository, ExternalImport, ExternalPaperImport, ExternalRef, PaperImport,
-    ScopedPool, SessionGucMode, SupersedeActor, SupersedeTool,
+    ScopedPool, ScopedTx, SessionGucMode, SupersedeActor, SupersedeTool,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::future::Future;
+use std::time::Duration;
 use uuid::Uuid;
 
 const BIBLIOGRAPHIC: &str = include_str!("fixtures/external_import/bibliographic.json");
@@ -99,6 +105,17 @@ impl Importer {
     }
 
     async fn claim(&self, id: &ExternalRef, text: &str) -> Result<ExternalImport, DbError> {
+        let (tx, out) = self.claim_open(id, text).await?;
+        tx.commit().await.expect("commit");
+        Ok(out)
+    }
+
+    /// [`Self::claim`], its transaction still open.
+    async fn claim_open(
+        &self,
+        id: &ExternalRef,
+        text: &str,
+    ) -> Result<(ScopedTx<'_>, ExternalImport), DbError> {
         let claim = Claim::new(
             text.to_string(),
             AgentId::from_uuid(self.agent),
@@ -121,8 +138,7 @@ impl Importer {
             },
         )
         .await?;
-        tx.commit().await.expect("commit");
-        Ok(out)
+        Ok((tx, out))
     }
 
     async fn edge(
@@ -154,6 +170,28 @@ impl Importer {
         (source, relationship, target): (Uuid, &str, Uuid),
         properties: Option<Value>,
     ) -> Result<ExternalEdgeImport, DbError> {
+        let (tx, out) = self
+            .edge_open(
+                signer,
+                group,
+                id,
+                (source, relationship, target),
+                properties,
+            )
+            .await?;
+        tx.commit().await.expect("commit");
+        Ok(out)
+    }
+
+    /// [`Self::edge_signed`], its transaction still open.
+    async fn edge_open(
+        &self,
+        signer: Option<&AgentSigner>,
+        group: Uuid,
+        id: &ExternalRef,
+        (source, relationship, target): (Uuid, &str, Uuid),
+        properties: Option<Value>,
+    ) -> Result<(ScopedTx<'_>, ExternalEdgeImport), DbError> {
         let viewer = self.viewer().await;
         let mut tx = self.scoped.begin_as(&viewer).await.expect("begin");
         let out = ExternalIdentityRepository::import_edge_conn(
@@ -173,8 +211,7 @@ impl Importer {
             },
         )
         .await?;
-        tx.commit().await.expect("commit");
-        Ok(out)
+        Ok((tx, out))
     }
 
     async fn paper(
@@ -184,21 +221,66 @@ impl Importer {
         title: Option<&str>,
         journal: Option<&str>,
     ) -> Result<ExternalPaperImport, DbError> {
+        let (tx, out) = self
+            .paper_open(TenancyDecl::group(self.group), id, key, title, journal)
+            .await?;
+        tx.commit().await.expect("commit");
+        Ok(out)
+    }
+
+    /// [`Self::paper`] in the scope `decl` names, its transaction still open.
+    async fn paper_open(
+        &self,
+        decl: TenancyDecl,
+        id: &ExternalRef,
+        key: &str,
+        title: Option<&str>,
+        journal: Option<&str>,
+    ) -> Result<(ScopedTx<'_>, ExternalPaperImport), DbError> {
         let viewer = self.viewer().await;
         let mut tx = self.scoped.begin_as(&viewer).await.expect("begin");
         let out = ExternalIdentityRepository::import_paper_conn(
             &mut tx,
+            &viewer,
             PaperImport {
                 external: id,
                 document_key: key,
                 title,
                 journal,
-                decl: TenancyDecl::group(self.group),
+                decl,
             },
         )
         .await?;
-        tx.commit().await.expect("commit");
-        Ok(out)
+        Ok((tx, out))
+    }
+
+    /// Return once a session of this database waits for a lock.
+    async fn wait_for_a_lock_wait(&self) {
+        for _ in 0..200 {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .expect("activity");
+            if waits {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("CALIBRATION: the second writer never met the first");
+    }
+
+    /// Run `second` while `first` is open, commit `first` once `second` waits
+    /// for a lock, and return what `second` came to.
+    async fn while_open<T>(&self, first: ScopedTx<'_>, second: impl Future<Output = T>) -> T {
+        let release = async {
+            self.wait_for_a_lock_wait().await;
+            first.commit().await.expect("commit");
+        };
+        let ((), out) = tokio::join!(release, second);
+        out
     }
 
     /// The claim `id` names now, as this importer resolves it.
@@ -583,7 +665,10 @@ async fn an_edge_import_writes_only_a_statement_link_in_the_named_group(pool: Pg
         to.edge(&id, (b, "CONTRADICTS", a), None)
             .await
             .expect("report"),
-        ExternalEdgeImport::Undeclared { edge_id: plain }
+        ExternalEdgeImport::Undeclared {
+            edge_id: plain,
+            retracted: None
+        }
     );
 
     for (what, link, properties) in [
@@ -912,5 +997,409 @@ async fn an_edge_import_meets_a_waiting_link_as_every_writer_does(pool: PgPool) 
                 assert_ne!(edge_id, waiting, "{case}");
             }
         }
+    }
+}
+
+/// The identities a claim declares and those the crosswalk holds for it, each
+/// sorted.
+async fn identities_of(pool: &PgPool, claim: Uuid) -> (Vec<String>, Vec<String>) {
+    let declared = sqlx::query_scalar(
+        "SELECT el ->> 'id' FROM claims c, jsonb_array_elements(c.properties -> 'external') el \
+          WHERE c.id = $1 ORDER BY 1",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("declared");
+    let indexed = sqlx::query_scalar(
+        "SELECT external_id FROM external_identifiers WHERE record_id = $1 AND is_current \
+          ORDER BY 1",
+    )
+    .bind(claim)
+    .fetch_all(pool)
+    .await
+    .expect("crosswalk");
+    (declared, indexed)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_sources_declaring_one_claim_at_once_both_keep_their_identity(pool: PgPool) {
+    let to = Importer::new(&pool, "k9both").await;
+    let base = ext("nanopub", "RA0", None);
+    let ExternalImport::Inserted { claim_id, .. } =
+        to.claim(&base, "a shared statement").await.expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    let (one, two) = (ext("nanopub", "RA1", None), ext("nanopub", "RA2", None));
+    let found = ExternalImport::Inserted {
+        claim_id,
+        created: false,
+    };
+    let (open, first) = to
+        .claim_open(&one, "a shared statement")
+        .await
+        .expect("first");
+    assert_eq!(first, found);
+    let second = to
+        .while_open(open, to.claim(&two, "a shared statement"))
+        .await;
+    assert_eq!(second.expect("second"), found);
+    let all: Vec<String> = ["RA0", "RA1", "RA2"].map(String::from).to_vec();
+    assert_eq!(
+        identities_of(&pool, claim_id).await,
+        (all.clone(), all.clone())
+    );
+
+    // The first source changes: its record supersedes, and is not a second one.
+    let ExternalImport::Superseded { old, new } =
+        to.claim(&one, "its next version").await.expect("change")
+    else {
+        panic!("a declared identity supersedes");
+    };
+    assert_eq!(old, claim_id);
+    assert_eq!(identities_of(&pool, new).await, (all.clone(), all));
+}
+
+/// A first import whose content another import is retiring at that moment does
+/// not put its identity on the retired claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_identity_is_not_declared_on_a_claim_being_retired(pool: PgPool) {
+    let to = Importer::new(&pool, "k9retiring").await;
+    let one = ext("nanopub", "RA1", None);
+    to.claim(&one, "version one").await.expect("insert");
+    let (open, changed) = to.claim_open(&one, "version two").await.expect("change");
+    assert!(matches!(changed, ExternalImport::Superseded { .. }));
+    let two = ext("nanopub", "RA2", None);
+    let second = to.while_open(open, to.claim(&two, "version one")).await;
+    refused_as_retired(second);
+    let held: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM external_identifiers WHERE external_id = 'RA2'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(held, 0, "the refused identity is on no record");
+}
+
+/// The second of two imports of one identity starts from what the first one
+/// left, for every kind: a changed record supersedes, the same one is a no-op.
+#[sqlx::test(migrations = "../../migrations")]
+async fn imports_of_one_identity_wait_for_each_other(pool: PgPool) {
+    let to = Importer::new(&pool, "k9wait").await;
+    let id = ext("nanopub", "RAclaim", None);
+    let (open, first) = to.claim_open(&id, "version one").await.expect("first");
+    let ExternalImport::Inserted { claim_id, .. } = first else {
+        panic!("a new identity inserts");
+    };
+    let second = to.while_open(open, to.claim(&id, "version two")).await;
+    assert!(
+        matches!(second, Ok(ExternalImport::Superseded { old, .. }) if old == claim_id),
+        "{second:?}"
+    );
+
+    let a = fixture::seed_group_claim(&pool, to.agent, to.group, "end a").await;
+    let b = fixture::seed_group_claim(&pool, to.agent, to.group, "end b").await;
+    let id = ext("nanopub", "RAedge", None);
+    let (open, first) = to
+        .edge_open(None, to.group, &id, (a, "supports", b), None)
+        .await
+        .expect("first");
+    let ExternalEdgeImport::Inserted { edge_id } = first else {
+        panic!("a new identity inserts");
+    };
+    let second = to
+        .while_open(open, to.edge(&id, (a, "refines", b), None))
+        .await;
+    assert!(
+        matches!(second, Ok(ExternalEdgeImport::Superseded { old, .. }) if old == edge_id),
+        "{second:?}"
+    );
+
+    let id = ext("doi", "10.5555/wait", None);
+    let group = TenancyDecl::group(to.group);
+    let (open, first) = to
+        .paper_open(group, &id, "10.5555/wait", Some("T"), None)
+        .await
+        .expect("first");
+    let ExternalPaperImport::Inserted { paper_id } = first else {
+        panic!("a new identity inserts");
+    };
+    // Another spelling, so that only the identity brings the two together.
+    let second = to
+        .while_open(open, to.paper(&id, "10.5555/WAIT", Some("T"), None))
+        .await;
+    assert!(
+        matches!(second, Ok(ExternalPaperImport::Unchanged { paper_id: p }) if p == paper_id),
+        "{second:?}"
+    );
+}
+
+async fn in_force(pool: &PgPool, edge: Uuid) -> bool {
+    sqlx::query_scalar("SELECT valid_to IS NULL FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(pool)
+        .await
+        .expect("edge")
+}
+
+/// The link the source now states is already in force as another edge: the
+/// identity's old edge is retracted all the same, once, and named.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_link_never_leaves_its_old_edge_in_force(pool: PgPool) {
+    let to = Importer::new(&pool, "k9stale").await;
+    let a = fixture::seed_group_claim(&pool, to.agent, to.group, "end a").await;
+    let b = fixture::seed_group_claim(&pool, to.agent, to.group, "end b").await;
+    let other = fixture::seed_edge(&pool, a, b).await;
+    let id = ext("nanopub", "RAstale", None);
+    let ExternalEdgeImport::Inserted { edge_id: refuting } =
+        to.edge(&id, (a, "refutes", b), None).await.expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    // The relationship changed to the one `other` states.
+    let link = (a, "supports", b);
+    assert_eq!(
+        to.edge(&id, link, None).await.expect("change"),
+        ExternalEdgeImport::Undeclared {
+            edge_id: other,
+            retracted: Some(refuting)
+        }
+    );
+    assert!(!in_force(&pool, refuting).await);
+    assert!(in_force(&pool, other).await);
+    let before = to.footprint().await;
+    assert_eq!(
+        to.edge(&id, link, None).await.expect("repeat"),
+        ExternalEdgeImport::Undeclared {
+            edge_id: other,
+            retracted: None
+        }
+    );
+    assert_eq!(to.footprint().await, before, "a re-import writes nothing");
+    // The other edge is withdrawn: the import states the link itself.
+    sqlx::query("UPDATE edges SET valid_to = now() WHERE id = $1")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .expect("withdraw");
+    assert!(matches!(
+        to.edge(&id, link, None).await.expect("insert"),
+        ExternalEdgeImport::Inserted { .. }
+    ));
+
+    // An end was superseded, and its successor already has the link.
+    let (one, link_id) = (ext("nanopub", "RAone", None), ext("nanopub", "RAof", None));
+    let ExternalImport::Inserted { claim_id: old, .. } =
+        to.claim(&one, "version one").await.expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    let ExternalEdgeImport::Inserted { edge_id: stale } = to
+        .edge(&link_id, (old, "supports", b), None)
+        .await
+        .expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    let ExternalImport::Superseded { new, .. } =
+        to.claim(&one, "version two").await.expect("change")
+    else {
+        panic!("changed content supersedes");
+    };
+    let present = fixture::seed_edge(&pool, new, b).await;
+    assert!(in_force(&pool, stale).await, "CALIBRATION");
+    assert_eq!(
+        to.edge(&link_id, (new, "supports", b), None)
+            .await
+            .expect("follow"),
+        ExternalEdgeImport::Undeclared {
+            edge_id: present,
+            retracted: Some(stale)
+        }
+    );
+    assert!(!in_force(&pool, stale).await);
+    let before = to.footprint().await;
+    assert_eq!(
+        to.edge(&link_id, (new, "supports", b), None)
+            .await
+            .expect("repeat"),
+        ExternalEdgeImport::Undeclared {
+            edge_id: present,
+            retracted: None
+        }
+    );
+    assert_eq!(to.footprint().await, before, "a re-import writes nothing");
+}
+
+/// An edge import and the cascade that moves the same edge onto its claim's
+/// successor take the link lock first, both: whichever has it finishes, and
+/// the other sees what it left.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_import_and_the_edge_cascade_lock_in_one_order(pool: PgPool) {
+    let to = Importer::new(&pool, "k9order").await;
+    let statement = ext("nanopub", "RAend", None);
+    let ExternalImport::Inserted { claim_id: old, .. } =
+        to.claim(&statement, "version one").await.expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    let b = fixture::seed_group_claim(&pool, to.agent, to.group, "end b").await;
+    let link = ext("nanopub", "RAlink", None);
+    let ExternalEdgeImport::Inserted { edge_id } = to
+        .edge(&link, (old, "supports", b), None)
+        .await
+        .expect("insert")
+    else {
+        panic!("a new identity inserts");
+    };
+    let ExternalImport::Superseded { new, .. } =
+        to.claim(&statement, "version two").await.expect("change")
+    else {
+        panic!("changed content supersedes");
+    };
+
+    // The cascade's own first lock (`EdgeRepository::
+    // lock_link_endpoint_for_repoint`), taken here so that the import meets it
+    // before the cascade reaches the edge.
+    let mut cascade = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('epigraph.link_endpoint'), hashtext($1::uuid::text))",
+    )
+    .bind(new)
+    .execute(&mut *cascade)
+    .await
+    .expect("link lock");
+    let rest = async {
+        to.wait_for_a_lock_wait().await;
+        ClaimRepository::migrate_superseded_edges_conn(&mut cascade, old, new)
+            .await
+            .expect("the cascade finishes");
+        cascade.commit().await.expect("commit");
+    };
+    let ((), imported) = tokio::join!(rest, to.edge(&link, (new, "supports", b), None));
+    assert_eq!(
+        imported.expect("the import finishes"),
+        ExternalEdgeImport::Unchanged { edge_id },
+        "the cascade moved the edge to where the source now states it"
+    );
+    assert!(in_force(&pool, edge_id).await);
+}
+
+async fn plain_paper(pool: &PgPool, key: &str, visibility: &str, group: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO papers (doi, visibility, owner_group_id) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(key)
+    .bind(visibility)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("plain paper")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_paper_is_found_whatever_letter_case_its_doi_is_stored_in(pool: PgPool) {
+    let to = Importer::new(&pool, "k9case").await;
+    let other = Importer::new(&pool, "k9case-other").await;
+    for (stored, imported) in [
+        ("10.5555/AbC", "10.5555/abc"),
+        ("https://doi.org/10.5555/DeF", "10.5555/dEf"),
+        ("10.5555/ghi", "HTTPS://DOI.ORG/10.5555/GHI"),
+        ("10.6/AbC", "10.6/abc"),
+        ("10.6/dEf", "https://doi.org/10.6/def"),
+    ] {
+        let paper_id = plain_paper(&pool, stored, "group", to.group).await;
+        let before = to.footprint().await;
+        let id = ext("accession", stored, None);
+        assert_eq!(
+            to.paper(&id, imported, Some("T"), None)
+                .await
+                .expect("report"),
+            ExternalPaperImport::Undeclared { paper_id },
+            "{stored} imported as {imported}"
+        );
+        assert_eq!(to.footprint().await, before, "{stored}: nothing written");
+        // Another owner group has no such paper, and learns of none.
+        assert!(matches!(
+            other
+                .paper(&id, imported, Some("T"), None)
+                .await
+                .expect("insert"),
+            ExternalPaperImport::Inserted { .. }
+        ));
+    }
+    // Letter case matters in a key that is no DOI, and outside ASCII.
+    for (stored, imported) in [
+        ("urn:doc:AbC", "urn:doc:abc"),
+        ("10.5555/\u{c9}", "10.5555/\u{e9}"),
+    ] {
+        plain_paper(&pool, stored, "group", to.group).await;
+        let r = to
+            .paper(&ext("accession", stored, None), imported, None, None)
+            .await;
+        assert!(
+            matches!(r, Ok(ExternalPaperImport::Inserted { .. })),
+            "{stored}: {r:?}"
+        );
+    }
+}
+
+/// A missing title or journal is filled by a writer of the paper's owner group
+/// only; anyone else who reads the paper is told, and nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_paper_is_filled_only_by_a_writer_of_its_group(pool: PgPool) {
+    let owner = Importer::new(&pool, "k9fill").await;
+    let mut reader = Importer::new(&pool, "k9fill-reader").await;
+    let stranger = Importer::new(&pool, "k9fill-stranger").await;
+    fixture::make_human_operator(&pool, owner.agent).await;
+    fixture::make_human_operator(&pool, reader.agent).await;
+    let team = fixture::verb_team_group(&pool, "k9fill-team", owner.agent).await;
+    fixture::verb_team_group_add(&pool, team, reader.agent, "reader").await;
+    reader.group = team;
+    let owner = Importer {
+        group: team,
+        ..owner
+    };
+
+    for (who, visibility, doi) in [
+        (&reader, "group", "10.5555/fill-group"),
+        (&reader, "public", "10.5555/fill-public"),
+        (&stranger, "public", "10.5555/fill-stranger"),
+    ] {
+        let decl = |group| match visibility {
+            "public" => TenancyDecl::public(group),
+            _ => TenancyDecl::group(group),
+        };
+        let id = ext("doi", doi, None);
+        let (tx, first) = owner
+            .paper_open(decl(team), &id, doi, Some("T"), None)
+            .await
+            .expect("insert");
+        tx.commit().await.expect("commit");
+        let ExternalPaperImport::Inserted { paper_id } = first else {
+            panic!("a new document inserts: {first:?}");
+        };
+        let before = owner.footprint().await;
+        let (tx, r) = who
+            .paper_open(decl(who.group), &id, doi, Some("T"), Some("J. Ex."))
+            .await
+            .expect("report");
+        tx.commit().await.expect("commit");
+        assert_eq!(r, ExternalPaperImport::NotFilled { paper_id }, "{doi}");
+        assert_eq!(owner.footprint().await, before, "{doi}: nothing written");
+        // With nothing to fill there is nothing to refuse.
+        let (tx, r) = who
+            .paper_open(decl(who.group), &id, doi, Some("T"), None)
+            .await
+            .expect("no-op");
+        tx.commit().await.expect("commit");
+        assert_eq!(r, ExternalPaperImport::Unchanged { paper_id }, "{doi}");
+
+        let (tx, r) = owner
+            .paper_open(decl(team), &id, doi, Some("T"), Some("J. Ex."))
+            .await
+            .expect("fill");
+        tx.commit().await.expect("commit");
+        assert_eq!(r, ExternalPaperImport::Filled { paper_id }, "{doi}");
     }
 }

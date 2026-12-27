@@ -79,9 +79,15 @@ pub struct RetirementRecord {
     pub retired_into: Option<Uuid>,
     /// When the claim was retired.
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Why, within the kind (migration 489); `None` when the act named none.
+    /// Why, within the kind (migration 489); `None` when none is recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// The act that retired the claim named no cause: a `revision` whose
+    /// record is `live` and has none. `false` with no `cause` where that is not
+    /// known: a record from before migration 489 or typed afterwards, and a
+    /// `withdrawal`, whose acts do not record the cause they know.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cause_not_given: bool,
     /// `live` or `backfilled` (migration 489); `None` when not recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<String>,
@@ -343,6 +349,9 @@ impl ClaimRepository {
         }
         Ok(q.fetch_optional(executor).await?.map(
             |(kind, retired_into, retired_at, cause, provenance)| RetirementRecord {
+                cause_not_given: cause.is_none()
+                    && kind == crate::repos::claim::RETIRED_KIND_REVISION
+                    && provenance.as_deref() == Some("live"),
                 kind,
                 retired_into,
                 retired_at,

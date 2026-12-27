@@ -531,6 +531,9 @@ pub fn federated_call_error(
     e: crate::federation::client::FederationError,
 ) -> McpError {
     use crate::federation::client::FederationError as F;
+    // Under this crate's name, which the default filter keeps: some of the
+    // messages below send the caller's operator to the server log.
+    const TARGET: &str = "epigraph_mcp::federation";
     let (kind, message) = match e {
         F::Downstream(downstream) if downstream.code == ErrorCode::INTERNAL_ERROR => {
             return internal_error_logged(
@@ -546,7 +549,7 @@ pub fn federated_call_error(
         }
         F::Downstream(downstream) => {
             tracing::info!(
-                target: "mcp.federation",
+                target: TARGET,
                 extension,
                 tool,
                 code = downstream.code.0,
@@ -555,7 +558,7 @@ pub fn federated_call_error(
             return downstream;
         }
         F::CallTimeout { timeout, .. } => {
-            tracing::warn!(target: "mcp.federation", extension, tool, ?timeout, "federated call timed out");
+            tracing::warn!(target: TARGET, extension, tool, ?timeout, "federated call timed out");
             let message = format!(
                 "extension `{extension}` did not answer `{tool}` within {}s; the gateway \
                  abandoned the call. It may still have run in the extension, so check before \
@@ -567,7 +570,7 @@ pub fn federated_call_error(
             (McpErrorKind::Internal, message)
         }
         ref unreachable @ (F::Timeout(..) | F::Connect { .. }) => {
-            tracing::warn!(target: "mcp.federation", extension, tool, detail = %unreachable, "federated call could not reach the extension");
+            tracing::warn!(target: TARGET, extension, tool, detail = %unreachable, "federated call could not reach the extension");
             (
                 McpErrorKind::Unavailable,
                 format!(
@@ -577,7 +580,7 @@ pub fn federated_call_error(
             )
         }
         F::Exchange(ref detail) => {
-            tracing::warn!(target: "mcp.federation", extension, tool, detail = %detail, "federated call refused: no extension token");
+            tracing::warn!(target: TARGET, extension, tool, detail = %detail, "federated call refused: no extension token");
             (
                 McpErrorKind::Internal,
                 format!(
@@ -587,7 +590,7 @@ pub fn federated_call_error(
             )
         }
         F::Request(ref detail) => {
-            tracing::error!(target: "mcp.federation", extension, tool, detail = %detail, "federated call failed");
+            tracing::error!(target: TARGET, extension, tool, detail = %detail, "federated call failed");
             (
                 McpErrorKind::Internal,
                 format!(
@@ -856,6 +859,15 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
             epigraph_db::DbError::Refused { kind, message } => refused(kind, message),
             other => internal_error(other),
         },
+        // WFO08: the caller's payload asks for a plan write the definers do not
+        // make; the text names what they take.
+        e if e.is_plan_shape_refusal() => invalid_params(e.to_string()),
+        // An `alternative_of` or `shifted_to` a pair index refuses: a conflict
+        // with what is stored, in the repository's text.
+        e if e.is_pair_link_refusal() => match e {
+            epigraph_db::DbError::Refused { kind, message } => refused(kind, message),
+            other => internal_error(other),
+        },
         other => internal_error(other),
     }
 }
@@ -864,7 +876,9 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
 /// personal-group refusals (`DbError::is_personal_group_refusal`), carried as
 /// `IngestExecutorError::Repository`, take [`db_caller_error`]'s
 /// `INVALID_REQUEST`, as they do on every other tool, and so do 370's `AGS01`
-/// and 482's `LNK01`. Everything else stays
+/// and 482's `LNK01`; `WFO08` (what the plan definers do not write) is its
+/// `INVALID_PARAMS`, and an `alternative_of` or `shifted_to` that a pair index
+/// refuses an `INVALID_REQUEST` conflict. Everything else stays
 /// `INTERNAL_ERROR`, prefixed with `context`.
 ///
 /// The executor reaches the definer through `default_decl_for_author` (the
@@ -879,9 +893,20 @@ pub fn executor_caller_error(
         epigraph_ingest_executor::IngestExecutorError::Repository(db)
             if db.is_write_authority_refusal()
                 || db.is_agent_scope_refusal()
-                || db.is_source_claim_link_refusal() =>
+                || db.is_source_claim_link_refusal()
+                || db.is_plan_shape_refusal() =>
         {
             db_caller_error(db)
+        }
+        epigraph_ingest_executor::IngestExecutorError::Repository(db)
+            if db.is_pair_link_refusal() =>
+        {
+            match db {
+                epigraph_db::DbError::Refused { kind, message } => {
+                    refused(kind, format!("{context}: {message}"))
+                }
+                other => internal_error(other),
+            }
         }
         // U032: the caller's payload plans a content-less generation. A caller
         // error, so an agent stops retrying (the retry loop minted the stubs).
@@ -983,7 +1008,8 @@ pub fn to_service(e: &McpError) -> ServiceError {
 ///   mapped the write's error itself.
 /// * [`ServiceError::Fault`]: [`internal_error`] on the typed cause, so a coded
 ///   refusal is forwarded as written and anything else is redacted, exactly
-///   as when the call site mapped the error itself.
+///   as when the call site mapped the error itself. A pair index's refusal
+///   of a link is [`db_caller_error`]'s conflict.
 ///
 /// A free function rather than a `From` impl: both types are foreign to this
 /// crate (`McpError` is rmcp's `ErrorData`), so the orphan rule allows no impl
@@ -997,6 +1023,9 @@ pub fn from_service(e: ServiceError) -> McpError {
         ServiceError::InternalLogged { message, cause } => internal_error_logged(message, cause),
         ServiceError::Repository(e) => crate::claim_helper::visibility_caller_error(e),
         ServiceError::Write(e) => db_caller_error(e),
+        ServiceError::Fault(epigraph_service::errors::Fault::Db(e)) if e.is_pair_link_refusal() => {
+            db_caller_error(e)
+        }
         ServiceError::Fault(epigraph_service::errors::Fault::Db(e)) => internal_error(e),
         ServiceError::Fault(epigraph_service::errors::Fault::Sqlx(e)) => internal_error(e),
     }
@@ -1910,6 +1939,12 @@ mod tests {
             source: sqlx::Error::PoolTimedOut,
         })));
         assert_eq!(fault.message, INTERNAL_ERROR_MESSAGE);
+        let pair = from_service(ServiceError::Fault(Fault::Db(DbError::Refused {
+            kind: RefusalKind::State,
+            message: epigraph_db::PAIR_LINK_REFUSAL.into(),
+        })));
+        assert_eq!(pair.code, ErrorCode::INVALID_REQUEST);
+        assert_eq!(pair.message, epigraph_db::PAIR_LINK_REFUSAL);
 
         let samples = || {
             vec![

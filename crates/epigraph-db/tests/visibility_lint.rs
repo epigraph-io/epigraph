@@ -146,9 +146,12 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // read of both ends; its exempt reads are the identity's records in the
     // declared owner group, the dedup probe of the edge writers between two
     // ends the viewer reads, and the written edge read back.
+    // `import_paper_conn`'s is the identity's current holder in the declared
+    // owner group.
     ("external_identity.rs", "declare_conn"),
     ("external_identity.rs", "import_claim_conn"),
     ("external_identity.rs", "import_edge_conn"),
+    ("external_identity.rs", "import_paper_conn"),
     ("mass_function.rs", "list_claim_ids"),
     ("semantic_link.rs", "retract"),
     ("triple.rs", "index_counts"),
@@ -1080,12 +1083,10 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "external_identity.rs",
-        "import_paper_conn",
-        "WRITE (get-or-create) of one `papers` row in the scope its declared `TenancyDecl` \
-         names, on the importer's stamped connection (backlog 16f30831). Its one read of its \
-         own is the identity's current holder in that owner group, which 423's row policy \
-         filters; the paper goes through `find_in_scope` and `get_or_create_declaring`. It \
-         returns the id of the scope's own row and whether that row differs.",
+        "lock_claims",
+        "Row locks (`FOR NO KEY UPDATE`) on the claims `import_claim_conn` wrote, deduplicated \
+         onto or retired, on the importer's stamped transaction, whose row security decides which rows \
+         it can lock. No value of a row is returned.",
     ),
     (
         "external_identity.rs",
@@ -3050,9 +3051,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "edge.rs",
         "lock_link_endpoints",
-        "WRITE-PATH LOCK (backlog 54ae8f50), private to the create-or-get claim links: the shared \
-         half of the per-claim advisory link lock on both endpoints, on the writer's own \
-         transaction. Names no table, reads nothing back and returns nothing.",
+        "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the create-or-get claim links and \
+         the edge import: the shared half of the per-claim advisory link lock on both \
+         endpoints, on the writer's own transaction. Names no table, reads nothing back and returns nothing.",
     ),
     (
         "edge.rs",
@@ -3844,6 +3845,25 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "link_after_pair_refusal",
+        "WRITE-PATH READ, crate-private: what a create-or-get answers once a pair index refused its \
+         INSERT. Delegates the read to `readable_pair_link` and the error to `pair_refusal`.",
+    ),
+    (
+        "edge.rs",
+        "pair_refusal",
+        "WRITE-PATH READ, private: which refusal text a pair index's 23505 gets. It returns no \
+         row, only whether `readable_pair_link` found one.",
+    ),
+    (
+        "edge.rs",
+        "readable_pair_link",
+        "WRITE-PATH READ, private: the in-force link on the very pair the caller's INSERT \
+         collided with. The session's row security IS the bound here: a link the caller cannot \
+         read must come back as no row, so that the refusal says nothing of it.",
+    ),
+    (
+        "edge.rs",
         "create_if_absent_including_retracted_conn",
         "WRITE. create_if_absent_conn with a retracted row counting as present, for an \
          idempotent ingestion / decomposition RE-RUN that must never resurrect an edge its owner \
@@ -4509,6 +4529,12 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "atlas_map.rs",
+        "lock_all_maps_for_publish",
+        "NO TENANT ROW READ. Takes lock_map_for_publish's lock for every `groups` row that can \
+         have a map, for a seal on the maintenance connection; it returns nothing.",
+    ),
+    (
+        "atlas_map.rs",
         "lock_map_for_build",
         "NO ROW READ. Takes the session-level `pg_advisory_lock` on the same key as \
          lock_map_for_publish, so an operator build and the nightly's publish of one map \
@@ -4710,6 +4736,22 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          neighbourhood ids and counts. Called by `seal_claims_conn`, \
          bounded to the claims it sealed, and by `clear_sealed_conn`, both on the maintenance \
          connection. Which rows go depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_text_conn",
+        "WRITE, through `clear_atlas_runs`, plus the maps' `readable_set_epochs` counters; it \
+         returns a count. Called by `seal_claims_conn`, bounded to the runs that drew the claims it \
+         sealed, and by `clear_sealed_conn`, both on the maintenance connection. Which runs go \
+         depends on `claim_encryption`, not on who asks.",
+    ),
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_runs",
+        "WRITE. Private body of `clear_atlas_text_conn` and `clear_atlas_run_since_conn`: replaces \
+         sealed nodes' labels and every name in the `atlas_map_levels` documents, and the naming \
+         record in `atlas_map_runs.params`, of runs that drew a sealed claim; it returns run ids. \
+         Which runs go depends on `claim_encryption`, not on who asks.",
     ),
     (
         "seal_map_rows.rs",
@@ -5257,10 +5299,37 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "admin_cascade.rs",
+        "reverted_plan",
+        "READ of `security_events`: the id of the privatization plan one recorded revert batch \
+         names. Maintenance connection only, like `pending_replays`; no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "unchanged_while_held",
+        "READ of `claims` and `privatization_audit`: which of the given claims, those of one \
+         plan's revert, have a cached belief folded before the plan moved them. Maintenance \
+         connection only (the revert job and the replay); it returns ids the caller passed in.",
+    ),
+    (
+        "admin_cascade.rs",
+        "reverted_and_showing_their_cache",
+        "READ of `claims` and `privatization_audit`: which of the given claims an earlier batch \
+         of one plan's revert gave back and show their cached belief as `truth_value`. \
+         Maintenance connection only (the revert job and the replay); it returns ids the caller \
+         passed in.",
+    ),
+    (
+        "admin_cascade.rs",
         "widening_act",
         "READ of `security_events`: the claim ids one publicize or share act recorded, and when, \
-         for the replay of that act. Maintenance connection only, like `pending_replays`; no \
-         tenant content.",
+         for the replay of that act; for a batch of a plan's revert, from `privatization_audit`. \
+         Maintenance connection only, like `pending_replays`; no tenant content.",
+    ),
+    (
+        "admin_cascade.rs",
+        "record_plan_revert",
+        "INSERT INTO `security_events` through `record`: that one batch of a plan's revert moved \
+         claims, naming the plan and no claim. Maintenance connection only.",
     ),
     (
         "admin_cascade.rs",
@@ -5832,6 +5901,13 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          claim_visibility_cascade_app_role.rs`.",
     ),
     (
+        "scoped_belief.rs",
+        "delete_fold",
+        "DELETE of one `(frame, claim, scope)` fold in `ds_combined_beliefs`, never an override. \
+         Its control is the table's FORCE'd RLS, as for `delete_folds_of_claim`. The one caller \
+         is `submit_evidence`'s step 17, on its stamped transaction under the claim's lock.",
+    ),
+    (
         "divergence.rs",
         "delete_for_claim",
         "DELETE of one claim's `ds_bayesian_divergence` records, returning a count. The control \
@@ -6357,6 +6433,12 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          viewer, is the filter (a member sees its group's row and the public one and must \
          pick the declared scope's), and the row security of that transaction still \
          hides every other group's row. One id, no content.",
+    ),
+    (
+        "paper.rs",
+        "find_in_scope_ignoring_case",
+        "READ of one `papers` id, as `find_in_scope`: the same declared-scope predicate on the \
+         same stamped transaction, the DOI compared without regard to letter case.",
     ),
     (
         "paper.rs",
@@ -7652,13 +7734,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // content (423's row policy and claims' row security hide what the session
     // cannot read) and the read-back of the claim just written, each only
     // compared to decide the import; and the two writes, whose WITH CHECK
-    // judges the stamp. The declaration itself (`declare_conn`) is spliced.
+    // judges the stamp. The declaration itself (`declare_conn`) is spliced,
+    // after a row lock on the import's own claims (`lock_claims`).
+    ("external_identity.rs", "declare_conn", &["lock_claims"]),
     (
         "external_identity.rs",
         "import_claim_conn",
         &[
             "ClaimRepository::create_signed_reporting_conn",
             "ClaimRepository::supersede_act_conn",
+            "lock_claims",
             "lock_identity",
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_as(dynamic).fetch_optional",
@@ -7679,9 +7764,29 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::retract_by_id",
             "EdgeRepository::withdraw_edge_bbas_conn",
             "lock_identity",
+            "lock_link_endpoints",
             "sqlx::query_as(dynamic).fetch_all",
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_scalar(dynamic).fetch_optional",
+        ],
+    ),
+    // write (backlog 16f30831, K9 import), as above: the lock, the identity's
+    // current holder in the declared owner group, the paper of the declared
+    // scope and its compared fields, and the get-or-create, whose row security
+    // judges the stamp. The check before a fill is spliced on the viewer's
+    // writable set.
+    (
+        "external_identity.rs",
+        "import_paper_conn",
+        &[
+            "PaperRepository::find_in_scope",
+            "PaperRepository::find_in_scope_ignoring_case",
+            "PaperRepository::get_or_create_declaring",
+            "PaperRepository::get_or_create_stored",
+            "lock_identity",
+            "paper_fields",
+            "paper_fields",
+            "sqlx::query_as(dynamic).fetch_optional",
         ],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.
@@ -7714,11 +7819,26 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "pool::restore_statement_timeout",
         ],
     ),
+    // write: the publisher's own unpublished run, cleared in the transaction that publishes it, for
+    // the claims `claim_encryption` holds, whoever asks. It returns nothing to the caller. The
+    // counter read before it takes the viewer.
+    (
+        "seal_map_rows.rs",
+        "clear_atlas_run_since_conn",
+        &["Self::clear_atlas_runs"],
+    ),
     // exempt: a write path in EXPECTED_EXEMPTIONS.
     (
         "semantic_link.rs",
         "retract",
         &["sqlx::query_as(WITH).fetch_one"],
+    ),
+    // session: the `set_config(.., true)` time bound of the viewer-spliced look-up of
+    // people after it, as `atlas_serve.rs::read_co_owned_leaf_edges`; it reads no row.
+    (
+        "sources.rs",
+        "name_people",
+        &["sqlx::query(SELECT).execute"],
     ),
     // session: as `privatization.rs::select`.
     (
@@ -7790,7 +7910,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // session: as `search_by_goal_embedding_since` (above): MCP `find_workflow`'s hierarchical
-    // leg and the store-time workflow match (backlog b00aa40e).
+    // leg (backlog b00aa40e).
     (
         "workflow.rs",
         "search_hierarchical_by_embedding_scored",
@@ -7800,6 +7920,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "begin_exact_vector_scan",
             "begin_iterative_ivfflat",
         ],
+    ),
+    // session: `begin_bounded_scan` opens the transaction and sets its timeout; the one read
+    // after it is the viewer-spliced `sql`. The store-time goal match (backlog b8dfc935).
+    (
+        "workflow.rs",
+        "goal_match_candidates",
+        &["begin_bounded_scan"],
     ),
     // session: `begin_bounded_scan` opens the transaction and sets its timeout; the one read
     // after it is the viewer-spliced `sql`.

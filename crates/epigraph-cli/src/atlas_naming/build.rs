@@ -8,6 +8,7 @@ use anyhow::{ensure, Context};
 use epigraph_atlas_contract::{LevelDocument, SCHEMA_VERSION};
 use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, LevelDoc, NewMapRun};
 use epigraph_db::repos::atlas_naming::FinishedRun;
+use epigraph_db::repos::seal_map_rows::SealMapRowsRepository;
 use epigraph_db::{AtlasMapRepository, AtlasMeaningRepository, AtlasNamingRepository, Viewer};
 use serde_json::json;
 use sqlx::{Connection, PgConnection};
@@ -290,6 +291,10 @@ pub async fn name_and_write(
         )
         .await?;
     }
+    // The documents hold what the source run read, so the source's counters
+    // are the ones to compare. The texts and the names were read later.
+    SealMapRowsRepository::clear_atlas_run_since_conn(&mut tx, viewer, map, run_id, source.epochs)
+        .await?;
     AtlasMapRepository::finish_run(&mut tx, run_id).await?;
     tx.commit().await.context("commit the named run")?;
     out["applied"] = json!(true);

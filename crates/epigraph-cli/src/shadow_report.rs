@@ -384,8 +384,10 @@ pub struct ObstructionChanges {
 /// The sheaf shadow (see `sheaf_shadow`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct SheafShadow {
-    /// Today's cohomology computed exactly as the sheaf tool computes it
-    /// (coverage not computed: 1).
+    /// Today's cohomology from the sheaf tool's intervals, over every edge it
+    /// scans (coverage not computed: 1). The tool also sets competition inside
+    /// an alternative set aside (`epigraph_engine::alternative_competition`);
+    /// this counts it, so it can exceed the tool's figures.
     pub served_as_tool: SheafStats,
     /// Today's cohomology like for like with the candidate (`mass_on_missing`
     /// as the open-world mass).
@@ -1574,8 +1576,8 @@ async fn sheaf_edges(
         .collect())
 }
 
-/// One edge's obstruction exactly as the sheaf cohomology tool computes it
-/// today: each endpoint's interval from its cached `BetP`, Bel and Pl (`BetP`
+/// One edge's obstruction as the sheaf cohomology tool computes it today,
+/// before it sets competition inside an alternative set aside: each endpoint's interval from its cached `BetP`, Bel and Pl (`BetP`
 /// standing in for a missing one) and its `open_world_mass` column.
 fn tool_obstruction(
     ep: &epigraph_db::EpistemicEdgePairRow,
@@ -1653,9 +1655,10 @@ fn count_change(
 /// The sheaf shadow: the sheaf tool's cohomology as served today, beside the
 /// same computation over each candidate mode's intervals.
 ///
-/// * `served_as_tool`: today's cohomology exactly as the sheaf tool computes
-///   it (every edge `get_epistemic_edge_pairs` returns, intervals from the
-///   cache with `open_world_mass`); restricted to edges with both ends in
+/// * `served_as_tool`: today's cohomology from the sheaf tool's intervals
+///   (every edge `get_epistemic_edge_pairs` returns, intervals from the
+///   cache with `open_world_mass`), with the competition inside alternative
+///   sets that the tool lists apart still counted; restricted to edges with both ends in
 ///   scope when the run's scope is a list of ids.
 /// * `served`: today's cohomology like for like with the candidate: each
 ///   endpoint's cached Bel and Pl with `mass_on_missing` (the column the

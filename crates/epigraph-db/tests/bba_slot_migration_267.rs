@@ -21,6 +21,10 @@
 //! On the code before 267 every test fails: there `up_to(267)` is the head
 //! below it, so the slot columns the assertions read do not exist.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -66,6 +70,7 @@ async fn try_migrate(
 ) -> Result<(), sqlx::migrate::MigrateError> {
     let mut conn = pool.acquire().await.expect("acquire");
     let out = migrator.run(&mut *conn).await;
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

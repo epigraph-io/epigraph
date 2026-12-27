@@ -7,11 +7,22 @@
 -- refuses (55000, nothing changed, nothing recorded) if one of them is absent,
 -- is not SECURITY DEFINER, or has another body or path.
 --
--- Expect no row. A row means a body or path the repository's migrations do
--- not produce, or a lower-numbered migration that is not applied yet.
+-- WITH 459 APPLIED, expect no row.
+--
+-- BEFORE 459 (a database at 440 to 458), expect exactly these five, which 459
+-- re-states and 491 expects at 459's bodies:
+--   public.epigraph_agent_prompt_history(uuid)
+--   public.epigraph_record_legacy_succession(uuid, uuid, text, text)
+--   public.epigraph_register_agent_identity(bytea, uuid, text, text, text, bytea, jsonb)
+--   public.epigraph_role_agents_follow_lineage()
+--   public.epigraph_role_derived_memberships(uuid, timestamp with time zone)
+-- They go away when 459 is applied, which a run in number order does before 491.
+--
+-- ANY OTHER NAME IS DRIFT, and so is one of the five with 459 applied: a body
+-- or path the repository's migrations do not produce. STOP the deploy.
 --
 -- The second query lists each trigger function on a table of `public` that
--- pins no path. Expect no row there either (the migrations pin every one). 491
+-- pins no path. Expect no row there, before or after 459 (the migrations pin every one). 491
 -- does not refuse on it, but such a function runs on the path of the statement
 -- that fires it, so one that 491's functions fire stops finding unqualified
 -- names of `public`: pin its path before migrating.

@@ -3,10 +3,10 @@
 /// Why a `supersede_claim` caller replaces a claim. Recorded only, as the
 /// retired claim's `retired_cause` and the `supersedes` edge's
 /// `properties.kind`: the act and its cascade do the same for every cause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// There is no default: a caller who names none is recorded as naming none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupersedeCause {
-    /// The old claim was wrong. What a caller who names no cause gets.
-    #[default]
+    /// The old claim was wrong.
     Correction,
     /// The old claim was right when it was made; what it describes changed.
     Update,
@@ -29,18 +29,19 @@ impl SupersedeCause {
         }
     }
 
-    /// A request's optional `cause`: absent is [`Self::Correction`], and any
-    /// other text than the three is refused with a message that says so.
+    /// A request's optional `cause`: absent is `None`, never a guessed cause,
+    /// and any other text than the three is refused with a message that says so.
     ///
     /// # Errors
     /// The refusal's text.
-    pub fn from_request(cause: Option<&str>) -> Result<Self, String> {
+    pub fn from_request(cause: Option<&str>) -> Result<Option<Self>, String> {
         let Some(given) = cause else {
-            return Ok(Self::default());
+            return Ok(None);
         };
         Self::ALL
             .into_iter()
             .find(|c| c.as_str() == given)
+            .map(Some)
             .ok_or_else(|| {
                 "cause must be one of correction, update or restatement; nothing was written"
                     .to_string()
@@ -54,12 +55,9 @@ mod tests {
 
     #[test]
     fn a_request_names_one_of_the_three_or_none() {
-        assert_eq!(
-            SupersedeCause::from_request(None),
-            Ok(SupersedeCause::Correction)
-        );
+        assert_eq!(SupersedeCause::from_request(None), Ok(None));
         for c in SupersedeCause::ALL {
-            assert_eq!(SupersedeCause::from_request(Some(c.as_str())), Ok(c));
+            assert_eq!(SupersedeCause::from_request(Some(c.as_str())), Ok(Some(c)));
         }
         for bad in ["", "Correction", "refuted", " update"] {
             let refused = SupersedeCause::from_request(Some(bad)).expect_err(bad);

@@ -26,6 +26,20 @@
 //! stamps them. A claim that ages out of the window unscanned still has a NULL
 //! stamp, so the default sweep (NULL or older than 7 days) picks it up.
 //!
+//! # Pairs whose call failed
+//!
+//! A claim older than the window is taken again when a pair of it may be asked
+//! about again after a failed call (`MatchCandidateRepo::note_failed`: an hour
+//! later, or a week later once the pair is parked) and it has not been scanned for
+//! 7 days, which is when the default sweep may take it too. Only the timer of
+//! this mode is shipped, and the default sweep takes the newest claims first, so
+//! neither the stamp nor the window may be the end of a parked pair. The scan
+//! stamps the claim, so one whose pair no longer comes up is taken once a week and
+//! not by every run.
+//!
+//! Claims with a failed pair come after all others: they stay due for hours, and
+//! more of them than the cap would leave no place for a new claim.
+//!
 //! The last two criteria keep the cap for claims the matcher can score. A
 //! claim the eligibility gate drops would only cost stance-probe embedding
 //! calls before every pair it yields is discarded, and then be stamped. A
@@ -44,7 +58,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epigraph_core::labels::STATUS_CLAIM_LABELS;
+use epigraph_db::repos::corpus_stats::CROSS_SOURCE_SEED_RULE;
 use epigraph_db::repos::match_candidate::STRUCTURAL_LEVELS;
+use epigraph_db::MatchCandidateRepo;
 use epigraph_embeddings::EmbeddingService;
 use epigraph_engine::matching::calibration::{EligibilityConfig, MatcherConfig};
 use epigraph_engine::matching::pipeline::{run_pipeline, RunInputs, RunReport};
@@ -107,7 +123,9 @@ pub fn parse_window(s: &str) -> Result<Duration, String> {
 /// `eligibility` gate, oldest first, at most `cap`. A claim that waited for
 /// review counts from its commit as well (`candidate_decided_at`, migration
 /// 417; NULL on a claim that never waited), or one that waited longer than
-/// `window` would be left to the default sweep.
+/// `window` would be left to the default sweep. After them come the claims
+/// with a pair whose call failed, those of any age included that are to be
+/// scanned again for it (module docs).
 ///
 /// `eligibility` must be the `MatcherConfig` the run uses, so the drain and
 /// the matcher agree on what is matchable.
@@ -126,19 +144,36 @@ pub async fn select_recent_seeds(
     // the labels AND any `properties->>'event'` claim. Mirror that exactly.
     let matcher_gate = !eligibility.exclude_labels.is_empty();
     excluded.extend(eligibility.exclude_labels.iter().cloned());
+    let with_failures = MatchCandidateRepo::new(pool.clone())
+        .claims_with_failures()
+        .await?;
+    let ask_again: Vec<Uuid> = with_failures
+        .iter()
+        .filter_map(|&(id, again)| again.then_some(id))
+        .collect();
+    let with_failures: Vec<Uuid> = with_failures.into_iter().map(|(id, _)| id).collect();
     // `labels` is `text[] NOT NULL DEFAULT '{}'` (migration 001), so `&&`
     // never yields NULL here and an unlabelled claim is kept.
     sqlx::query_scalar(
         "SELECT id FROM claims
-         WHERE is_current
+         WHERE id IN (
+               SELECT id FROM claims
+               WHERE is_current
+                 AND last_match_scan_at IS NULL
+                 AND GREATEST(created_at, candidate_decided_at)
+                     > now() - make_interval(secs => $1)
+               UNION
+               SELECT id FROM claims
+               WHERE id = ANY($6)
+                 AND (last_match_scan_at IS NULL
+                      OR last_match_scan_at < now() - INTERVAL '7 days'))
+           AND is_current
            AND candidate_state = 'committed'
-           AND last_match_scan_at IS NULL
-           AND GREATEST(created_at, candidate_decided_at) > now() - make_interval(secs => $1)
            AND embedding IS NOT NULL
            AND NOT (labels && $2::text[])
            AND (NOT $4 OR (properties->>'event') IS NULL)
            AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($5::text[]))
-         ORDER BY created_at ASC, id ASC
+         ORDER BY id = ANY($7), NOT (id = ANY($6)), created_at ASC, id ASC
          LIMIT $3",
     )
     .bind(window.as_secs_f64())
@@ -146,6 +181,8 @@ pub async fn select_recent_seeds(
     .bind(cap)
     .bind(matcher_gate)
     .bind(&STRUCTURAL_LEVELS[..])
+    .bind(&ask_again)
+    .bind(&with_failures)
     .fetch_all(pool)
     .await
 }
@@ -174,21 +211,25 @@ pub async fn select_recent_seeds(
 /// # Errors
 /// The query failing.
 pub async fn select_due_seeds(pool: &PgPool, limit: i64) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(&due_seeds_sql())
+        .bind(&STRUCTURAL_LEVELS[..])
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+/// [`select_due_seeds`]'s query. A condition on which claims are seeds goes in
+/// [`CROSS_SOURCE_SEED_RULE`], which `system_stats` counts with too.
+#[must_use]
+pub fn due_seeds_sql() -> String {
+    format!(
         "SELECT id FROM claims
-         WHERE COALESCE(is_current, true) = true
-           AND candidate_state = 'committed'
-           AND (last_match_scan_at IS NULL
+         WHERE (last_match_scan_at IS NULL
                 OR last_match_scan_at < now() - INTERVAL '7 days')
-           AND embedding IS NOT NULL
-           AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($2::text[]))
+           AND {CROSS_SOURCE_SEED_RULE}
          ORDER BY created_at DESC
-         LIMIT $1",
+         LIMIT $2"
     )
-    .bind(limit)
-    .bind(&STRUCTURAL_LEVELS[..])
-    .fetch_all(pool)
-    .await
 }
 
 /// What one sweep pass runs the matcher with. Both the default sweep and
@@ -212,13 +253,16 @@ pub struct SweepInputs {
 /// next sweep moves forward. An error returns before the stamp, so a run that
 /// failed, or in which the model gave no usable verdict at all
 /// (`NoUsableVerdict`), leaves every seed due. A stamp drops a claim from
-/// `--recent` for good and from the default sweep for 7 days, so these seeds of
-/// a run that succeeds stay due as well:
+/// `--recent` for good, unless a parked pair of it is to be asked about again,
+/// and from the default sweep for 7 days, so these seeds of a run that succeeds
+/// stay due as well:
 ///
-/// - a seed of a pair whose model call failed or that the run did not reach;
+/// - a seed of a pair whose model call failed, in this run or in the last hour,
+///   or that the run did not reach, until the pair is parked;
 /// - a seed with a pair the model declined in this run
 ///   (`RunReport::given_up_pairs`) and no verdict on any other pair. The next
-///   run does not ask about that pair again and finishes the seed.
+///   run does not ask about that pair again and finishes the seed;
+/// - the same beside a pair this run parked (`RunReport::parked_pairs`).
 ///
 /// The blockers and the pair scorer both read on `scorer`, the sweep's
 /// maintenance session (its connection and bypass viewer together).
@@ -245,10 +289,20 @@ pub async fn sweep_seeds(
         },
     )
     .await?;
-    let given_up: HashSet<(Uuid, Uuid)> = report.given_up_pairs.iter().copied().collect();
+    let done_with: HashSet<(Uuid, Uuid)> = report
+        .given_up_pairs
+        .iter()
+        .chain(&report.parked_pairs)
+        .copied()
+        .collect();
     let mut unfinished: HashSet<Uuid> = HashSet::new();
-    for &(a, b) in report.unanswered_pairs.iter().chain(&report.unasked_pairs) {
-        let settled = given_up.contains(&(a, b));
+    for &(a, b) in report
+        .unanswered_pairs
+        .iter()
+        .chain(&report.unasked_pairs)
+        .chain(&report.waiting_pairs)
+    {
+        let settled = done_with.contains(&(a, b));
         unfinished.extend(
             [a, b]
                 .into_iter()
@@ -261,10 +315,13 @@ pub async fn sweep_seeds(
         .filter(|id| !unfinished.contains(id))
         .collect();
     if inputs.stamp && !scanned.is_empty() {
-        sqlx::query("UPDATE claims SET last_match_scan_at = now() WHERE id = ANY($1)")
-            .bind(&scanned)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "UPDATE claims SET last_match_scan_at = now() WHERE id IN \
+             (SELECT id FROM claims WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE)",
+        )
+        .bind(&scanned)
+        .execute(pool)
+        .await?;
     }
     Ok(report)
 }

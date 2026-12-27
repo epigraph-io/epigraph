@@ -250,6 +250,13 @@ async fn custodial_supersede_replaces_the_hand_sql(pool: PgPool) {
         "world/public, credited to the custodian who wrote it, current"
     );
     assert!(!current(&pool, c_ret).await, "the predecessor is retired");
+    let cause: Option<String> =
+        sqlx::query_scalar("SELECT retired_cause FROM claims WHERE id = $1")
+            .bind(c_ret)
+            .fetch_one(&pool)
+            .await
+            .expect("the predecessor's cause");
+    assert_eq!(cause, None, "a custodial supersession names no cause");
     // Backlog 73085534: the custodian who restated the claim is recorded as
     // the successor's AUTHORED edge, in the act's transaction.
     let authored: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(

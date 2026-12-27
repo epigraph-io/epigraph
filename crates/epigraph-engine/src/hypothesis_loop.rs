@@ -12,9 +12,9 @@
 //!
 //! * **The transaction.** Every function takes the caller's connection and
 //!   commits nothing. A route hands in the transaction it stamped with the
-//!   caller's viewer; a command hands in one on its maintenance connection. A
-//!   function that writes must be handed a transaction, so that a failure
-//!   leaves nothing behind.
+//!   caller's viewer, and a command the one it stamped with the agent it runs
+//!   as. A function that writes must be handed a transaction, so that a
+//!   failure leaves nothing behind.
 //! * **Who may do it.** The authority gate (scope, the hypothesis's
 //!   writability, the author's identity) is the surface's, before it calls. The
 //!   one exception is [`promote`], which reads the standing again on its own

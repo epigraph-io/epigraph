@@ -357,7 +357,7 @@ pub use sources::{
     SourceAuthor, SourceCursor, SourceDetail, SourceEntry, SourceKind, SourceOverviewRepository,
     SourcePage, SourcePeople, SourcePerson, SourceQuery, SourceScope,
     SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX, SOURCE_AUTHORS_MAX,
-    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX,
+    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX, SOURCE_PEOPLE_STATEMENT_TIMEOUT,
 };
 pub use submit_idempotency::SubmitIdempotencyRepository;
 pub use trace::{ReasoningTraceRepository, TraceProvenanceStep};
@@ -366,10 +366,11 @@ pub use webhook::{WebhookSubscriptionRepository, WebhookSubscriptionRow};
 pub use workflow::{
     hierarchical_outcome_variance, validate_outcome_idempotency_key, validate_outcome_metrics,
     ExecutedClaim, FlatWorkflowClaim, FrozenPlanEdgeRow, FrozenPlanRead, FrozenPlanRow,
-    HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
-    HierarchicalWorkflowRow, NewHierarchicalOutcomeReport, PlanStructureEdgeRow, ReporterStanding,
-    ResolvedStep, ScoredHierarchicalWorkflowRow, WorkflowGoalEmbeddingHit, WorkflowListRow,
-    WorkflowRecallResult, WorkflowReferenceRow, WorkflowRepository,
+    GoalMatchCandidate, HierarchicalOutcomeCounters, HierarchicalOutcomeRecord,
+    HierarchicalOutcomeResult, HierarchicalWorkflowRow, NewHierarchicalOutcomeReport,
+    PlanStructureEdgeRow, ReporterStanding, ResolvedStep, ScoredHierarchicalWorkflowRow,
+    WorkflowGoalEmbeddingHit, WorkflowListRow, WorkflowRecallResult, WorkflowReferenceRow,
+    WorkflowRepository,
 };
 
 // Privacy / encryption repositories

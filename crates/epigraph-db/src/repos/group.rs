@@ -230,45 +230,34 @@ impl GroupRepository {
         Ok(rows)
     }
 
-    /// How many groups have owed a re-key for longer than `older_than_days`.
+    /// How many groups of the whole instance have owed a re-key for more than
+    /// seven days, or `None` when the definer's owner is not a member of
+    /// `epigraph_maintenance` and so cannot count all of them.
     ///
     /// Feeds the `epigraph_groups_reseal_required` gauge (FINAL-PLAN §6.7
-    /// point 2), which counts groups where `reseal_required_at` is non-NULL
-    /// **and older than 7 days**. The age clause is the whole point of the
-    /// instrument: a fresh obligation is a normal operational state, an
-    /// obligation a week old is one nobody is servicing, and a gauge without it
-    /// alerts on the former.
+    /// point 2). The age clause is the whole point of the instrument: a fresh
+    /// obligation is a normal operational state, an obligation a week old is
+    /// one nobody is servicing, and a gauge without it alerts on the former.
     ///
-    /// No `Viewer`, and no `-- VISIBILITY-EXEMPT:` marker either. `groups`
-    /// carries neither `visibility` nor `owner_group_id` — it is not in
-    /// migration 062's `tier_a` array and
-    /// `crates/epigraph-db/tests/schema_contract.rs::GROUPS` pins its twelve
-    /// columns — so there is no predicate a `Viewer` could be spent on, and an
-    /// unnecessary exemption would redden `visibility_lint.rs`'s exact
-    /// `EXPECTED_EXEMPTIONS` set. The table's enforcement is migration 077's
-    /// `groups_tenancy` policy. A fleet-wide count is also the measurement the
-    /// operator wants: a viewer-scoped gauge would report one tenant's backlog
-    /// and label it the instance's.
+    /// The count, and the seven days, are migration 504's SECURITY DEFINER
+    /// `public.epigraph_groups_reseal_overdue()`. `groups` is under FORCE ROW
+    /// LEVEL SECURITY and the sampler has no viewer to stamp, so the definer
+    /// counts every group and returns that one number. The window is fixed in
+    /// its body and does not depend on session settings.
+    ///
+    /// Do not fall back to a direct `SELECT` on `groups` when the function is
+    /// missing: that count would be of what the session reads, not of the
+    /// instance.
     ///
     /// # Errors
-    /// Returns `DbError::QueryFailed` if the database query fails.
+    /// Returns `DbError::QueryFailed` if the call fails, as on a database
+    /// below migration 504.
     #[instrument(skip(pool))]
-    pub async fn count_reseal_required_older_than(
-        pool: &PgPool,
-        older_than_days: i32,
-    ) -> Result<i64, DbError> {
-        let row: (i64,) = sqlx::query_as(
-            r#"
-            SELECT count(*)
-            FROM groups
-            WHERE reseal_required_at IS NOT NULL
-              AND reseal_required_at < now() - make_interval(days => $1)
-            "#,
-        )
-        .bind(older_than_days)
-        .fetch_one(pool)
-        .await?;
+    pub async fn count_reseal_overdue(pool: &PgPool) -> Result<Option<i64>, DbError> {
+        let n: Option<i64> = sqlx::query_scalar("SELECT public.epigraph_groups_reseal_overdue()")
+            .fetch_one(pool)
+            .await?;
 
-        Ok(row.0)
+        Ok(n)
     }
 }

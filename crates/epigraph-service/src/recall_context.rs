@@ -187,6 +187,15 @@ pub struct RecallWithContextParams {
     /// with `frame_id`. The perspective's source/locality reliability re-weights
     /// each hit's BBAs on-read.
     pub perspective_id: Option<String>,
+    /// Optional. `true` adds to each hit you can fold `lensed_belief` with
+    /// `kind` `"viewer"`: the claim's belief folded on read from every input
+    /// YOU may read, including inputs narrower than the claim (an edge
+    /// co-owned by two of your groups) that the shared belief never folds.
+    /// Absent on a compound hit (a paragraph with atoms) or one with no input
+    /// you may read.
+    /// Never stored; retrieval, rerank and `min_truth` stay on the shared
+    /// belief. Cannot be combined with `frame_id` or `perspective_id`.
+    pub viewer_lens: Option<bool>,
     /// When set, after the normal ANN seed retrieval, follow outgoing
     /// supports/corroborates/elaborates edges up to this many hops from each
     /// ANN seed and fold the reached claims into the candidate pool (deduped
@@ -453,9 +462,10 @@ pub struct RecallWithContextResponse {
     /// (#493) — when the process has no `ScopedPool`, or when the insert fails.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recall_event_id: Option<String>,
-    /// The optional reads that failed, so this page is partial:
-    /// `candidate_state` (no claim is marked as waiting or rejected). Absent
-    /// when none did.
+    /// `candidate_state` when that optional read failed, so no claim on this
+    /// page is marked as waiting or rejected; absent otherwise. The page's
+    /// other optional reads (lens, dispute, parents) are only logged when they
+    /// fail, not named here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<&'static str>,
 }
@@ -480,8 +490,9 @@ pub struct RecallHit {
     /// was off/skipped. Surfaced alongside, NOT instead of, belief/truth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verdict: Option<epigraph_engine::rerank::Groundedness>,
-    /// Per-hit belief under the requested `(frame, perspective)` lens. Present
-    /// only when a lens was supplied; omitted (not null) otherwise so a
+    /// Per-hit belief under the requested lens: `(frame, perspective)`, or the
+    /// caller's own (`viewer_lens`), which a compound hit or one with no input
+    /// the caller may read does not have. Present only when a lens was supplied; omitted (not null) otherwise so a
     /// lens-free recall is byte-identical to today. Surfaced ALONGSIDE the
     /// global `truth_value`, not instead of it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -977,6 +988,12 @@ pub async fn recall_with_context_post_embed(
     let epistemic_limit = params.epistemic_limit.unwrap_or(4).max(1);
     let neighbor_paragraphs_limit = params.neighbor_paragraphs_limit.unwrap_or(16);
 
+    // Before `resolve_lens`, whose existence reads a refused pair must not reach.
+    crate::lens::wants_viewer_lens(
+        params.viewer_lens,
+        params.frame_id.as_deref(),
+        params.perspective_id.as_deref(),
+    )?;
     let lens =
         crate::lens::resolve_lens(params.frame_id.as_deref(), params.perspective_id.as_deref())?;
     if let Some((frame_id, perspective_id)) = lens {
@@ -1045,6 +1062,11 @@ pub async fn recall_with_context_core(
     // Same placement, for the same reason.
     reject_diverse_with_paper_doi_filter(params)?;
     reject_space_combinations(params, space)?;
+    let viewer_lens = crate::lens::wants_viewer_lens(
+        params.viewer_lens,
+        params.frame_id.as_deref(),
+        params.perspective_id.as_deref(),
+    )?;
     // The dimension of the vectors actually searched, which is what the
     // response and the audit row report.
     let centroid_dim = space.map_or(centroid_dim, StoredSpace::dimension);
@@ -1655,6 +1677,17 @@ pub async fn recall_with_context_core(
                     "lensed belief batch failed; serving null lens for this page"
                 );
             }
+        }
+    }
+
+    // The caller's own lens (backlog c08ba5fa), exclusive with the one above:
+    // one batch for the page, under the same degrade-not-fail rule.
+    if viewer_lens {
+        let claim_ids: Vec<Uuid> = results.iter().map(|h| h.paragraph_id).collect();
+        let (mut by_claim, _failed) =
+            crate::lens::viewer_lensed_page(&mut read, viewer, &claim_ids).await?;
+        for hit in &mut results {
+            hit.lensed_belief = by_claim.remove(&hit.paragraph_id);
         }
     }
 

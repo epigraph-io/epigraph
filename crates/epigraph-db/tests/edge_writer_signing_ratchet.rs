@@ -391,8 +391,9 @@ const DB_REGISTER: &[DbSite] = &[
     },
     // A workflow edit's link between two of a plan's own claims, attested by
     // its caller (`edge_signature::insert_plan_claim_link_by_definer_conn`).
+    // Migration 505 re-states 482's body; the INSERT is unchanged.
     DbSite {
-        migration: "482_public_claim_links_source_owned.sql",
+        migration: "505_plan_claim_link_relationships.sql",
         function: "epigraph_add_plan_claim_link",
         count: 1,
         status: CallerAttested,
