@@ -578,6 +578,12 @@ async fn a_decision_that_loses_while_wiring_is_told_to_retry(pool: PgPool) {
         fault(&pool, &["mass_functions"], sqlstate, message).await;
         let got = call(&client, tool, &args).await;
         assert!(right_answer(tool, sqlstate, &got), "{sqlstate}: {got:?}");
+        if sqlstate == "XX000" {
+            // The caller learns which link to leave out, not the fault's text.
+            let said = &got.as_ref().expect_err("refused").message;
+            assert!(said.contains(&link.to_string()), "{said}");
+            assert!(!said.contains(message), "{said}");
+        }
         no_fault(&pool).await;
         let state: String =
             sqlx::query_scalar("SELECT candidate_state::text FROM edges WHERE id = $1")

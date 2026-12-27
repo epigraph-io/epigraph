@@ -534,7 +534,8 @@ pub async fn forget_convention(
     }))
 }
 
-/// List workflow skills.
+/// List workflow skills: the committed ones. A workflow that waits for review
+/// or was rejected (migration 417) is not offered as a skill.
 ///
 /// `GET /api/v1/skills`
 pub async fn list_skills(
@@ -559,6 +560,7 @@ pub async fn list_skills(
         &viewer,
         params.min_truth,
         params.category.as_deref(),
+        true,
         params.limit,
     )
     .await
@@ -579,8 +581,8 @@ pub async fn list_skills(
     Ok(Json(results))
 }
 
-/// The flat workflow `share_skill` may copy: labelled `workflow`, public and
-/// current. A claim the caller cannot read and one that is no workflow are the
+/// The flat workflow `share_skill` may copy: labelled `workflow`, public,
+/// current and committed. A claim the caller cannot read and one that is no workflow are the
 /// same 404.
 async fn shareable_workflow(
     conn: &mut sqlx::PgConnection,
@@ -604,6 +606,13 @@ async fn shareable_workflow(
         return Err(ApiError::Conflict {
             reason: "this workflow is retired or superseded, and a shared copy would be current; \
                      share its current version. Nothing was written"
+                .to_string(),
+        });
+    }
+    if workflow.candidate_state != "committed" {
+        return Err(ApiError::Conflict {
+            reason: "this workflow is not committed (it waits for review, or was rejected), and a \
+                     shared copy would be; share it once it is committed. Nothing was written"
                 .to_string(),
         });
     }
@@ -631,11 +640,12 @@ fn source_changed() -> ApiError {
 /// (`ClaimRepository::resolve_visibility_choice`): a team the sharer may not
 /// write is refused, and a personal group is never one.
 ///
-/// # Only a current, public workflow
+/// # Only a current, public, committed workflow
 ///
 /// The copy is current and labelled `workflow`, so sharing a retired workflow
 /// would bring it back, and sharing any other claim would list it as a skill.
-/// Both are refused.
+/// Both are refused. So is a workflow that waits for review or was rejected
+/// (migration 417): the copy would be live without the review.
 ///
 /// The copy is public, so copying a private workflow would publish it on the
 /// word of anyone who can read it. That is `publicize_claims`' act, under its

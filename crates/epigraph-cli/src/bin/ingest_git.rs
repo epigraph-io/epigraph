@@ -1684,12 +1684,15 @@ struct ClaimBrief {
     agent_id: Uuid,
     content_hash: String,
     first_line: String,
+    /// `candidate` or `rejected`; the server sends none for a committed claim.
+    #[serde(default)]
+    candidate_state: Option<String>,
 }
 
 impl NamingClaim {
-    /// The current claim to ask an operator about: this one, or the one that
-    /// replaced it. A retracted claim has none.
-    fn standing(&self) -> Option<&ClaimBrief> {
+    /// This claim, or the current one that replaced it. A retracted claim has
+    /// none.
+    fn current(&self) -> Option<&ClaimBrief> {
         if self.is_current {
             Some(&self.claim)
         } else {
@@ -1700,6 +1703,29 @@ impl NamingClaim {
     /// Whether it was replaced, but by no current claim this token writes.
     fn replaced_elsewhere(&self) -> bool {
         self.replaced && self.replaced_by.is_none()
+    }
+
+    /// The current claim to ask an operator about, when it is committed.
+    fn standing(&self) -> Option<&ClaimBrief> {
+        self.current().filter(|c| c.candidate_state.is_none())
+    }
+
+    /// The current claim when it is not committed: it waits for review or was
+    /// rejected, so it stands for no commit.
+    fn uncommitted(&self) -> Option<&ClaimBrief> {
+        self.current().filter(|c| c.candidate_state.is_some())
+    }
+}
+
+impl ClaimBrief {
+    /// Why a claim that is not committed stops the run, and what to do.
+    fn review_reason(&self) -> &'static str {
+        if self.candidate_state.as_deref() == Some("rejected") {
+            "was rejected in review, so the run does not store the commit; take `commit_hash` out \
+             of its properties to store the commit all the same"
+        } else {
+            "waits for review; commit or reject it first"
+        }
     }
 }
 
@@ -1983,7 +2009,8 @@ fn shortened(lines: &[String]) -> Vec<String> {
 
 /// What a run does with the commits that a claim names. A claim is the commit's
 /// only by the rule of `ClaimRepository::claims_naming_commits` or by the
-/// operator's word.
+/// operator's word, and only while it is committed: one that waits for review or
+/// was rejected refuses the run.
 struct Settling<'a> {
     filter: &'a EmailFilter,
     /// The claims the operator confirms, by commit hash (`--commit-claim`), and
@@ -2025,9 +2052,9 @@ impl Settling<'_> {
         }
     }
 
-    /// `commit` has neither a record nor a current claim of its own: it takes
-    /// the claim the operator confirmed, or the run is to be refused. `own` are
-    /// its own claims, none of them current.
+    /// `commit` has neither a record nor a current committed claim of its own:
+    /// it takes the claim the operator confirmed, or the run is to be refused.
+    /// `own` are its own claims, none of them both current and committed.
     fn settle(&mut self, commit: &ParsedCommit, own: &[&NamingClaim], others: &[&NamingClaim]) {
         let sha = &commit.hash;
         // The text this tool writes for the commit: for a linked author, before
@@ -2047,6 +2074,12 @@ impl Settling<'_> {
             .map(|c| ("the commit's own claim", c))
             .chain(others.iter().map(|c| ("claim", c)))
         {
+            if let Some(claim) = named.uncommitted() {
+                if listed.insert(claim.claim_id) {
+                    entries.push(format!("  - {sha}: {claim} {}", claim.review_reason()));
+                }
+                continue;
+            }
             let Some(claim) = named.standing() else {
                 continue;
             };
@@ -2103,7 +2136,8 @@ impl Settling<'_> {
             return Err(format!(
                 "nothing was written: {} claims name commits of this run that neither a submit \
                  record of this token nor a current claim with the commit's author and text \
-                 stands for. Read each claim yourself, never confirm from a script.\n\
+                 stands for. One that waits for review or was rejected cannot be confirmed: its \
+                 line says what to do. Read each claim yourself, never confirm from a script.\n\
                  If it is the commit's: run again with --commit-claim <sha>=<claim> as listed, \
                  and with --commit-claim-differs <sha> too when its text is not the commit's.\n\
                  If it is not: take `commit_hash` out of the properties of the claim, or of the \
@@ -3629,7 +3663,9 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     // answered with the claim it has when this token has a record of it, or
     // when a current claim has the packet's author and content. Another claim
     // that names it may be its import under another agent, or not be about it
-    // at all: that is the operator's to say, never this run's.
+    // at all: that is the operator's to say, never this run's. A claim that
+    // waits for review would make the submit fail part-way, and a rejected one
+    // is a reviewer's no, so both stop the run here.
     let naming = claims_naming(&client, &args.endpoint, &run_agents[0].0, &commits).await?;
     let mut settling = Settling {
         filter: &filter,
@@ -3652,13 +3688,15 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         let (own, others): (Vec<&NamingClaim>, Vec<&NamingClaim>) = claims.iter().partition(|c| {
             Some(c.claim.agent_id) == author && c.claim.content_hash == content_hash
         });
-        if own.iter().any(|c| c.is_current) {
+        if own.iter().any(|c| c.is_current && c.standing().is_some()) {
             credited.remove(&packet);
             settling.leave(commit, &others);
             settling.pass_over(commit, &others);
             continue;
         }
-        let to_settle = !own.is_empty() || others.iter().any(|c| c.standing().is_some());
+        // Whatever its state: one that waits for review or was rejected stops
+        // the run here, before its first write.
+        let to_settle = !own.is_empty() || others.iter().any(|c| c.current().is_some());
         if (to_settle || others.iter().any(|c| c.replaced_elsewhere()))
             && !run_agents[0]
                 .0

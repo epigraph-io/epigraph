@@ -15,7 +15,7 @@
 //!
 //! # What a docket item is (operator ruling on backlog 5ac26a10, part c)
 //!
-//! A current claim the viewer reads is a docket item iff it is NOT labelled
+//! A current, committed claim the viewer reads is a docket item iff it is NOT labelled
 //! [`RULING_LABEL`], is NOT labelled [`DECISION_RECORD_LABEL`], and ANY of:
 //!
 //! 1. it carries [`DOCKET_LABEL`];
@@ -29,8 +29,8 @@
 //! A claim labelled `decision` alone is a RECORD of a decision already taken,
 //! not a question, until a dossier or a ruling puts it on the docket. Terms 4
 //! and 5 count exactly the companions [`RulingsDocketRepository::rulings_for`]
-//! and [`RulingsDocketRepository::dossiers_for`] read: current, group
-//! visibility, and readable by the viewer. A viewer who cannot read an
+//! and [`RulingsDocketRepository::dossiers_for`] read: current, committed,
+//! group visibility, and readable by the viewer. A viewer who cannot read an
 //! item's only dossier therefore does not see a `decision`-only item.
 //!
 //! The predicate starts with a GIN-usable prefilter, `labels &&` [`DOCKET_LABELS`]
@@ -38,6 +38,15 @@
 //! 4 and 5 only decide `decision`-only claims. That loses nothing: a dossier
 //! or a ruling is only ever written on a claim that passes the record gate,
 //! which needs one of those labels.
+//!
+//! # What waits for review is not on the docket
+//!
+//! The item and both companions must be `committed` (migration 417). A ruling
+//! or a dossier that waits for review, or was rejected, decides nothing about
+//! its item: the item keeps the status it has without it. A question that waits
+//! is listed once it is committed. Until then all three are in the review
+//! queue (`CandidateStateRepository::list_queue`), and any reader that returns
+//! the claim itself marks it.
 //!
 //! Nothing here derives status, picks the current ruling or groups clusters:
 //! the route does that over these rows, so one rule serves the list, the
@@ -120,8 +129,8 @@ pub struct DocketCompanionRow {
 /// groups once.
 ///
 /// The companion subqueries copy [`RulingsDocketRepository::rulings_for`]'s
-/// filter exactly (label, `visibility = 'group'`, current, an object body,
-/// the lower-cased `item_id` text): a PUBLIC claim shaped like a ruling must
+/// filter exactly (label, `visibility = 'group'`, current, committed, an
+/// object body, the lower-cased `item_id` text): a PUBLIC claim shaped like a ruling must
 /// not put a record on the docket for every viewer, and a dossier filed with
 /// an upper-case item id still counts.
 #[must_use]
@@ -131,6 +140,7 @@ pub fn item_predicate() -> String {
         r#"c.labels && ARRAY['{DOCKET_LABEL}', '{decision}', '{needed}', '{conflict}']::text[]
               AND NOT c.labels && ARRAY['{RULING_LABEL}', '{DECISION_RECORD_LABEL}']::text[]
               AND COALESCE(c.is_current, true)
+              AND c.candidate_state = 'committed'
               AND (c.labels && ARRAY['{DOCKET_LABEL}', '{needed}', '{conflict}']::text[]
                    OR c.labels @> ARRAY['{decision}', '{BACKLOG_LABEL}']::text[]
                    OR EXISTS (
@@ -138,6 +148,7 @@ pub fn item_predicate() -> String {
                        WHERE d.labels @> ARRAY['{DOSSIER_LABEL}']::text[]
                          AND d.visibility = 'group'
                          AND COALESCE(d.is_current, true)
+                         AND d.candidate_state = 'committed'
                          AND jsonb_typeof(d.properties -> 'dossier') = 'object'
                          AND lower(d.properties -> 'dossier' ->> 'item_id') = c.id::text
                          /* {{VISIBILITY:d}} */)
@@ -146,6 +157,7 @@ pub fn item_predicate() -> String {
                        WHERE r.labels @> ARRAY['{RULING_LABEL}']::text[]
                          AND r.visibility = 'group'
                          AND COALESCE(r.is_current, true)
+                         AND r.candidate_state = 'committed'
                          AND jsonb_typeof(r.properties -> 'ruling') = 'object'
                          AND lower(r.properties -> 'ruling' ->> 'item_id') = c.id::text
                          /* {{VISIBILITY:r}} */))"#
@@ -205,7 +217,7 @@ impl RulingsDocketRepository {
     }
 
     /// The docket item `id`: `None` when it is absent, hidden from `viewer`,
-    /// superseded, or not a docket item ([`item_predicate`]).
+    /// superseded, not committed, or not a docket item ([`item_predicate`]).
     ///
     /// # Errors
     /// `DbError::QueryFailed` on a database failure.
@@ -235,7 +247,7 @@ impl RulingsDocketRepository {
         Ok(q.fetch_optional(executor).await?)
     }
 
-    /// Every current ruling claim `viewer` reads for any of `item_ids`, in no
+    /// Every current, committed ruling claim `viewer` reads for any of `item_ids`, in no
     /// particular order (the route orders them).
     ///
     /// # Errors
@@ -248,7 +260,7 @@ impl RulingsDocketRepository {
         Self::companions_for(executor, viewer, RULING_LABEL, "ruling", item_ids).await
     }
 
-    /// Every current dossier claim `viewer` reads for any of `item_ids`, in no
+    /// Every current, committed dossier claim `viewer` reads for any of `item_ids`, in no
     /// particular order (the route orders them).
     ///
     /// # Errors
@@ -261,7 +273,7 @@ impl RulingsDocketRepository {
         Self::companions_for(executor, viewer, DOSSIER_LABEL, "dossier", item_ids).await
     }
 
-    /// The shared companion read: current, GROUP-visible claims labelled
+    /// The shared companion read: current, committed, GROUP-visible claims labelled
     /// `label` whose `properties -> key -> item_id` names one of `item_ids`.
     /// `key` is one of two literals chosen above, bound as a parameter all the
     /// same.
@@ -294,6 +306,7 @@ impl RulingsDocketRepository {
             WHERE c.labels @> ARRAY[$1::text]
               AND c.visibility = 'group'
               AND COALESCE(c.is_current, true)
+              AND c.candidate_state = 'committed'
               AND jsonb_typeof(c.properties -> $2::text) = 'object'
               AND lower(c.properties -> $2::text ->> 'item_id') = ANY($3::text[])
               /* {VISIBILITY:c} */

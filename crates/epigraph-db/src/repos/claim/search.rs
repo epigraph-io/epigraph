@@ -116,6 +116,10 @@ pub struct ClaimBrief {
     pub content_hash: String,
     /// The first line of its content, up to 200 characters.
     pub first_line: String,
+    /// `candidate` (it waits for review) or `rejected` (migration 417); absent
+    /// for a committed claim. Neither of the two stands for anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// A claim that names a git commit, see
@@ -162,6 +166,12 @@ impl ClaimRepository {
     /// Another claim that was replaced by none the caller writes stops nothing,
     /// because nobody could confirm it; the ingester reports it.
     ///
+    /// A claim that waits for review, or was rejected, is no commit's claim and
+    /// cannot be confirmed as one. It is listed with its state, because the
+    /// ingester refuses the commit when such a claim names it: the submit would
+    /// refuse a text that waits, and a text that a reviewer rejected is not
+    /// stored again by a run.
+    ///
     /// One statement for all the hashes on purpose: `properties ->>` is no index
     /// condition under row security, so each call reads the claims of the
     /// viewer's groups.
@@ -178,12 +188,18 @@ impl ClaimRepository {
             return Ok(found);
         }
         let sql = viewer.splice(
-            "SELECT c.properties->>'commit_hash', COALESCE(c.is_current, true), \
-                    c.id, c.agent_id, encode(c.content_hash, 'hex'), \
-                    left(split_part(c.content, E'\\n', 1), 200), \
-                    r.id, r.agent_id, encode(r.content_hash, 'hex'), \
-                    left(split_part(r.content, E'\\n', 1), 200), \
+            "SELECT c.properties->>'commit_hash' AS commit_hash, \
+                    COALESCE(c.is_current, true) AS is_current, \
+                    c.id AS named_id, c.agent_id AS named_agent_id, \
+                    encode(c.content_hash, 'hex') AS named_content_hash, \
+                    left(split_part(c.content, E'\\n', 1), 200) AS named_first_line, \
+                    NULLIF(c.candidate_state::text, 'committed') AS named_candidate_state, \
+                    r.id AS by_id, r.agent_id AS by_agent_id, \
+                    encode(r.content_hash, 'hex') AS by_content_hash, \
+                    left(split_part(r.content, E'\\n', 1), 200) AS by_first_line, \
+                    NULLIF(r.candidate_state::text, 'committed') AS by_candidate_state, \
                     COALESCE(NOT c.is_current AND c.retired_kind = ANY($3), false) \
+                         AS replaced \
                FROM claims c \
                LEFT JOIN LATERAL ( \
                     WITH RECURSIVE line(id) AS ( \
@@ -193,7 +209,7 @@ impl ClaimRepository {
                          SELECT k.retired_into FROM line JOIN claims k ON k.id = line.id \
                           WHERE NOT k.is_current AND k.retired_kind = ANY($3) \
                                 /* {VISIBILITY:k} */) \
-                    SELECT k.id, k.agent_id, k.content_hash, k.content \
+                    SELECT k.id, k.agent_id, k.content_hash, k.content, k.candidate_state \
                       FROM line JOIN claims k ON k.id = line.id \
                      WHERE COALESCE(k.is_current, true) AND k.owner_group_id = ANY($2) \
                            /* {VISIBILITY:k} */ \
@@ -219,27 +235,31 @@ impl ClaimRepository {
             q = q.bind(g);
         }
         for row in q.fetch_all(conn).await? {
-            // The columns of one claim from `at` on, if there is one.
-            let brief = |at: usize| -> Result<Option<ClaimBrief>, sqlx::Error> {
-                let Some(claim_id) = row.try_get(at)? else {
+            // The columns of one claim, `named_*` or `by_*`, if there is one.
+            let brief = |of: &str| -> Result<Option<ClaimBrief>, sqlx::Error> {
+                let at = |column: &str| format!("{of}_{column}");
+                let Some(claim_id) = row.try_get(at("id").as_str())? else {
                     return Ok(None);
                 };
                 Ok(Some(ClaimBrief {
                     claim_id,
-                    agent_id: row.try_get(at + 1)?,
-                    content_hash: row.try_get(at + 2)?,
-                    first_line: row.try_get(at + 3)?,
+                    agent_id: row.try_get(at("agent_id").as_str())?,
+                    content_hash: row.try_get(at("content_hash").as_str())?,
+                    first_line: row.try_get(at("first_line").as_str())?,
+                    candidate_state: row.try_get(at("candidate_state").as_str())?,
                 }))
             };
-            let Some(claim) = brief(2)? else { continue };
+            let Some(claim) = brief("named")? else {
+                continue;
+            };
             found
-                .entry(row.try_get(0)?)
+                .entry(row.try_get("commit_hash")?)
                 .or_default()
                 .push(CommitNamingClaim {
                     claim,
-                    is_current: row.try_get(1)?,
-                    replaced_by: brief(6)?,
-                    replaced: row.try_get(10)?,
+                    is_current: row.try_get("is_current")?,
+                    replaced_by: brief("by")?,
+                    replaced: row.try_get("replaced")?,
                 });
         }
         Ok(found)

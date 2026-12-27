@@ -576,10 +576,12 @@ async fn search_agents_doc() {}
 /// replaced_by, replaced}`) in the groups the caller writes. `replaced_by` is
 /// the current claim that a claim which is not current was replaced by
 /// (`{claim_id, agent_id, content_hash, first_line}`), or null when there is
-/// none that the caller writes; `replaced` is false when it was retracted. Any
-/// writer of such a group can make a claim name a commit, so it is no
-/// proof that a claim is the commit's. The packet's own checks (its
-/// signature where one is required, its content) are not part of the answer.
+/// none that the caller writes; `replaced` is false when it was retracted. Each
+/// of the two claims has a `candidate_state` when it is not committed:
+/// `candidate` (it waits for review) or `rejected`. Any writer of such a group
+/// can make a claim name a commit, so it is no proof that a claim is the
+/// commit's. The packet's own checks (its signature where one is required, its
+/// content) are not part of the answer.
 /// Scope `claims:write`.
 #[utoipa::path(
     get,

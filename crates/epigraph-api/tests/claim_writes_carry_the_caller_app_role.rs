@@ -1091,3 +1091,44 @@ async fn a_shared_copy_is_attested_by_the_api_key_and_verifies(pool: PgPool) {
         );
     }
 }
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// A workflow that waits for review, or was rejected, is not shared: the copy
+/// would be a committed claim. Refused with 409 and nothing written. The
+/// control: the same workflow, committed, is shared.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_committed_workflow_is_shared(pool: PgPool) {
+    let (author, author_group) = fixture::seed_agent_with_group(&pool, "own16-author").await;
+    let (sharer, _) = fixture::seed_agent_with_group(&pool, "own16-sharer").await;
+    let t = team(&pool, "own16 review", &[(sharer, "writer")]).await;
+    let original = workflow(&pool, author, author_group).await;
+    let app = app_state(&pool).await;
+    for review in ["candidate", "rejected"] {
+        set_review_state(&pool, original, review).await;
+        for (kind, state) in [("app", &app), ("superuser", &superuser_state(&pool).await)] {
+            let (status, body) = refused_share(&pool, state, sharer, original, Some(t)).await;
+            assert_eq!(status, 409, "{review}, {kind}: {body}");
+            assert!(body.contains("not committed"), "{review}, {kind}: {body}");
+        }
+    }
+    set_review_state(&pool, original, "committed").await;
+    share(&pool, &app, sharer, original, Some(t))
+        .await
+        .expect("CONTROL: committed, it is shared");
+}

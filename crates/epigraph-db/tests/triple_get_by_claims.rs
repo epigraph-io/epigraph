@@ -136,3 +136,50 @@ async fn one_statement_matches_the_per_claim_path_in_order_and_visibility(pool: 
         "no claims"
     );
 }
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// Both per-claim reads leave out a claim that waits for review or was
+/// rejected, and the limit is spent on the others.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_the_facts_of_committed_claims_are_served(pool: PgPool) {
+    let (author, _) = fixture::seed_agent_with_group(&pool, "d69a-review").await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let s = entity(&pool, "d69a-review-subject").await;
+    let held = fixture::seed_public_claim(&pool, author, "d69a held claim").await;
+    let live = fixture::seed_public_claim(&pool, author, "d69a live claim").await;
+    let held_triple = triple(&pool, held, s, 0.9, "held").await;
+    let live_triple = triple(&pool, live, s, 0.2, "live").await;
+    for (review, first) in [
+        ("candidate", live_triple),
+        ("rejected", live_triple),
+        ("committed", held_triple),
+    ] {
+        set_review_state(&pool, held, review).await;
+        assert_eq!(
+            batched(&pool, &viewer, &[held, live], 1).await,
+            vec![first],
+            "{review}"
+        );
+        assert_eq!(
+            per_claim(&pool, &viewer, &[held, live], 1).await,
+            vec![first],
+            "{review}"
+        );
+    }
+}

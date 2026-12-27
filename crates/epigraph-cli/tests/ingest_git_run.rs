@@ -1006,6 +1006,76 @@ async fn a_claim_replaced_by_one_the_token_does_not_write_is_reported() {
     );
 }
 
+/// A commit named by both kinds of claim that nobody can confirm: one replaced by
+/// a claim the token does not write, which alone stops nothing, and one that is
+/// not committed. The second stops the run before its first write, in either
+/// order; the first is still reported, and is not listed as one to settle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_claim_does_not_hide_one_that_is_not_committed() {
+    for (state, why) in [
+        ("candidate", "waits for review"),
+        ("rejected", "was rejected in review"),
+    ] {
+        for replaced_first in [true, false] {
+            let api = MockServer::start().await;
+            let repo = Repo::new();
+            repo.empty_commit("chore(x): the base");
+            repo.empty_commit("feat(x): one commit");
+            let sha = repo.rev_parse("HEAD");
+            let (replaced, reviewed) = (Uuid::new_v4(), Uuid::new_v4());
+            let mut named = [
+                json!({"claim_id": replaced, "agent_id": Uuid::new_v4(), "content_hash": "00",
+                       "first_line": "a line", "is_current": false, "replaced_by": null,
+                       "replaced": true}),
+                json!({"claim_id": reviewed, "agent_id": Uuid::new_v4(), "content_hash": "00",
+                       "first_line": "a line", "candidate_state": state, "is_current": true,
+                       "replaced_by": null, "replaced": false}),
+            ];
+            if !replaced_first {
+                named.reverse();
+            }
+            let answer = json!({
+                "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+                "stored": false, "commit_claims": { &sha: named }
+            });
+            Mock::given(method("GET"))
+                .and(path("/api/v1/agents/author-naming"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .with_priority(1)
+                .mount(&api)
+                .await;
+            stub_registration(&api).await;
+            stub_submit_ok(&api).await;
+            stub_edges(&api, 201).await;
+            let r = repo.run_pr("", &["--endpoint", &api.uri()]);
+            let shown = format!("{state}, replaced first {replaced_first}: {}", r.show());
+            assert_eq!(r.code, Some(1), "{shown}");
+            let writes = api.received_requests().await.expect("the requests");
+            assert!(
+                writes.iter().all(|w| w.method.as_str() == "GET"),
+                "a write: {shown}"
+            );
+            assert!(r.stderr.contains("1 claims name commits"), "{shown}");
+            assert!(
+                r.stderr
+                    .lines()
+                    .any(|l| l.contains(&format!("  - {sha}: claim {reviewed}"))
+                        && l.contains(why)),
+                "{shown}"
+            );
+            let of_replaced: Vec<&str> = r
+                .stderr
+                .lines()
+                .filter(|l| l.contains(&replaced.to_string()))
+                .collect();
+            assert!(
+                matches!(of_replaced[..], [one] if one.starts_with("notice: ")),
+                "{shown}"
+            );
+        }
+    }
+}
+
 /// A packet the server refuses after the first writes is named by its commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_refusal_names_the_commit() {

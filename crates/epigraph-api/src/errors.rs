@@ -189,6 +189,12 @@ pub enum ApiError {
     #[error("Internal error: {message}")]
     InternalErrorStatic { message: &'static str },
 
+    /// A review commit that could not wire the link `link` into belief: nothing
+    /// was written. Answered 500 with error key `InternalError`; the caller
+    /// reads which link, and `cause` goes to the server log only.
+    #[error("{}", epigraph_engine::candidate_review::unwired_link_message(*.link))]
+    LinkNotWired { link: uuid::Uuid, cause: String },
+
     #[error("Validation error on field '{field}': {reason}")]
     ValidationError { field: String, reason: String },
 
@@ -549,7 +555,10 @@ pub struct LockConflict;
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         #[cfg(feature = "db")]
-        if let ApiError::InternalError { message } | ApiError::DatabaseError { message } = &self {
+        if let ApiError::InternalError { message }
+        | ApiError::DatabaseError { message }
+        | ApiError::LinkNotWired { cause: message, .. } = &self
+        {
             if epigraph_db::names_lock_conflict(message) {
                 let mut response = self.fault_response();
                 response.extensions_mut().insert(LockConflict);
@@ -708,6 +717,14 @@ impl ApiError {
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "InternalError",
                     Some(serde_json::json!({ "message": INTERNAL_ERROR_BODY })),
+                )
+            }
+            ApiError::LinkNotWired { link, cause } => {
+                tracing::error!(target: "api.internal_error", %link, detail = %cause, "link not wired");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalError",
+                    Some(serde_json::json!({ "link_id": link })),
                 )
             }
             ApiError::InternalErrorStatic { message } => (

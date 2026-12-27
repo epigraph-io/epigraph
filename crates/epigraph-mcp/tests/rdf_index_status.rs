@@ -402,3 +402,55 @@ async fn query_triples_refuses_a_min_confidence_outside_the_unit_interval(pool: 
         assert_eq!(v["count"], serde_json::json!(count), "for {ok}: {v}");
     }
 }
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// The facts of a claim that waits for review, or was rejected, are left out,
+/// and are back once it is committed. `search_triples` needs an embedding key,
+/// which the test server has not; its read, `TripleRepository::get_by_claims`,
+/// has the same test in `epigraph-db`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_the_facts_of_committed_claims_are_served(pool: PgPool) {
+    let triple = seed_public_triple(&pool).await;
+    let (claim, subject): (Uuid, Uuid) =
+        sqlx::query_as("SELECT claim_id, subject_id FROM triples WHERE id = $1")
+            .bind(triple)
+            .fetch_one(&pool)
+            .await
+            .expect("the triple's row");
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    for (review, count) in [("candidate", 0), ("rejected", 0), ("committed", 1)] {
+        set_review_state(&pool, claim, review).await;
+        let query = query_triples(&server, &viewer, params(None, None)).await;
+        let v = body(query.expect("query_triples answers"));
+        assert_eq!(v["count"], serde_json::json!(count), "{review}: {v}");
+
+        let neighborhood = entity_neighborhood(
+            &server,
+            &viewer,
+            EntityNeighborhoodParams {
+                entity: subject.to_string(),
+                entity_type: None,
+            },
+        )
+        .await;
+        let v = body(neighborhood.expect("entity_neighborhood answers"));
+        assert_eq!(v["triple_count"], serde_json::json!(count), "{review}: {v}");
+    }
+}

@@ -653,3 +653,128 @@ async fn a_dossier_puts_a_decision_only_claim_on_the_mcp_docket(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["item"]["status"], "ruled", "{detail}");
 }
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// Over MCP: a ruling that waits for review, or was rejected, leaves its item
+/// open, does not outrank a committed one, and is not reported as recorded
+/// when it is sent again. An item that is not committed takes no dossier and
+/// no ruling, and `docket_list` does not show it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_committed_claims_count_on_the_mcp_docket(pool: PgPool) {
+    let (_router, server) = surfaces(&pool).await;
+    let t = team(&pool, "dkt-team").await;
+    let (alice, _) = fixture::seed_agent_with_group(&pool, "dkt-alice").await;
+    let (hana, _) = fixture::seed_human_operator(&pool, "dkt-hana").await;
+    add_member(&pool, t, alice, "writer").await;
+    add_member(&pool, t, hana, "writer").await;
+    let evidence = fixture::seed_public_claim(&pool, alice, "dkt synthetic evidence").await;
+    let alice_token = auth(alice, ClientType::Agent);
+    let hana_token = auth(hana, ClientType::Human);
+    let status_of = |page: &Value, id: Uuid| {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|i| i["item_id"] == id.to_string())
+            .map(|i| i["status"].clone())
+    };
+    for (state, arm) in [("candidate", "waiting"), ("rejected", "rejected")] {
+        let item =
+            fixture::seed_public_claim(&pool, alice, &format!("dkt synthetic item {arm}")).await;
+        set_labels(&pool, item, &["decision", "backlog"]).await;
+        let first = json!({"item_id": item, "group_id": t, "choice": "path-a"});
+        let later = json!({"item_id": item, "group_id": t, "choice": "path-b"});
+        let mut ids = Vec::new();
+        for args in [&first, &later] {
+            let answer = tool_json(
+                &rule(&server, Some(&hana_token), args.clone())
+                    .await
+                    .expect("the operator rules"),
+            );
+            assert_eq!(answer["was_created"], true, "{arm}: {answer}");
+            ids.push(id_of(&answer["ruling"], "claim_id"));
+        }
+
+        // The later ruling is not committed: the first is the current one, so
+        // sending it again is a repeat. The later one is written again only
+        // when it was rejected: a live write goes through beside a rejected
+        // claim, and is refused by a waiting one.
+        set_review_state(&pool, ids[1], state).await;
+        let again = tool_json(
+            &rule(&server, Some(&hana_token), first.clone())
+                .await
+                .expect("the first ruling is the current one"),
+        );
+        assert_eq!(again["was_created"], false, "{arm}: {again}");
+        assert_eq!(again["ruling"]["is_current"], true, "{arm}: {again}");
+        let sent = rule(&server, Some(&hana_token), later.clone()).await;
+        if state == "candidate" {
+            let (_, msg) = refusal(sent);
+            assert!(msg.contains("not yet decided"), "{arm}: {msg}");
+        } else {
+            let answer = tool_json(&sent.expect("the operator rules again"));
+            assert_eq!(answer["was_created"], true, "{arm}: {answer}");
+            ids.push(id_of(&answer["ruling"], "claim_id"));
+        }
+        let page = list_all(&server, &alice_token).await;
+        assert_eq!(
+            status_of(&page, item),
+            Some(json!("ruled")),
+            "{arm}: {page}"
+        );
+
+        // None is: the item is open.
+        for ruling in ids {
+            set_review_state(&pool, ruling, state).await;
+        }
+        let page = list_all(&server, &alice_token).await;
+        assert_eq!(status_of(&page, item), Some(json!("open")), "{arm}: {page}");
+
+        // The item itself is not committed.
+        set_review_state(&pool, item, state).await;
+        let page = list_all(&server, &alice_token).await;
+        assert_eq!(status_of(&page, item), None, "{arm}: {page}");
+        let before = count_labelled(&pool, "ruling-dossier").await;
+        let (code, msg) = refusal(
+            put_dossier(
+                &server,
+                &alice_token,
+                json!({"item_id": item, "group_id": t, "dossier": dossier(evidence)}),
+            )
+            .await,
+        );
+        assert_eq!(code, ErrorCode::INVALID_PARAMS, "{arm}: {msg}");
+        assert!(msg.contains("takes no dossier"), "{arm}: {msg}");
+        assert_eq!(
+            count_labelled(&pool, "ruling-dossier").await,
+            before,
+            "{arm}"
+        );
+        let (code, msg) = refusal(
+            rule(
+                &server,
+                Some(&hana_token),
+                json!({"item_id": item, "group_id": t, "choice": "path-c"}),
+            )
+            .await,
+        );
+        assert_eq!(code, ErrorCode::INVALID_PARAMS, "{arm}: {msg}");
+        assert!(msg.contains("not a docket item"), "{arm}: {msg}");
+    }
+}

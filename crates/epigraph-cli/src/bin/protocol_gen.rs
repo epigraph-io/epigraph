@@ -171,7 +171,7 @@ async fn run(
         // read above.
         neighbor_claims = sqlx::query_as(
             "SELECT content, truth_value FROM claims \
-              WHERE id = ANY($1) AND is_current \
+              WHERE id = ANY($1) AND is_current AND candidate_state = 'committed' \
                 AND (visibility = 'public' OR owner_group_id = $2) \
               ORDER BY array_position($1, id)",
         )

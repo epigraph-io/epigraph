@@ -1141,3 +1141,66 @@ async fn query_triples_serves_the_viewers_own_group_private_triple(pool: PgPool)
         "the STRANGER's triple must be absent — the widening direction. Got {ids:?}"
     );
 }
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// `GET /api/v1/skills` offers committed workflows only, and the page is cut
+/// after the filter: with a limit of one the committed skill is served though
+/// the others are newer. `GET /api/v1/workflows` still lists all three.
+#[sqlx::test(migrations = "../../migrations")]
+async fn list_skills_offers_committed_workflows_only(pool: PgPool) {
+    let (agent, _) = seed_agent_with_group(&pool, "shard7-sk-review").await;
+    let mut claims = Vec::new();
+    for state in ["committed", "candidate", "rejected"] {
+        let claim = seed_public_claim(&pool, agent, &format!("shard7 skill {state}")).await;
+        set_labels(&pool, claim, &["workflow", "shard7-review"]).await;
+        set_review_state(&pool, claim, state).await;
+        claims.push(claim);
+    }
+    let state = split_state(&pool).await;
+    for category in [None, Some("shard7-review".to_string())] {
+        for limit in [100, 1] {
+            let rows = list_skills(
+                ViewerExtractor(viewer_for(&pool, agent).await),
+                State(state.clone()),
+                Query(ListSkillsQuery {
+                    category: category.clone(),
+                    min_truth: 0.0,
+                    limit,
+                }),
+            )
+            .await
+            .expect("list_skills")
+            .0;
+            let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+            assert_eq!(ids, vec![claims[0]], "category {category:?}, limit {limit}");
+        }
+    }
+    let mut conn = pool.acquire().await.expect("conn");
+    let all = epigraph_db::WorkflowRepository::list(
+        &mut *conn,
+        &viewer_for(&pool, agent).await,
+        0.0,
+        None,
+        false,
+        100,
+    )
+    .await
+    .expect("list");
+    assert_eq!(all.len(), 3, "the workflow list shows what waits, marked");
+}

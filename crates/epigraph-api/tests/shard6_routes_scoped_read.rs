@@ -163,7 +163,10 @@ mod viewer_fixture;
 
 use axum::extract::{Path, Query, State};
 use epigraph_api::middleware::bearer::ViewerExtractor;
-use epigraph_api::routes::agents::{agent_claims, get_agent_reputation, AgentClaimsParams};
+use epigraph_api::routes::agents::{
+    agent_claims, epistemic_profile, get_agent_reputation, AgentClaimsParams,
+    EpistemicProfileParams,
+};
 use epigraph_api::routes::community::{get_community, list_communities, ListCommunitiesQuery};
 use epigraph_api::routes::edges::{
     claim_neighborhood, claim_provenance, graph_edges, graph_full, list_edges, supporting_evidence,
@@ -884,6 +887,76 @@ async fn agent_reputation_ignores_a_retired_claim(pool: PgPool) {
          (before {}, after {})",
         before.reputation_score,
         after.reputation_score
+    );
+}
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// `GET /agents/:id/reputation` and `GET /api/v1/agents/:id/epistemic-profile`
+/// describe an agent by its COMMITTED claims: one that waits for review, or was
+/// rejected, is in neither count.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_is_described_by_its_committed_claims(pool: PgPool) {
+    let (agent, _group) = seed_agent_with_group(&pool, "s6-rep-state").await;
+    for (state, evidence_type) in [
+        ("committed", "observation"),
+        ("candidate", "testimony"),
+        ("rejected", "testimony"),
+    ] {
+        let claim = seed_public_claim(&pool, agent, &format!("s6 rep: {state}")).await;
+        let evidence = seed_evidence(&pool, claim, evidence_type).await;
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, 'evidence', $2, 'claim', 'supports')",
+        )
+        .bind(evidence)
+        .bind(claim)
+        .execute(&pool)
+        .await
+        .expect("seed the evidence edge");
+        set_review_state(&pool, claim, state).await;
+    }
+    let state = split_state(&pool).await;
+
+    let reputation = get_agent_reputation(
+        ViewerExtractor(viewer_for(&pool, agent).await),
+        State(state.clone()),
+        Path(agent),
+    )
+    .await
+    .expect("get_agent_reputation")
+    .0;
+    assert_eq!(reputation.total_claims, 1, "the reputation");
+
+    let profile = epistemic_profile(
+        ViewerExtractor(viewer_for(&pool, agent).await),
+        State(state),
+        Path(agent),
+        Query(EpistemicProfileParams {}),
+    )
+    .await
+    .expect("epistemic_profile")
+    .0;
+    assert_eq!(profile.claim_count, 1, "the profile");
+    assert_eq!(
+        profile.evidence_distribution.keys().collect::<Vec<_>>(),
+        ["observation"],
+        "the profile's evidence"
     );
 }
 

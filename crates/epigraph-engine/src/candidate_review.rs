@@ -72,8 +72,9 @@ pub enum ReviewError {
     /// `CND04` / `CND05`, or a query failure).
     Db(DbError),
     /// An edge could not be wired: the decision would have stood without the
-    /// edge's belief entry.
-    Wire(String),
+    /// edge's belief entry. `cause` is for the server's log; what the caller
+    /// reads is [`unwired_link_message`].
+    Wire { edge: Uuid, cause: String },
     /// A target's refold failed after the wires.
     Refold(String),
 }
@@ -82,13 +83,20 @@ impl std::fmt::Display for ReviewError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Db(e) => write!(f, "{e}"),
-            Self::Wire(e) => write!(f, "wire after commit: {e}"),
+            Self::Wire { edge, cause } => write!(f, "wire after commit: edge {edge}: {cause}"),
             Self::Refold(e) => write!(f, "refold after commit: {e}"),
         }
     }
 }
 
 impl std::error::Error for ReviewError {}
+
+/// What a caller is told when a commit cannot wire the link `edge`: which one,
+/// so that the rest of the batch can be decided without it.
+#[must_use]
+pub fn unwired_link_message(edge: Uuid) -> String {
+    format!("link {edge} could not be wired, so nothing was written; decide the others without it")
+}
 
 impl From<DbError> for ReviewError {
     fn from(e: DbError) -> Self {
@@ -243,7 +251,10 @@ async fn wire_and_refold(
             None,
         )
         .await
-        .map_err(|e| ReviewError::Wire(format!("edge {}: {e}", edge.id)))?;
+        .map_err(|cause| ReviewError::Wire {
+            edge: edge.id,
+            cause: cause.to_string(),
+        })?;
         if let Some(w) = wire {
             if w.outcome == EdgeFactorOutcome::Wired {
                 out.wired_edges.push(edge.id);
