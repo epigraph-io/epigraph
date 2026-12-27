@@ -6,8 +6,6 @@
 //!   assignment included, although it holds SELECT; it holds no write, and the
 //!   policy refuses one even if a later migration grants it.
 //! * The maintenance role still reads, inserts and updates tasks.
-//! * The application role creates and updates a workflow execution, and holds no
-//!   DELETE on one.
 //! * The two statements that still look at the table keep working: 475's
 //!   definer counts an assignment, and the edge endpoint check answers "no such
 //!   task" to an application session instead of failing on a privilege.
@@ -15,6 +13,9 @@
 //!   the task routes is closed by it, with no reconnect.
 //! * 485 refuses over another classification of the table, and
 //!   `docs/runbooks/485-undo.sql` returns the catalog exactly to what it was.
+//! * Migration 506: the application role creates and updates a workflow
+//!   execution, and holds no DELETE on one. 506 changes that one grant, and
+//!   `docs/runbooks/506-undo.sql` returns it.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -421,11 +422,17 @@ async fn catalog(pool: &PgPool) -> std::collections::BTreeSet<String> {
     rows.into_iter().collect()
 }
 
-fn undo_script() -> String {
+fn repo_file(path: &str) -> String {
     std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/485-undo.sql"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path),
     )
-    .expect("485-undo.sql")
+    .unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn undo_script() -> String {
+    repo_file("docs/runbooks/485-undo.sql")
 }
 
 #[sqlx::test(migrations = false)]
@@ -435,13 +442,12 @@ async fn the_485_undo_returns_the_catalog_below_485(pool: PgPool) {
     let before = catalog(&pool).await;
     migrate(&pool, 485).await;
     let through = catalog(&pool).await;
-    // 485 touches `tasks` (its flags and grants, and its one policy) and one
-    // grant on `workflow_executions`.
+    // 485 touches this one table: its flags and grants, and its one policy.
     let changed: Vec<&String> = through.difference(&before).collect();
     assert_eq!(
         changed.len(),
-        3,
-        "485 changes only these two tables: {changed:?}"
+        2,
+        "485 changes only its own table: {changed:?}"
     );
     assert!(
         changed[0].starts_with("pol tasks.tasks_bypass_only * "),
@@ -449,10 +455,6 @@ async fn the_485_undo_returns_the_catalog_below_485(pool: PgPool) {
     );
     assert!(
         changed[1].starts_with("rel tasks true true "),
-        "{changed:?}"
-    );
-    assert!(
-        changed[2].starts_with("rel workflow_executions false false "),
         "{changed:?}"
     );
 
@@ -485,16 +487,11 @@ async fn the_485_undo_returns_the_catalog_below_485(pool: PgPool) {
             .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
         assert_eq!(catalog(&pool).await, before, "after the {run} run");
     }
-    // The way back the undo's header gives: the migrator skips the recorded
-    // version, and the file applied by hand restores 485.
+    // The way back (`docs/deploy.md`, 485's row): the migrator skips the
+    // recorded version, and the file applied by hand restores 485.
     migrate(&pool, 485).await;
     assert_eq!(catalog(&pool).await, before, "485 stays recorded");
-    let file = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../migrations/485_tasks_maintenance_only.sql"),
-    )
-    .expect("485");
-    sqlx::raw_sql(&file)
+    sqlx::raw_sql(&repo_file("migrations/485_tasks_maintenance_only.sql"))
         .execute(&pool)
         .await
         .expect("485 applies again by hand");
@@ -504,6 +501,46 @@ async fn the_485_undo_returns_the_catalog_below_485(pool: PgPool) {
         .await
         .expect("rows");
     assert_eq!(kept, vec![task], "the row survives both ways");
+}
+
+/// 506 takes one grant from the application role and nothing else; its undo gives
+/// back exactly that, and the file applied by hand takes it again.
+#[sqlx::test(migrations = false)]
+async fn migration_506_changes_one_grant_and_its_undo_returns_it(pool: PgPool) {
+    migrate(&pool, 505).await;
+    let before = catalog(&pool).await;
+    migrate(&pool, 506).await;
+    let through = catalog(&pool).await;
+    let row = |set: &std::collections::BTreeSet<String>| {
+        set.iter()
+            .find(|r| r.starts_with("rel workflow_executions "))
+            .cloned()
+            .expect("the table's row")
+    };
+    assert_eq!(
+        row(&before).replace("epigraph_app=arwd/", "epigraph_app=arw/"),
+        row(&through),
+        "DELETE goes, and no other privilege of any role"
+    );
+    let changed: Vec<&String> = through.difference(&before).collect();
+    assert_eq!(changed, [&row(&through)], "506 changes only that row");
+
+    for run in ["first", "second"] {
+        sqlx::raw_sql(&repo_file("docs/runbooks/506-undo.sql"))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("the {run} run of the undo applies: {e}"));
+        assert_eq!(catalog(&pool).await, before, "after the {run} run");
+    }
+    migrate(&pool, 506).await;
+    assert_eq!(catalog(&pool).await, before, "506 stays recorded");
+    sqlx::raw_sql(&repo_file(
+        "migrations/506_workflow_executions_no_app_delete.sql",
+    ))
+    .execute(&pool)
+    .await
+    .expect("506 applies again by hand");
+    assert_eq!(catalog(&pool).await, through, "506 is back");
 }
 
 /// The API binary refuses a database where a table of this list is not FORCEd,

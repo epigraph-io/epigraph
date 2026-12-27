@@ -7,23 +7,16 @@
 --
 -- `tasks` (001) holds units of work: a description, an input, a state, a
 -- result. A row names no owner. `assigned_agent` is who works on it and may be
--- NULL. `workflow_id` (a foreign key to `workflow_executions`) names the
--- execution the task belongs to, may be NULL too, and says who started that
--- execution, not whose the task is. Nothing records who created the task. So
--- no owner can be derived for every existing row.
+-- NULL, `workflow_id` has no foreign key, and nothing records who created it,
+-- so no owner can be derived for an existing row.
 --
 -- The routes that read and wrote it are deleted, with their repository, and no
--- statement in the binaries or scripts of this repository writes it. Three
--- readers name it by id or by agent, and none returns a row's content:
+-- statement in the binaries or scripts of this repository writes it. Two
+-- readers are left, both by id or by agent, neither returning a row's content:
 --   * `validate_edge_reference` (055, SECURITY INVOKER): does the task an edge
 --     names exist;
---   * `epigraph-api/src/routes/edges.rs::entity_exists`, on the caller's own
---     session: the same question, asked before an edge is created. Its query is
---     built from the `entity_types` registry, so it does not spell the table;
 --   * `epigraph_agent_principal_reason` (475, a maintenance-owned definer): is
 --     a task assigned to this agent.
--- (The agent reference scan that builds its query from the catalog's foreign
--- keys also counts `assigned_agent`, as a maintenance-owned definer.)
 -- The table is kept (operator decision). Until a writer that declares an owner
 -- exists, its class is MAINTENANCE-ONLY, as 442 made `experiment_entities`.
 --
@@ -39,23 +32,17 @@
 --      section 6 did for the other tables without a writer. It keeps SELECT and
 --      reads zero rows: without SELECT, `validate_edge_reference` would fail
 --      with a permission error instead of answering "no such task".
---   3. Revokes DELETE on `workflow_executions` from the application role. No
---      code deletes an execution, so the role needs no DELETE there. It keeps
---      SELECT, INSERT and UPDATE, which `WorkflowExecutionRepository` uses.
 --
 -- WHAT FOLLOWS FOR EDGES: an application session can no longer insert, or
 -- update, an edge with a `task` end. The endpoint check answers as it does for
--- any endpoint the session cannot read, 23503, and it runs on every UPDATE of
--- an edge, whichever column changes: the owner of an existing edge with a `task`
--- end can no longer retract or patch it. The maintenance role still can.
+-- any endpoint the session cannot read, 23503. The maintenance role still can.
 -- Existing edges, and who reads them, do not change: `epigraph_node_tenancy`
 -- still meets a task end as public.
 --
--- NOT changed: rows, columns, indexes, foreign keys (`assigned_agent`,
--- `workflow_id` and `parent_task_id` keep theirs), the
--- maintenance role's SELECT, INSERT and UPDATE, `entity_types`, and the rows
--- and other grants of `workflow_executions`. No `tenancy_exempt` row: row
--- security covers the table.
+-- NOT changed: rows, columns, indexes, foreign keys (`assigned_agent` and
+-- `parent_task_id` are checked with row security off, as before), the
+-- maintenance role's SELECT, INSERT and UPDATE, `entity_types`, and
+-- `workflow_executions`. No `tenancy_exempt` row: row security covers the table.
 --
 -- If the table gets a use, a new migration reclassifies it with an owner
 -- declared at write, and grants what that writer needs.
@@ -117,6 +104,5 @@ CREATE POLICY tasks_bypass_only ON public.tasks
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
         EXECUTE 'REVOKE INSERT, UPDATE, DELETE ON public.tasks FROM epigraph_app';
-        EXECUTE 'REVOKE DELETE ON public.workflow_executions FROM epigraph_app';
     END IF;
 END $$;
