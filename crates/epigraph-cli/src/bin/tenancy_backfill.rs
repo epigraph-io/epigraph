@@ -6626,6 +6626,8 @@ mod definer_register_tests {
         // 503: the reason codes of the author merge and its undo, read by the
         // two definers, as `epigraph_maintenance`.
         "epigraph_author_merge_reasons",
+        // 517: the same for a paper merge, read by 406's revert definer.
+        "epigraph_paper_merge_reasons",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

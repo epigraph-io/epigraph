@@ -8241,6 +8241,34 @@ the commit that closes it. No block is open.
   `epigraph-cli/tests/operator_merge_authors.rs`. Undo: `docs/runbooks/503-undo.sql`, before
   476's, which refuses (55000) while 503 is in place. **Deploy order:** after 476, none against
   the binaries. **Validated on throwaway databases only.**
+- **517**: `public_author_merge_and_paper_codes` (backlog 34864fb5, in part). PUBLIC AUTHORS:
+  `epigraph_merge_authors` takes a public duplicate when the canonical record is public too and a
+  public authorship of each records one ORCID; else `AGM07` (22023), which until now refused every
+  public duplicate. An ORCID that only a private document records does not do, since the merge
+  shows everybody that the two are one. Every other refusal is unchanged. The merged row keeps its
+  scope, name and key; `agent_merges.from_group_id`, `old_scoped_name_key` and
+  `retired_scoped_name_key` become nullable and are NULL together for such a merge
+  (`agent_merges_public_check`). `epigraph_revert_agent_merge` undoes it like any other and also
+  keeps every other public record of that ORCID distinct from the survivor. The undo of an
+  author merge now gives back a credit that ANY standing merge closed as a repeat after the undone
+  one was made, not only a later author merge: also a late write that was recorded with an older
+  merge, and what a merge of two paper records closed. It is reopened for the
+  survivor (`paper_merge_id` in `reopened_for_survivor`) or for the record that comes back, unless
+  a credit that says the same is in force or was retracted. PAPERS: NEW
+  `epigraph_paper_merge_reasons('merge' | 'undo')` (maintenance only, SECURITY INVOKER). The merge
+  that a publicize or a share makes (`epigraph_widen_act_papers`) is recorded as
+  `same_document_key`, in `paper_merges` and in the key correction; the act's own reason stays in
+  its events. `epigraph_revert_paper_merge` takes a code of `undo` and refuses anything else with
+  `PTM02` (22023), which lists the codes and does not repeat what was given. The codes are 503's
+  where they can be true of a document. Re-states those four and `epigraph_merge_author_node`,
+  md5-guarded (55000 over any body but those of 503, 476 and 406); signatures, owners and grants
+  are unchanged. No row is changed, and a merge recorded with a text can still be undone.
+  `epigraph-operator merge-papers` lists the same codes. Pinned by
+  `epigraph-db/tests/public_author_merge_517.rs` and by `epigraph-cli/tests/operator_merge_authors.rs`
+  and `operator_merge_papers.rs`. Undo: `docs/runbooks/517-undo.sql`, before 503's (which refuses
+  while 517 is in place), 476's and 406's; it refuses while a merge of a public record is not
+  undone. **Deploy order:** after 503, none against the binaries. **Validated on throwaway databases
+  only.**
 
 ## `-- no-transaction` migrations
 

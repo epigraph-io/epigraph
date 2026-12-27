@@ -860,7 +860,7 @@ async fn a_paper_merge_reverts_cleanly(pool: PgPool) {
     );
 
     let refused = fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
-        let r = sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'no')")
+        let r = sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'rollback')")
             .bind(merge_id)
             .execute(&mut *conn)
             .await;
@@ -870,7 +870,7 @@ async fn a_paper_merge_reverts_cleanly(pool: PgPool) {
     assert!(refused, "the application role may not revert a merge");
 
     let report: serde_json::Value =
-        sqlx::query_scalar("SELECT public.epigraph_revert_paper_merge($1, 'merged by mistake')")
+        sqlx::query_scalar("SELECT public.epigraph_revert_paper_merge($1, 'different_documents')")
             .bind(merge_id)
             .fetch_one(&pool)
             .await
@@ -925,7 +925,7 @@ async fn a_paper_merge_reverts_cleanly(pool: PgPool) {
         "every edge on the copy is A's again"
     );
 
-    let err = sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'again')")
+    let err = sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'rollback')")
         .bind(merge_id)
         .execute(&pool)
         .await
@@ -1119,8 +1119,8 @@ async fn the_406_undo_refuses_while_a_merge_is_live(pool: PgPool) {
     let m = seed_private_copy_of_a_public_document(&pool).await;
     publicize(&pool, m.a, &[m.x]).await;
     // 475 re-states 406's follower, so its undo runs first, before it 476's,
-    // before that 479's, before that 484's, and first of all 503's.
-    for undo in ["503", "484", "479", "476", "475"] {
+    // before that 479's, before that 484's and 503's, and first of all 517's.
+    for undo in ["517", "503", "484", "479", "476", "475"] {
         sqlx::raw_sql(&repo_file(&format!("docs/runbooks/{undo}-undo.sql")))
             .execute(&pool)
             .await

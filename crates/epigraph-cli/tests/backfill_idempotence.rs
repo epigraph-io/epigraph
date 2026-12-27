@@ -1804,7 +1804,8 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// runbook goes before those.
 /// 476 re-states 406's paper step and asks 475's principal rule, so its
 /// runbook goes before those. 503 re-states 476's merge functions, so its
-/// runbook goes first of all.
+/// runbook goes before that, and 517 re-states functions of 503, 476 and 406,
+/// so its runbook goes first of all.
 /// 482 re-states 413's edge tenancy and 455's publicize, so its runbook goes
 /// before both.
 /// 491 re-states 420's propagation (`public.` written out), so its runbook goes
@@ -1815,6 +1816,7 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/517-undo.sql",
         "../../docs/runbooks/503-undo.sql",
         "../../docs/runbooks/491-undo.sql",
         "../../docs/runbooks/484-undo.sql",

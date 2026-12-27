@@ -357,7 +357,7 @@ const REDACTED: &[(&[&str], &str)] = &[
     (
         &["PTM01", "PTM02", "PTM03", "PTM04", "PTM05"],
         "migration 406's paper merge revert definer, reached only by a maintenance \
-         SESSION over SQL; no Rust caller",
+         SESSION over SQL; no Rust caller. 517 re-states PTM02",
     ),
     (
         &["PTN01"],
@@ -386,7 +386,7 @@ const REDACTED: &[(&[&str], &str)] = &[
         ],
         "migration 476's named author merge and merge revert definers, reached only by a \
          maintenance SESSION over SQL (`merge-authors` prints the message as it is); no Rust \
-         arm. 503 re-states AGM02",
+         arm. 503 re-states AGM02, 517 AGM07",
     ),
     (
         &["AGM11"],
