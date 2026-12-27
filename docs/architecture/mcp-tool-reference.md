@@ -2225,6 +2225,14 @@ treats the plan as one without a digest:
   to creation order there, which means nothing for steps written together. Count
   steps in `chain_order` when you report.
 
+**When its writer has left the team.** A generation belongs to its owner group,
+not to the member who wrote it. After that member's membership ends, the
+generation reads the same to the group (plan, digest and authors), and
+`start_workflow_run` still locks it, by id or as the live head, so it goes on
+serving as the fallback when a newer generation is withdrawn. If a generation
+should stop working because of who wrote it, an admin of the owner group
+retires it with `deprecate_workflow`.
+
 ## set_workflow_portability
 
 Marks one hierarchical workflow generation as portable or host-bound, so an
