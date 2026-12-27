@@ -10,9 +10,9 @@ mod viewer_fixture;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AlternativeSetRepository, ClaimRepository, EdgeRepository, ExperimentRepository, GqlColumn,
-    GqlCondition, GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphViewRepository,
-    HypothesisRepository, MatchCandidateRepo,
+    AlternativeSetRepository, ClaimRepository, EdgeRepository, ExperimentRepository,
+    FactorRepository, GqlColumn, GqlCondition, GqlDirection, GqlNodeTable, GqlOp, GqlValue,
+    GqlWalk, GraphViewRepository, HypothesisRepository, MatchCandidateRepo,
 };
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -709,5 +709,20 @@ async fn a_retired_analysis_link_does_not_count_towards_promotion(pool: PgPool) 
             );
         }
         set_valid_to(&pool, id, LIVE).await;
+    }
+}
+
+/// The alternative-set classes CDST belief propagation combines by.
+#[sqlx::test(migrations = "../../migrations")]
+async fn alternative_set_class_skips_a_retired_edge(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for outgoing in [true, false] {
+        let star = Star::seed(&pool, "alternative_of", outgoing).await;
+        let mut conn = pool.acquire().await.expect("acquire");
+        let rows = FactorRepository::bp_alternative_sets(&mut conn, &viewer, &[star.centre])
+            .await
+            .expect("bp_alternative_sets");
+        let got: BTreeSet<Uuid> = rows.into_iter().flat_map(|(_, members)| members).collect();
+        assert_eq!(got, star.in_force(), "outgoing={outgoing}");
     }
 }
