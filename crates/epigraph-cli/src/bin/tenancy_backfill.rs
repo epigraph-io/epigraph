@@ -6634,6 +6634,10 @@ mod definer_register_tests {
         "epigraph_affiliation_still_credited",
         "epigraph_narrow_act_authors_lock",
         "epigraph_narrow_act_authors",
+        // 516: the setting a rehearsal of that narrowing runs under, and the
+        // trigger that refuses to commit one. Neither reads a row.
+        "epigraph_narrowing_rehearsed",
+        "epigraph_narrowing_rehearsal_ends",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

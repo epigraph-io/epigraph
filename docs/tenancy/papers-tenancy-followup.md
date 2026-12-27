@@ -284,18 +284,19 @@ the authors, in one transaction. The authors considered are the source groups' n
 ### Taking the act back (migration 516)
 
 `narrow_claims` takes the claims back, and with them each author or organization node that a
-publicize or share had taken out of that group. Its answer lists each one; `dry_run: true` gives the
-same answer and changes nothing.
+publicize or share had taken out of that group. Its answer lists each one; `dry_run: true`, without a
+`reason`, gives the same answer and changes nothing.
 
 | Outcome | When |
 |---|---|
 | `hidden` | nothing else names it to the audience the claims left; the node is back in its group, under the key the group's ingest finds it by |
-| `kept`, `still_named` | something else does: another public (or team) claim, a document, another group's work, a link to a person, or another group's node merged into it |
+| `kept`, `still_named` | something else does: another public (or team) claim, a document, another group's work (also where only that group reads it), a link to a person, or another group's node merged into it. The answer does not say which |
 | `kept`, `principal` | it has become a person's or an agent's record |
-| `kept`, `declared_edge` | an edge of it is declared private to groups the move leaves no room for |
+| `kept`, `origin_unknown` | an act of before 516 opened it over several groups at once, and which of them it belongs to was not kept |
 
 * **A document stays where the act put it.** If the act published or shared the whole document, its
-  record stays public (or the team's) and goes on naming its authors, so they are `still_named`.
+  record stays public (or the team's) and goes on naming its authors, so they are `still_named`,
+  and so is an author whom only the document lists.
   An author is hidden when only claims were published and the document stayed private.
 * **A node that was public from the start is not touched** and not listed, whoever's claims named it.
 * **An author and its organization do not keep each other.** The affiliation the act opened closes
@@ -305,7 +306,8 @@ same answer and changes nothing.
 * **Merges stay merged**, and kept-distinct marks stay. A node goes back with everything merged into
   it when all of that came from the same group, and a later revert works as before.
 * **What was kept is not looked at again** when the last other thing that names it is itself hidden
-  or removed, unless that too is a claim taken back from the same group.
+  or removed, unless that too is a claim taken back from the same group. Publicizing the claim again
+  and taking it back asks again.
 * **An administrator's narrowing** (`restrict-claims`, a visibility plan) moves no author;
   `scope-authors` does.
 * A node published before 516 returns under a key of its own, since the group's was not kept, and

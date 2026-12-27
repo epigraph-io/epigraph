@@ -289,7 +289,7 @@ async fn live_merge(pool: &PgPool, merged: Uuid) -> Uuid {
 }
 
 async fn revert(pool: &PgPool, merge: Uuid) -> Result<Value, String> {
-    sqlx::query_scalar("SELECT public.epigraph_revert_agent_merge($1, 'not the same person')")
+    sqlx::query_scalar("SELECT public.epigraph_revert_agent_merge($1, 'different_people')")
         .bind(merge)
         .fetch_one(pool)
         .await
@@ -297,7 +297,7 @@ async fn revert(pool: &PgPool, merge: Uuid) -> Result<Value, String> {
 }
 
 async fn merge_named(pool: &PgPool, canonical: Uuid, duplicate: Uuid) -> Result<Uuid, String> {
-    sqlx::query_scalar("SELECT public.epigraph_merge_authors($1, $2, 'one author')")
+    sqlx::query_scalar("SELECT public.epigraph_merge_authors($1, $2, 'author_confirmed')")
         .bind(canonical)
         .bind(duplicate)
         .fetch_one(pool)
@@ -346,6 +346,19 @@ async fn team_of(pool: &PgPool, agent: Uuid) -> Uuid {
     .await
     .expect("seed membership");
     id
+}
+
+/// `agent` may publish what the `team` owns.
+async fn administers(pool: &PgPool, agent: Uuid, team: Uuid) {
+    let n = sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' WHERE agent_id = $1 AND group_id = $2",
+    )
+    .bind(agent)
+    .bind(team)
+    .execute(pool)
+    .await
+    .expect("admin");
+    assert_eq!(n.rows_affected(), 1);
 }
 
 fn up_to(max: i64) -> sqlx::migrate::Migrator {
@@ -463,6 +476,12 @@ async fn run(
             .execute(&mut *conn)
             .await
             .expect("begin");
+        // As `ClaimRepository::narrow_conn` says which it is.
+        sqlx::query("SELECT set_config('epigraph.narrowing_rehearsal', $1, true)")
+            .bind(if rehearse { "on" } else { "off" })
+            .execute(&mut *conn)
+            .await
+            .expect("rehearsal or act");
         let (sql, team, to, want, report) = match act {
             Act::Publicize => (
                 "SELECT outcome FROM public.epigraph_publicize_claims($1, 'open it up') \
@@ -629,6 +648,112 @@ async fn an_author_named_by_a_public_document_or_another_group_stays(pool: PgPoo
     assert_eq!(reads(&pool, &[], "agents", &[whole, n]).await, 2);
 }
 
+/// Somebody listed only on the document that went public with the claims stays
+/// readable with it, and so does that person's organization: the answer says so.
+/// An author who was public from the start is not in it. Mutation: drop the arm
+/// that reads the documents.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_only_on_the_document_is_in_the_answer(pool: PgPool) {
+    for share in [false, true] {
+        let tag = format!("tb-listed-{share}");
+        let (a, ga) = fixture::seed_human_operator(&pool, &tag).await;
+        let to = if share {
+            Some(team_of(&pool, a).await)
+        } else {
+            None
+        };
+        let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+        let listed = node(&pool, Some(ga), "Bo Invented", "bo").await;
+        let org = organization(&pool, Some(ga), &format!("wexcombe_{share}")).await;
+        let open = node(&pool, None, "Cy Invented", "").await;
+        let d = doc_by(&pool, a, ga, &tag, n, None, "Ada Invented").await;
+        authored(&pool, listed, d.paper, a, None, "Bo Invented").await;
+        authored(&pool, open, d.paper, a, None, "Cy Invented").await;
+        let (l, o) = ((listed, "agent"), (org, "agent"));
+        edge(&pool, l, o, "AFFILIATED_WITH", json!({})).await;
+        done(&pool, a, &[d.claim], out_to(to)).await;
+        let audience: Vec<Uuid> = to.into_iter().collect();
+        assert_eq!(
+            reads(&pool, &audience, "agents", &[n, listed, org]).await,
+            3,
+            "CALIBRATION"
+        );
+
+        let r = done(&pool, a, &[d.claim], back(to)).await;
+        for id in [n, listed, org] {
+            assert_eq!(told(&r, id), kept("still_named"), "{r}");
+        }
+        assert_eq!(told(&r, open), None, "{r}");
+        assert_eq!(r.as_array().expect("array").len(), 3, "{r}");
+        assert_eq!(
+            reads(&pool, &audience, "agents", &[n, listed, org]).await,
+            3
+        );
+    }
+}
+
+/// An edge declared private to another group too names the record outside its own;
+/// one declared to its group alone goes back with it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_declared_to_another_group_keeps_the_record(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-decl").await;
+    let (_, go) = fixture::seed_agent_with_group(&pool, "tb-decl-o").await;
+    let mine = fixture::seed_group_claim(&pool, a, ga, "private").await;
+    let mut nodes = Vec::new();
+    let mut claims = Vec::new();
+    for (i, with) in [Some(go), None].into_iter().enumerate() {
+        let n = node(
+            &pool,
+            Some(ga),
+            &format!("Ada{i} Invented"),
+            &format!("k{i}"),
+        )
+        .await;
+        claims.push(
+            partly(&pool, a, ga, &format!("tb-decl-{i}"), n, None)
+                .await
+                .claim,
+        );
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                visibility, owner_group_id, co_owner_group_id) \
+             VALUES ($1, 'agent', $2, 'claim', 'reviewed', 'group', $3, $4)",
+        )
+        .bind(n)
+        .bind(mine)
+        .bind(ga)
+        .bind(with)
+        .execute(&pool)
+        .await
+        .expect("declared edge");
+        nodes.push(n);
+    }
+    done(&pool, a, &claims, Act::Publicize).await;
+    assert_eq!(reads(&pool, &[], "agents", &nodes).await, 2, "CALIBRATION");
+    let r = done(&pool, a, &claims, Act::TakeBack("group")).await;
+    assert_eq!(told(&r, nodes[0]), kept("still_named"), "{r}");
+    assert_eq!(told(&r, nodes[1]), hidden(), "{r}");
+}
+
+/// An author credited on a claim by `attributed_to` alone is that claim's author
+/// too. Mutation: read only the credits that start at the author.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_credited_by_attribution_alone_goes_back(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-attr").await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let d = partly(&pool, a, ga, "tb-attr-1", n, None).await;
+    let other = fixture::seed_group_claim(&pool, a, ga, "attributed").await;
+    let (o, author) = ((other, "claim"), (n, "agent"));
+    edge(&pool, o, author, "ATTRIBUTED_TO", json!({"role": "author"})).await;
+    done(&pool, a, &[d.claim, other], Act::Publicize).await;
+
+    let r = done(&pool, a, &[d.claim], Act::TakeBack("group")).await;
+    assert_eq!(told(&r, n), kept("still_named"), "{r}");
+    let r = done(&pool, a, &[other], Act::TakeBack("group")).await;
+    assert_eq!(told(&r, n), hidden(), "{r}");
+    assert_eq!(reads(&pool, &[], "agents", &[n]).await, 0);
+}
+
 /// A record no act of the group opened is not the group's to hide, and is not
 /// reported: one that was public from the start, and another group's.
 #[sqlx::test(migrations = "../../migrations")]
@@ -722,6 +847,64 @@ async fn an_author_the_team_names_elsewhere_stays_with_it(pool: PgPool) {
     }
     let r = done(&pool, a, &[second], Act::TakeBack("private")).await;
     assert_eq!(told(&r, shared[1].0), hidden(), "{r}");
+}
+
+/// Published and taken back, then shared, published, and taken back one step at a
+/// time, twice: each step
+/// returns the author and the organization to what they were before it. Mutations:
+/// take the oldest move, or do not ask which audience the record is with.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_then_a_publication_go_back_one_step_at_a_time(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-steps").await;
+    let team = team_of(&pool, a).await;
+    administers(&pool, a, team).await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let org = organization(&pool, Some(ga), "wexcombe_institute").await;
+    let claim = fixture::seed_group_claim(&pool, a, ga, "in steps").await;
+    credited(&pool, n, claim, Some(org)).await;
+    let state = || async {
+        (
+            agent_row(&pool, n).await,
+            agent_row(&pool, org).await,
+            edges_at(&pool, &[n, org]).await,
+        )
+    };
+    let home = state().await;
+    for round in 0..2 {
+        done(&pool, a, &[claim], Act::Publicize).await;
+        done(&pool, a, &[claim], Act::TakeBack("group")).await;
+        assert_eq!(state().await, home, "round {round}: straight back");
+        done(&pool, a, &[claim], Act::Share(team)).await;
+        let shared = state().await;
+        done(&pool, a, &[claim], Act::Publicize).await;
+        assert_eq!(reads(&pool, &[], "agents", &[n, org]).await, 2);
+        done(&pool, a, &[claim], Act::TakeBack("group")).await;
+        assert_eq!(state().await, shared, "round {round}: with the team");
+        done(&pool, a, &[claim], Act::TakeBack("private")).await;
+        assert_eq!(state().await, home, "round {round}: at home");
+    }
+}
+
+/// A record that is with another audience than the claims leave is not moved: this
+/// one was public once and is the team's now, while the claim taken back was public. Mutation:
+/// do not ask which audience the record is with.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_with_another_audience_is_left_alone(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-aud").await;
+    let team = team_of(&pool, a).await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let shared = fixture::seed_group_claim(&pool, a, ga, "shared").await;
+    credited(&pool, n, shared, None).await;
+    done(&pool, a, &[shared], Act::Publicize).await;
+    done(&pool, a, &[shared], Act::TakeBack("group")).await;
+    done(&pool, a, &[shared], Act::Share(team)).await;
+    let public = fixture::seed_group_claim(&pool, a, ga, "public").await;
+    done(&pool, a, &[public], Act::Publicize).await;
+    credited(&pool, n, public, None).await;
+
+    let r = done(&pool, a, &[public], Act::TakeBack("group")).await;
+    assert_eq!(told(&r, n), None, "{r}");
+    assert_eq!(scope_of(&pool, n).await, Some(team));
 }
 
 // ===========================================================================
@@ -843,6 +1026,34 @@ async fn a_persons_organization_stays_with_their_other_work(pool: PgPool) {
     an_organization_stays_with_its_authors_other_work(pool, false, true).await;
 }
 
+/// A credit that has ended keeps no organization. Mutation: count it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ended_credit_does_not_keep_the_organization(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-ended").await;
+    let n = org_author(&pool, ga, true).await;
+    let org = organization(&pool, Some(ga), "wexcombe_institute").await;
+    let claim = fixture::seed_group_claim(&pool, a, ga, "a finding").await;
+    credited(&pool, n, claim, Some(org)).await;
+    let other = fixture::seed_group_claim(&pool, a, ga, "retracted credit").await;
+    credited(&pool, n, other, None).await;
+    done(&pool, a, &[claim, other], Act::Publicize).await;
+    let ended = sqlx::query(
+        "UPDATE edges SET valid_to = now() - interval '1 second' \
+          WHERE $1 IN (source_id, target_id) AND $2 IN (source_id, target_id)",
+    )
+    .bind(n)
+    .bind(other)
+    .execute(&pool)
+    .await
+    .expect("the credits end")
+    .rows_affected();
+    assert_eq!(ended, 2, "CALIBRATION");
+
+    let r = done(&pool, a, &[claim], Act::TakeBack("group")).await;
+    assert_eq!(told(&r, org), hidden(), "{r}");
+    assert_eq!(reads(&pool, &[], "agents", &[org]).await, 0);
+}
+
 // ===========================================================================
 // 4. Merges, marks and principals
 // ===========================================================================
@@ -877,6 +1088,29 @@ async fn a_merge_inside_the_group_survives_and_reverts(pool: PgPool) {
     );
     assert_eq!(edges_at(&pool, &[m]).await, edges);
     assert!(kept_distinct(&pool, n, m).await);
+}
+
+/// A record that is itself merged away is not asked, even when a claim credits it
+/// again since: undoing its merge must find it where the merge left it. Mutation:
+/// drop the exclusion.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_merged_away_record_credited_since_is_not_moved(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-late").await;
+    let team = team_of(&pool, a).await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let claim = fixture::seed_group_claim(&pool, a, ga, "a finding").await;
+    credited(&pool, n, claim, None).await;
+    done(&pool, a, &[claim], Act::Share(team)).await;
+    let s = public_author(&pool, "tb-late-pub", None, "Ada Invented").await;
+    let merge = merge_named(&pool, s, n).await.expect("merge");
+    edge(&pool, (n, "agent"), (claim, "claim"), "asserts", json!({})).await;
+    assert_eq!(scope_of(&pool, n).await, Some(team), "CALIBRATION");
+    let row = agent_row(&pool, n).await;
+
+    let r = done(&pool, a, &[claim], Act::TakeBack("private")).await;
+    assert_eq!(told(&r, n), None, "{r}");
+    assert_eq!(agent_row(&pool, n).await, row);
+    revert(&pool, merge).await.expect("revert");
 }
 
 /// Another group's record was merged into this one: it stays public, or the
@@ -1021,9 +1255,358 @@ async fn a_record_published_before_516_goes_back(pool: PgPool) {
     assert_eq!(scope_of(&pool, n).await, Some(ga));
 }
 
+/// An act before 516 over two groups at once does not say which record came from
+/// which: both stay, and the answer lists them without naming a group. Mutation:
+/// leave them out.
+#[sqlx::test(migrations = false)]
+async fn records_an_older_act_over_two_groups_opened_are_in_the_answer(pool: PgPool) {
+    migrate(&pool, &up_to(515)).await;
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-old2").await;
+    let team = team_of(&pool, a).await;
+    administers(&pool, a, team).await;
+    let mut docs = Vec::new();
+    for (group, tag, name) in [
+        (ga, "tb-old2-a", "Ada Invented"),
+        (team, "tb-old2-b", "Bea Invented"),
+    ] {
+        let n = node(&pool, Some(group), name, tag).await;
+        docs.push((n, partly(&pool, a, group, tag, n, None).await.claim));
+    }
+    let claims: Vec<Uuid> = docs.iter().map(|d| d.1).collect();
+    done(&pool, a, &claims, Act::Publicize).await;
+    migrate(&pool, &up_to(516)).await;
+
+    let r = done(&pool, a, &claims, Act::TakeBack("group")).await;
+    for (n, _) in &docs {
+        assert_eq!(told(&r, *n), kept("origin_unknown"), "{r}");
+        assert_eq!(scope_of(&pool, *n).await, None);
+    }
+    let said = r.to_string();
+    assert!(
+        !said.contains(&ga.to_string()) && !said.contains(&team.to_string()),
+        "{said}"
+    );
+}
+
 // ===========================================================================
 // 6. At the same time, and by hand
 // ===========================================================================
+
+/// Wait until some session of this database waits for a lock on `edges`
+/// (`true`) or for another transaction's row (`false`).
+async fn somebody_waits(pool: &PgPool, on_edges: bool) {
+    for _ in 0..1500 {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity s ON s.pid = l.pid \
+                             WHERE s.datname = current_database() AND NOT l.granted \
+                               AND CASE WHEN $1 THEN l.locktype = 'relation' \
+                                             AND l.relation = 'public.edges'::regclass \
+                                        ELSE l.locktype = 'transactionid' END)",
+        )
+        .bind(on_edges)
+        .fetch_one(pool)
+        .await
+        .expect("pg_locks");
+        if waits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("nobody waits (on_edges: {on_edges})");
+}
+
+const WRITE_EDGE: &str =
+    "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+     VALUES ($1, 'agent', $2, 'claim', 'reviewed')";
+
+/// A publication of somebody unrelated that is still running, and then writes an
+/// edge, does not end in a deadlock with a take-back, and neither does the
+/// take-back. Mutation: lock `edges` before the epoch rows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_unrelated_publication_and_a_take_back_both_succeed(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-pubs").await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let d = partly(&pool, a, ga, "tb-pubs-1", n, None).await;
+    done(&pool, a, &[d.claim], Act::Publicize).await;
+    let (b, gb) = fixture::seed_human_operator(&pool, "tb-pubs-b").await;
+    let theirs = fixture::seed_group_claim(&pool, b, gb, "unrelated").await;
+    let elsewhere = fixture::seed_public_claim(&pool, b, "elsewhere").await;
+
+    let mut other = pool.acquire().await.expect("conn");
+    stamp(&mut other, &pool, b).await;
+    let mut tx = sqlx::Connection::begin(&mut *other).await.expect("tx");
+    let out: String =
+        sqlx::query_scalar("SELECT outcome FROM public.epigraph_publicize_claims($1, 'open')")
+            .bind(vec![theirs])
+            .fetch_one(&mut *tx)
+            .await
+            .expect("publicize");
+    assert_eq!(out, "publicized", "CALIBRATION");
+    let (p, claim) = (pool.clone(), d.claim);
+    let back =
+        tokio::spawn(async move { run(&p, a, &[claim], Act::TakeBack("group"), false).await });
+    somebody_waits(&pool, false).await;
+    sqlx::query(WRITE_EDGE)
+        .bind(b)
+        .bind(elsewhere)
+        .execute(&mut *tx)
+        .await
+        .expect("the publication writes its edge");
+    tx.commit().await.expect("commit");
+    let r = back
+        .await
+        .expect("join")
+        .expect("the take-back runs after it");
+    assert_eq!(told(&r, n), hidden(), "{r}");
+}
+
+/// The other way round, as a merge or an operator's repair does it: an edge first
+/// and the public epoch row after. It is not made to wait for the take-back, which
+/// goes when it has ended. Mutation: keep the epoch rows while waiting for `edges`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_of_edges_then_of_an_epoch_goes_first(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-inv").await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let d = partly(&pool, a, ga, "tb-inv-1", n, None).await;
+    done(&pool, a, &[d.claim], Act::Publicize).await;
+    let elsewhere = fixture::seed_public_claim(&pool, a, "elsewhere").await;
+
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query(WRITE_EDGE)
+        .bind(a)
+        .bind(elsewhere)
+        .execute(&mut *tx)
+        .await
+        .expect("an edge");
+    let (p, claim) = (pool.clone(), d.claim);
+    let back =
+        tokio::spawn(async move { run(&p, a, &[claim], Act::TakeBack("group"), false).await });
+    somebody_waits(&pool, true).await;
+    sqlx::query("SET LOCAL lock_timeout = '2500ms'")
+        .execute(&mut *tx)
+        .await
+        .expect("before the act gives up");
+    sqlx::query(
+        "UPDATE readable_set_epochs SET n = n \
+          WHERE owner_group_id = '00000000-0000-0000-0000-000000000000'",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("the epoch row comes free");
+    tx.commit().await.expect("commit");
+    let r = back
+        .await
+        .expect("join")
+        .expect("the take-back runs after it");
+    assert_eq!(told(&r, n), hidden(), "{r}");
+}
+
+/// Three people publish and take back their own claims at once: a retry (AGM12)
+/// may be asked for, a deadlock never ends anybody's act, and every record is
+/// what it was. Mutation: as above.
+#[sqlx::test(migrations = "../../migrations")]
+async fn people_who_share_nothing_do_not_deadlock(pool: PgPool) {
+    let mut people = Vec::new();
+    for i in 0..3 {
+        let tag = format!("tb-crowd-{i}");
+        let (a, ga) = fixture::seed_human_operator(&pool, &tag).await;
+        let n = node(&pool, Some(ga), &format!("Ada{i} Invented"), "ada").await;
+        let mut claims = Vec::new();
+        for j in 0..3 {
+            let d = partly(&pool, a, ga, &format!("{tag}-{j}"), n, None).await;
+            claims.push(d.claim);
+        }
+        people.push((a, n, claims, agent_row(&pool, n).await));
+    }
+    let mut running = Vec::new();
+    for (a, n, claims, row) in people {
+        let pool = pool.clone();
+        running.push(tokio::spawn(async move {
+            for _ in 0..4 {
+                for act in [Act::Publicize, Act::TakeBack("group")] {
+                    let mut turns = 0;
+                    while let Err(e) = run(&pool, a, &claims, act, false).await {
+                        assert!(e.contains("AGM12"), "{e}");
+                        turns += 1;
+                        assert!(turns < 50, "{e}");
+                    }
+                }
+            }
+            assert_eq!(agent_row(&pool, n).await, row);
+        }));
+    }
+    for r in running {
+        r.await.expect("nobody's act was ended");
+    }
+}
+
+/// A record somebody else holds is not waited for. Mutation: drop the row locks,
+/// and the act waits as long as the other transaction lasts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_in_use_asks_for_a_retry_at_once(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-held").await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let d = partly(&pool, a, ga, "tb-held-1", n, None).await;
+    done(&pool, a, &[d.claim], Act::Publicize).await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SELECT 1 FROM agents WHERE id = $1 FOR KEY SHARE")
+        .bind(n)
+        .execute(&mut *tx)
+        .await
+        .expect("held");
+    for rehearse in [true, false] {
+        let e = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            run(&pool, a, &[d.claim], Act::TakeBack("group"), rehearse),
+        )
+        .await
+        .expect("it does not wait")
+        .expect_err("held");
+        assert!(e.contains("AGM12") && e.contains("40001"), "{e}");
+    }
+    tx.rollback().await.expect("rollback");
+    let r = done(&pool, a, &[d.claim], Act::TakeBack("group")).await;
+    assert_eq!(told(&r, n), hidden(), "{r}");
+}
+
+/// A credit committed between the first reading and the lock brings in a record
+/// that was not locked: a retry, which hides it too. Mutation: do not compare.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_author_credited_while_the_act_waited_asks_for_a_retry(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-new").await;
+    let mut nodes = Vec::new();
+    let mut claims = Vec::new();
+    for i in 0..2 {
+        let n = node(
+            &pool,
+            Some(ga),
+            &format!("Ada{i} Invented"),
+            &format!("k{i}"),
+        )
+        .await;
+        claims.push(
+            partly(&pool, a, ga, &format!("tb-new-{i}"), n, None)
+                .await
+                .claim,
+        );
+        nodes.push(n);
+    }
+    done(&pool, a, &claims, Act::Publicize).await;
+
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query(WRITE_EDGE.replace("reviewed", "AUTHORED").as_str())
+        .bind(nodes[1])
+        .bind(claims[0])
+        .execute(&mut *tx)
+        .await
+        .expect("a credit not committed yet");
+    let (p, claim) = (pool.clone(), claims[0]);
+    let back =
+        tokio::spawn(async move { run(&p, a, &[claim], Act::TakeBack("group"), false).await });
+    somebody_waits(&pool, true).await;
+    tx.commit().await.expect("commit");
+    let e = back.await.expect("join").expect_err("not locked");
+    assert!(e.contains("AGM12") && e.contains("40001"), "{e}");
+    let r = done(&pool, a, &claims, Act::TakeBack("group")).await;
+    for n in nodes {
+        assert_eq!(told(&r, n), hidden(), "{r}");
+    }
+}
+
+/// A rehearsal neither waits for a writer of edges nor makes one wait. Mutation:
+/// let it take the act's lock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rehearsal_holds_up_no_edge(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-reh").await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let d = partly(&pool, a, ga, "tb-reh-1", n, None).await;
+    done(&pool, a, &[d.claim], Act::Publicize).await;
+    let elsewhere = fixture::seed_public_claim(&pool, a, "elsewhere").await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query(WRITE_EDGE)
+        .bind(a)
+        .bind(elsewhere)
+        .execute(&mut *tx)
+        .await
+        .expect("an edge not committed yet");
+    let r = run(&pool, a, &[d.claim], Act::TakeBack("group"), true)
+        .await
+        .expect("it does not wait");
+    assert_eq!(told(&r, n), hidden(), "{r}");
+    tx.commit().await.expect("commit");
+
+    let mut conn = rehearsing(&pool, a, d.claim).await;
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await
+        .expect("bounded");
+    sqlx::query(WRITE_EDGE)
+        .bind(a)
+        .bind(elsewhere)
+        .execute(&mut *tx)
+        .await
+        .expect("nobody waits for a rehearsal");
+    tx.commit().await.expect("commit");
+    sqlx::query("ROLLBACK")
+        .execute(&mut *conn)
+        .await
+        .expect("rollback");
+}
+
+/// `agent`'s rehearsal of taking `claim` back, not ended yet.
+async fn rehearsing(
+    pool: &PgPool,
+    agent: Uuid,
+    claim: Uuid,
+) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let mut conn = pool.acquire().await.expect("conn");
+    stamp(&mut conn, pool, agent).await;
+    for sql in [
+        "BEGIN",
+        "SET LOCAL ROLE epigraph_app",
+        "SET LOCAL epigraph.narrowing_rehearsal = 'on'",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.expect(sql);
+    }
+    let out: String =
+        sqlx::query_scalar("SELECT outcome FROM public.epigraph_narrow_claims($1, 'group', 'x')")
+            .bind(vec![claim])
+            .fetch_one(&mut *conn)
+            .await
+            .expect("rehearse");
+    assert_eq!(out, "narrowed");
+    conn
+}
+
+/// Any session can say it is rehearsing, and so go past the lock: what it did is
+/// then refused at its commit, at the latest. Mutation: drop the trigger.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rehearsal_cannot_be_committed(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-nocommit").await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let d = partly(&pool, a, ga, "tb-nocommit-1", n, None).await;
+    done(&pool, a, &[d.claim], Act::Publicize).await;
+    for end in ["COMMIT", "SET CONSTRAINTS ALL IMMEDIATE"] {
+        let mut conn = rehearsing(&pool, a, d.claim).await;
+        sqlx::query("SET LOCAL epigraph.narrowing_rehearsal = 'off'")
+            .execute(&mut *conn)
+            .await
+            .expect("too late");
+        let e = sqlx::query(end)
+            .execute(&mut *conn)
+            .await
+            .expect_err("refused");
+        assert!(format!("{e:?}").contains("AGM13"), "{end}: {e:?}");
+        sqlx::query("ROLLBACK")
+            .execute(&mut *conn)
+            .await
+            .expect("rollback");
+        drop(conn);
+        assert_eq!(reads(&pool, &[], "agents", &[n]).await, 1, "{end}");
+        assert_eq!(reads(&pool, &[], "claims", &[d.claim]).await, 1, "{end}");
+    }
+}
 
 /// An edge being written while the act runs would name the author unseen: the act
 /// asks for a retry and changes nothing. Mutation: drop the lock on `edges`.
@@ -1083,6 +1666,30 @@ async fn an_application_session_writes_none_of_the_acts_rows(pool: PgPool) {
             .execute(&mut *conn)
             .await;
             assert_eq!(r.is_err(), refused, "{kind}: {r:?}");
+        }
+        (conn, ())
+    })
+    .await;
+}
+
+/// The newest of these rows decides where a record goes back to, so not even the
+/// maintenance role writes one with another date. Mutation: drop that condition.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_acts_row_is_dated_when_it_is_written(pool: PgPool) {
+    fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        for (kind, at, refused) in [
+            ("author.scope_left", "now()", false),
+            ("author.scope_left", "now() - interval '1 day'", true),
+            ("author.widened", "now() + interval '1 day'", true),
+        ] {
+            let r = sqlx::query(&format!(
+                "INSERT INTO security_events (event_type, success, details, created_at) \
+                 VALUES ($1, true, '{{}}', {at})"
+            ))
+            .bind(kind)
+            .execute(&mut *conn)
+            .await;
+            assert_eq!(r.is_err(), refused, "{kind} at {at}: {r:?}");
         }
         (conn, ())
     })

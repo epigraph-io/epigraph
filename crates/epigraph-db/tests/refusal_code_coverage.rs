@@ -393,6 +393,12 @@ const REDACTED: &[(&[&str], &str)] = &[
         "migration 476's author step of the publicize / share acts: a shape check the acts \
          never fail (they pass a fixed act)",
     ),
+    (
+        &["AGM13"],
+        "migration 516's deferred check that a rehearsal of `narrow_claims` is not committed; \
+         the repo that sets the rehearsal always rolls back, so only a hand-written \
+         transaction reaches it",
+    ),
 ];
 
 /// The registry: the reviewed message-code lists and the custom SQLSTATEs

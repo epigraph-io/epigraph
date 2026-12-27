@@ -4,8 +4,8 @@
 -- (superuser) DSN.
 --
 -- WHAT IT DOES: re-states 455's `epigraph_narrow_claims` byte for byte (`CREATE OR
--- REPLACE` keeps its owner and ACL) and drops 516's trigger, functions and
--- `security_events` policy. Afterwards a take-back leaves author names as they are.
+-- REPLACE` keeps its owner and ACL) and drops 516's triggers, functions
+-- and `security_events` policy. Afterwards a take-back leaves author names as they are.
 --
 -- GUARD: it refuses (55000, nothing changed) unless `epigraph_narrow_claims` holds
 -- 516's body or already 455's. Idempotent.
@@ -413,8 +413,11 @@ DROP TRIGGER IF EXISTS agents_scope_left ON public.agents;
 DROP FUNCTION IF EXISTS public.epigraph_agent_scope_left();
 DROP FUNCTION IF EXISTS public.epigraph_narrow_act_authors(uuid[], uuid[], uuid[], text, text, uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_narrow_act_authors_lock(uuid[], uuid[], uuid[], text);
-DROP FUNCTION IF EXISTS public.epigraph_author_opened_affiliations(uuid, uuid, uuid);
+DROP FUNCTION IF EXISTS public.epigraph_author_opened_affiliations(uuid[], uuid[]);
 DROP FUNCTION IF EXISTS public.epigraph_affiliation_still_credited(uuid[], uuid, uuid);
 DROP FUNCTION IF EXISTS public.epigraph_author_take_back_candidates(uuid[], uuid[], uuid[], text);
+DROP TRIGGER IF EXISTS security_events_narrowing_rehearsal ON public.security_events;
+DROP FUNCTION IF EXISTS public.epigraph_narrowing_rehearsal_ends();
+DROP FUNCTION IF EXISTS public.epigraph_narrowing_rehearsed();
 DROP POLICY IF EXISTS security_events_author_act_privileged ON public.security_events;
 COMMIT;

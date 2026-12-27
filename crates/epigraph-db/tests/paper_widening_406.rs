@@ -1120,7 +1120,7 @@ async fn the_406_undo_refuses_while_a_merge_is_live(pool: PgPool) {
     publicize(&pool, m.a, &[m.x]).await;
     // 475 re-states 406's follower, so its undo runs first, before it 476's, and
     // before that 479's, and first of all 484's.
-    for undo in ["484", "479", "476", "475"] {
+    for undo in ["516", "484", "479", "476", "475"] {
         sqlx::raw_sql(&repo_file(&format!("docs/runbooks/{undo}-undo.sql")))
             .execute(&pool)
             .await

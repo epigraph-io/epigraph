@@ -23,8 +23,15 @@
 --                 group's record into it. The reason is given in one word on purpose:
 --                 which of them it is may be another group's private matter.
 --   principal     it is no plain author record any more (475's rule)
---   declared_edge an edge of it is declared private to a group that the move
---                 leaves no room for (470)
+--   origin_unknown an act before this migration opened it, over several groups at
+--                 once, and which of them it belongs to was not kept
+-- An edge declared private to another group (450) names the record outside its group,
+-- so it is `still_named`. A move re-points no edge, and only that can leave a
+-- declaration without room (470's TEN09).
+--
+-- Somebody listed only on a DOCUMENT of these claims that this audience still reads
+-- (section 4), and that person's organizations, are in the answer too when the group
+-- opened their record: `still_named`. They are not asked and not locked.
 --
 -- An AFFILIATION that the act itself opened keeps neither end: the two name each
 -- other and nothing else would. It closes with its author. An ORGANIZATION is asked
@@ -54,11 +61,26 @@
 -- 3. LOCKS
 --
 -- Nothing here runs for a claim without such an author. Otherwise, after the
--- claims' row locks (the order of 479) and before the first edge is written: `edges`
--- against writers (475 asks this of every writer of an author's scope: an edge
--- written meanwhile would read the record as public), then the records, without
--- waiting. Both within 3 seconds, or AGM12: nothing was changed, retry. Edge writes
--- wait until the act ends.
+-- claims' row locks (the order of 479) and before the first edge is written:
+--   1. the rows of `readable_set_epochs` that the narrowing will write (452), in
+--      452's order. A publication holds the public one from its first statement and
+--      writes edges after it, so whoever wants both takes these first;
+--   2. `edges` against writers (475 asks this of every writer of an author's scope:
+--      an edge written meanwhile would read the record as public);
+--   3. the records, without waiting.
+-- `edges` is waited for in turns of 0.4 seconds, and a turn that fails gives the
+-- epoch rows back before the next. So a transaction that has written an edge and
+-- then needs an epoch row (a merge, its revert, an operator's repair, an edge made
+-- private) goes first and is never the one a deadlock ends. After 3 seconds: AGM12,
+-- nothing was changed, retry. Edge writes wait until the act ends.
+-- What remains: a transaction that wrote an edge and then changes one of the very
+-- claims being taken back can meet the act in a deadlock (40P01, a retry as in 476).
+--
+-- A REHEARSAL (`epigraph.narrowing_rehearsal`, which the server sets for `dry_run`
+-- and rolls back) takes neither 1 nor 2 and holds up nobody else's edges: it says
+-- what the act would do on what is committed as it runs. It cannot be committed: its
+-- `author.narrowed` row is marked and a deferred trigger refuses the commit (AGM13),
+-- whoever set the setting.
 --
 -- ===================================================================
 -- 4. LIMITS
@@ -69,6 +91,10 @@
 --     unless that is itself taken back from the same group.
 --   * An administrator's narrowing (`restrict-claims`, a visibility plan) moves no
 --     author.
+--   * HOW LONG EDGE WRITES WAIT grows with the claims and with the authors' edges:
+--     500 claims with 150 authors and 1,600 edges hold them up for about 3 seconds on
+--     a test database. Each edge costs a few triggers and there is nothing left that
+--     could be done before the lock; take fewer claims at a time where that matters.
 --
 -- DEPLOY ORDER: none against the binaries. An older binary's take-back hides the
 -- names as well and does not list them.
@@ -131,77 +157,111 @@ CREATE TRIGGER agents_scope_left
 -- B. WHICH RECORDS MAY GO BACK
 -- ===================================================================
 -- One row per record: the group it returns to and its key there (NULL: not kept).
+-- `stays`: why it is only listed (header, section 1), NULL for one to be asked.
 -- `p_from` and `p_to_groups` run along `p_claims`: each claim's group before the
 -- narrowing and after it.
 CREATE FUNCTION public.epigraph_author_take_back_candidates(
     p_claims uuid[], p_from uuid[], p_to_groups uuid[], p_to text)
-RETURNS TABLE (agent_id uuid, to_group uuid, scoped_key bytea, organisation boolean)
+RETURNS TABLE (agent_id uuid, to_group uuid, scoped_key bytea, organisation boolean, stays text)
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     WITH c AS (
         SELECT u.id, CASE WHEN p_to = 'private' THEN u.f END AS wide, u.t AS home
           FROM unnest(p_claims, p_from, p_to_groups) u(id, f, t)
     ), credited AS (
-        SELECT e.source_id AS id, c.wide, c.home
+        SELECT e.source_id AS id, c.wide, c.home, false AS listed
           FROM c JOIN public.edges e ON e.target_id = c.id AND e.target_type = 'claim'
          WHERE e.source_type = 'agent' AND lower(e.relationship) IN ('asserts', 'authored')
         UNION
-        SELECT e.target_id, c.wide, c.home
+        SELECT e.target_id, c.wide, c.home, false
           FROM c JOIN public.edges e ON e.source_id = c.id AND e.source_type = 'claim'
          WHERE e.target_type = 'agent' AND lower(e.relationship) = 'attributed_to'
+        UNION
+        -- Listed on a document of the claim that the wider audience still reads.
+        SELECT e.source_id, c.wide, c.home, true
+          FROM c
+          JOIN public.edges l ON l.target_id = c.id AND l.target_type = 'claim'
+                             AND l.source_type = 'paper'
+          JOIN public.papers p ON p.id = l.source_id
+                              AND CASE WHEN c.wide IS NULL THEN p.visibility::text = 'public'
+                                       ELSE p.visibility::text = 'group'
+                                            AND p.owner_group_id = c.wide END
+          JOIN public.edges e ON e.target_id = p.id AND e.target_type = 'paper'
+         WHERE e.source_type = 'agent' AND lower(e.relationship) = 'authored'
     ), near AS (
         SELECT * FROM credited
         UNION
-        SELECT e.target_id, k.wide, k.home
+        SELECT e.target_id, k.wide, k.home, k.listed
           FROM credited k JOIN public.edges e ON e.source_id = k.id AND e.source_type = 'agent'
          WHERE e.target_type = 'agent' AND lower(e.relationship) = 'affiliated_with'
+    ), node AS MATERIALIZED (
+        SELECT a.id, n.wide, n.home, bool_and(n.listed) AS listed,
+               COALESCE('organization' = ANY (a.labels) OR a.display_name LIKE 'org:%', false)
+                   AS organisation
+          FROM near n
+          JOIN public.agents a ON a.id = n.id AND a.scope_group_id IS NOT DISTINCT FROM n.wide
+         WHERE NOT EXISTS (SELECT 1 FROM public.agent_merges m
+                            WHERE m.merged_agent_id = a.id AND m.reverted_at IS NULL)
+         GROUP BY a.id, n.wide, n.home
+    ), ids AS MATERIALIZED (
+        SELECT COALESCE(jsonb_object_agg(node.id::text, 1), '{}'::jsonb) AS j FROM node
+    ), moved AS MATERIALIZED (
+        -- What put them where they are. Each kind of row is read once, whatever the
+        -- number of records: under row security no index on `details` serves this.
+        SELECT s.details ->> 'node' AS node, s.details ->> 'to_group_id' AS wide,
+               jsonb_build_array(s.details -> 'from_group_id') AS homes,
+               s.details ->> 'scoped_name_key' AS key, s.created_at, 0 AS o
+          FROM public.security_events s
+         WHERE s.event_type = 'author.scope_left'
+           AND (SELECT ids.j FROM ids) ? (s.details ->> 'node')
+        UNION ALL
+        -- Before 516: the act's own answer. It says where a record came from when the
+        -- act left one group only.
+        SELECT x ->> 'agent_id', s.details ->> 'to_group_id', s.details -> 'from_group_ids',
+               NULL, s.created_at, 1
+          FROM public.security_events s
+          CROSS JOIN LATERAL jsonb_array_elements(s.details -> 'authors') x
+         WHERE s.event_type = 'author.widened' AND s.success
+           AND x ->> 'outcome' = 'widened'
+           AND (SELECT ids.j FROM ids) ? (x ->> 'agent_id')
     )
-    SELECT DISTINCT a.id, n.home, o.key,
-           COALESCE('organization' = ANY (a.labels) OR a.display_name LIKE 'org:%', false)
-      FROM near n
-      JOIN public.agents a ON a.id = n.id AND a.scope_group_id IS NOT DISTINCT FROM n.wide
+    SELECT DISTINCT ON (n.id) n.id, n.home, decode(l.key, 'hex'), n.organisation,
+           CASE WHEN n.listed THEN 'still_named'
+                WHEN jsonb_array_length(l.homes) > 1 THEN 'origin_unknown' END
+      FROM node n
       CROSS JOIN LATERAL (
-          -- The move that put it here; before 516, the act's own answer, where the
-          -- act left one group only.
-          SELECT x.home, x.key FROM (
-              SELECT (s.details ->> 'from_group_id')::uuid AS home,
-                     decode(s.details ->> 'scoped_name_key', 'hex') AS key,
-                     s.created_at, 0 AS o
-                FROM public.security_events s
-               WHERE s.event_type = 'author.scope_left'
-                 AND s.details ->> 'node' = a.id::text
-                 AND (s.details ->> 'to_group_id')::uuid IS NOT DISTINCT FROM n.wide
-              UNION ALL
-              SELECT CASE WHEN jsonb_array_length(s.details -> 'from_group_ids') = 1
-                          THEN (s.details -> 'from_group_ids' ->> 0)::uuid END,
-                     NULL, s.created_at, 1
-                FROM public.security_events s
-               WHERE s.event_type = 'author.widened' AND s.success
-                 AND s.details -> 'authors' @> jsonb_build_array(
-                         jsonb_build_object('agent_id', a.id, 'outcome', 'widened'))
-                 AND (s.details ->> 'to_group_id')::uuid IS NOT DISTINCT FROM n.wide) x
-           ORDER BY x.created_at DESC, x.o LIMIT 1) o
-     WHERE o.home = n.home
-       AND NOT EXISTS (SELECT 1 FROM public.agent_merges m
-                        WHERE m.merged_agent_id = a.id AND m.reverted_at IS NULL)
+          SELECT m.homes, m.key FROM moved m
+           WHERE m.node = n.id::text AND m.wide IS NOT DISTINCT FROM n.wide::text
+           ORDER BY m.created_at DESC, m.o LIMIT 1) l
+     WHERE l.homes @> jsonb_build_array(n.home)
+     ORDER BY n.id, n.listed, n.home
 $$;
 
--- The affiliations of a record, at either end, that a widening act from `p_home` to
--- `p_wide` opened, as that act's own answer lists them.
-CREATE FUNCTION public.epigraph_author_opened_affiliations(
-    p_agent uuid, p_wide uuid, p_home uuid)
-RETURNS TABLE (edge_id uuid)
+-- For each record (`p_agents`, with the group it returns to in `p_homes`): its
+-- affiliations, at either end, that a widening act from that group to where the
+-- record is now opened, as that act's own answer lists them. One reading, as above.
+CREATE FUNCTION public.epigraph_author_opened_affiliations(p_agents uuid[], p_homes uuid[])
+RETURNS TABLE (agent_id uuid, edge_id uuid)
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
-    SELECT e.id FROM public.edges e
-     WHERE e.source_type = 'agent' AND e.target_type = 'agent'
-       AND (e.source_id = p_agent OR e.target_id = p_agent)
-       AND lower(e.relationship) = 'affiliated_with'
-       AND EXISTS (
-           SELECT 1 FROM public.security_events s
-            WHERE s.event_type = 'author.widened' AND s.success
-              AND (s.details ->> 'to_group_id')::uuid IS NOT DISTINCT FROM p_wide
-              AND s.details -> 'from_group_ids' @> jsonb_build_array(p_home)
-              AND s.details -> 'authors' @> jsonb_build_array(
-                      jsonb_build_object('edges_opened', jsonb_build_array(e.id))))
+    WITH link AS MATERIALIZED (
+        SELECT a.id AS agent, a.scope_group_id AS wide, u.home, e.id
+          FROM unnest(p_agents, p_homes) u(id, home)
+          JOIN public.agents a ON a.id = u.id
+          JOIN public.edges e ON e.source_type = 'agent' AND e.target_type = 'agent'
+                             AND (e.source_id = a.id OR e.target_id = a.id)
+         WHERE lower(e.relationship) = 'affiliated_with'
+    ), ids AS MATERIALIZED (
+        SELECT jsonb_object_agg(link.id::text, 1) AS j FROM link
+    ), opened AS MATERIALIZED (
+        SELECT o.id, s.details ->> 'to_group_id' AS wide, s.details -> 'from_group_ids' AS homes
+          FROM public.security_events s
+          CROSS JOIN LATERAL jsonb_array_elements(s.details -> 'authors') x
+          CROSS JOIN LATERAL jsonb_array_elements_text(x -> 'edges_opened') o(id)
+         WHERE (SELECT ids.j FROM ids) IS NOT NULL
+           AND s.event_type = 'author.widened' AND s.success
+           AND (SELECT ids.j FROM ids) ? o.id
+    )
+    SELECT DISTINCT l.agent, l.id FROM link l JOIN opened o ON o.id = l.id::text
+     WHERE o.wide IS NOT DISTINCT FROM l.wide::text AND o.homes @> jsonb_build_array(l.home)
 $$;
 
 -- Whether an author at one of `p_edges` is still credited on work of the group that
@@ -235,7 +295,28 @@ $$;
 -- ===================================================================
 -- C. THE TWO STEPS OF THE NARROWING
 -- ===================================================================
--- Before anything is written: the locks (header, section 3). Returns the records.
+-- A rehearsal (header, section 3): the setting, and what keeps it from being an act.
+CREATE FUNCTION public.epigraph_narrowing_rehearsed() RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
+    SELECT COALESCE(pg_catalog.current_setting('epigraph.narrowing_rehearsal', true) = 'on', false)
+$$;
+CREATE FUNCTION public.epigraph_narrowing_rehearsal_ends() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    RAISE EXCEPTION 'AGM13: a rehearsal of narrow_claims is rolled back, never committed; '
+                    'nothing was changed'
+        USING ERRCODE = '55000';
+END $$;
+CREATE CONSTRAINT TRIGGER security_events_narrowing_rehearsal
+    AFTER INSERT ON public.security_events
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW
+    WHEN (NEW.event_type = 'author.narrowed' AND NEW.details ? 'rehearsal')
+    EXECUTE FUNCTION public.epigraph_narrowing_rehearsal_ends();
+
+-- Before anything is written: the locks (header, section 3). Returns the records
+-- to ask.
 CREATE FUNCTION public.epigraph_narrow_act_authors_lock(
     p_claims uuid[], p_from uuid[], p_to_groups uuid[], p_to text)
 RETURNS uuid[]
@@ -243,23 +324,42 @@ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp
 DECLARE
     v_ids uuid[];
     v_was text := pg_catalog.current_setting('lock_timeout');
+    v_until timestamptz := pg_catalog.clock_timestamp() + interval '3 seconds';
+    v_rehearsed boolean := public.epigraph_narrowing_rehearsed();
+    v_edges boolean := false;
 BEGIN
-    v_ids := ARRAY(SELECT DISTINCT c.agent_id FROM public.epigraph_author_take_back_candidates(
-                       p_claims, p_from, p_to_groups, p_to) c);
+    v_ids := ARRAY(SELECT c.agent_id FROM public.epigraph_author_take_back_candidates(
+                       p_claims, p_from, p_to_groups, p_to) c WHERE c.stays IS NULL);
     IF v_ids = ARRAY[]::uuid[] THEN
         RETURN v_ids;
     END IF;
-    BEGIN
-        PERFORM pg_catalog.set_config('lock_timeout', '3s', true);
-        LOCK TABLE public.edges IN SHARE ROW EXCLUSIVE MODE;
-        PERFORM 1 FROM public.agents a WHERE a.id = ANY (v_ids) ORDER BY a.id FOR UPDATE NOWAIT;
-        PERFORM pg_catalog.set_config('lock_timeout', v_was, true);
-    EXCEPTION WHEN lock_not_available THEN
-        RAISE EXCEPTION 'AGM12: other writes are using the author records of these claims; '
-                        'nothing was changed, retry'
-            USING ERRCODE = '40001';
-    END;
-    RETURN v_ids;
+    LOOP
+        -- What a failed turn has locked goes with its subtransaction.
+        BEGIN
+            IF NOT v_rehearsed THEN
+                PERFORM pg_catalog.set_config('lock_timeout', GREATEST(1, ceil(1000 * extract(
+                    epoch FROM v_until - pg_catalog.clock_timestamp())))::bigint || 'ms', true);
+                PERFORM 1 FROM public.readable_set_epochs s
+                  WHERE s.owner_group_id = ANY (p_from || p_to_groups
+                            || '00000000-0000-0000-0000-000000000000'::uuid)
+                  ORDER BY s.owner_group_id FOR NO KEY UPDATE;
+                -- Under `deadlock_timeout`'s default of 1s.
+                PERFORM pg_catalog.set_config('lock_timeout', '400ms', true);
+                LOCK TABLE public.edges IN SHARE ROW EXCLUSIVE MODE;
+                v_edges := true;
+            END IF;
+            PERFORM 1 FROM public.agents a WHERE a.id = ANY (v_ids)
+              ORDER BY a.id FOR UPDATE NOWAIT;
+            PERFORM pg_catalog.set_config('lock_timeout', v_was, true);
+            RETURN v_ids;
+        EXCEPTION WHEN lock_not_available THEN
+            IF v_rehearsed OR v_edges OR pg_catalog.clock_timestamp() >= v_until THEN
+                RAISE EXCEPTION 'AGM12: other writes are using the author records of these '
+                                'claims; nothing was changed, retry'
+                    USING ERRCODE = '40001';
+            END IF;
+        END;
+    END LOOP;
 END $$;
 
 -- After the claims are back: each record in a subtransaction of its own, so what
@@ -268,20 +368,38 @@ CREATE FUNCTION public.epigraph_narrow_act_authors(
     p_claims uuid[], p_from uuid[], p_to_groups uuid[], p_to text, p_reason text,
     p_locked uuid[])
 RETURNS void
-LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+-- The edges follow one statement each, and the triggers of `edges` compile theirs
+-- anew each time (4 ms of 5) where compiling is on.
+SET jit = off AS $$
 DECLARE
     r record;
     v_wide uuid;
     v_key bytea;
-    v_opened uuid[];
     v_why text;
     v_out jsonb := '[]'::jsonb;
 BEGIN
     FOR r IN
-        SELECT c.* FROM public.epigraph_author_take_back_candidates(
-                   p_claims, p_from, p_to_groups, p_to) c
+        WITH c AS MATERIALIZED (
+            SELECT * FROM public.epigraph_author_take_back_candidates(
+                p_claims, p_from, p_to_groups, p_to)
+        ), opened AS (
+            SELECT o.agent_id, array_agg(o.edge_id) AS edges
+              FROM public.epigraph_author_opened_affiliations(
+                       ARRAY(SELECT c.agent_id FROM c WHERE c.stays IS NULL ORDER BY c.agent_id),
+                       ARRAY(SELECT c.to_group FROM c WHERE c.stays IS NULL ORDER BY c.agent_id)) o
+             GROUP BY o.agent_id
+        )
+        SELECT c.*, COALESCE(opened.edges, ARRAY[]::uuid[]) AS opened
+          FROM c LEFT JOIN opened ON opened.agent_id = c.agent_id
          ORDER BY c.organisation, c.agent_id
     LOOP
+        IF r.stays IS NOT NULL THEN
+            v_out := v_out || jsonb_build_array(jsonb_build_object(
+                'agent_id', r.agent_id, 'why', r.stays, 'outcome', 'kept'));
+            CONTINUE;
+        END IF;
         IF r.agent_id <> ALL (p_locked) THEN
             RAISE EXCEPTION 'AGM12: an author record changed while the act ran; nothing was '
                             'changed, retry'
@@ -289,13 +407,11 @@ BEGIN
         END IF;
         SELECT a.scope_group_id INTO v_wide FROM public.agents a WHERE a.id = r.agent_id;
         v_why := NULL;
-        v_opened := ARRAY(SELECT o.edge_id FROM public.epigraph_author_opened_affiliations(
-                              r.agent_id, v_wide, r.to_group) o);
         IF EXISTS (SELECT 1 FROM public.epigraph_agent_absorbed(r.agent_id) b
                      JOIN public.agent_merges m ON m.merged_into = b.agent_id
                     WHERE m.reverted_at IS NULL AND m.from_group_id IS DISTINCT FROM r.to_group)
            OR (r.organisation AND public.epigraph_affiliation_still_credited(
-                                      v_opened, v_wide, r.to_group))
+                                      r.opened, v_wide, r.to_group))
         THEN
             v_why := 'still_named';
         ELSE
@@ -312,7 +428,7 @@ BEGIN
                     UPDATE public.edges e
                        SET visibility = 'group', owner_group_id = r.to_group,
                            co_owner_group_id = NULL
-                     WHERE e.id = ANY (v_opened) AND e.visibility = 'public';
+                     WHERE e.id = ANY (r.opened) AND e.visibility = 'public';
                     -- 475's guard counts what still names it.
                     UPDATE public.agents a
                        SET scope_group_id = r.to_group, scoped_name_key = v_key
@@ -330,7 +446,7 @@ BEGIN
                     -- end follows.
                     IF public.epigraph_agent_foreign_references(r.agent_id, r.to_group)
                        > (SELECT count(*) FROM public.edges e
-                           WHERE e.id = ANY (v_opened)
+                           WHERE e.id = ANY (r.opened)
                              AND (e.co_owner_group_id IS NOT NULL
                                   OR e.owner_group_id <> r.to_group)) THEN
                         RAISE EXCEPTION 'AGN02: still named outside the group'
@@ -342,9 +458,6 @@ BEGIN
                     v_why := CASE WHEN SQLERRM LIKE 'AGN01%' THEN 'principal'
                                   WHEN SQLERRM LIKE 'AGN02%' THEN 'still_named' END;
                     IF v_why IS NULL THEN RAISE; END IF;
-                WHEN check_violation THEN
-                    IF SQLERRM NOT LIKE 'TEN09%' THEN RAISE; END IF;
-                    v_why := 'declared_edge';
                 WHEN unique_violation THEN
                     RAISE EXCEPTION 'AGM12: an author record changed while the act ran; nothing '
                                     'was changed, retry'
@@ -363,7 +476,9 @@ BEGIN
     VALUES ('author.narrowed', public.epigraph_principal_id(), true,
             jsonb_build_object('claim_ids', to_jsonb(p_claims), 'to', p_to,
                                'reason', p_reason, 'authors', v_out,
-                               'migration', 516, 'session_user', session_user::text));
+                               'migration', 516, 'session_user', session_user::text)
+            || CASE WHEN public.epigraph_narrowing_rehearsed()
+                    THEN '{"rehearsal": true}'::jsonb ELSE '{}'::jsonb END);
 END $$;
 
 -- ===================================================================
@@ -763,8 +878,10 @@ BEGIN
     FOREACH f IN ARRAY ARRAY[
         'epigraph_agent_scope_left()',
         'epigraph_author_take_back_candidates(uuid[], uuid[], uuid[], text)',
-        'epigraph_author_opened_affiliations(uuid, uuid, uuid)',
+        'epigraph_author_opened_affiliations(uuid[], uuid[])',
         'epigraph_affiliation_still_credited(uuid[], uuid, uuid)',
+        'epigraph_narrowing_rehearsed()',
+        'epigraph_narrowing_rehearsal_ends()',
         'epigraph_narrow_act_authors_lock(uuid[], uuid[], uuid[], text)',
         'epigraph_narrow_act_authors(uuid[], uuid[], uuid[], text, text, uuid[])'] LOOP
         IF v_maint THEN
