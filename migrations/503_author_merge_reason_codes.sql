@@ -1,5 +1,6 @@
--- 503: the reason of an author merge and of its undo is a code, and a merge
--- closes no relation but a repeated authorship. Backlog 34864fb5 (in part).
+-- 503: the reason of an author merge and of its undo is a code, a merge closes
+-- no relation but a repeated authorship, and undoing one merge leaves the
+-- survivor the credits its other merges gave it. Backlog 34864fb5 (in part).
 --
 -- WHAT IT CHANGES, in 476's author merge:
 --   * REASONS. `epigraph_merge_authors` and `epigraph_revert_agent_merge` take
@@ -20,15 +21,23 @@
 --     the same ends, are both kept: they may differ in their dates or in
 --     anything else they carry. An edge between the two merged nodes is retired
 --     as before, since it would join the survivor to itself.
+--   * UNDO. Two records of one author, both credited on one work, merge into a
+--     third: the first one's edge stays in force there, the second one's is
+--     closed as its repeat. Undoing the first merge takes the edge in force
+--     away. The undo now reopens one edge that another standing merge into the
+--     survivor closed as a repeat of it, unless one in force still says the
+--     same, and names it in its report (`reopened_for_survivor`). That other
+--     merge's record is left as it is: its own undo takes the edge back with
+--     the rest and finds it open already.
 --
 -- WHAT IT LEAVES: every row. A merge or a mark recorded before this keeps its
 -- text, and such a merge can be undone, with a code. For that reason the lists
 -- are not CHECKs on the two tables: a CHECK, NOT VALID included, is asked again
 -- on every later update of a row, and undoing a merge updates its row. The
 -- tables are written by these functions; the application role has no privilege
--- on them. An undo restores exactly what its own merge closed, whichever rule
--- closed it: the merge's record lists the edges. The reason of a publicize or a
--- share is not changed.
+-- on them. An undo restores what its own merge closed, whichever rule closed it:
+-- the merge's record lists the edges. The reason of a publicize or a share is
+-- not changed.
 --
 -- The four functions keep their signatures, owners and grants. 479 and 482 call
 -- 476's functions; no migration but this one re-states one of these four.
@@ -435,7 +444,8 @@ BEGIN
     RETURN v_merge;
 END $$;
 
--- 476's body; AGM02 is a reason that is not a code of `undo`.
+-- 476's body; AGM02 is a reason that is not a code of `undo`, and what the
+-- survivor loses is given back from its other merges.
 CREATE OR REPLACE FUNCTION public.epigraph_revert_agent_merge(p_merge uuid, p_reason text)
 RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -454,6 +464,9 @@ DECLARE
     v_back bigint := 0;
     v_left jsonb := '[]'::jsonb;
     v_reopened bigint := 0;
+    v_held jsonb;          -- 503: what the survivor holds by this merge
+    v_other record;
+    v_for_survivor jsonb := '[]'::jsonb;
     v_records bigint := 0;
     v_records_left jsonb := '[]'::jsonb;
     v_now jsonb;
@@ -508,6 +521,31 @@ BEGIN
                   ELSE sha256(convert_to('epigraph:reverted-author:' || p_merge::text, 'UTF8')) END;
     PERFORM public.epigraph_author_set_scope(m.merged_agent_id, m.from_group_id, v_key, NULL);
 
+    -- 503: the moved edges in force on the survivor, read before any goes back:
+    -- `what` stays as it was at the merge; who may read the edge (`how`) can
+    -- change, and not alike for two edges when one is declared private. One not
+    -- in force, closed by this merge or retracted since, is nothing the survivor
+    -- loses.
+    SELECT COALESCE(jsonb_object_agg(e.id::text, jsonb_build_object(
+               'what', jsonb_build_object(
+                   'source', e.source_id, 'source_type', e.source_type,
+                   'target', e.target_id, 'target_type', e.target_type,
+                   'relationship', e.relationship,
+                   'by', COALESCE(e.properties -> 'ingest_written' ->> 'by',
+                                  (SELECT min(substr(l, 28)) FROM unnest(e.labels) l
+                                    WHERE l LIKE 'epigraph:ingest_written_by:%')),
+                   'ingested_by', e.properties ->> 'ingested_by',
+                   'pending', e.properties ->> 'pending_countersign'),
+               'how', jsonb_build_object(
+                   'visibility', e.visibility, 'owner', e.owner_group_id,
+                   'co_owner', e.co_owner_group_id))), '{}'::jsonb)
+      INTO v_held
+      FROM jsonb_each(m.moved_edges) j(k, v) JOIN public.edges e ON e.id = j.k::uuid
+     WHERE (e.valid_to IS NULL OR e.valid_to > now())
+       AND CASE WHEN j.v ->> 'end' = 'source' THEN e.source_type = 'agent'
+                                                   AND e.source_id = m.merged_into
+                ELSE e.target_type = 'agent' AND e.target_id = m.merged_into END;
+
     FOR x IN SELECT j.k::uuid AS id, j.v AS was FROM jsonb_each(m.moved_edges) j(k, v) ORDER BY 1
     LOOP
         SELECT (e.visibility::text, e.owner_group_id::text, e.co_owner_group_id::text)
@@ -559,6 +597,54 @@ BEGIN
            AND public.epigraph_author_edge_ends_exist(e.id);
         GET DIAGNOSTICS v_rows = ROW_COUNT;
         v_reopened := v_reopened + v_rows;
+    END LOOP;
+
+    -- 503: for each edge the survivor lost, one that another standing merge into
+    -- it closed as a repeat, unless one in force there says the same as either.
+    -- One at a time, so that two records which repeated one credit give one back.
+    -- The survivor's row is locked, so no other merge or undo of it runs.
+    FOR x IN SELECT j.k::uuid AS id, j.v -> 'what' AS what, j.v -> 'how' AS how
+               FROM jsonb_each(v_held) j(k, v) WHERE NOT v_left ? j.k ORDER BY 1
+    LOOP
+        WITH here AS (
+            SELECT e.id, e.valid_to, jsonb_build_object(
+                       'visibility', e.visibility, 'owner', e.owner_group_id,
+                       'co_owner', e.co_owner_group_id) AS how
+              FROM public.edges e
+             WHERE e.source_id = (x.what ->> 'source')::uuid
+               AND e.source_type = x.what ->> 'source_type'
+               AND e.target_id = (x.what ->> 'target')::uuid
+               AND e.target_type = x.what ->> 'target_type'
+               AND e.relationship = x.what ->> 'relationship'
+               AND COALESCE(e.properties -> 'ingest_written' ->> 'by',
+                            (SELECT min(substr(l, 28)) FROM unnest(e.labels) l
+                              WHERE l LIKE 'epigraph:ingest_written_by:%'))
+                   IS NOT DISTINCT FROM x.what ->> 'by'
+               AND e.properties ->> 'ingested_by' IS NOT DISTINCT FROM x.what ->> 'ingested_by'
+               AND e.properties ->> 'pending_countersign' IS NOT DISTINCT FROM x.what ->> 'pending'
+        ), closed AS (
+            SELECT h.id, h.how, n.id AS merge_id, n.merged_agent_id, n.seq, h.valid_to AS set_to,
+                   (n.closed_edges -> h.id::text ->> 'prior_valid_to')::timestamptz AS prior
+              FROM here h JOIN public.agent_merges n
+                ON n.merged_into = m.merged_into AND n.reverted_at IS NULL AND n.id <> p_merge
+               AND h.valid_to = (n.closed_edges -> h.id::text ->> 'valid_to')::timestamptz
+        )
+        SELECT c.* INTO v_other FROM closed c
+         WHERE (c.prior IS NULL OR c.prior > now())
+           AND public.epigraph_author_edge_ends_exist(c.id)
+           AND NOT EXISTS (SELECT 1 FROM here h
+                            WHERE (h.valid_to IS NULL OR h.valid_to > now())
+                              AND h.id <> c.id AND h.how IN (c.how, x.how))
+         ORDER BY (c.how = x.how) DESC, c.seq, c.id LIMIT 1;
+        CONTINUE WHEN NOT FOUND;
+        UPDATE public.edges e SET valid_to = v_other.prior
+         WHERE e.id = v_other.id AND e.valid_to = v_other.set_to;
+        GET DIAGNOSTICS v_rows = ROW_COUNT;
+        IF v_rows = 1 THEN
+            v_for_survivor := v_for_survivor || jsonb_build_object(
+                'edge_id', v_other.id, 'merge_id', v_other.merge_id,
+                'agent_id', v_other.merged_agent_id, 'in_place_of', x.id);
+        END IF;
     END LOOP;
 
     PERFORM pg_catalog.set_config('epigraph.ingest_record_edge', 'on', true);
@@ -664,6 +750,7 @@ BEGIN
     v_report := jsonb_build_object(
         'merge_id', p_merge, 'agent_id', m.merged_agent_id, 'merged_into', m.merged_into,
         'edges_moved_back', v_back, 'edges_left', v_left, 'edges_reopened', v_reopened,
+        'reopened_for_survivor', v_for_survivor,
         'records_restored', v_records, 'records_left', v_records_left,
         'links_restored', v_links,
         'kept_distinct', to_jsonb(v_marks))
