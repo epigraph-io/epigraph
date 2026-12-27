@@ -303,7 +303,8 @@
 //!     epigraph-operator hallucination-screen orphans --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator hallucination-screen snowballs --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
-//!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
+//!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason CODE]
+//!         (CODE: see merge_papers::REASONS)
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
 //!     epigraph-operator merge-authors --canonical <uuid> --duplicate <uuid> --reason CODE \
 //!         [--apply]   (CODE: see merge_authors::REASONS)
@@ -2561,7 +2562,9 @@ enum Command {
         /// Where to write the undo manifest (must not exist).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
-        /// Why (manifest, audit rows). Required under `--apply`.
+        /// How it is known that the two are one document: same_document_key,
+        /// author_confirmed, publication_record or mistaken_undo (manifest,
+        /// audit rows). Required under `--apply`.
         #[arg(long, default_value = "")]
         reason: String,
         /// `lock_timeout` for the merge's one transaction.
@@ -2583,20 +2586,22 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
-    /// Merge a group's author record into another author record because a
+    /// Merge a group's author record into another author record, or a public one
+    /// into another PUBLIC one with the same ORCID (migration 517), because a
     /// person says the two are one author, through migration 476's audited
     /// definer `epigraph_merge_authors` (backlog 34864fb5): its edges move
     /// onto the canonical record, none becoming readable to anyone new, and
     /// its id then resolves to that one. It ends a kept-distinct mark on the
     /// pair. The dry run (default) calls the definer, then rolls back: it
-    /// meets every refusal (a public duplicate, two ORCIDs, a person or an
-    /// organisation) and writes nothing. Reverted by
+    /// meets every refusal (a public duplicate without a public document on each
+    /// that records the one ORCID, two ORCIDs, a person or an organisation) and
+    /// writes nothing. Reverted by
     /// `epigraph_revert_agent_merge(merge, reason)`, which marks the pair.
     MergeAuthors {
         /// The record that stays.
         #[arg(long)]
         canonical: Uuid,
-        /// The group's record that is merged into it.
+        /// The record that is merged into it: a group's, or a public one.
         #[arg(long)]
         duplicate: Uuid,
         /// How it is known that the two are one author: same_orcid,

@@ -1,12 +1,16 @@
 //! `merge-authors`: record that a group's author record and another author
 //! record are one author, through migration 476's audited maintenance definer
-//! `epigraph_merge_authors` (backlog 34864fb5), re-stated by 503.
+//! `epigraph_merge_authors` (backlog 34864fb5), re-stated by 517.
 //!
 //! The widening acts merge two author records only when both carry the same
 //! ORCID and no one has marked the pair as two people. This verb is for the
 //! rest: a person says that two records are one author, including a pair kept
 //! apart by an earlier revert. It ends that mark; reverting the merge
 //! (`epigraph_revert_agent_merge(merge, reason)`) sets it again.
+//!
+//! A PUBLIC record can be the duplicate too, when the canonical one is public
+//! and public documents record the same ORCID on both (migration 517; else
+//! AGM07). No widening act joins such a pair, since neither is a group's.
 //!
 //! The reason is one of [`REASONS`], here as in the definer (migration 503):
 //! the merge record and the security event hold a code, no text.
@@ -49,7 +53,7 @@ pub const UNDO_REASONS: [&str; 5] = [
 pub struct Options {
     /// The record that stays.
     pub canonical: Uuid,
-    /// The group's record that is merged into it.
+    /// The record that is merged into it: a group's, or a public one.
     pub duplicate: Uuid,
     /// One of [`REASONS`].
     pub reason: String,

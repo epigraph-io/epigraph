@@ -144,6 +144,17 @@ pub fn same_document(a: &str, b: &str) -> bool {
     }
 }
 
+/// How it is known that the two rows are one document: the codes of
+/// `epigraph_paper_merge_reasons('merge')`, in its order (a test compares).
+/// They are the author merge's where they can be true of a document. The
+/// manifest and the audit rows hold a code, no text (migration 517).
+pub const REASONS: [&str; 4] = [
+    "same_document_key",
+    "author_confirmed",
+    "publication_record",
+    "mistaken_undo",
+];
+
 /// The run's options.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -152,6 +163,7 @@ pub struct Options {
     pub apply: bool,
     pub confirm_count: Option<u64>,
     pub manifest_out: Option<PathBuf>,
+    /// One of [`REASONS`]; a dry run may leave it empty.
     pub reason: String,
     pub lock_timeout: String,
 }
@@ -159,11 +171,18 @@ pub struct Options {
 /// Refuse a bad option set before any connection.
 ///
 /// # Errors
-/// The two ids are equal; under `--apply`, no `--confirm-count`,
+/// The two ids are equal; a `--reason` that is not one of [`REASONS`] (what
+/// was given is not repeated); under `--apply`, no `--confirm-count`,
 /// `--manifest-out` or `--reason`, or a manifest path that exists.
 pub fn validate(o: &Options) -> anyhow::Result<()> {
     if o.duplicate == o.canonical {
         bail!("--duplicate and --canonical name the same paper; nothing to merge");
+    }
+    if !(REASONS.contains(&o.reason.as_str()) || o.reason.is_empty() && !o.apply) {
+        bail!(
+            "merge-papers needs --reason, one of: {}",
+            REASONS.join(", ")
+        );
     }
     if o.apply {
         if o.confirm_count.is_none() {
@@ -177,9 +196,6 @@ pub fn validate(o: &Options) -> anyhow::Result<()> {
                 "--manifest-out {} exists; a manifest is never overwritten",
                 path.display()
             );
-        }
-        if o.reason.trim().is_empty() {
-            bail!("--apply needs --reason <text>");
         }
     }
     Ok(())
@@ -435,7 +451,8 @@ async fn read_plan(conn: &mut PgConnection, o: &Options, lock: bool) -> anyhow::
         refusals.push(format!(
             "{} merge(s) into the duplicate are in force (paper_merges {}); re-pointing its edges \
              would leave each one unable to be reverted in full. Revert them first \
-             (epigraph_revert_paper_merge(merge, reason)), or keep this row as the canonical one",
+             (epigraph_revert_paper_merge(merge, reason code)), or keep this row as the canonical \
+             one",
             ids.len(),
             ids.join(", ")
         ));
@@ -656,7 +673,7 @@ pub async fn run(
             "DRY RUN: read-only; nothing was written.{}",
             if p.refusals.is_empty() {
                 format!(
-                    " --apply --confirm-count {} --manifest-out <new file> --reason <text> \
+                    " --apply --confirm-count {} --manifest-out <new file> --reason <code> \
                      merges the duplicate.",
                     p.to_move()
                 )

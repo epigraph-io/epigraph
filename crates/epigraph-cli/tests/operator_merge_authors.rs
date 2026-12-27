@@ -215,3 +215,70 @@ async fn the_reasons_are_the_definers(pool: PgPool) {
         assert_eq!(sql, here, "{verb}");
     }
 }
+
+/// The verb joins two PUBLIC records of one ORCID (517): the dry run writes
+/// nothing, `--apply` merges, and without the ORCID on both it is refused.
+/// Mutation: 503's AGM07.
+#[sqlx::test(migrations = "../../migrations")]
+async fn merge_authors_joins_two_public_records_of_one_orcid(pool: PgPool) {
+    let canon = author(&pool, "Ada Invented", None).await;
+    let dup = author(&pool, "A. Invented", None).await;
+    let bare = author(&pool, "Ada I.", None).await;
+    let (by, group) = fixture::seed_agent_with_group(&pool, "ma-public").await;
+    for (who, tag, orcid) in [
+        (canon, "a", Some("0000-0002-1825-0097")),
+        (dup, "b", Some("0000-0002-1825-0097")),
+        (bare, "c", None),
+    ] {
+        let mut tx = pool.begin().await.expect("tx");
+        sqlx::query("SELECT set_config('epigraph.ingest_written_edge', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .expect("declare the ingest");
+        sqlx::query(
+            "WITH p AS (INSERT INTO papers (doi, title, visibility, owner_group_id) \
+                        VALUES ('10.5555/ma-public-' || $2, 'T', 'public', $3) RETURNING id) \
+             INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                properties) \
+             SELECT $1, 'agent', p.id, 'paper', 'authored', jsonb_build_object('ingest_written', \
+                    jsonb_strip_nulls(jsonb_build_object('tool', 'test', 'by', $4::uuid, \
+                                                         'author_orcid', $5::text))) FROM p",
+        )
+        .bind(who)
+        .bind(tag)
+        .bind(group)
+        .bind(by)
+        .bind(orcid)
+        .execute(&mut *tx)
+        .await
+        .expect("credit");
+        tx.commit().await.expect("commit");
+    }
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (c, d, b) = (canon.to_string(), dup.to_string(), bare.to_string());
+    let args = |dup: &str, apply: bool| {
+        let mut v: Vec<String> = ["--canonical", &c, "--duplicate", dup, "--reason"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        v.push("author_confirmed".into());
+        if apply {
+            v.push("--apply".into());
+        }
+        v
+    };
+    let go = |v: Vec<String>| run(&dsn, &v.iter().map(String::as_str).collect::<Vec<_>>());
+
+    let (code, text) = go(args(&b, true));
+    assert!(code != 0 && text.contains("AGM07"), "{text}");
+    let (code, text) = go(args(&d, false));
+    assert!(code == 0 && text.contains("DRY RUN"), "{text}");
+    assert_eq!(state(&pool, dup, canon).await, (0, 1, 1, 0), "{text}");
+    let (code, text) = go(args(&d, true));
+    assert!(code == 0 && text.contains("APPLIED"), "{text}");
+    assert_eq!(state(&pool, dup, canon).await, (1, 0, 2, 1), "{text}");
+    sqlx::query(&format!("DROP ROLE {role}"))
+        .execute(&pool)
+        .await
+        .expect("drop role");
+}
