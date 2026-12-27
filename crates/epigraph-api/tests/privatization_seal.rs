@@ -178,6 +178,8 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
         "properties of the edges",
         "provenance-log rows about those edges",
         "is not searched for",
+        "audit record of an admin edit made before the seal keeps the claim's labels and properties",
+        "readable to the admin who made it and to instance admins",
     ] {
         assert!(stays.contains(needle), "{needle:?}: {stays}");
     }

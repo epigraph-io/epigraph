@@ -2910,8 +2910,15 @@ plaintext is one `pg_dump` away.
   the audited `claims:admin` path included. The claim row decides it under its
   own lock, so an edit that waited for a seal is refused by it. Unseal the claim
   first. A document ingest that resolves to a sealed claim adds no label to it
-  and goes on. Its truth value, its trace link and its belief are not sealed and
-  stay writable.
+  and goes on. Its truth value, its trace link and its belief are not sealed:
+  they stay readable and writable, because a sealed claim's truth value is meant
+  to follow changes in its evidence.
+- **The audit record of an earlier admin edit is not scrubbed.** An edit on the
+  audited `claims:admin` path writes a `claims.admin_write` row to
+  `security_events` with the claim's labels and properties before and after it. A
+  later seal leaves that row as it is, readable to the admin who made the edit
+  and to instance admins (where admin scopes are armed, only while elevated). The
+  seal preview says so in `side_effects.stays_plaintext`.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.
