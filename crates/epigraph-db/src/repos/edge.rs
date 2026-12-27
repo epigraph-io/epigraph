@@ -4047,7 +4047,10 @@ impl EdgeRepository {
             .collect())
     }
 
-    /// List all edges, optionally filtered by source_type and target_type
+    /// The newest `limit` edges in force ([`EDGE_IN_FORCE`]) that `viewer` can
+    /// read. The graph views built on it (`GET /api/v1/graph/edges` and
+    /// `/graph/full`) report no `valid_to`, so a retired edge must not reach
+    /// them.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -4073,6 +4076,7 @@ impl EdgeRepository {
                    OR (owner_group_id = ANY($3::uuid[])
                        AND (co_owner_group_id IS NULL
                             OR co_owner_group_id = ANY($3::uuid[]))))
+              AND (valid_to IS NULL OR valid_to > now())
             ORDER BY created_at DESC
             LIMIT $1
             "#,

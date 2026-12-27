@@ -539,3 +539,19 @@ async fn graph_query_walk_does_not_cross_a_retired_edge(pool: PgPool) {
         );
     }
 }
+
+/// `GET /api/v1/graph/edges` and `/graph/full` draw what `list_all` returns.
+#[sqlx::test(migrations = "../../migrations")]
+async fn whole_graph_edges_skip_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let viewer = public_viewer(&pool).await;
+    let rows = EdgeRepository::list_all(&pool, &viewer, 1000)
+        .await
+        .expect("list_all");
+    let got: BTreeSet<Uuid> = rows
+        .iter()
+        .filter(|r| r.source_id == star.centre)
+        .map(|r| r.target_id)
+        .collect();
+    assert_eq!(got, star.in_force());
+}
