@@ -28,7 +28,8 @@ pub struct EvidenceTypeCount {
     pub count: i64,
 }
 
-/// Repository for the agent epistemic-profile reads.
+/// Repository for the agent epistemic-profile reads. Both take committed claims
+/// only: a waiting or a rejected claim is not part of the agent's record.
 pub struct AgentProfileRepository;
 
 impl AgentProfileRepository {
@@ -56,6 +57,7 @@ impl AgentProfileRepository {
                               /* {EDGE_VISIBILITY:e} */
             WHERE (c.agent_id = $1 OR e.id IS NOT NULL)
               /* {VISIBILITY:c} */
+              AND c.candidate_state = 'committed'
             ORDER BY c.created_at DESC
             "#,
             2,
@@ -84,7 +86,7 @@ impl AgentProfileRepository {
             JOIN edges e ON e.source_id = ev.id AND e.source_type = 'evidence'
                         AND e.target_type = 'claim'
                         AND e.relationship IN ('supports', 'SUPPORTS', 'uses_evidence')
-            JOIN claims c ON e.target_id = c.id
+            JOIN claims c ON e.target_id = c.id AND c.candidate_state = 'committed'
             WHERE c.agent_id = $1
               AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {VISIBILITY:ev} */ /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */

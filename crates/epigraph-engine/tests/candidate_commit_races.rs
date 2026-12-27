@@ -455,8 +455,9 @@ async fn a_commit_whose_wire_fails_is_an_error_and_the_row_still_waits(pool: PgP
             };
             tx.rollback().await.expect("the caller rolls back");
             match out {
-                Err(ReviewError::Wire(e)) => {
-                    assert!(e.contains(message) && e.contains(&edge.to_string()), "{e}");
+                Err(ReviewError::Wire { edge: named, cause }) => {
+                    assert_eq!(named, edge, "{cause}");
+                    assert!(cause.contains(message), "{cause}");
                 }
                 other => panic!("{table} {sqlstate}: {other:?}"),
             }

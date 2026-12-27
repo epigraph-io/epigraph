@@ -10,16 +10,20 @@ pub(crate) fn is_safe_table_name(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// SQL predicate: the claim aliased `alias` is public and current.
+/// SQL predicate: the claim aliased `alias` is public, current and committed
+/// (migration 417).
 ///
 /// The claims the bridge programs and the reranker propose to the model, the
 /// same rule `embed_bridge` follows.
 pub(crate) fn public_current(alias: &str) -> String {
-    format!("({alias}.visibility = 'public' AND {alias}.is_current)")
+    format!(
+        "({alias}.visibility = 'public' AND {alias}.is_current \
+          AND {alias}.candidate_state = 'committed')"
+    )
 }
 
 /// The level-3 atoms among `claim_ids` that a bridge may be proposed for:
-/// public, current and embedded.
+/// public, current, committed and embedded.
 ///
 /// Both sides of [`build_candidate_table`] are selected here, before its
 /// top-K, so that a claim which cannot be proposed takes no candidate's place.

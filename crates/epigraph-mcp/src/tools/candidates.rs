@@ -15,10 +15,14 @@
 use epigraph_core::ClaimId;
 use epigraph_db::repos::claim::KeysetPosition;
 use epigraph_db::{CandidateKind, CandidateStateRepository, ClaimRepository, EdgeRepository};
-use epigraph_engine::candidate_review::{stage_refusal, ReviewError, ReviewRequest};
+use epigraph_engine::candidate_review::{
+    stage_refusal, unwired_link_message, ReviewError, ReviewRequest,
+};
 use rmcp::model::*;
 
-use crate::errors::{db_caller_error, internal_error, invalid_params, parse_uuid, McpError};
+use crate::errors::{
+    db_caller_error, internal_error, internal_error_logged, invalid_params, parse_uuid, McpError,
+};
 use crate::server::EpiGraphMcpFull;
 use crate::tools::link_epistemic::{
     check_link_request, record_link_edge, screen_compound_target, upsert_link_edge,
@@ -148,7 +152,10 @@ async fn decide(
     let mut tx = crate::claim_helper::begin_author_stamped_tx(server, actor, tool).await?;
     let report = request.apply(&mut tx, viewer).await.map_err(|e| match e {
         ReviewError::Db(e) => db_caller_error(e),
-        ReviewError::Wire(e) | ReviewError::Refold(e) => internal_error(e),
+        ReviewError::Wire { edge, cause } => {
+            internal_error_logged(unwired_link_message(edge), cause)
+        }
+        ReviewError::Refold(e) => internal_error(e),
     })?;
     tx.commit().await.map_err(internal_error)?;
 

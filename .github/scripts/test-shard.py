@@ -250,6 +250,7 @@ LIGHT_TARGETS = {
     "epigraph-cli": ("maintenance_units",),
     "epigraph-db": (
         "bba_retract_read_lint",
+        "candidate_state_readers",
         "definer_search_path_ratchet",
         "edge_writer_signing_ratchet",
         "lineage_hull_callers_ratchet",
