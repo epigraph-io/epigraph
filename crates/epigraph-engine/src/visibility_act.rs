@@ -235,7 +235,54 @@
 //! session "the caller's own groups" are its writable groups only. With no
 //! claim to move, the dry run runs no trial and its effects are empty.
 //!
-//! Workflow lineages are not walked (their moves stay an operator act).
+//! A selection follows no workflow link. A whole workflow has its own target
+//! (below).
+//!
+//! # Workflows (migration 510, backlogs 159c1462 and b40a1dfc)
+//!
+//! A hierarchical plan is a `workflows` row, its `executes` edges and the
+//! claims they name, and the row moves with the claims:
+//!
+//! * a share by ids or by selection that leaves the team able to read ALL of a
+//!   plan (every generation, every version of its steps) moves the plan's rows
+//!   too. One that covers only part of a plan leaves the rows where they are,
+//!   and says which plan and what is still behind ([`ActReport::workflows`]);
+//! * [`ActTarget::Workflow`] names the workflow instead: the plan claims are
+//!   found from it, and the act is refused whole unless the rows move. It also
+//!   moves the rows of a plan whose claims were shared before the rows
+//!   followed them (nothing is left to move but the rows);
+//! * [`narrow_claims`] `to: private` takes the rows back with the claims.
+//!
+//! The rows' edges, execution records and outcome reports follow them by
+//! trigger (368, 240, 363), except the records their reporter owns. An
+//! [`ActTarget::Workflow`] also takes the level-3 operation atoms that only
+//! this workflow uses. An atom is one claim for every plan and document with
+//! its text, so one that something else uses stays, as does one the caller may
+//! not share: the plan lists them ([`PlannedWorkflow::operation_atoms_left`]),
+//! and they do not hold the workflow back. A share by ids takes the atoms it
+//! names. `publicize_claims` moves no row.
+//!
+//! A step added while a plan is shared waits for its rows, and lands in the
+//! group the plan is in then.
+//!
+//! # Lock order
+//!
+//! A share takes its locks in one order, whatever it names:
+//!
+//! 1. its home group's lock ([`ClaimRepository::lock_share_home_group_conn`]),
+//!    when it takes saved revisions along, as a workflow's share always does.
+//!    Such shares from one home group run one at a time;
+//! 2. the rows of every workflow it concerns, all generations, in id order and
+//!    in one pass: the named workflow's, and those whose plans hold a claim it
+//!    takes. Every plan edit, and an ingest that adds a generation, takes them
+//!    before its claims too;
+//! 3. the claims, in id order (for a share, 479's one statement);
+//! 4. their edges.
+//!
+//! A narrowing takes 2, then its claims. What a share finds only later (a
+//! workflow that came to hold one of its claims, a claim that joined a plan) is
+//! never waited for: the definer takes it if it is free, or the act is refused
+//! with a request to retry.
 //!
 //! # Saved revisions (migration 456, ruling R9)
 //!
@@ -248,11 +295,6 @@
 //! acts report the revisions the caller reads that the new audience will not
 //! (`revisions_left_behind`), and [`narrow_claims`] those still with the
 //! wider one.
-//!
-//! Such shares from one home group run one at a time. A share takes its
-//! group's lock before any claim lock
-//! ([`ClaimRepository::lock_share_home_group_conn`]), then the claims in id
-//! order, then their edges.
 //!
 //! # Taking an act back
 //!
@@ -292,7 +334,8 @@ use std::collections::{HashMap, HashSet};
 use epigraph_db::errors::RefusalKind;
 use epigraph_db::{
     AuthorOutcome, ClaimRepository, DbError, EdgeRepository, EvidenceRepository,
-    HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
+    HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome, WorkflowRepository,
+    WorkflowRowOutcome,
 };
 pub use epigraph_db::{NarrowOutcome, NarrowTo};
 use uuid::Uuid;
@@ -363,10 +406,13 @@ pub async fn publicize_claims(
 
 /// `share_claims_with_team` (migration 215 section 5), then the refold of
 /// every claim it shared, the saved revisions it took along (`hull`,
-/// migration 456) included. See the module doc.
+/// migration 456) included, then the rows of the workflows whose plan the team
+/// can now read whole. With `workflow`, that workflow's rows must move (or be
+/// there already), and `claim_ids` may be empty. See the module doc.
 ///
 /// # Errors
-/// As [`publicize_claims`].
+/// As [`publicize_claims`]; a `workflow` that may not move is refused as
+/// [`epigraph_db::workflow_refusal`] words it.
 pub async fn share_claims_with_team(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -374,50 +420,187 @@ pub async fn share_claims_with_team(
     group_id: Uuid,
     reason: &str,
     hull: bool,
-) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
-    // The home group's lock comes before any claim's (module doc, "Saved
-    // revisions").
+    workflow: Option<Uuid>,
+) -> Result<Applied, VisibilityActError> {
+    // Module doc, "Lock order". A share that names a workflow comes here with
+    // the first two locks held (`lock_workflow_share`), so it only reads which
+    // workflows it concerns; one that came to share a claim since then is not
+    // waited for: the rows' definer takes its row or asks for a retry.
     //
     // The scoped keys are read before the act deletes the rows, so the
     // revisions it will take along are asked for first.
     let taken: Vec<Uuid> = if hull {
         ClaimRepository::lock_share_home_group_conn(&mut *conn).await?;
-        ClaimRepository::preview_share_with_team_conn(&mut *conn, claim_ids, group_id, hull)
+        claims_taken(&mut *conn, claim_ids, group_id).await?
+    } else {
+        claim_ids.to_vec()
+    };
+    let plans = plans_concerned(&mut *conn, viewer, &taken, workflow.as_slice()).await?;
+    if workflow.is_none() {
+        lock_plans(&mut *conn, &plans).await?;
+    }
+    let mut applied = Applied::default();
+    if !claim_ids.is_empty() {
+        let scoped = scoped_keys(&mut *conn, viewer, &taken).await?;
+        let share = ShareToLock {
+            claim_ids,
+            group_id,
+            hull,
+        };
+        let reach = reach_of(&mut *conn, viewer, &taken, Some(share)).await?;
+        applied.results =
+            ClaimRepository::share_with_team_conn(&mut *conn, claim_ids, group_id, reason, hull)
+                .await?;
+        refold_moved(
+            &mut *conn,
+            viewer,
+            "share_claims_with_team",
+            &applied.results,
+            "shared",
+            &scoped,
+            &reach,
+        )
+        .await?;
+    }
+    if !plans.is_empty() {
+        let rows =
+            WorkflowRepository::share_rows_conn(&mut *conn, &plans, group_id, reason).await?;
+        applied.workflows = reported_rows("share_claims_with_team", rows, workflow.as_slice())?;
+    }
+    Ok(applied)
+}
+
+/// What an act that ran did.
+#[derive(Debug, Clone, Default)]
+pub struct Applied {
+    /// The definer's per-claim outcomes.
+    pub results: Vec<VisibilityActOutcome>,
+    /// What happened to the authors ([`ActReport::authors`]).
+    pub authors: Vec<AuthorOutcome>,
+    /// The generations of the workflows the act named or touched the plans of:
+    /// the rows that moved, and those that stayed with the reason.
+    pub workflows: Vec<WorkflowRowOutcome>,
+}
+
+/// Take the locks of a share that names `workflow`, before its plan is read,
+/// so that no step joins the plan in between: the home group's, then the rows
+/// of every workflow the act will concern, in one id order. That is the named
+/// one's lineage and the others whose plans hold the claims it would take,
+/// which are asked for here only to know those others. (An operation atom puts
+/// no other workflow in the act, so the ones it takes are not asked about.) A workflow the caller
+/// cannot read, or a plan over the cap, is refused by [`plan`] later.
+async fn lock_workflow_share(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    workflow: Uuid,
+    group_id: Uuid,
+) -> Result<(), VisibilityActError> {
+    ClaimRepository::lock_share_home_group_conn(&mut *conn).await?;
+    let claims = WorkflowRepository::plan_to_share(&mut *conn, viewer, workflow, group_id)
+        .await?
+        .map(|p| p.claims)
+        .unwrap_or_default();
+    let taken = if claims.len() > MAX_ACT_CLAIMS {
+        Vec::new()
+    } else {
+        claims_taken(&mut *conn, &claims, group_id).await?
+    };
+    let plans = plans_concerned(&mut *conn, viewer, &taken, &[workflow]).await?;
+    lock_plans(&mut *conn, &plans).await
+}
+
+/// `claim_ids` and the saved revisions a share takes along with them, as the
+/// share's definer answers without acting.
+async fn claims_taken(
+    conn: &mut sqlx::PgConnection,
+    claim_ids: &[Uuid],
+    group_id: Uuid,
+) -> Result<Vec<Uuid>, VisibilityActError> {
+    if claim_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(
+        ClaimRepository::preview_share_with_team_conn(&mut *conn, claim_ids, group_id, true)
             .await?
             .into_iter()
             .filter(|o| o.outcome != "not_found")
             .map(|o| o.claim_id)
-            .collect()
-    } else {
-        claim_ids.to_vec()
-    };
-    let scoped = scoped_keys(&mut *conn, viewer, &taken).await?;
-    let share = ShareToLock {
-        claim_ids,
-        group_id,
-        hull,
-    };
-    let reach = reach_of(&mut *conn, viewer, &taken, Some(share)).await?;
-    let outcomes =
-        ClaimRepository::share_with_team_conn(&mut *conn, claim_ids, group_id, reason, hull)
-            .await?;
-    refold_moved(
-        &mut *conn,
-        viewer,
-        "share_claims_with_team",
-        &outcomes,
-        "shared",
-        &scoped,
-        &reach,
+            .collect(),
     )
-    .await?;
-    Ok(outcomes)
+}
+
+/// The workflows an act on `claim_ids` concerns: the ones whose plan includes
+/// one of them, and `named`.
+async fn plans_concerned(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+    named: &[Uuid],
+) -> Result<Vec<Uuid>, VisibilityActError> {
+    let mut plans = if claim_ids.is_empty() {
+        Vec::new()
+    } else {
+        WorkflowRepository::plans_over_claims(&mut *conn, viewer, claim_ids).await?
+    };
+    for id in named {
+        if !plans.contains(id) {
+            plans.push(*id);
+        }
+    }
+    Ok(plans)
+}
+
+/// Lock every generation's row of the lineages of `plans`, in one id order:
+/// before the act locks a claim, as `add_step`, `evolve_step` and
+/// `delete_step` do. An act calls it once (module doc, "Lock order").
+async fn lock_plans(
+    conn: &mut sqlx::PgConnection,
+    plans: &[Uuid],
+) -> Result<(), VisibilityActError> {
+    if !plans.is_empty() {
+        WorkflowRepository::lock_lineages_for_deprecation(&mut *conn, plans).await?;
+    }
+    Ok(())
+}
+
+/// The definer's rows as the act reports them. A lineage the call NAMED must
+/// be where the act wanted it, whole, or the act is refused; of the others,
+/// the ones that needed nothing are left out.
+fn reported_rows(
+    act: &str,
+    rows: Vec<WorkflowRowOutcome>,
+    named: &[Uuid],
+) -> Result<Vec<WorkflowRowOutcome>, VisibilityActError> {
+    let lineages: HashSet<Option<String>> = rows
+        .iter()
+        .filter(|r| named.contains(&r.workflow_id))
+        .map(|r| r.canonical_name.clone())
+        .collect();
+    let (asked, met): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|r| lineages.contains(&r.canonical_name));
+    if let Some(refused) = epigraph_db::workflow_refusal(act, &asked) {
+        return Err(refused.into());
+    }
+    Ok(asked
+        .into_iter()
+        .chain(
+            met.into_iter()
+                .filter(|r| r.outcome != "already_there" && r.outcome != "not_found"),
+        )
+        .collect())
 }
 
 /// `narrow_claims` (migrations 396 and 455): the caller's own claims, or those
 /// the caller's own act moved, back to their
 /// group (`NarrowTo::Group`) or to its home group (`NarrowTo::Private`), on
 /// the caller's stamped transaction. See the module doc, "Narrowing".
+///
+/// With [`NarrowTo::Private`] the rows of the workflows whose plan the claims
+/// belong to go home with them when the caller's own share moved them and the
+/// whole plan is home (module doc, "Workflows"); others are reported where
+/// they are. The workflows in `workflow_ids` MUST go home, or nothing does;
+/// with some, `claim_ids` may be empty.
 ///
 /// # Errors
 /// [`VisibilityActError::Db`] for every refusal (nothing changed): `SHR11`
@@ -436,8 +619,35 @@ pub async fn narrow_claims(
     to: NarrowTo,
     reason: &str,
     own_sign_in: bool,
+    workflow_ids: &[Uuid],
 ) -> Result<NarrowReport, VisibilityActError> {
-    let results = ClaimRepository::narrow_conn(&mut *conn, claim_ids, to, reason).await?;
+    if !workflow_ids.is_empty() {
+        if to != NarrowTo::Private {
+            return Err(DbError::Refused {
+                kind: RefusalKind::Input,
+                message: "narrow_claims: refused, and nothing was changed: workflow_ids goes with \
+                          to: \"private\" (a workflow is taken back from a team; none is \
+                          published here)"
+                    .to_string(),
+            }
+            .into());
+        }
+        if !own_sign_in {
+            return Err(epigraph_db::workflow_undo_needs_own_sign_in().into());
+        }
+    }
+    let plans = if to == NarrowTo::Private {
+        let plans = plans_concerned(&mut *conn, viewer, claim_ids, workflow_ids).await?;
+        lock_plans(&mut *conn, &plans).await?;
+        plans
+    } else {
+        Vec::new()
+    };
+    let results = if claim_ids.is_empty() && !workflow_ids.is_empty() {
+        Vec::new()
+    } else {
+        ClaimRepository::narrow_conn(&mut *conn, claim_ids, to, reason).await?
+    };
     if !own_sign_in {
         if let Some(refused) =
             epigraph_db::repos::claim_visibility::undo_needs_own_sign_in(&results)
@@ -445,11 +655,23 @@ pub async fn narrow_claims(
             return Err(refused.into());
         }
     }
+    // A workflow goes home only as the undo of a share, which asks for the
+    // person's own sign-in; without it the claims move, the rows stay, and
+    // the answer lists them.
     let narrowed: Vec<Uuid> = results.iter().map(|o| o.claim_id).collect();
+    let workflows = if plans.is_empty() {
+        Vec::new()
+    } else if !own_sign_in {
+        WorkflowRepository::rows_apart_from_claims(&mut *conn, viewer, &plans, &narrowed).await?
+    } else {
+        let rows = WorkflowRepository::return_rows_conn(&mut *conn, &plans, reason).await?;
+        reported_rows("narrow_claims", rows, workflow_ids)?
+    };
     let revisions_left_behind =
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &narrowed, false).await?;
     Ok(NarrowReport {
         results,
+        workflows,
         revisions_left_behind,
     })
 }
@@ -462,6 +684,9 @@ pub struct NarrowReport {
     /// Saved revisions of the narrowed claims, among those the caller reads,
     /// that are still with the wider audience.
     pub revisions_left_behind: Vec<Uuid>,
+    /// The workflows the claims belong to (or the call named): the rows that
+    /// went home, and those that stayed with the team and why.
+    pub workflows: Vec<WorkflowRowOutcome>,
 }
 
 /// The `ds_combined_beliefs` keys of each of `claim_ids` the caller reads,
@@ -1000,6 +1225,21 @@ pub enum ActTarget {
     Ids(Vec<Uuid>),
     /// A root and the closure to walk from it.
     Selection(Selection),
+    /// A hierarchical workflow, by the id of any generation: its whole lineage
+    /// (module doc, "Workflows"). Share only.
+    Workflow(Uuid),
+}
+
+/// The workflow a plan was made from.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PlannedWorkflow {
+    /// The id the call named.
+    pub workflow_id: Uuid,
+    /// The plan's level-3 operation atoms that stay private to another group
+    /// than the target, so its readers will not see them: another workflow or
+    /// a document uses them too, or the caller may not share them. The first
+    /// kind can be shared by `claim_ids`.
+    pub operation_atoms_left: Vec<Uuid>,
 }
 
 /// A claim the act would take, and how the walk reached it.
@@ -1059,6 +1299,9 @@ pub struct VisibilityPlan {
     /// The selection walked, absent for an explicit id list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
+    /// The workflow the claims are the plan of, when the call named one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<PlannedWorkflow>,
     /// Claims the act would take, in the order reached.
     pub claims: Vec<PlannedClaim>,
     /// Claims where the walk stopped, in the order reached.
@@ -1219,6 +1462,12 @@ pub struct PlanEffects {
     /// that would stay in their group, so the new audience could not open
     /// them.
     pub revisions_left_behind: Vec<Uuid>,
+    /// The workflows the act names or touches ([`ActReport::workflows`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<WorkflowRowOutcome>,
+    /// [`ActReport::unreadable_parts_left_out`], had the act run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
     /// How the act could be taken back: every claim it would move, whoever
     /// wrote it.
     pub undo: Undo,
@@ -1269,6 +1518,10 @@ pub struct ActReport {
     /// stayed in their group ([`PlanEffects::revisions_left_behind`] on a dry
     /// run).
     pub revisions_left_behind: Vec<Uuid>,
+    /// The workflows whose plan the act shared some of: the rows that moved
+    /// with it, and those that stayed and why
+    /// ([`PlanEffects::workflows`] on a dry run).
+    pub workflows: Vec<WorkflowRowOutcome>,
     /// What happened to the authors of the moved claims and of the documents
     /// that moved with them, or on a dry run what would: a `widened` author's
     /// name becomes readable to the new audience. An undo leaves it so.
@@ -1279,10 +1532,18 @@ pub struct ActReport {
 }
 
 impl ActReport {
+    /// When a workflow's rows moved: whether some of its parts (a generation,
+    /// a plan claim) were left out because the caller may not read them.
+    #[must_use]
+    pub fn unreadable_parts_left_out(&self) -> Option<bool> {
+        epigraph_db::unreadable_parts_left_out(&self.workflows)
+    }
+
     /// Whether the act ran.
     #[must_use]
     pub fn changed(&self) -> bool {
         self.results.iter().any(|o| o.outcome != "already_public")
+            || self.workflows.iter().any(WorkflowRowOutcome::moved)
     }
 
     /// On a dry run, what to do next, in words; `None` after an act.
@@ -1300,6 +1561,13 @@ impl ActReport {
         } else if self.plan.as_ref().is_some_and(|p| p.capped) {
             "Nothing was changed, and the call would be refused as it stands: it reaches more \
              claims than one call moves (plan.capped). Select or name fewer claims."
+        } else if self
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.workflow.is_some() && p.boundaries.is_empty())
+        {
+            "Nothing was changed, and there is nothing to move: the team can already read the \
+             whole workflow."
         } else {
             "Nothing was changed, and the call would be refused as it stands: plan.boundaries \
              lists each claim in the way and why."
@@ -1317,12 +1585,20 @@ pub struct Undo {
     /// `narrow_claims`' `claim_ids`: every moved claim, saved revisions
     /// included.
     pub claim_ids: Vec<Uuid>,
+    /// `narrow_claims`' `workflow_ids`: every workflow row that moved.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workflow_ids: Vec<Uuid>,
 }
 
-fn undo_of(act: WideningAct, moved: &[Uuid]) -> Undo {
+fn undo_of(act: WideningAct, moved: &[Uuid], workflows: &[WorkflowRowOutcome]) -> Undo {
     Undo {
         to: act.inverse().as_str().to_string(),
         claim_ids: moved.to_vec(),
+        workflow_ids: workflows
+            .iter()
+            .filter(|w| w.moved())
+            .map(|w| w.workflow_id)
+            .collect(),
     }
 }
 
@@ -1332,26 +1608,31 @@ async fn done(
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     plan: Option<VisibilityPlan>,
-    (results, authors): (Vec<VisibilityActOutcome>, Vec<AuthorOutcome>),
+    applied: Applied,
 ) -> Result<ActReport, VisibilityActError> {
+    let Applied {
+        results,
+        authors,
+        workflows,
+    } = applied;
     let moved: Vec<Uuid> = results
         .iter()
         .filter(|o| o.outcome != "already_public")
         .map(|o| o.claim_id)
         .collect();
-    let (undo, revisions_left_behind) = if moved.is_empty() {
-        (None, Vec::new())
+    let revisions_left_behind = if moved.is_empty() {
+        Vec::new()
     } else {
-        (
-            Some(undo_of(act, &moved)),
-            ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &moved, true).await?,
-        )
+        ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &moved, true).await?
     };
+    let undo = undo_of(act, &moved, &workflows);
+    let undo = (!undo.claim_ids.is_empty() || !undo.workflow_ids.is_empty()).then_some(undo);
     Ok(ActReport {
         plan,
         results,
         undo,
         revisions_left_behind,
+        workflows,
         authors,
         would_act: false,
     })
@@ -1388,8 +1669,49 @@ pub async fn plan(
     act: WideningAct,
     target: &ActTarget,
 ) -> Result<VisibilityPlan, VisibilityActError> {
+    let mut workflow = None;
+    let plan_ids: Vec<Uuid>;
     let selection = match target {
-        ActTarget::Ids(ids) => {
+        ActTarget::Ids(_) | ActTarget::Workflow(_) => {
+            let ids = match target {
+                ActTarget::Workflow(id) => {
+                    let WideningAct::ShareWithTeam { group_id, .. } = act else {
+                        return Err(workflow_is_share_only(act).into());
+                    };
+                    let found =
+                        WorkflowRepository::plan_to_share(&mut *conn, viewer, *id, group_id)
+                            .await?
+                            .ok_or_else(|| DbError::NotFound {
+                                entity: "workflow".to_string(),
+                                id: *id,
+                            })?;
+                    let mut take = found.claims;
+                    let mut left = found.atoms_used_elsewhere;
+                    if take.len() + found.own_atoms.len() > MAX_ACT_CLAIMS {
+                        // Capped below, whichever of them may move.
+                        take.extend(found.own_atoms);
+                    } else if !found.own_atoms.is_empty() {
+                        let may = act.classify_for_walk(&mut *conn, &found.own_atoms).await?;
+                        for atom in found.own_atoms {
+                            if may.get(&atom).is_some_and(|o| accepted(&o.outcome)) {
+                                take.push(atom);
+                            } else {
+                                left.push(atom);
+                            }
+                        }
+                    }
+                    take.sort_unstable();
+                    left.sort_unstable();
+                    workflow = Some(PlannedWorkflow {
+                        workflow_id: *id,
+                        operation_atoms_left: left,
+                    });
+                    plan_ids = take;
+                    &plan_ids
+                }
+                ActTarget::Ids(ids) => ids,
+                ActTarget::Selection(_) => unreachable!("matched above"),
+            };
             let outcomes = act.preview(&mut *conn, ids).await?;
             if let Some(o) = outcomes.iter().find(|o| o.outcome == "not_found") {
                 return Err(DbError::NotFound {
@@ -1402,6 +1724,7 @@ pub async fn plan(
                 outcomes.iter().partition(|o| accepted(&o.outcome));
             return Ok(VisibilityPlan {
                 selection: None,
+                workflow,
                 claims: claims
                     .into_iter()
                     .map(|o| PlannedClaim {
@@ -1429,6 +1752,7 @@ pub async fn plan(
 
     let mut out = VisibilityPlan {
         selection: Some(selection.clone()),
+        workflow: None,
         claims: Vec::new(),
         boundaries: Vec::new(),
         capped: false,
@@ -1592,6 +1916,8 @@ pub async fn plan(
 /// * An explicit id list, not a dry run: [`publicize_claims`] /
 ///   [`share_claims_with_team`] exactly as before, no plan.
 /// * A dry run: [`plan`], and nothing changes.
+/// * A workflow: [`plan`], then the act on its plan claims and its rows, all
+///   or nothing. There may be no claim left to move, only rows.
 /// * A selection: [`plan`], then the act on the planned claims, all or
 ///   nothing. Refused whole, with nothing changed, when the plan is capped or
 ///   when the root itself is a boundary (with the act's own refusal for it).
@@ -1608,15 +1934,27 @@ pub async fn act(
     dry_run: bool,
 ) -> Result<ActReport, VisibilityActError> {
     if let (ActTarget::Ids(ids), false) = (target, dry_run) {
-        let ran = apply(&mut *conn, viewer, act, ids, reason).await?;
-        return done(conn, viewer, act, None, ran).await;
+        let applied = apply(&mut *conn, viewer, act, ids, None, reason).await?;
+        return done(conn, viewer, act, None, applied).await;
     }
+    let workflow = match target {
+        ActTarget::Workflow(id) => {
+            if !act.takes_revisions() {
+                return Err(workflow_is_share_only(act).into());
+            }
+            if let WideningAct::ShareWithTeam { group_id, .. } = act {
+                lock_workflow_share(&mut *conn, viewer, *id, group_id).await?;
+            }
+            Some(*id)
+        }
+        ActTarget::Ids(_) | ActTarget::Selection(_) => None,
+    };
     let planned = plan(&mut *conn, viewer, act, target).await?;
     if dry_run {
         let mut planned = planned;
         let mut authors = Vec::new();
-        let would_act = !planned.capped
-            && !planned.claims.is_empty()
+        let mut would_act = !planned.capped
+            && (!planned.claims.is_empty() || workflow.is_some())
             && (matches!(target, ActTarget::Selection(_)) || planned.boundaries.is_empty());
         if would_act {
             // Report only on the claims the act would move: an
@@ -1624,7 +1962,7 @@ pub async fn act(
             // passed to the act, which leaves it, and is no part of the
             // report. With nothing to move there is nothing to try.
             let movers = planned.movers();
-            planned.effects = Some(if movers.is_empty() {
+            let effects = if movers.is_empty() && workflow.is_none() {
                 PlanEffects::default()
             } else {
                 let (effects, would_move) = trial(
@@ -1632,13 +1970,16 @@ pub async fn act(
                     viewer,
                     act,
                     &planned.named_ids(),
+                    workflow,
                     &movers,
                     reason,
                 )
                 .await?;
                 authors = would_move;
                 effects
-            });
+            };
+            would_act = !planned.claims.is_empty() || !effects.undo.workflow_ids.is_empty();
+            planned.effects = Some(effects);
         }
         return Ok(ActReport {
             would_act,
@@ -1646,6 +1987,7 @@ pub async fn act(
             results: Vec::new(),
             undo: None,
             revisions_left_behind: Vec::new(),
+            workflows: Vec::new(),
             authors,
         });
     }
@@ -1653,7 +1995,8 @@ pub async fn act(
         return Err(DbError::Refused {
             kind: RefusalKind::Input,
             message: format!(
-                "{}: refused, and nothing was changed: the selection reaches more than \
+                "{}: refused, and nothing was changed: the selection (or the workflow's plan) \
+                 reaches more than \
                  {MAX_ACT_CLAIMS} claims to move (or more than {MAX_WALK_CLAIMS} claims in \
                  all). Narrow it (max_depth, edge_types) or move part of it by claim_ids.",
                 act.name()
@@ -1661,7 +2004,18 @@ pub async fn act(
         }
         .into());
     }
-    if planned.claims.is_empty() {
+    // A plan claim that may not move refuses the whole workflow, whether or
+    // not the others may.
+    let named: Vec<Uuid> = if workflow.is_some() {
+        planned
+            .named_ids()
+            .into_iter()
+            .chain(planned.boundaries.iter().map(|b| b.claim_id))
+            .collect()
+    } else {
+        planned.named_ids()
+    };
+    if planned.claims.is_empty() && workflow.is_none() {
         // Only the root can leave the plan empty: it is a boundary. A
         // superseded root is refused as such; any other, as the act refuses
         // it.
@@ -1698,8 +2052,22 @@ pub async fn act(
             })
             .into());
     }
-    let ran = apply(&mut *conn, viewer, act, &planned.named_ids(), reason).await?;
-    done(conn, viewer, act, Some(planned), ran).await
+    let applied = apply(&mut *conn, viewer, act, &named, workflow, reason).await?;
+    done(conn, viewer, act, Some(planned), applied).await
+}
+
+/// The refusal of a workflow target for an act that cannot carry one.
+fn workflow_is_share_only(act: WideningAct) -> DbError {
+    let why = match act {
+        WideningAct::Publicize => "a workflow is shared with a team, not published, here",
+        WideningAct::ShareWithTeam { .. } => {
+            "a workflow is shared with every version of its steps; leave hull out, or true"
+        }
+    };
+    DbError::Refused {
+        kind: RefusalKind::Input,
+        message: format!("{}: refused, and nothing was changed: {why}", act.name()),
+    }
 }
 
 /// Run the act on `ids` (the whole plan, exactly what the act would be
@@ -1715,6 +2083,7 @@ async fn trial(
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
+    workflow: Option<Uuid>,
     movers: &[Uuid],
     reason: &str,
 ) -> Result<(PlanEffects, Vec<AuthorOutcome>), VisibilityActError> {
@@ -1727,7 +2096,10 @@ async fn trial(
         .execute(&mut *conn)
         .await
         .map_err(DbError::from)?;
-    let ran = trial_body(&mut *conn, viewer, act, ids, movers, reason, limit).await;
+    let ran = trial_body(
+        &mut *conn, viewer, act, ids, workflow, movers, reason, limit,
+    )
+    .await;
     // Always back to before the act, whatever it did.
     sqlx::query("ROLLBACK TO SAVEPOINT epigraph_visibility_trial")
         .execute(&mut *conn)
@@ -1741,12 +2113,15 @@ async fn trial(
         edges: edges_after,
         evidence: evidence_after,
         revisions_left_behind,
+        workflows,
         authors,
     } = ran?;
 
     let mut out = PlanEffects {
         revisions_left_behind,
-        undo: undo_of(act, movers),
+        undo: undo_of(act, movers, &workflows),
+        unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&workflows),
+        workflows,
         truncated: edges_before.len() > MAX_EFFECT_ROWS || evidence_before.len() > MAX_EFFECT_ROWS,
         ..PlanEffects::default()
     };
@@ -1823,21 +2198,24 @@ struct Trial {
     edges: Vec<epigraph_db::IncidentEdgeTenancy>,
     evidence: Vec<epigraph_db::EvidenceTenancy>,
     revisions_left_behind: Vec<Uuid>,
+    workflows: Vec<WorkflowRowOutcome>,
     authors: Vec<AuthorOutcome>,
 }
 
 /// [`trial`]'s act on `ids` and its reads of `movers` after, inside the
 /// savepoint.
+#[allow(clippy::too_many_arguments)]
 async fn trial_body(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
+    workflow: Option<Uuid>,
     movers: &[Uuid],
     reason: &str,
     limit: i64,
 ) -> Result<Trial, VisibilityActError> {
-    let (_, authors) = apply(&mut *conn, viewer, act, ids, reason).await?;
+    let applied = apply(&mut *conn, viewer, act, ids, workflow, reason).await?;
     let edges =
         EdgeRepository::tenancy_incident_to_claims(&mut *conn, viewer, movers, limit).await?;
     let evidence =
@@ -1848,7 +2226,8 @@ async fn trial_body(
         edges,
         evidence,
         revisions_left_behind,
-        authors,
+        workflows: applied.workflows,
+        authors: applied.authors,
     })
 }
 
@@ -1858,17 +2237,22 @@ async fn apply(
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
+    workflow: Option<Uuid>,
     reason: &str,
-) -> Result<(Vec<VisibilityActOutcome>, Vec<AuthorOutcome>), VisibilityActError> {
+) -> Result<Applied, VisibilityActError> {
     ClaimRepository::clear_author_outcomes_conn(&mut *conn).await?;
-    let results = match act {
-        WideningAct::Publicize => publicize_claims(&mut *conn, viewer, ids, reason).await?,
+    let mut applied = match act {
+        WideningAct::Publicize => Applied {
+            results: publicize_claims(&mut *conn, viewer, ids, reason).await?,
+            ..Applied::default()
+        },
         WideningAct::ShareWithTeam { group_id, hull } => {
-            share_claims_with_team(&mut *conn, viewer, ids, group_id, reason, hull).await?
+            share_claims_with_team(&mut *conn, viewer, ids, group_id, reason, hull, workflow)
+                .await?
         }
     };
-    let authors = ClaimRepository::author_outcomes_conn(&mut *conn).await?;
-    Ok((results, authors))
+    applied.authors = ClaimRepository::author_outcomes_conn(&mut *conn).await?;
+    Ok(applied)
 }
 
 #[cfg(test)]
@@ -1882,6 +2266,7 @@ mod tests {
         let report = |capped| ActReport {
             plan: Some(VisibilityPlan {
                 selection: None,
+                workflow: None,
                 claims: Vec::new(),
                 boundaries: Vec::new(),
                 capped,
@@ -1890,6 +2275,7 @@ mod tests {
             results: Vec::new(),
             undo: None,
             revisions_left_behind: Vec::new(),
+            workflows: Vec::new(),
             authors: Vec::new(),
             would_act: false,
         };
@@ -1909,6 +2295,7 @@ mod tests {
             results: Vec::new(),
             undo: None,
             revisions_left_behind: Vec::new(),
+            workflows: Vec::new(),
             authors: Vec::new(),
             would_act: true,
         };
