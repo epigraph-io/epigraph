@@ -572,10 +572,13 @@ impl MatchCandidateRepo {
     /// run's call to the verifier failed when it asked what `digest` stands for,
     /// and return how many failures are counted now. One that follows the last
     /// counted one within an hour is not counted, and leaves the note as it is. A
-    /// note about another digest starts again at one.
+    /// note about another digest starts again at one. A candidate with a verdict on
+    /// `digest` itself is left alone: another run got it while this one's call
+    /// failed.
     ///
     /// It writes what [`Self::note_declined`] writes, in place of a note by it.
-    /// `None`: the candidate is decided, and was left alone.
+    /// `None`: the candidate was left alone, for that verdict or because it is
+    /// decided.
     ///
     /// # Errors
     /// The statement's error.
@@ -604,6 +607,7 @@ impl MatchCandidateRepo {
                         'runs', (m.features -> $6 ->> 'runs')::int + 1)
                 END)
              WHERE m.decided_at IS NULL
+               AND m.features -> $9 ->> 'digest' IS DISTINCT FROM $8
              RETURNING (m.features -> $6 ->> 'runs')::int",
             at = failed_at_sql()
         ))
@@ -615,6 +619,7 @@ impl MatchCandidateRepo {
         .bind(FAILED_BASIS_KEY)
         .bind(DECLINED_BASIS_KEY)
         .bind(digest)
+        .bind(VERDICT_BASIS_KEY)
         .fetch_optional(&self.pool)
         .await
     }

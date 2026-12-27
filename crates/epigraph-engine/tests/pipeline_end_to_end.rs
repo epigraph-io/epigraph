@@ -1234,6 +1234,31 @@ async fn a_failure_is_counted_once_an_hour(pool: PgPool) {
     }
 }
 
+/// Of two runs that ask about a pair at once, one gets a verdict and the other's
+/// call then fails. The verdict stands and can be promoted. A failure to ask
+/// about something else is noted beside it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_late_failure_does_not_hide_a_new_verdict(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 1).await;
+    let key = (pairs[0].0.min(pairs[0].1), pairs[0].0.max(pairs[0].1));
+    let (outcome, _) = run_as(&pool, &pairs, &[], 9, Some("v1"), false).await;
+    assert_eq!(outcome.expect("a verdict").staged, 1);
+    let digest: String =
+        sqlx::query_scalar("SELECT features #>> '{verdict_basis,digest}' FROM match_candidates")
+            .fetch_one(&pool)
+            .await
+            .expect("basis");
+    let repo = MatchCandidateRepo::new(pool.clone());
+    for (asked, noted) in [(digest.as_str(), None), ("another", Some(1))] {
+        let features = serde_json::json!({});
+        let counted = repo.note_failed(key, 0.4, features, Uuid::nil(), asked);
+        assert_eq!(counted.await.expect("note"), noted);
+        let row = &repo.list_pending(10).await.expect("list")[0];
+        assert_eq!(row.verifier_failed, noted.is_some());
+        assert!(row.verifier_verdict.is_some());
+    }
+}
+
 /// A candidate carries the last of the two notes only, a decided one neither,
 /// and a note about something else starts at one.
 #[sqlx::test(migrations = "../../migrations")]
