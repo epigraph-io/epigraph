@@ -544,7 +544,7 @@ function | epigraph_writer_owner_guard() | owner=epigraph_maintenance | security
 function | mass_functions_retracted_delete_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=f2d9491e36f1aa318d23a2e4de115b06 | config=search_path=pg_catalog, pg_temp | public_execute=true
 function | raise_immutable_error() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=c22261519e8e5eda6eae6b22f45f8639 | config=search_path=pg_catalog, public, pg_temp | public_execute=true
 function | same_source_papers(a uuid, b uuid) | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=2ee977cd49b45ce7d6ca8e097b6f205a | config=- | public_execute=true
-function | trigger_validate_edge_refs() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=b84ad52ee5a724bab2d6be98d943569a | config=search_path=pg_catalog, public, pg_temp | public_execute=true
+function | trigger_validate_edge_refs() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=2245f627060bd9d301f88bf701e4814d | config=search_path=pg_catalog, public, pg_temp | public_execute=true
 function | update_updated_at_column() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=06bcf30ac3d0a7f279a54cbf228a7bec | config=search_path=pg_catalog, public, pg_temp | public_execute=true
 function | validate_edge_reference(entity_id uuid, entity_type character varying) | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=680a924a942d5db6fdacd0111beafe65 | config=- | public_execute=true
 view | alt_set_decisions | view | owner=<migrator> | options=security_invoker=true | md5=9b777e7cf60eaeacca579ad48b1112d7

@@ -23,6 +23,10 @@
 --     before, unless a private edge keeps every owner it has. A co-owner added
 --     only takes readers away (072: a co-owned edge is read by members of both
 --     groups).
+--   * UPDATE that changes what the edge declares (`declared_owner_group_id`,
+--     `declared_co_owner_group_id`): both ends are checked, as before. The
+--     declaration decides every later audience of the edge (470), so losing it
+--     would let a later move of an end show the edge to more readers.
 --
 -- The third line is there because the audience is computed from both ends
 -- (`epigraph_edges_tenancy`, and the re-meets that follow a claim or another
@@ -38,19 +42,27 @@
 -- whose unchanged end is gone was in that state before the UPDATE.
 --
 -- What an edge with a missing end now allows: ending it, putting `valid_to`
--- back, editing any column that is neither an end nor the audience, and moving
--- its other end, each when the readers stay the same or fewer. The other
+-- back, editing any column that is neither an end, the audience nor the
+-- declaration, moving its other end and, on a private edge, adding a co-owner,
+-- each when the readers stay the same or fewer. The other
 -- triggers of `edges` still rule on each. The refusal protected the audience
 -- and nothing else: 470's hold does not end for such an edge, because giving
--- the declared groups back changes the audience. Undoing an author merge (503)
--- now takes such an edge back to the author it came from, with the owners the
--- merge recorded, where it used to list it in `edges_left`.
+-- the declared groups back changes the audience. So a HELD edge whose private
+-- end was deleted still refuses every update, ending it included: the hold
+-- would end in that same statement.
+--
+-- Undoing an author merge (503) now takes an edge with a missing end back to
+-- the author it came from, with the owners the merge recorded, when the move
+-- itself takes no owner away; else it is left and listed in `edges_left`, as
+-- before (one narrowed by a co-owner whose public end is gone, for example).
 --
 -- What does not change: the lookup stays SECURITY INVOKER, so attaching an edge
 -- to a row still needs a session that reads the row; the trigger, its name (it
 -- sorts last of the BEFORE ROW triggers of `edges`, so it sees the audience
 -- they computed) and `validate_edge_reference`. `INSERT .. ON CONFLICT DO
--- UPDATE` runs the INSERT check first, so it still checks both ends.
+-- UPDATE` runs the INSERT check first, so both ends of the PROPOSED row are
+-- still checked. Its DO UPDATE half then follows the rule for an UPDATE, so it
+-- can now write a stored edge whose own end is missing.
 --
 -- ===================================================================
 -- 3. LOCKS, ORDER, UNDO
@@ -72,7 +84,7 @@ BEGIN
     SELECT md5(p.prosrc) INTO v_body FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.trigger_validate_edge_refs()');
     IF v_body IS NULL OR v_body NOT IN ('a5191bde7e69610743949890fb4f7495',
-                                        'b84ad52ee5a724bab2d6be98d943569a') THEN
+                                        '2245f627060bd9d301f88bf701e4814d') THEN
         RAISE EXCEPTION '530: trigger_validate_edge_refs() (prosrc md5 %) is neither 001''s body '
                         'nor 530''s: another migration re-stated it. Nothing was changed', v_body
               USING ERRCODE = '55000';
@@ -93,12 +105,17 @@ BEGIN
         -- A changed audience is computed from both ends, and an end with no row
         -- counts as public there: check both. OLD is read on UPDATE only.
         -- One that keeps every owner of a private edge adds no reader (072).
-        IF (NEW.visibility, NEW.owner_group_id, NEW.co_owner_group_id)
+        -- A changed declaration decides later audiences (470): check both.
+        IF (NEW.declared_owner_group_id, NEW.declared_co_owner_group_id)
                IS NOT DISTINCT FROM
-           (OLD.visibility, OLD.owner_group_id, OLD.co_owner_group_id)
-           OR (OLD.visibility = 'group' AND NEW.visibility = 'group'
-               AND ARRAY[NEW.owner_group_id, NEW.co_owner_group_id]
-                   @> array_remove(ARRAY[OLD.owner_group_id, OLD.co_owner_group_id], NULL)) THEN
+           (OLD.declared_owner_group_id, OLD.declared_co_owner_group_id)
+           AND ((NEW.visibility, NEW.owner_group_id, NEW.co_owner_group_id)
+                    IS NOT DISTINCT FROM
+                (OLD.visibility, OLD.owner_group_id, OLD.co_owner_group_id)
+                OR (OLD.visibility = 'group' AND NEW.visibility = 'group'
+                    AND ARRAY[NEW.owner_group_id, NEW.co_owner_group_id]
+                        @> array_remove(ARRAY[OLD.owner_group_id, OLD.co_owner_group_id],
+                                        NULL))) THEN
             v_source := (NEW.source_id, NEW.source_type)
                             IS DISTINCT FROM (OLD.source_id, OLD.source_type);
             v_target := (NEW.target_id, NEW.target_type)
@@ -124,4 +141,5 @@ $$;
 
 COMMENT ON FUNCTION public.trigger_validate_edge_refs() IS
     'Both ends of a new edge exist for the writing session (001). An UPDATE checks the ends it '
-    'changes, and both when it changes the edge''s audience by more than adding a co-owner (530).';
+    'changes, and both when it changes the edge''s declaration, or its audience by more than '
+    'adding a co-owner (530).';
