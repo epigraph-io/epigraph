@@ -448,6 +448,12 @@ fn the_units_keep_the_binaries_contracts() {
                     Some("50"),
                     "{sname}"
                 );
+                // Short: a waiting run holds the lock of every other sweep.
+                assert_eq!(
+                    flag_value(&args, "--rate-limit-wait-mins"),
+                    Some("5"),
+                    "{sname}"
+                );
                 // The same thresholds as every other sweep, from the
                 // environment file. `${}` passes one argument even when the
                 // variable is unset, which the binary refuses.
