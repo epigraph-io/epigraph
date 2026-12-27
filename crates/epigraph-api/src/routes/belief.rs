@@ -1722,16 +1722,18 @@ pub async fn submit_evidence(
     //     the submission's transaction once the BBA is stored (5b'): written
     //     now it would outlive a submission refused or rolled back below.
     let mut predicted_contradiction: Option<serde_json::Value> = None;
-    let direction = {
-        let assignment = {
+    let (direction, db_now) = {
+        let (assignment, db_now) = {
             let mut read = state.read_as(&viewer).await?;
-            epigraph_db::FrameRepository::get_claim_assignment(
+            let assignment = epigraph_db::FrameRepository::get_claim_assignment(
                 &mut *read,
                 &viewer,
                 request.claim_id,
                 frame_id,
             )
-            .await?
+            .await?;
+            let db_now = epigraph_db::EdgeRepository::db_now(&mut *read).await?;
+            (assignment, db_now)
         };
         let hypothesis = epigraph_engine::edge_factor::resolve_hypothesis_index(
             assignment.and_then(|a| a.hypothesis_index),
@@ -1740,7 +1742,10 @@ pub async fn submit_evidence(
         let undecided = (frame_row.name == epigraph_engine::edge_factor::CLAIM_VALIDITY_FRAME_NAME)
             .then(|| ds_frame.index_of("uncertain"))
             .flatten();
-        epigraph_engine::reasoning::evidence_direction(&modified, hypothesis, undecided)
+        (
+            epigraph_engine::reasoning::evidence_direction(&modified, hypothesis, undecided),
+            db_now,
+        )
     };
     if let Some((evidence_relationship, evidence_strength)) = direction {
         use epigraph_engine::reasoning::{ReasoningClaim, ReasoningEdge, ReasoningEngine};
@@ -1755,7 +1760,12 @@ pub async fn submit_evidence(
                 .await
                 .unwrap_or_default();
 
-        let all_edges: Vec<_> = source_edges.iter().chain(target_edges.iter()).collect();
+        // Both reads return retired edges too; one of those contradicts nothing.
+        let all_edges: Vec<_> = source_edges
+            .iter()
+            .chain(target_edges.iter())
+            .filter(|e| !e.retired_at(db_now))
+            .collect();
 
         if !all_edges.is_empty() {
             // Collect neighbor claim IDs

@@ -356,3 +356,54 @@ async fn contradiction_predicted_follows_the_direction_of_the_mass(pool: PgPool)
         }
     }
 }
+
+/// The prediction names claims that still speak to the target: a retired edge
+/// contradicts nothing, one whose `valid_to` is still ahead does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn contradiction_predicted_ignores_a_retired_edge(pool: PgPool) {
+    let state = state(&pool).await;
+    let (caller, _) = seed_agent_with_group(&pool, "evt-retired-caller").await;
+    let (author, _) = seed_agent_with_group(&pool, "evt-retired-author").await;
+    let frame = new_frame(&state, caller, "evt_retired_frame").await;
+    for (name, offset, predicted) in [
+        ("live", None, true),
+        ("scheduled", Some("1 hour"), true),
+        ("retired", Some("-1 second"), false),
+    ] {
+        let target = seed_public_claim(&pool, author, &format!("target: {name}")).await;
+        let other = seed_public_claim(&pool, author, &format!("other: {name}")).await;
+        sqlx::query(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, properties, valid_to) \
+             VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', 'supports', \
+                     '{\"strength\": 0.8}', now() + $3::interval)",
+        )
+        .bind(other)
+        .bind(target)
+        .bind(offset)
+        .execute(&pool)
+        .await
+        .expect("existing edge");
+        let request = serde_json::from_value(serde_json::json!({
+            "claim_id": target,
+            "agent_id": caller,
+            "reliability": 1.0,
+            "masses": {"1": 0.9, "0,1": 0.1},
+        }))
+        .expect("evidence request");
+        let viewer = Viewer::resolve(&pool, caller)
+            .await
+            .expect("resolve caller");
+        let _ = submit_evidence(
+            RequireScopeWrite(auth(caller, "claims:write")),
+            ViewerExtractor(viewer),
+            State(state.clone()),
+            Path(frame),
+            Json(request),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{name}: submit_evidence failed: {e:?}"));
+        let events = persisted(&pool, "contradiction.predicted", "claim_id", target).await;
+        assert_eq!(events.len(), usize::from(predicted), "{name}: {events:?}");
+    }
+}
