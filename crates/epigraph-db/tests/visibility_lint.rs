@@ -67,7 +67,7 @@
 //! **Where** the marker sits. A marker in the wrong clause — inside a `LEFT
 //! JOIN`'s ON versus its WHERE, say — is a semantic question this lint cannot
 //! answer, and pretending otherwise would be the same over-claim that got the
-//! previous citations into trouble. `repos/claim.rs::count_all_evidence_for_claim`
+//! previous citations into trouble. `repos/graph_view.rs::compound_neighbors`
 //! carries a comment explaining its placement for that reason. What this lint
 //! guarantees is the weaker but checkable property: **a viewer parameter is
 //! never silently ignored**.

@@ -8274,36 +8274,6 @@ pub struct ClaimPairDistance {
 }
 
 impl ClaimRepository {
-    /// Count all evidence for a claim, including inherited evidence (via derived_from edges).
-    pub async fn count_all_evidence_for_claim<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        viewer: &crate::visibility::Viewer,
-        claim_id: Uuid,
-    ) -> Result<i64, DbError> {
-        // PARENTHESES: the WHERE is an OR, and AND binds tighter. The `edges`
-        // marker sits in the LEFT JOIN's ON clause so it cannot null-filter the
-        // outer side into an inner join.
-        let sql = viewer.splice(
-            "SELECT COUNT(DISTINCT e.id) \
-             FROM evidence e \
-             LEFT JOIN edges ed ON ed.target_id = e.id \
-                AND ed.target_type = 'evidence' \
-                AND ed.source_id = $1 \
-                AND ed.source_type = 'claim' \
-                AND ed.relationship = 'derived_from' \
-                /* {EDGE_VISIBILITY:ed} */ \
-             WHERE (e.claim_id = $1 OR ed.id IS NOT NULL) /* {VISIBILITY:e} */",
-            2,
-        );
-        let mut q = sqlx::query_as::<_, (i64,)>(&sql).bind(claim_id);
-        if let Some(g) = viewer.group_bind() {
-            q = q.bind(g);
-        }
-        let row: (i64,) = q.fetch_one(executor).await?;
-
-        Ok(row.0)
-    }
-
     /// Check whether a claim has grounded evidence — i.e., at least one
     /// non-claim provenance chain (published paper, experimental evidence,
     /// or analysis with data). Claims supported only by other claims
