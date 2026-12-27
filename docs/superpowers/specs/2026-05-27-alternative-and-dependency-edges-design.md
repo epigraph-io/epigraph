@@ -1,7 +1,7 @@
 # Alternative & Dependency Edges (Spec 2)
 
 **Date:** 2026-05-27
-**Status:** implemented-with-deviations (checked against origin/main 3a3b2c2e9, 2026-11-29). #187 landed `alternative_of`, its symmetric index and the `alternative_set` view (migration 042), `combine_alternative_set` in CDST BP and `suggest_alternative_sets`; #185 landed `same_source_papers` (migration 041). The locality discount of §2 differs: intra-source is detected through the supporter's evidence and asserting paper, one `intra_evidence_locality_factor` in `calibration.toml` replaces the two `config/calibration.toml` keys, the factor is applied at combine time from `mass_functions.locality_tag` (`2026-05-28-locality-aware-combine-spec.md`), and the backfill script was reverted (#191). The HTTP twin is `GET /api/v1/alternative-sets/suggestions`.
+**Status:** implemented-with-deviations (checked against origin/main 3a3b2c2e9, 2026-11-29). #187 landed `alternative_of`, its symmetric index and the `alternative_set` view (migration 042), `combine_alternative_set` in CDST BP and `suggest_alternative_sets`; #185 landed `same_source_papers` (migration 041), which migration 531 dropped because nothing called it. The locality discount of §2 differs: intra-source is detected through the supporter's evidence and asserting paper, one `intra_evidence_locality_factor` in `calibration.toml` replaces the two `config/calibration.toml` keys, the factor is applied at combine time from `mass_functions.locality_tag` (`2026-05-28-locality-aware-combine-spec.md`), and the backfill script was reverted (#191). The HTTP twin is `GET /api/v1/alternative-sets/suggestions`.
 **Original status:** Design — awaiting review
 **Author:** Jeremy Barton (with Claude)
 **Closes:** [#140](https://github.com/epigraph-io/epigraph/issues/140), [#141](https://github.com/epigraph-io/epigraph/issues/141), [#142](https://github.com/epigraph-io/epigraph/issues/142)
@@ -76,7 +76,7 @@ A new migration (next-numbered slot in `migrations/`) lands the index and view. 
 
 ### 2. Locality-aware discounting
 
-**Predicate.** `same_source_papers(a UUID, b UUID) RETURNS BOOLEAN` — Postgres function that returns true iff `a` and `b` share a transitive closure under edges of relationship `{asserts, same_source, section_follows, continues_argument, decomposes_to}`. Implementation: recursive CTE rooted at the smaller of `(a, b)`, expanded across the five relationship types, returning true if the larger appears in the closure. Materialized as a function so callers (engine + backfill) share one definition.
+**Predicate** (dropped by migration 531). `same_source_papers(a UUID, b UUID) RETURNS BOOLEAN` — Postgres function that returns true iff `a` and `b` share a transitive closure under edges of relationship `{asserts, same_source, section_follows, continues_argument, decomposes_to}`. Implementation: recursive CTE rooted at the smaller of `(a, b)`, expanded across the five relationship types, returning true if the larger appears in the closure. Materialized as a function so callers (engine + backfill) share one definition.
 
 **Engine integration.** `trigger_edge_ds_recomputation` (`crates/epigraph-api/src/routes/edges.rs:156`) consults the predicate at edge-create time and writes the BBA with:
 
@@ -161,7 +161,7 @@ Tool exists in `crates/epigraph-mcp/src/tools/` and is wired into the scope map 
 
 ### Locality-discount
 
-- **Unit.** `same_source_papers` on a synthetic two-paper four-claim graph. Truth table: same-paper pairs → true (regardless of which traversal path), cross-paper pairs → false, self-pairs → true.
+- **Unit** (removed with the function, migration 531). `same_source_papers` on a synthetic two-paper four-claim graph. Truth table: same-paper pairs → true (regardless of which traversal path), cross-paper pairs → false, self-pairs → true.
 - **Integration.** 19-supporter synthetic claim mirroring the NEMS shape. Each supporter has a BBA with `betp ≈ 0.68`. After locality-aware combine, target BetP lands in `[0.7, 0.85]`. Mirror setup with cross-source supporters keeps BetP near current (un-discounted) behavior. Both assertions adversarial — fails if defaults are tuned wrong, not just if the code is wrong.
 - **Calibration canary.** `cargo test -p epigraph-engine intra_source_discount_calibration` reads the calibration values and asserts they're within the documented band. Trips if a future change moves the defaults without re-tuning the synthetic NEMS regression.
 
@@ -192,7 +192,7 @@ Tool exists in `crates/epigraph-mcp/src/tools/` and is wired into the scope map 
 - [ ] `alternative_of` accepted by `is_valid_relationship` and `POST /api/v1/edges`.
 - [ ] Symmetric uniqueness index lands; duplicate-direction insert dedupes.
 - [ ] `alternative_set` view returns transitive-closure equivalence classes.
-- [ ] `same_source_papers(a, b)` Postgres function exists and passes its truth-table tests.
+- [ ] `same_source_papers(a, b)` Postgres function exists and passes its truth-table tests. (Dropped by migration 531.)
 - [ ] `trigger_edge_ds_recomputation` writes locality-aware `source_strength` per the calibration values.
 - [ ] `combine_alternative_set` lives in `epigraph-ds` with the three regression-case unit tests passing.
 - [ ] CDST BP routes alt-set members through `combine_alternative_set` before Dempster, per integration test.
