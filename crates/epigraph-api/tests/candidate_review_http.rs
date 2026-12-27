@@ -1021,3 +1021,114 @@ async fn a_claim_that_is_not_committed_is_not_superseded(pool: PgPool) {
         assert!(status == 200 || status == 201, "{route}: {status} {out}");
     }
 }
+
+/// The flat workflow routes, the match queue, a claim's history and
+/// verification, and the evidence search mark a claim that is not committed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn listing_and_history_readers_mark_what_is_not_committed(pool: PgPool) {
+    let w = world(&pool).await;
+    let claims = [
+        w.claim("ring the bell at six", false).await,
+        w.claim("ring the bell by hand", true).await,
+        w.claim("ring the bell with no clapper", true).await,
+    ];
+    w.decide("claims", w.colleague, "reject", &claims[2..])
+        .await;
+    let expected = [Value::Null, json!("candidate"), json!("rejected")];
+    let marks = |rows: &Value, key: &str, field: &str| {
+        claims
+            .iter()
+            .map(|claim| {
+                let rows = rows.as_array().unwrap_or_else(|| panic!("no rows: {rows}"));
+                let row = rows.iter().find(|r| r[key] == json!(claim));
+                row.unwrap_or_else(|| panic!("no {claim} in {rows:?}"))[field].clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let read = |path: String| {
+        let w = &w;
+        async move {
+            let (status, out) = w
+                .call(
+                    Method::GET,
+                    &path,
+                    w.reader,
+                    &["claims:read", "evidence:read"],
+                    None,
+                )
+                .await;
+            assert_eq!(status, 200, "{path}: {out}");
+            out
+        }
+    };
+
+    sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = ANY($1)")
+        .bind(claims.to_vec())
+        .execute(&pool)
+        .await
+        .expect("label the plans");
+    for (a, b) in [
+        (claims[0], claims[1]),
+        (claims[1], claims[2]),
+        (claims[0], claims[2]),
+    ] {
+        sqlx::query(
+            "INSERT INTO match_candidates (claim_a, claim_b, score, features, status) \
+             VALUES (LEAST($1, $2), GREATEST($1, $2), 0.9, '{}', 'pending')",
+        )
+        .bind(a)
+        .bind(b)
+        .execute(&pool)
+        .await
+        .expect("seed a match candidate");
+    }
+    let vector = format!("[{}]", vec!["0.1"; 1536].join(","));
+    sqlx::query(
+        "INSERT INTO evidence (claim_id, content_hash, evidence_type, raw_content, embedding, \
+                               visibility, owner_group_id) \
+         SELECT id, content_hash, 'observation', 'seen', $2::vector, visibility, owner_group_id \
+           FROM claims WHERE id = ANY($1)",
+    )
+    .bind(claims.to_vec())
+    .bind(&vector)
+    .execute(&pool)
+    .await
+    .expect("seed evidence");
+
+    for path in [
+        "/api/v1/workflows?min_truth=0.0&limit=20",
+        "/api/v1/workflows/search?goal=bell&min_truth=0.0&limit=20",
+    ] {
+        let found = read(path.into()).await;
+        let rows = marks(&found["workflows"], "workflow_id", "candidate_state");
+        assert_eq!(rows, expected, "{path}");
+    }
+    let found = read("/api/v1/search/evidence?query=bell&limit=20".into()).await;
+    let rows = marks(&found["results"], "claim_id", "claim_candidate_state");
+    assert_eq!(rows, expected, "evidence search");
+
+    let pairs = read("/api/v1/match_candidates?limit=20".into()).await;
+    let pairs = pairs.as_array().expect("pairs");
+    assert_eq!(pairs.len(), 3, "PREMISE: every pair is listed");
+    for pair in pairs {
+        for side in ["claim_a", "claim_b"] {
+            let at = claims.iter().position(|c| pair[side] == json!(c));
+            assert_eq!(
+                pair[format!("{side}_candidate_state")],
+                expected[at.unwrap_or_else(|| panic!("{side} of {pair}"))],
+                "{side} of {pair}"
+            );
+        }
+    }
+
+    for (claim, state) in claims.iter().zip(&expected) {
+        let plan = read(format!("/api/v1/workflows/{claim}")).await;
+        assert_eq!(plan["candidate_state"], *state, "{plan}");
+        let verified = read(format!("/api/v1/claims/{claim}/verify")).await;
+        assert_eq!(verified["candidate_state"], *state, "{verified}");
+        let history = read(format!("/api/v1/claims/{claim}/history")).await;
+        let versions = history["versions"].as_array().expect("versions");
+        assert_eq!(versions.len(), 1, "{history}");
+        assert_eq!(versions[0]["candidate_state"], *state, "{history}");
+    }
+}

@@ -212,6 +212,10 @@ pub struct ClaimVersion {
     pub created_at: DateTime<Utc>,
     /// The ID of the claim that superseded this one (forward link)
     pub superseded_by: Option<Uuid>,
+    /// `candidate` or `rejected` while this version is not committed
+    /// (migration 417), absent once it is
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// Response for a version history query
@@ -1628,6 +1632,11 @@ pub async fn claim_history(
         });
     }
 
+    let ids: Vec<Uuid> = hits.iter().map(|hit| hit.id).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &ids, &[])
+            .await?;
+
     // `superseded_by` comes from `claims.supersedes` (see
     // `ClaimVersionHit::superseded_by`), NOT from the position of the next row.
     // Positional inference is wrong on a forked chain — `mark_duplicate` points
@@ -1653,6 +1662,7 @@ pub async fn claim_history(
                 is_current: hit.is_current,
                 created_at: hit.created_at,
                 superseded_by: hit.superseded_by,
+                candidate_state: uncommitted.state_of(hit.id),
             }
         })
         .collect();

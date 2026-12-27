@@ -531,6 +531,14 @@ pub async fn search_evidence(
         message: format!("Database query failed: {}", e),
     })?;
 
+    let claim_ids: Vec<Uuid> = rows.iter().map(|row| row.claim_id).collect();
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read,
+        &viewer,
+        &claim_ids,
+        &[],
+    )
+    .await?;
     let results: Vec<EvidenceSearchResultDto> = rows
         .into_iter()
         .map(|row| EvidenceSearchResultDto {
@@ -539,6 +547,7 @@ pub async fn search_evidence(
             raw_content: row.raw_content,
             evidence_type: row.evidence_type,
             similarity: row.similarity,
+            claim_candidate_state: uncommitted.state_of(row.claim_id),
         })
         .collect();
 
@@ -587,6 +596,10 @@ pub struct EvidenceSearchResultDto {
     pub raw_content: Option<String>,
     pub evidence_type: String,
     pub similarity: f64,
+    /// `candidate` or `rejected` while the claim is not committed (migration
+    /// 417), absent once it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_candidate_state: Option<String>,
 }
 
 /// Response from evidence semantic search
@@ -1070,6 +1083,7 @@ mod tests {
             raw_content: Some("Security audit flagged timing attack".to_string()),
             evidence_type: "document".to_string(),
             similarity: 0.92,
+            claim_candidate_state: None,
         };
         let json = serde_json::to_string(&result).unwrap();
         assert!(json.contains("\"similarity\":0.92"));
@@ -1086,6 +1100,7 @@ mod tests {
                 raw_content: None,
                 evidence_type: "observation".to_string(),
                 similarity: 0.5,
+                claim_candidate_state: None,
             }],
             count: 1,
         };

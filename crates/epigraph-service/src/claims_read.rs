@@ -501,6 +501,9 @@ pub async fn verify_claim_report(
     Ok(Some(VerifyClaimReport {
         check,
         sealed: seal.is_some(),
+        candidate_state: epigraph_db::CandidateStateRepository::uncommitted_state(conn, viewer, id)
+            .await
+            .map_err(db_fault)?,
         pre_seal_signature_present: match seal {
             Some(Seal::Readable {
                 pre_seal_signature_present,
@@ -549,6 +552,10 @@ pub struct VerifyClaimReport {
     pub check: VerifyResponse,
     /// Whether the claim is sealed (above).
     pub sealed: bool,
+    /// `candidate` or `rejected` while the claim is not committed (migration 417),
+    /// absent once it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
     /// Present only to a member of the sealing group: whether the seal stashed
     /// an original signature (`claim_encryption.pre_seal_signature`, migration
     /// 357). Presence only. It is NOT verified: its digest is BLAKE3 of the

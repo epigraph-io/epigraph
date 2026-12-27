@@ -300,6 +300,32 @@ async fn a_guest_reads_a_public_claim_card_and_nothing_else(pool: PgPool) {
     );
 }
 
+/// A public claim that waits for review, or was rejected by one (migration
+/// 417), says so on its card.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_guest_card_marks_a_claim_that_is_not_committed(pool: PgPool) {
+    let (owner, _) = fixture::seed_agent_with_group(&pool, "card-review").await;
+    let waiting = fixture::seed_public_claim(&pool, owner, "a waiting card").await;
+    let rejected = fixture::seed_public_claim(&pool, owner, "a rejected card").await;
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = 'candidate' WHERE id = '{waiting}'; \
+         UPDATE claims SET candidate_state = 'rejected', candidate_decided_by = agent_id, \
+                candidate_decided_at = now(), candidate_reason = 'no' WHERE id = '{rejected}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(&pool)
+    .await
+    .expect("plant the states");
+    let router = router(&pool).await;
+    for (claim, state) in [(waiting, "candidate"), (rejected, "rejected")] {
+        let path = format!("/api/v1/guest/claims/{claim}");
+        let (status, body, text) = guest_json(&router, &path).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(body["candidate_state"], state, "{text}");
+    }
+}
+
 /// THE DONE CRITERION: a signed-out read of a group-private claim is the
 /// absent 404, with a public claim on the same router answering 200.
 #[sqlx::test(migrations = "../../migrations")]

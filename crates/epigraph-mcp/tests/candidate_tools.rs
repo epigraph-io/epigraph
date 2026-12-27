@@ -519,6 +519,10 @@ async fn readers_mark_what_is_not_committed(pool: PgPool) {
         let params = p(json!({"claim_id": claim}));
         let got = tools::claims::get_claim(&w.server, &viewer, params).await;
         assert_eq!(json_of(&got.expect("get_claim"))["candidate_state"], *state);
+        let params = p(json!({"claim_id": claim}));
+        let got = tools::claims::verify_claim(&w.server, &viewer, params).await;
+        let got = json_of(&got.expect("verify_claim"));
+        assert_eq!(got["candidate_state"], *state, "{got}");
     }
     let listed = tools::claims::query_claims(&w.server, &viewer, p(json!({"limit": 50}))).await;
     let listed = json_of(&listed.expect("query_claims"));
