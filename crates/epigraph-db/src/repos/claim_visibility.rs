@@ -237,9 +237,7 @@ pub struct AuthorOutcome {
     /// `author_replacement`, `narrower_reference`, `name_match`,
     /// `kept_distinct`, `identity_held` or `declared_edge`; on a take-back
     /// `still_named` (something else names it to that audience; no more is
-    /// said, for it may be another group's private matter), `principal`, or
-    /// `origin_unknown` (an act before migration 516 opened it, over several
-    /// groups, and which of them it belongs to was not kept).
+    /// said, for it may be another group's private matter) or `principal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// The other author record concerned, when the caller may read it.

@@ -928,8 +928,8 @@ or `kept` with `why`:
 - `still_named`: one of the things above names it. The answer does not say which,
   for it may be another group's private matter.
 - `principal`: it has become a person's or an agent's record.
-- `origin_unknown`: an act of before migration 516 opened it over several groups
-  at once, and which of them it belongs to was not kept.
+
+A name that an act opened before migration 516 was applied stays, and is not listed.
 
 A kept name is not looked at again when what named it goes. To hide it then,
 publicize the claim again and take it back; the claim is public in between.

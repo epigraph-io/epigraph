@@ -1238,54 +1238,175 @@ async fn a_key_the_group_has_used_again_stays_with_the_newer_record(pool: PgPool
     assert_eq!(agent_row(&pool, newer).await, row);
 }
 
-/// A record published before 516 has no kept key. Where the act's own answer says
-/// which group it came from, it goes back under a key of its own.
-#[sqlx::test(migrations = false)]
-async fn a_record_published_before_516_goes_back(pool: PgPool) {
-    migrate(&pool, &up_to(515)).await;
-    let (a, ga) = fixture::seed_human_operator(&pool, "tb-old").await;
-    let n = node(&pool, Some(ga), "Ada Invented", ORCID).await;
-    let d = partly(&pool, a, ga, "tb-old-1", n, Some(ORCID)).await;
-    done(&pool, a, &[d.claim], Act::Publicize).await;
-    migrate(&pool, &up_to(516)).await;
-
-    let r = done(&pool, a, &[d.claim], Act::TakeBack("group")).await;
-    assert_eq!(told(&r, n), hidden(), "{r}");
-    assert_eq!(reads(&pool, &[], "agents", &[n]).await, 0);
-    assert_eq!(scope_of(&pool, n).await, Some(ga));
+/// An audit row appended by an application session, dated `days` from now.
+async fn appended(pool: &PgPool, agent: Uuid, event_type: &str, details: Value, days: i32) {
+    let (p, event_type) = (pool.clone(), event_type.to_string());
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        stamp(&mut conn, &p, agent).await;
+        sqlx::query(
+            "INSERT INTO security_events (event_type, success, details, created_at) \
+             VALUES ($1, true, $2, now() + make_interval(days => $3))",
+        )
+        .bind(event_type)
+        .bind(details)
+        .bind(days)
+        .execute(&mut *conn)
+        .await
+        .expect("077 lets a session append it");
+        (conn, ())
+    })
+    .await;
 }
 
-/// An act before 516 over two groups at once does not say which record came from
-/// which: both stay, and the answer lists them without naming a group. Mutation:
-/// leave them out.
+fn left_row(node: Uuid, group: Uuid, key: &str) -> Value {
+    json!({"node": node, "from_group_id": group, "to_group_id": null, "scoped_name_key": key})
+}
+
+fn widened_row(node: Uuid, group: Uuid, edges: &[Uuid]) -> Value {
+    json!({
+        "from_group_ids": [group], "to_group_id": null,
+        "authors": [{"agent_id": node, "outcome": "widened", "edges_opened": edges}],
+    })
+}
+
+/// Rows of the acts' types that were there before 516's policy take nothing back,
+/// whatever date they carry, and neither does an act of that time: every record
+/// stays where it is and none is in the answer. Mutations: do not ask the date; do
+/// not ask which rows were there with a later one.
 #[sqlx::test(migrations = false)]
-async fn records_an_older_act_over_two_groups_opened_are_in_the_answer(pool: PgPool) {
+async fn rows_from_before_516_take_nothing_back(pool: PgPool) {
     migrate(&pool, &up_to(515)).await;
-    let (a, ga) = fixture::seed_human_operator(&pool, "tb-old2").await;
-    let team = team_of(&pool, a).await;
-    administers(&pool, a, team).await;
-    let mut docs = Vec::new();
-    for (group, tag, name) in [
-        (ga, "tb-old2-a", "Ada Invented"),
-        (team, "tb-old2-b", "Bea Invented"),
-    ] {
-        let n = node(&pool, Some(group), name, tag).await;
-        docs.push((n, partly(&pool, a, group, tag, n, None).await.claim));
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-before").await;
+    let opened = node(&pool, Some(ga), "Eve Invented", "eve").await;
+    let claim = fixture::seed_group_claim(&pool, a, ga, "a finding").await;
+    credited(&pool, opened, claim, None).await;
+    done(&pool, a, &[claim], Act::Publicize).await;
+    let mut nodes = vec![opened];
+    for (i, (scope_left, days)) in [(true, 0), (true, 1), (false, 0), (false, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let (tag, name) = (format!("tb-before-{i}"), format!("Ada{i} Invented"));
+        let n = public_author(&pool, &tag, None, &name).await;
+        credited(&pool, n, claim, None).await;
+        if scope_left {
+            appended(
+                &pool,
+                a,
+                "author.scope_left",
+                left_row(n, ga, &"ab".repeat(32)),
+                days,
+            )
+            .await;
+        } else {
+            appended(&pool, a, "author.widened", widened_row(n, ga, &[]), days).await;
+        }
+        nodes.push(n);
     }
-    let claims: Vec<Uuid> = docs.iter().map(|d| d.1).collect();
-    done(&pool, a, &claims, Act::Publicize).await;
     migrate(&pool, &up_to(516)).await;
 
-    let r = done(&pool, a, &claims, Act::TakeBack("group")).await;
-    for (n, _) in &docs {
-        assert_eq!(told(&r, *n), kept("origin_unknown"), "{r}");
-        assert_eq!(scope_of(&pool, *n).await, None);
+    let r = done(&pool, a, &[claim], Act::TakeBack("group")).await;
+    for n in nodes {
+        assert_eq!(told(&r, n), None, "{r}");
+        assert_eq!(scope_of(&pool, n).await, None);
     }
-    let said = r.to_string();
-    assert!(
-        !said.contains(&ga.to_string()) && !said.contains(&team.to_string()),
-        "{said}"
-    );
+}
+
+/// The same for the affiliations an act's row says it opened. The function is asked
+/// by itself: no answer of an act shows this alone. Mutations: as above.
+#[sqlx::test(migrations = false)]
+async fn affiliations_are_not_taken_from_rows_before_516(pool: PgPool) {
+    migrate(&pool, &up_to(515)).await;
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-links").await;
+    let n = public_author(&pool, "tb-links-pub", None, "Ada Invented").await;
+    let claim = fixture::seed_public_claim(&pool, a, "a finding").await;
+    let mut links = Vec::new();
+    for (name, days) in [("wexcombe_institute", 0), ("wexcombe_college", 1)] {
+        let org = organization(&pool, None, name).await;
+        let link = credited(&pool, n, claim, Some(org)).await.expect("link");
+        appended(
+            &pool,
+            a,
+            "author.widened",
+            widened_row(n, ga, &[link]),
+            days,
+        )
+        .await;
+        links.push(link);
+    }
+    migrate(&pool, &up_to(516)).await;
+    let opened = || async {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT edge_id FROM public.epigraph_author_opened_affiliations($1, $2)",
+        )
+        .bind(vec![n])
+        .bind(vec![ga])
+        .fetch_all(&pool)
+        .await
+        .expect("opened")
+    };
+    assert_eq!(opened().await, Vec::<Uuid>::new());
+    by_hand(&pool, "author.widened", widened_row(n, ga, &links[..1])).await;
+    assert_eq!(opened().await, links[..1], "CALIBRATION: written since");
+}
+
+/// An audit row the owner of the database writes.
+async fn by_hand(pool: &PgPool, event_type: &str, details: Value) {
+    sqlx::query("INSERT INTO security_events (event_type, success, details) VALUES ($1, true, $2)")
+        .bind(event_type)
+        .bind(details)
+        .execute(pool)
+        .await
+        .expect("by hand");
+}
+
+/// Rows of another shape than the acts write are skipped, from before 516 and since:
+/// the author, the organization and their link still go back, the author under a key
+/// of its own when the newest row has none that could be one. Mutations: expand
+/// `authors`, or `edges_opened`, or decode the key, without looking at it.
+#[sqlx::test(migrations = false)]
+async fn a_row_of_another_shape_breaks_no_take_back(pool: PgPool) {
+    migrate(&pool, &up_to(515)).await;
+    let (a, ga) = fixture::seed_human_operator(&pool, "tb-shape").await;
+    let n = node(&pool, Some(ga), "Ada Invented", "ada").await;
+    let org = organization(&pool, Some(ga), "wexcombe_institute").await;
+    let claim = fixture::seed_group_claim(&pool, a, ga, "a finding").await;
+    let link = credited(&pool, n, claim, Some(org)).await.expect("link");
+    let shapes = [
+        (
+            "author.widened",
+            json!({"to_group_id": null, "authors": "none"}),
+        ),
+        ("author.widened", json!({"authors": {"edges_opened": 1}})),
+        (
+            "author.widened",
+            json!({"authors": [7, {"edges_opened": {"a": 1}}, null]}),
+        ),
+        ("author.widened", json!(["authors"])),
+        ("author.scope_left", json!("node")),
+        ("author.scope_left", left_row(n, ga, "zz")),
+    ];
+    for (event_type, details) in &shapes {
+        for days in [0, 1] {
+            appended(&pool, a, event_type, details.clone(), days).await;
+        }
+    }
+    migrate(&pool, &up_to(516)).await;
+    done(&pool, a, &[claim], Act::Publicize).await;
+    for (event_type, details) in shapes {
+        by_hand(&pool, event_type, details).await;
+    }
+
+    let r = done(&pool, a, &[claim], Act::TakeBack("group")).await;
+    assert_eq!(told(&r, n), hidden(), "{r}");
+    assert_eq!(told(&r, org), hidden(), "{r}");
+    assert_eq!(scope_of(&pool, n).await, Some(ga));
+    let open: String = sqlx::query_scalar("SELECT visibility::text FROM edges WHERE id = $1")
+        .bind(link)
+        .fetch_one(&pool)
+        .await
+        .expect("link");
+    assert_eq!(open, "group");
 }
 
 // ===========================================================================

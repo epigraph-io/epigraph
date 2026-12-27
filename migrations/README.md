@@ -8219,13 +8219,14 @@ the commit that closes it. No block is open.
   had opened with the claims back to the group they came from, each only while nothing else names it
   to that audience (475's count, `epigraph_agent_foreign_references`): `hidden`, or `kept` with
   `still_named` or `principal`. Only listed, `kept`: a record the group opened that only a document
-  still with that audience names (`still_named`), and one that an act before 516 opened over several
-  groups (`origin_unknown`). A record that was public from the start never
-  moves; merges and kept-distinct marks are untouched, and a record another group's was merged into
+  still with that audience names (`still_named`). A record that was public from the start, or that an
+  act opened before 516, never moves; merges and kept-distinct marks are untouched, and a record another group's was merged into
   stays. A trigger on `agents` (`agents_scope_left`) keeps the group and the group key a widening
   takes from a record in one unattributed `author.scope_left` audit row, so that the group's next
   ingest finds it again; `security_events_author_act_privileged` (RESTRICTIVE) keeps the three
-  `author.*` types to the definers. The answer is the transaction setting
+  `author.*` types to the definers, and only rows written under it are read:
+  `share_settings.author_events_trusted_from` is when 516 was applied, `author_events_untrusted` the
+  rows that were there already with a later date. The answer is the transaction setting
   `epigraph.author_narrowing_report`; one `author.narrowed` audit row per act. **Locks:** after the
   claims (479's order) the `readable_set_epochs` rows it will write (452's order), then `edges`
   against writers, then the records, 3 s at most, else AGM12 (retry). It lets go of the epoch rows

@@ -4,8 +4,10 @@
 -- (superuser) DSN.
 --
 -- WHAT IT DOES: re-states 455's `epigraph_narrow_claims` byte for byte (`CREATE OR
--- REPLACE` keeps its owner and ACL) and drops 516's triggers, functions
--- and `security_events` policy. Afterwards a take-back leaves author names as they are.
+-- REPLACE` keeps its owner and ACL) and drops 516's triggers and
+-- functions, its `security_events` policy and its two columns of `share_settings`.
+-- Afterwards a take-back leaves author names as they are, and applied again, 516 takes
+-- back only what is opened from then on.
 --
 -- GUARD: it refuses (55000, nothing changed) unless `epigraph_narrow_claims` holds
 -- 516's body or already 455's. Idempotent.
@@ -18,7 +20,7 @@
 -- `author.scope_left` and `author.narrowed` audit rows; 516's `_sqlx_migrations`
 -- row. Delete it as well if 516 is to be re-applied by `epigraph-migrate`:
 --       DELETE FROM _sqlx_migrations WHERE version = 516;
--- A record published while 516 is undone leaves no key behind (516, section 2).
+-- A record opened before 516 is applied again is not taken back (516, section 2).
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -420,4 +422,7 @@ DROP TRIGGER IF EXISTS security_events_narrowing_rehearsal ON public.security_ev
 DROP FUNCTION IF EXISTS public.epigraph_narrowing_rehearsal_ends();
 DROP FUNCTION IF EXISTS public.epigraph_narrowing_rehearsed();
 DROP POLICY IF EXISTS security_events_author_act_privileged ON public.security_events;
+ALTER TABLE public.share_settings
+    DROP COLUMN IF EXISTS author_events_trusted_from,
+    DROP COLUMN IF EXISTS author_events_untrusted;
 COMMIT;

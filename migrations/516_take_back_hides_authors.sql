@@ -13,7 +13,8 @@
 -- A record credited on a narrowed claim, or an organization such a record is
 -- affiliated with, that an ACT took out of the group the claim returns to, and that
 -- is where that act put it. A record that was public from the start (a public
--- ingest) never moves here.
+-- ingest) never moves here, and neither does one an act opened before this
+-- migration (section 2); neither is in the answer.
 --
 -- `why` of a record that stays:
 --   still_named   something outside the group names it: 475's
@@ -23,8 +24,6 @@
 --                 group's record into it. The reason is given in one word on purpose:
 --                 which of them it is may be another group's private matter.
 --   principal     it is no plain author record any more (475's rule)
---   origin_unknown an act before this migration opened it, over several groups at
---                 once, and which of them it belongs to was not kept
 -- An edge declared private to another group (450) names the record outside its group,
 -- so it is `still_named`. A move re-points no edge, and only that can leave a
 -- declaration without room (470's TEN09).
@@ -52,10 +51,18 @@
 -- may not have (405) and which SQL cannot compute. So a widening act's move leaves
 -- one unattributed `author.scope_left` audit row with the group and the key (a
 -- trigger; only the maintenance role and administrators read it), and the way back
--- restores the key. Two cases get a key of their own instead, and the group's next
--- ingest of that author on another document makes a second record:
---   * the group has made a newer record with that key meanwhile;
---   * the record was published before this migration, so no key was kept.
+-- restores the key. When the group has made a newer record with that key meanwhile,
+-- the old one gets a key of its own instead, and the group's next ingest of that
+-- author on another document finds the newer one.
+--
+-- WHICH ROWS COUNT. The policy of section A leaves the three `author.*` types to the
+-- definers, each row dated by its transaction. Only rows written under it are read:
+-- not one dated before it (`share_settings.author_events_trusted_from`), and not one
+-- that was there already with a later date (`author_events_untrusted`, their ids).
+-- A date after `now()` alone says nothing: an act that began after this one and ended
+-- while it waited for a lock has one. So what an act opened before this migration
+-- stays open after a take-back; an operator's `scope-authors` can put it back. A row of
+-- another shape than the definers write is skipped, never an error.
 --
 -- ===================================================================
 -- 3. LOCKS
@@ -100,6 +107,9 @@
 -- names as well and does not list them.
 -- UNDO: docs/runbooks/516-undo.sql, before the undos of 476, 475 and 455.
 SET LOCAL lock_timeout = '3s';
+-- 001's dump header leaves `row_security = off` on a runner session, under which a
+-- read by a role that row security applies to would raise.
+SELECT pg_catalog.set_config('row_security', 'on', true);
 
 DO $$
 DECLARE v_src text;
@@ -110,6 +120,13 @@ BEGIN
         RAISE EXCEPTION '516: epigraph_narrow_claims is absent or its body is not the one this '
                         'migration was written over; nothing was changed'
             USING ERRCODE = '55000';
+    END IF;
+    IF pg_catalog.row_security_active('public.security_events')
+       AND NOT public.epigraph_bypass() THEN
+        RAISE EXCEPTION '516: role % does not read every row of security_events, so it cannot '
+                        'tell which were there before; nothing was changed', current_user
+            USING ERRCODE = '42501',
+                  HINT = 'Run as a superuser or as a role that reads every row.';
     END IF;
     IF pg_catalog.to_regclass('public.agent_merges') IS NULL THEN
         RAISE EXCEPTION '516: migration 476 is not in place; nothing was changed'
@@ -129,6 +146,22 @@ CREATE POLICY security_events_author_act_privileged ON public.security_events
                                          'author.scope_left')
         OR ((SELECT public.epigraph_bypass()) AND created_at = pg_catalog.now())
         OR ((SELECT public.epigraph_definer_bypass()) AND created_at = pg_catalog.now()));
+
+-- What was there before it (header, section 2). The policy's lock is held, so no row
+-- is being written now that this would miss.
+ALTER TABLE public.share_settings
+    ADD COLUMN author_events_trusted_from timestamptz NOT NULL DEFAULT pg_catalog.now(),
+    ADD COLUMN author_events_untrusted uuid[] NOT NULL DEFAULT ARRAY[]::uuid[];
+COMMENT ON COLUMN public.share_settings.author_events_trusted_from IS
+    'Migration 516: author.* audit rows dated before it take no author record back.';
+COMMENT ON COLUMN public.share_settings.author_events_untrusted IS
+    'Migration 516: the author.* audit rows that were there before it with a later date; '
+    'they take no author record back either.';
+UPDATE public.share_settings SET author_events_untrusted = ARRAY(
+    SELECT s.id FROM public.security_events s
+     WHERE s.event_type IN ('author.widened', 'author.narrowed', 'author.scope_left')
+       AND s.created_at >= pg_catalog.now()
+     ORDER BY s.id);
 
 -- Fires inside 476's `epigraph_author_set_scope` frame, which declares the move; an
 -- operator's own change of the column is not an act's and leaves no row.
@@ -205,34 +238,26 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     ), ids AS MATERIALIZED (
         SELECT COALESCE(jsonb_object_agg(node.id::text, 1), '{}'::jsonb) AS j FROM node
     ), moved AS MATERIALIZED (
-        -- What put them where they are. Each kind of row is read once, whatever the
-        -- number of records: under row security no index on `details` serves this.
+        -- What put them where they are. The log is read once, whatever the number of
+        -- records: under row security no index on `details` serves this.
         SELECT s.details ->> 'node' AS node, s.details ->> 'to_group_id' AS wide,
-               jsonb_build_array(s.details -> 'from_group_id') AS homes,
-               s.details ->> 'scoped_name_key' AS key, s.created_at, 0 AS o
+               s.details ->> 'from_group_id' AS home, s.details ->> 'scoped_name_key' AS key,
+               s.created_at
           FROM public.security_events s
+          JOIN public.share_settings t ON s.created_at >= t.author_events_trusted_from
+                                      AND s.id <> ALL (t.author_events_untrusted)
          WHERE s.event_type = 'author.scope_left'
            AND (SELECT ids.j FROM ids) ? (s.details ->> 'node')
-        UNION ALL
-        -- Before 516: the act's own answer. It says where a record came from when the
-        -- act left one group only.
-        SELECT x ->> 'agent_id', s.details ->> 'to_group_id', s.details -> 'from_group_ids',
-               NULL, s.created_at, 1
-          FROM public.security_events s
-          CROSS JOIN LATERAL jsonb_array_elements(s.details -> 'authors') x
-         WHERE s.event_type = 'author.widened' AND s.success
-           AND x ->> 'outcome' = 'widened'
-           AND (SELECT ids.j FROM ids) ? (x ->> 'agent_id')
     )
-    SELECT DISTINCT ON (n.id) n.id, n.home, decode(l.key, 'hex'), n.organisation,
-           CASE WHEN n.listed THEN 'still_named'
-                WHEN jsonb_array_length(l.homes) > 1 THEN 'origin_unknown' END
+    SELECT DISTINCT ON (n.id) n.id, n.home,
+           CASE WHEN l.key ~ '^[0-9a-f]{64}$' THEN decode(l.key, 'hex') END, n.organisation,
+           CASE WHEN n.listed THEN 'still_named' END
       FROM node n
       CROSS JOIN LATERAL (
-          SELECT m.homes, m.key FROM moved m
+          SELECT m.home, m.key FROM moved m
            WHERE m.node = n.id::text AND m.wide IS NOT DISTINCT FROM n.wide::text
-           ORDER BY m.created_at DESC, m.o LIMIT 1) l
-     WHERE l.homes @> jsonb_build_array(n.home)
+           ORDER BY m.created_at DESC LIMIT 1) l
+     WHERE l.home = n.home::text
      ORDER BY n.id, n.listed, n.home
 $$;
 
@@ -254,8 +279,14 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
     ), opened AS MATERIALIZED (
         SELECT o.id, s.details ->> 'to_group_id' AS wide, s.details -> 'from_group_ids' AS homes
           FROM public.security_events s
-          CROSS JOIN LATERAL jsonb_array_elements(s.details -> 'authors') x
-          CROSS JOIN LATERAL jsonb_array_elements_text(x -> 'edges_opened') o(id)
+          JOIN public.share_settings t ON s.created_at >= t.author_events_trusted_from
+                                      AND s.id <> ALL (t.author_events_untrusted)
+          CROSS JOIN LATERAL jsonb_array_elements(
+              CASE WHEN jsonb_typeof(s.details -> 'authors') = 'array'
+                   THEN s.details -> 'authors' ELSE '[]'::jsonb END) x
+          CROSS JOIN LATERAL jsonb_array_elements_text(
+              CASE WHEN jsonb_typeof(x -> 'edges_opened') = 'array'
+                   THEN x -> 'edges_opened' ELSE '[]'::jsonb END) o(id)
          WHERE (SELECT ids.j FROM ids) IS NOT NULL
            AND s.event_type = 'author.widened' AND s.success
            AND (SELECT ids.j FROM ids) ? o.id

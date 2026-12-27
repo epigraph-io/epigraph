@@ -292,13 +292,13 @@ publicize or share had taken out of that group. Its answer lists each one; `dry_
 | `hidden` | nothing else names it to the audience the claims left; the node is back in its group, under the key the group's ingest finds it by |
 | `kept`, `still_named` | something else does: another public (or team) claim, a document, another group's work (also where only that group reads it), a link to a person, or another group's node merged into it. The answer does not say which |
 | `kept`, `principal` | it has become a person's or an agent's record |
-| `kept`, `origin_unknown` | an act of before 516 opened it over several groups at once, and which of them it belongs to was not kept |
 
 * **A document stays where the act put it.** If the act published or shared the whole document, its
   record stays public (or the team's) and goes on naming its authors, so they are `still_named`,
   and so is an author whom only the document lists.
   An author is hidden when only claims were published and the document stayed private.
-* **A node that was public from the start is not touched** and not listed, whoever's claims named it.
+* **A node that was public from the start is not touched** and not listed, whoever's claims named it;
+  nor is one that an act opened before 516 was applied. `scope-authors` can put that one back.
 * **An author and its organization do not keep each other.** The affiliation the act opened closes
   with the author. The organization stays while such an author is still credited on public work of
   the group (after a share, on the team's work), and otherwise goes back, also when the author is a
