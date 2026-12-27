@@ -1172,3 +1172,65 @@ async fn a_generations_writer_links_out_of_a_reused_step_by_the_admin_arm_alone(
             .unwrap_or_else(|e| panic!("{who}: a step of its own: {e:?}"));
     }
 }
+
+/// The first team runs three steps in order. A generation of the second team
+/// does not order the last before the first, but orders a step of its own
+/// between them, and takes it out again: the removal succeeds and leaves the
+/// gap open, because closing it would order the two against the first team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_is_removed_where_closing_its_gap_would_turn_the_owners_order_round(pool: PgPool) {
+    let c = cast(pool).await;
+    let steps = ["The first step", "The second step", "The third step"];
+    c.improve(c.writer, extraction(&steps, 0))
+        .await
+        .expect("PREMISE: the first team's three steps");
+    let (_, writer, lead) = second_team(&c, extraction(&steps, 0)).await;
+    let before = c.rows().await;
+    let refused = c
+        .improve(writer, extraction(&[steps[2], steps[0]], 0))
+        .await
+        .expect_err("the last before the first");
+    assert!(refused.message.contains("LNK01"), "{refused:?}");
+    assert!(
+        refused.message.contains("no order the other way round"),
+        "{refused:?}"
+    );
+    assert_eq!(c.rows().await, before, "nothing written");
+
+    c.improve(writer, extraction(&[steps[2], "Mine", steps[0]], 0))
+        .await
+        .expect("a step of its own between them");
+    let before = c.links().await;
+    let lineage: Uuid =
+        sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE content = 'Mine'")
+            .fetch_one(&c.pool)
+            .await
+            .expect("lineage");
+    let viewer = Viewer::resolve(&c.pool, lead).await.expect("viewer");
+    tools::step_ops::delete_step(
+        &c.server,
+        &viewer,
+        tools::step_ops::DeleteStepParams {
+            canonical_name: NAME.to_string(),
+            step_lineage_id: lineage.to_string(),
+        },
+        Some(&token(lead)),
+    )
+    .await
+    .expect("the second team's admin takes its step out");
+    assert!(c.new_links(&before).await.is_empty(), "the gap stays open");
+    let plan: Vec<String> = sqlx::query_scalar(
+        "SELECT s.content FROM workflows w \
+           JOIN edges e ON e.source_id = w.id AND e.relationship = 'executes' \
+                       AND e.valid_to IS NULL \
+           JOIN claims s ON s.id = e.target_id AND s.properties->>'level' = '2' \
+          WHERE w.canonical_name = $1 \
+            AND w.generation = (SELECT max(generation) FROM workflows WHERE canonical_name = $1) \
+          ORDER BY (e.properties->>'plan_index')::int",
+    )
+    .bind(NAME)
+    .fetch_all(&c.pool)
+    .await
+    .expect("the plan");
+    assert_eq!(plan, [steps[2], steps[0]], "still in the plan's own order");
+}

@@ -380,6 +380,31 @@ async fn follows_with_chain(
     .await?)
 }
 
+/// Whether public `step_follows` links in force lead from `from` to `to`,
+/// through any claims.
+async fn follows_leads_to(
+    conn: &mut sqlx::PgConnection,
+    from: Uuid,
+    to: Uuid,
+) -> Result<bool, StepOpError> {
+    let sql = format!(
+        "WITH RECURSIVE later (id) AS ( \
+             SELECT $1::uuid \
+             UNION \
+             SELECT e.target_id FROM later l \
+               JOIN edges e ON e.source_id = l.id AND e.source_type = 'claim' \
+                           AND e.target_type = 'claim' \
+              WHERE e.relationship = 'step_follows' AND e.visibility = 'public' \
+                AND {EDGE_IN_FORCE}) \
+         SELECT EXISTS (SELECT 1 FROM later WHERE id = $2)"
+    );
+    Ok(sqlx::query_scalar(&sql)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut *conn)
+        .await?)
+}
+
 // ── plan_index for an added step ────────────────────────────────────────────
 
 /// The largest `plan_index` every plan-order reader honours: their
@@ -1125,7 +1150,7 @@ pub async fn delete_step(
     // out of the plan, and `add_step` removes them if it is put back.
     let removed: std::collections::HashSet<Uuid> = members.iter().map(|(_, c)| *c).collect();
     for (prev, next) in bridges_around(&chain, &removed, &follows) {
-        write_plan_link(
+        match write_plan_link(
             &mut *conn,
             key,
             (workflow_id, None),
@@ -1134,13 +1159,18 @@ pub async fn delete_step(
             "step_follows",
         )
         .await
-        .map_err(|e| {
-            if is_plan_authority_refusal(&e) {
-                not_writable()
-            } else {
-                StepOpError::Repo(e)
-            }
-        })?;
+        {
+            Ok(()) => {}
+            Err(e) if is_plan_authority_refusal(&e) => return Err(not_writable()),
+            // The owner of `prev` runs the two the other way round (migration
+            // 523): the gap stays open, as `bridges_around` leaves it where
+            // `next -> prev` is a link of this plan. The refused insert was
+            // rolled back to its savepoint.
+            Err(e)
+                if e.is_source_claim_link_refusal()
+                    && follows_leads_to(&mut *conn, next, prev).await? => {}
+            Err(e) => return Err(StepOpError::Repo(e)),
+        }
     }
 
     Ok(DeleteStepResult {

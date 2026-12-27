@@ -2067,3 +2067,103 @@ async fn a_live_generations_order_is_not_turned_round(pool: PgPool) {
             .expect("a writer of the claims' team may");
     }
 }
+
+/// The order a live generation of the claims' team runs holds along its whole
+/// chain, not between neighbours alone: another team's generation does not
+/// order a claim before one that chain puts earlier. It still states what the
+/// chain implies, and orders the claims freely where no one live generation of
+/// that team executes the whole chain.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_live_generations_order_holds_along_its_chain(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    for (relationship, kind, level) in [
+        (
+            "step_follows",
+            json!({"level": 2, "kind": "workflow_step"}),
+            2,
+        ),
+        ("phase_follows", phase_kind(), 1),
+    ] {
+        // The team's generation runs `[a, x, y, b]`; the later one reuses the ends.
+        let mut chain = Vec::new();
+        for shared in [true, false, false, true] {
+            let plans: &[Uuid] = if shared { &[w.wf, l.wf] } else { &[w.wf] };
+            let claim = member_with(
+                &w.pool,
+                w.w,
+                w.g,
+                "public",
+                STEP,
+                kind.clone(),
+                level,
+                plans,
+            )
+            .await;
+            chain.push(claim);
+        }
+        let mut edges = Vec::new();
+        for pair in chain.windows(2) {
+            edges.push(w.seed_link(pair[0], pair[1], relationship, None).await);
+        }
+        let (a, x, b) = (chain[0], chain[1], chain[3]);
+        let before = w.written().await;
+        assert_eq!(
+            w.raw_as(l.v, None, l.call(b, a, relationship)).await,
+            lnk01(),
+            "{relationship}: b before a"
+        );
+        assert_eq!(w.written().await, before, "{relationship}: nothing written");
+
+        for (what, sql, id) in [
+            (
+                "the chain is broken",
+                "UPDATE edges SET valid_to = CASE WHEN valid_to IS NULL \
+                      THEN now() - interval '1 minute' END WHERE id = $1",
+                edges[1],
+            ),
+            (
+                "the team's generation no longer executes the middle",
+                "UPDATE edges SET valid_to = CASE WHEN valid_to IS NULL \
+                      THEN now() - interval '1 minute' END \
+                  WHERE target_id = $1 AND relationship = 'executes'",
+                x,
+            ),
+        ] {
+            let toggle = || sqlx::query(sql).bind(id).execute(&w.pool);
+            assert_eq!(toggle().await.expect("change").rows_affected(), 1, "{what}");
+            let viewer = Viewer::resolve(&w.pool, l.v).await.expect("resolve");
+            let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM public.epigraph_add_plan_claim_link($1, $2, $3, $4, \
+                     '{}'::jsonb, gen_random_uuid(), now(), NULL, NULL, NULL, NULL, NULL, false)",
+            )
+            .bind(l.wf)
+            .bind(b)
+            .bind(a)
+            .bind(relationship)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("{relationship}, {what}: {e}"));
+            assert_eq!(n, 1);
+            drop(tx);
+            assert_eq!(
+                toggle().await.expect("restore").rows_affected(),
+                1,
+                "{what}"
+            );
+        }
+
+        w.raw_as(l.v, None, l.call(a, b, relationship))
+            .await
+            .unwrap_or_else(|e| panic!("{relationship}: what the chain implies: {e:?}"));
+        w.raw_as(l.both, None, l.call(b, a, relationship))
+            .await
+            .expect("a writer of the claims' team may");
+        // A chain that already runs in a circle ends the search.
+        let other = if level == 2 { w.one } else { w.phase };
+        w.raw_as(l.v, None, l.call(other, a, relationship))
+            .await
+            .unwrap_or_else(|e| panic!("{relationship}: beside a circle: {e:?}"));
+    }
+}

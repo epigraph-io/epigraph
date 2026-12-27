@@ -20,8 +20,10 @@
 --     owns the SOURCE claim, or acts by the audited `claims:admin` arm. Anyone
 --     else is refused `LNK01` (42501; HTTP 403), nothing written.
 --
--- An ordering link the other way round from one in force between two claims that
--- a live generation of the source's team executes counts as the second kind.
+-- An ordering link counts as the second kind where a live generation of the
+-- source's team runs the two claims the other way round: that generation
+-- executes both, and its own claims lead from the target to the source by public
+-- links of that relationship in force, next to each other or further apart.
 --
 -- ===================================================================
 -- 2. WHAT IT DOES NOT CHANGE
@@ -33,7 +35,8 @@
 --     source is the plan's own claim, and the audit row. A caller who holds
 --     both arms and needs the admin one for a link is recorded under it.
 --   * A step's removal and the link that closes its gap: that link is
---     structure, and is never written where the reverse one exists.
+--     structure, and is left out where its two steps already have an order the
+--     other way round.
 --   * `epigraph_remove_plan_step_link`, the link tools, and every stored row.
 --
 -- ===================================================================
@@ -44,7 +47,8 @@
 -- refusal code are 505's. A binary built before 523 does not name the admin act
 -- when a `claims:admin` caller makes a NEW generation, so until it is replaced
 -- such a generation is refused (`LNK01`) where it states a new link of the
--- second kind out of a reused claim.
+-- second kind out of a reused claim, and refuses a step removal whose gap link
+-- the source's team runs the other way round instead of leaving that link out.
 --
 -- GUARD: re-states only over 505's body (md5 of `prosrc`); anything else fails
 -- (55000), nothing changed. No table is locked and no row is changed.
@@ -237,8 +241,9 @@ BEGIN
     -- phase after phase, step after step, with no properties. It is judged by
     -- the level and the kind of BOTH claims and by the level each has in this
     -- plan, never by the relationship's name alone (an evolved step carries its
-    -- level and lineage, no kind), and it does not turn round an ordering link
-    -- of a live generation of the source's team.
+    -- level and lineage, no kind), and it does not order the target before the
+    -- source where a live generation of the source's team runs them, along its
+    -- chain, the other way round.
     SELECT EXISTS (
         SELECT 1
           FROM (VALUES ('decomposes_to', '0', 'workflow_thesis', '1', 'workflow_step'),
@@ -267,12 +272,6 @@ BEGIN
                                   <> CASE x.target_id WHEN p_source THEN k.s_level
                                                       ELSE k.t_level END))
        AND NOT (p_relationship IN ('phase_follows', 'step_follows')
-                AND EXISTS (SELECT 1 FROM public.edges b
-                             WHERE b.source_id = p_target AND b.source_type = 'claim'
-                               AND b.target_id = p_source AND b.target_type = 'claim'
-                               AND b.relationship = p_relationship
-                               AND b.visibility::text = 'public'
-                               AND (b.valid_to IS NULL OR b.valid_to > pg_catalog.now()))
                 AND EXISTS (SELECT 1 FROM public.workflows g
                              WHERE g.owner_group_id = v_group AND g.retired_at IS NULL
                                AND 2 = (SELECT pg_catalog.count(DISTINCT x.target_id)
@@ -282,7 +281,32 @@ BEGIN
                                            AND x.target_type = 'claim'
                                            AND x.relationship = 'executes'
                                            AND (x.valid_to IS NULL
-                                                OR x.valid_to > pg_catalog.now()))))
+                                                OR x.valid_to > pg_catalog.now()))
+                               AND EXISTS (
+                                   -- From the target along that generation's own
+                                   -- claims (UNION: a circle ends the walk).
+                                   WITH RECURSIVE later (id) AS (
+                                       SELECT p_target
+                                       UNION
+                                       SELECT b.target_id
+                                         FROM later l
+                                         JOIN public.edges b
+                                           ON b.source_id = l.id AND b.source_type = 'claim'
+                                          AND b.target_type = 'claim'
+                                          AND b.relationship = p_relationship
+                                          AND b.visibility::text = 'public'
+                                          AND (b.valid_to IS NULL
+                                               OR b.valid_to > pg_catalog.now())
+                                        WHERE EXISTS (
+                                            SELECT 1 FROM public.edges x
+                                             WHERE x.source_id = g.id
+                                               AND x.source_type = 'workflow'
+                                               AND x.target_id = b.target_id
+                                               AND x.target_type = 'claim'
+                                               AND x.relationship = 'executes'
+                                               AND (x.valid_to IS NULL
+                                                    OR x.valid_to > pg_catalog.now())))
+                                   SELECT 1 FROM later WHERE later.id = p_source)))
       INTO v_structural;
 
     -- Every other link says something about the source claim: it takes a live
@@ -303,8 +327,9 @@ BEGIN
             RAISE EXCEPTION 'LNK01: a link from a public claim is written by the team or person that '
                             'owns that claim, and this session does not write for the source '
                             'claim''s owner; nothing was written. A workflow edit writes only the '
-                            'plan''s own order and nesting from it. A link from a claim you own is '
-                            'open to you'
+                            'plan''s own order and nesting from it, and no order the other way '
+                            'round from a live plan of that claim''s owner. A link from a claim '
+                            'you own is open to you'
                 USING ERRCODE = '42501';
         END IF;
     END IF;

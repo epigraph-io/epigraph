@@ -2346,9 +2346,10 @@ admin-scope switch, and its client record's live grant), whichever arm admitted
 the caller over the workflow; writing for the group that owns the generation
 does not stand in for it, and a link it opens is audited as `admin`. With the
 switch armed no write transaction is elevated, so the arm is closed there as it
-is for every admin write. The same is asked for an ordering link the other way
-round from one in force between two claims that a live generation of that group
-executes. Anyone else is refused `LNK01` with nothing written, a whole new
+is for every admin write. The same is asked for an ordering link between two
+claims that a live generation of that group runs the other way round, next to
+each other or further apart along its chain. A step's removal still succeeds
+there, and leaves out the link that would close its gap. Anyone else is refused `LNK01` with nothing written, a whole new
 generation included. A generation that another group owns therefore goes on
 adding, inserting and removing its own steps and phases around the ones it
 reuses. Whichever kind it is, the link belongs to the source claim's group.
