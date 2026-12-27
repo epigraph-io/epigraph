@@ -963,11 +963,41 @@ async fn a_new_key_file_does_not_credit_a_commit_twice(pool: PgPool) {
     assert!(err.contains("settles nothing"), "{err}");
 }
 
+/// A retracted claim by `by` that names the commit `sha`, older than the run.
+#[cfg(test)]
+async fn seed_naming_claim(pool: &PgPool, by: Uuid, team: Uuid, content: &str, sha: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, created_at, properties) \
+         VALUES ($1, $2, 0.8, $3, false, 'group', $4, now() - interval '9 days', \
+                 jsonb_build_object('source', 'git-history', 'commit_hash', $5::text)) \
+         RETURNING id",
+    )
+    .bind(content)
+    .bind(ContentHasher::hash(content.as_bytes()).to_vec())
+    .bind(by)
+    .bind(team)
+    .bind(sha)
+    .fetch_one(pool)
+    .await
+    .expect("seed a claim that names a commit")
+}
+
+#[cfg(test)]
+async fn set_current(pool: &PgPool, claim: Uuid, current: bool) {
+    sqlx::query("UPDATE claims SET is_current = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(current)
+        .execute(pool)
+        .await
+        .expect("set is_current");
+}
+
 /// Naming a commit does not make a claim the commit's. A claim that a teammate
-/// wrote, one by an agent once linked to the commit author's human, and one of
-/// the author's own that was made to name the commit stop the run alike, before
-/// it writes, in the same words. Retracted they stop nothing. Beside the
-/// commit's own claim, older or newer, they change nothing, also for a token
+/// wrote and one by an agent once linked to the commit author's human, both with
+/// the commit's very content, and one of the author's own about another matter
+/// stop the run alike, before it writes, in the same words. Retracted they stop
+/// nothing. Beside the commit's own claim they change nothing, also for a token
 /// without a record.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
@@ -977,8 +1007,13 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
     let (once_linked, _) = fixture::seed_agent_with_group(&pool, "once linked").await;
     link(&pool, once_linked, fx.human).await;
     let mut claims = Vec::new();
-    for by in [teammate, once_linked, fx.second_author] {
-        let id = fixture::seed_group_claim(&pool, by, fx.team, "another matter").await;
+    let (head, same) = (fx.sha("HEAD"), "[feat][cli] third change");
+    for (by, content) in [
+        (teammate, same),
+        (once_linked, same),
+        (fx.second_author, "another matter"),
+    ] {
+        let id = seed_naming_claim(&pool, by, fx.team, content, &head).await;
         claims.push((id, by));
     }
     sqlx::query("SELECT * FROM public.epigraph_retire_operator_link($1, 'test', true)")
@@ -986,28 +1021,11 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("retire the link");
-    let head = fx.sha("HEAD");
-    let set_current = |id: Uuid, current: bool| {
-        sqlx::query("UPDATE claims SET is_current = $2 WHERE id = $1")
-            .bind(id)
-            .bind(current)
-            .execute(&pool)
-    };
-
     let (endpoint, token) = serve(&pool, &fx).await;
     let args = fx.args(endpoint, token);
     let mut refusals = BTreeSet::new();
     for &(id, by) in &claims {
-        sqlx::query(
-            "UPDATE claims SET created_at = now() - interval '9 days', properties = \
-                    jsonb_build_object('source', 'git-history', 'commit_hash', $2::text) \
-              WHERE id = $1",
-        )
-        .bind(id)
-        .bind(&head)
-        .execute(&pool)
-        .await
-        .expect("make the claim name the commit");
+        set_current(&pool, id, true).await;
         let err = refused_unwritten(&pool, &args).await;
         let line = format!("{head}={id}: claim {id} by agent {by}");
         assert!(err.contains(&line), "{err}");
@@ -1016,7 +1034,7 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
             err.replace(&id.to_string(), "<claim>")
                 .replace(&by.to_string(), "<agent>"),
         );
-        set_current(id, false).await.expect("retract the claim");
+        set_current(&pool, id, false).await;
     }
     assert_eq!(refusals.len(), 1, "{refusals:?}");
 
@@ -1041,7 +1059,7 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
     );
 
     for (id, _) in claims {
-        set_current(id, true).await.expect("restore the claim");
+        set_current(&pool, id, true).await;
     }
     use_another_client(&pool, &mut fx).await;
     let (endpoint, token) = serve(&pool, &fx).await;
