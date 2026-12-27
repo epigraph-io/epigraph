@@ -885,6 +885,12 @@ pub fn executor_caller_error(
         {
             db_caller_error(db)
         }
+        // A wait for a lock that took too long: retryable, in its own words.
+        epigraph_ingest_executor::IngestExecutorError::Repository(db)
+            if db.is_lock_conflict_refusal() =>
+        {
+            internal_error(db)
+        }
         // U032: the caller's payload plans a content-less generation. A caller
         // error, so an agent stops retrying (the retry loop minted the stubs).
         e @ epigraph_ingest_executor::IngestExecutorError::EmptyGeneration { .. } => {
@@ -1448,6 +1454,17 @@ mod tests {
             preflight.code,
             ErrorCode::INTERNAL_ERROR,
             "#498's system-agent preflight refusal keeps its classification"
+        );
+
+        let busy = executor_caller_error(
+            "workflow ingest",
+            X::Repository(epigraph_db::bulk_claims_refusal()),
+        );
+        assert_eq!(busy.message, epigraph_db::BULK_CLAIMS_RETRY);
+        let data = busy.data.expect("marked");
+        assert_eq!(
+            (&data["code"], &data["retryable"]),
+            (&"lock_conflict".into(), &true.into())
         );
     }
     /// A driver or upstream error handed to `internal_error` stays on the

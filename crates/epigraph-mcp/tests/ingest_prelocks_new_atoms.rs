@@ -410,3 +410,60 @@ async fn a_large_public_ingest_holds_one_lock_per_new_text(pool: PgPool) {
         "the texts' locks alone"
     );
 }
+
+/// A transaction that holds every bulk slot of this server.
+async fn hold_every_slot(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut holder = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('epigraph.claim_dedup_bulk'), i)::text \
+           FROM generate_series(1, (SELECT current_setting('max_locks_per_transaction')::int4 \
+                * (current_setting('max_connections')::int4 \
+                   + current_setting('max_prepared_transactions')::int4) / 2 / $1)) AS i",
+    )
+    .bind(i32::try_from(ClaimRepository::LOCKS_PER_BULK_SLOT).expect("slot"))
+    .execute(&mut *holder)
+    .await
+    .expect("hold every slot");
+    holder
+}
+
+async fn papers(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM papers")
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+/// A document that gets no bulk slots is refused with the retryable conflict,
+/// word for word, and leaves nothing. Sent again when they are free, it lands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_large_ingest_without_slots_answers_a_retryable_conflict(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let viewer = epigraph_mcp::tools::viewer::request_viewer(&server, None)
+        .await
+        .expect("stdio viewer");
+    let holder = hold_every_slot(&pool).await;
+    let doi = "10.9999/no-slots";
+    let atoms: Vec<String> = (0..130).map(|n| format!("No slots atom {n}")).collect();
+    let send = || {
+        let params = serde_json::from_value(serde_json::json!({
+            "extraction": extraction(doi, &atoms), "visibility": "private"
+        }))
+        .expect("params");
+        epigraph_mcp::tools::ingestion::ingest_document_inline(&server, &viewer, params, None)
+    };
+    let refused = send().await.expect_err("no slots");
+    assert_eq!(refused.message, epigraph_db::BULK_CLAIMS_RETRY);
+    assert_eq!(
+        refused.data.as_ref().map(|d| (&d["code"], &d["retryable"])),
+        Some((
+            &serde_json::json!("lock_conflict"),
+            &serde_json::json!(true)
+        )),
+        "{refused:?}"
+    );
+    assert_eq!(papers(&pool).await, 0, "nothing was written");
+    holder.rollback().await.expect("free the slots");
+    send().await.expect("the same call lands");
+    assert_eq!(papers(&pool).await, 1);
+}
