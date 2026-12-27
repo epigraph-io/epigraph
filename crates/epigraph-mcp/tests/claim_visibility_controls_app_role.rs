@@ -1971,7 +1971,8 @@ async fn the_undo_a_share_returns_takes_every_moved_claim_back(pool: PgPool) {
                 workflow_ids: Vec::new(),
                 claim_ids,
                 to: "private".to_string(),
-                reason: "undo".to_string(),
+                reason: Some("undo".to_string()),
+                dry_run: None,
             },
             Some(auth),
         )

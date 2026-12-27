@@ -6664,6 +6664,21 @@ mod definer_register_tests {
         "epigraph_merge_author_node",
         "epigraph_author_follow_merge",
         "epigraph_author_record_replay",
+        // 516: the steps of the narrowing that take the author records an act
+        // opened back, and the trigger that keeps where such a record came from.
+        // Each runs as the maintenance owner of `epigraph_narrow_claims` or
+        // `epigraph_widen_act_authors`, both registered above; no other role holds
+        // EXECUTE.
+        "epigraph_agent_scope_left",
+        "epigraph_author_take_back_candidates",
+        "epigraph_author_opened_affiliations",
+        "epigraph_affiliation_still_credited",
+        "epigraph_narrow_act_authors_lock",
+        "epigraph_narrow_act_authors",
+        // 516: the setting a rehearsal of that narrowing runs under, and the
+        // trigger that refuses to commit one. Neither reads a row.
+        "epigraph_narrowing_rehearsed",
+        "epigraph_narrowing_rehearsal_ends",
         // 503: the reason codes of the author merge and its undo, read by the
         // two definers, as `epigraph_maintenance`.
         "epigraph_author_merge_reasons",

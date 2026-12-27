@@ -3635,8 +3635,10 @@ pub struct ShareClaimsWithTeamParams {
     pub reason: String,
 }
 
-/// `narrow_claims` (migration 396, backlog c83619e4).
+/// `narrow_claims` (migration 396, backlog c83619e4). An unknown field is refused,
+/// so that one this build does not know never turns a rehearsal into an act.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NarrowClaimsParams {
     #[schemars(
         description = "UUIDs to narrow (1 to 500): claims you or an agent you operate wrote, or ones your own share or publicize moved. All or nothing. May be empty with workflow_ids."
@@ -3655,13 +3657,25 @@ pub struct NarrowClaimsParams {
     )]
     pub to: String,
 
-    #[schemars(description = "Why. Required, and recorded in the claim.narrowed audit event.")]
-    pub reason: String,
+    #[schemars(
+        description = "Why; recorded in the claim.narrowed audit event. Required to act. Leave it out with dry_run: true, which refuses it: a server too old to know dry_run then refuses the call instead of acting."
+    )]
+    #[serde(default)]
+    pub reason: Option<String>,
+
+    #[schemars(
+        description = "true: say what would happen, including which author names would be hidden, and change nothing. Default false: the call acts."
+    )]
+    #[serde(default)]
+    pub dry_run: Option<bool>,
 }
 
 /// The response of `narrow_claims`.
 #[derive(Debug, Serialize)]
 pub struct NarrowClaimsResponse {
+    /// Whether this was a dry run: nothing was changed, and `results` and
+    /// `authors` say what would happen.
+    pub dry_run: bool,
     pub results: Vec<NarrowClaimsItem>,
     /// Saved revisions of these claims that are still with the wider audience;
     /// narrow them too to take the history back.
@@ -3675,6 +3689,10 @@ pub struct NarrowClaimsResponse {
     /// because the caller may not read them. Never how many, or which.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreadable_parts_left_out: Option<bool>,
+    /// The authors your publicize or share had made readable with these claims:
+    /// `hidden`, or `kept` with why (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 #[derive(Debug, Serialize)]

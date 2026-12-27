@@ -369,6 +369,17 @@ async fn take_back(
     claims: Vec<String>,
     workflows: Vec<String>,
 ) -> Result<Value, McpError> {
+    take_back_run(pool, s, agent, claims, workflows, false).await
+}
+
+async fn take_back_run(
+    pool: &PgPool,
+    s: &AppRole,
+    agent: Uuid,
+    claims: Vec<String>,
+    workflows: Vec<String>,
+    dry_run: bool,
+) -> Result<Value, McpError> {
     narrow_claims(
         &s.server,
         &viewer(pool, agent).await,
@@ -376,7 +387,8 @@ async fn take_back(
             claim_ids: claims,
             workflow_ids: workflows,
             to: "private".to_string(),
-            reason: "shared by mistake".to_string(),
+            reason: (!dry_run).then(|| "shared by mistake".to_string()),
+            dry_run: Some(dry_run),
         },
         Some(&token(agent)),
     )
@@ -599,6 +611,21 @@ async fn a_shared_workflow_moves_whole_and_comes_back_whole(pool: PgPool) {
         "a stranger does not"
     );
 
+    // Rehearsed first, without a reason: the same answer, and nothing changes.
+    let shared = image(&pool).await;
+    let rehearsed = take_back_run(
+        &pool,
+        &c.s,
+        c.alice,
+        strings(&done["undo"]["claim_ids"]),
+        strings(&done["undo"]["workflow_ids"]),
+        true,
+    )
+    .await
+    .expect("rehearsal");
+    assert_eq!(image(&pool).await, shared, "a rehearsal changes nothing");
+    assert_eq!(audits(&pool, "workflow.returned_from_team").await.len(), 0);
+
     // The undo the share answered with.
     let back = take_back(
         &pool,
@@ -612,6 +639,9 @@ async fn a_shared_workflow_moves_whole_and_comes_back_whole(pool: PgPool) {
     for row in rows {
         assert_eq!(outcome_of(&back, row), "returned", "{back}");
     }
+    assert_eq!(rehearsed["dry_run"], true, "{rehearsed}");
+    assert_eq!(back["dry_run"], false, "{back}");
+    assert_eq!(rehearsed["workflows"], back["workflows"], "{rehearsed}");
     assert_eq!(back["unreadable_parts_left_out"], false, "{back}");
     assert_eq!(pairs(&pool, &rows, &plan).await, only(c.home));
     assert_eq!(pairs(&pool, &rows, &atoms).await, only(c.home));
@@ -1847,7 +1877,9 @@ async fn a_teammates_step_during_the_take_back_finds_no_workflow(pool: PgPool) {
         &v,
         &claims,
         epigraph_db::NarrowTo::Private,
-        "shared by mistake",
+        epigraph_db::NarrowRun::Act {
+            reason: "shared by mistake",
+        },
         true,
         &[wf],
     )
@@ -1998,7 +2030,9 @@ async fn a_teammates_generation_during_the_take_back_is_refused_in_words(pool: P
             .into_iter()
             .collect::<Vec<_>>(),
         epigraph_db::NarrowTo::Private,
-        "shared by mistake",
+        epigraph_db::NarrowRun::Act {
+            reason: "shared by mistake",
+        },
         true,
         &[gen0],
     )
@@ -2256,7 +2290,8 @@ async fn a_narrowing_without_a_sign_in_lists_the_rows_that_stay(pool: PgPool) {
                         claim_ids,
                         workflow_ids: vec![],
                         to: "private".to_string(),
-                        reason: "mine alone".to_string(),
+                        reason: Some("mine alone".to_string()),
+                        dry_run: None,
                     },
                     Some(auth),
                 )
@@ -2555,7 +2590,9 @@ async fn a_lineage_comes_back_whole_or_not_at_all(pool: PgPool) {
             &mut conn,
             &first,
             epigraph_db::NarrowTo::Private,
-            "one generation",
+            epigraph_db::NarrowRun::Act {
+                reason: "one generation",
+            },
         )
         .await
         .expect("claims home");

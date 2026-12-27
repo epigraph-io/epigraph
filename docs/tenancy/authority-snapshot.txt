@@ -21,6 +21,7 @@ function | epigraph_admin_scope_enforcement_audit() | owner=epigraph_maintenance
 function | epigraph_admin_scope_enforcement_guard() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=9224d9405ccad971753bd927a85df422 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_admin_scopes_armed() | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=695df240bb4f7a284bb904981847c706 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_admit_pending_passkey_enrollment(p_enrollment uuid, p_anchor_counter bigint, p_evidence jsonb, p_anchor_state jsonb) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=3d720171a17db4b11fa12e87f2e0e242 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_affiliation_still_credited(p_edges uuid[], p_wide uuid, p_home uuid) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=10f7b3de55013f5a23b1fbb6f883d371 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_absorbed(p_agent uuid) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=a7d7d80780df5a02ac274fb2471513c3 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_disclosure(p_target uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=d8653a5f4a5b18c1cb7edd8cb20cd6a6 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_disclosure_for(p_target uuid, p_principal uuid, p_groups uuid[], p_privileged boolean) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=66b2b2935c386653bfdf92abe769f650 | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -45,6 +46,7 @@ function | epigraph_agent_prompt_snapshot_has_its_parts() | owner=epigraph_maint
 function | epigraph_agent_prompt_snapshots_guard() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=45585e76738b56f025d8e0f16b963af9 | config=search_path=public, pg_temp | public_execute=false
 function | epigraph_agent_prompt_stored_frame(p_blob_hash bytea, p_content bytea) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=cefe59c5b76c4e4e807dd189b60637e9 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_scope_grant(p_agent uuid, p_group uuid, p_action_class text, p_reason text, p_valid_from timestamp with time zone, p_valid_to timestamp with time zone, p_role_attachment uuid) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=97f231bc75f7d6f79e6a457c57d736d1 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_agent_scope_left() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=c6a98f54a0517f941c56034c70fc575c | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_scope_revoke(p_scope uuid, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=634649ff351d1853bcf0cdf2d2b0383b | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_scope_row_door() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=bcabc5c2664ccf37d310e154decd03e0 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_agent_scopes_audit() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=ac0d6719ac204c1d331eedb9509844e7 | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -85,10 +87,12 @@ function | epigraph_author_move_edges(p_merged uuid, p_into uuid, p_act text, p_
 function | epigraph_author_name_key(p_name text) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=79fd6431a6a4324daf879f96e85a88e9 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_author_name_matches(p_agents uuid[], p_to_group uuid) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=d5b527f4db505d093724dc7b37e35ec6 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_author_narrower_reference(p_agent uuid, p_to_group uuid, p_groups uuid[]) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=daf1ae7564e51cbaa66b2828d1861cab | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_author_opened_affiliations(p_agents uuid[], p_homes uuid[]) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=336b78a0967786d40f79638251d75be1 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_author_orcid_nodes(p_orcids text[], p_to_group uuid, p_groups uuid[]) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=17190fd15b7520fba3be09a2f83d4a03 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_author_record_replay(p_record uuid, p_list jsonb, p_without uuid) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=1de0adc5a0501c106b8517981f5ed28e | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_author_recorded_orcids(p_agent uuid, p_groups uuid[]) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=c4d634bf8e0e57473c20be33dcf2bee1 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_author_set_scope(p_agent uuid, p_scope uuid, p_key bytea, p_seen jsonb) | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=abd230fdbf31f508394f576bb5e77990 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_author_take_back_candidates(p_claims uuid[], p_from uuid[], p_to_groups uuid[], p_to text) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=37ecd48c9baba0ecdf00166892fd9dc7 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_author_widening_candidates(p_claims uuid[], p_papers uuid[], p_from uuid[]) | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=1ee7e24d3be266a88eeb31ca7c56506a | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_backfill_legacy_agent_keys() | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=9440ecfcad6f0dbf58ed20e37a67ee2f | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_bba_guard_owner_faults() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=8e62f70dd17b2331159ff1577f34074e | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -300,9 +304,13 @@ function | epigraph_mint_factors_on_candidate_commit() | owner=epigraph_maintena
 function | epigraph_my_bug_reports(p_limit integer) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=73c26eae8e47d65117497e1ff5b6aad4 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_my_group_invitations() | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=d483a1e96337dc385d65b48cfff849a6 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_my_groups() | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=e7121b6ad65a6e2e9f2ae2ad8cd12649 | config=search_path=pg_catalog, pg_temp | public_execute=false
-function | epigraph_narrow_claims(p_claim_ids uuid[], p_to text, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=20461e32e7b0904e52973dc4fe19cfa5 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_narrow_act_authors(p_claims uuid[], p_from uuid[], p_to_groups uuid[], p_to text, p_reason text, p_locked uuid[]) | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=855349984f39924856457501cd52c1fa | config=search_path=pg_catalog, pg_temp,jit=off | public_execute=false
+function | epigraph_narrow_act_authors_lock(p_claims uuid[], p_from uuid[], p_to_groups uuid[], p_to text) | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=6ced7ff5ae7bad74b5dfe18a2bd60bfb | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_narrow_claims(p_claim_ids uuid[], p_to text, p_reason text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=c8f39f660cd2c3c723464f3294e7722e | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_narrowing_built_on(p_claim uuid, p_target uuid, p_since timestamp with time zone) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=67f62c58f0c7b1735597cd8176882154 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_narrowing_readers_losing(p_from_public boolean, p_from_group uuid, p_to_group uuid) | owner=epigraph_maintenance | security=definer | lang=sql | leakproof=false | md5=c6989547dda372a7c8d0c063bc49ff50 | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_narrowing_rehearsal_ends() | owner=epigraph_maintenance | security=invoker | lang=plpgsql | leakproof=false | md5=0c61bf2fd73da77d713b00da61ab653f | config=search_path=pg_catalog, pg_temp | public_execute=false
+function | epigraph_narrowing_rehearsed() | owner=epigraph_maintenance | security=invoker | lang=sql | leakproof=false | md5=18655a7170e6d1a8f38b0ce941eaab11 | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_no_public_sealed() | owner=<migrator> | security=invoker | lang=plpgsql | leakproof=false | md5=706d3eda9209cccb7f6fe7134cc3d686 | config=search_path=pg_catalog, public, pg_temp | public_execute=false
 function | epigraph_node_tenancy(p_id uuid, p_type text) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=77ead2c4086d2b687687b4a92ebeee8c | config=search_path=pg_catalog, pg_temp | public_execute=false
 function | epigraph_oauth_assertion_nonce_consume(p_public_key bytea, p_nonce bytea, p_expires_at timestamp with time zone) | owner=epigraph_maintenance | security=definer | lang=plpgsql | leakproof=false | md5=6cf2406860239f11273ff0f45b5c9c2f | config=search_path=pg_catalog, pg_temp | public_execute=false
@@ -1034,6 +1042,7 @@ policy | role_assignments | role_assignments_self_or_definer | PERMISSIVE | SELE
 policy | security_events | security_events_admin_borrow_privileged | RESTRICTIVE | INSERT | roles=public | using=- | with_check=((lower(btrim((event_type)::text)) <> 'claims.admin_borrow'::text) OR (( SELECT epigraph_bypass() AS epigraph_bypass) AND (created_at = now())) OR (( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) AND (created_at = now())))
 policy | security_events | security_events_agent_identity_privileged | RESTRICTIVE | INSERT | roles=public | using=- | with_check=((lower("left"(btrim((event_type)::text), 15)) <> 'agent.identity_'::text) OR ((( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)) AND (created_at = now())))
 policy | security_events | security_events_append | PERMISSIVE | INSERT | roles=public | using=- | with_check=(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) OR (( SELECT epigraph_principal_id() AS epigraph_principal_id) IS NULL) OR (agent_id IS NULL) OR (agent_id = ( SELECT epigraph_principal_id() AS epigraph_principal_id)))
+policy | security_events | security_events_author_act_privileged | RESTRICTIVE | INSERT | roles=public | using=- | with_check=((lower(btrim((event_type)::text)) <> ALL (ARRAY['author.widened'::text, 'author.narrowed'::text, 'author.scope_left'::text])) OR (( SELECT epigraph_bypass() AS epigraph_bypass) AND (created_at = now())) OR (( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) AND (created_at = now())))
 policy | security_events | security_events_bug_report_privileged | RESTRICTIVE | INSERT | roles=public | using=- | with_check=((lower("left"(btrim((event_type)::text), 11)) <> 'bug_report.'::text) OR ( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass))
 policy | security_events | security_events_cascade_privileged | RESTRICTIVE | INSERT | roles=public | using=- | with_check=(("left"((event_type)::text, 8) <> 'cascade.'::text) OR ( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass))
 policy | security_events | security_events_claim_reopen_privileged | RESTRICTIVE | INSERT | roles=public | using=- | with_check=((lower(regexp_replace((event_type)::text, '[[:space:]]+'::text, ''::text, 'g'::text)) <> 'claim.reopen.transitional'::text) OR (( SELECT epigraph_bypass() AS epigraph_bypass) AND (created_at = now())) OR (( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass) AND (created_at = now())))
@@ -1189,6 +1198,7 @@ grant | function | epigraph_admin_scopes_armed() | epigraph_app | EXECUTE
 grant | function | epigraph_admin_scopes_armed() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_admit_pending_passkey_enrollment(p_enrollment uuid, p_anchor_counter bigint, p_evidence jsonb, p_anchor_state jsonb) | epigraph_app | EXECUTE
 grant | function | epigraph_admit_pending_passkey_enrollment(p_enrollment uuid, p_anchor_counter bigint, p_evidence jsonb, p_anchor_state jsonb) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_affiliation_still_credited(p_edges uuid[], p_wide uuid, p_home uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_absorbed(p_agent uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_disclosure(p_target uuid) | epigraph_app | EXECUTE
 grant | function | epigraph_agent_disclosure(p_target uuid) | epigraph_maintenance | EXECUTE
@@ -1216,6 +1226,7 @@ grant | function | epigraph_agent_prompt_snapshot_at(p_agent uuid, p_at timestam
 grant | function | epigraph_agent_prompt_snapshot_has_its_parts() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_prompt_stored_frame(p_blob_hash bytea, p_content bytea) | epigraph_identity_attestor | EXECUTE
 grant | function | epigraph_agent_scope_grant(p_agent uuid, p_group uuid, p_action_class text, p_reason text, p_valid_from timestamp with time zone, p_valid_to timestamp with time zone, p_role_attachment uuid) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_agent_scope_left() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_scope_revoke(p_scope uuid, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agent_scopes_audit() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_agents_kept_distinct(a uuid, b uuid) | epigraph_maintenance | EXECUTE
@@ -1250,10 +1261,12 @@ grant | function | epigraph_author_move_edges(p_merged uuid, p_into uuid, p_act 
 grant | function | epigraph_author_name_key(p_name text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_author_name_matches(p_agents uuid[], p_to_group uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_author_narrower_reference(p_agent uuid, p_to_group uuid, p_groups uuid[]) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_author_opened_affiliations(p_agents uuid[], p_homes uuid[]) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_author_orcid_nodes(p_orcids text[], p_to_group uuid, p_groups uuid[]) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_author_record_replay(p_record uuid, p_list jsonb, p_without uuid) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_author_recorded_orcids(p_agent uuid, p_groups uuid[]) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_author_set_scope(p_agent uuid, p_scope uuid, p_key bytea, p_seen jsonb) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_author_take_back_candidates(p_claims uuid[], p_from uuid[], p_to_groups uuid[], p_to text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_author_widening_candidates(p_claims uuid[], p_papers uuid[], p_from uuid[]) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_backfill_legacy_agent_keys() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_bba_guard_owner_faults() | epigraph_maintenance | EXECUTE
@@ -1497,10 +1510,14 @@ grant | function | epigraph_my_group_invitations() | epigraph_app | EXECUTE
 grant | function | epigraph_my_group_invitations() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_my_groups() | epigraph_app | EXECUTE
 grant | function | epigraph_my_groups() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_narrow_act_authors(p_claims uuid[], p_from uuid[], p_to_groups uuid[], p_to text, p_reason text, p_locked uuid[]) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_narrow_act_authors_lock(p_claims uuid[], p_from uuid[], p_to_groups uuid[], p_to text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_narrow_claims(p_claim_ids uuid[], p_to text, p_reason text) | epigraph_app | EXECUTE
 grant | function | epigraph_narrow_claims(p_claim_ids uuid[], p_to text, p_reason text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_narrowing_built_on(p_claim uuid, p_target uuid, p_since timestamp with time zone) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_narrowing_readers_losing(p_from_public boolean, p_from_group uuid, p_to_group uuid) | epigraph_maintenance | EXECUTE
+grant | function | epigraph_narrowing_rehearsal_ends() | epigraph_maintenance | EXECUTE
+grant | function | epigraph_narrowing_rehearsed() | epigraph_maintenance | EXECUTE
 grant | function | epigraph_node_tenancy(p_id uuid, p_type text) | epigraph_maintenance | EXECUTE
 grant | function | epigraph_oauth_assertion_nonce_consume(p_public_key bytea, p_nonce bytea, p_expires_at timestamp with time zone) | epigraph_app | EXECUTE
 grant | function | epigraph_oauth_assertion_nonce_consume(p_public_key bytea, p_nonce bytea, p_expires_at timestamp with time zone) | epigraph_maintenance | EXECUTE
