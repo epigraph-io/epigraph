@@ -823,6 +823,48 @@ async fn reset(pool: &PgPool, seeds: &[Uuid]) {
         .expect("stamps");
 }
 
+/// Makes everything recorded so far `minutes` older.
+async fn minutes_pass(pool: &PgPool, minutes: i32) {
+    for sql in [
+        "UPDATE claims SET created_at = created_at - make_interval(mins => $1), \
+            last_match_scan_at = last_match_scan_at - make_interval(mins => $1)",
+        "UPDATE match_candidates SET features = jsonb_set(features, '{failed_basis,at}', \
+            to_jsonb((features #>> '{failed_basis,at}')::timestamptz - make_interval(mins => $1))) \
+         WHERE features #>> '{failed_basis,at}' IS NOT NULL",
+    ] {
+        sqlx::query(sql)
+            .bind(minutes)
+            .execute(pool)
+            .await
+            .expect("time");
+    }
+}
+
+const HOUR: i32 = 60;
+
+/// Trouble with one claim that lasts for three quick runs parks nothing. Once its
+/// calls work again, every pair gets its verdict, those that were never asked
+/// about on their own included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_short_outage_parks_no_pair(pool: PgPool) {
+    let [claim, _] = a_claim_with_many_matches(&pool, 32).await;
+    for _ in 0..3 {
+        let seeds = due(&pool).await;
+        let (outcome, _) = sweep_without(&pool, &seeds, &[claim], true, 50).await;
+        if let Err(e) = outcome {
+            assert!(e.is::<NoUsableVerdict>(), "{e}");
+        }
+    }
+    assert_eq!(recorded(&pool, claim).await, (0, 1), "CALIBRATION");
+    assert_eq!(due(&pool).await, vec![claim]);
+    minutes_pass(&pool, HOUR + 1).await;
+    let (outcome, asked) = sweep_without(&pool, &[claim], &[], true, 50).await;
+    outcome.expect("the calls work");
+    assert_eq!(asked.concat().len(), 32, "{asked:?}");
+    assert_eq!(recorded(&pool, claim).await, (32, 1));
+    assert!(due(&pool).await.is_empty());
+}
+
 /// One pair whose call always fails, in a batch with others: they get their
 /// verdicts, in one run or in as many as a low cap takes. The pair is reported,
 /// gets no verdict, and its seed stays due until the pair is parked.
@@ -853,6 +895,7 @@ async fn a_pair_whose_call_fails_leaves_the_others_their_verdicts(pool: PgPool) 
     }
     assert_eq!(due(&pool).await, vec![claim]);
 
+    minutes_pass(&pool, HOUR + 1).await;
     let (outcome, asked) = sweep_without(&pool, &[claim], &[failing], true, 50).await;
     let report = outcome.expect("the model works, and stored verdicts were used");
     assert_eq!(
@@ -946,13 +989,14 @@ async fn claims_beside_a_failing_one_do_not_keep_the_others_waiting(pool: PgPool
         if good_after.is_none() && !due(&pool).await.contains(&good) {
             good_after = Some(runs);
         }
+        minutes_pass(&pool, HOUR + 1).await;
     }
     assert!(good_after.is_some_and(|n| n <= 8), "{good_after:?}");
     assert!(due(&pool).await.is_empty(), "still due after {runs} runs");
 }
 
-/// Sweeps the due claims until none is left, at most 40 times: the number of
-/// runs, and of those that do not exit 0.
+/// Sweeps the due claims once an hour until none is left, at most 40 times: the
+/// number of runs, and of those that do not exit 0.
 async fn sweep_until_done(pool: &PgPool, failing: Uuid, cap: usize) -> (usize, usize) {
     let (mut runs, mut not_zero) = (0, 0);
     loop {
@@ -964,6 +1008,7 @@ async fn sweep_until_done(pool: &PgPool, failing: Uuid, cap: usize) -> (usize, u
         let (outcome, _) = sweep_without(pool, &seeds, &[failing], true, cap).await;
         let fine = outcome.is_ok_and(|report| report.attention().is_empty());
         not_zero += usize::from(!fine);
+        minutes_pass(pool, HOUR + 1).await;
     }
 }
 

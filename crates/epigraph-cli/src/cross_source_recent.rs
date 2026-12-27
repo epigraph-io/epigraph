@@ -207,8 +207,8 @@ pub struct SweepInputs {
 /// `--recent` for good and from the default sweep for 7 days, so these seeds of
 /// a run that succeeds stay due as well:
 ///
-/// - a seed of a pair whose model call failed or that the run did not reach,
-///   until the pair is parked;
+/// - a seed of a pair whose model call failed, in this run or in the last hour,
+///   or that the run did not reach, until the pair is parked;
 /// - a seed with a pair the model declined in this run
 ///   (`RunReport::given_up_pairs`) and no verdict on any other pair. The next
 ///   run does not ask about that pair again and finishes the seed;
@@ -246,7 +246,12 @@ pub async fn sweep_seeds(
         .copied()
         .collect();
     let mut unfinished: HashSet<Uuid> = HashSet::new();
-    for &(a, b) in report.unanswered_pairs.iter().chain(&report.unasked_pairs) {
+    for &(a, b) in report
+        .unanswered_pairs
+        .iter()
+        .chain(&report.unasked_pairs)
+        .chain(&report.waiting_pairs)
+    {
         let settled = done_with.contains(&(a, b));
         unfinished.extend(
             [a, b]

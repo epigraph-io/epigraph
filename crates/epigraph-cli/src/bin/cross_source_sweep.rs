@@ -344,10 +344,12 @@ async fn main() -> anyhow::Result<ExitCode> {
             // earlier run settled that way, which were not asked about.
             "unanswered":      report.unanswered_pairs.len(),
             "failed_pairs":    report.failed_pairs,
-            // Of the failed ones, those this run was the last to ask about, and
-            // the pairs earlier runs parked. They are not compared.
+            // Of the failed ones, those now parked for a week, and the pairs
+            // earlier runs parked. They are not compared. Then the pairs not
+            // asked about because their call failed within the last hour.
             "parked_pairs":    report.parked_pairs,
             "parked_before":   report.parked_before,
+            "waiting":         report.waiting_pairs.len(),
             "given_up":        report.given_up_pairs.len(),
             "declined_before": report.declined_before,
             // Verdicts the model gave in this run, stored ones not included.

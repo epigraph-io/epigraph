@@ -1073,10 +1073,27 @@ async fn failed_runs(pool: &PgPool, pairs: &[(Uuid, Uuid)]) -> Vec<i32> {
     keys.iter().map(runs).collect()
 }
 
-/// A pair whose call fails in three runs on a model that works is parked: it is
-/// not asked about again, has no verdict, and is still listed. Only a change of
-/// a text or of the verifier brings it back, and then it counts from the start.
-/// It accounts for three runs that need attention at most.
+/// Makes the last failure counted on every candidate `minutes` older.
+async fn minutes_pass(pool: &PgPool, minutes: i32) {
+    sqlx::query(
+        "UPDATE match_candidates SET features = jsonb_set(features, '{failed_basis,at}', \
+            to_jsonb((features #>> '{failed_basis,at}')::timestamptz - make_interval(mins => $1))) \
+         WHERE features #>> '{failed_basis,at}' IS NOT NULL",
+    )
+    .bind(minutes)
+    .execute(pool)
+    .await
+    .expect("notes");
+}
+
+const HOUR: i32 = 60;
+const WEEK: i32 = 7 * 24 * HOUR;
+
+/// A pair whose call fails is asked about once an hour, and parked at the third
+/// failure on a model that works: it is then not asked about for a week, has no
+/// verdict, and is still listed. One more failure parks it again. A change of a
+/// text or of the verifier brings it back at once, and then it counts from the
+/// start.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_pair_whose_call_keeps_failing_is_parked(pool: PgPool) {
     let pairs = seeds_with_a_peer_each(&pool, 2).await;
@@ -1094,6 +1111,13 @@ async fn a_pair_whose_call_keeps_failing_is_parked(pool: PgPool) {
     ];
     for (runs, attention) in expected {
         let (outcome, asked) = run(fails, "v1").await;
+        let report = outcome.expect("nothing is left to ask");
+        assert!(asked.is_empty(), "within the hour: {asked:?}");
+        assert_eq!(report.waiting_pairs.len(), 1, "{report:?}");
+        assert_eq!((report.parked_before, report.skipped_no_verdict), (0, 1));
+        assert!(report.attention().is_empty(), "{report:?}");
+        minutes_pass(&pool, HOUR + 1).await;
+        let (outcome, asked) = run(fails, "v1").await;
         let report = outcome.expect("a stored verdict, and the model works");
         assert_eq!(asked, vec![1]);
         assert_eq!(failed_runs(&pool, &pairs).await, [0, runs]);
@@ -1102,9 +1126,11 @@ async fn a_pair_whose_call_keeps_failing_is_parked(pool: PgPool) {
         assert_eq!(report.parked_pairs, parked, "{report:?}");
     }
 
+    minutes_pass(&pool, WEEK - HOUR).await;
     let (outcome, asked) = run(fails, "v1").await;
     let report = outcome.expect("nothing is left to ask");
     assert!(asked.is_empty(), "{asked:?}");
+    assert!(report.waiting_pairs.is_empty(), "{report:?}");
     assert_eq!(
         (report.parked_before, report.skipped_no_verdict),
         (1, 1),
@@ -1129,6 +1155,14 @@ async fn a_pair_whose_call_keeps_failing_is_parked(pool: PgPool) {
     );
     assert!(row.features["score"].is_number(), "{}", row.features);
     assert!(row.features.get("failed_basis").is_none());
+
+    minutes_pass(&pool, HOUR + 1).await;
+    for asked_about in [vec![1], vec![]] {
+        let (outcome, asked) = run(fails, "v1").await;
+        let report = outcome.expect("the model works");
+        assert_eq!(asked, asked_about, "once, a week later");
+        assert_eq!(report.parked_pairs.len(), asked.len(), "{report:?}");
+    }
 
     for end in [pairs[1].0, pairs[1].1] {
         sqlx::query("UPDATE claims SET content = content || ' (reworded)' WHERE id = $1")
@@ -1167,6 +1201,39 @@ async fn a_model_that_does_not_work_parks_no_pair(pool: PgPool) {
     assert_eq!(failed_runs(&pool, &pairs).await, [0, 0]);
 }
 
+/// An hour is measured from the last failure that was counted: the ones in
+/// between do not move it. A note from before the time was kept is one of long
+/// ago, so its count goes on and a parked pair is asked about again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failure_is_counted_once_an_hour(pool: PgPool) {
+    let pairs = seeds_with_a_peer_each(&pool, 1).await;
+    let key = (pairs[0].0.min(pairs[0].1), pairs[0].0.max(pairs[0].1));
+    let repo = MatchCandidateRepo::new(pool.clone());
+    let failed = || async {
+        let features = serde_json::json!({});
+        let runs = repo.note_failed(key, 0.4, features, Uuid::nil(), "d").await;
+        let noted = repo.failed(&[key]).await.expect("notes");
+        assert_eq!(runs.expect("note"), Some(noted[&key].runs));
+        assert!(noted[&key].resting);
+        noted[&key].runs
+    };
+    assert_eq!(failed().await, 1);
+    minutes_pass(&pool, HOUR - 1).await;
+    assert_eq!(failed().await, 1);
+    minutes_pass(&pool, 2).await;
+    assert!(!repo.failed(&[key]).await.expect("notes")[&key].resting);
+    assert_eq!(failed().await, 2);
+
+    for runs in [3, 4] {
+        sqlx::query("UPDATE match_candidates SET features = features #- '{failed_basis,at}'")
+            .execute(&pool)
+            .await
+            .expect("an old note");
+        assert!(!repo.failed(&[key]).await.expect("notes")[&key].resting);
+        assert_eq!(failed().await, runs);
+    }
+}
+
 /// A candidate carries the last of the two notes only, a decided one neither,
 /// and a note about something else starts at one.
 #[sqlx::test(migrations = "../../migrations")]
@@ -1180,6 +1247,7 @@ async fn a_failure_and_a_decline_replace_each_other(pool: PgPool) {
     let mut counted = Vec::new();
     for digest in ["d", "d", "other", "d"] {
         counted.push(failed(digest).await.expect("note"));
+        minutes_pass(&pool, HOUR + 1).await;
     }
     assert_eq!(counted, [Some(1), Some(2), Some(1), Some(1)]);
     repo.note_declined((a, b), 0.4, serde_json::json!({}), Uuid::nil(), "d")
