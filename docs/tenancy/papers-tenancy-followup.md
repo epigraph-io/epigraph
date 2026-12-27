@@ -290,16 +290,34 @@ the authors, in one transaction. The authors considered are the source groups' n
   the two differ in what they say (`replaces_author`, a pending countersignature). Every other
   relation, such as an affiliation, is kept beside the one it resembles, since the two may differ
   in their dates (migration 503). An edge between the two nodes is retired. The merge's record
-  lists what it closed, and the revert restores exactly that.
+  lists what it closed, and the revert restores that.
 * The reason of a merge and of a revert is a code (`epigraph_author_merge_reasons`, migration
-  503), so the merge's record and the security log hold no free text about a person. A merge made
-  by an act is `same_orcid`. Merges of papers (406) and the acts themselves still take a text.
+  503), so the merge's record and the events `author.merged` and `author.merge_reverted` hold no
+  free text about a person. A merge made by an act is `same_orcid`; a person may give that code
+  only where an ingest recorded the same ORCID on both records. Merges of papers (406) and the
+  acts themselves still take a text, which the act's own events (`author.widened`) hold.
 * `epigraph_revert_agent_merge(merge id, code)`, maintenance only, puts every recorded row back.
   Edges written to the surviving node after the merge stay with it. If the group has ingested the
   same author again since, the newer node keeps the identity and the reverted one returns without
   it (`identity_not_restored`). An ingest record that changed since the merge gets back only what
-  the merge replaced in it, without its old signature, and is listed in `records_left`. Merges
-  can be reverted in any order.
+  the merge replaced in it, without its old signature, and is listed in `records_left`.
+* Merges into one node can be reverted in any order (a merge into a node that was itself merged on
+  is reverted after the later one, `AGM04`). Two merged records may both have been credited on one
+  work, and then only one edge is in force on the survivor. When the revert takes that edge away
+  while a record merged later is still there, it reopens one edge which that later merge had
+  closed, so the survivor keeps one credit, and lists it in `reopened_for_survivor` (edge, merge,
+  record, and the edge it stands in for). A retracted authorship is not given back. One rare limit:
+  if the readers of two closed edges have come to differ, the revert prefers the one with the same
+  readers as the edge it takes away; when that is the later one, reverting its merge too leaves the
+  survivor without the credit, though the earlier record is still merged. Reverting that merge as
+  well restores everything.
+* A link to a person (371) follows the same rule. The link of a record merged later moves to the
+  survivor when the revert takes the survivor's away (`links_for_survivor`), and goes back with
+  that record's own revert. After a chain of merges each revert hands the link one step back
+  (`merge_links_renewed` names the merge records that follow the new link).
+* Reverting a merge that a share made does not undo the share: the claim and the document stay the
+  team's, so the record's edges to them keep the team as co-owner, and a reader then needs both
+  groups.
 * The reverted pair is kept distinct, and so is every other node of the group that is the same
   author, by the merge's ORCID or by a key of a node the reverted one had absorbed: no later act
   merges them, directly or through a third node. One that was merged into the same survivor before

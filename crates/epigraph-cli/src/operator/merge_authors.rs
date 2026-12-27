@@ -25,6 +25,8 @@ use uuid::Uuid;
 
 /// How it is known that the two records are one author: the codes of
 /// `epigraph_author_merge_reasons('merge')`, in its order (a test compares).
+/// The definer takes `same_orcid` only for two records with the same recorded
+/// ORCID.
 pub const REASONS: [&str; 4] = [
     "same_orcid",
     "author_confirmed",
