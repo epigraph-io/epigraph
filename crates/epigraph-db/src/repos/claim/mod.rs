@@ -7978,11 +7978,12 @@ impl ClaimRepository {
         .fetch_one(&mut *conn)
         .await?;
         if shared {
-            return Err(DbError::from(sqlx::Error::Protocol(
-                "this transaction already wrote a claim of an agent whose claims it now locks in \
-                 bulk; call lock_new_claims before the transaction's first claim write"
+            return Err(DbError::InvalidData {
+                reason: "this transaction already wrote a claim of an agent whose claims it now \
+                         locks in bulk; call lock_new_claims before the transaction's first \
+                         claim write"
                     .to_string(),
-            )));
+            });
         }
         Ok(())
     }
