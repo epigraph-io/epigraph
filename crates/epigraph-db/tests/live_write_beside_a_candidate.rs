@@ -754,13 +754,13 @@ async fn an_unreadable_ids_twin_is_one_that_counts_for_the_writer(pool: PgPool) 
     let viewer = w.viewer(w.writer.0).await;
     let held = w.claim("held elsewhere", w.stranger.1, "committed").await;
     w.make_private(held).await;
-    let write = |text: &'static str| {
+    let write_at = |id: Uuid, text: &'static str| {
         let (w, viewer) = (&w, &viewer);
         async move {
             let mut tx = w.app.begin_as(viewer).await.expect("begin");
             let out = ClaimRepository::create_with_id_or_readable_twin_conn(
                 &mut tx,
-                held,
+                id,
                 text,
                 &ContentHasher::hash(text.as_bytes()),
                 w.writer.0,
@@ -775,6 +775,7 @@ async fn an_unreadable_ids_twin_is_one_that_counts_for_the_writer(pool: PgPool) 
             out
         }
     };
+    let write = |text| write_at(held, text);
 
     let foreign = w.claim("twin: foreign", w.stranger.1, "candidate").await;
     let rejected = w.claim("twin: rejected", w.writer.1, "candidate").await;
@@ -798,6 +799,26 @@ async fn an_unreadable_ids_twin_is_one_that_counts_for_the_writer(pool: PgPool) 
         .expect("retire");
     let own = w.claim("twin: retired", w.writer.1, "candidate").await;
     assert_eq!(write("twin: retired").await, (own, false));
+
+    // The row at the id itself counts by the same rule.
+    let foreign = w
+        .claim("at the id: foreign", w.stranger.1, "candidate")
+        .await;
+    let rejected = w
+        .claim("at the id: rejected", w.writer.1, "candidate")
+        .await;
+    w.reject(w.writer.0, rejected).await;
+    for (at, text) in [
+        (foreign, "at the id: foreign"),
+        (rejected, "at the id: rejected"),
+    ] {
+        let (id, inserted) = write_at(at, text).await;
+        assert!(inserted && id != at, "{text}: {id}");
+        assert_eq!(w.state("claims", id).await, "committed", "{text}");
+        assert_eq!(write_at(at, text).await, (id, false), "{text}, again");
+    }
+    let own = w.claim("at the id: own", w.writer.1, "candidate").await;
+    assert_eq!(write_at(own, "at the id: own").await, (own, false));
 }
 
 /// Every act that supersedes a claim or consolidates several.

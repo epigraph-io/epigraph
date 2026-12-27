@@ -8255,14 +8255,15 @@ impl ClaimRepository {
     /// must end up with a row it can link: returns the id the claim is stored
     /// under, and whether this call INSERTED it.
     ///
-    /// The id is `id` whenever the session can read the row that has it. When
-    /// the insert did nothing and the session cannot, the answer is a row of
+    /// The id is `id` whenever the session can read the row that has it and the
+    /// row counts for this writer ([`write_sees_sql`]: it is committed, or a
+    /// candidate the session could decide). When the insert did nothing and
+    /// that is not so, the answer is a row of
     /// the same `content_hash` and of `decl`'s own tenancy (a public one for a
     /// public declaration, else one of the declared group), current ones first,
     /// then the oldest; and when there is none, a row inserted under a fresh
-    /// id. A candidate (migration 417) is such a row as in every dedup probe
-    /// ([`write_sees_sql`]); of two rows equally current, a committed one comes
-    /// before a waiting one. The caller maps `id` to
+    /// id. Of two rows equally current, a committed one comes before a waiting
+    /// one. The caller maps `id` to
     /// the returned one everywhere it links the claim. Two walks that must not
     /// both insert take [`Self::lock_new_content_hash_agents`] for their claims
     /// first.
@@ -8298,14 +8299,15 @@ impl ClaimRepository {
             {
                 return Ok((insert_id, true));
             }
-            // One statement: the row at the id if the session can read it, else
-            // its twin.
+            // One statement: the row at the id if it is one for this session,
+            // else its twin.
             let readable: Option<Uuid> = sqlx::query_scalar(&format!(
                 "-- VISIBILITY-EXEMPT: WRITE path. Row security on the caller's session is the filter; the id returned is one the caller may already read.\n\
                  SELECT id FROM claims \
-                  WHERE id = $1 \
-                     OR (content_hash = $2 AND visibility = $3 \
-                         AND ($3 = 'public' OR owner_group_id = $4) AND {}) \
+                  WHERE (id = $1 \
+                         OR (content_hash = $2 AND visibility = $3 \
+                             AND ($3 = 'public' OR owner_group_id = $4))) \
+                    AND {} \
                   ORDER BY (id = $1) DESC, COALESCE(is_current, true) DESC, \
                            (candidate_state <> 'committed'), created_at, id \
                   LIMIT 1",
