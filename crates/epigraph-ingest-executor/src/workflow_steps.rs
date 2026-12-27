@@ -253,8 +253,8 @@ pub async fn find_phase(
 /// (backlog 99f6dd92).
 ///
 /// The pairs are read on this connection with no viewer predicate (the caller
-/// stamped it, so row security is the filter), those in force only, as the
-/// readers count them: a withdrawn link orders nothing. A fork (or a cycle)
+/// stamped it, so row security is the filter), those committed and in force
+/// only, as the readers count them: a withdrawn link orders nothing. A fork (or a cycle)
 /// falls back to [`PLAN_ORDER`].
 pub async fn ordered_steps(
     conn: &mut sqlx::PgConnection,
@@ -287,7 +287,7 @@ async fn ordered_steps_with_follows(
     let follows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT source_id, target_id FROM edges \
          WHERE relationship = 'step_follows' \
-           AND (valid_to IS NULL OR valid_to > now()) \
+           AND (valid_to IS NULL OR valid_to > now()) AND candidate_state = 'committed' \
            AND source_id = ANY($1::uuid[]) AND target_id = ANY($1::uuid[])",
     )
     .bind(&all)
@@ -363,7 +363,7 @@ fn bridges_around(
 }
 
 /// The `step_follows` pairs between `step` and a member of `chain`, either
-/// direction, in force (the readers count no other).
+/// direction, committed and in force (the readers count no other).
 async fn follows_with_chain(
     conn: &mut sqlx::PgConnection,
     step: Uuid,
@@ -375,7 +375,7 @@ async fn follows_with_chain(
     Ok(sqlx::query_as(
         "SELECT DISTINCT source_id, target_id FROM edges \
          WHERE relationship = 'step_follows' \
-           AND (valid_to IS NULL OR valid_to > now()) \
+           AND (valid_to IS NULL OR valid_to > now()) AND candidate_state = 'committed' \
            AND ((source_id = $1 AND target_id = ANY($2::uuid[])) \
              OR (target_id = $1 AND source_id = ANY($2::uuid[]))) \
          ORDER BY source_id, target_id",
@@ -569,8 +569,8 @@ async fn remove_follows_pair(
     }
 }
 
-/// How many `prev -> next` `step_follows` rows this session can see are in
-/// force: the ones the plan-order readers count.
+/// How many `prev -> next` `step_follows` rows this session can see are
+/// committed and in force: the ones the plan-order readers count.
 async fn follows_in_force(
     conn: &mut sqlx::PgConnection,
     prev: Uuid,
@@ -579,7 +579,7 @@ async fn follows_in_force(
     Ok(sqlx::query_scalar(
         "SELECT count(*) FROM edges \
          WHERE source_id = $1 AND target_id = $2 AND relationship = 'step_follows' \
-           AND (valid_to IS NULL OR valid_to > now())",
+           AND (valid_to IS NULL OR valid_to > now()) AND candidate_state = 'committed'",
     )
     .bind(prev)
     .bind(next)

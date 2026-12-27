@@ -1658,7 +1658,27 @@ async fn withdrawing_an_order_link_gives_the_plan_its_order_back(pool: PgPool) {
     c.add_at(Some(c.writer), "Inserted", Some(1))
         .await
         .expect("an insert reads the same order");
-    assert_eq!(c.order(c.team).await, [PAIR[0], "Inserted", PAIR[1], CHECK]);
+    let now = [PAIR[0], "Inserted", PAIR[1], CHECK];
+    assert_eq!(c.order(c.team).await, now);
+
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            candidate_state) \
+         VALUES ($1, 'claim', $2, 'claim', 'step_follows', 'candidate')",
+    )
+    .bind(c.claim(CHECK).await)
+    .bind(c.claim(PAIR[0]).await)
+    .execute(&c.pool)
+    .await
+    .expect("an order link that is not committed");
+    assert_eq!(c.order(c.team).await, now, "it orders nothing either");
+    c.add_at(Some(c.writer), "Another", Some(1))
+        .await
+        .expect("an insert reads the same order");
+    assert_eq!(
+        c.order(c.team).await,
+        [PAIR[0], "Another", "Inserted", PAIR[1], CHECK]
+    );
 }
 
 /// A second team's generation nests the first team's steps under its phases

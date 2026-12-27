@@ -4726,7 +4726,7 @@ fn common_plan_prefix(whole: &[Uuid], shown: &[Uuid]) -> Vec<Uuid> {
 }
 
 /// The `step_follows` pairs `(source, target)` with BOTH ends in `ids` that
-/// `viewer` can see and that are in force: the edge set
+/// `viewer` can see, committed and in force: the edge set
 /// [`WorkflowRepository::order_by_step_follows`] walks. A withdrawn link
 /// orders nothing, so withdrawing a wrong one gives the plan its order back.
 /// `add_step` and migration 523's `epigraph_plan_step_skeleton` read the same.
@@ -4743,6 +4743,7 @@ async fn step_follows_among<'e, E: sqlx::PgExecutor<'e>>(
          WHERE e.relationship = 'step_follows' \
            AND e.source_id = ANY($1) AND e.target_id = ANY($1) \
            AND (e.valid_to IS NULL OR e.valid_to > now()) \
+           AND e.candidate_state = 'committed' \
            /* {EDGE_VISIBILITY:e} */",
         2,
     );

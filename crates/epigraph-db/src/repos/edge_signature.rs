@@ -471,8 +471,8 @@ pub(crate) async fn insert_plan_members_by_definer_conn(
 /// stored row is recomputed, and a row the database rewrote is rolled back to
 /// its savepoint and made once more over the stored values.
 ///
-/// Returns the row and whether this call wrote it; `false` is the public link
-/// already there (in force, or in any state with `any_state`), with its ends as
+/// Returns the row and whether this call wrote it; `false` is the committed
+/// public link already there (in force, or in any state with `any_state`), with its ends as
 /// stored: an `alternative_of` may be the pair's, filed the other way round.
 ///
 /// # Errors
