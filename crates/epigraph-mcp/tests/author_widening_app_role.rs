@@ -586,3 +586,108 @@ async fn an_author_record_that_changed_meanwhile_answers_retry(pool: PgPool) {
     let done = publicize(&pool, &server, p.admin, "retry", false).await;
     assert_eq!(done["authors"][0]["outcome"], "widened", "{done}");
 }
+
+/// Migration 516: part of a document is published and taken back. The dry run
+/// names the author that would be hidden and changes nothing; the act hides it
+/// from a stranger; and the group's next document of that author is credited to
+/// the same record, not to a second one. Taken back with a whole document, whose
+/// record stays public, the author stays too. Mutation: drop the author step from
+/// `epigraph_narrow_claims`, or the kept key from `epigraph_agent_scope_left`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn taking_back_a_publication_hides_its_author(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let p = people(&pool).await;
+    for (tag, name, orcid) in [
+        ("back-n", "Quillon Vantasse-Oberlin", None),
+        ("back-o", "Ysolde Marrentham", Some(ORCID)),
+    ] {
+        let team = VisibilityChoice::Team(Some(p.team));
+        let node = ingest(&pool, &server, p.admin, tag, (name, orcid), team).await;
+        let claim: Uuid = sqlx::query_scalar(
+            "SELECT target_id FROM edges WHERE source_id = $1 AND target_type = 'claim' \
+              ORDER BY target_id LIMIT 1",
+        )
+        .bind(node)
+        .fetch_one(&pool)
+        .await
+        .expect("a claim credited to the author");
+        let one = || vec![claim.to_string()];
+        tools::visibility::publicize_claims(
+            &server,
+            &viewer(&pool, p.admin).await,
+            PublicizeClaimsParams {
+                claim_ids: one(),
+                reason: "too early".to_string(),
+                dry_run: Some(false),
+                ..Default::default()
+            },
+            Some(&token(p.admin)),
+        )
+        .await
+        .expect("publicize one claim");
+        assert_eq!(find(&pool, &server, p.stranger, name).await, [node]);
+
+        let hidden =
+            serde_json::json!([{"agent_id": node, "outcome": "hidden", "display_name": name}]);
+        let preview = narrow(&pool, &server, p.admin, one(), Some(true)).await;
+        assert_eq!(preview["dry_run"], true, "{preview}");
+        assert_eq!(preview["authors"], hidden, "{preview}");
+        assert_eq!(find(&pool, &server, p.stranger, name).await, [node]);
+
+        // As the act's own `undo` call says it: no `dry_run`.
+        let done = narrow(&pool, &server, p.admin, one(), None).await;
+        assert_eq!(done["dry_run"], false, "{done}");
+        assert_eq!(done["authors"], hidden, "{done}");
+        assert_eq!(
+            find(&pool, &server, p.stranger, name).await,
+            Vec::<Uuid>::new()
+        );
+        assert!(card(&pool, &server, p.stranger, node).await.is_err());
+        assert_eq!(find(&pool, &server, p.member, name).await, [node]);
+
+        let next = format!("{tag}-next");
+        let team = VisibilityChoice::Team(Some(p.team));
+        let again = ingest(&pool, &server, p.admin, &next, (name, orcid), team).await;
+        assert_eq!(again, node, "the group's record of {name}");
+
+        publicize(&pool, &server, p.admin, &next, false).await;
+        let all: Vec<String> = claims_of(&pool, &next)
+            .await
+            .iter()
+            .map(Uuid::to_string)
+            .collect();
+        let done = narrow(&pool, &server, p.admin, all, None).await;
+        assert_eq!(
+            done["authors"],
+            serde_json::json!([{"agent_id": node, "outcome": "kept", "why": "still_named",
+                                "display_name": name}]),
+            "the document is still public: {done}"
+        );
+    }
+}
+
+/// `narrow_claims(to: group)` as `person`.
+async fn narrow(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    person: Uuid,
+    claim_ids: Vec<String>,
+    dry_run: Option<bool>,
+) -> Value {
+    json_of(
+        &tools::visibility::narrow_claims(
+            server,
+            &viewer(pool, person).await,
+            epigraph_mcp::types::NarrowClaimsParams {
+                claim_ids,
+                to: "group".to_string(),
+                reason: "not yet".to_string(),
+                dry_run,
+            },
+            Some(&token(person)),
+        )
+        .await
+        .map_err(|e| e.message.to_string())
+        .unwrap_or_else(|e| panic!("narrow: {e}")),
+    )
+}

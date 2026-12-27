@@ -161,10 +161,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "epigraph-db/src/repos/claim_visibility.rs",
-        "author_outcomes_conn",
+        "author_report",
         "only the ids migration 476's act reports as `widened`, which are author records of an \
-         ingest: `epigraph_author_hold` keeps a person or any other principal out of them. Read \
-         on the caller's own session, to say whose name the act makes readable",
+         ingest: `epigraph_author_hold` keeps a person or any other principal out of them; and \
+         those migration 516's narrowing reports, which such an act had widened. Read on the \
+         caller's own session, to say whose name the act makes readable or hides",
     ),
     (
         "epigraph-cli/src/operator/author_orcid_report.rs",

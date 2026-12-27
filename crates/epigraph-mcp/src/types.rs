@@ -3613,16 +3613,29 @@ pub struct NarrowClaimsParams {
 
     #[schemars(description = "Why. Required, and recorded in the claim.narrowed audit event.")]
     pub reason: String,
+
+    #[schemars(
+        description = "true: say what would happen, including which author names would be hidden, and change nothing. Default false: the call acts."
+    )]
+    #[serde(default)]
+    pub dry_run: Option<bool>,
 }
 
 /// The response of `narrow_claims`.
 #[derive(Debug, Serialize)]
 pub struct NarrowClaimsResponse {
+    /// Whether this was a dry run: nothing was changed, and `results` and
+    /// `authors` say what would happen.
+    pub dry_run: bool,
     pub results: Vec<NarrowClaimsItem>,
     /// Saved revisions of these claims that are still with the wider audience;
     /// narrow them too to take the history back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
+    /// The authors your publicize or share had made readable with these claims:
+    /// `hidden`, or `kept` with why (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 #[derive(Debug, Serialize)]
