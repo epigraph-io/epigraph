@@ -113,3 +113,52 @@ async fn it_refuses_where_something_it_uses_is_missing(pool: PgPool) {
     assert_eq!(code, "55000", "{message}");
     assert!(message.contains("account for them first"), "{message}");
 }
+
+/// Every function, function grant and policy of the schema.
+async fn surface(pool: &PgPool) -> BTreeSet<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws('|', 'function', p.oid::regprocedure, p.proowner::regrole, \
+                          p.prosecdef, p.provolatile, p.proconfig::text, p.proacl::text, \
+                          md5(p.prosrc), obj_description(p.oid, 'pg_proc')) \
+           FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace \
+         UNION ALL \
+         SELECT concat_ws('|', 'policy', c.oid::regclass, p.polname, p.polpermissive, p.polcmd, \
+                          pg_get_expr(p.polqual, p.polrelid), \
+                          pg_get_expr(p.polwithcheck, p.polrelid)) \
+           FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("surface")
+    .into_iter()
+    .collect()
+}
+
+/// The undo removes 510's three functions and its policy and nothing else, may
+/// run twice, and 510 then applies again with the same result.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_undo_runs_twice_and_the_migration_applies_again(pool: PgPool) {
+    let with = surface(&pool).await;
+    for _ in 0..2 {
+        sqlx::raw_sql(UNDO).execute(&pool).await.expect("undo");
+        let without = surface(&pool).await;
+        assert_eq!(without.difference(&with).count(), 0, "nothing is re-stated");
+        let gone: Vec<&String> = with.difference(&without).collect();
+        assert_eq!(gone.len(), 4, "{gone:#?}");
+        for object in [
+            "epigraph_workflow_plan_claims",
+            "epigraph_share_workflow_rows",
+            "epigraph_return_workflow_rows",
+            "security_events_workflow_share_privileged",
+        ] {
+            assert!(gone.iter().any(|g| g.contains(object)), "{object}");
+        }
+    }
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::raw_sql(UP)
+        .execute(&mut *tx)
+        .await
+        .expect("510 again");
+    tx.commit().await.expect("commit");
+    assert_eq!(surface(&pool).await, with);
+}
