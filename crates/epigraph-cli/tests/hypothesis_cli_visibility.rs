@@ -241,6 +241,78 @@ async fn the_clis_show_and_change_only_what_their_agent_may(pool: PgPool) {
     );
 }
 
+/// A run without a hypothesis is decided by its own group, on the application
+/// login and on one that row security does not bind. `analyze` has nothing to
+/// conclude on there, so it writes nothing even for a writer.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_run_without_a_hypothesis_is_gated_on_its_own_group(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "bare-run-author").await;
+    let (reader, _) = fixture::seed_agent_with_group(&pool, "bare-run-reader").await;
+    fixture::seed_membership(&pool, reader, group, "reader").await;
+    let (stranger, _) = fixture::seed_agent_with_group(&pool, "bare-run-stranger").await;
+    let experiment: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (created_by, owner_group_id, visibility) \
+         VALUES ($1, $2, 'group') RETURNING id",
+    )
+    .bind(author)
+    .bind(group)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the run");
+    let result: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results \
+             (experiment_id, data_source, raw_measurements, measurement_count) \
+         VALUES ($1, 'manual', '[{\"value\": 1.2, \"random_error\": 0.05}]'::jsonb, 1) \
+         RETURNING id",
+    )
+    .bind(experiment)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the result");
+    let (exp, res) = (experiment.to_string(), result.to_string());
+    let start = ["start", exp.as_str()];
+    let analyze = ["analyze", res.as_str(), "--direction", "supports"];
+
+    let before = state(&pool, experiment).await;
+    let (app_role, app) = app_login(&pool).await;
+    let owner = fixture::database_url_for(&pool).await;
+    let mut refused = Vec::new();
+    for dsn in [app.as_str(), &owner] {
+        for args in [&start[..], &analyze[..]] {
+            refused.push((
+                format!("{} not found", args[1]),
+                run(EXPERIMENT, args, dsn, Some(stranger)),
+            ));
+            refused.push((
+                format!("the group that owns experiment {exp}"),
+                run(EXPERIMENT, args, dsn, Some(reader)),
+            ));
+        }
+        refused.push((
+            format!("Experiment {exp} has no hypothesis"),
+            run(EXPERIMENT, &analyze, dsn, Some(author)),
+        ));
+    }
+    let after_refusals = state(&pool, experiment).await;
+    let started = run(EXPERIMENT, &start, &app, Some(author));
+    let after = state(&pool, experiment).await;
+    // Roles are cluster-global: drop it before any assertion can fail.
+    let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {app_role}"))
+        .execute(&pool)
+        .await;
+
+    for (said, r) in &refused {
+        assert_eq!(r.code, Some(1), "{said}:\n{}", r.stderr);
+        assert!(r.stderr.contains(said), "{said}:\n{}", r.stderr);
+    }
+    assert_eq!(after_refusals, before, "a refused command changed a row");
+    assert_eq!(started.code, Some(0), "{}", started.stderr);
+    assert_eq!(
+        (before.0.as_str(), after.0.as_str()),
+        ("designed", "running")
+    );
+}
+
 /// `experiment analyze` names the migration it needs on a database without it,
 /// and writes nothing.
 #[sqlx::test(migrations = "../../migrations")]

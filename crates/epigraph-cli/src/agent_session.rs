@@ -8,9 +8,10 @@
 //! The gates below are the ones `epigraph-api`'s `routes/experiment_loop.rs`
 //! makes on the same steps: a read needs the hypothesis readable, a write
 //! needs its owning group in the agent's writable set, and what the agent
-//! cannot read is reported exactly as what does not exist. They are the
-//! command's own check, so they hold on any login; row security stands behind
-//! them on the application login.
+//! cannot read is reported exactly as what does not exist. A run without a
+//! hypothesis is decided by its own group. The gates are the command's own
+//! check, so they hold on any login; row security stands behind them on the
+//! application login.
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
