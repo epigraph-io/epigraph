@@ -20,10 +20,18 @@
 --     owns the SOURCE claim, or acts by the audited `claims:admin` arm. Anyone
 --     else is refused `LNK01` (42501; HTTP 403), nothing written.
 --
--- An ordering link counts as the second kind where a live generation of the
--- source's team runs the two claims the other way round: that generation
--- executes both, and its own claims lead from the target to the source by public
--- links of that relationship in force, next to each other or further apart.
+-- An ordering link between two claims that a live generation of the source's
+-- team executes counts as structure only where that generation already has the
+-- order: its own claims lead from the source to the target, next to each other
+-- or further apart, by public links of that relationship in force. Two steps of
+-- different phases have no such order. Every live generation of that team that
+-- executes both is asked. Anything else between two of its claims is of the
+-- second kind.
+--
+-- The search is bounded: 100,000 rows read for one new link over all those
+-- generations (the links of equal ones are read once), and 5,000 claims and
+-- 5,000 ordering links in each. Past a bound the order is not established and
+-- the link is of the second kind, with a text that says so.
 --
 -- ===================================================================
 -- 2. WHAT IT DOES NOT CHANGE
@@ -34,9 +42,8 @@
 --   * The admission, the accepted relationships (`WFO08`), the rule that the
 --     source is the plan's own claim, and the audit row. A caller who holds
 --     both arms and needs the admin one for a link is recorded under it.
---   * A step's removal and the link that closes its gap: that link is
---     structure, and is left out where its two steps already have an order the
---     other way round.
+--   * A step's removal: the link that closes its gap is structure on the terms
+--     above, and where it is not, the removal succeeds without it and says so.
 --   * `epigraph_remove_plan_step_link`, the link tools, and every stored row.
 --
 -- ===================================================================
@@ -47,8 +54,8 @@
 -- refusal code are 505's. A binary built before 523 does not name the admin act
 -- when a `claims:admin` caller makes a NEW generation, so until it is replaced
 -- such a generation is refused (`LNK01`) where it states a new link of the
--- second kind out of a reused claim, and refuses a step removal whose gap link
--- the source's team runs the other way round instead of leaving that link out.
+-- second kind out of a reused claim, and a step removal is refused where its gap
+-- link is not structure instead of leaving that link out.
 --
 -- GUARD: re-states only over 505's body (md5 of `prosrc`); anything else fails
 -- (55000), nothing changed. No table is locked and no row is changed.
@@ -109,6 +116,18 @@ DECLARE
     v_group      uuid;
     v_own        boolean;
     v_structural boolean;
+    -- The search for an order between two claims of the source's team.
+    c_rows   CONSTANT bigint := 100000;  -- read in all
+    c_size   CONSTANT bigint := 5000;    -- claims, and ordering links, of one plan
+    v_rows   bigint := 0;
+    v_read   bigint;
+    v_found  bigint;
+    v_plan   uuid;
+    v_claims uuid[];
+    v_from   uuid[];
+    v_to     uuid[];
+    v_seen   text[] := '{}';
+    v_order  text;
     v_edge_vis   text;
     v_edge_owner uuid;
 BEGIN
@@ -241,9 +260,7 @@ BEGIN
     -- phase after phase, step after step, with no properties. It is judged by
     -- the level and the kind of BOTH claims and by the level each has in this
     -- plan, never by the relationship's name alone (an evolved step carries its
-    -- level and lineage, no kind), and it does not order the target before the
-    -- source where a live generation of the source's team runs them, along its
-    -- chain, the other way round.
+    -- level and lineage, no kind).
     SELECT EXISTS (
         SELECT 1
           FROM (VALUES ('decomposes_to', '0', 'workflow_thesis', '1', 'workflow_step'),
@@ -271,43 +288,78 @@ BEGIN
                               AND x.properties->>'level'
                                   <> CASE x.target_id WHEN p_source THEN k.s_level
                                                       ELSE k.t_level END))
-       AND NOT (p_relationship IN ('phase_follows', 'step_follows')
-                AND EXISTS (SELECT 1 FROM public.workflows g
-                             WHERE g.owner_group_id = v_group AND g.retired_at IS NULL
-                               AND 2 = (SELECT pg_catalog.count(DISTINCT x.target_id)
-                                          FROM public.edges x
-                                         WHERE x.source_id = g.id AND x.source_type = 'workflow'
-                                           AND x.target_id IN (p_source, p_target)
-                                           AND x.target_type = 'claim'
-                                           AND x.relationship = 'executes'
-                                           AND (x.valid_to IS NULL
-                                                OR x.valid_to > pg_catalog.now()))
-                               AND EXISTS (
-                                   -- From the target along that generation's own
-                                   -- claims (UNION: a circle ends the walk).
-                                   WITH RECURSIVE later (id) AS (
-                                       SELECT p_target
-                                       UNION
-                                       SELECT b.target_id
-                                         FROM later l
-                                         JOIN public.edges b
-                                           ON b.source_id = l.id AND b.source_type = 'claim'
-                                          AND b.target_type = 'claim'
-                                          AND b.relationship = p_relationship
-                                          AND b.visibility::text = 'public'
-                                          AND (b.valid_to IS NULL
-                                               OR b.valid_to > pg_catalog.now())
-                                        WHERE EXISTS (
-                                            SELECT 1 FROM public.edges x
-                                             WHERE x.source_id = g.id
-                                               AND x.source_type = 'workflow'
-                                               AND x.target_id = b.target_id
-                                               AND x.target_type = 'claim'
-                                               AND x.relationship = 'executes'
-                                               AND (x.valid_to IS NULL
-                                                    OR x.valid_to > pg_catalog.now())))
-                                   SELECT 1 FROM later WHERE later.id = p_source)))
       INTO v_structural;
+
+    -- An ORDER between two claims of a live plan of the source's team is the one
+    -- that plan already has, along its own chain: it leads from the source to the
+    -- target there, in each such plan. Each step reads by one key and stops at its
+    -- bound, so the time it takes does not follow what others linked.
+    IF v_structural AND v_arm <> 'admin'
+       AND p_relationship IN ('phase_follows', 'step_follows') THEN
+        FOR v_plan IN
+            SELECT g.id FROM public.workflows g
+             WHERE g.owner_group_id = v_group AND g.retired_at IS NULL
+               AND 2 = (SELECT pg_catalog.count(DISTINCT x.target_id) FROM public.edges x
+                         WHERE x.source_id = g.id AND x.source_type = 'workflow'
+                           AND x.target_id IN (p_source, p_target) AND x.target_type = 'claim'
+                           AND x.relationship = 'executes'
+                           AND (x.valid_to IS NULL OR x.valid_to > pg_catalog.now()))
+             ORDER BY g.id
+        LOOP
+            SELECT pg_catalog.count(*),
+                   pg_catalog.array_agg(DISTINCT r.target_id ORDER BY r.target_id)
+                       FILTER (WHERE r.target_type = 'claim' AND r.relationship = 'executes'
+                                 AND (r.valid_to IS NULL OR r.valid_to > pg_catalog.now()))
+              INTO v_read, v_claims
+              FROM (SELECT x.target_id, x.target_type, x.relationship, x.valid_to
+                      FROM public.edges x
+                     WHERE x.source_id = v_plan AND x.source_type = 'workflow'
+                     LIMIT c_rows - v_rows + 1) r;
+            v_rows := v_rows + v_read;
+            IF v_rows > c_rows OR pg_catalog.cardinality(v_claims) > c_size THEN
+                v_order := 'too long';
+                EXIT;
+            END IF;
+            -- Generations of one plan mostly execute the same claims.
+            CONTINUE WHEN pg_catalog.md5(v_claims::text) = ANY (v_seen);
+            v_seen := v_seen || pg_catalog.md5(v_claims::text);
+
+            SELECT pg_catalog.count(*),
+                   pg_catalog.count(*) FILTER (WHERE r.own),
+                   pg_catalog.array_agg(r.source_id) FILTER (WHERE r.own),
+                   pg_catalog.array_agg(r.target_id) FILTER (WHERE r.own)
+              INTO v_read, v_found, v_from, v_to
+              FROM (SELECT b.source_id, b.target_id,
+                           b.target_type = 'claim' AND b.relationship = p_relationship
+                           AND b.visibility::text = 'public'
+                           AND b.candidate_state::text = 'committed'
+                           AND (b.valid_to IS NULL OR b.valid_to > pg_catalog.now())
+                           AND b.target_id = ANY (v_claims) AS own
+                      FROM public.edges b
+                     WHERE b.source_id = ANY (v_claims) AND b.source_type = 'claim'
+                     LIMIT c_rows - v_rows + 1) r;
+            v_rows := v_rows + v_read;
+            IF v_rows > c_rows OR v_found > c_size THEN
+                v_order := 'too long';
+                EXIT;
+            END IF;
+
+            -- From the source along those links (UNION: a circle ends the walk).
+            IF NOT EXISTS (
+                WITH RECURSIVE link AS MATERIALIZED (
+                    SELECT u.f, u.t FROM ROWS FROM (pg_catalog.unnest(v_from),
+                                                    pg_catalog.unnest(v_to)) AS u (f, t)
+                ), ahead (id) AS (
+                    SELECT p_source
+                    UNION
+                    SELECT k.t FROM ahead a JOIN link k ON k.f = a.id)
+                SELECT 1 FROM ahead WHERE ahead.id = p_target) THEN
+                v_order := 'not its order';
+                EXIT;
+            END IF;
+        END LOOP;
+        v_structural := v_order IS NULL;
+    END IF;
 
     -- Every other link says something about the source claim: it takes a live
     -- writer of the team that owns that claim, or the audited claims:admin arm.
@@ -323,13 +375,21 @@ BEGIN
                           AND c.status = 'active'
                           AND 'claims:admin' = ANY (c.granted_scopes)) THEN
             v_arm := 'admin';
+        ELSIF v_order IS NOT NULL THEN
+            RAISE EXCEPTION 'LNK01: the team or person that owns the source claim runs both claims in '
+                            'a live plan of its own, %; nothing was written. A workflow edit states '
+                            'between them only an order that plan already has. Another one is for a '
+                            'writer of that team',
+                            CASE v_order
+                                WHEN 'too long' THEN 'which is too large to look for an order in'
+                                ELSE 'which does not lead from this one to that one' END
+                USING ERRCODE = '42501';
         ELSE
             RAISE EXCEPTION 'LNK01: a link from a public claim is written by the team or person that '
                             'owns that claim, and this session does not write for the source '
                             'claim''s owner; nothing was written. A workflow edit writes only the '
-                            'plan''s own order and nesting from it, and no order the other way '
-                            'round from a live plan of that claim''s owner. A link from a claim '
-                            'you own is open to you'
+                            'plan''s own order and nesting from it. A link from a claim you own is '
+                            'open to you'
                 USING ERRCODE = '42501';
         END IF;
     END IF;

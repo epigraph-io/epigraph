@@ -2310,8 +2310,9 @@ or thesis no other workflow executes and somebody besides the caller put in the
 plan), writes only a chain, hierarchy or claim-to-claim relationship from its
 list (505 adds `alternative_of` and `shifted_to`), stamps the source claim's group and records the act in `security_events`
 (`workflows.plan_claim_link_write`). A public link already stored between the
-two claims is answered as it is, in any relationship, whoever may write a new one,
-and with nothing written (505), so a new generation may repeat every link its reused steps have. A stored
+two claims is answered as it is, in any relationship, whoever may write a new
+one, and with nothing written (505), so a new generation may repeat every link
+its reused steps have. A stored
 `alternative_of` answers either direction, because a pair of claims holds one;
 the reverse of a stored `shifted_to` contradicts it and is refused (HTTP 409, MCP
 `INVALID_REQUEST`). What the
@@ -2347,10 +2348,13 @@ the caller over the workflow; writing for the group that owns the generation
 does not stand in for it, and a link it opens is audited as `admin`. With the
 switch armed no write transaction is elevated, so the arm is closed there as it
 is for every admin write. The same is asked for an ordering link between two
-claims that a live generation of that group runs the other way round, next to
-each other or further apart along its chain. A step's removal still succeeds
-there, and leaves out the link that would close its gap. Anyone else is refused `LNK01` with nothing written, a whole new
-generation included. A generation that another group owns therefore goes on
+claims that a live generation of that group executes, unless that generation
+already has the order: its own chain leads from the first to the second, next to
+each other or further apart. Two steps of different phases have no such order.
+The search is bounded, and a plan too large for it is refused with a text that
+says so. A step's removal still succeeds there: it leaves out the link that would
+close its gap and lists the pair in `gap_left_open`. Anyone else is refused
+`LNK01` with nothing written, a whole new generation included. A generation that another group owns therefore goes on
 adding, inserting and removing its own steps and phases around the ones it
 reuses. Whichever kind it is, the link belongs to the source claim's group.
 

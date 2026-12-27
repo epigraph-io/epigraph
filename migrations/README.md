@@ -8231,16 +8231,16 @@ the commit that closes it. No block is open.
   (thesis over phase, phase over step, phase after phase, step after step, no properties), judged by
   the level and kind of both claims and their level in this plan, are written on the plan's
   authority as before. Every other new link out of a plan claim, and an ordering link between two
-  claims a live generation of the source's team runs the other way round, neighbours or further
-  apart along its chain, takes a live writer of the team that owns
-  the source claim or the audited `claims:admin` arm; anyone else is refused `LNK01` (HTTP 403),
+  claims a live generation of the source's team executes unless its own chain already leads from the
+  first to the second (a bounded search), takes a live writer of the team that owns the source claim
+  or the audited `claims:admin` arm; anyone else is refused `LNK01` (HTTP 403),
   nothing written. Who owns a link, the stored link as the answer, the accepted relationships and
   the audit row are 505's. No table lock, no row change. Pinned by
   `epigraph-db/tests/plan_claim_link_source_team_523.rs`, `workflow_plan_claim_link_482.rs` and
   `epigraph-mcp/tests/workflow_plan_links_app_role.rs`. **No order against the binaries**, but one
   built before 523 does not name the admin act for a NEW generation, so a `claims:admin` caller's is
   refused where it states such a link out of a reused claim, and it refuses a step removal whose gap
-  link that team runs the other way round. Undo: `docs/runbooks/523-undo.sql`,
+  link takes that authority. Undo: `docs/runbooks/523-undo.sql`,
   BEFORE `505-undo.sql`. **Validated on throwaway databases only.**
 
 

@@ -34,7 +34,7 @@ BEGIN
                      'to restore';
         RETURN;
     END IF;
-    IF v_found NOT IN ('e85830c9d0e45403817d122088b322a3', 'b2d9be2ad0e1ec15b9ae52980a4729ce') THEN
+    IF v_found NOT IN ('7bf9a2ad32cd612edbde5434c3a999e9', 'b2d9be2ad0e1ec15b9ae52980a4729ce') THEN
         RAISE EXCEPTION '523-undo: epigraph_add_plan_claim_link (prosrc md5 %) is neither 523''s '
                         'body nor 505''s; a later migration re-stated it, undo that first; '
                         'nothing was changed', v_found

@@ -205,6 +205,18 @@ pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
 /// a batch writer that leaves out the one link and goes on.
 pub const SOURCE_CLAIM_LINK_REFUSED: &str = "LNK01";
 
+/// Whether an `LNK01` text is migration 523's about an ORDER: the source claim's
+/// owner runs both claims in a live plan, and the link is not an order that plan
+/// already has (or it is too large to tell). A step's removal leaves such a link
+/// out and still reports every other `LNK01`.
+#[must_use]
+pub fn is_plan_order_text(message: &str) -> bool {
+    message.starts_with(
+        "LNK01: the team or person that owns the source claim runs both claims in a live plan of \
+         its own, ",
+    )
+}
+
 /// `WFO08: ` as `22023` (migrations 414, 435, 482 and 505): a workflow edit asked
 /// the plan definers for a membership or a link they do not write (a claim
 /// outside the plan, or a new link in a relationship not on 505's list, which
