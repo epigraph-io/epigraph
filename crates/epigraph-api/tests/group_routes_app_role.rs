@@ -791,7 +791,7 @@ async fn seeded_verb_made_group(pool: &PgPool, creator: Uuid, member: Uuid) -> U
 }
 
 /// When the DATABASE refuses the removal (SQLSTATE 42501), the route answers a
-/// clean 403 with `removal_db_error`'s reason and commits nothing. A verb-made
+/// clean 403 with `roster_db_error`'s reason and commits nothing. A verb-made
 /// team group's roster and group row are written only by migration 164's
 /// maintenance verbs, so its own admin's REST removal is refused by the
 /// database itself; that refusal used to surface as a 500.
@@ -825,7 +825,7 @@ async fn a_database_refusal_of_the_removal_is_a_403_on_the_application_role(pool
         assert!(
             body.to_string()
                 .contains("the database refused this membership change for the caller"),
-            "{who}: the 403 is removal_db_error's, not another layer's: {body}"
+            "{who}: the 403 is roster_db_error's, not another layer's: {body}"
         );
         assert_eq!(
             live_roster(&pool, group).await,
@@ -942,6 +942,128 @@ async fn a_non_member_removal_marks_nothing_on_the_application_role(pool: PgPool
 /// verb-made team group the DATABASE also refuses a roster write with 403
 /// (migration 164), and a bare status would pass for that refusal too.
 const NOT_A_MEMBER: &str = "Not a member of this group";
+
+/// How many sessions of this test's database wait for a lock, and whether one
+/// of them waits for another one of them.
+async fn lock_waits(pool: &PgPool) -> (i64, bool) {
+    sqlx::query_as(
+        "SELECT count(*), COALESCE(bool_or(EXISTS ( \
+                    SELECT 1 FROM unnest(pg_blocking_pids(w.pid)) b \
+                      JOIN pg_stat_activity o ON o.pid = b \
+                     WHERE o.wait_event_type = 'Lock')), false) \
+           FROM pg_stat_activity w \
+          WHERE w.datname = current_database() AND w.wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("pg_stat_activity")
+}
+
+/// Wait until `reached` holds of [`lock_waits`].
+async fn until_waits(pool: &PgPool, step: &str, reached: impl Fn((i64, bool)) -> bool) {
+    for _ in 0..400 {
+        if reached(lock_waits(pool).await) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{step}: the requests did not reach the expected lock waits");
+}
+
+async fn answer(request: tokio::task::JoinHandle<(StatusCode, Value)>) -> (StatusCode, Value) {
+    tokio::time::timeout(std::time::Duration::from_secs(60), request)
+        .await
+        .expect("the request never unblocked")
+        .expect("request task")
+}
+
+/// Make the group's epoch key recoverable, so a rotation passes that check.
+async fn name_an_escrow(pool: &PgPool, group: Uuid) {
+    sqlx::query(
+        "UPDATE groups SET properties = COALESCE(properties, '{}'::jsonb) \
+                || '{\"kms_key_ref\": \"test-escrow\"}'::jsonb WHERE id = $1",
+    )
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("name an escrow");
+}
+
+fn rotation_body(members: &[Uuid], expected_epoch: i32) -> Value {
+    json!({
+        "expected_epoch": expected_epoch,
+        "shares": members
+            .iter()
+            .map(|a| json!({
+                "agent_id": a,
+                "wrapped_key_share": wrapped_share(&format!("rotated-{a}")),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// An admin who is removed while their own request waits for the removal is no
+/// longer an admin when the request goes on: every form of it is a 403 that
+/// writes nothing, also one that would have been refused for its epoch or its
+/// roster.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_admin_removed_while_their_request_waits_is_refused_as_a_non_admin(pool: PgPool) {
+    let stays = seed_agent(&pool, "removed-waiting-stays").await;
+    let newcomer = seed_agent(&pool, "removed-waiting-new").await;
+    for case in [
+        "add",
+        "add, stale epoch",
+        "rotate",
+        "rotate, own share included",
+        "rotate, stale epoch",
+    ] {
+        let caller = seed_agent(&pool, &format!("removed-waiting {case}")).await;
+        let group = seeded_group(&pool, stays, case).await;
+        seed_member(&pool, group, caller, "admin").await;
+        name_an_escrow(&pool, group).await;
+        let (path, body) = match case {
+            "add" => ("members", member_body(newcomer, "reader", case)),
+            "add, stale epoch" => {
+                let mut body = member_body(newcomer, "reader", case);
+                body["expected_epoch"] = json!(7);
+                ("members", body)
+            }
+            "rotate" => ("rotate", rotation_body(&[stays], 0)),
+            "rotate, own share included" => ("rotate", rotation_body(&[stays, caller], 0)),
+            _ => ("rotate", rotation_body(&[stays], 7)),
+        };
+
+        let mut removal = pool.begin().await.expect("begin");
+        let outcome = epigraph_db::GroupMembershipRepository::revoke_member_unless_last_admin_conn(
+            &mut removal,
+            group,
+            caller,
+        )
+        .await
+        .expect("remove the caller");
+        assert_eq!(outcome, epigraph_db::RevokeOutcome::Revoked, "{case}");
+
+        let router = app_role_router(&pool).await;
+        let uri = format!("/api/v1/groups/{group}/{path}");
+        let request =
+            tokio::spawn(async move { send(router, Method::POST, &uri, caller, Some(body)).await });
+        until_waits(&pool, case, |(waiting, _)| waiting == 1).await;
+        removal.commit().await.expect("commit the removal");
+
+        let (status, body) = answer(request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {body}");
+        assert_eq!(
+            live_roster(&pool, group).await,
+            vec![(stays, "admin".to_string(), 0)],
+            "{case}: nothing written"
+        );
+        assert_eq!(
+            group_mark_and_epoch(&pool, group).await,
+            (true, Some("rotating".to_string())),
+            "{case}: only the removal's own mark"
+        );
+    }
+}
 
 /// A lapsed ADMIN of a verb-made team group (its human's registration revoked,
 /// its admin row left unrevoked) is refused by every REST group admin route by

@@ -344,7 +344,8 @@ pub async fn create_group(
 /// # Authorization
 /// `groups:admin` scope AND a live `role='admin'` membership in this group.
 /// Both, never either: the scope says the token class may manage groups, the
-/// membership says which ones.
+/// membership says which ones. The membership is read again once the roster is
+/// locked, so an admin removed while the request waited gets 403.
 pub async fn add_member(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
@@ -454,10 +455,12 @@ pub async fn add_member(
             entity: "Agent".to_string(),
             id: req.agent_id.to_string(),
         },
-        other => ApiError::DatabaseError {
-            message: format!("Failed to add member: {other}"),
-        },
+        other => roster_db_error(other, "groups::add_member", "Failed to add member"),
     })?;
+    // The check above ran before the roster lock. A removal of the caller that
+    // was under way has committed by now, and none can start while the lock is
+    // held. Before the outcome, which a removed admin has no claim to.
+    crate::middleware::group_authz::require_group_admin_conn(&auth_ctx, group_id, &mut tx).await?;
     // Returning drops the transaction, which rolls it back.
     let membership_id = match outcome {
         epigraph_db::AddMemberOutcome::Added { membership_id } => membership_id,
@@ -481,9 +484,9 @@ pub async fn add_member(
             });
         }
     };
-    tx.commit().await.map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to commit membership: {e}"),
-    })?;
+    tx.commit()
+        .await
+        .map_err(|e| roster_db_error(e, "groups::add_member", "Failed to commit membership"))?;
 
     tracing::info!(
         group_id = %group_id,
@@ -525,7 +528,7 @@ pub async fn add_member(
 /// way in and there is no break-glass path.
 ///
 /// Every refusal the DATABASE makes on this route is a 403, never a 500 (ruling
-/// R-56): see [`removal_db_error`].
+/// R-56): see [`roster_db_error`].
 pub async fn remove_member(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
@@ -542,7 +545,7 @@ pub async fn remove_member(
     // Verify group exists
     GroupRepository::get_by_id_conn(&mut tx, group_id)
         .await
-        .map_err(|e| removal_db_error(e, "Failed to query group"))?
+        .map_err(|e| roster_db_error(e, "groups::remove_member", "Failed to query group"))?
         .ok_or_else(|| ApiError::NotFound {
             entity: "Group".to_string(),
             id: group_id.to_string(),
@@ -569,10 +572,14 @@ pub async fn remove_member(
         &mut tx, group_id, agent_id,
     )
     .await
-    .map_err(|e| removal_db_error(e, "Failed to remove member"))?;
-    tx.commit()
-        .await
-        .map_err(|e| removal_db_error(e, "Failed to commit member removal"))?;
+    .map_err(|e| roster_db_error(e, "groups::remove_member", "Failed to remove member"))?;
+    tx.commit().await.map_err(|e| {
+        roster_db_error(
+            e,
+            "groups::remove_member",
+            "Failed to commit member removal",
+        )
+    })?;
 
     match outcome {
         epigraph_db::RevokeOutcome::Revoked => {}
@@ -600,28 +607,33 @@ pub async fn remove_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The answer `DELETE /api/v1/groups/:id/members/:agent_id` gives a database
-/// error (ruling R-56, backlog 323773fe).
+/// The answer the three routes that change a group's roster or its shares
+/// ([`add_member`], [`remove_member`], [`rotate_key`]) give a database error
+/// (ruling R-56, backlog 323773fe).
 ///
-/// SQLSTATE 42501 is the database refusing THIS caller this roster change: a
-/// policy's `WITH CHECK`, migration 181's re-key mark (`GRA01`), or migration
-/// 164's verb-made team group, whose roster only the maintenance verbs write.
-/// That is a denial, not a server fault, so it is a 403; the refusal aborts the
-/// transaction, so nothing was changed. The writer-authority refusals the
-/// other write surfaces answer 403 ([`epigraph_db::DbError::is_write_authority_refusal`])
-/// keep their own mapping. Anything else is still a 500.
+/// SQLSTATE 42501 is the database refusing THIS caller this change: a policy's
+/// `WITH CHECK` (also for an admin removed while the request waited), migration
+/// 181's re-key mark (`GRA01`), or migration 164's verb-made team group, whose
+/// roster only the maintenance verbs write. That is a denial, not a server
+/// fault, so it is a 403; the refusal aborts the transaction, so nothing was
+/// changed. The writer-authority refusals the other write surfaces answer 403
+/// ([`epigraph_db::DbError::is_write_authority_refusal`]) keep their own
+/// mapping.
 ///
-/// Logged at `warn`, with the database's message (server-side only): the same
-/// 42501 is also what a deploy fault looks like here (181's guarded `GRANT`
-/// no-opped, so EXECUTE on the mark is denied and every removal is a 403), and
-/// an operator alerting on warn must be able to tell that from a client denial.
-fn removal_db_error(e: epigraph_db::DbError, context: &str) -> ApiError {
+/// Anything else is still a 500.
+///
+/// A 403 is logged at `warn`, with the database's message (server-side only):
+/// the same 42501 is also what a deploy fault looks like here (181's guarded
+/// `GRANT` no-opped, so EXECUTE on the mark is denied and every removal is a
+/// 403), and an operator alerting on warn must be able to tell that from a
+/// client denial.
+fn roster_db_error(e: epigraph_db::DbError, handler: &'static str, context: &str) -> ApiError {
     if crate::errors::db_is_insufficient_privilege(&e) {
         tracing::warn!(
             target: "tenancy.scoped_write",
             error = %e,
-            handler = "groups::remove_member",
-            "member removal refused by the database"
+            handler,
+            "group change refused by the database"
         );
         return ApiError::Forbidden {
             reason: "the database refused this membership change for the caller; nothing was \
@@ -802,7 +814,8 @@ pub async fn get_group(
 /// Both, never either — the same rule as `add_member` and `remove_member`. The
 /// membership half is checked ON THE ROTATION'S OWN TRANSACTION, so the
 /// decision and the writes it authorises cannot be taken on different
-/// connections.
+/// connections, and again once the roster is locked, so an admin removed while
+/// the rotation waited gets 403.
 ///
 /// # Why the whole body runs on `ScopedPool::begin_as`
 ///
@@ -924,9 +937,9 @@ pub async fn rotate_key(
     let outcome =
         GroupKeyEpochRepository::rotate_conn(&mut tx, group_id, req.expected_epoch, &shares)
             .await
-            .map_err(|e| ApiError::DatabaseError {
-                message: format!("Failed to rotate group key: {e}"),
-            })?;
+            .map_err(|e| roster_db_error(e, "groups::rotate_key", "Failed to rotate group key"))?;
+    // Again now that the roster lock is held, as in `add_member`.
+    crate::middleware::group_authz::require_group_admin_conn(&auth_ctx, group_id, &mut tx).await?;
 
     // Every arm below except `Rotated` returns without committing, so the
     // transaction rolls back on drop and the refusal leaves no partial epoch.
@@ -987,9 +1000,9 @@ pub async fn rotate_key(
         }
     };
 
-    tx.commit().await.map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to commit rotation: {e}"),
-    })?;
+    tx.commit()
+        .await
+        .map_err(|e| roster_db_error(e, "groups::rotate_key", "Failed to commit rotation"))?;
 
     tracing::info!(
         group_id = %group_id,
