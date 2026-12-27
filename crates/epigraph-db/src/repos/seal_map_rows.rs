@@ -27,15 +27,15 @@
 //!   returns it numbered by position, as it does every unnamed neighbourhood.
 //! * `atlas_map_levels.payload` (210) labels each claim and evidence node with
 //!   its text, and repeats names a model wrote from claims' text. In every
-//!   stored run that drew a sealed claim, of any map, the seal gives the nodes
-//!   [`ATLAS_NO_TEXT`] and clears every name with its record
-//!   (`params.naming`). When the run its readers are served was changed, or a
-//!   newer one still being built, it moves the map's `left_n` counter (452), so
-//!   that map is refused until the next nightly run, which names it again. A
-//!   map of which only older runs were changed stays served.
-//!   The runs stay: the nightly builds on the previous one. A publish
-//!   takes the same lock, and clears its own run when a claim left the map
-//!   since it read it ([`SealMapRowsRepository::clear_atlas_run_since_conn`]).
+//!   stored run that drew a sealed claim, or a resolution about one (471), of
+//!   any map, the seal gives the nodes [`ATLAS_NO_TEXT`] and clears every name
+//!   with its record (`params.naming`). When the run its readers are served was
+//!   changed, or a newer one still being built, it moves the map's `left_n`
+//!   counter (452), so that map is refused until the next nightly run, which
+//!   names it again. A map of which only older runs were changed stays served.
+//!   The runs stay: the nightly builds on the previous one. A publish takes the
+//!   same lock, and clears its own run when a claim left the map since it read
+//!   it ([`SealMapRowsRepository::clear_atlas_run_since_conn`]).
 //!
 //! `claim_clusters` (the k-means membership) is READ here, to find the labels,
 //! as `PrivatizationRepository::sealed_only_cluster_centroids_conn` reads it to
@@ -131,10 +131,31 @@ const QUOTES_CLAIM: &str = "\
 const REFINED: &str = "l.label LIKE 'Refined: %'";
 
 /// The ids, as text, of the nodes to clear: the sealed claims of `$1` (NULL
-/// for all) and their sealed evidence.
+/// for all) and their sealed evidence, and the resolutions about those claims
+/// that the seal blanked with them (migration 471,
+/// `epigraph_resolution_scrub`), with the evidence of each. `about` is that
+/// function's own search; `blanked` keeps the claims that carry its
+/// placeholder and no ciphertext of their own. The seal's `claim_encryption`
+/// INSERT fires it, so its writes are there when this is read.
 const SEALED_IDS: &str = "\
-    (SELECT ce.claim_id::text FROM public.claim_encryption ce \
+    (WITH RECURSIVE about(id) AS ( \
+         SELECT ce.claim_id FROM public.claim_encryption ce \
+          WHERE $1::uuid[] IS NULL OR ce.claim_id = ANY($1::uuid[]) \
+         UNION \
+         SELECT r.resolution_claim_id \
+           FROM about a JOIN public.claim_resolutions r \
+             ON a.id = r.settled_claim_id \
+             OR (NOT r.own_home AND a.id IN (r.claim_lo, r.claim_hi, r.winner_id))), \
+     blanked(id) AS ( \
+         SELECT c.id FROM about a JOIN public.claims c ON c.id = a.id \
+          WHERE c.content = '[sealed:x' || replace(c.id::text, '-', '') || ']' \
+            AND NOT EXISTS (SELECT 1 FROM public.claim_encryption e WHERE e.claim_id = c.id)) \
+     SELECT ce.claim_id::text FROM public.claim_encryption ce \
       WHERE $1::uuid[] IS NULL OR ce.claim_id = ANY($1::uuid[]) \
+     UNION ALL \
+     SELECT b.id::text FROM blanked b \
+     UNION ALL \
+     SELECT ev.id::text FROM blanked b JOIN public.evidence ev ON ev.claim_id = b.id \
      UNION ALL \
      SELECT ee.evidence_id::text FROM public.evidence_encryption ee \
        JOIN public.evidence ev ON ev.id = ee.evidence_id \
@@ -289,9 +310,10 @@ impl SealMapRowsRepository {
         Ok((neighborhoods, memberships))
     }
 
-    /// Take the text of sealed claims and of their sealed evidence, and every
-    /// name, out of the stored Atlas runs that drew them, of any map (a claim
-    /// that was public is on every team's): `sealed` are the claims a seal of
+    /// Take the text of sealed claims, of their sealed evidence and of the
+    /// resolutions blanked with them ([`SEALED_IDS`]), and every name, out of
+    /// the stored Atlas runs that drew them, of any map (a claim that was
+    /// public is on every team's): `sealed` are the claims a seal of
     /// a group just sealed, `None` is every sealed claim. Returns the number of
     /// documents changed.
     ///

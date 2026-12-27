@@ -4126,6 +4126,120 @@ async fn a_seal_reaches_a_build_of_its_groups_map_that_stored_nothing_yet(pool: 
     assert_eq!(served_atlas_run(&pool, map, at.1).await, (run, false));
 }
 
+/// Record `resolution` as the answer to a challenge on `settled`, or, with
+/// `other`, as the answer of `settled`'s own side to its conflict with `other`.
+async fn record_resolution(
+    pool: &PgPool,
+    world: &World,
+    resolution: Uuid,
+    settled: Uuid,
+    other: Option<Uuid>,
+    level: i32,
+) {
+    sqlx::query(
+        "INSERT INTO claim_resolutions (resolution_claim_id, subject_kind, subject_key, claim_lo, \
+                claim_hi, settled_claim_id, verdict, decided_challenge_id, seq, opens, level, \
+                own_home, owner_group_id, visibility) \
+         VALUES ($1, CASE WHEN $3::uuid IS NULL THEN 'challenge' ELSE 'conflict' END, \
+                 'fixture:' || $1::text, LEAST($2, $3), \
+                 CASE WHEN $3 IS NOT NULL THEN GREATEST($2, $3) END, $2, 'rejected', \
+                 gen_random_uuid(), 1, true, $4, $3 IS NOT NULL, $5, 'group')",
+    )
+    .bind(resolution)
+    .bind(settled)
+    .bind(other)
+    .bind(level)
+    .bind(world.group)
+    .execute(pool)
+    .await
+    .expect("record the resolution");
+}
+
+/// A seal blanks the resolutions about its claim, at every level, and their
+/// evidence (migration 471), and their nodes in the stored Atlas runs lose
+/// their text with it. A resolution the seal leaves as it was keeps its text:
+/// one about another claim, and one kept to the other side of a conflict. A
+/// run that drew only resolutions blanked by an earlier seal is not touched.
+///
+/// Verified to fail: without the resolutions the three nodes keep their text;
+/// without the search's recursion the second level does; without their evidence
+/// the evidence node does; with every blanked resolution counted, whichever
+/// seal blanked it, the last run loses its name.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_takes_the_text_of_resolutions_about_its_claims_out_of_the_atlas(pool: PgPool) {
+    let world = seed_world(&pool).await;
+    let seed = |text: &'static str| seed_sealable_claim(&pool, &world, text);
+    let (sealed, earlier, open) = (
+        seed("the sealed claim").await,
+        seed("sealed before it").await,
+        seed("never sealed").await,
+    );
+    let (answer, answer_to_it) = (seed("the answer").await, seed("the answer to it").await);
+    let (old, elsewhere, own_side) = (
+        seed("the earlier answer").await,
+        seed("an answer elsewhere").await,
+        seed("the other side's answer").await,
+    );
+    record_resolution(&pool, &world, answer, sealed, None, 1).await;
+    record_resolution(&pool, &world, answer_to_it, answer, None, 2).await;
+    record_resolution(&pool, &world, old, earlier, None, 1).await;
+    record_resolution(&pool, &world, elsewhere, open, None, 1).await;
+    record_resolution(&pool, &world, own_side, open, Some(sealed), 1).await;
+    let evidence: Uuid = sqlx::query_scalar("SELECT id FROM evidence WHERE claim_id = $1")
+        .bind(answer)
+        .fetch_one(&pool)
+        .await
+        .expect("the answer's evidence");
+    let items = [seal_payload(&pool, earlier).await];
+    assert_eq!(commit_seal(&pool, &world, &items).await, vec![earlier]);
+
+    let at = (seed_theme(&pool, "atlas theme").await, Uuid::new_v4());
+    let map = AtlasMap::Team(world.group);
+    let nodes = [
+        ("claim", answer, "the answer"),
+        ("claim", answer_to_it, "the answer to it"),
+        ("evidence", evidence, "the answer"),
+        ("claim", elsewhere, "an answer elsewhere"),
+        ("claim", own_side, "the other side's answer"),
+    ];
+    let run = store_atlas_run(&pool, map, at, &nodes, true).await;
+    let blank = [("claim", old, "[sealed:x]")];
+    let after_earlier = store_atlas_run(&pool, map, at, &blank, true).await;
+
+    let items = [seal_payload(&pool, sealed).await];
+    assert_eq!(commit_seal(&pool, &world, &items).await, vec![sealed]);
+
+    let blanked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM claims WHERE id = ANY($1) AND content LIKE '[sealed:x%' ORDER BY id",
+    )
+    .bind(&[answer, answer_to_it, elsewhere, own_side][..])
+    .fetch_all(&pool)
+    .await
+    .expect("the blanked resolutions");
+    let mut want = vec![answer, answer_to_it];
+    want.sort_unstable();
+    assert_eq!(blanked, want, "CALIBRATION: what the seal itself blanked");
+    assert_eq!(
+        stored_leaf(&pool, run).await,
+        (
+            [
+                "(no text)",
+                "(no text)",
+                "(no text)",
+                "an answer elsewhere",
+                "the other side's answer",
+            ]
+            .map(String::from)
+            .to_vec(),
+            None
+        )
+    );
+    assert_eq!(
+        stored_leaf(&pool, after_earlier).await,
+        (vec!["[sealed:x]".into()], Some(ATLAS_NAME.into()))
+    );
+}
+
 /// A seal waits for a run of any map that is being published, and then clears
 /// it: here another team's, whose write began first and commits while the seal
 /// waits for that map's publish lock.
