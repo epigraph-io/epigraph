@@ -337,15 +337,17 @@ async fn an_unknown_cause_is_refused(pool: PgPool) {
     .await;
 }
 
-/// The body's `cause` is recorded on the retired claim, a body without one
-/// records a correction, and `GET /claims/:id` answers both with the record's
-/// provenance.
+/// The body's `cause` is recorded on the retired claim and `GET /claims/:id`
+/// answers it with the record's provenance. A body without one stores none and
+/// is answered as `cause_not_given`, never as a correction; a record that
+/// cannot say so is answered with neither.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_cause_is_recorded_and_read_back(pool: PgPool) {
     use epigraph_api::routes::claims::{get_claim, GetClaimQuery};
-    for (label, given, recorded) in [
-        ("v-cause-default", None, "correction"),
-        ("v-cause-given", Some("restatement"), "restatement"),
+    for (label, given) in [
+        ("v-cause-correction", Some("correction")),
+        ("v-cause-restatement", Some("restatement")),
+        ("v-cause-absent", None),
     ] {
         let (state, h, old) = setup(&pool, label).await;
         let mut body = serde_json::json!({
@@ -358,22 +360,61 @@ async fn the_cause_is_recorded_and_read_back(pool: PgPool) {
         let new = supersede(&pool, &state, h, old, req)
             .await
             .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-        let Json(got) = get_claim(
-            ViewerExtractor(Viewer::resolve(&pool, h).await.expect("resolve")),
-            State(state.clone()),
-            Path(old),
-            axum::extract::Query(GetClaimQuery::default()),
-            None,
-        )
-        .await
-        .expect("GET the claim");
-        let got = serde_json::to_value(&got).expect("serialize");
+        let read = || async {
+            let Json(got) = get_claim(
+                ViewerExtractor(Viewer::resolve(&pool, h).await.expect("resolve")),
+                State(state.clone()),
+                Path(old),
+                axum::extract::Query(GetClaimQuery::default()),
+                None,
+            )
+            .await
+            .expect("GET the claim");
+            serde_json::to_value(&got).expect("serialize")
+        };
+        let got = read().await;
         let r = &got["retirement"];
         assert_eq!(r["kind"], "revision", "{got}");
         assert_eq!(r["retired_into"], new.to_string(), "{got}");
-        assert_eq!(r["cause"], recorded, "{label}: {got}");
+        assert_eq!(
+            r.get("cause").and_then(|c| c.as_str()),
+            given,
+            "{label}: {got}"
+        );
+        assert_eq!(
+            r.get("cause_not_given"),
+            given.is_none().then_some(&serde_json::Value::Bool(true)),
+            "{label}: {got}"
+        );
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT retired_cause FROM claims WHERE id = $1")
+                .bind(old)
+                .fetch_one(&pool)
+                .await
+                .expect("the stored cause");
+        assert_eq!(stored.as_deref(), given, "{label}");
         assert_eq!(r["provenance"], "live", "{got}");
         assert!(r.get("retired_on_behalf_of").is_none(), "{got}");
+        if given.is_some() {
+            continue;
+        }
+        // The same revision as a row retired before causes were recorded, or typed
+        // afterwards: nothing is said about its cause.
+        for provenance in [None, Some("backfilled")] {
+            sqlx::query("UPDATE claims SET retired_provenance = $2 WHERE id = $1")
+                .bind(old)
+                .bind(provenance)
+                .execute(&pool)
+                .await
+                .expect("restate the provenance");
+            let got = read().await;
+            let r = got["retirement"].as_object().expect("a record");
+            assert_eq!(r.get("provenance").and_then(|p| p.as_str()), provenance);
+            assert!(
+                !r.contains_key("cause") && !r.contains_key("cause_not_given"),
+                "{provenance:?}: {got}"
+            );
+        }
     }
 }
 

@@ -3224,9 +3224,9 @@ pub struct SupersedeClaimParams {
     #[schemars(description = "Why the previous claim is being superseded")]
     pub reason: String,
     #[schemars(
-        description = "correction (default: the old claim was wrong), update (it was right, and \
-                       what it describes changed) or restatement (the same, reworded). Recorded \
-                       only."
+        description = "correction (the old claim was wrong), update (it was right, and what it \
+                       describes changed) or restatement (the same, reworded). Recorded only; \
+                       omitted, it is recorded as not given."
     )]
     #[serde(default)]
     pub cause: Option<String>,
