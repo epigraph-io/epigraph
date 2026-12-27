@@ -2338,7 +2338,38 @@ fn agents_to_lock_whole(
     (whole, left)
 }
 
-/// How a writer waits for an agent's dedup lock while a large ingest holds it.
+/// The bulk slots a run draws on ("Bulk slots" on
+/// [`ClaimRepository::lock_content_hash_agent`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BulkSlots {
+    /// The lowest slot it may take, from 1. Above 1 it leaves the slots below
+    /// to runs that fit in them.
+    first: i64,
+    /// The highest, which is how many the server has.
+    last: i64,
+    /// How many it takes.
+    needed: i64,
+}
+
+/// The slots of a run that takes `locks` locks, on a server with
+/// `max_locks_per_transaction` `per_transaction` and room for `sessions`
+/// sessions and prepared transactions.
+fn bulk_slots(per_transaction: i64, sessions: i64, locks: usize) -> BulkSlots {
+    let per_slot = i64::from(ClaimRepository::LOCKS_PER_BULK_SLOT);
+    let last =
+        (per_transaction.saturating_mul(sessions) / 2 / per_slot).clamp(1, i64::from(i32::MAX));
+    let fills = locks.div_ceil(ClaimRepository::LOCKS_PER_BULK_SLOT as usize);
+    let fills = i64::try_from(fills).unwrap_or(i64::MAX);
+    let reserved = last / 8;
+    let first = if fills > reserved { reserved + 1 } else { 1 };
+    BulkSlots {
+        first,
+        last,
+        needed: fills.min(last - first + 1),
+    }
+}
+
+/// How a writer waits for the dedup locks that a large ingest holds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AgentWait {
     /// At most [`ClaimRepository::AGENT_LOCK_WAIT`], then a refusal the caller
@@ -7631,16 +7662,24 @@ impl ClaimRepository {
     /// # Bulk slots
     ///
     /// The pair and text locks of all bulk writers together stay within half of
-    /// the lock table; the relations they lock come on top. That half is
-    /// divided into slots of [`Self::LOCKS_PER_BULK_SLOT`] locks
+    /// the lock table, unless one paper is larger than its slots (below); the
+    /// relations they lock come on top. That half is divided into slots of
+    /// [`Self::LOCKS_PER_BULK_SLOT`] locks
     /// (`'epigraph.claim_dedup_bulk'`), their number computed from the server's
     /// settings. A writer left with more locks than a small share (a quarter of
     /// `max_locks_per_transaction`) takes as many slots as its locks fill,
-    /// before any agent's, pair's or text's lock. One that needs more than there
-    /// are takes all of them, and so runs with no other bulk writer beside it.
-    /// Single writers never ask for a slot. A slot is an advisory lock, so the
-    /// API and the MCP servers draw on one supply. Slots are per database, the
-    /// lock table is per server.
+    /// before any agent's, pair's or text's lock. Single writers never ask for a
+    /// slot. A slot is an advisory lock, so the API and the MCP servers draw on
+    /// one supply. Slots are per database, the lock table is per server.
+    ///
+    /// The first eighth of the slots (none on a server with fewer than eight) is
+    /// for writers that fit in it. One that needs more takes the others, and at
+    /// most all of them. A paper larger than that still runs, with no other
+    /// large one beside it, and small ingests still get in. The bulk writers'
+    /// locks together can then pass the half: they are that paper's own and, at
+    /// most, the reserve's, an eighth of the half. Runs that fit in the reserve
+    /// use it first and the other slots after it, so many of them can still make
+    /// a very large one wait.
     ///
     /// A writer takes the slots it needs at once if they are free. If not, it
     /// waits for them in ascending order, at most [`Self::BULK_SLOT_WAIT`], and
@@ -8061,42 +8100,39 @@ impl ClaimRepository {
         if locks <= share {
             return Ok(whole);
         }
-        let per_slot = i64::from(Self::LOCKS_PER_BULK_SLOT);
-        let slots = (per_transaction * sessions / 2 / per_slot).clamp(1, i64::from(i32::MAX));
-        let needed = locks.div_ceil(Self::LOCKS_PER_BULK_SLOT as usize);
-        let needed = i64::try_from(needed).unwrap_or(i64::MAX).min(slots);
-        if Self::try_bulk_slots(&mut *conn, slots, needed).await? {
+        let slots = bulk_slots(per_transaction, sessions, locks);
+        if Self::try_bulk_slots(&mut *conn, slots).await? {
             return Ok(whole);
         }
         if holds {
             // Another run could be waiting for what this one holds.
             return Err(crate::errors::bulk_claims_refusal());
         }
-        Self::wait_for_bulk_slots(&mut *conn, slots, needed).await?;
+        Self::wait_for_bulk_slots(&mut *conn, slots).await?;
         Ok(whole)
     }
 
-    /// Take `needed` of the `slots` bulk slots if that many are free, else none,
+    /// Take the bulk slots `slots` asks for if that many are free, else none,
     /// without waiting. A slot this transaction already holds counts as free.
     async fn try_bulk_slots(
         conn: &mut sqlx::PgConnection,
-        slots: i64,
-        needed: i64,
+        slots: BulkSlots,
     ) -> Result<bool, DbError> {
         // A rollback to the savepoint gives back an incomplete set.
         let mut savepoint = sqlx::Connection::begin(&mut *conn).await?;
         // `LIMIT` stops at the last slot needed, so no more are taken.
         let taken: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM \
-               (SELECT i FROM generate_series(1, $1::int8) AS i \
+               (SELECT i FROM generate_series($3::int8, $1::int8) AS i \
                  WHERE pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup_bulk'), i::int4) \
                  LIMIT $2) t",
         )
-        .bind(slots)
-        .bind(needed)
+        .bind(slots.last)
+        .bind(slots.needed)
+        .bind(slots.first)
         .fetch_one(&mut *savepoint)
         .await?;
-        if taken == needed {
+        if taken == slots.needed {
             savepoint.commit().await?;
             return Ok(true);
         }
@@ -8104,9 +8140,9 @@ impl ClaimRepository {
         Ok(false)
     }
 
-    /// Wait at most [`Self::BULK_SLOT_WAIT`] in all for `needed` of the `slots`
-    /// bulk slots: free ones, then those of the transactions that hold the
-    /// fewest, which end first as a rule.
+    /// Wait at most [`Self::BULK_SLOT_WAIT`] in all for the bulk slots `slots`
+    /// asks for: free ones, then those of the transactions that hold the fewest,
+    /// which end first as a rule.
     ///
     /// Every waiter takes its slots in ascending order and holds no other dedup
     /// lock, so no two wait for each other.
@@ -8117,8 +8153,7 @@ impl ClaimRepository {
     /// transaction is aborted, so nothing of it is kept.
     async fn wait_for_bulk_slots(
         conn: &mut sqlx::PgConnection,
-        slots: i64,
-        needed: i64,
+        slots: BulkSlots,
     ) -> Result<(), DbError> {
         // `lock_timeout` would apply to each slot, `statement_timeout` applies
         // to all of them together. An error's rollback puts the setting back.
@@ -8133,13 +8168,14 @@ impl ClaimRepository {
                    AND l.database = (SELECT oid FROM pg_catalog.pg_database \
                                       WHERE datname = current_database())) \
              SELECT pg_advisory_xact_lock(hashtext('epigraph.claim_dedup_bulk'), s.i::int4)::text \
-               FROM (SELECT g.i FROM generate_series(1, $1::int8) AS g(i) \
+               FROM (SELECT g.i FROM generate_series($3::int8, $1::int8) AS g(i) \
                        LEFT JOIN held USING (i) \
                       ORDER BY COALESCE(held.of_holder, 0), random() LIMIT $2) s \
               ORDER BY s.i",
         )
-        .bind(slots)
-        .bind(needed)
+        .bind(slots.last)
+        .bind(slots.needed)
+        .bind(slots.first)
         .execute(&mut *conn)
         .await
         .map_err(|e| {

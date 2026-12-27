@@ -889,46 +889,73 @@ async fn a_bulk_writer_that_gets_no_slots_is_refused_in_time(pool: PgPool) {
     holder.rollback().await.expect("roll back");
 }
 
-/// A run with more locks than all slots stand for takes every slot, and so runs
-/// with no other bulk writer beside it.
+/// A run with more locks than all slots stand for takes every slot but the
+/// reserved ones: no other large run goes beside it, and small ones go through
+/// the reserve. It runs so even in a transaction that already holds a dedup
+/// lock, which never waits for slots.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_run_larger_than_all_slots_runs_alone(pool: PgPool) {
+async fn a_run_larger_than_all_slots_runs_with_only_small_ones(pool: PgPool) {
     use epigraph_core::TenancyDecl;
     let (share, slots) = bulk_bounds(&pool).await;
+    let reserved = slots / 8;
+    assert!(reserved >= 1, "fixture: this server reserves slots");
     let (agent, group) = fixture::seed_agent_with_group(&pool, "huge").await;
+    let public = TenancyDecl::public(group);
     let huge = new_claims(&pairs_of(&contents("huge", slots * SLOT + 1), agent));
-    let mut tx = pool.begin().await.expect("begin");
-    let pid = backend_pid(&mut tx).await;
-    let locked = ClaimRepository::lock_new_claims(&mut tx, &huge, TenancyDecl::public(group))
+    let small = new_claims(&pairs_of(&contents("small", share + 1), agent));
+    // Public, so that its texts count: an agent's pairs past the limit do not.
+    let large = new_claims(&pairs_of(&contents("large", reserved * SLOT + 1), agent));
+    for holds_a_lock in [false, true] {
+        let mut tx = pool.begin().await.expect("begin");
+        let pid = backend_pid(&mut tx).await;
+        if holds_a_lock {
+            let text = pair("held", epigraph_db::TEXT_LOCK_HOLDER);
+            ClaimRepository::lock_content_hash_agent(&mut tx, &text.0, text.1)
+                .await
+                .expect("a text's lock");
+        }
+        let locked = ClaimRepository::lock_new_claims(&mut tx, &huge, public)
+            .await
+            .expect("it runs");
+        assert!(locked > (slots - 1) * SLOT, "fixture: {locked}");
+        assert_eq!(slots_of(&pool, pid).await, slots - reserved);
+
+        let mut beside = pool.begin().await.expect("begin");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ClaimRepository::lock_new_claims(&mut beside, &small, INHERITED),
+        )
         .await
-        .expect("it runs");
-    assert!(locked > (slots - 1) * SLOT, "fixture: {locked}");
-    assert_eq!(slots_of(&pool, pid).await, slots, "every slot");
-    let mut other = pool.begin().await.expect("begin");
-    sqlx::query("SET LOCAL statement_timeout = '500ms'")
-        .execute(&mut *other)
-        .await
-        .expect("a short wait");
-    let next = new_claims(&pairs_of(&contents("next", share + 1), agent));
-    assert!(gave_up(
-        ClaimRepository::lock_new_claims(&mut other, &next, INHERITED).await
-    ));
-    other.rollback().await.expect("roll back");
-    tx.rollback().await.expect("roll back");
-    let mut other = pool.begin().await.expect("begin");
-    ClaimRepository::lock_new_claims(&mut other, &next, INHERITED)
+        .expect("a small run does not wait for the huge one")
+        .expect("pre-lock");
+        beside.rollback().await.expect("roll back");
+
+        let mut beside = pool.begin().await.expect("begin");
+        sqlx::query("SET LOCAL statement_timeout = '500ms'")
+            .execute(&mut *beside)
+            .await
+            .expect("a short wait");
+        assert!(gave_up(
+            ClaimRepository::lock_new_claims(&mut beside, &large, public).await
+        ));
+        beside.rollback().await.expect("roll back");
+        tx.rollback().await.expect("roll back");
+    }
+    let mut after = pool.begin().await.expect("begin");
+    ClaimRepository::lock_new_claims(&mut after, &large, public)
         .await
         .expect("the slots are free again");
 }
 
-/// Runs that need one to eight of eight free slots, many at a time: each gets
-/// them in the end and none ends in a deadlock.
+/// Runs that need one to all of a few free slots (as many as are reserved for
+/// small runs), many at a time: each gets them in the end and none ends in a
+/// deadlock.
 #[sqlx::test(migrations = "../../migrations")]
 async fn runs_that_share_few_slots_all_finish(pool: PgPool) {
     use epigraph_core::TenancyDecl;
-    const FREE: usize = 8;
+    let free = (bulk_bounds(&pool).await.1 / 8).clamp(1, 8);
     let (agent, group) = fixture::seed_agent_with_group(&pool, "few slots").await;
-    let holder = hold_all_slots_but(&pool, FREE).await;
+    let holder = hold_all_slots_but(&pool, free).await;
     let writers = PgPoolOptions::new()
         .max_connections(8)
         .connect_with((*pool.connect_options()).clone())
@@ -939,7 +966,7 @@ async fn runs_that_share_few_slots_all_finish(pool: PgPool) {
         let writers = writers.clone();
         tasks.push(tokio::spawn(async move {
             for round in 0..12 {
-                let needs = 1 + (w * 5 + round * 3) % FREE;
+                let needs = 1 + (w * 5 + round * 3) % free;
                 let texts = contents("few slots", needs * SLOT);
                 let claims = new_claims(&pairs_of(&texts, agent));
                 let mut tx = writers.begin().await?;

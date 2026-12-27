@@ -706,3 +706,38 @@ async fn create_with_id_if_absent_is_idempotent(pool: sqlx::PgPool) {
     assert!(was_new1);
     assert!(!was_new2);
 }
+
+/// Which bulk slots a run takes: one per 128 locks, the first eighth of them
+/// left to runs that fit in it, a run larger than the rest capped at the rest,
+/// and at least one slot on the smallest server.
+#[test]
+fn a_run_takes_its_slots_past_the_reserve_and_at_most_all_of_those() {
+    // (max_locks_per_transaction, sessions, locks) -> (first, last, needed)
+    for ((per_transaction, sessions, locks), expected) in [
+        // 25 slots, 3 of them reserved.
+        ((64, 100, 17), (1, 25, 1)),
+        ((64, 100, 128), (1, 25, 1)),
+        ((64, 100, 129), (1, 25, 2)),
+        ((64, 100, 3 * 128), (1, 25, 3)),
+        ((64, 100, 3 * 128 + 1), (4, 25, 4)),
+        ((64, 100, 22 * 128), (4, 25, 22)),
+        ((64, 100, 22 * 128 + 1), (4, 25, 22)),
+        ((64, 100, 1_000_000), (4, 25, 22)),
+        // Eight slots reserve one, seven none.
+        ((64, 32, 128), (1, 8, 1)),
+        ((64, 32, 129), (2, 8, 2)),
+        ((64, 32, 9 * 128), (2, 8, 7)),
+        ((64, 28, 129), (1, 7, 2)),
+        ((64, 28, 9 * 128), (1, 7, 7)),
+        // Room for less than one slot: one run at a time.
+        ((10, 20, 5), (1, 1, 1)),
+        ((10, 20, 5_000), (1, 1, 1)),
+    ] {
+        let slots = bulk_slots(per_transaction, sessions, locks);
+        assert_eq!(
+            (slots.first, slots.last, slots.needed),
+            expected,
+            "{per_transaction} x {sessions}, {locks} locks"
+        );
+    }
+}
