@@ -27,7 +27,7 @@ pub use sealed::{
     claim_sealed_code, either_sealed_conn, not_sealed_sql, refuse_sealed_edit_conn, CLAIM_SEALED,
     REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
 };
-pub use search::{EmbeddingPage, HybridCandidates};
+pub use search::{ClaimBrief, CommitNamingClaim, EmbeddingPage, HybridCandidates};
 pub use supersede_cause::SupersedeCause;
 
 /// A claim's cached `(belief, plausibility, open_world_mass)`, each NULL when

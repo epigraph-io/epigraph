@@ -12,7 +12,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use epigraph_api::create_router;
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_crypto::ContentHasher;
-use epigraph_db::{ScopedPool, SessionGucMode};
+use epigraph_db::{ClaimRepository, ScopedPool, SessionGucMode, SupersedeActor, SupersedeTool};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -141,7 +141,7 @@ async fn an_armed_server_answers_as_the_submit_would(pool: PgPool) {
     ] {
         assert_eq!(
             verdict(&state, human, &format!("agent_id={author}")).await,
-            json!({"agent_id": author, "verdict": expected, "caller_bound": true, "stored": false})
+            json!({"agent_id": author, "verdict": expected, "caller_bound": true, "stored": false, "commit_claims": {}})
         );
     }
 
@@ -153,7 +153,7 @@ async fn an_armed_server_answers_as_the_submit_would(pool: PgPool) {
         .unwrap();
     assert_eq!(
         verdict(&state, human, &format!("public_key={}", hex::encode(key))).await,
-        json!({"agent_id": ours, "verdict": "admitted", "caller_bound": true, "stored": false})
+        json!({"agent_id": ours, "verdict": "admitted", "caller_bound": true, "stored": false, "commit_claims": {}})
     );
     let agents = || async {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agents")
@@ -164,7 +164,7 @@ async fn an_armed_server_answers_as_the_submit_would(pool: PgPool) {
     let before = agents().await;
     assert_eq!(
         verdict(&state, human, &format!("public_key={}", "c7".repeat(32))).await,
-        json!({"agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false})
+        json!({"agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false, "commit_claims": {}})
     );
     assert_eq!(agents().await, before, "the check registers nobody");
 
@@ -172,7 +172,7 @@ async fn an_armed_server_answers_as_the_submit_would(pool: PgPool) {
     for author in [ours, loose] {
         assert_eq!(
             verdict(&state, loose, &format!("agent_id={author}")).await,
-            json!({"agent_id": author, "verdict": "unbound", "caller_bound": false, "stored": false})
+            json!({"agent_id": author, "verdict": "unbound", "caller_bound": false, "stored": false, "commit_claims": {}})
         );
     }
 }
@@ -304,7 +304,7 @@ async fn an_unarmed_server_does_not_admit_an_unregistered_author(pool: PgPool) {
     let state = app_role_state(&pool).await;
     assert_eq!(
         verdict(&state, caller, &format!("public_key={}", "c7".repeat(32))).await,
-        json!({"agent_id": null, "verdict": "not_writable", "caller_bound": false, "stored": false})
+        json!({"agent_id": null, "verdict": "not_writable", "caller_bound": false, "stored": false, "commit_claims": {}})
     );
 }
 
@@ -346,6 +346,210 @@ async fn the_check_says_whether_the_caller_stored_the_packet(pool: PgPool) {
             "{who} {key}"
         );
     }
+}
+
+/// `commit_claims` lists every claim that names a commit, with what tells
+/// whether it is the packet's: author, content, currency. Only claims in a
+/// group the caller writes are seen, and no other kind of claim. Being listed
+/// proves nothing: a teammate sets both properties on another author's claim
+/// by `PATCH` and by `PUT`, which change neither its author nor its content.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_check_lists_the_claims_that_name_a_commit(pool: PgPool) {
+    let (human, _) = viewer_fixture::seed_human_operator(&pool, "human").await;
+    let team = viewer_fixture::verb_team_group(&pool, "history", human).await;
+    let (teammate, _) = viewer_fixture::seed_human_operator(&pool, "teammate").await;
+    viewer_fixture::verb_team_group_add(&pool, team, teammate, "writer").await;
+    let (reader, _) = viewer_fixture::seed_human_operator(&pool, "reader").await;
+    viewer_fixture::verb_team_group_add(&pool, team, reader, "reader").await;
+    let state = app_role_state(&pool).await;
+
+    let hash = |digit: &str| digit.repeat(40);
+    let edit = |who: Uuid, how: Method, claim: Uuid, source: &'static str, digit: &'static str| {
+        let state = state.clone();
+        async move {
+            // `PATCH` records the token's client, so it is a stored one here.
+            let secret = std::env::var("EPIGRAPH_JWT_SECRET")
+                .unwrap_or_else(|_| "epigraph-dev-secret-change-in-production!!".to_string());
+            let (token, _) = epigraph_api::oauth::JwtConfig::from_secret(secret.as_bytes())
+                .issue_access_token(
+                    who,
+                    WRITE.iter().map(|s| (*s).to_string()).collect(),
+                    "human",
+                    None,
+                    Some(who),
+                    chrono::Duration::minutes(5),
+                    epigraph_auth::AccessTokenBinding::NONE,
+                )
+                .expect("a token");
+            let body = json!({"properties": {"source": source, "commit_hash": digit.repeat(40)}});
+            let req = Request::builder()
+                .method(how)
+                .uri(format!("/api/v1/claims/{claim}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            let resp = create_router(state).oneshot(req).await.expect("response");
+            resp.status()
+        }
+    };
+    for client in [human, teammate, reader] {
+        common::seed_oauth_client(&pool, client).await;
+    }
+    let patched = viewer_fixture::seed_group_claim(&pool, human, team, "one").await;
+    let put = viewer_fixture::seed_group_claim(&pool, human, team, "two").await;
+    for (how, claim) in [(Method::PATCH, patched), (Method::PUT, put)] {
+        let refused = edit(reader, how.clone(), claim, "git-history", "a").await;
+        assert_eq!(refused, StatusCode::FORBIDDEN, "{how} by a reader");
+        let done = edit(teammate, how.clone(), claim, "git-history", "a").await;
+        assert_eq!(done, StatusCode::OK, "{how} by a teammate");
+    }
+    let other_kind = viewer_fixture::seed_group_claim(&pool, human, team, "three").await;
+    let done = edit(human, Method::PATCH, other_kind, "review", "b").await;
+    assert_eq!(done, StatusCode::OK);
+    let public = viewer_fixture::seed_public_claim(&pool, human, "four").await;
+    sqlx::query(
+        "UPDATE claims SET properties = jsonb_build_object('source', 'git-history', \
+                'commit_hash', repeat('c', 40)) WHERE id = $1",
+    )
+    .bind(public)
+    .execute(&pool)
+    .await
+    .expect("stamp the public claim");
+    sqlx::query("UPDATE claims SET is_current = false, created_at = now() WHERE id = $1")
+        .bind(put)
+        .execute(&pool)
+        .await
+        .expect("retire a claim");
+    sqlx::query("UPDATE claims SET created_at = now() - interval '1 day' WHERE id = $1")
+        .bind(patched)
+        .execute(&pool)
+        .await
+        .expect("age a claim");
+
+    let commits = |who: Uuid, list: String| {
+        let state = &state;
+        async move {
+            let query = format!("agent_id={who}&commit_hashes={list}");
+            verdict(state, who, &query).await["commit_claims"].clone()
+        }
+    };
+    let entry = |claim: Uuid, content: &str, current: bool| {
+        // The fixture's stand-in for a content hash: the text, padded.
+        let mut hash = [0_u8; 32];
+        hash[..content.len()].copy_from_slice(content.as_bytes());
+        json!({"claim_id": claim, "agent_id": human, "is_current": current,
+               "first_line": content, "replaced_by": null,
+               "content_hash": ContentHasher::to_hex(&hash)})
+    };
+    let all = ["a", "b", "c", "d"].map(hash).join(",");
+    let listed = json!({ hash("a"): [entry(patched, "one", true), entry(put, "two", false)] });
+    assert_eq!(commits(human, all.clone()).await, listed);
+    assert_eq!(commits(human, hash("A")).await, listed);
+    assert_eq!(commits(reader, all).await, json!({}), "a reader");
+
+    let many = vec![hash("a"); 101].join(",");
+    for list in ["", "abc", many.as_str()] {
+        let query = format!("agent_id={human}&commit_hashes={list}");
+        let (status, body) = ask(&state, Some((human, WRITE)), &query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{list}: {body}");
+    }
+}
+
+/// A claim that names a commit and was replaced is listed with the claim that
+/// stands in its place now, however many steps away, whether it was revised or
+/// folded into another. A retraction has none, nor has a chain that ends in a
+/// retracted claim or in a group the caller does not write.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_check_lists_what_replaced_a_claim_that_names_a_commit(pool: PgPool) {
+    let (human, _) = viewer_fixture::seed_human_operator(&pool, "human").await;
+    let team = viewer_fixture::verb_team_group(&pool, "history", human).await;
+    let state = app_role_state(&pool).await;
+    let sha = "a".repeat(40);
+    let old = viewer_fixture::seed_group_claim(&pool, human, team, "old").await;
+    sqlx::query(
+        "UPDATE claims SET properties = jsonb_build_object('source', 'git-history', \
+                'commit_hash', $2::text) WHERE id = $1",
+    )
+    .bind(old)
+    .bind(&sha)
+    .execute(&pool)
+    .await
+    .expect("name the commit");
+    let replaced_by = || async {
+        let query = format!("agent_id={human}&commit_hashes={sha}");
+        let answer = verdict(&state, human, &query).await;
+        let listed = &answer["commit_claims"][&sha];
+        assert_eq!(listed.as_array().map(Vec::len), Some(1), "{answer}");
+        assert_eq!(listed[0]["claim_id"], json!(old), "{answer}");
+        listed[0]["replaced_by"].clone()
+    };
+    assert_eq!(replaced_by().await, json!(null));
+
+    let mut last = viewer_fixture::seed_group_claim(&pool, human, team, "kept").await;
+    ClaimRepository::mark_duplicate(&pool, old.into(), last.into())
+        .await
+        .expect("fold it into another claim");
+    assert_eq!(replaced_by().await["claim_id"], json!(last));
+    for text in ["a middle text", "the new text\nand its second line"] {
+        last = ClaimRepository::supersede(
+            &pool,
+            last.into(),
+            text,
+            epigraph_core::TruthValue::new(0.6).unwrap(),
+            "a better text",
+            SupersedeActor::new(human, SupersedeTool::SupersedeClaim),
+        )
+        .await
+        .expect("replace the claim")
+        .0;
+    }
+    let brief = json!({
+        "claim_id": last, "agent_id": human, "first_line": "the new text",
+        "content_hash": ContentHasher::to_hex(&ContentHasher::hash(
+            b"the new text\nand its second line"
+        )),
+    });
+    assert_eq!(replaced_by().await, brief);
+
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(last)
+        .execute(&pool)
+        .await
+        .expect("retire the last claim");
+    assert_eq!(replaced_by().await, json!(null));
+
+    // Into a public claim of a group the caller does not write: the caller may
+    // read that claim, but could not have a commit of its own stand on it.
+    let (stranger, theirs) = viewer_fixture::seed_human_operator(&pool, "stranger").await;
+    let foreign = viewer_fixture::seed_owned_public_claim(&pool, stranger, theirs, "foreign").await;
+    sqlx::query("UPDATE claims SET retired_into = $2 WHERE id = $1")
+        .bind(old)
+        .bind(foreign)
+        .execute(&pool)
+        .await
+        .expect("point the record elsewhere");
+    assert_eq!(replaced_by().await, json!(null));
+    let ours = viewer_fixture::seed_owned_public_claim(&pool, stranger, team, "ours").await;
+    sqlx::query("UPDATE claims SET retired_kind = 'replaced', retired_into = $2 WHERE id = $1")
+        .bind(old)
+        .bind(ours)
+        .execute(&pool)
+        .await
+        .expect("point the record at a claim of the team");
+    assert_eq!(replaced_by().await["claim_id"], json!(ours));
+
+    // A retraction names the claim that refutes this one, not a replacement.
+    sqlx::query(
+        "UPDATE claims SET retired_kind = 'retraction', retired_at = now(), retired_by = $2 \
+          WHERE id = $1",
+    )
+    .bind(old)
+    .bind(human)
+    .execute(&pool)
+    .await
+    .expect("make it a retraction");
+    assert_eq!(replaced_by().await, json!(null));
 }
 
 #[sqlx::test(migrations = "../../migrations")]
