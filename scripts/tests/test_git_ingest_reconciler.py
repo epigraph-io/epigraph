@@ -471,9 +471,29 @@ class MainLoopTests(unittest.TestCase):
              mock.patch.object(gir.subprocess, "run", return_value=failed), \
              self.assertLogs(gir.LOG, level="ERROR") as logs:
             self.assertEqual(gir.ingest_pr(pr, "/m", "http://x", "o/r"), 1)
-        for author in authors:
-            self.assertIn(author, logs.output[0])
+        for i in range(20):
+            self.assertIn(f"  - git author A{i} <(email withheld)>: not registered", logs.output[0])
         self.assertLess(len(logs.output[0]), 9000)
+
+    def test_the_log_holds_no_address_of_a_contributor(self):
+        """Neither from the PR's title and body on the command line nor from
+        what the run printed; the rest of the command line is kept."""
+        pr = gir.PullRequest(9, "by ada@example.com", "Co-authored-by: Ada <ada@example.com>",
+                             "s9", "b", "u", "2026-06-03T11:59:00Z")
+        stderr = "notice: by ada@example.com\npr-ingest failed: of ada%40example.com, <ada@example.com>"
+        failed = subprocess.CompletedProcess([], 1, "", stderr)
+        with mock.patch.object(gir, "compute_rev_range", return_value="s9^1..s9^2"), \
+             mock.patch.object(gir.subprocess, "run", return_value=failed) as run, \
+             self.assertLogs(gir.LOG, level="INFO") as logs:
+            gir.ingest_pr(pr, "/m", "http://x", "o/r")
+        self.assertIn("Co-authored-by: Ada <ada@example.com>", run.call_args.args[0])
+        log = "\n".join(logs.output)
+        self.assertNotIn("ada", log.lower().replace("ada <", ""))
+        # The notice line, and it again with the two of the refusal.
+        self.assertEqual(log.count("(email withheld)"), 4)
+        for kept in ("--pr-title (not logged) --pr-body (not logged)", "--pr-number 9",
+                     "--rev-range s9^1..s9^2"):
+            self.assertIn(kept, log)
 
     def test_a_successful_ingest_logs_the_commits_it_credited_to_the_system_agent(self):
         """The credit is permanent, so an unattended run must leave a trace of it.

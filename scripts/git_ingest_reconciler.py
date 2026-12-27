@@ -38,7 +38,7 @@ with that key as an ordinary Ed25519 signer (key_kind 'ed25519'): an agent made
 at OAuth sign-in has a placeholder key with no seed, and the submit verifier
 ignores 'derived' and 'seed-derived' keys, so neither can be signed for.
 """
-import argparse, datetime, json, logging, os, subprocess, sys, tempfile
+import argparse, datetime, json, logging, os, re, subprocess, sys, tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -476,6 +476,23 @@ def stderr_for_log(stderr: str, limit: int = STDERR_LOG_CHARS) -> str:
 # too.
 INGEST_NOTICE_PREFIX = "notice:"
 
+# What a value in the log stands for: the title and body hold whatever their
+# author wrote, email addresses included.
+NOT_LOGGED = "(not logged)"
+UNLOGGED_OPTIONS = ("--pr-title", "--pr-body")
+# Loose on purpose, since a log needs no text with an `@` in it.
+_ADDRESS = re.compile(r"[^\s<>()\[\]\"',;]+(?:@|%40|&#64;|&commat;)[^\s<>()\[\]\"',;]+", re.IGNORECASE)
+
+def argv_for_log(argv: list[str]) -> str:
+    """The command line without the PR's title and body."""
+    return " ".join(NOT_LOGGED if before in UNLOGGED_OPTIONS else arg
+                    for before, arg in zip(["", *argv], argv))
+
+def without_addresses(text: str) -> str:
+    """`text` without the email addresses in it. `ingest_git` prints none; this
+    holds for an older one and for a message of the server or of git."""
+    return _ADDRESS.sub("(email withheld)", text)
+
 def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,
               ingest_git_bin="ingest_git", dry_run=False, author_key_file=None,
               orchestrator_key_file=None) -> int:
@@ -493,14 +510,15 @@ def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,
                              ingest_git_bin=ingest_git_bin, dry_run=dry_run,
                              author_key_file=author_key_file,
                              orchestrator_key_file=orchestrator_key_file)
-    LOG.info("ingest PR #%s (%s): %s", pr.number, slug, " ".join(argv))
+    LOG.info("ingest PR #%s (%s): %s", pr.number, slug, argv_for_log(argv))
     res = subprocess.run(argv, capture_output=True, text=True, env=env)
-    for line in res.stderr.splitlines():
+    stderr = without_addresses(res.stderr)
+    for line in stderr.splitlines():
         if line.startswith(INGEST_NOTICE_PREFIX):
             LOG.info("ingest PR #%s: %s", pr.number, line)
     if res.returncode != 0:
         LOG.error("ingest PR #%s failed (%s): %s", pr.number, res.returncode,
-                  stderr_for_log(res.stderr))
+                  stderr_for_log(stderr))
     return res.returncode
 
 def run_once(cfg: Config, *, dry_run: bool, now: datetime.datetime | None = None) -> tuple[int, int]:
