@@ -552,6 +552,77 @@ async fn the_check_lists_what_replaced_a_claim_that_names_a_commit(pool: PgPool)
     assert_eq!(replaced_by().await, json!(null));
 }
 
+/// A claim that names a commit is listed in every review state, and the state is
+/// told when it is not committed, so that the client refuses the commit instead
+/// of taking the claim for it. So is that of the claim that replaced it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_check_tells_the_review_state_of_a_claim_that_names_a_commit(pool: PgPool) {
+    let (human, _) = viewer_fixture::seed_human_operator(&pool, "human").await;
+    let team = viewer_fixture::verb_team_group(&pool, "history", human).await;
+    let state = app_role_state(&pool).await;
+    let sha = "a".repeat(40);
+    let named = viewer_fixture::seed_group_claim(&pool, human, team, "named").await;
+    let kept = viewer_fixture::seed_group_claim(&pool, human, team, "kept").await;
+    let run = |sql: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::raw_sql(&format!(
+                "SET session_replication_role = replica; {sql}; RESET session_replication_role;"
+            ))
+            .execute(&pool)
+            .await
+            .expect("change the claims");
+        }
+    };
+    let review = |id: Uuid, to: &str| {
+        run(format!(
+            "UPDATE claims SET candidate_state = '{to}', \
+                    candidate_decided_by = CASE WHEN '{to}' = 'rejected' THEN agent_id END, \
+                    candidate_decided_at = CASE WHEN '{to}' = 'rejected' THEN now() END, \
+                    candidate_reason = CASE WHEN '{to}' = 'rejected' THEN 'no' END \
+              WHERE id = '{id}'"
+        ))
+    };
+    let listed = || async {
+        let query = format!("agent_id={human}&commit_hashes={sha}");
+        verdict(&state, human, &query).await["commit_claims"][&sha][0].clone()
+    };
+    run(format!(
+        "UPDATE claims SET properties = jsonb_build_object('source', 'git-history', \
+                'commit_hash', '{sha}') WHERE id = '{named}'"
+    ))
+    .await;
+    let told = [
+        ("candidate", json!("candidate")),
+        ("rejected", json!("rejected")),
+        ("committed", Value::Null),
+    ];
+    for (to, want) in &told {
+        review(named, to).await;
+        let entry = listed().await;
+        assert_eq!(entry["claim_id"], json!(named), "{to}: {entry}");
+        assert_eq!(entry["candidate_state"], *want, "{to}: {entry}");
+    }
+    run(format!(
+        "UPDATE claims SET is_current = false, retired_kind = 'replaced', \
+                retired_into = '{kept}' WHERE id = '{named}'"
+    ))
+    .await;
+    for (to, want) in &told {
+        review(kept, to).await;
+        let entry = listed().await;
+        assert_eq!(
+            entry["replaced_by"]["claim_id"],
+            json!(kept),
+            "{to}: {entry}"
+        );
+        assert_eq!(
+            entry["replaced_by"]["candidate_state"], *want,
+            "{to}: {entry}"
+        );
+    }
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_check_needs_the_submit_scope_and_one_author(pool: PgPool) {
     let caller = agent(&pool, "caller").await;

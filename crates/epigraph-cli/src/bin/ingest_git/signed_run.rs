@@ -1015,8 +1015,25 @@ mod claim_rows {
             .await
             .expect("set is_current");
     }
+
+    /// Put `claim` in the review state `state` (migration 417), as a stage or a
+    /// decision leaves it.
+    pub(super) async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+        sqlx::raw_sql(&format!(
+            "SET session_replication_role = replica; \
+             UPDATE claims SET candidate_state = '{state}', \
+                    candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                    candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                    candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+              WHERE id = '{claim}'; \
+             RESET session_replication_role;"
+        ))
+        .execute(pool)
+        .await
+        .expect("set the review state");
+    }
 }
-use claim_rows::{seed_naming_claim, set_current};
+use claim_rows::{seed_naming_claim, set_current, set_review_state};
 
 /// Naming a commit does not make a claim the commit's. A claim that a teammate
 /// wrote and one by an agent once linked to the commit author's human, both with
@@ -1111,6 +1128,83 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
         .await
         .expect("the repeat completes");
     assert_eq!(credits(&pool).await, before);
+}
+
+/// A claim that waits for review, or was rejected, stands for no commit: the
+/// commit's own (its author and content) and a teammate's alike stop the run
+/// before its first write, the refusal says why, and neither can be confirmed.
+/// Once it is committed the commit's own claim is taken. A rejected one stops
+/// the run until its name is taken out of it, and the commit then gets a claim
+/// of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_is_not_committed_stops_the_run_of_the_commit_it_names(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (teammate, _) = fixture::seed_human_operator(&pool, "teammate").await;
+    fixture::verb_team_group_add(&pool, fx.team, teammate, "writer").await;
+    let (head, same) = (fx.sha("HEAD"), "[feat][cli] third change");
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = || fx.args(endpoint.clone(), token.clone());
+    let mut last = None;
+    for by in [teammate, fx.second_author] {
+        // Alone: a second claim that names the commit would stop the run too.
+        let id = seed_naming_claim(&pool, by, fx.team, same, &head).await;
+        set_current(&pool, id, true).await;
+        for (state, why) in [
+            ("candidate", "waits for review; commit or reject it first"),
+            ("rejected", "was rejected in review"),
+        ] {
+            set_review_state(&pool, id, state).await;
+            let line = format!("  - {head}: claim {id} by agent {by} {why}");
+            let confirmed = BTreeSet::from([(id, by, Some(head.clone()))]);
+            for args in [args(), confirming(args(), &confirmed)] {
+                let err = refused_unwritten(&pool, &args).await;
+                assert!(err.contains(&line), "{state}: {err}");
+                assert!(err.contains("1 claims name commits"), "{state}: {err}");
+            }
+        }
+        if by == teammate {
+            set_current(&pool, id, false).await;
+        }
+        last = Some(id);
+    }
+    let own = last.expect("the commit's own claim");
+
+    // The rejected claim loses the commit's name, by the run's own token.
+    let answer = build_http_client(Some(&token))
+        .patch(format!("{endpoint}/api/v1/claims/{own}"))
+        .json(&serde_json::json!({"properties": {"commit_hash": null}}))
+        .send()
+        .await
+        .expect("the edit is answered");
+    assert_eq!(answer.status(), 200, "{:?}", answer.text().await);
+    run_pr_ingest(&args()).await.expect("the commit is stored");
+    let stored = nodes(&pool, "commit").await;
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert!(stored.iter().all(|n| n.0 != own), "{stored:?}");
+}
+
+/// The commit's own claim is taken as soon as the reviewer commits it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_commits_own_claim_is_taken_once_it_is_committed(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (head, same) = (fx.sha("HEAD"), "[feat][cli] third change");
+    let own = seed_naming_claim(&pool, fx.second_author, fx.team, same, &head).await;
+    set_current(&pool, own, true).await;
+    set_review_state(&pool, own, "candidate").await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = fx.args(endpoint, token);
+    refused_unwritten(&pool, &args).await;
+    set_review_state(&pool, own, "committed").await;
+    run_pr_ingest(&args).await.expect("the run completes");
+    let (_, edges) = credits(&pool).await;
+    let linked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE relationship = 'decomposes_to' AND target_id = $1",
+    )
+    .bind(own)
+    .fetch_one(&pool)
+    .await
+    .expect("count the edges");
+    assert_eq!(linked, 1, "{edges:?}");
 }
 
 /// What the operator does about a claim that is not the commit's, as the

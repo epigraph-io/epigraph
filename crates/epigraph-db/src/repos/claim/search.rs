@@ -116,6 +116,10 @@ pub struct ClaimBrief {
     pub content_hash: String,
     /// The first line of its content, up to 200 characters.
     pub first_line: String,
+    /// `candidate` (it waits for review) or `rejected` (migration 417); absent
+    /// for a committed claim. Neither of the two stands for anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// A claim that names a git commit, see
@@ -156,6 +160,12 @@ impl ClaimRepository {
     /// through. An operator then confirms a current claim by its id, or takes
     /// the name away. Author, content hash and first line are listed for that.
     ///
+    /// A claim that waits for review, or was rejected, is no commit's claim and
+    /// cannot be confirmed as one. It is listed with its state, because the
+    /// ingester refuses the commit when such a claim names it: the submit would
+    /// refuse a text that waits, and a text that a reviewer rejected is not
+    /// stored again by a run.
+    ///
     /// One statement for all the hashes on purpose: `properties ->>` is no index
     /// condition under row security, so each call reads the claims of the
     /// viewer's groups.
@@ -175,8 +185,10 @@ impl ClaimRepository {
             "SELECT c.properties->>'commit_hash', COALESCE(c.is_current, true), \
                     c.id, c.agent_id, encode(c.content_hash, 'hex'), \
                     left(split_part(c.content, E'\\n', 1), 200), \
+                    NULLIF(c.candidate_state::text, 'committed'), \
                     r.id, r.agent_id, encode(r.content_hash, 'hex'), \
-                    left(split_part(r.content, E'\\n', 1), 200) \
+                    left(split_part(r.content, E'\\n', 1), 200), \
+                    NULLIF(r.candidate_state::text, 'committed') \
                FROM claims c \
                LEFT JOIN LATERAL ( \
                     WITH RECURSIVE line(id) AS ( \
@@ -186,7 +198,7 @@ impl ClaimRepository {
                          SELECT k.retired_into FROM line JOIN claims k ON k.id = line.id \
                           WHERE NOT k.is_current AND k.retired_kind = ANY($3) \
                                 /* {VISIBILITY:k} */) \
-                    SELECT k.id, k.agent_id, k.content_hash, k.content \
+                    SELECT k.id, k.agent_id, k.content_hash, k.content, k.candidate_state \
                       FROM line JOIN claims k ON k.id = line.id \
                      WHERE COALESCE(k.is_current, true) AND k.owner_group_id = ANY($2) \
                            /* {VISIBILITY:k} */ \
@@ -222,6 +234,7 @@ impl ClaimRepository {
                     agent_id: row.try_get(at + 1)?,
                     content_hash: row.try_get(at + 2)?,
                     first_line: row.try_get(at + 3)?,
+                    candidate_state: row.try_get(at + 4)?,
                 }))
             };
             let Some(claim) = brief(2)? else { continue };
@@ -231,7 +244,7 @@ impl ClaimRepository {
                 .push(CommitNamingClaim {
                     claim,
                     is_current: row.try_get(1)?,
-                    replaced_by: brief(6)?,
+                    replaced_by: brief(7)?,
                 });
         }
         Ok(found)

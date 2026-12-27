@@ -353,7 +353,10 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
      the server kept submit records; and with a claim that is not about the commit
      at all;
    - its own claim, with its author and content, was retracted or replaced. The
-     server refuses a packet for such a claim.
+     server refuses a packet for such a claim;
+   - a current claim that names it waits for review, or was rejected in review,
+     whether it is the commit's own or not. The server refuses a packet whose
+     text waits, and a text that a reviewer rejected is not stored again by a run.
 
    The refusal says what to do, counts the claims and lists the first ten, each
    with its author, and with its first line beside the commit's when the text is
@@ -374,6 +377,11 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
      give another current claim the properties `source` = `git-history` and
      `commit_hash`, and confirm that one.
 
+   A claim that waits for review or was rejected cannot be confirmed. Commit or
+   reject the one that waits (`POST /api/v1/candidates/claims/decide`, or the MCP
+   tool `decide_candidate_claims`). To store a commit whose claim was rejected all
+   the same, take `commit_hash` out of the rejected claim's properties.
+
    A retracted claim that is not the commit's own stops nothing. No claim that is
    not current can be confirmed. A commit that has its own current claim is not
    stopped by others that name it; a `notice:` line says which they are. The
@@ -382,8 +390,8 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    The server looks in the groups the token's agent writes: a claim in another
    group, or one whose properties do not name the commit (they were edited, or it
    was stored for another commit with the same header), is not found, and if such a
-   claim is the commit's own and not current, the server refuses the commit after
-   the repository and PR nodes were written. Two runs of one pull request at the
+   claim is the commit's own and not current, or waits for review, the server
+   refuses the commit after the repository and PR nodes were written. Two runs of one pull request at the
    same moment with tokens of different principals can still store a commit twice.
    A run without `--pr-ingest` does not ask.
 
@@ -430,6 +438,10 @@ re-run finds the same node again instead of making a new one.
 ## Change log
 
 Newest first.
+
+- 2026-12-27 (backlog d24e7189): a claim that names a commit and waits for
+  review, or was rejected, stops the run before its first write, and cannot be
+  confirmed; see "Re-runs".
 
 - 2026-12-27 (backlog 95e46610): a commit by an outside contributor no longer
   stops its pull request. It is credited to the repository's system agent, with
