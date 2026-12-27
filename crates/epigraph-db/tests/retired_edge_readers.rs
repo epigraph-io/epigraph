@@ -10,9 +10,9 @@ mod viewer_fixture;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AlternativeSetRepository, ClaimRepository, EdgeRepository, ExperimentRepository,
-    FactorRepository, GqlColumn, GqlCondition, GqlDirection, GqlNodeTable, GqlOp, GqlValue,
-    GqlWalk, GraphViewRepository, HypothesisRepository, MatchCandidateRepo,
+    AlternativeSetRepository, ClaimRepository, EdgeRepository, EvidenceRepository,
+    ExperimentRepository, FactorRepository, GqlColumn, GqlCondition, GqlDirection, GqlNodeTable,
+    GqlOp, GqlValue, GqlWalk, GraphViewRepository, HypothesisRepository, MatchCandidateRepo,
 };
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -724,5 +724,41 @@ async fn alternative_set_class_skips_a_retired_edge(pool: PgPool) {
             .expect("bp_alternative_sets");
         let got: BTreeSet<Uuid> = rows.into_iter().flat_map(|(_, members)| members).collect();
         assert_eq!(got, star.in_force(), "outgoing={outgoing}");
+    }
+}
+
+/// `GET /api/v1/claims/:id/supporting-evidence` and `/contradicting-evidence`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_lists_skip_a_retired_link(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let claim = seed_public_claim(&pool, agent, "the claim").await;
+    for relationship in ["supports", "refutes"] {
+        let mut want = BTreeSet::new();
+        for (kind, offset) in [
+            ("observation", LIVE),
+            ("testimony", RETIRED),
+            ("computation", SCHEDULED),
+        ] {
+            let about = seed_public_claim(&pool, agent, &format!("{relationship} {kind}")).await;
+            let evidence = viewer_fixture::seed_evidence(&pool, about, kind).await;
+            typed_edge(
+                &pool,
+                (evidence, "evidence"),
+                (claim, "claim"),
+                relationship,
+                offset,
+            )
+            .await;
+            if offset != RETIRED {
+                want.insert(evidence);
+            }
+        }
+        let rows =
+            EvidenceRepository::by_relationship_for_claim(&pool, &viewer, claim, &[relationship])
+                .await
+                .expect("by_relationship_for_claim");
+        let got: BTreeSet<Uuid> = rows.iter().map(|r| r.evidence_id).collect();
+        assert_eq!(got, want, "{relationship}");
     }
 }
