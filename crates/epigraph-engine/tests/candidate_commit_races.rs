@@ -9,6 +9,9 @@
 //! carries one edge-slot BBA and one factor, as the same two steps one after
 //! the other leave it.
 //!
+//! Two more cases pin the order in which a commit takes its locks, by what it
+//! does not hold while it waits.
+//!
 //! The waits are the per-claim link lock's
 //! (`CandidateStateRepository::lock_claims_for_commit` states the order).
 
@@ -56,6 +59,9 @@ enum Writer {
     /// `link_epistemic`'s create-or-get, which takes the link locks before its
     /// INSERT.
     CreateOrGet,
+    /// `POST /api/v1/edges` without `if_not_exists`: an unconditional INSERT
+    /// after the check that takes the link locks.
+    CheckedInsert,
     /// An unconditional INSERT that takes none: only the wire's own check
     /// waits.
     Unlocked,
@@ -103,11 +109,18 @@ impl World {
                 assert!(up.was_created, "PREMISE: a fresh link");
                 up.edge_id
             }
-            Writer::Unlocked => EdgeRepository::create_signed_conn(
-                &mut *conn, None, source, "claim", target, "claim", REL, None, None, None,
-            )
-            .await
-            .expect("write the link"),
+            Writer::CheckedInsert | Writer::Unlocked => {
+                if writer == Writer::CheckedInsert {
+                    EdgeRepository::refuse_waiting_claim_link_conn(&mut *conn, source, target, REL)
+                        .await
+                        .expect("no waiting link");
+                }
+                EdgeRepository::create_signed_conn(
+                    &mut *conn, None, source, "claim", target, "claim", REL, None, None, None,
+                )
+                .await
+                .expect("write the link")
+            }
         };
         auto_wire_edge_if_epistemic(
             conn,
@@ -176,6 +189,17 @@ async fn waits_for<T>(
     first: epigraph_db::ScopedTx<'_>,
     second: impl Future<Output = T>,
 ) -> T {
+    while_waiting(w, case, first, second, |first| async { first }).await
+}
+
+/// [`waits_for`], where the first does `then` while the second waits.
+async fn while_waiting<'a, T, F: Future<Output = epigraph_db::ScopedTx<'a>>>(
+    w: &World,
+    case: &str,
+    first: epigraph_db::ScopedTx<'a>,
+    second: impl Future<Output = T>,
+    then: impl FnOnce(epigraph_db::ScopedTx<'a>) -> F,
+) -> T {
     tokio::pin!(second);
     let blocked = async {
         loop {
@@ -197,8 +221,28 @@ async fn waits_for<T>(
         _ = &mut second => panic!("{case}: the second did not wait for the first"),
         () = blocked => {}
     }
+    let first = then(first).await;
     first.commit().await.expect("commit the first");
     second.await
+}
+
+/// Lock one row, or fail at once if another session holds it.
+async fn lock_row(tx: &mut PgConnection, table: &str, id: Uuid) {
+    sqlx::query(&format!(
+        "SELECT id FROM {table} WHERE id = $1 FOR UPDATE NOWAIT"
+    ))
+    .bind(id)
+    .fetch_one(tx)
+    .await
+    .unwrap_or_else(|e| panic!("the {table} row is free: {e}"));
+}
+
+/// Fail a lock wait of this transaction that would otherwise be a deadlock.
+async fn impatient(tx: &mut PgConnection) {
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(tx)
+        .await
+        .expect("lock timeout");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -237,11 +281,13 @@ async fn a_link_and_its_source_committed_together_are_wired_once_in_either_order
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_live_link_out_of_a_claim_being_committed_is_wired_once_in_either_order(pool: PgPool) {
     let w = world(pool).await;
-    for writer in [Writer::CreateOrGet, Writer::Unlocked] {
+    for writer in [Writer::CreateOrGet, Writer::CheckedInsert, Writer::Unlocked] {
         // A writer that takes no lock before its INSERT is not told of the
         // claim's commit until its wire: the BBA is what that wait protects.
         let expected = |(bbas, factors)| match writer {
-            Writer::CreateOrGet => assert_eq!((bbas, factors), (1, 1)),
+            Writer::CreateOrGet | Writer::CheckedInsert => {
+                assert_eq!((bbas, factors), (1, 1));
+            }
             Writer::Unlocked => assert_eq!(bbas, 1),
         };
 
@@ -303,5 +349,65 @@ async fn a_links_two_ends_committed_together_mint_its_factor_once(pool: PgPool) 
             (1, 1),
             "source first: {source_first}"
         );
+    }
+}
+
+/// The order `lock_edges_for_commit` states: while the commit of a link waits
+/// for its target claim it holds no edge row, so whoever holds the claim can
+/// still lock the link.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_commit_locks_its_target_before_any_edge(pool: PgPool) {
+    let w = world(pool).await;
+    let source = w.claim("committed").await;
+    let target = w.claim("committed").await;
+    let edge = w.staged_link(source, target).await;
+
+    let mut first = w.app.begin_as(&w.viewer).await.expect("begin");
+    lock_row(&mut first, "claims", target).await;
+    let commit = async {
+        let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+        w.commit_link(&mut tx, edge).await;
+        tx.commit().await.expect("commit the link");
+    };
+    while_waiting(&w, "the commit", first, commit, |mut first| async move {
+        lock_row(&mut first, "edges", edge).await;
+        first
+    })
+    .await;
+    assert_eq!(w.wired(edge, target).await, (1, 1));
+}
+
+/// The order `lock_claims_for_commit` states: claims are locked in id order,
+/// as every link writer locks its two ends. While the commit waits for the
+/// lower claim it does not hold the higher one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_commit_locks_its_claims_in_id_order(pool: PgPool) {
+    let w = world(pool).await;
+    let one = w.claim("candidate").await;
+    let two = w.claim("candidate").await;
+    let (low, high) = (one.min(two), one.max(two));
+
+    for ids in [[high, low], [low, high]] {
+        let mut first = w.app.begin_as(&w.viewer).await.expect("begin");
+        impatient(&mut first).await;
+        EdgeRepository::lock_link_endpoints_shared(&mut first, &[low])
+            .await
+            .expect("lock the lower claim");
+        let commit = async {
+            let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+            let out = commit_claims(&mut tx, &w.viewer, &ids, None)
+                .await
+                .expect("commit the claims");
+            assert_eq!(out.decided.len(), 2);
+            // Rolled back, so the second order finds them waiting again.
+            tx.rollback().await.expect("roll back");
+        };
+        while_waiting(&w, "the commit", first, commit, |mut first| async move {
+            EdgeRepository::lock_link_endpoints_shared(&mut first, &[high])
+                .await
+                .expect("the higher claim is free");
+            first
+        })
+        .await;
     }
 }
