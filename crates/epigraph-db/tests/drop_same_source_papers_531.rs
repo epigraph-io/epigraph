@@ -2,7 +2,7 @@
 //!
 //! * The function is gone from a migrated database, under any signature.
 //! * `docs/runbooks/531-undo.sql`, applied twice, brings back 041's function
-//!   (body, properties, comment, privileges), and 531 then drops it again.
+//!   (body, properties, comment, owner, privileges), and 531 then drops it again.
 //! * 531 refuses while an object depends on the function.
 
 use sqlx::PgPool;
@@ -11,10 +11,11 @@ const MIGRATION_041: &str = include_str!("../../../migrations/041_same_source_pa
 const MIGRATION_531: &str = include_str!("../../../migrations/531_drop_same_source_papers.sql");
 const UNDO_531: &str = include_str!("../../../docs/runbooks/531-undo.sql");
 
-/// Definition, comment and ACL of every function of that name.
-async fn functions(pool: &PgPool) -> Vec<(String, Option<String>, Option<String>)> {
+/// Definition, comment, owner and ACL of every function of that name.
+async fn functions(pool: &PgPool) -> Vec<(String, Option<String>, String, Option<String>)> {
     sqlx::query_as(
-        "SELECT pg_get_functiondef(p.oid), obj_description(p.oid, 'pg_proc'), p.proacl::text \
+        "SELECT pg_get_functiondef(p.oid), obj_description(p.oid, 'pg_proc'), \
+                pg_get_userbyid(p.proowner)::text, p.proacl::text \
            FROM pg_proc p WHERE p.proname = 'same_source_papers' ORDER BY p.oid",
     )
     .fetch_all(pool)
