@@ -1371,6 +1371,107 @@ async fn an_ingest_waits_for_a_merge_of_its_author(pool: PgPool) {
     assert!(waited, "the ingest waited for the merge");
 }
 
+/// Another public record of `orcid`, credited on a public document of its own
+/// beside `doi`'s, as a race of two ingests left it.
+async fn second_record(pool: &PgPool, by: Uuid, orcid: &str, doi: &str) -> Uuid {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind) \
+         VALUES (sha256(gen_random_uuid()::text::bytea), 'Same Person', 'seed-derived') \
+         RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("record");
+    let mut tx = pool.begin().await.expect("tx");
+    recorded_credit(&mut tx, id, by, orcid, &format!("{doi}-same"), doi).await;
+    tx.commit().await.expect("commit");
+    id
+}
+
+/// `author` credited by `by`'s ingest, by ORCID, on a new public document
+/// `doi` of the group that has `like`.
+async fn recorded_credit(
+    tx: &mut sqlx::PgConnection,
+    author: Uuid,
+    by: Uuid,
+    orcid: &str,
+    doi: &str,
+    like: &str,
+) {
+    sqlx::query("SELECT set_config('epigraph.ingest_written_edge', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("declare the ingest");
+    sqlx::query(
+        "WITH p AS (INSERT INTO papers (doi, title, visibility, owner_group_id) \
+                    SELECT $3, 'T', 'public', owner_group_id FROM papers WHERE doi = $4 \
+                    RETURNING id) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         SELECT $1, 'agent', p.id, 'paper', 'authored', $2 FROM p",
+    )
+    .bind(author)
+    .bind(json!({"position": 0, "ingest_written": {
+        "tool": "test", "by": by, "author_orcid": orcid, "author_spelling": "Lena Orr"}}))
+    .bind(doi)
+    .bind(like)
+    .execute(&mut *tx)
+    .await
+    .expect("its credit");
+}
+
+fn merge(
+    pool: &PgPool,
+    canonical: Uuid,
+    duplicate: Uuid,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        sqlx::query("SELECT public.epigraph_merge_authors($1, $2, 'same_orcid')")
+            .bind(canonical)
+            .bind(duplicate)
+            .execute(&pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// An `agent_id` that was merged into another record since it was looked up
+/// names the one that stays, in a public ingest and in a group's; and an entry
+/// for each of the two is one author given twice.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_id_that_was_merged_away_is_the_one_that_stays(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "merged-id-who").await;
+    let first = "10.9999/merged-id-first";
+    let known = json!([{"name": "Lena Orr", "orcid": ORCID_B}]);
+    let older = node(&ingest(&pool, &server, who, first, known).await[0]);
+    let newer = second_record(&pool, who, ORCID_B, first).await;
+    merge(&pool, newer, older)
+        .await
+        .expect("join")
+        .expect("merge");
+    for choice in [VisibilityChoice::Public, VisibilityChoice::Private] {
+        let doi = format!("10.9999/merged-id-{choice:?}");
+        let given = json!({"name": "Lena Orr", "agent_id": older});
+        let twice = json!([given, {"name": "L. Orr", "agent_id": newer}]);
+        let e = try_ingest(&pool, &server, who, &doc(&doi, twice), choice)
+            .await
+            .expect_err("one author twice");
+        assert!(
+            e.contains("source.authors[0]") && e.contains("source.authors[1]"),
+            "{e}"
+        );
+        let out = try_ingest(&pool, &server, who, &doc(&doi, json!([given])), choice)
+            .await
+            .expect("ingest");
+        assert_eq!(node(&out["authors"][0]), newer, "{out}");
+        assert_eq!(credit(&pool, older, &doi).await.0, 0);
+        assert_eq!(credit(&pool, newer, &doi).await.0, 1);
+    }
+}
+
 /// Author nodes from before the records, whose key is still called `ed25519`:
 /// the ingest finds the ones it made, for the same document and for the next,
 /// whether or not it signed their edges.

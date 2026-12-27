@@ -16,7 +16,9 @@
 //!   `source.authors[i].agent_id`. The id is read under `agents_identity` on
 //!   the walk's stamped transaction (every unscoped agent, and since
 //!   migration 405 a group's author node only for that group's members), so
-//!   "exists" is "visible to the caller".
+//!   "exists" is "visible to the caller". An id whose record was merged into
+//!   another one is the record that stays (`AgentRepository::merged_into`), as
+//!   it is for the tools that read an agent.
 //! * `orcid` given: the author is the node the ingest recorded for that
 //!   ORCID, created and recorded when there is none, whatever the spelling
 //!   (`super::author_nodes`). A node that carries another name than the
@@ -344,13 +346,26 @@ pub async fn check_explicit_author_ids(
     writer: Uuid,
 ) -> Result<HashMap<usize, ExplicitAuthor>, ServiceError> {
     let ids = parse_explicit_author_ids(authors)?;
-    let given: Vec<(usize, Uuid)> = ids
+    let mut given: Vec<(usize, Uuid)> = ids
         .iter()
         .enumerate()
         .filter_map(|(i, id)| id.map(|id| (i, id)))
         .collect();
     if given.is_empty() {
         return Ok(HashMap::new());
+    }
+    let mut stands_for: HashMap<Uuid, usize> = HashMap::with_capacity(given.len());
+    for (i, id) in &mut given {
+        if let Some(into) = AgentRepository::merged_into(&mut *conn, *id)
+            .await
+            .map_err(internal_error)?
+        {
+            *id = into;
+        }
+        // The ids as given are different ones (`parse_explicit_author_ids`).
+        if let Some(first) = stands_for.insert(*id, *i) {
+            return Err(two_entries_one_agent(first, *i));
+        }
     }
     let wanted: Vec<Uuid> = given.iter().map(|(_, id)| *id).collect();
     let mut nodes: HashMap<Uuid, AuthorNode> = HashMap::new();
