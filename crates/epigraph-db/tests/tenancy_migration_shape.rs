@@ -89,6 +89,24 @@ const INDEX_MIGRATIONS: &[(&str, &str)] = &[
     ),
     // Backlog d639d492: the anti-symmetric pair key for `shifted_to`.
     ("358_shifted_to_edge_type.sql", "edges_shifted_to_pair_uniq"),
+    // The cascading foreign keys of the neighbourhood tables, one index each
+    // (`neighborhood_fk_indexes.rs`).
+    (
+        "532_idx_claim_neighborhood_membership_neighborhood.sql",
+        "idx_claim_neighborhood_membership_neighborhood",
+    ),
+    (
+        "533_idx_claim_neighborhood_membership_claim.sql",
+        "idx_claim_neighborhood_membership_claim",
+    ),
+    (
+        "534_idx_neighborhood_edges_a.sql",
+        "idx_neighborhood_edges_a",
+    ),
+    (
+        "535_idx_neighborhood_edges_b.sql",
+        "idx_neighborhood_edges_b",
+    ),
 ];
 
 /// `-- no-transaction` index files whose index no longer exists at head: 312 and

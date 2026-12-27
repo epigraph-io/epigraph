@@ -8334,6 +8334,18 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/drop_same_source_papers_531.rs`. Undo: `docs/runbooks/531-undo.sql`. **Deploy
   order:** none. **Validated on throwaway databases only.**
 
+- **532**, **533**, **534**, **535**: `claim_neighborhood_membership (neighborhood_id)` and
+  `(claim_id)`, `neighborhood_edges (neighborhood_a)` and `(neighborhood_b)` (backlog wave
+  M1222-268), each a single-statement `-- no-transaction` `CREATE INDEX CONCURRENTLY IF NOT EXISTS`.
+  The foreign keys of 026's tables cascade by one column, and each existing index started with
+  `run_id`. On a throwaway database with 60,000 neighbourhoods, 900,000 memberships and 600,000
+  links, a delete of 50 themes went from 179 s to 0.11 s, a claim's lookup of its memberships from
+  58 ms to under 1 ms, and each index took under half a second to build.
+  `graph_neighborhoods (theme_id)` was measured too and left out: 3 ms of those 0.11 s. Pinned by
+  `epigraph-db/tests/neighborhood_fk_indexes.rs` and `tenancy_migration_shape.rs`. Undo:
+  `docs/runbooks/532-undo.sql` to `535-undo.sql`, in any order. **Deploy order:** none; no binary
+  needs them. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
