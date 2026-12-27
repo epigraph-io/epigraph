@@ -136,6 +136,60 @@ async fn operated(pool: &PgPool, label: &str) -> (Uuid, Uuid, Uuid) {
     (human, g, agent)
 }
 
+/// The reader says that no cause was given only of a revision recorded `live`
+/// without one. A kind that takes no cause, a withdrawal (whose acts do not
+/// record theirs) and a record of another provenance are not said to lack one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_live_revision_without_a_cause_is_said_to_lack_one(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "k489-reader").await;
+    let viewer = epigraph_db::visibility::Viewer::resolve(&pool, agent)
+        .await
+        .expect("resolve");
+    for (kind, more, provenance, not_given) in [
+        ("revision", "", Some("live"), true),
+        (
+            "revision",
+            ", retired_cause = 'correction'",
+            Some("live"),
+            false,
+        ),
+        ("withdrawal", "", Some("live"), false),
+        (
+            "withdrawal",
+            ", retired_cause = 'refuted'",
+            Some("live"),
+            false,
+        ),
+        ("identity", "", Some("live"), false),
+        ("merge", "", Some("live"), false),
+        ("revision", "", Some("backfilled"), false),
+        ("revision", "", None, false),
+    ] {
+        let label = format!("{kind}{more} {provenance:?}");
+        let claim = fixture::seed_group_claim(&pool, agent, group, &label).await;
+        let mut conn = pool.acquire().await.expect("connection");
+        set(&mut conn, claim, &retiring(kind, more))
+            .await
+            .expect("retire");
+        sqlx::query("UPDATE claims SET retired_provenance = $2 WHERE id = $1")
+            .bind(claim)
+            .bind(provenance)
+            .execute(&mut *conn)
+            .await
+            .expect("state the provenance");
+        let r = epigraph_db::ClaimRepository::retirement_record(&mut *conn, &viewer, claim)
+            .await
+            .expect("read")
+            .expect("a record");
+        assert_eq!(
+            (r.kind.as_str(), r.provenance.as_deref(), r.cause_not_given),
+            (kind, provenance, not_given),
+            "{label}"
+        );
+        assert_eq!(r.cause.is_some(), !more.is_empty(), "{label}");
+    }
+}
+
 /// A cause belongs to its kind, a provenance is one of two words, and none of
 /// the three stands without a kind. A privileged session, whose guard supplies
 /// and clears nothing on an INSERT, meets the CHECKs themselves.

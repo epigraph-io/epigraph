@@ -2634,27 +2634,33 @@ truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
 repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
 
-**`cause`** says why in one word: `correction` (the default: the old claim was
-wrong), `update` (it was right, and what it describes changed) or
-`restatement` (the same, reworded). Any other value is refused with nothing
-written. It is recorded only: the act, its edges, its cascade and every belief
-are the same whichever is given. The HTTP twin,
+**`cause`** says why in one word: `correction` (the old claim was wrong),
+`update` (it was right, and what it describes changed) or `restatement` (the
+same, reworded). Any other value is refused with nothing written. It is
+optional and has no default: a call without it is recorded as naming no cause,
+never as a correction. It is recorded only: the act, its edges, its cascade and
+every belief are the same whichever is given, or none. The HTTP twin,
 `POST /api/v1/claims/{id}/supersede`, takes the same optional field.
 
 **What it records.** On the old claim: `retired_kind = 'revision'`,
-`retired_into` = the new claim, `retired_by`, `retired_at`, `retired_cause`,
-and, stamped by the database, `retired_provenance = 'live'` and
+`retired_into` = the new claim, `retired_by`, `retired_at`, `retired_cause`
+(NULL when no cause was given), and, stamped by the database, `retired_provenance = 'live'` and
 `retired_on_behalf_of` = the operator the caller acts for by a live operator
 link, if any. On the `supersedes` edge, new claim -> old claim: `reason` as
-written, and the cause as `kind`. An edge is answered only to a reader of both
+written, and the cause, when given, as `kind`. An edge is answered only to a reader of both
 its ends, so neither the reason nor the new claim's id reaches a reader of the
 old claim alone.
 
 **Reading it back.** `get_claim` on the old claim returns `is_current = false`
 and a `retirement` object: `kind`, `retired_at`, `retired_into` only when the
 caller may read that claim, and, when recorded, `cause` and `provenance`
-(`live`, or `backfilled` for a record typed after the act). It does not answer
-who retired the claim or for whom.
+(`live`, or `backfilled` for a record typed after the act). When the act named
+no cause, `cause` is absent and `cause_not_given` is `true`; this holds for
+every revision recorded `live`, so also for one by `evolve_step` or the
+operator's `custodial-supersede`, which take a written reason and no `cause`.
+When both are absent the cause is unknown: the claim was retired before causes
+were recorded, its record was typed afterwards, or its kind is not `revision`.
+`get_claim` does not answer who retired the claim or for whom.
 
 **A borrow this server's agent cannot use.** A `claims:admin` caller that does
 not write the claim's group acts as this server's agent. When the database
