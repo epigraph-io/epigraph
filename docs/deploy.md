@@ -6353,6 +6353,7 @@ Chains to keep in order:
 
 - **440 → 439 → 389 → 185 → 153 → 123**, with **130** (and 131 before it) also before 123.
 - **505 → 482 → 455 → 413** (and 456 before 455).
+  Re-applying 482 alone restores its `epigraph_add_plan_claim_link` body: re-apply 505 after it.
 - **180 → 166.**
 - **169 → 129 → 128 → 127.**
 - **The elevation stack:** 132 → 131 → 130 → 129 → 128 → 127 → 126 → 125 → 124.
