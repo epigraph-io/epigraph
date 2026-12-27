@@ -89,7 +89,11 @@ const MATCH: &str = "UPDATE kept for the matcher upsert and decide; 118's \
 const COMMUNITY: &str = "rows written by 106's community definer; removal deletes in the \
     caller's statement because the maintenance role holds no DELETE (106)";
 
+const ACTIVITY: &str = "INSERT, and UPDATE of the two columns ActivityRepository::complete sets \
+    (537), which revoked DELETE; row security needs an owner on each row and is a follow-up";
+
 const ALLOWLIST: &[(&str, &str)] = &[
+    ("activities", ACTIVITY),
     ("agent_spans", OPERATIONAL),
     ("claim_themes", DERIVED_CLUSTER),
     ("cluster_centroids", SCRIPT_UPSERT),
@@ -293,11 +297,12 @@ fn db_err_code(e: &epigraph_db::DbError) -> Option<String> {
     }
 }
 
+/// `has_any_column_privilege`: a column-level UPDATE grant (537) counts as one.
 async fn violating_tables(pool: &PgPool) -> BTreeSet<String> {
     sqlx::query_scalar::<_, String>(
         "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
           WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relrowsecurity \
-            AND (has_table_privilege('epigraph_app', c.oid, 'UPDATE') \
+            AND (has_any_column_privilege('epigraph_app', c.oid, 'UPDATE') \
                  OR has_table_privilege('epigraph_app', c.oid, 'DELETE'))",
     )
     .fetch_all(pool)

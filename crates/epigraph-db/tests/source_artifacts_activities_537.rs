@@ -9,8 +9,9 @@
 //!   existing one still reads, ends, edits and re-points it.
 //! * `activities`: the application role completes an activity, and holds no
 //!   DELETE and no UPDATE of another column.
-//! * 537 refuses over another classification, classifies the other table shape
-//!   (478), and `docs/runbooks/537-undo.sql` returns the catalog.
+//! * 537 gives up behind an open reader, refuses over another classification,
+//!   classifies the other table shape (478), and `docs/runbooks/537-undo.sql`
+//!   returns the catalog.
 
 #[path = "support/migration_lock.rs"]
 mod migration_lock;
@@ -430,6 +431,27 @@ async fn the_537_undo_returns_the_catalog_below_537(pool: PgPool) {
         .await
         .expect("rows");
     assert_eq!(kept, [artifact], "the row survives both ways");
+}
+
+/// 537 gives up behind an open reader of the table instead of queueing, which
+/// would block every later reader, and changes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn it_gives_up_behind_an_open_reader_and_changes_nothing(pool: PgPool) {
+    apply(&pool, UNDO).await.expect("below 537");
+    let before = catalog(&pool).await;
+    let mut reader = pool.begin().await.expect("tx");
+    sqlx::query(COUNT)
+        .execute(&mut *reader)
+        .await
+        .expect("read and stay open");
+    // Without a timeout of its own the file would wait for the reader for ever.
+    let ran = tokio::time::timeout(std::time::Duration::from_secs(30), apply(&pool, FILE))
+        .await
+        .expect("537 gives up by itself");
+    assert_eq!(code(&ran).as_deref(), Some("55P03"), "lock_not_available");
+    assert_eq!(catalog(&pool).await, before);
+    reader.rollback().await.expect("close the reader");
+    apply(&pool, FILE).await.expect("537 after the reader left");
 }
 
 /// A permissive policy already on the table would widen 537's, and a tenancy
