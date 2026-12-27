@@ -1797,6 +1797,39 @@ async fn a_link_the_share_did_not_list_refuses_the_undo(pool: PgPool) {
     assert_eq!(outcome_of(&back, wf), "returned", "{back}");
 }
 
+/// The home group's lock comes before the rows also when no claim is left to
+/// move: the plan is the team's and only the row is at home.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_of_rows_alone_waits_for_its_home_group_before_it_holds_one(pool: PgPool) {
+    let c = cast(&pool, "wfm").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfm-rows-alone", 0).await;
+    let all = [
+        plan_claims(&pool, &[wf], false).await,
+        plan_claims(&pool, &[wf], true).await,
+    ]
+    .concat();
+    let v = viewer(&pool, c.alice).await;
+    {
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        share_claims_only(&mut conn, &all, c.team).await;
+    }
+    let mut first = c.s.scoped.begin_as(&v).await.expect("tx");
+    epigraph_db::ClaimRepository::lock_share_home_group_conn(&mut first)
+        .await
+        .expect("the group's lock");
+    let second = share_workflow(&pool, &c.s, c.alice, wf, c.team, false);
+    tokio::pin!(second);
+    until_it_waits(&pool, &mut second).await;
+    sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(wf)
+        .execute(&mut *first)
+        .await
+        .expect("the waiting share holds no row");
+    first.commit().await.expect("commit");
+    let done = second.await.expect("then it goes on");
+    assert_eq!(outcome_of(&done, wf), "shared", "{done}");
+}
+
 /// A teammate's step that waited while the workflow was taken back is told
 /// that there is no such workflow, as for any the caller does not read.
 #[sqlx::test(migrations = "../../migrations")]
