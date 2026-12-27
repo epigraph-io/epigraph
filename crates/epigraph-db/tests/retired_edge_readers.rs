@@ -860,9 +860,11 @@ impl Decomposed {
     }
 }
 
-/// Compound mode: a retired decomposition makes no compound, and the claims at
-/// its two ends stand for themselves. The nodes and the edges drawn between
-/// them must agree, so both readers are checked over the same graph.
+/// Compound mode: a retired decomposition makes no compound, and the members at
+/// either end of one stand for themselves. A parent outside the membership
+/// (`parents[1]`) is then not drawn at all: only a clustering run can place it.
+/// The nodes and the edges drawn between them must agree, so both readers are
+/// checked over the same graph.
 #[sqlx::test(migrations = "../../migrations")]
 async fn compound_nodes_and_their_edges_skip_a_retired_decomposition(pool: PgPool) {
     let d = Decomposed::seed(&pool).await;
@@ -895,6 +897,69 @@ async fn compound_nodes_and_their_edges_skip_a_retired_decomposition(pool: PgPoo
         linked, served,
         "the hub is drawn linked to every other node"
     );
+}
+
+/// `member` and its two peers have a parent in force and a child each; only the
+/// link from `member` to its child changes state. Whether a view draws a member
+/// that has children is that view's rule, and the peers show it: `member` is
+/// drawn as they are while its link is in force, and never once it is retired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_member_whose_own_decomposition_was_retired_is_not_a_compound(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let parent = seed_public_claim(&pool, agent, "parent").await;
+    let mut members = Vec::new();
+    let mut own_links = Vec::new();
+    for name in ["member", "peer", "other peer"] {
+        let claim = seed_public_claim(&pool, agent, name).await;
+        let child = seed_public_claim(&pool, agent, &format!("child of {name}")).await;
+        join(&pool, views.run, claim, views.near).await;
+        edge(&pool, parent, claim, "decomposes_to", LIVE).await;
+        edge(&pool, star.centre, claim, "supports", LIVE).await;
+        own_links.push(edge(&pool, claim, child, "decomposes_to", LIVE).await);
+        members.push(claim);
+    }
+    let [member, peer, other_peer] = members[..] else {
+        unreachable!("three members");
+    };
+    let mut wrong = Vec::new();
+    for offset in [LIVE, SCHEDULED, RETIRED] {
+        set_valid_to(&pool, own_links[0], offset).await;
+        let nodes = GraphViewRepository::neighborhood_compound_nodes(&pool, &viewer, views.near)
+            .await
+            .expect("neighborhood_compound_nodes");
+        let direct = GraphViewRepository::neighborhood_direct_edges(&pool, &viewer, views.near)
+            .await
+            .expect("neighborhood_direct_edges");
+        let links = GraphViewRepository::neighborhood_structural_edges(&pool, &viewer, views.near)
+            .await
+            .expect("neighborhood_structural_edges");
+        let node = |id: Uuid| nodes.iter().any(|n| n.id == id);
+        let linked = |id: Uuid| direct.iter().any(|e| e.target_id == id);
+        let ancestor = |a: Uuid, b: Uuid| {
+            links.iter().any(|l| {
+                l.kind == "shared_ancestor"
+                    && BTreeSet::from([l.source, l.target]) == BTreeSet::from([a, b])
+            })
+        };
+        let in_force = offset != RETIRED;
+        for (view, got, peers) in [
+            ("nodes", node(member), node(peer)),
+            ("direct edges", linked(member), linked(peer)),
+            (
+                "structural edges",
+                ancestor(member, peer),
+                ancestor(peer, other_peer),
+            ),
+        ] {
+            if got != (in_force && peers) {
+                wrong.push(format!("{view}, valid_to {offset:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// Atomic mode: an atom names its parent, and the parent groups it, only
