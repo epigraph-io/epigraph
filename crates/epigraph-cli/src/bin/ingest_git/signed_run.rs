@@ -814,3 +814,47 @@ async fn a_retired_author_stops_a_new_pr_and_not_the_repeat_of_an_ingested_one(p
         "{err}"
     );
 }
+
+/// Every stored part of a commit is filtered, of the contributor's own and of
+/// a colleague's in the same PR: scope, header, the three sections and the
+/// names of the changed files.
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_commit_of_the_run_stores_an_outside_contributors_address(pool: PgPool) {
+    const ADA: &str = "ada@example.com";
+    let fx = seed(&pool).await;
+    for (name, email, file) in [
+        ("Ada at example.com", ADA, "a"),
+        ("Second Author", SECOND_AUTHOR, "b"),
+    ] {
+        let file = format!("{file}-{ADA}.txt");
+        std::fs::write(fx.repo.0.join(&file), "x").unwrap();
+        fx.repo.git(&["add", &file]);
+        let message = format!(
+            "fix({ADA}): {file} for {ADA}\n\n**Evidence:**\n- asked by {ADA}\n\n\
+             **Reasoning:**\n- because {ADA} said so\n\n**Verification:**\n- {ADA} ran it"
+        );
+        fx.commit_as(name, email, &message);
+        // CALIBRATION: each part reaches the parsed commit.
+        let parsed = &parse_git_log_range(&fx.repo.0, "HEAD~1..HEAD").unwrap()[0];
+        for part in [
+            std::slice::from_ref(&parsed.scope),
+            std::slice::from_ref(&parsed.claim_text),
+            &parsed.evidence,
+            &parsed.reasoning,
+            &parsed.verification,
+            &parsed.files_changed,
+        ] {
+            assert!(part.iter().any(|t| t.contains(ADA)), "{parsed:?}");
+        }
+    }
+    let (endpoint, token) = serve(&pool, &fx).await;
+    run_pr_ingest(&fx.args(endpoint, token))
+        .await
+        .expect("the run completes");
+
+    let by_ada = commit_claim(&pool, &fx.sha("HEAD~1")).await;
+    assert_eq!((by_ada.0, by_ada.2), (fx.repo_root, git_author(None, ADA)));
+    let colleague = commit_claim(&pool, &fx.sha("HEAD")).await;
+    assert_eq!((colleague.0, colleague.2), (fx.second_author, None));
+    assert_no_email(&pool, &[ADA, "Ada at example.com"]).await;
+}

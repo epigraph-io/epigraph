@@ -2059,46 +2059,106 @@ fn build_packet(
     packet
 }
 
-/// A git author's name as it may be stored: `None` when it is empty or holds
-/// an `@`, because some git setups put the email address there.
-fn storable_author_name(name: &str) -> Option<&str> {
-    Some(name.trim()).filter(|n| !n.is_empty() && !n.contains('@'))
-}
-
-/// What stands in stored text where [`without_emails`] took an address out.
+/// What stands in stored text where an [`EmailFilter`] took an address out.
 const EMAIL_WITHHELD: &str = "(email withheld)";
 
-/// `text` without the addresses in `emails`, in any case, and without any other
-/// address in angle brackets, as a `Signed-off-by: Name <address>` line has.
-/// Such a line stays in the text when it is not in a trailer block of its own
-/// ([`split_trailers`]). Other text with an `@` (`actions/checkout@v4`) is kept.
-fn without_emails(text: &str, emails: &[String]) -> String {
-    let mut text = text.to_string();
-    // A git email need not be an address; a bare word is no address to hide.
-    for email in emails.iter().filter(|e| e.contains('@')) {
-        // ASCII lower-casing keeps every byte offset.
-        let email = email.to_ascii_lowercase();
-        while let Some(at) = text.to_ascii_lowercase().find(&email) {
-            text.replace_range(at..at + email.len(), EMAIL_WITHHELD);
+/// Takes email addresses out of the text of a pull request that has a commit by
+/// an outside contributor. It knows these spellings and no others:
+///
+/// - the outside contributors' own addresses, in any case, also with `%40`,
+///   `&#64;`, `\@` or a full-width `＠`, with spaces or a line break around
+///   it, or with ` at ` for it;
+/// - anyone's address in angle brackets, as a `Signed-off-by: Name <address>`
+///   line has (such a line stays in the text when it is not in a trailer block
+///   of its own, [`split_trailers`]), or in round ones, with or without
+///   `mailto:`.
+///
+/// Other text with an `@` (`actions/checkout@v4`), and an address of someone
+/// else in running text, is kept.
+struct EmailFilter(Vec<(regex::Regex, String)>);
+
+impl EmailFilter {
+    /// The filter of a run whose outside contributors have the addresses
+    /// `outside`. Without any, it changes nothing.
+    fn new(outside: &[String]) -> Result<Self, String> {
+        if outside.is_empty() {
+            return Ok(Self(Vec::new()));
+        }
+        let compile = |pattern: &str| {
+            regex::RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .size_limit(100 << 20)
+                .build()
+                .map_err(|e| {
+                    format!(
+                        "nothing was written: the outside contributors' addresses cannot be \
+                         taken out of the text: {e}"
+                    )
+                })
+        };
+        // A git email need not be an address: without text on both sides of the
+        // `@` there is none to hide. The longest goes first, so that one that
+        // begins like another is taken out whole.
+        let mut own: Vec<(&str, &str)> = outside
+            .iter()
+            .filter_map(|e| e.trim().rsplit_once('@'))
+            .filter(|(user, host)| !user.is_empty() && !host.is_empty())
+            .collect();
+        own.sort_by_key(|(user, host)| std::cmp::Reverse((user.len() + host.len(), *user, *host)));
+        own.dedup();
+        let own: Vec<String> = own
+            .iter()
+            .map(|(user, host)| {
+                let (user, at_host) = (regex::escape(user), regex::escape(host));
+                let mut spellings = format!(r"{user}\s*(?:\\?[@＠]|%40|&#64;)\s*{at_host}");
+                // "look at home" is no address.
+                if host.contains('.') {
+                    spellings.push_str(&format!(r"|\b{user}\s+at\s+{at_host}\b"));
+                }
+                spellings
+            })
+            .collect();
+        let mut filters = Vec::new();
+        if !own.is_empty() {
+            filters.push((compile(&own.join("|"))?, EMAIL_WITHHELD.to_string()));
+        }
+        filters.push((
+            compile(r"<\s*(?:mailto:)?[^\s<>:/@]+@[^\s<>:/]+\s*>")?,
+            format!("<{EMAIL_WITHHELD}>"),
+        ));
+        filters.push((
+            compile(r"\(\s*(?:mailto:)?[^\s()<>:/@]+@[^\s()<>:/@]*\.[a-z]{2,}\s*\)")?,
+            EMAIL_WITHHELD.to_string(),
+        ));
+        Ok(Self(filters))
+    }
+
+    fn text(&self, text: &str) -> String {
+        self.0.iter().fold(text.to_string(), |text, (address, to)| {
+            address.replace_all(&text, regex::NoExpand(to)).into_owned()
+        })
+    }
+
+    /// `commit` with every text of it that [`build_packet`] stores filtered.
+    fn commit(&self, commit: &ParsedCommit) -> ParsedCommit {
+        let all = |texts: &[String]| texts.iter().map(|t| self.text(t)).collect::<Vec<_>>();
+        ParsedCommit {
+            scope: self.text(&commit.scope),
+            claim_text: self.text(&commit.claim_text),
+            evidence: all(&commit.evidence),
+            reasoning: all(&commit.reasoning),
+            verification: all(&commit.verification),
+            files_changed: all(&commit.files_changed),
+            ..commit.clone()
         }
     }
-    let is_address = |s: &str| {
-        s.split_once('@')
-            .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
-            && !s.contains(|c: char| c.is_whitespace() || "<:/".contains(c))
-    };
-    let mut kept = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(open) = rest.find('<') {
-        let (before, tail) = rest.split_at(open + 1);
-        kept.push_str(before);
-        rest = tail;
-        if let Some(close) = rest.find('>').filter(|&end| is_address(&rest[..end])) {
-            kept.push_str(EMAIL_WITHHELD);
-            rest = &rest[close..];
-        }
+
+    /// A git author's name as it may be stored or logged: `None` when it is
+    /// empty, holds an `@` or spells one of the addresses, because some git
+    /// setups put the email address there.
+    fn name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        Some(name.trim()).filter(|n| !n.is_empty() && !n.contains('@') && self.text(n) == *n)
     }
-    kept + rest
 }
 
 /// The packet of an outside contributor's commit, credited to (and signed by)
@@ -2106,34 +2166,22 @@ fn without_emails(text: &str, emails: &[String]) -> String {
 ///
 /// - `properties.git_author` names who wrote the commit: the git name and the
 ///   public key that `keys` derives from the email. The key is the same for
-///   every commit by that author and cannot be computed without the host
-///   secret, so the email is neither stored nor open to guessing, as it would
-///   be behind a plain hash.
+///   every commit by that author. It cannot be computed from an address
+///   without the host secret, as a plain hash could, nor turned back into one.
+///   The claim names the commit, though, so whoever has the repository can read
+///   the address there.
 /// - The content ends with the short commit hash. The claim store keeps one
 ///   claim per content and agent, so two contributors' commits with the same
 ///   header would otherwise become one claim with one of the two authors.
-/// - The text has no email address of `outside_emails`, the outside
-///   contributors of the run ([`without_emails`]). It is taken out before the
-///   text is hashed and signed.
+/// - Its text went through `filter`, before it is hashed and signed.
 fn build_outside_packet(
     commit: &ParsedCommit,
-    outside_emails: &[String],
+    filter: &EmailFilter,
     keys: &GitAuthorKeys,
     system_agent_id: Uuid,
 ) -> EpistemicPacket {
     let signer = keys.repo_root();
-    let clean = |text: &String| without_emails(text, outside_emails);
-    let clean_all = |texts: &[String]| texts.iter().map(clean).collect::<Vec<_>>();
-    let commit = &ParsedCommit {
-        scope: clean(&commit.scope),
-        claim_text: clean(&commit.claim_text),
-        evidence: clean_all(&commit.evidence),
-        reasoning: clean_all(&commit.reasoning),
-        verification: clean_all(&commit.verification),
-        files_changed: clean_all(&commit.files_changed),
-        ..commit.clone()
-    };
-    let mut packet = build_packet(commit, &signer, system_agent_id, None);
+    let mut packet = build_packet(&filter.commit(commit), &signer, system_agent_id, None);
     packet.claim.content = format!(
         "{} (commit {})",
         packet.claim.content,
@@ -2141,7 +2189,7 @@ fn build_outside_packet(
     );
     if let Some(properties) = packet.claim.properties.as_mut() {
         properties["git_author"] = serde_json::json!({
-            "name": storable_author_name(&commit.author_name),
+            "name": filter.name(&commit.author_name),
             "key": hex::encode(keys.author(&commit.author_email).public_key()),
         });
     }
@@ -3124,17 +3172,16 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         author_ids.get(&hex::encode(key)).copied()
     };
 
-    // The PR node repeats what a contributor wrote about the PR, so the
-    // outside contributors' addresses are taken out of it as well.
+    // Every text of the run is filtered, not only the outside contributors'
+    // own: the PR node and a colleague's commit may repeat their addresses.
     let outside_emails: Vec<String> = commits
         .iter()
         .filter(|c| author_id_of(c).is_none())
         .map(|c| c.author_email.clone())
         .collect();
-    if !outside_emails.is_empty() {
-        meta.title = without_emails(&meta.title, &outside_emails);
-        meta.body = without_emails(&meta.body, &outside_emails);
-    }
+    let filter = EmailFilter::new(&outside_emails)?;
+    meta.title = filter.text(&meta.title);
+    meta.body = filter.text(&meta.body);
 
     // Every agent the run writes as, checked before the first write.
     let run_agents = vec![
@@ -3159,7 +3206,9 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             "notice: commit {} is credited to the system agent: its git author {} (public_key \
              {}) has no linked agent",
             prefix_on_char_boundary(&commit.hash, 12),
-            storable_author_name(&commit.author_name).unwrap_or("(name withheld)"),
+            filter
+                .name(&commit.author_name)
+                .unwrap_or("(name withheld)"),
             hex::encode(author_keys.author(&commit.author_email).public_key()),
         );
     }
@@ -3210,12 +3259,12 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         let (signer, packet) = match author_id_of(commit) {
             Some(author_id) => {
                 let signer = author_keys.author(&commit.author_email);
-                let packet = build_packet(commit, &signer, author_id, None);
+                let packet = build_packet(&filter.commit(commit), &signer, author_id, None);
                 (signer, packet)
             }
             None => (
                 author_keys.repo_root(),
-                build_outside_packet(commit, &outside_emails, &author_keys, repo_root_id),
+                build_outside_packet(commit, &filter, &author_keys, repo_root_id),
             ),
         };
         let commit_label = format!("repo:{repo_slug}");

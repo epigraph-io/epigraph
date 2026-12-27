@@ -171,15 +171,23 @@ registers no agent for a git author.
 
 - The claim's `git_author` property says who wrote the commit: `name`, the git
   author name, and `key`, the author's public key. The key is the same for all
-  of that author's commits. The email is not stored, and nobody can check a
-  guess of it against the key without the author key file. `name` is null when
-  the git name holds an `@`, as an email address does. A commit credited to its
-  own author has no `git_author`.
-- The contributor's email is also taken out of the commit's text and of the pull
-  request's title and body, with every other address in angle brackets
-  (`Signed-off-by: Name <address>`); `(email withheld)` stands in its place. An
-  address of someone else in running text is kept, and the commits of your own
-  authors are stored as written.
+  of that author's commits. `name` is null when the git name holds an `@` or
+  spells the author's address. A commit credited to its own author has no
+  `git_author`.
+- `git_author` does not hold the email. The key cannot be computed from an
+  address, or turned back into one, without the author key file. It does not
+  make the author anonymous: the claim names the commit, so whoever has the
+  repository reads the address there, and the key then marks that author's other
+  commits.
+- In a pull request with such a commit, `(email withheld)` replaces addresses in
+  the title, the body and the text of every commit, your own authors' included:
+  - the outside contributors' own addresses, in any case, also written with
+    `%40`, `&#64;`, `\@` or ` at `, or with spaces around the `@`;
+  - anyone's address alone in angle brackets (`Signed-off-by: Name <address>`)
+    or in round ones.
+
+  Any other address in running text is kept, and other spellings of these may
+  be. A pull request without an outside contributor is stored as written.
 - The claim's content ends with `(commit <first 12 digits of the sha>)`, so two
   contributors' commits with the same header stay two claims.
 - The run prints a `notice:` line for each such commit, and the reconciler logs

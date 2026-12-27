@@ -3718,21 +3718,68 @@ fn a_refs_line_is_read_wherever_the_commit_lint_accepts_it() {
 }
 
 #[test]
-fn only_addresses_are_taken_out_of_an_outside_contributors_text() {
-    let emails = ["ada@example.com".to_string(), "root".to_string()];
-    for (text, kept) in [
-        (
-            "ada@example.com, ADA@EXAMPLE.COM",
-            "(email withheld), (email withheld)",
-        ),
-        ("é <bob@example.com> é", "é <(email withheld)> é"),
-        ("a < b <cy@example.com>", "a < b <(email withheld)>"),
-        // Not addresses: a pinned action, a link, a type, a plain word.
-        ("uses actions/checkout@v4", "uses actions/checkout@v4"),
-        ("<https://example.com/@ada>", "<https://example.com/@ada>"),
-        ("Vec<u8> <@ada> <open", "Vec<u8> <@ada> <open"),
-        ("run as root", "run as root"),
+fn only_addresses_are_taken_out_of_the_text_of_a_run_with_an_outside_contributor() {
+    let own = [
+        "ada@example.com",
+        "ada@example.com.au",
+        "éva@example.com",
+        "cy@build",
+        "root",
+        "@",
+        "x@",
+    ]
+    .map(String::from);
+    let filter = EmailFilter::new(&own).unwrap();
+    for text in [
+        "ada@example.com",
+        "ADA@EXAMPLE.COM",
+        "ada@example.com.au",
+        "ÉVA@example.com",
+        "ada%40example.com",
+        "ada&#64;example.com",
+        "ada\\@example.com",
+        "ada\u{ff20}example.com",
+        "ada @ example.com",
+        "ada@\n  example.com",
+        "ada at example.com",
+        "(cy@example.com)",
+        "( mailto:cy@example.com )",
     ] {
-        assert_eq!(without_emails(text, &emails), kept);
+        assert_eq!(
+            filter.text(&format!("é {text}, é")),
+            format!("é {EMAIL_WITHHELD}, é"),
+            "{text}"
+        );
     }
+    for text in [
+        "cy@example.com",
+        " cy@example.com ",
+        "mailto:cy@example.com",
+    ] {
+        assert_eq!(
+            filter.text(&format!("a < b <{text}>")),
+            format!("a < b <{EMAIL_WITHHELD}>"),
+            "{text}"
+        );
+    }
+    // Not addresses: a pinned action, a link, a type, a version, plain words.
+    // The last two are the limits the guide states.
+    for text in [
+        "uses actions/checkout@v4 (actions/checkout@v4.1) (serde@1.0.2)",
+        "<https://example.com/@ada>",
+        "Vec<u8> <@ada> <open",
+        "run as root, data at example.com",
+        "look at the cy at build",
+        "reported by cy@example.com",
+        "ada\u{200b}@example.com",
+    ] {
+        assert_eq!(filter.text(text), text);
+    }
+    assert_eq!(filter.name(" Ada Example "), Some("Ada Example"));
+    for name in ["", " ", "ada@home", "Ada at example.com"] {
+        assert_eq!(filter.name(name), None, "{name:?}");
+    }
+    // A run without an outside contributor stores its text as written.
+    let none = EmailFilter::new(&[]).unwrap();
+    assert_eq!(none.text("<cy@example.com>"), "<cy@example.com>");
 }
