@@ -65,7 +65,7 @@ use epigraph_cli::atlas_undo::{reverse_run, ApplyKind};
 use epigraph_db::repos::atlas_leaf::ATLAS_LEAF_NODE_CAP;
 use uuid::Uuid;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "atlas_meaning",
     about = "Export a map's themes for the off-box \"by meaning\" clustering, apply its \

@@ -216,7 +216,7 @@ class TestEquationsTex(unittest.TestCase):
         intro, method = (s["paragraphs"][0]["text"] for s in doc["sections"])
         self.assertIn("given by $E=mc^2$ where", intro, "alttext wins over the presentation tree")
         self.assertIn("photon is $p=(E)/(c)$ in natural form", intro, "mfrac linearised")
-        self.assertIn("such as [equation] has no linear form", method, "unknown <mtable>")
+        self.assertIn("such as [equation] has no linear form", method, "unknown <menclose>")
         body = _paragraph_text(doc)
         self.assertNotIn("nav junk", body)
         self.assertNotIn("$x$", body, "<math> inside <footer> stays skipped")
@@ -236,10 +236,12 @@ class TestEquationsTex(unittest.TestCase):
         self.assertIn("charges is $F=(kq_{1}q_{2})/(r^{2})$, where", p1, "msub/msup/mfrac")
         self.assertIn("gives $r=sqrt(kq^{2}/F)$ in standard", p2, "msqrt")
         self.assertIn(r"as $k = \frac{1}{4\pi\varepsilon_0}$ in vacuum", p3, "TeX annotation")
-        self.assertIn("such as [equation] when", p4, "unknown <mtable> -> placeholder")
+        self.assertIn("such as [equation] when", p4, "unknown <menclose> -> placeholder")
         self.assertIn("the sum $F_{net}$ of all", p5, "list items get the mode")
         self.assertEqual(table, "Table: Charge of the electron $q_{e}$ — electron | $-1.6$")
         self.assertTrue(definition.endswith("with magnitude $(kqQ)/(r^{2})$"), "glossary")
+        self.assertEqual(doc["source"]["metadata"]["equations"],
+                         {"total": 8, "tex": 7, "marker": 1, "left_out": {}})
         (FIX / "sample_openstax_equations_extraction.json").write_text(_dump(doc))
 
     def test_an_unknown_mode_is_refused(self):
@@ -285,10 +287,11 @@ _CNXML_TAIL = "</section></content></document>"
 
 
 class TestTexModeKeepsTheOffModeStructure(unittest.TestCase):
-    """The parsers' length / transitional / heading gates are evaluated on the
-    off-mode text, so --equations=tex keeps exactly the sections and
-    paragraphs the default keeps and changes only their text. Each input sits
-    next to a gate so the rendered TeX alone would move it across."""
+    """--equations=tex never loses a paragraph the default keeps. In HTML the
+    length / heading gates are evaluated on the off-mode text, so both modes
+    keep the same sections. In CNXML a <para> that holds an equation is kept
+    whatever its length, and a math-free one is gated as in the default. Each
+    input sits next to a gate so the rendered TeX alone would move it across."""
 
     def _module(self, para_xml: str, equations: str):
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,43 +309,51 @@ class TestTexModeKeepsTheOffModeStructure(unittest.TestCase):
         (block,) = self._module(para_xml, "off").content_blocks or [{"text": ""}]
         return len(block["text"])
 
-    def test_cnxml_50_char_block_gate_uses_the_off_text(self):
+    def test_cnxml_50_char_block_gate_never_drops_an_equation(self):
         # 54 chars off ("[equation]"), 47 in tex ("$F$"): kept in both modes.
         shrink = '<para id="a">The force on the charge is written here as <m:math><m:mi>F</m:mi></m:math>.</para>'
-        # 30 chars off, 53 in tex: dropped in both modes.
+        # 30 chars off: dropped by the default, kept for its equation in tex.
         grow = ('<para id="b">The relation <m:math alttext="E^{2}=(pc)^{2}+(m_{0}c^{2})^{2}">'
                 "<m:mi>E</m:mi></m:math> holds.</para>")
-        for xml, kept in ((shrink, 1), (grow, 0)):
+        # 37 chars and no equation: dropped in both modes.
+        prose = '<para id="c">The relation holds for every charge.</para>'
+        for xml, kept in ((shrink, (1, 1)), (grow, (0, 1)), (prose, (0, 0))):
             with self.subTest(xml=xml):
                 off = self._module(xml, "off").content_blocks
                 tex = self._module(xml, "tex").content_blocks
-                self.assertEqual((len(off), len(tex)), (kept, kept))
+                self.assertEqual((len(off), len(tex)), kept)
         self.assertIn("as $F$.", self._module(shrink, "tex").content_blocks[0]["text"])
 
-    def test_cnxml_80_char_paragraph_gate_uses_the_off_text(self):
+    def test_cnxml_80_char_paragraph_gate_never_drops_an_equation(self):
         # 83 chars off, 76 in tex: a paragraph in both modes.
         shrink = ('<para id="a">The net force on the small test charge in this setup is written '
                   "as <m:math><m:mi>F</m:mi></m:math> here.</para>")
-        # 58 chars off, 81 in tex: no paragraph in either mode.
+        # 58 chars off: a paragraph only in tex, for its equation.
         grow = ('<para id="b">The relativistic energy of a moving body obeys '
                 '<m:math><m:semantics><m:mi>E</m:mi><m:annotation encoding="TeX">'
                 "E^{2}=(pc)^{2}+(m_{0}c^{2})^{2}</m:annotation></m:semantics></m:math>.</para>")
         self.assertTrue(80 <= self._off_len(shrink) < 87 and 50 <= self._off_len(grow) < 80)
-        for xml, kept in ((shrink, 1), (grow, 0)):
+        # 62 chars and no equation: in neither mode.
+        prose = '<para id="c">The relativistic energy of a moving body is always positive.</para>'
+        self.assertTrue(50 <= self._off_len(prose) < 80)
+        for xml, kept in ((shrink, (1, 1)), (grow, (0, 1)), (prose, (0, 0))):
             with self.subTest(xml=xml):
-                self.assertEqual(len(self._cnxml_paragraphs(xml, "off")), kept)
-                self.assertEqual(len(self._cnxml_paragraphs(xml, "tex")), kept)
+                self.assertEqual(
+                    (len(self._cnxml_paragraphs(xml, "off")), len(self._cnxml_paragraphs(xml, "tex"))), kept)
         (text,) = self._cnxml_paragraphs(shrink, "tex")
         self.assertTrue(text.endswith("written as $F$ here."), text)
 
-    def test_cnxml_transitional_filter_uses_the_off_text(self):
-        # Off: one period and a leading "See" -> transitional, dropped. The
-        # rendered TeX adds three periods, which alone would make it pass.
+    def test_cnxml_transitional_filter_never_drops_an_equation(self):
+        # Off: one period and a leading "See" -> transitional, dropped.
         xml = ('<para id="t">See the figure for the field strength measured at each of the probe '
                'positions, which is <m:math alttext="E = 1.5, 2.5, 3.5"><m:mi>E</m:mi></m:math>.</para>')
         self.assertGreaterEqual(self._off_len(xml), 80)
         self.assertEqual(self._cnxml_paragraphs(xml, "off"), [])
-        self.assertEqual(self._cnxml_paragraphs(xml, "tex"), [])
+        (text,) = self._cnxml_paragraphs(xml, "tex")
+        self.assertTrue(text.endswith("which is $E = 1.5, 2.5, 3.5$."), text)
+        prose = xml.replace('<m:math alttext="E = 1.5, 2.5, 3.5"><m:mi>E</m:mi></m:math>', "uniform")
+        for equations in ("off", "tex"):
+            self.assertEqual(self._cnxml_paragraphs(prose, equations), [])
 
     def _html_sections(self, body: str, equations: str) -> list[tuple[str, str]]:
         html = f"<html><body><h1>T</h1>{body}</body></html>"
@@ -378,6 +389,166 @@ class TestTexModeKeepsTheOffModeStructure(unittest.TestCase):
                 self.assertEqual([a["name"] for a in doc["source"]["authors"]], ["Ann Lee"])
 
 
+def _eq(name: str) -> str:
+    return f'<m:math alttext="{name}"><m:mi>{name}</m:mi></m:math>'
+
+
+_LONG = ("A sentence of ordinary prose that is long enough to pass both of the length gates "
+         "without any equation in it.")
+
+
+# One small fixture per container: (name, CNXML, the tex paragraphs in order,
+# the equations left out by container). Every <math> is named by its alttext.
+_CONTAINERS = [
+    ("equation after a para", f"<para>{_LONG}</para><equation>{_eq('a')}</equation><equation>{_eq('b')}</equation>"
+     f"<para>where {_eq('c')} is a length.</para>", [f"{_LONG} $a$ $b$", "where $c$ is a length."], {}),
+    ("equation alone", f"<figure/><equation>{_eq('a')}</equation>", ["$a$"], {}),
+    ("list", f"<list><item>first {_eq('a')}</item><item>second<equation>{_eq('b')}</equation></item></list>",
+     ["first $a$; second$b$"], {}),
+    ("figure caption", f"<figure><media/><caption>The force {_eq('a')}</caption></figure>", ["The force $a$"], {}),
+    ("table without a caption", f"<table><title>Forces</title><tgroup><tbody><row><entry>net</entry>"
+     f"<entry>{_eq('a')}</entry></row></tbody><tfoot><row><entry>{_eq('b')}</entry></row></tfoot></tgroup></table>",
+     ["Table: Forces — net | $a$; $b$"], {}),
+    ("table with many rows", "<table><caption>Long</caption><tgroup><tbody>"
+     + "".join(f"<row><entry>{'x' * 200}</entry><entry>{_eq(f'r{i}')}</entry></row>" for i in range(9))
+     + "</tbody></tgroup></table>",
+     ["Table: Long — " + "; ".join(f"{'x' * 200} | $r{i}$" for i in range(9))], {}),
+    ("note", f'<note class="tips"><title>Tip</title><para>Use {_eq("a")}.</para><para>{_LONG}</para>'
+     f"<note><equation>{_eq('b')}</equation></note></note>", ["Use $a$.", _LONG, "$b$"], {}),
+    ("note inside a para", f"<para>{_LONG}<note><para>Recall {_eq('a')}.</para></note></para>",
+     [_LONG, "Recall $a$."], {}),
+    ("example", f"<example><para>Find {_eq('a')}.</para><exercise><problem><para>Two forces act.</para>"
+     f"<list><item>a. Which is bigger?</item><item>b. How big is it?</item></list></problem>"
+     f"<solution><para>a. The first.</para><equation>{_eq('b')}</equation></solution></exercise></example>",
+     ["Find $a$.", "Two forces act. a. Which is bigger?; b. How big is it? a. The first. $b$"], {}),
+    ("math-free exercise in an example", f"<example><para>Find {_eq('a')}.</para><exercise><problem>"
+     f"<para>{_LONG}</para></problem></exercise></example>", ["Find $a$."], {}),
+    ("worked-example note", '<note class="worked-example os-interactive"><exercise><problem><para>Find '
+     f"{_eq('a')}.</para></problem><solution><para>It is {_eq('b')}.</para></solution>"
+     f"<commentary><para>So {_eq('c')}.</para></commentary></exercise></note>",
+     ["Find $a$. It is $b$. So $c$."], {}),
+    ("math-free data and caption in a worked exercise", "<example><exercise><problem><para>Compare.</para>"
+     "<table><tgroup><tbody>" + "".join(f"<row><entry>day {i}</entry><entry>{'9' * 150}</entry></row>" for i in range(8))
+     + "</tbody></tgroup></table><table><title>Costs</title></table>"
+     "<figure><media/><caption>The plot.</caption></figure></problem>"
+     f"<solution><para>It is {_eq('a')}.</para></solution></exercise></example>",
+     ["Compare. Table: " + "; ".join(f"day {i} | {'9' * 150}" for i in range(8))
+      + " Table: Costs The plot. It is $a$."], {}),
+    ("teacher notes", f'<note class="os-teacher"><para>Ask for {_eq("a")}.</para><para>{_LONG}</para>'
+     f'<exercise><problem><para>{_eq("b")}</para></problem></exercise></note>'
+     f'<note class="Teacher-demonstration"><note><equation>{_eq("c")}</equation></note></note>', [],
+     {"teacher note": 3}),
+    ("teacher notes nested in kept blocks", f"<para>{_LONG}<note class=\"os\u2010teacher\"><para>Ask {_eq('a')}.</para>"
+     f"</note></para><note><para>Use {_eq('b')}.</para><note class=\"os-teacher\"><para>Tell {_eq('c')}.</para></note>"
+     f"</note><example><exercise><problem><para>Find it.</para><note class=\"os-teacher\"><para>Hint {_eq('d')}.</para>"
+     f"<para>Praise them.</para></note></problem><solution><para>{_eq('e')}</para></solution></exercise></example>",
+     [_LONG, "Use $b$.", "Find it. $e$"], {"teacher note": 3}),
+    ("a note with only a teacher's equation", f"<note><para>{_LONG}</para><note class=\"os-teacher\">"
+     f"<para>{_eq('a')}</para></note></note>", [], {"teacher note": 1}),
+    ("student exercise", f"<exercise><problem><para>What is {_eq('a')}?</para>"
+     f"<note><para>Use {_eq('b')}.</para></note></problem><solution><para>{_eq('c')}</para></solution></exercise>",
+     [], {"exercise": 3}),
+    ("student exercise in a note", f'<note class="try"><para>{_LONG}</para><exercise><problem><para>What is '
+     f"{_eq('a')}?</para></problem></exercise></note>", [], {"exercise": 1}),
+    ("skipped section", f'<section class="references"><para>See {_eq("a")}.</para></section>', [],
+     {"section:references": 1}),
+    ("media", f"<para>{_LONG}<media>{_eq('a')}</media></para>", [_LONG], {"para": 1}),
+]
+
+
+class TestEveryEquationIsKeptOrCounted(unittest.TestCase):
+    """--equations=tex: an equation is in the text, or an '[equation]' marker,
+    or counted as left out with its container; never silently gone."""
+
+    def _doc(self, content: str, equations: str = "tex", extra_module: str = "") -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _openstax_repo(Path(tmp), "sample_openstax_module.cnxml")
+            (repo / "modules" / "m1" / "index.cnxml").write_text(_CNXML_HEAD + content + _CNXML_TAIL)
+            if extra_module:
+                (repo / "modules" / "m2").mkdir()
+                (repo / "modules" / "m2" / "index.cnxml").write_text(_CNXML_HEAD + extra_module + _CNXML_TAIL)
+                col = repo / "collections" / "s.collection.xml"
+                col.write_text(col.read_text().replace("<col:content>", '<col:content><col:module document="m2"/>', 1))
+            book = extract_textbook.parse_books_xml(repo)[0]
+            return extract_textbook.book_to_document_extraction(repo, book, equations=equations).to_dict()
+
+    def _texts(self, doc: dict) -> list[str]:
+        return [p["text"] for s in doc["sections"] for p in s["paragraphs"]]
+
+    def test_each_container(self):
+        for name, xml, expected, left_out in _CONTAINERS:
+            with self.subTest(container=name):
+                doc = self._doc(xml)
+                _assert_canonical(doc)
+                self.assertEqual(self._texts(doc), expected)
+                total = xml.count("<m:math")
+                self.assertEqual(
+                    doc["source"]["metadata"]["equations"],
+                    {"total": total, "tex": total - sum(left_out.values()), "marker": 0, "left_out": left_out})
+
+    def test_the_default_mode_still_leaves_them_out(self):
+        for name, xml, _, _ in _CONTAINERS:
+            with self.subTest(container=name):
+                doc = self._doc(xml, equations="off")
+                self.assertNotIn("equations", doc["source"]["metadata"])
+                for text in self._texts(doc):
+                    self.assertTrue(text == _LONG or text.startswith("Table: Long"), text)
+
+    def test_the_counts_add_up_and_a_marker_is_visible(self):
+        # All containers in one module, with an equation render_math cannot do.
+        bad = "<m:math><m:menclose><m:mi>z</m:mi></m:menclose></m:math>"
+        content = "".join(f"<section>{xml}</section>" for _, xml, _, _ in _CONTAINERS)
+        doc = self._doc(content + f"<section><equation>{bad}</equation></section>",
+                        extra_module=f"<para>{_eq('z')}</para>")
+        counts = doc["source"]["metadata"]["equations"]
+        self.assertEqual(counts["total"], content.count("<m:math") + 2)
+        self.assertEqual(counts["marker"], 1)
+        self.assertEqual(counts["left_out"], {
+            "exercise": 4, "section:references": 1, "para": 1, "module outside a chapter": 1,
+            "teacher note": 7})
+        self.assertEqual(counts["total"], counts["tex"] + counts["marker"] + sum(counts["left_out"].values()))
+        body = " ".join(self._texts(doc))
+        self.assertEqual(body.count("$"), 2 * counts["tex"], "each one once")
+        self.assertEqual(body.count("[equation]"), counts["marker"])
+
+    def test_deeply_nested_notes_are_counted_not_fatal(self):
+        # The default never enters a note, so it reads such a file; tex mode must too.
+        depth = 3000
+        for opened, closed in (("<note>", "</note>"), ("<para><note>", "</note></para>")):
+            with self.subTest(nesting=opened):
+                xml = (f"<para>{_LONG}</para><note><para>Near {_eq('a')}.</para></note>" + opened * depth
+                       + f"<para>Deep {_eq('b')}.</para>" + closed * depth)
+                doc = self._doc(xml)
+                self.assertEqual(self._texts(doc), [_LONG, "Near $a$."])
+                (left_out,) = [doc["source"]["metadata"]["equations"]["left_out"]]
+                self.assertEqual(sum(left_out.values()), 1)
+                self.assertEqual(self._texts(self._doc(xml, equations="off")), [_LONG])
+
+    def test_the_count_is_of_the_text_not_of_a_second_rendering(self):
+        # At the recursion limit a second rendering can differ from the one in
+        # the text; here the second call always does.
+        calls = []
+
+        def once(math_el):
+            calls.append(math_el)
+            return "$a$" if calls.count(math_el) == 1 else "[equation]"
+
+        with mock.patch.object(extract_textbook, "render_math", once):
+            doc = self._doc(f"<para>{_LONG} {_eq('a')}</para>")
+        self.assertEqual(self._texts(doc), [f"{_LONG} $a$"])
+        self.assertEqual(doc["source"]["metadata"]["equations"],
+                         {"total": 1, "tex": 1, "marker": 0, "left_out": {}})
+
+    def test_the_cli_reports_the_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _openstax_repo(Path(tmp) / "repo", "sample_openstax_equations_module.cnxml")
+            argv = ["extract_textbook.py", str(repo), "--output", str(Path(tmp) / "out"), "--equations=tex"]
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
+                extract_textbook.main()
+        self.assertIn("Equations: 8 in the source, 7 as TeX, 1 as [equation], 0 left out\n", out.getvalue())
+
+
 class TestRenderMath(unittest.TestCase):
     """The shapes the fixtures do not reach."""
 
@@ -405,10 +576,75 @@ class TestRenderMath(unittest.TestCase):
             "$a+b$",
         )
 
+    def test_the_shapes_textbook_mathml_uses(self):
+        x, y, two = "<mi>x</mi>", "<mi>y</mi>", "<mn>2</mn>"
+        for xml, tex in (
+            (f"<mover>{x}<mo>\u00af</mo></mover>", r"\bar{x}"),
+            (f"<mover><mrow>{x}{y}</mrow><mo>\u00af</mo></mover>", r"\overline{xy}"),
+            (f"<mover>{x}<mo>\u2192</mo></mover>", r"\vec{x}"),
+            (f"<mover>{x}<mo>^</mo></mover>", r"\hat{x}"),
+            (f"<mover>{x}{two}</mover>", r"\overset{2}{x}"),
+            (f"<munder><mo>\u2211</mo>{x}</munder>{y}", "\u2211_{x}y"),
+            (f"<munder>{x}{two}</munder>", r"\underset{2}{x}"),
+            (f"<munder>{x}<mo>_</mo></munder>", r"\underline{x}"),
+            (f"<munderover><mo>\u2211</mo>{x}{two}</munderover>", "\u2211_{x}^{2}"),
+            (f"<munderover>{y}{x}{two}</munderover>", r"\overset{2}{\underset{x}{y}}"),
+            (f"<mfenced>{x}{y}</mfenced>", "(x,y)"),
+            (f'<mfenced open="{{" close="}}" separators="|;">{x}{y}{two}{x}</mfenced>', "{x|y;2;x}"),
+            (f"<mmultiscripts>{x}{two}<none/><mprescripts/><none/>{y}</mmultiscripts>", "{}^{y}x_{2}"),
+            (f"<mroot>{x}{two}</mroot>", r"\sqrt[2]{x}"),
+            (f"<mtext>a</mtext><mspace/>{x}", "a x"),
+            (f"<mn>$5.00</mn><mo>+</mo>{x}", r"\$5.00+x"),
+            (f"<mtable><mtr><mtd>{x}<mo>=</mo>{y}</mtd></mtr></mtable>", r"\begin{matrix} x=y \end{matrix}"),
+            (f"<munder><mo>\u2211 \u200b</mo>{x}</munder>", "\u2211_{x}"),
+            (f"<mtable><mtr><mtd>{x}</mtd><mtd>{y}</mtd></mtr><mtr><mtd>{two}</mtd></mtr></mtable>",
+             r"\begin{matrix} x & y \\ 2 \end{matrix}"),
+        ):
+            with self.subTest(xml=xml):
+                self.assertEqual(self._render(f"<math>{xml}</math>"), f"${tex}$")
+
+    def test_a_fraction_keeps_its_grouping(self):
+        # (a)/(b) reads as a division, so it needs parentheses wherever the bar
+        # grouped it more tightly than the text around it does.
+        half = "<mfrac><mi>a</mi><mi>b</mi></mfrac>"
+        x, two = "<mi>x</mi>", "<mn>2</mn>"
+        for xml, tex in (
+            (f"<mi>ln</mi>{half}", "ln((a)/(b))"),
+            (f"<mrow><mi>arccos</mi><mo>\u2061</mo></mrow><mstyle>{half}</mstyle>", "arccos\u2061((a)/(b))"),
+            (f"<msup><mi>sin</mi>{two}</msup><mspace/>{half}", "sin^{2} ((a)/(b))"),
+            (f"<msub><mi>log</mi>{two}</msub><mo>-</mo>{half}", "log_{2}-((a)/(b))"),
+            (f"<mn>3</mn><mtext>cos</mtext>{two}{x}{half}", "3cos2x((a)/(b))"),
+            (f"{x}<mo>/</mo>{half}", "x/((a)/(b))"),
+            (f"{half}<mo>!</mo>", "((a)/(b))!"),
+            (f"<msup>{half}{two}</msup>", "((a)/(b))^{2}"),
+            (f"<msup><mrow>{half}</mrow>{two}</msup>", "((a)/(b))^{2}"),
+            (f"<mtable><mtr><mtd><mi>ln</mi>{half}</mtd></mtr></mtable>",
+             r"\begin{matrix} ln((a)/(b)) \end{matrix}"),
+            # Unchanged: the text already groups like the bar.
+            (f"<mo>-</mo>{half}", "-(a)/(b)"),
+            (f"<mi>ln</mi>{x}<mo>+</mo>{half}", "lnx+(a)/(b)"),
+            (f"<mi>ln</mi><mo>(</mo>{x}<mo>)</mo>{half}", "ln(x)(a)/(b)"),
+            (f"<mi>ln</mi><mfenced>{x}</mfenced>{half}", "ln(x)(a)/(b)"),
+            (f"<mi>ln</mi><mo>(</mo>{half}<mo>)</mo>", "ln((a)/(b))"),
+            (f"<mi>begin</mi>{half}", "begin(a)/(b)"),
+            (f"{two}{half}{x}", "2(a)/(b)x"),
+        ):
+            with self.subTest(xml=xml):
+                self.assertEqual(self._render(f"<math>{xml}</math>"), f"${tex}$")
+
+    def test_a_fraction_without_a_bar_is_a_binomial(self):
+        for thickness, tex in (("0", r"\binom{n}{x}"), ("0pt", r"\binom{n}{x}"), ("0.0em", r"\binom{n}{x}"),
+                               ("1", "(n)/(x)"), ("0.5pt", "(n)/(x)"), ("thin", "(n)/(x)")):
+            with self.subTest(linethickness=thickness):
+                self.assertEqual(self._render(
+                    f'<math><mfrac linethickness="{thickness}"><mi>n</mi><mi>x</mi></mfrac></math>'), f"${tex}$")
+
     def test_unlinearisable_trees_fall_back_to_the_placeholder(self):
         for xml in (
             "<math><msup><mi>x</mi></msup></math>",  # wrong arity
-            "<math><mi>x</mi><mover><mi>x</mi><mo>^</mo></mover></math>",  # unknown element
+            "<math><mi>x</mi><menclose><mi>x</mi></menclose></math>",  # unknown element
+            "<math><mtable><mi>x</mi></mtable></math>",  # not rows
+            "<math><mtable><mtr><mtd/></mtr></mtable></math>",  # an empty table
             "<math></math>",  # nothing to render
         ):
             with self.subTest(xml=xml):

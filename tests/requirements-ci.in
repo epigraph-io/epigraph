@@ -22,3 +22,8 @@ umap-learn==0.5.11
 numba==0.64.0
 # tests/theme (scripts/atlas_links_core.py: Louvain communities, BSD-3)
 networkx==3.6.1
+# tests/ci/test_ns_vocabulary.py (the JSON-LD context, JSON Schema and SHACL
+# shapes under ns/)
+jsonschema==4.26.0
+rdflib==7.6.0
+pyshacl==0.40.2

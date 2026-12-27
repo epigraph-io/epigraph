@@ -161,9 +161,13 @@
 //!      pair, so an atom the model returns identically (and `if_not_exists`
 //!      hands back) gets no second edge beside a hidden one, also under
 //!      `--redecompose --include-decomposed`;
-//!    * it only reads the parent (a world-owned public claim, or another
-//!      group's): the definer answers nothing, and the run decomposes the
-//!      parent again, as before. Where the hidden edge points at a private
+//!    * it only reads the parent and a group owns it: the run cannot write a
+//!      link from it (migration 482, `LNK01`), so selection skips it before
+//!      any model call (`skipped_parent_not_written`) and `--apply-plan`
+//!      refuses its line (`ParentNotWritten`). The maintenance path decomposes
+//!      such parents;
+//!    * it only reads the parent and the world owns it: the definer answers
+//!      nothing, and the run decomposes the parent again, as before. Where the hidden edge points at a private
 //!      atom, the result is a second set of public atoms. Where it points at
 //!      a PUBLIC atom and the model returns the same text, `if_not_exists`
 //!      returns that same atom, and the edge dedup probe
@@ -721,13 +725,26 @@ fn resolve_service_credentials(
 /// service-client credentials. Never a bare empty string —
 /// [`resolve_auth_plan`] only returns this once at least one usable auth
 /// path exists.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum AuthPlan {
     UseToken(String),
     Mint {
         client_id: String,
         client_secret: String,
     },
+}
+
+impl std::fmt::Debug for AuthPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UseToken(_) => f.write_str("UseToken(<redacted>)"),
+            Self::Mint { client_id, .. } => f
+                .debug_struct("Mint")
+                .field("client_id", client_id)
+                .field("client_secret", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 /// Fail-fast reason: neither an explicit token nor a client-credentials pair
@@ -1593,10 +1610,12 @@ fn report_selection(
     let atomic = count(|w| matches!(w, Ineligible::LooksAtomic { .. }));
     let judged = count(|w| matches!(w, Ineligible::JudgedAtomic));
     let unseen = count(|w| matches!(w, Ineligible::DecomposedOutOfView));
+    let not_written = count(|w| matches!(w, Ineligible::ParentNotWritten));
     eprintln!(
         "selection: priority={priority:?}{} scanned={} chosen={} skipped_backlog={backlog} \
          skipped_looks_atomic={atomic} skipped_judged_atomic={judged} \
-         skipped_not_public={not_public} skipped_decomposed_unseen={unseen}",
+         skipped_not_public={not_public} skipped_decomposed_unseen={unseen} \
+         skipped_parent_not_written={not_written}",
         if explicit { " (ids-file order)" } else { "" },
         sel.scanned,
         sel.chosen.len(),
@@ -1819,6 +1838,26 @@ mod tests {
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn debug_leaves_out_the_token_of_an_auth_plan() {
+        let shown = format!("{:?}", AuthPlan::UseToken("marker-value".into()));
+        assert!(shown.contains("UseToken"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
+
+    #[test]
+    fn debug_leaves_out_the_client_secret_of_an_auth_plan() {
+        let shown = format!(
+            "{:?}",
+            AuthPlan::Mint {
+                client_id: "client-1".into(),
+                client_secret: "marker-value".into()
+            }
+        );
+        assert!(shown.contains("client-1"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     // --- mode resolution ---
 

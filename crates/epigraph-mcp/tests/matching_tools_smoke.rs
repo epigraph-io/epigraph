@@ -579,6 +579,90 @@ async fn set_level(pool: &PgPool, claim: Uuid, level: serde_json::Value) {
     .expect("set level");
 }
 
+/// A candidate the verifier declined is listed as such and not promoted, also
+/// when the note lands on a row that was there before, with a verdict of its own
+/// or not. With a later verdict it is promoted with that verdict's edge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn decide_match_candidate_refuses_to_promote_a_declined_pair(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_server(pool.clone(), false).await;
+    let agent = insert_agent(&pool).await;
+    let repo = epigraph_db::MatchCandidateRepo::new(pool.clone());
+    let decide = |cand: Uuid, verdict: &str| {
+        let params = DecideMatchCandidateParams {
+            candidate_id: cand.to_string(),
+            verdict: verdict.into(),
+        };
+        tools::matching::decide_match_candidate(&server, &viewer, params, None)
+    };
+    for (existing, earlier) in [(false, None), (true, None), (true, Some("same"))] {
+        let (x, y) = (
+            insert_claim(&pool, agent).await,
+            insert_claim(&pool, agent).await,
+        );
+        let (a, b) = (x.min(y), x.max(y));
+        if existing {
+            let cand = insert_candidate(&pool, a, b, 0.9, "pending").await;
+            sqlx::query("UPDATE match_candidates SET verifier_verdict = $2 WHERE id = $1")
+                .bind(cand)
+                .bind(earlier)
+                .execute(&pool)
+                .await
+                .expect("earlier verdict");
+        }
+        let features = serde_json::json!({ "embed_cosine": 0.9 });
+        repo.note_declined((a, b), 0.9, features.clone(), Uuid::new_v4(), "digest")
+            .await
+            .expect("note");
+        let cand: Uuid = sqlx::query_scalar(
+            "SELECT id FROM match_candidates WHERE claim_a = $1 AND claim_b = $2",
+        )
+        .bind(a)
+        .bind(b)
+        .fetch_one(&pool)
+        .await
+        .expect("candidate");
+
+        let err = decide(cand, "promote").await.expect_err("declined");
+        assert_eq!(
+            err.data.as_ref().map(|d| &d["code"]),
+            Some(&serde_json::json!("VERIFIER_DECLINED")),
+            "{err:?}"
+        );
+        assert!(edge_relationships(&pool, a, b).await.is_empty());
+        let row = repo.get(cand).await.expect("row");
+        assert_eq!(
+            (row.status.as_str(), row.verifier_declined),
+            ("pending", true)
+        );
+        assert_eq!(row.verifier_verdict.as_deref(), earlier, "it is kept");
+
+        if existing {
+            let out = decide(cand, "reject")
+                .await
+                .expect("a rejection is allowed");
+            let shown = serde_json::to_string(&out).expect("json");
+            assert!(shown.contains("verifier_declined"), "{shown}");
+            continue;
+        }
+        repo.upsert(
+            a,
+            b,
+            0.9,
+            features,
+            "pending",
+            None,
+            Some("contradicts"),
+            None,
+        )
+        .await
+        .expect("a later verdict");
+        assert!(!repo.get(cand).await.expect("row").verifier_declined);
+        decide(cand, "promote").await.expect("it has a verdict");
+        assert_eq!(edge_relationships(&pool, a, b).await, vec!["contradicts"]);
+    }
+}
+
 /// Backlog 642a3c93: a candidate with a structural endpoint (a thesis,
 /// section or paragraph, `properties.level` 0, 1 or 2) is never promoted.
 /// Such a pair ties two documents through a generic heading or boilerplate

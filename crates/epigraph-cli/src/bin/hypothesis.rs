@@ -66,7 +66,7 @@ enum Command {
         #[arg(long, group = "tenancy", value_name = "UUID")]
         group: Option<Uuid>,
         /// Semantic search radius for neighborhood
-        #[arg(long, default_value = "0.3")]
+        #[arg(long, default_value = "0.3", value_parser = epigraph_cli::float_args::non_negative)]
         search_radius: f64,
         /// Optional research question
         #[arg(long)]

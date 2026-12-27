@@ -42,7 +42,7 @@ use epigraph_db::repos::maintenance_lock::{self, ATLAS_LAYOUT_LOCK_KEY};
 use epigraph_db::{AtlasLayoutRepository, Viewer};
 use sqlx::{Connection, PgConnection};
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "atlas_layout",
     about = "Build the shared Atlas theme layout from public claims and edges (dry run unless \

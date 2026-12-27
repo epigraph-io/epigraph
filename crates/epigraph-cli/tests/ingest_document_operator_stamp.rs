@@ -447,7 +447,21 @@ async fn an_unresolved_principal_leaves_no_stamp(pool: PgPool, body: &str) {
         edges.iter().all(|(_, _, writer, _)| writer.is_none()),
         "no writer is invented for an unresolved principal: {edges:?}"
     );
-    assert_eq!(edge_owner(&edges, "claim", "decomposes_to"), Uuid::nil());
+    // The source claim's group's (migration 482), with no principal needed.
+    let parent_group: Uuid = sqlx::query_scalar(
+        "SELECT c.owner_group_id FROM edges e JOIN claims c ON c.id = e.source_id \
+          WHERE e.target_id = $1 AND e.relationship = 'decomposes_to'",
+    )
+    .bind(claim)
+    .fetch_one(&pool)
+    .await
+    .expect("the parent's group");
+    assert!(!parent_group.is_nil(), "PREMISE: the parent has an owner");
+    assert_eq!(
+        edge_owner(&edges, "claim", "decomposes_to"),
+        parent_group,
+        "{edges:?}"
+    );
 }
 
 /// The statement fails in the database, which aborts the transaction it runs

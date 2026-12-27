@@ -1,4 +1,4 @@
-# Duplicates vs index hygiene: `mark_duplicate`, `same_as`, label dedup
+# Duplicates vs index hygiene: `mark_duplicate`, `same_as`, index labels
 
 Three things can look like "dedup":
 
@@ -14,13 +14,13 @@ or hides it. Use this page to decide.
 | You have | Use | What happens |
 |---|---|---|
 | A claim that restates another claim, and only one should stay current | `mark_duplicate(claim_id, canonical_id, reason)` | The duplicate becomes non-current, `supersedes` the canonical, and loses its embeddings (it leaves semantic recall). A `same_as` identity edge records the tool, the rule, who marked it, and your `reason` when you give one. The dedup cascade then re-points the duplicate's edges (see [What a mark moves](#what-a-mark-moves)). |
-| Many identical restatements across the corpus | `sweep_semantic_duplicates`, an operator job (the CLI on the maintenance connection; a request-serving MCP server refuses it) | Dry-run by default. It collapses only claims with identical content (the same hash), across tenants, onto the survivor it picks (highest truth value, then earliest), through the same act as `mark_duplicate`, with rule `exact_restatement`. Near-duplicates come back as merge candidates for `consolidate_claims`. |
+| Many identical restatements across the corpus | `sweep_semantic_duplicates`, an operator job (the CLI on the maintenance connection; a request-serving MCP server refuses it) | Dry-run by default. It collapses only claims with identical content (the same hash), across agents but within one owner group and one visibility, onto the survivor it picks (highest truth value, then earliest), through the same act as `mark_duplicate`, with rule `exact_restatement`. A cluster across owner groups or visibilities is held and reported in `held_cross_group`. Near-duplicates come back as merge candidates for `consolidate_claims`. |
 | 2 to 20 claims that restate ONE of them | `consolidate_claims(mode='identity', survivor_claim_id)` | No claim is written. Every other source is marked a duplicate of the survivor through `mark_duplicate`'s act: it gets the identity edge, its belief inputs pool onto the survivor, its edges move, and it can be un-marked. Every source and your authority over every pair are checked before any is marked, and the marks are one transaction: all the sources are marked or none is (a source another writer changes mid-call refuses the whole call). The sources must all be marked under one write identity, so a `claims:admin` call mixing sources whose owning group you write with sources you do not is refused; split it by owning group. |
 | 2 to 20 complementary claims that should become ONE new, merged claim | `consolidate_claims(mode='merge')` (`rewrite` is accepted as `merge`) | A new claim is written, and the sources supersede into it. Their edges move to it, but their belief inputs do not (no belief cascade follows). There is no identity edge and no un-mark: the sources are not duplicates of each other. Sources spanning two owner groups are refused. |
 | 2 to 20 claims that a new, more general claim should sum up while they stay current | `consolidate_claims(mode='abstract')` | A new claim is written and linked to each source by a `generalizes` edge marked `"moves_belief": false`, so the factor backfill and the sheaf skip it and the abstraction's confidence, which comes from the sources, is not fed back into them. Nothing is retired and no edge moves. |
 | A claim whose content is wrong or out of date | `supersede_claim` | A new version replaces it. |
 | Two claims that say the same thing but should BOTH stay current (two sources, two scopes, two owners) | A `SAME_MEANING_AS` edge, the identity assertion: MCP `link_epistemic` with `relationship: "SAME_MEANING_AS"`, or HTTP `POST /api/v1/edges` (scope `edges:write`), in that exact upper-case spelling. For EVIDENCE that the two are equivalent, the lower-case `equivalent_to` over HTTP `POST /api/v1/edges`; or `link_epistemic` with `corroborates` when one should support the other's belief. | Nothing is retired. `SAME_MEANING_AS` moves no belief. `equivalent_to` creates a belief-propagation `evidential_support` factor (strength 0.95), and `corroborates` moves belief too. |
-| Items of an operational index family (a lead list, a tracker): duplicates, past-due items, partial retirements | `plan_label_dedup`, then `apply_label_dedup` | Duplicates are marked through `mark_duplicate`'s act, and the rest is label bookkeeping. See [label-dedup.md](label-dedup.md). |
+| Items of an operational index family (a lead list, a tracker): duplicates, past-due items, partial retirements | `mark_duplicate` for each duplicate, `update_labels` for the rest | A marked duplicate leaves the index because it is not current; past-due and retired items are label bookkeeping. The kernel has no family planner (see [label-dedup.md](label-dedup.md)): the feature that keeps the index decides which items are duplicates. |
 
 ### `SAME_MEANING_AS`, `equivalent_to` and the legacy `EQUIVALENT_TO`
 
@@ -43,32 +43,28 @@ for a staged row. Use `SAME_MEANING_AS` there too.
 
 ## An un-mark is an operator job
 
-An un-mark (`unmark_duplicate`, HTTP `POST /api/v1/claims/:id/undedup`, and
-`revert_label_dedup` for a label-dedup apply) runs the dedup's reversal on
-the server's administrative (maintenance) connection. It has no deferred form.
+An un-mark (`unmark_duplicate`, HTTP `POST /api/v1/claims/:id/undedup`) runs
+the dedup's reversal on the server's administrative (maintenance) connection.
+It has no deferred form.
 
 Request-serving MCP and HTTP servers hold no maintenance connection, so there
 these calls are refused with nothing written. An operator runs the un-mark
 with the `unmark_duplicate` CLI (epigraph-cli) on the maintenance DSN, as the
 sweep runs:
 
-- `unmark_duplicate --acting-agent <operator> --claim-id <dup>` checks the
+- `unmark_duplicate --acting-agent <operator> --claim-id <dup>` checks one
   un-mark read-only and writes nothing (dry run by default). Add
   `--canonical <id>` and `--identity-edge <id>` to refuse a claim marked since
   onto another claim, or marked again.
-- `--applied-marks <file>` takes an `apply_label_dedup` response and un-marks
-  each of its marks newest first, with the canonical and identity edge the
-  apply recorded. Every mark is checked before any is un-marked; one refusal
-  writes nothing. The check refuses what the act would: a mark with no
-  in-force identity edge, and a mark with nothing to reverse it from (no
-  revert record, no open cascade, not a backfilled legacy mark). A record
-  the check cannot read (one that names no applied row) fails the whole run
-  before anything is written: exit 1, no plan. A failure only the act can
-  see (for example a revert record whose body does not parse) still stops
-  that mark after earlier ones committed: the report's `status` is then
-  `partial` and the failed step says why. Revert the apply's label
-  writes with `revert_label_dedup` and `applied_units` only, which needs no
-  maintenance connection.
+- The check refuses what the act would: a mark with no in-force identity edge,
+  and a mark with nothing to reverse it from (no revert record, no open
+  cascade, not a backfilled legacy mark). A record the check cannot read (one
+  that names no applied row) fails the run before anything is written: exit 1,
+  no plan. A failure only the act can see (for example a revert record whose
+  body does not parse) is reported with `status` `failed`, and the step says
+  why.
+- One run un-marks one claim. Undo a chain from the canonical end, one run per
+  mark (see [Picking the canonical](#picking-the-canonical)).
 - `--apply` un-marks. Each un-mark is audited as cause `undedup` naming
   `--acting-agent`, and the restored claim is re-embedded when the CLI has an
   `OPENAI_API_KEY` (otherwise `embed_backfill` fills it). It does not run
@@ -146,28 +142,21 @@ deferred, and the replay timer applies it.
 - **A duplicate is a graph fact, not a label.**
   - Mark it; never tag it `duplicate-of:<id>`.
   - Readers find a duplicate by its non-current state and its `same_as`
-    identity edge. Label dedup writes no loser label.
+    identity edge.
 - **`properties.dedup` is reserved for the dedup act.**
   - The application edge routes (create, patch) and `patch_edge` refuse it.
-  - A plain `same_as` edge, without that key, retires nothing, and neither
-    the index view nor an un-mark follows it.
+  - A plain `same_as` edge, without that key, retires nothing, and an un-mark
+    does not follow it.
   - A plain `same_as` is NOT belief-neutral: between two current claims it
     creates a belief-propagation evidential-support factor (strength 0.95).
     Use `SAME_MEANING_AS` (MCP `link_epistemic`) for a neutral identity link.
-- **Label dedup is for index families only.**
-  - Every family a profile names must declare `family_kind: "index"`, and the
-    operator must allowlist it (`EPIGRAPH_LABEL_DEDUP_INDEX_FAMILIES`).
-  - Duplicates of knowledge claims are marked with `mark_duplicate`, by a
-    caller with write authority over both claims.
-- **Label dedup never marks across owners.**
-  - It refuses any cluster whose members have more than one owner, whatever
-    the caller's grant, and lists it in `review`.
-  - A human who decides the pair is a duplicate marks it with
-    `mark_duplicate`.
 - **A marked duplicate keeps what it knew.**
   - Its fields (a later deadline, an extra id) stay on its own claim.
-  - Index readers get them through the canonical: `label_dedup_index_view`
-    (MCP), or the planner's own reads.
+  - A reader reaches them from the canonical: `get_neighborhood(node_id:
+    <canonical>, relationship: "same_as", direction: "incoming")`, then
+    `get_claim` for each non-current claim it names. That read is one hop (repeat
+    it for a duplicate of a duplicate), names a plain `same_as` link too, and
+    returns only what the caller can read.
   - Do not copy them onto the canonical as labels.
 
 ## Picking the canonical

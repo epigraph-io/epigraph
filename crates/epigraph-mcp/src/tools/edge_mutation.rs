@@ -47,10 +47,10 @@
 //! retire or relabel an edge touching a server-group-private claim it could not
 //! read.
 //!
-//! WRITE authority is the edge's OWNER (migrations 117/120, operator decision
-//! D8): an edge between two public claims is owned by its writer's group, so
-//! the writing session patches, retracts and deletes its own edge and nobody
-//! else's; a world-owned edge (legacy, principal-less, or structural) is
+//! WRITE authority is the edge's OWNER (migrations 117/120/482): an edge
+//! between two public claims is owned by the group that owns its source claim,
+//! so every session that writes for that group patches, retracts and deletes
+//! it and nobody else does; a world-owned edge (legacy, principal-less, or structural) is
 //! administrative. A write the database refuses on an edge the caller CAN read
 //! answers the explicit `not_owner` refusal naming the rule
 //! (`errors::edge_not_owner`), never "not found".

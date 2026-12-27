@@ -30,6 +30,9 @@
 //! pair onto the other. The report counts these pairs in `skipped_unmarked`,
 //! in a dry run too.
 //!
+//! An exact-restatement cluster that spans owner groups or visibilities is
+//! held: listed in `held_cross_group`, in a dry run too, and never collapsed.
+//!
 //! DRY RUN BY DEFAULT: without `--apply` it lists the clusters and writes
 //! nothing.
 //!
@@ -48,7 +51,7 @@ use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 use epigraph_db::repos::claim::KeysetPosition;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "sweep_semantic_duplicates",
     about = "Sweep one page for semantic near-duplicates and (with --apply) collapse exact \
@@ -70,7 +73,7 @@ struct Cli {
     apply: bool,
 
     /// Cosine distance below which two claims pair (default 0.10).
-    #[arg(long)]
+    #[arg(long, value_parser = epigraph_cli::float_args::finite)]
     similarity_threshold: Option<f64>,
 
     /// Page size (default 500, at most 2000).
