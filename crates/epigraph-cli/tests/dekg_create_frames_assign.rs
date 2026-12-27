@@ -274,3 +274,37 @@ fn create_frames_call_site_counts_and_propagates() {
         "the insert error must propagate with `?`, not be swallowed or defaulted"
     );
 }
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// A frame quotes and binds committed claims only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_committed_claims_qualify(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let mut claims = Vec::new();
+    for state in ["committed", "candidate", "rejected"] {
+        let claim = seed_claim(&pool, agent, &format!("dekg qualifying, {state}")).await;
+        set_review_state(&pool, claim, state).await;
+        claims.push(claim);
+    }
+    let mut tx = pool.begin().await.expect("begin");
+    let locked = epigraph_cli::dekg_frames::lock_qualifying_claims(&mut tx, &claims)
+        .await
+        .expect("lock_qualifying_claims");
+    assert_eq!(locked.into_iter().collect::<Vec<_>>(), vec![claims[0]]);
+}

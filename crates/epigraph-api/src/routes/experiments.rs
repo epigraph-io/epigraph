@@ -201,20 +201,14 @@ pub async fn hypothesize(
     // the prior and the clusters were computed over public claims only.
     let mut read = crate::routes::open_scoped_read(&state, &viewer, "hypothesize").await?;
 
-    // Find similar VISIBLE claims. Same predicate, ordering and limit as the
-    // inline statement this replaces.
-    let similar = epigraph_db::ClaimRepository::semantic_search_flat(
+    // Find similar VISIBLE, COMMITTED claims: the prior below is computed from
+    // them, and a claim nobody has committed is not evidence for it.
+    let similar = epigraph_db::ClaimRepository::semantic_search_committed(
         &mut *read,
         &viewer,
-        epigraph_db::FlatRanking::Query(&epigraph_db::pgvector_literal(&embedding)),
+        &epigraph_db::pgvector_literal(&embedding),
         search_radius,
-        None,
-        None,
-        None,
-        None,
         50,
-        None,
-        0,
     )
     .await
     .map_err(|e| ApiError::InternalError {
@@ -857,4 +851,4 @@ use chrono::Datelike;
 
 // `SimilarClaimRow` was deleted with the inline corpus scan it decoded. Its
 // replacement is `epigraph_db::SemanticFlatHit`, returned by the
-// viewer-spliced `ClaimRepository::semantic_search_flat`.
+// viewer-spliced `ClaimRepository::semantic_search_committed`.

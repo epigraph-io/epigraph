@@ -391,3 +391,37 @@ async fn persistent_candidate_table_outlives_its_transaction(pool: PgPool) {
     drop_candidate_table(&pool, &table).await.unwrap();
     assert_eq!(relations_named(&pool, &table).await, 0);
 }
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// An atom that waits for review, or was rejected, is not proposed to the
+/// model. (`rerank` selects through the same predicate.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_committed_atoms_are_bridgeable(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let mut atoms = Vec::new();
+    for state in ["committed", "candidate", "rejected"] {
+        let atom = seed_atom_with_embedding(&pool, agent, 1.0, 0.0).await;
+        set_review_state(&pool, atom, state).await;
+        atoms.push(atom);
+    }
+    let got = epigraph_cli::bridge::candidates::bridgeable_atoms(&pool, &atoms)
+        .await
+        .expect("bridgeable_atoms");
+    assert_eq!(got, vec![atoms[0]]);
+}

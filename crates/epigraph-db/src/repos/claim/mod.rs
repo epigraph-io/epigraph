@@ -2772,6 +2772,9 @@ impl ClaimRepository {
     /// never widens it, and it is what narrows an operator's maintenance
     /// viewer, whose own predicate is empty (backlog 2e64b8a2).
     ///
+    /// A neighbour that waits for review or was rejected (migration 417) counts
+    /// for no one: the score would hold what no review let in.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     pub async fn grounded_neighborhood<'e, E: sqlx::PgExecutor<'e>>(
@@ -2790,6 +2793,7 @@ impl ClaimRepository {
             FROM claims c
             WHERE c.embedding IS NOT NULL
               AND c.id != $2
+              AND c.candidate_state = 'committed'
               AND 1 - (c.embedding <=> $1::vector) >= $3
               AND EXISTS (
                   SELECT 1 FROM edges e
@@ -3937,10 +3941,52 @@ impl ClaimRepository {
             limit,
             theme_id,
             page,
+            false,
         )
         .await;
         tx.rollback().await?;
         rows
+    }
+
+    /// The `limit` COMMITTED claims nearest a query vector, viewer-filtered:
+    /// [`Self::semantic_search_flat`] for a caller that computes something
+    /// from the hits. A waiting or a rejected claim (migration 417) is left out
+    /// by the scan itself, so it takes no place in the page.
+    ///
+    /// Backs the prior of `POST /api/v1/experiments/hypothesize`.
+    ///
+    /// # Errors
+    /// As [`Self::semantic_search_flat`].
+    #[instrument(skip(executor, viewer, query))]
+    pub async fn semantic_search_committed<'a, A>(
+        executor: A,
+        viewer: &crate::visibility::Viewer,
+        query: &str,
+        min_similarity: f64,
+        limit: i64,
+    ) -> Result<Vec<SemanticFlatHit>, DbError>
+    where
+        A: sqlx::Acquire<'a, Database = sqlx::Postgres>,
+    {
+        // `begin` for the reason given in `semantic_search_flat_page`.
+        let mut tx = executor.begin().await?;
+        let page = Self::semantic_search_flat_on(
+            &mut tx,
+            viewer,
+            FlatRanking::Query(query),
+            min_similarity,
+            None,
+            None,
+            None,
+            None,
+            limit,
+            None,
+            FlatPage::Offset(0),
+            true,
+        )
+        .await;
+        tx.rollback().await?;
+        Ok(page?.hits)
     }
 
     /// [`Self::semantic_search_flat`] on an open transaction; the generic
@@ -3958,6 +4004,7 @@ impl ClaimRepository {
         limit: i64,
         theme_id: Option<Uuid>,
         page: FlatPage,
+        committed_only: bool,
     ) -> Result<SemanticFlatPage, DbError> {
         let (offset, after) = match page {
             FlatPage::Offset(o) => (o, None),
@@ -3995,6 +4042,7 @@ impl ClaimRepository {
                       AND $8::uuid IS NULL
                       AND ($10::float8 IS NULL
                            OR ((k.embedding <=> q.vec), k.id) > ($10::float8, $11::uuid))
+                      AND (NOT $12::bool OR k.candidate_state = 'committed')
                       /* {VISIBILITY:k} */
                     ORDER BY k.embedding <=> q.vec
                     LIMIT $7 + $9 + 1
@@ -4051,6 +4099,7 @@ impl ClaimRepository {
                           AND ($4::timestamptz IS NULL OR k.created_at >= $4)
                           AND ($5::timestamptz IS NULL OR k.created_at <= $5)
                           AND ($6::uuid IS NULL OR k.agent_id = $6)
+                          AND (NOT $12::bool OR k.candidate_state = 'committed')
                           /* {{VISIBILITY:k}} */
                     ),
                     page AS (
@@ -4082,9 +4131,10 @@ impl ClaimRepository {
         };
         // `{{` in the pinned template emits the single brace `splice` looks
         // for (the interpolated theme-core fragment is not a template and
-        // carries a single brace already). Every marker resolves to `$12`,
-        // after the keyset binds, which are bound (NULL or not) on every call.
-        let sql = viewer.splice(&sql, 12);
+        // carries a single brace already). Every marker resolves to `$13`,
+        // after the keyset binds, which are bound (NULL or not) on every call,
+        // and the committed-only switch.
+        let sql = viewer.splice(&sql, 13);
         // A macro, not a closure: a closure returning a query that borrows its
         // captures, held across `.await`, makes the future not `Send`.
         macro_rules! build {
@@ -4100,9 +4150,10 @@ impl ClaimRepository {
                     .bind(theme_id) // $8
                     .bind(offset) // $9
                     .bind(after_distance) // $10
-                    .bind(after_id); // $11
+                    .bind(after_id) // $11
+                    .bind(committed_only); // $12
                 if let Some(g) = viewer.group_bind() {
-                    q = q.bind(g); // $12
+                    q = q.bind(g); // $13
                 }
                 q
             }};
@@ -4191,6 +4242,8 @@ impl ClaimRepository {
     /// none. This projection handed back full 1536-d vectors for the 200 claims
     /// nearest a caller-supplied probe, unfiltered.
     ///
+    /// Committed claims only: the clusters report a mean prior.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer, embedding))]
@@ -4208,6 +4261,7 @@ impl ClaimRepository {
              FROM claims c \
              WHERE c.embedding IS NOT NULL \
                AND c.is_current = true \
+               AND c.candidate_state = 'committed' \
                AND 1 - (c.embedding <=> $1::vector) >= $2 \
                /* {VISIBILITY:c} */ \
              ORDER BY c.embedding <=> $1::vector \
@@ -5689,6 +5743,9 @@ impl ClaimRepository {
     /// counted one claim once per version (backlog 0f22d7b7). A current claim
     /// whose belief has fallen below the threshold is still returned.
     ///
+    /// Committed claims only: a waiting or a rejected claim (migration 417) is
+    /// not part of an agent's record.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
     #[instrument(skip(executor, viewer))]
@@ -5707,6 +5764,7 @@ impl ClaimRepository {
             FROM claims
             WHERE agent_id = $1
               AND is_current = true
+              AND candidate_state = 'committed'
               /* {VISIBILITY:claims} */
             ORDER BY created_at DESC
             LIMIT $2
@@ -6995,6 +7053,9 @@ impl ClaimRepository {
     /// skip-patterns. Also drops trivially short content (`length > 10`), the
     /// one filter ported verbatim from V2.
     ///
+    /// A claim that waits for review or was rejected (migration 417) is not
+    /// returned: its atoms would be live claims made of text no review let in.
+    ///
     /// Ordered `created_at ASC` (oldest first) so offset paging is stable.
     /// Claims that `epigraph_core::atomicity::looks_atomic` accepts are
     /// terminal by policy (U073, backlog `5e1debbc`): `decompose_claims` skips
@@ -7025,6 +7086,7 @@ impl ClaimRepository {
                 r#"
             FROM claims c
             WHERE COALESCE(c.is_current, true) = true
+              AND c.candidate_state = 'committed'
               AND length(c.content) > 10
               AND NOT ('telemetry' = ANY(c.labels))
               AND (c.properties ->> 'event') IS NULL
