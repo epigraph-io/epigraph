@@ -233,6 +233,27 @@ pub struct IngestAnchors {
     pub linked_parent: Option<Uuid>,
 }
 
+/// The `ORDER BY` key of a plan's `executes` edges (`e`) and their claims
+/// (`c`): the one definition of plan order before the `step_follows` walk
+/// ([`WorkflowRepository::order_by_step_follows`]).
+///
+/// The `plan_index` the ingest records on each edge, then the EDGE's age for an
+/// edge that carries none (an `add_step` it did not index, or written before
+/// the ordinal existed), then the claim id. Not the claim's age: a step that is
+/// reused, or put back, is an old claim on a new edge. Migration 523's
+/// `epigraph_plan_step_skeleton` sorts by the same key.
+macro_rules! plan_order_key {
+    () => {
+        "CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
+              THEN (e.properties->>'plan_index')::int \
+              ELSE 2147483647 END, \
+         e.created_at ASC, c.id ASC"
+    };
+}
+
+/// [`plan_order_key!`] for a reader outside this module.
+pub const PLAN_ORDER_KEY: &str = plan_order_key!();
+
 /// An `executes` edge's `plan_index` as a `bigint`, or NULL unless it is a
 /// JSON integer of at most nine digits. A `CASE`, not a `WHERE` guard plus a
 /// cast: PostgreSQL does not promise to evaluate a guard before the cast.
@@ -1794,16 +1815,16 @@ impl WorkflowRepository {
         // `created_at` remains the fallback so edges written before the ordinal
         // existed are ordered exactly as they were.
         let sql = viewer.splice(
+            concat!(
             "SELECT c.id, c.step_lineage_id \
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = $1 AND e.relationship = 'executes' AND (c.properties->>'level')::int = 2 \
                AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
-             ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+             ORDER BY ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut sq = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(&sql).bind(workflow_id);
@@ -1931,6 +1952,7 @@ impl WorkflowRepository {
         // it would read as a repeat and cut the plan there. Migration 364's
         // skeleton applies the same rules to the whole plan.
         let sql = viewer.splice(
+            concat!(
             "SELECT c.id, CASE WHEN (e.valid_to IS NULL OR e.valid_to > now()) THEN c.properties->>'level' END, \
                     CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                          THEN (e.properties->>'plan_index')::int END \
@@ -1949,10 +1971,9 @@ impl WorkflowRepository {
                                  THEN (e.properties->>'plan_index')::int END) \
                        /* {EDGE_VISIBILITY:l} */)) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
-             ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+             ORDER BY ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut q =
@@ -2428,7 +2449,8 @@ impl WorkflowRepository {
         }
 
         let seed_sql = viewer.splice(
-            "SELECT \
+            concat!(
+                "SELECT \
                e.source_id AS workflow_id, \
                c.id        AS frozen_claim_id, \
                c.step_lineage_id \
@@ -2440,10 +2462,9 @@ impl WorkflowRepository {
                AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
-                      CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+                      ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut sq = sqlx::query_as::<_, StepSeedRow>(&seed_sql).bind(workflow_ids);
@@ -3416,7 +3437,8 @@ impl WorkflowRepository {
         // step is in the answer only through an edge the viewer reads, as in
         // `resolve_steps_to_heads`.
         let sql = viewer.splice(
-            "SELECT e.source_id, c.id, c.content \
+            concat!(
+                "SELECT e.source_id, c.id, c.content \
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = ANY($1) \
@@ -3425,10 +3447,9 @@ impl WorkflowRepository {
                AND (c.properties->>'level')::int = 2 \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
-                      CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+                      ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut q = sqlx::query_as(&sql).bind(workflow_ids);
@@ -4376,16 +4397,16 @@ impl WorkflowRepository {
         workflow_id: Uuid,
     ) -> Result<Vec<Uuid>, DbError> {
         let sql = viewer.splice(
-            "SELECT c.id, c.properties->>'level' \
+            concat!(
+                "SELECT c.id, c.properties->>'level' \
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = $1 AND e.relationship = 'executes' \
                AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
-             ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+             ORDER BY ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut q = sqlx::query_as::<_, (Uuid, Option<String>)>(&sql).bind(workflow_id);
@@ -4658,6 +4679,17 @@ fn plan_level(level: Option<&str>) -> Option<i64> {
     level.and_then(|v| v.trim().parse::<i64>().ok())
 }
 
+/// A step of a plan with two `step_follows` links on one side
+/// ([`WorkflowRepository::step_follows_fork`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepFork {
+    pub step: Uuid,
+    /// Whether the two links lead from `step`, else to it.
+    pub after: bool,
+    /// The steps at their other ends.
+    pub links: [Uuid; 2],
+}
+
 /// One row of migration 259's `epigraph_plan_step_skeleton`: an `executes`
 /// edge of the plan, in plan-index order. `token` names its claim within one
 /// result (two edges onto one claim share it); `claim_id` is set only for a
@@ -4901,6 +4933,34 @@ impl WorkflowRepository {
         }
         paths.sort_by_key(|(earliest, _)| *earliest);
         paths.into_iter().flat_map(|(_, path)| path).collect()
+    }
+
+    /// Why [`Self::order_by_step_follows`] has no chain to follow over `steps`
+    /// and falls back to plan order: a step with two links after it, or two
+    /// before it. `None` where it follows one, and for a circle of links.
+    #[must_use]
+    pub fn step_follows_fork(steps: &[Uuid], follows: &[(Uuid, Uuid)]) -> Option<StepFork> {
+        let rank: HashMap<Uuid, usize> = steps.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let mut follows = Self::reduce_implied_follows(&rank, follows)?;
+        follows.sort_by_key(|(a, b)| (rank[a], rank[b]));
+        let ends = |of: &dyn Fn(&(Uuid, Uuid)) -> Option<Uuid>| {
+            let mut ends = follows.iter().filter_map(of);
+            Some([ends.next()?, ends.next()?])
+        };
+        steps.iter().find_map(|step| {
+            let after = ends(&|(a, b)| (a == step).then_some(*b));
+            let before = ends(&|(a, b)| (b == step).then_some(*a));
+            let (after, links) = match (after, before) {
+                (Some(links), _) => (true, links),
+                (None, Some(links)) => (false, links),
+                (None, None) => return None,
+            };
+            Some(StepFork {
+                step: *step,
+                after,
+                links,
+            })
+        })
     }
 
     /// The distinct `follows` pairs over `rank`'s members (self-pairs and
