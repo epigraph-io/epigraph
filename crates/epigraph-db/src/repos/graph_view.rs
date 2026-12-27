@@ -621,7 +621,8 @@ impl GraphViewRepository {
 
     /// Edges between the clusters of run `run_id`, heaviest first, counted
     /// live over what the viewer can read: both endpoint claims and their
-    /// membership rows carry a claim marker and the edge an edge marker. The
+    /// membership rows carry a claim marker and the edge an edge marker. Only
+    /// edges in force count: one retired through `valid_to` adds nothing. The
     /// stored `cluster_edges` is NOT read; its weights count every edge
     /// (backlog 82d84fc9).
     ///
@@ -713,9 +714,9 @@ impl GraphViewRepository {
     /// Backs `GET /api/v1/graph/clusters/:id/expand`. `degree_relationships`
     /// is the relationship allowlist used for the degree ordering.
     ///
-    /// The degree counts only edges the viewer can read. The edge predicate is
-    /// in the `LEFT JOIN`'s `ON`, not in `WHERE`: a member whose every edge is
-    /// hidden keeps a degree of 0 instead of being dropped.
+    /// The degree counts only in-force edges the viewer can read. Both checks
+    /// are in the `LEFT JOIN`'s `ON`, not in `WHERE`: a member whose every edge
+    /// is hidden or retired keeps a degree of 0 instead of being dropped.
     ///
     /// The degree counts FACTS, not rows: one `(source, target, relationship)`
     /// counts once however many rows store it. The default allowlist includes
@@ -776,8 +777,10 @@ impl GraphViewRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// Every edge the viewer can read between two of `node_ids`, each tagged
-    /// with whether its relationship is in `allowlist` (`None` allows all).
+    /// Every in-force edge the viewer can read between two of `node_ids`, each
+    /// tagged with whether its relationship is in `allowlist` (`None` allows
+    /// all). The row has no `valid_to`, so a retired edge is left out rather
+    /// than drawn as live.
     ///
     /// The edge carries its own marker: an edge between two readable claims
     /// can itself be private, and then neither the edge nor its count may be
@@ -915,7 +918,8 @@ impl GraphViewRepository {
     /// summed live over what the viewer can read: both endpoint claims and
     /// their membership rows carry a claim marker and the edge an edge
     /// marker, so a private member or a private edge contributes no weight
-    /// and a pair joined only through them has no edge. Same canonical pair
+    /// and a pair joined only through them has no edge. An edge retired through
+    /// `valid_to` contributes nothing either. Same canonical pair
     /// and `forward_strength > 0` rule as the clustering job's stored
     /// `neighborhood_edges`, which is NOT read (its weights count every
     /// edge).
@@ -1167,7 +1171,7 @@ impl GraphViewRepository {
     }
 
     /// Compound-to-compound edges of a compound-mode neighborhood expansion,
-    /// induced from the epistemic edges between the compounds' atoms.
+    /// induced from the in-force epistemic edges between the compounds' atoms.
     ///
     /// The `atoms` CTE is the one [`Self::neighborhood_compound_nodes`] uses
     /// (membership and the atom's own `claims` row, both filtered), and every
@@ -1228,8 +1232,8 @@ impl GraphViewRepository {
     }
 
     /// Direct edges between the nodes of a compound-mode neighborhood
-    /// expansion: any edge whose two endpoints are both a compound or a
-    /// standalone of the neighborhood.
+    /// expansion: any in-force edge whose two endpoints are both a compound or
+    /// a standalone of the neighborhood.
     ///
     /// The compound/standalone classification here MUST be the one
     /// [`Self::neighborhood_compound_nodes`] makes, so it is written the same
@@ -1286,8 +1290,8 @@ impl GraphViewRepository {
             FROM edges e
             JOIN compound_universe u_s ON u_s.id = e.source_id
             JOIN compound_universe u_t ON u_t.id = e.target_id
-            -- No relationship filter: if both endpoints are displayed, the edge
-            -- is displayed. Users hide unwanted types via GraphControls toggles.
+            -- No relationship filter: if both endpoints are displayed, an edge in
+            -- force is displayed. Users hide unwanted types via GraphControls toggles.
             WHERE (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
             "#,
             2,
@@ -1443,8 +1447,8 @@ impl GraphViewRepository {
         Ok(q.fetch_optional(executor).await?)
     }
 
-    /// Compounds adjacent to `claim_id` through positive-weight epistemic
-    /// edges, aggregated by (compound, relationship).
+    /// Compounds adjacent to `claim_id` through in-force, positive-weight
+    /// epistemic edges, aggregated by (compound, relationship).
     ///
     /// Both endpoints of every epistemic edge are projected to their parent
     /// compound (or themselves if standalone); the centre's own projection is
