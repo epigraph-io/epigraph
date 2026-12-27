@@ -426,9 +426,11 @@ async fn spine_then_full_walk_write_the_recorded_graph(pool: PgPool) {
             "claims_ingested": 4,
             "claims_missing_bba": 0,
             "claims_skipped_dedup": 6,
+            "converged_atoms_retired": 0,
             "converged_claims_caller_labels_withheld": 0,
             "converged_claims_unlabelled": 0,
             "doi": DOI,
+            "edges_missing_factor": 0,
             "paper_title": "Walk Levels Parity Paper",
             "relationships_created": 9,
             "synthesized_key": false,
@@ -471,9 +473,11 @@ async fn full_then_spine_walk_write_the_recorded_graph(pool: PgPool) {
             "claims_ingested": 10,
             "claims_missing_bba": 0,
             "claims_skipped_dedup": 0,
+            "converged_atoms_retired": 0,
             "converged_claims_caller_labels_withheld": 0,
             "converged_claims_unlabelled": 0,
             "doi": DOI,
+            "edges_missing_factor": 0,
             "paper_title": "Walk Levels Parity Paper",
             "relationships_created": 22,
             "synthesized_key": false,
@@ -553,6 +557,8 @@ const AFTER_SPINE: &[&str] = &[
 
 /// Recorded from the pre-fold walkers; the `INGESTER -AUTHORED->` lines are
 /// the ingester's authorship of each claim a walk created (backlog 261a3bba).
+/// The fifth mass function is the factor of the document's one `supports`
+/// edge, wired once its source atom has a belief.
 const AFTER_SPINE_THEN_FULL: &[&str] = &[
     r##"claim L0:One walker serves both ingest levels labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
     r##"claim L1:Background labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
@@ -564,7 +570,7 @@ const AFTER_SPINE_THEN_FULL: &[&str] = &[
     r##"claim L3:Full ingests add atoms beneath the structure labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
     r##"claim L3:Spine ingests write structure only labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
     r##"claim L3:The characterization pins every row the walks write labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
-    r##"count evidence=10 traces=10 mass_functions=4 claim_frames=4 factors=1"##,
+    r##"count evidence=10 traces=10 mass_functions=5 claim_frames=4 factors=1"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L0:One walker serves both ingest levels:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document_spine"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L1:Background:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document_spine"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L1:Method:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document_spine"},"role":"author","source":"document_attribution"}"##,
@@ -633,6 +639,8 @@ const AFTER_SPINE_THEN_FULL: &[&str] = &[
 
 /// Recorded from the pre-fold walkers; the `INGESTER -AUTHORED->` lines are
 /// the ingester's authorship of each claim a walk created (backlog 261a3bba).
+/// The fifth mass function is the factor of the document's one `supports`
+/// edge, wired once its source atom has a belief.
 const AFTER_FULL: &[&str] = &[
     r##"claim L0:One walker serves both ingest levels labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
     r##"claim L1:Background labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
@@ -644,7 +652,7 @@ const AFTER_FULL: &[&str] = &[
     r##"claim L3:Full ingests add atoms beneath the structure labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
     r##"claim L3:Spine ingests write structure only labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
     r##"claim L3:The characterization pins every row the walks write labels=["doi:10.1234/walk-levels-parity"] author=INGESTER trace=true"##,
-    r##"count evidence=10 traces=10 mass_functions=4 claim_frames=4 factors=1"##,
+    r##"count evidence=10 traces=10 mass_functions=5 claim_frames=4 factors=1"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L0:One walker serves both ingest levels:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L1:Background:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"role":"author","source":"document_attribution"}"##,
     r##"edge AGENT:Parity Author:agent -asserts-> L1:Method:claim signed=true props={"author_index":0,"ingest_written":{"by":"INGESTER","tool":"ingest_document"},"role":"author","source":"document_attribution"}"##,

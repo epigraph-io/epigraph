@@ -218,11 +218,13 @@ async fn the_same_writers_identical_retry_is_still_refused(pool: PgPool) {
         uwe(claim, &data),
         None,
     )
-    .await;
-    assert!(
-        retry.is_err(),
-        "the same owner's identical evidence on the same claim is still a duplicate"
-    );
+    .await
+    .expect_err("the same owner's identical evidence on the same claim is still a duplicate");
+    assert_eq!(retry.code.0, -32602, "the caller's repeat: {retry:?}");
+    let refusal = retry.data.expect("refusal data");
+    assert_eq!(refusal["error"], "duplicate_evidence", "{refusal}");
+    assert_eq!(refusal["claim_id"], claim.to_string(), "{refusal}");
+    assert_eq!(refusal["retryable"], false, "{refusal}");
     let owners: Vec<Uuid> = sqlx::query_scalar(
         "SELECT owner_group_id FROM evidence WHERE claim_id = $1 AND content_hash = $2",
     )

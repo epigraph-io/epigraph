@@ -299,3 +299,157 @@ async fn a_non_numeric_confidence_is_no_confidence_and_fails_no_read(pool: PgPoo
         assert_eq!(matched, want, "{op:?}");
     }
 }
+
+// ── graph-query comparisons ──
+
+async fn matching(
+    pool: &PgPool,
+    viewer: &Viewer,
+    table: GqlNodeTable,
+    column: GqlColumn,
+    op: GqlOp,
+    value: GqlValue,
+) -> Result<Vec<Uuid>, epigraph_db::DbError> {
+    let conditions = [GqlCondition { column, op, value }];
+    GraphViewRepository::graph_query_node_ids(pool, viewer, table, &conditions, 100, None).await
+}
+
+/// A property against a number compares as numbers, whether it is stored as a
+/// JSON number or as a numeric string: 10 is above 9, which text order denies.
+/// A value that is no finite number matches nothing and stops nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_property_compares_with_a_number_as_a_number(pool: PgPool) {
+    let (me, _) = seed_agent_with_group(&pool, "gnv-number").await;
+    let viewer = Viewer::resolve(&pool, me).await.expect("resolve");
+    let mut ids = Vec::new();
+    for (i, size) in [
+        "10",
+        r#""10""#,
+        "2",
+        r#""large""#,
+        r#""NaN""#,
+        r#""1e999""#,
+        "null",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = seed_public_claim(&pool, me, &format!("gnv: size {i}")).await;
+        sqlx::query(
+            "UPDATE claims SET properties = jsonb_build_object('size', $2::jsonb) WHERE id = $1",
+        )
+        .bind(id)
+        .bind(size)
+        .execute(&pool)
+        .await
+        .expect("set size");
+        ids.push(id);
+    }
+    for (op, bound, want) in [
+        (GqlOp::Gt, 9.0, vec![ids[0], ids[1]]),
+        (GqlOp::Eq, 10.0, vec![ids[0], ids[1]]),
+        (GqlOp::Lt, 9.0, vec![ids[2]]),
+    ] {
+        let mut got = matching(
+            &pool,
+            &viewer,
+            GqlNodeTable::Claims,
+            GqlColumn::Property("size".into()),
+            op,
+            GqlValue::Number(bound),
+        )
+        .await
+        .expect("a number comparison runs");
+        got.sort();
+        let mut want = want;
+        want.sort();
+        assert_eq!(got, want, "{op:?} {bound}");
+    }
+}
+
+/// A property equals a boolean by its text; every comparison with no meaning is
+/// `InvalidData`, not a statement the database refuses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_comparison_with_no_meaning_is_invalid_data(pool: PgPool) {
+    let (me, _) = seed_agent_with_group(&pool, "gnv-bool").await;
+    let viewer = Viewer::resolve(&pool, me).await.expect("resolve");
+    let on = seed_public_claim(&pool, me, "gnv: flag on").await;
+    let off = seed_public_claim(&pool, me, "gnv: flag off").await;
+    for (id, flag) in [(on, true), (off, false)] {
+        sqlx::query(
+            "UPDATE claims SET properties = jsonb_build_object('flag', $2::bool) WHERE id = $1",
+        )
+        .bind(id)
+        .bind(flag)
+        .execute(&pool)
+        .await
+        .expect("set flag");
+    }
+    let flag = || GqlColumn::Property("flag".into());
+    for (value, want) in [(true, on), (false, off)] {
+        let got = matching(
+            &pool,
+            &viewer,
+            GqlNodeTable::Claims,
+            flag(),
+            GqlOp::Eq,
+            GqlValue::Bool(value),
+        )
+        .await
+        .expect("a boolean equality runs");
+        assert_eq!(got, vec![want], "{value}");
+    }
+
+    let text = || GqlValue::Text("high".into());
+    for (table, column, op, value) in [
+        (
+            GqlNodeTable::Claims,
+            flag(),
+            GqlOp::Gt,
+            GqlValue::Bool(true),
+        ),
+        (
+            GqlNodeTable::Claims,
+            GqlColumn::TruthValue,
+            GqlOp::Gt,
+            text(),
+        ),
+        (
+            GqlNodeTable::Claims,
+            GqlColumn::TruthValue,
+            GqlOp::Eq,
+            GqlValue::Bool(true),
+        ),
+        (
+            GqlNodeTable::Claims,
+            GqlColumn::Confidence,
+            GqlOp::Gt,
+            text(),
+        ),
+        (
+            GqlNodeTable::Agents,
+            GqlColumn::TruthValue,
+            GqlOp::Gt,
+            GqlValue::Number(0.5),
+        ),
+        (
+            GqlNodeTable::Evidence,
+            GqlColumn::TruthValue,
+            GqlOp::Gt,
+            GqlValue::Number(0.5),
+        ),
+        (
+            GqlNodeTable::ReasoningTraces,
+            GqlColumn::TruthValue,
+            GqlOp::Gt,
+            GqlValue::Number(0.5),
+        ),
+    ] {
+        let case = format!("{table:?} {column:?} {op:?} {value:?}");
+        let got = matching(&pool, &viewer, table, column, op, value).await;
+        assert!(
+            matches!(got, Err(epigraph_db::DbError::InvalidData { .. })),
+            "{case}: {got:?}"
+        );
+    }
+}

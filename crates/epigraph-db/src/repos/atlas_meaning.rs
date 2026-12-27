@@ -193,10 +193,9 @@ impl AtlasMeaningRepository {
         Ok(q.fetch_one(&mut *conn).await?)
     }
 
-    /// How many claims with an embedding have no theme, as `viewer` may read
-    /// them: exactly what the nightly's theme assignment
-    /// (`ClaimThemeRepository::assign_unthemed_batch`) would place, which
-    /// assigns superseded claims too (no `is_current` filter, as there). A dry run
+    /// How many current claims with an embedding have no theme, as `viewer` may
+    /// read them: exactly what the nightly's theme assignment
+    /// (`ClaimThemeRepository::assign_unthemed_batch`) would place. A dry run
     /// reports this instead of assigning. Corpus-wide, not per map: theme
     /// membership is one column for every map.
     ///
@@ -209,6 +208,7 @@ impl AtlasMeaningRepository {
         let sql = viewer.splice(
             "SELECT COUNT(*)::int8 FROM claims c \
               WHERE c.theme_id IS NULL AND c.embedding IS NOT NULL \
+                AND COALESCE(c.is_current, true) \
                 /* {VISIBILITY:c} */",
             1,
         );

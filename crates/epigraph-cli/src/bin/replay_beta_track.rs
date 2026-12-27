@@ -58,7 +58,7 @@ use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 use std::path::PathBuf;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "replay_beta_track",
     about = "Measure (dry run only) rebuilding beta_alpha/beta_beta of claims still on the \

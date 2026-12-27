@@ -4029,7 +4029,7 @@ impl WorkflowRepository {
     /// lock only their own row, and the write skew above would be back.
     ///
     /// A share of a plan, and its undo, take the same locks first
-    /// (`epigraph_engine::visibility_act`, migration 487), and so does an
+    /// (`epigraph_engine::visibility_act`, migration 510), and so does an
     /// ingest that extends a lineage (`epigraph_ingest_executor`, before it
     /// reads the group the new generation takes), so no step or generation
     /// joins the lineage while its claims and rows move.
@@ -4222,6 +4222,43 @@ impl WorkflowRepository {
             edges,
             chain_order,
         }))
+    }
+
+    /// The `executes` edges of each of `workflow_ids` that `viewer` may see,
+    /// with only what the plan's gap counts need
+    /// (`epigraph_ingest_executor::workflow_plan::plan_gaps`). The same edges,
+    /// `retracted` flag and target predicate as [`Self::frozen_plan`], so the
+    /// two count alike; no target id or content is projected.
+    ///
+    /// Run it on the caller's stamped connection, as [`Self::frozen_plan`].
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn plan_gap_edges(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        workflow_ids: &[Uuid],
+    ) -> Result<Vec<PlanGapEdgeRow>, DbError> {
+        if workflow_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = viewer.splice(
+            "SELECT e.source_id AS workflow_id, \
+                    COALESCE(e.properties, 'null'::jsonb) AS edge_properties, \
+                    (e.valid_to IS NOT NULL) AS retracted, \
+                    EXISTS (SELECT 1 FROM claims c \
+                             WHERE c.id = e.target_id AND e.target_type = 'claim' \
+                               /* {VISIBILITY:c} */) AS readable \
+               FROM edges e \
+              WHERE e.source_id = ANY($1) AND e.relationship = 'executes' \
+                /* {EDGE_VISIBILITY:e} */",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, PlanGapEdgeRow>(&sql).bind(workflow_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
     }
 
     /// The plan's level-2 steps in the order the plan-order readers list them
@@ -4454,6 +4491,15 @@ pub struct FrozenPlanEdgeRow {
     pub truth_value: Option<f64>,
     pub is_current: Option<bool>,
     pub heads_diverged: Option<bool>,
+}
+
+/// One visible `executes` edge of [`WorkflowRepository::plan_gap_edges`].
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PlanGapEdgeRow {
+    pub workflow_id: Uuid,
+    pub edge_properties: serde_json::Value,
+    pub retracted: bool,
+    pub readable: bool,
 }
 
 /// What [`WorkflowRepository::frozen_plan`] read.

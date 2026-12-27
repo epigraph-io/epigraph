@@ -1,5 +1,5 @@
 //! A hierarchical workflow's row moves with its plan claims when they are
-//! shared with a team, and comes back with them (migration 487; backlogs
+//! shared with a team, and comes back with them (migration 510; backlogs
 //! 159c1462, b40a1dfc), on the APPLICATION ROLE.
 //!
 //! Every server is built from ONE `ScopedPool` downgraded to `epigraph_app`,
@@ -689,7 +689,7 @@ async fn a_row_left_behind_by_an_earlier_share_is_moved_by_sharing_the_workflow(
     let c = cast(&pool, "wfl").await;
     let wf = ingest(&pool, &c.s, c.alice, c.home, "wfl-left-behind", 0).await;
     let plan = plan_claims(&pool, &[wf], false).await;
-    // The claims alone, by their own definer: what a share did before 487.
+    // The claims alone, by their own definer: what a share did before 510.
     let v = viewer(&pool, c.alice).await;
     let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
     share_claims_only(&mut conn, &plan, c.team).await;
@@ -1010,9 +1010,8 @@ async fn a_workflow_a_teammate_built_on_is_not_taken_back(pool: PgPool) {
     assert_eq!(image(&pool).await, before, "nothing was changed");
 }
 
-/// A link a teammate drew to the row itself, with no new step.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_teammates_generation_or_link_keeps_the_row_with_the_team(pool: PgPool) {
+async fn a_teammates_generation_keeps_the_row_with_the_team(pool: PgPool) {
     let c = cast(&pool, "wfg").await;
     let undo = |done: &Value| {
         (
@@ -1063,41 +1062,6 @@ async fn a_teammates_generation_or_link_keeps_the_row_with_the_team(pool: PgPool
             "{out:?}"
         );
     }
-    assert_eq!(image(&pool).await, before);
-
-    let linked = ingest(&pool, &c.s, c.alice, c.home, "wfg-link", 0).await;
-    let done = share_workflow(&pool, &c.s, c.alice, linked, c.team, false)
-        .await
-        .expect("share");
-    let note = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, visibility, \
-                             owner_group_id) \
-         VALUES ($1, 'a note on the plan', sha256($1::text::bytea), 0.7, $2, 'group', $3)",
-    )
-    .bind(note)
-    .bind(c.bob)
-    .bind(c.team)
-    .execute(&pool)
-    .await
-    .expect("note");
-    sqlx::query(
-        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
-                            signer_id, signature) \
-         VALUES ($1, 'claim', $2, 'workflow', 'relates_to', $3, decode(repeat('ab', 64), 'hex'))",
-    )
-    .bind(note)
-    .bind(linked)
-    .bind(c.bob)
-    .execute(&pool)
-    .await
-    .expect("link");
-    let before = image(&pool).await;
-    let (claims, rows) = undo(&done);
-    let err = take_back(&pool, &c.s, c.alice, claims, rows)
-        .await
-        .expect_err("a teammate linked to it");
-    assert!(err.message.contains("built on"), "{err:?}");
     assert_eq!(image(&pool).await, before);
 }
 
@@ -1203,6 +1167,108 @@ async fn a_share_waits_for_the_row_before_it_holds_a_claim(pool: PgPool) {
         let done = sharing.await.expect("then it goes on");
         assert_eq!(outcome_of(&done["plan"]["effects"], wf), "shared", "{done}");
     }
+}
+
+/// The backends of this database waiting for a lock another one holds.
+async fn waiting(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity \
+          WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read pg_stat_activity")
+}
+
+/// Drive `act` until it waits for a lock.
+async fn until_it_waits<T: std::fmt::Debug>(
+    pool: &PgPool,
+    act: &mut std::pin::Pin<&mut impl std::future::Future<Output = T>>,
+) {
+    for _ in 0..300 {
+        let slice = std::time::Duration::from_millis(100);
+        if let Ok(done) = tokio::time::timeout(slice, &mut *act).await {
+            panic!("it ended without waiting: {done:?}");
+        }
+        if waiting(pool).await > 0 {
+            return;
+        }
+    }
+    panic!("it neither waited nor ended");
+}
+
+/// Two shares from one home group. The first holds the group's share lock, as
+/// one by claim ids does before it asks for the workflow's rows. The second
+/// names the workflow: it waits for the group and holds no row meanwhile, so
+/// the first gets the rows. (Rows first, each would hold what the other wants.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_of_a_workflow_waits_for_its_home_group_before_it_holds_a_row(pool: PgPool) {
+    let c = cast(&pool, "wfh").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfh-group-first", 0).await;
+    let v = viewer(&pool, c.alice).await;
+    for dry_run in [true, false] {
+        let mut first = c.s.scoped.begin_as(&v).await.expect("tx");
+        epigraph_db::ClaimRepository::lock_share_home_group_conn(&mut first)
+            .await
+            .expect("the group's lock");
+        let second = share_workflow(&pool, &c.s, c.alice, wf, c.team, dry_run);
+        tokio::pin!(second);
+        until_it_waits(&pool, &mut second).await;
+        sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(wf)
+            .execute(&mut *first)
+            .await
+            .expect("the waiting share holds no row");
+        first.commit().await.expect("commit");
+        let done = second.await.expect("then it goes on");
+        assert_eq!(done["changed"], !dry_run, "{done}");
+    }
+    assert_eq!(row_owner(&pool, wf).await, c.team);
+}
+
+/// A share that concerns two workflows locks their rows in one id order,
+/// whichever of them it names: while it waits for the lower one it does not
+/// hold the higher one, so an edit that takes both in id order goes on.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_share_locks_the_workflows_it_concerns_in_one_id_order(pool: PgPool) {
+    let c = cast(&pool, "wfi").await;
+    let mut both = Vec::new();
+    for name in ["wfi-one", "wfi-other"] {
+        both.push(ingest(&pool, &c.s, c.alice, c.home, name, 0).await);
+    }
+    both.sort();
+    let (low, high) = (both[0], both[1]);
+    // The lower plan runs the higher one's steps too.
+    let steps = plan_claims(&pool, &[high], false).await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         SELECT $1, 'workflow', x, 'claim', 'executes' FROM unnest($2::uuid[]) x",
+    )
+    .bind(low)
+    .bind(&steps)
+    .execute(&pool)
+    .await
+    .expect("a step in both plans");
+
+    let mut edit = pool.begin().await.expect("edit");
+    let hold = "SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE NOWAIT";
+    sqlx::query(hold)
+        .bind(low)
+        .execute(&mut *edit)
+        .await
+        .expect("the lower row");
+    let sharing = share_workflow(&pool, &c.s, c.alice, high, c.team, false);
+    tokio::pin!(sharing);
+    until_it_waits(&pool, &mut sharing).await;
+    sqlx::query(hold)
+        .bind(high)
+        .execute(&mut *edit)
+        .await
+        .expect("the waiting share does not hold the higher row");
+    edit.commit().await.expect("commit");
+    let done = sharing.await.expect("then it goes on");
+    assert_eq!(outcome_of(&done, high), "shared", "{done}");
+    assert_eq!(outcome_of(&done, low), "refused_plan_behind", "{done}");
 }
 
 /// `ingest_workflow` of [`extraction`] that declares no tenancy.

@@ -4,7 +4,7 @@
 //! A plan is written whole: the `workflows` row, the claims it creates and the
 //! edges between them take one `(visibility, owner_group_id)`. Plans written
 //! before the workflow default followed the claims default, or whose claims
-//! were shared in part or before the row followed them (migration 487), can be
+//! were shared in part or before the row followed them (migration 510), can be
 //! split between two groups, or between a group and public.
 //!
 //! # What is compared

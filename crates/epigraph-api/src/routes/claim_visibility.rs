@@ -9,7 +9,7 @@
 //!   `{claim_ids | selection | workflow_id, dry_run?, hull?, group_id, reason}`:
 //!   private → a team the caller writes by its own membership, never by an
 //!   operated agent (migration 242); a workflow's row moves with its plan
-//!   (migration 487);
+//!   (migration 510);
 //! * `POST /api/v1/claims/narrow`
 //!   `{claim_ids, workflow_ids?, to: group | private, reason}`:
 //!   a person takes claims back from public to their group, or from a team
@@ -91,7 +91,7 @@ pub struct ShareClaimsWithTeamRequest {
     pub selection: Option<SelectionRequest>,
     /// Instead of both: a hierarchical workflow (any generation), shared whole
     /// or not at all: every generation's row, its edges and every plan claim
-    /// (migration 487). Its operation atoms stay, listed in
+    /// (migration 510). Its operation atoms stay, listed in
     /// `plan.workflow.operation_atoms_left`.
     #[serde(default)]
     pub workflow_id: Option<Uuid>,
@@ -255,6 +255,12 @@ pub struct VisibilityActResponse {
     /// because the caller may not read them. Never how many, or which.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreadable_parts_left_out: Option<bool>,
+    /// The authors of what moved, `{agent_id, outcome, why?, other_agent_id?,
+    /// display_name?}`: `widened`, `merged` or `kept`; on a dry run, what
+    /// would happen to them (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 /// The response of both default-group routes.
@@ -375,6 +381,7 @@ fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActRespons
         revisions_left_behind: report.revisions_left_behind,
         unreadable_parts_left_out,
         workflows: report.workflows,
+        authors: report.authors,
     }))
 }
 

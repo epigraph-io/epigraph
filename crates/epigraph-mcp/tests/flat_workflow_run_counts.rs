@@ -96,6 +96,22 @@ async fn two_reports_on_a_flat_workflow_count_two_uses(pool: PgPool) {
     assert_eq!(first["total_uses"].as_i64(), Some(1), "{first}");
     assert_eq!(first["success_rate"].as_f64(), Some(1.0), "{first}");
 
+    // The same report again is refused as the caller's repeat and counts no
+    // run: the next report below still counts two.
+    let repeat = epigraph_mcp::tools::workflows::report_workflow_outcome(
+        &server,
+        &viewer,
+        report(id, true),
+        None,
+    )
+    .await
+    .expect_err("the identical report is already recorded");
+    assert_eq!(repeat.code.0, -32602, "{repeat:?}");
+    let refusal = repeat.data.expect("refusal data");
+    assert_eq!(refusal["error"], "duplicate_evidence", "{refusal}");
+    assert_eq!(refusal["claim_id"], id.to_string(), "{refusal}");
+    assert_eq!(refusal["retryable"], false, "{refusal}");
+
     let second = epigraph_mcp::tools::workflows::report_workflow_outcome(
         &server,
         &viewer,

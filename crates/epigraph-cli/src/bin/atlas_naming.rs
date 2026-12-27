@@ -41,7 +41,7 @@ use epigraph_cli::atlas_meaning::tree::parse_map_key;
 use epigraph_cli::atlas_naming::backend::{ClaudeCliBackend, DEFAULT_MODEL};
 use epigraph_cli::atlas_naming::build::{name_map, NameMapOptions};
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "atlas_naming",
     about = "Name an Atlas map's groups with the Claude CLI from text the map's viewers can \

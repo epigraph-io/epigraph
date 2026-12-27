@@ -45,7 +45,7 @@ fn parse_ids(raw: &[String]) -> Result<Vec<Uuid>, McpError> {
         .collect()
 }
 
-/// The workflow a share names instead of claims (migration 487).
+/// The workflow a share names instead of claims (migration 510).
 fn workflow_target(params: &ShareClaimsWithTeamParams) -> Result<Option<ActTarget>, McpError> {
     let Some(raw) = params.workflow_id.as_deref() else {
         return Ok(None);
@@ -116,6 +116,7 @@ fn respond(report: ActReport, dry_run: bool) -> Result<CallToolResult, McpError>
         revisions_left_behind: report.revisions_left_behind,
         unreadable_parts_left_out,
         workflows: report.workflows,
+        authors: report.authors,
     })
 }
 

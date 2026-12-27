@@ -121,7 +121,7 @@ use uuid::Uuid;
 pub const ENV_KEY_FILE: &str = "EPIGRAPH_API_SIGNING_KEY_FILE";
 
 /// The variable naming the agent (its id, a UUID) the API's key must sign for.
-/// The binary reads it and passes [`parse_expected_signer`] of it to [`boot`].
+/// [`crate::boot::boot`] reads it and passes [`parse_expected_signer`] of it to [`boot`].
 pub const ENV_SIGNER_AGENT_ID: &str = "EPIGRAPH_API_SIGNER_AGENT_ID";
 
 /// The display name of a signer agent this module registers (step 3).
@@ -400,8 +400,8 @@ pub const NOT_A_DEDICATED_SIGNER: &str = "is not a dedicated API signer agent: t
 
 /// The variable that lets the server start on a borrowed key
 /// ([`NOT_A_DEDICATED_SIGNER`]). Only the exact value `1` allows it;
-/// anything else, or unset, refuses the boot (backlog d03c7e78). The binary
-/// reads it and passes [`BorrowedSigner::from_env_value`] of it to [`boot`].
+/// anything else, or unset, refuses the boot (backlog d03c7e78).
+/// [`crate::boot::boot`] reads it and passes [`BorrowedSigner::from_env_value`] of it to [`boot`].
 pub const ENV_ALLOW_BORROWED_SIGNER: &str = "EPIGRAPH_API_ALLOW_BORROWED_SIGNER";
 
 /// The warning's tail when [`ENV_ALLOW_BORROWED_SIGNER`] let a borrowed key
@@ -611,8 +611,8 @@ pub async fn watch_admission(
     stop
 }
 
-/// Spawn [`watch_admission`] for `bin/server.rs`, at the interval
-/// `recheck_secs` (the value of [`ENV_RECHECK_SECS`], which the binary reads)
+/// Spawn [`watch_admission`] for [`crate::boot::boot`], at the interval
+/// `recheck_secs` (the value of [`ENV_RECHECK_SECS`], which the boot reads)
 /// sets, and EXIT the process (status 1, the stop text on stderr) when it
 /// returns. Call it right after [`boot`] returns a signer.
 ///
@@ -639,39 +639,32 @@ pub async fn load(pool: &PgPool, key_file: Option<&str>) -> Result<Option<ApiEdg
         .map(|d| d.signer)
 }
 
-/// [`decide`] on `key_file` (the value of [`ENV_KEY_FILE`], which
-/// `bin/server.rs` reads from the environment), `expected` (from
+/// [`decide`] on `key_file` (the value of [`ENV_KEY_FILE`]), `expected` (from
 /// [`ENV_SIGNER_AGENT_ID`]) and `borrowed` (from
-/// [`ENV_ALLOW_BORROWED_SIGNER`]), both read there too, for `bin/server.rs`:
-/// logs
-/// the outcome and each warning once, and exits the process non-zero on a
-/// configured key it cannot use. The only part not under test: the logging and
-/// the exit.
+/// [`ENV_ALLOW_BORROWED_SIGNER`]), which [`crate::boot::boot`] reads from the
+/// environment, logging the outcome and each warning once.
+///
+/// # Errors
+/// When a key is configured and cannot be used; the start is then refused
+/// ([`crate::boot::BootRefusal::EdgeSigner`]).
 pub async fn boot(
     pool: &PgPool,
     key_file: Option<&str>,
     expected: Option<Uuid>,
     borrowed: BorrowedSigner,
-) -> Option<Arc<ApiEdgeSigner>> {
-    match decide(pool, key_file, expected, borrowed).await {
-        Ok(decision) => {
-            for w in &decision.warnings {
-                tracing::warn!("{w}");
-            }
-            decision.signer.map(|s| {
-                tracing::info!(
-                    signer_id = %s.signer_id(),
-                    public_key = %hex::encode(s.signer.public_key()),
-                    "HTTP edge writers attest their edges with the API's signing key"
-                );
-                Arc::new(s)
-            })
-        }
-        Err(refusal) => {
-            eprintln!("ERROR: refusing to start: {refusal}");
-            std::process::exit(1);
-        }
+) -> Result<Option<Arc<ApiEdgeSigner>>, String> {
+    let decision = decide(pool, key_file, expected, borrowed).await?;
+    for w in &decision.warnings {
+        tracing::warn!("{w}");
     }
+    Ok(decision.signer.map(|s| {
+        tracing::info!(
+            signer_id = %s.signer_id(),
+            public_key = %hex::encode(s.signer.public_key()),
+            "HTTP edge writers attest their edges with the API's signing key"
+        );
+        Arc::new(s)
+    }))
 }
 
 #[cfg(test)]

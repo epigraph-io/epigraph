@@ -312,6 +312,7 @@ async fn run_pipeline_routes_probe_found_contradiction_to_verifier(pool: PgPool)
             }),
             auto_promote: false,
             probe_embedder: None,
+            max_model_calls: usize::MAX,
         },
     )
     .await
@@ -333,6 +334,7 @@ async fn run_pipeline_routes_probe_found_contradiction_to_verifier(pool: PgPool)
             verifier: Box::new(RecordingVerifier { seen: seen.clone() }),
             auto_promote: false,
             probe_embedder: Some(Arc::new(LookupEmbedder::probes_for_seed())),
+            max_model_calls: usize::MAX,
         },
     )
     .await
@@ -372,6 +374,7 @@ async fn embedding_failure_aborts_before_any_write(pool: PgPool) {
             verifier: Box::new(RecordingVerifier { seen: seen.clone() }),
             auto_promote: true,
             probe_embedder: Some(Arc::new(embedder)),
+            max_model_calls: usize::MAX,
         },
     )
     .await
@@ -444,6 +447,7 @@ async fn probe_only_pair_below_mid_band_is_kept_but_not_routed(pool: PgPool) {
             verifier: Box::new(RecordingVerifier { seen: seen.clone() }),
             auto_promote: false,
             probe_embedder: Some(Arc::new(LookupEmbedder::probes_for_seed())),
+            max_model_calls: usize::MAX,
         },
     )
     .await

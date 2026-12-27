@@ -609,10 +609,13 @@ async fn the_overview_gives_up_at_its_time_bound_and_restores_the_connection(poo
         epigraph_db::SourceOverviewRepository::page_bounded(
             &mut read,
             &viewer,
-            Some(t),
-            None,
-            None,
-            50,
+            &epigraph_db::SourceQuery {
+                scope: epigraph_db::SourceScope::Theme(t),
+                kind: None,
+                after: None,
+                limit: 50,
+                people: true,
+            },
             std::time::Duration::from_millis(300),
         ),
     )
@@ -644,10 +647,13 @@ async fn the_overview_gives_up_at_its_time_bound_and_restores_the_connection(poo
     let page = epigraph_db::SourceOverviewRepository::page_bounded(
         &mut read,
         &viewer,
-        Some(t),
-        None,
-        None,
-        50,
+        &epigraph_db::SourceQuery {
+            scope: epigraph_db::SourceScope::Theme(t),
+            kind: None,
+            after: None,
+            limit: 50,
+            people: true,
+        },
         epigraph_db::SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
     )
     .await
@@ -713,4 +719,147 @@ async fn the_viewer_scoped_reads_are_not_cacheable_across_callers(pool: PgPool) 
             "{uri}"
         );
     }
+}
+
+/// `include_people=true` names, on each agent entry of a theme, the human the
+/// agent was bound to when it filed: the same person the claim's own
+/// `authored_by.human` names. An agent bound to nobody when it filed, and a
+/// registered human's own entry, list nobody. The parameter needs a theme, and
+/// without it the entry has no `people` key.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_people_behind_an_agent_are_the_claims_own_humans(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let (operator, operator_group) = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator).await;
+    let (bot, _) = agent(&pool, "bot-fixture").await;
+    let (early, _) = agent(&pool, "early-fixture").await;
+    for a in [bot, early] {
+        sqlx::query(
+            "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(a)
+        .bind(operator)
+        .bind(operator_group)
+        .execute(&pool)
+        .await
+        .expect("bind the agent");
+    }
+    let t = theme(&pool, "people-theme").await;
+    let b1 = viewer_fixture::seed_public_claim(&pool, bot, "bot claim one").await;
+    let b2 = viewer_fixture::seed_public_claim(&pool, bot, "bot claim two").await;
+    let e1 = viewer_fixture::seed_public_claim(&pool, early, "filed before the binding").await;
+    let o1 = viewer_fixture::seed_public_claim(&pool, operator, "the person's own claim").await;
+    for c in [b1, b2, e1, o1] {
+        set_theme(&pool, c, t).await;
+    }
+    sqlx::query("UPDATE claims SET created_at = now() - interval '30 days' WHERE id = $1")
+        .bind(e1)
+        .execute(&pool)
+        .await
+        .expect("backdate");
+
+    let token = common::mint_token_with_agent(&["claims:read"], reader);
+    let resp = create_router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/claims/{b1}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    let claim: Value = serde_json::from_slice(&bytes).expect("json");
+    let human = claim["authored_by"]["human"].clone();
+    assert_eq!(human["id"], json!(operator), "CALIBRATION: {claim}");
+
+    let list = sources(&state, reader, &format!("theme_id={t}&include_people=true")).await;
+    let of = |id: Uuid| entry(&list, "agent", "id", &json!(id)).expect("listed");
+    assert_eq!(of(bot)["claim_count"], json!(2));
+    assert_eq!(of(bot)["people"], json!([human]), "{list:?}");
+    assert_eq!(of(bot)["people_truncated"], json!(false));
+    assert_eq!(of(early)["people"], json!([]), "bound after it filed");
+    assert_eq!(
+        of(operator)["people"],
+        json!([]),
+        "a person is not behind themself"
+    );
+
+    let plain = sources(&state, reader, &format!("theme_id={t}")).await;
+    assert!(plain.iter().all(|s| s.get("people").is_none()), "{plain:?}");
+    for bad in [
+        "include_people=true".to_string(),
+        format!("theme_id={t}&include_people=1"),
+    ] {
+        let (status, body) = get(&state, reader, &bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+}
+
+/// An agent's people are read from its newest `SOURCE_PEOPLE_CLAIMS_MAX`
+/// claims: at that many the list is whole, and one claim more pushes the
+/// oldest out of the look-up and says the list may be incomplete.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_people_behind_an_agent_come_from_its_newest_claims(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (reader, _) = agent(&pool, "reader-fixture").await;
+    let (operator, operator_group) = agent(&pool, "Operator Fixture").await;
+    viewer_fixture::make_human_operator(&pool, operator).await;
+    let (bot, _) = agent(&pool, "bot-fixture").await;
+    // A link recorded as already retired: the claims filed before it are the
+    // operator's, the later ones are nobody's.
+    sqlx::query(
+        "INSERT INTO operator_links \
+             (agent_id, operator_id, operator_group_id, created_at, retired) \
+         VALUES ($1, $2, $3, now() - interval '10 days', true)",
+    )
+    .bind(bot)
+    .bind(operator)
+    .bind(operator_group)
+    .execute(&pool)
+    .await
+    .expect("bind the agent");
+    let t = theme(&pool, "capped-theme").await;
+    let oldest = viewer_fixture::seed_public_claim(&pool, bot, "the bound claim").await;
+    set_theme(&pool, oldest, t).await;
+    sqlx::query("UPDATE claims SET created_at = now() - interval '30 days' WHERE id = $1")
+        .bind(oldest)
+        .execute(&pool)
+        .await
+        .expect("backdate");
+    let file_newer = |tag: &'static str, n: i64| {
+        let pool = pool.clone();
+        async move {
+            let filed = sqlx::query(
+                "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, \
+                                     is_current, visibility, owner_group_id, theme_id) \
+                 SELECT gen_random_uuid(), $2 || g, sha256(convert_to($2 || g, 'UTF8')), 0.8, \
+                        agent_id, true, visibility, owner_group_id, theme_id \
+                   FROM claims, generate_series(1, $3::bigint) g WHERE id = $1",
+            )
+            .bind(oldest)
+            .bind(tag)
+            .bind(n)
+            .execute(&pool)
+            .await
+            .expect("newer claims")
+            .rows_affected();
+            assert_eq!(filed as i64, n);
+        }
+    };
+    let query = format!("theme_id={t}&include_people=true");
+    let of_bot = |list: &[Value]| entry(list, "agent", "id", &json!(bot)).expect("listed");
+
+    file_newer("first ", epigraph_db::SOURCE_PEOPLE_CLAIMS_MAX - 1).await;
+    let whole = of_bot(&sources(&state, reader, &query).await);
+    assert_eq!(whole["people"][0]["id"], json!(operator), "{whole}");
+    assert_eq!(whole["people_truncated"], json!(false), "{whole}");
+
+    file_newer("second ", 1).await;
+    let cut = of_bot(&sources(&state, reader, &query).await);
+    assert_eq!(cut["people"], json!([]), "{cut}");
+    assert_eq!(cut["people_truncated"], json!(true), "{cut}");
 }

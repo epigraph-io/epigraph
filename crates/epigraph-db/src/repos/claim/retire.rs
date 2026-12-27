@@ -10,6 +10,57 @@
 
 use super::*;
 
+/// Refuse to supersede `claim` with a plaintext successor while it is current
+/// and sealed: a sealed claim is superseded only by an encrypted successor, and
+/// no act that calls this (`supersede_act_conn`, `evolve_step_conn`, a merging
+/// `consolidate_act_conn`) stores one.
+///
+/// Runs under the claim's row lock and as its own statement: a seal locks the
+/// claim before it writes its row
+/// (`PrivatizationRepository::seal_claims_conn`), so one that committed first
+/// is seen here and one that comes later waits for the act. A claim that is
+/// not current is left to the act, which says so.
+///
+/// Sealed means a `claim_encryption` row, or the body a seal leaves
+/// (`privatization::seal_content_sentinel`). Row security shows the row only to
+/// the sealing group's members, and a claim that changed owner after its seal
+/// (a plan that reassigns another group's private claim) is written by a group
+/// that may not see it; the body says it is sealed to every writer.
+///
+/// "Unseal it first" is said only where the ciphertext row is seen. A
+/// resolution whose words went with a sealed claim's (migration 471) carries
+/// the sealed body and no ciphertext, and cannot be unsealed.
+///
+/// # Errors
+/// `DbError::Refused` of kind `State`, its message opening with `SEAL01`.
+pub(super) async fn refuse_sealed_predecessor(
+    conn: &mut sqlx::PgConnection,
+    claim: Uuid,
+) -> Result<(), DbError> {
+    let sealed: Option<(bool, bool)> = sqlx::query_as(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read guards the mutation it precedes, not a disclosure to a caller.
+        SELECT c.content = $2,
+               EXISTS (SELECT 1 FROM claim_encryption e WHERE e.claim_id = c.id)
+          FROM claims c WHERE c.id = $1 AND c.is_current"#,
+    )
+    .bind(claim)
+    .bind(crate::repos::privatization::seal_content_sentinel(claim))
+    .fetch_optional(&mut *conn)
+    .await?;
+    let advice = match sealed {
+        Some((_, true)) => "; unseal it first",
+        Some((true, false)) => "",
+        Some((false, false)) | None => return Ok(()),
+    };
+    Err(DbError::Refused {
+        kind: crate::RefusalKind::State,
+        message: format!(
+            "SEAL01: claim {claim} is sealed, and a sealed claim is superseded only by an \
+             encrypted successor{advice}"
+        ),
+    })
+}
+
 /// The agent that PERFORMS a supersession, and the write path it came through
 /// (backlog 73085534; ownership P3, backlog 3d02368f).
 ///
@@ -35,13 +86,27 @@ pub struct SupersedeActor {
     /// The write path, recorded as the edge's `tool` property and its
     /// [`SUPERSEDE_ACT_PROPERTY`] marker.
     pub tool: SupersedeTool,
+    /// Why, when the caller was asked ([`Self::with_cause`]); `None` records
+    /// no cause.
+    pub cause: Option<SupersedeCause>,
 }
 
 impl SupersedeActor {
     /// `agent` acting through `tool`.
     #[must_use]
     pub const fn new(agent: Uuid, tool: SupersedeTool) -> Self {
-        Self { agent, tool }
+        Self {
+            agent,
+            tool,
+            cause: None,
+        }
+    }
+
+    /// The same act, recording `cause`.
+    #[must_use]
+    pub const fn with_cause(mut self, cause: SupersedeCause) -> Self {
+        self.cause = Some(cause);
+        self
     }
 }
 
@@ -87,7 +152,9 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// - `DbError::NotFound` if the old claim doesn't exist
-    /// - `DbError::QueryFailed` if the old claim is already superseded or DB fails
+    /// - `DbError::Refused` of kind `State` if the old claim is already
+    ///   superseded, or sealed (`SEAL01`)
+    /// - `DbError::QueryFailed` if the DB fails
     ///
     /// # Implementation Notes
     /// The UPDATE that marks the old claim `is_current = false` also sets
@@ -190,7 +257,8 @@ impl ClaimRepository {
     /// Both statements also carry [`ClaimRepository::mark_duplicate`]'s
     /// `source_id`/`target_id` self-loop guards, and unlike there they are
     /// **defence in depth, not a live defect fix**. Issue #398 reports the
-    /// guards as missing; they are, but nothing can currently reach them:
+    /// guards as missing; they are, but nothing can currently reach them on a
+    /// database that has carried `edges_no_self_loop` from the start:
     ///
     /// * `supersede` MINTS `new_uuid` in this transaction, so no pre-existing
     ///   edge can already name it (the only one that does is the `supersedes`
@@ -198,17 +266,21 @@ impl ClaimRepository {
     ///   Contrast `mark_duplicate`, whose canonical claim pre-exists and
     ///   routinely already has edges — there the guards are load-bearing.
     /// * The remaining shape — a pre-existing `old -rel-> old` self-edge that
-    ///   the two statements would compose into `new -rel-> new` — cannot be
-    ///   stored at all: `edges_no_self_loop`
+    ///   the two statements would compose into `new -rel-> new` — is refused
+    ///   on insert by `edges_no_self_loop`
     ///   (`CHECK (source_id <> target_id OR source_type <> target_type)`,
-    ///   migration 001) rejects claim→claim self-edges on insert.
+    ///   migration 001). Not every database has always had it: an `edges`
+    ///   older than 001 can lack it until migration 496 puts it back `NOT
+    ///   VALID`, which leaves the self-edges it already holds. There the
+    ///   guards decide.
     ///
     /// They are kept anyway because the schema CHECK's failure mode is worse
     /// than the guards': were a future migration to relax it, an ungarded
     /// UPDATE that produced a self-loop would abort the whole transaction and
     /// turn a bad edge into a failed supersession. The guard degrades that to
     /// "this one edge does not migrate". There is no test pinning them, because
-    /// the precondition cannot be constructed through the schema.
+    /// the precondition cannot be constructed through the schema a test
+    /// database is built with.
     #[instrument(skip(pool))]
     pub async fn supersede(
         pool: &PgPool,
@@ -308,8 +380,11 @@ impl ClaimRepository {
     /// with no entity signer).
     ///
     /// # Errors
-    /// As [`Self::supersede_conn`], without its privilege requirement, and
-    /// `DbError::InvalidData` if a stored edge cannot be attested.
+    /// As [`Self::supersede_conn`], without its privilege requirement;
+    /// `DbError::InvalidData` if a stored edge cannot be attested; and
+    /// `DbError::Refused` of kind `State` (`SEAL01`) for a sealed claim, whose
+    /// replacement would be stored in plaintext ([`refuse_sealed_predecessor`]),
+    /// before anything is written.
     pub async fn supersede_act_conn(
         conn: &mut sqlx::PgConnection,
         key: Option<EdgeSigningKey<'_>>,
@@ -328,6 +403,7 @@ impl ClaimRepository {
             .bind(old_uuid)
             .execute(&mut *conn)
             .await?;
+        refuse_sealed_predecessor(&mut *conn, old_uuid).await?;
 
         // Retire the old claim and read the labels the replacement carries in
         // ONE statement. `AND is_current` is what makes two concurrent
@@ -359,7 +435,7 @@ impl ClaimRepository {
         let retire_sql = format!(
             "{drop_space_vectors}\
              UPDATE claims SET is_current = false, embedding = NULL, embedding_3072 = NULL, \
-             {record}, updated_at = NOW() WHERE id = $1 AND is_current \
+             {record}, retired_cause = $4, updated_at = NOW() WHERE id = $1 AND is_current \
              RETURNING COALESCE(labels, ARRAY[]::text[])",
             drop_space_vectors = drop_space_vectors_cte("= $1"),
             record = retirement_record_set_sql("$2", "NULL", "$3"),
@@ -368,6 +444,7 @@ impl ClaimRepository {
             .bind(old_uuid)
             .bind(RETIRED_KIND_REVISION)
             .bind(actor.agent)
+            .bind(actor.cause.map(SupersedeCause::as_str))
             .fetch_optional(&mut *conn)
             .await?;
 
@@ -448,7 +525,11 @@ impl ClaimRepository {
 
         // Insert supersedes edge for graph traversal. Signed at INSERT when
         // the caller passes its key; the edge then carries the writer's clock,
-        // not the transaction's `NOW()`.
+        // not the transaction's `NOW()`. The recorded cause goes with the reason.
+        let mut lineage = serde_json::json!({ "reason": reason });
+        if let Some(cause) = actor.cause {
+            lineage["kind"] = cause.as_str().into();
+        }
         crate::repos::edge::EdgeRepository::create_signed_conn(
             &mut *conn,
             key,
@@ -457,7 +538,7 @@ impl ClaimRepository {
             old_uuid,
             "claim",
             "supersedes",
-            Some(serde_json::json!({ "reason": reason })),
+            Some(lineage),
             None,
             None,
         )
@@ -830,7 +911,8 @@ impl ClaimRepository {
     /// that is already retired, but an earlier mark could fold a deprecated
     /// step into another claim, which wrote the target into the step's own
     /// `supersedes` and left the marker in place. The vectors were nulled at
-    /// retirement; the caller re-embeds the revived claim.
+    /// retirement; the caller re-embeds the revived claim, and the job
+    /// migration 480's trigger queues carries it out if that is lost.
     ///
     /// # Errors
     /// Returns `DbError` if the statement fails, including a `42501` refusal
@@ -1056,8 +1138,10 @@ const MOVER_COLUMNS: &str = "id, source_id, target_id, relationship, visibility,
 /// execution ran against that version (backlog 4cca5b35).
 ///
 /// A supersession of a workflow STEP also leaves on it, in either direction,
-/// the execution records stored as claims: every edge whose other endpoint is
-/// a claim labelled with one of [`EXECUTION_RECORD_CLAIM_LABELS`], and every
+/// every edge to or from an `experiment`
+/// ([`STEP_EXECUTION_RECORD_ENDPOINT_TYPES`]) and the execution records stored
+/// as claims: every edge whose other endpoint is a claim labelled with one of
+/// [`EXECUTION_RECORD_CLAIM_LABELS`], and every
 /// [`STEP_EXECUTION_RECORD_RELATIONSHIPS`] edge.
 ///
 /// Neither direction moves an edge onto the replacement when a live edge
@@ -1166,18 +1250,20 @@ async fn migrate_superseded_edges(
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    // Experiments, and execution records stored as claims, stay on the STEP
+    // they ran (see `EXECUTION_RECORD_CLAIM_LABELS`). Read before the re-points
+    // below, which can move the `executes` edge that marks the step.
+    let steps = retired_steps(&mut *conn, &[old_uuid], chain).await?;
+    let (record_labels, record_relationships, step_record_types) =
+        step_record_sets(!steps.is_empty());
+
     // An execution record stays on the claim version it executed, in every
     // supersession (see the constant's doc).
     let execution_records: Vec<String> = EXECUTION_RECORD_ENDPOINT_TYPES
         .iter()
         .map(|s| (*s).to_string())
+        .chain(step_record_types)
         .collect();
-
-    // Execution records stored as claims stay on the STEP they ran (see
-    // `EXECUTION_RECORD_CLAIM_LABELS`). Read before the re-points below, which
-    // can move the `executes` edge that marks the step.
-    let steps = retired_steps(&mut *conn, &[old_uuid], chain).await?;
-    let (record_labels, record_relationships) = step_record_sets(!steps.is_empty());
 
     // Migrate incoming edges: redirect edges pointing TO old claim to point
     // to new claim. `NOT (source_type = 'claim' AND source_id = ANY($10))` is

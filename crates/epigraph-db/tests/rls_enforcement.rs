@@ -591,6 +591,8 @@ const PROTECTED: &[&str] = &[
     // Migration 442 (backlog 15fc940e): maintenance-only, one bypass-only policy
     // for every command.
     "experiment_entities",
+    // Migration 485 (backlog f4d3d65f): 442's posture.
+    "tasks",
     // Migration 449 (backlog 770e32e0): a vector carries its evidence row's
     // tenancy.
     "evidence_embeddings",
@@ -2006,11 +2008,11 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
         (
             "security_events_workflow_share_privileged",
             "workflow.shared_with_team",
-            "487's RESTRICTIVE insert policy: its row-only arm (the event type is neither \
+            "510's RESTRICTIVE insert policy: its row-only arm (the event type is neither \
              `workflow.shared_with_team` nor `workflow.returned_from_team`) says WHICH rows the \
              restriction applies to, and grants nothing, as the entry above; a workflow-share \
              audit row needs one of the two session arms beside it, i.e. the maintenance session \
-             or one of 487's definers.",
+             or one of 510's definers.",
         ),
         (
             "security_events_admin_borrow_privileged",
@@ -2456,6 +2458,17 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          epigraph_app, written by the widening definer, read through the 406 redirect definer",
     ),
     (
+        "agent_merges",
+        "migration 476 (backlog 34864fb5): each merge of one author record into another \
+         (audit, revert record, redirect); REVOKE ALL from epigraph_app, written by the author \
+         widening definer and the maintenance merge verb, read through the 476 redirect definer",
+    ),
+    (
+        "agent_kept_distinct",
+        "migration 476 (backlog 34864fb5): the pairs of author records that are two people, so \
+         no act merges them again; REVOKE ALL from epigraph_app, written by the merge revert",
+    ),
+    (
         "paper_key_unresolved",
         "migration 376 (backlog 8173292a): the papers whose key an operator marked \
          unresolved; REVOKE ALL from epigraph_app, written and cleared by the 376 \
@@ -2473,6 +2486,12 @@ const NO_APP_SELECT: &[(&str, &str)] = &[
          written under, which names a record's former group; REVOKE ALL from epigraph_app, \
          written by the provenance_log AFTER INSERT definer and read by its follow definer and \
          the epigraph-operator follow check only",
+    ),
+    (
+        "public_restatement_log",
+        "migration 486 (backlog 8c1cd095): the restatement links written between a public claim \
+         and a group's claim, by id; REVOKE ALL from epigraph_app, written by the edges AFTER \
+         triggers' definer and read on the maintenance DSN only",
     ),
     (
         "team_authority_readers",
@@ -2688,11 +2707,21 @@ fn guard_subquery_sites_are_enumerated() {
         drain.contains("source != epigraph_db::MaintenanceDsnSource::Configured"),
         "drain_jobs must refuse the fallback to the application DSN"
     );
-    let server = include_str!("../../epigraph-api/src/bin/server.rs");
-    assert!(
-        !server.contains("PostgresJobQueue::new("),
-        "bin/server.rs builds a job queue again; under D9 the queue is the drain timer's"
-    );
+    for (file, src) in [
+        (
+            "bin/server.rs",
+            include_str!("../../epigraph-api/src/bin/server.rs"),
+        ),
+        (
+            "boot/start.rs",
+            include_str!("../../epigraph-api/src/boot/start.rs"),
+        ),
+    ] {
+        assert!(
+            !src.contains("PostgresJobQueue::new("),
+            "{file} builds a job queue again; under D9 the queue is the drain timer's"
+        );
+    }
 }
 
 // ===========================================================================
