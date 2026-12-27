@@ -8,7 +8,11 @@
 
 mod viewer_fixture;
 
-use epigraph_db::{ClaimRepository, EdgeRepository, GraphViewRepository, MatchCandidateRepo};
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{
+    AlternativeSetRepository, ClaimRepository, EdgeRepository, GraphViewRepository,
+    MatchCandidateRepo,
+};
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -420,4 +424,38 @@ async fn compound_neighbors_skip_a_retired_edge(pool: PgPool) {
         let got: BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
         assert_eq!(got, star.in_force(), "outgoing={outgoing}");
     }
+}
+
+/// A pair is suggested only while BOTH supports and the contradiction between
+/// them are in force. Each of the three edges is retired on its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn alternative_pair_needs_all_three_edges_in_force(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let target = seed_public_claim(&pool, agent, "target").await;
+    let one = seed_public_claim(&pool, agent, "one").await;
+    let two = seed_public_claim(&pool, agent, "two").await;
+    let edges = [
+        edge(&pool, one, target, "supports", LIVE).await,
+        edge(&pool, two, target, "supports", LIVE).await,
+        edge(&pool, one, two, "contradicts", LIVE).await,
+    ];
+    for (which, id) in edges.into_iter().enumerate() {
+        for (offset, want) in [(LIVE, 1), (SCHEDULED, 1), (RETIRED, 0)] {
+            set_valid_to(&pool, id, offset).await;
+            assert_eq!(
+                suggested(&pool, &viewer, target).await,
+                want,
+                "edge {which} with valid_to {offset:?}"
+            );
+        }
+        set_valid_to(&pool, id, LIVE).await;
+    }
+}
+
+async fn suggested(pool: &PgPool, viewer: &Viewer, target: Uuid) -> usize {
+    AlternativeSetRepository::scan_candidates(pool, viewer, Some(target), 0.0, false, false)
+        .await
+        .expect("scan_candidates")
+        .len()
 }
