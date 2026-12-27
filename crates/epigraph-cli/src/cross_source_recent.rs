@@ -266,10 +266,13 @@ pub async fn sweep_seeds(
         .filter(|id| !unfinished.contains(id))
         .collect();
     if inputs.stamp && !scanned.is_empty() {
-        sqlx::query("UPDATE claims SET last_match_scan_at = now() WHERE id = ANY($1)")
-            .bind(&scanned)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "UPDATE claims SET last_match_scan_at = now() WHERE id IN \
+             (SELECT id FROM claims WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE)",
+        )
+        .bind(&scanned)
+        .execute(pool)
+        .await?;
     }
     Ok(report)
 }

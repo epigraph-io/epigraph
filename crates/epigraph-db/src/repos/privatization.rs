@@ -3004,12 +3004,16 @@ impl PrivatizationRepository {
     ///
     /// `privatization_one_active_per_group` is unique on `target_group_id`, so
     /// two plans against DIFFERENT groups can be in flight at once and can touch
-    /// the same boundary `edges` rows in opposite orders. `ClaimRepository::consolidate`
-    /// independently takes `SELECT … FROM claims … FOR UPDATE` and then rewrites
-    /// the edge set — the opposite lock order to this batch. Deepest-first
+    /// the same boundary `edges` rows in opposite orders. Deepest-first
     /// guarantees the downward-closure invariant, not lock order. FINAL-PLAN
     /// §6.5.5's fix is one global lock, and there is no stated need for
     /// concurrent plans.
+    ///
+    /// The lock orders only the acts that take it. A claim writer that does not,
+    /// such as `ClaimRepository::consolidate_act_conn` and the edge migration
+    /// after it, can hold claims this batch wants: they lock their claims in id
+    /// order before any edge, as a revert does before it writes, and so queue
+    /// with it.
     ///
     /// `pg_advisory_xact_lock` and not the session form: the lock must be
     /// released by the COMMIT that ends the batch, including the commit that

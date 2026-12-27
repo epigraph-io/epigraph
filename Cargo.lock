@@ -1699,6 +1699,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "epigraph-db",
+ "epigraph-engine",
  "petgraph 0.7.1",
  "proptest",
  "rand 0.8.6",
