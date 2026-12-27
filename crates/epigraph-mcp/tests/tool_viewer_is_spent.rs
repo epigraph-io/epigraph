@@ -1736,12 +1736,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // The batch twin of `do_link_epistemic` (backlog 2ab4d695): opener:
     // `claim_helper::begin_author_stamped_tx`; stamped: `screen_compound_target`
     // (the compound-target decomposition test, on the author-stamped transaction,
-    // over the text the fn already read through the viewer). Its endpoint reads
-    // take the viewer.
+    // over the text the fn already read through the viewer); write (locks):
+    // `EdgeRepository::lock_link_endpoints_shared`, advisory locks on the rows'
+    // claims before the first row; it reads nothing. Its endpoint reads take the
+    // viewer.
     (
         "batch_link_epistemic.rs",
         "batch_link_epistemic",
         &[
+            "EdgeRepository::lock_link_endpoints_shared",
             "claim_helper::begin_author_stamped_tx",
             "screen_compound_target",
         ],
