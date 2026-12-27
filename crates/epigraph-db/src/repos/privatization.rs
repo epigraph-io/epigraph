@@ -4589,11 +4589,11 @@ impl PrivatizationRepository {
     ///
     /// The cluster's `claim_clusters` rows go with it, those of its unsealed
     /// members too: each states a distance to the deleted centroid and names a
-    /// cluster that is no longer one. `cluster_claims.py --assign-only` gives
-    /// the unsealed members the nearest cluster the run has left (it maps a run
-    /// with a deleted cluster by its stored ids); a sealed claim has no
-    /// embedding and gets none. Run it before `project_to_themes.py`, which
-    /// reads the memberships.
+    /// cluster that is no longer one. `cluster_claims.py --assign-only --resume
+    /// --run-id <run>` gives the unsealed members the nearest cluster the run
+    /// has left (it maps a run with a deleted cluster by its stored ids); a
+    /// sealed claim has no embedding and gets none. Run it before
+    /// `project_to_themes.py`, which reads the memberships.
     ///
     /// Residual, not closed here: `claim_clusters` is `UNIQUE (claim_id)`, so a
     /// claim's membership in an OLDER run was overwritten when a later run

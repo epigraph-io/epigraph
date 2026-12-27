@@ -2936,8 +2936,10 @@ enum PrivatizationAction {
     /// `claim_clusters` rows of every cluster with a sealed member, those of its
     /// unsealed members included. It first replaces the stored labels of runs
     /// that hold a sealed claim, as `clear-sealed-map-rows` does, which finds
-    /// them through these rows. Afterwards assign the claims again
-    /// (`cluster_claims.py --assign-only`) before `project_to_themes.py`.
+    /// them through these rows. Afterwards place the unsealed members again,
+    /// before `project_to_themes.py`: `cluster_claims.py --assign-only --resume
+    /// --run-id <run>`, which leaves the other memberships as they are. A run
+    /// left with no centroid needs a new seed instead.
     /// `--apply` needs DELETE on both tables, which the maintenance role is not
     /// granted: run it as the table owner. An applied run writes one
     /// `operator.sealed_centroids_purged` audit row.
