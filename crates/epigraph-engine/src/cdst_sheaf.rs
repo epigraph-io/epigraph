@@ -476,8 +476,7 @@ pub fn build_cdst_sections_with_alternatives(
                 _ => None,
             })
             .collect();
-        let rival_ids = competing_rivals(id, &local, &contradicters, sets);
-        if !rival_ids.is_empty() {
+        if let Some(rivalry) = competing_rivals(id, &local, &contradicters, sets) {
             let (outside, scored): (Vec<&Neighbor>, Vec<&Neighbor>) =
                 neighbors.iter().partition(|(other, _, kind)| {
                     matches!(kind, RestrictionKind::Positive(_))
@@ -493,7 +492,9 @@ pub fn build_cdst_sections_with_alternatives(
                 competition.push(NodeCompetition {
                     node_id: id,
                     shortfall,
-                    rival_ids,
+                    rival_ids: rivalry.rival_ids,
+                    strongest_rival_disbelief: rivalry.strongest_rival_disbelief,
+                    claim_disbelief: rivalry.claim_disbelief,
                 });
             }
         }

@@ -79,8 +79,13 @@ async fn edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) {
 
 /// Evidence, a route it supports, and the claim contradicting that route.
 async fn dispute(pool: &PgPool) -> [Uuid; 3] {
+    dispute_over(pool, 0.1, 0.6).await
+}
+
+/// [`dispute`] over a route held at [bel, pl].
+async fn dispute_over(pool: &PgPool, bel: f64, pl: f64) -> [Uuid; 3] {
     let evidence = claim(pool, 0.9, 0.9).await;
-    let route = claim(pool, 0.1, 0.6).await;
+    let route = claim(pool, bel, pl).await;
     let rival = claim(pool, 0.4, 0.7).await;
     edge(pool, evidence, route, "supports").await;
     edge(pool, rival, route, "contradicts").await;
@@ -116,7 +121,14 @@ async fn cohomology_lists_rival_competition_apart_from_obstructions(pool: PgPool
     assert_eq!(listed["target_id"], route.to_string());
     assert_eq!(listed["relationship"], "supports");
     assert_eq!(listed["rival_ids"], json!([rival]));
-    assert!((listed["shortfall"].as_f64().expect("shortfall") - 0.62).abs() < 1e-9);
+    for (field, value) in [
+        ("shortfall", 0.62),
+        ("strongest_rival_disbelief", 0.36),
+        ("claim_disbelief", 0.4),
+    ] {
+        let got = listed[field].as_f64().expect(field);
+        assert!((got - value).abs() < 1e-9, "{field}: {got}");
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -124,8 +136,26 @@ async fn consistency_lists_rival_competition_apart_from_sections(pool: PgPool) {
     let [_, route, rival] = dispute(&pool).await;
     edge(&pool, rival, route, "alternative_of").await;
     let [_, disputed, _] = dispute(&pool).await;
+    // Two smaller competitions, one more under `min_radius`, and a dispute
+    // whose `alternative_of` link has lapsed.
+    let [_, second, second_rival] = dispute_over(&pool, 0.3, 0.6).await;
+    edge(&pool, second_rival, second, "alternative_of").await;
+    for (bel, pl) in [(0.4, 0.6), (0.65, 0.9)] {
+        let [_, route, rival] = dispute_over(&pool, bel, pl).await;
+        edge(&pool, rival, route, "alternative_of").await;
+    }
+    let [_, lapsed, lapsed_rival] = dispute_over(&pool, 0.2, 0.6).await;
+    edge(&pool, lapsed_rival, lapsed, "alternative_of").await;
+    sqlx::query(
+        "UPDATE edges SET valid_to = now() - interval '1 day' \
+          WHERE source_id = $1 AND relationship = 'alternative_of'",
+    )
+    .bind(lapsed_rival)
+    .execute(&pool)
+    .await
+    .expect("lapse the link");
 
-    let query = serde_json::from_value(json!({"min_radius": 0.1, "limit": 10})).expect("query");
+    let query = serde_json::from_value(json!({"min_radius": 0.1, "limit": 2})).expect("query");
     let body = sheaf_consistency(
         ViewerExtractor(public_viewer(&pool).await),
         State(state(&pool).await),
@@ -137,10 +167,24 @@ async fn consistency_lists_rival_competition_apart_from_sections(pool: PgPool) {
 
     let sections = body["sections"].as_array().expect("sections");
     let flagged: Vec<&Value> = sections.iter().map(|s| &s["node_id"]).collect();
-    assert_eq!(flagged, vec![&json!(disputed)]);
-    assert_eq!(body["alternative_competition_count"], 1);
+    assert_eq!(flagged, vec![&json!(disputed), &json!(lapsed)]);
+    assert_eq!(body["alternative_competition_count"], 3);
+    let nodes: Vec<&Value> = body["alternative_competition"]
+        .as_array()
+        .expect("competition")
+        .iter()
+        .map(|c| &c["node_id"])
+        .collect();
+    assert_eq!(nodes, vec![&json!(route), &json!(second)]);
     let listed = &body["alternative_competition"][0];
     assert_eq!(listed["node_id"], route.to_string());
     assert_eq!(listed["rival_ids"], json!([rival]));
-    assert!((listed["shortfall"].as_f64().expect("shortfall") - 0.62).abs() < 1e-9);
+    for (field, value) in [
+        ("shortfall", 0.62),
+        ("strongest_rival_disbelief", 0.36),
+        ("claim_disbelief", 0.4),
+    ] {
+        let got = listed[field].as_f64().expect(field);
+        assert!((got - value).abs() < 1e-9, "{field}: {got}");
+    }
 }
