@@ -1189,6 +1189,51 @@ where
     .await
 }
 
+/// What a refold of (claim, `frame_id`) would compute if `prospective` were
+/// stored too, after every row the frame holds. Writes nothing.
+///
+/// For a dry run that predicts wires it does not make. The derivation scope
+/// rule reads stored rows by id, so it cannot decide a row that is not stored:
+/// it filters the stored ones here, and the CALLER passes only rows it has
+/// found admissible
+/// (`DerivationScopeRepository::edge_factor_would_be_admissible`).
+///
+/// # Errors
+/// Same failure modes as [`preview_claim_belief_on_frame`].
+pub async fn preview_claim_belief_with_prospective(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+    frame_id: Uuid,
+    prospective: &[MassFunctionRow],
+) -> Result<Option<CombinedBeliefPreview>, String> {
+    let row = FrameRepository::get_by_id(&mut *conn, viewer, frame_id)
+        .await
+        .map_err(|e| format!("frame get_by_id: {e}"))?
+        .ok_or_else(|| format!("frame {frame_id} not found"))?;
+    let frame = FrameOfDiscernment::new(row.name.clone(), row.hypotheses.clone())
+        .map_err(|e| format!("build frame {}: {e}", row.name))?;
+    let stored =
+        MassFunctionRepository::get_for_claim_frame(&mut *conn, viewer, claim_id, frame_id)
+            .await
+            .map_err(|e| format!("get_for_claim_frame: {e}"))?;
+    let mut rows = crate::derivation_scope::retain_for_cache(&mut *conn, stored)
+        .await
+        .map_err(|e| format!("derivation scope read: {e}"))?;
+    rows.extend_from_slice(prospective);
+    combine_admitted_rows(
+        conn,
+        viewer,
+        claim_id,
+        frame_id,
+        &frame,
+        crate::belief_profile::overrides_in(&row.properties),
+        rows,
+        BeliefProfile::served(),
+    )
+    .await
+}
+
 /// The profile the fold of a claim on `frame_id` resolves when `base` is the
 /// global profile: `base`, then the frame tier (the frame's `belief_profile`
 /// object and its per-frame keys), as [`preview_claim_belief_on_frame_with_profile`]
@@ -1726,6 +1771,32 @@ async fn compute_combined_belief_over(
     let all_rows = crate::derivation_scope::retain_for_cache(&mut *conn, all_rows)
         .await
         .map_err(|e| format!("derivation scope read: {e}"))?;
+    combine_admitted_rows(
+        conn,
+        viewer,
+        claim_id,
+        frame_id,
+        frame,
+        frame_overrides,
+        all_rows,
+        base,
+    )
+    .await
+}
+
+/// The discount + combine half of [`compute_combined_belief_over`], over rows
+/// the derivation scope rule has already admitted. `None` when there is none.
+#[allow(clippy::too_many_arguments)]
+async fn combine_admitted_rows(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_id: Uuid,
+    frame_id: Uuid,
+    frame: &FrameOfDiscernment,
+    frame_overrides: Option<&serde_json::Value>,
+    all_rows: Vec<MassFunctionRow>,
+    base: &BeliefProfile,
+) -> Result<Option<CombinedBeliefPreview>, String> {
     if all_rows.is_empty() {
         return Ok(None);
     }

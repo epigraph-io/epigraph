@@ -1705,14 +1705,30 @@ impl Downstream {
     }
 }
 
+/// The share a [`lock_downstream`] is for: its definer's arguments.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShareToLock<'a> {
+    pub(crate) claim_ids: &'a [Uuid],
+    pub(crate) group_id: Uuid,
+    pub(crate) hull: bool,
+}
+
 /// Find the claims a widening of `moved` can reach over live edge BBAs, up to
 /// [`MAX_ACT_DOWNSTREAM`] of them, and lock them, in id order, then those
 /// edges, in id order. An act calls it before its definer, which updates the
 /// moved claims' edges.
+///
+/// The walk takes no lock, so the whole set is known before the first one. A
+/// share's definer locks claims this walk does not name (migration 479), so
+/// for a `share` both sets are locked together, in one id-ordered statement
+/// ([`ClaimRepository::lock_for_share_conn`]); the locks that follow are then
+/// held already. A publicize's definer locks its named claims only, which are
+/// `moved`.
 pub(crate) async fn lock_downstream(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     moved: &[Uuid],
+    share: Option<ShareToLock<'_>>,
 ) -> Result<Downstream, epigraph_db::DbError> {
     let mut found = Downstream::default();
     for id in moved {
@@ -1739,6 +1755,11 @@ pub(crate) async fn lock_downstream(
         }
     }
     found.follow.clone_from(&found.claims);
+    if let Some(s) = share {
+        let claims: Vec<Uuid> = found.claims.iter().copied().collect();
+        ClaimRepository::lock_for_share_conn(&mut *conn, s.claim_ids, s.group_id, s.hull, &claims)
+            .await?;
+    }
     lock_claims_then_edges(&mut *conn, viewer, &found.claims, &edges).await?;
     Ok(found)
 }

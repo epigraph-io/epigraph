@@ -1224,11 +1224,11 @@ async fn no_custodian_session_reads_a_seals_touched_theme_record(pool: PgPool) {
     );
 }
 
-/// Migration 499 (backlog wave M1222-245): no custodian's application session,
+/// Migration 514 (backlog wave M1222-245): no custodian's application session,
 /// elevated or not, reads the two rows that keep the claims a widening act's
 /// repair names. It reads the same record of another cause, and the counts.
 ///
-/// Verified to fail without 499.
+/// Verified to fail without 514.
 #[sqlx::test(migrations = "../../migrations")]
 async fn no_custodian_session_reads_the_claims_a_widening_repair_names(pool: PgPool) {
     use epigraph_db::repos::admin_cascade::{EVENT_APPLIED, EVENT_BELIEF_IDS, EVENT_CONTINUED};

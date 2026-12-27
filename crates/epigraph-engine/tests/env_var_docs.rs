@@ -176,13 +176,6 @@ const DYNAMIC_READERS: &[DynamicReader] = &[
               `belief_mode!` `env = \"...\"`",
     },
     DynamicReader {
-        file: "crates/epigraph-mcp/src/tools/label_dedup.rs",
-        lookups: &["lookup", "var"],
-        computed: 2,
-        why: "`from_env`'s closure and the `var` wrapper's call of `lookup`; \
-              `var`'s calls pass the file's `*_ENV` constants",
-    },
-    DynamicReader {
         file: "crates/epigraph-passkey/src/config.rs",
         lookups: &["get", "val"],
         computed: 5,

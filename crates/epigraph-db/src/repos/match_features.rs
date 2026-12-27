@@ -58,6 +58,29 @@ pub struct PairFeatureRow {
 pub struct MatchFeatureRepository;
 
 impl MatchFeatureRepository {
+    /// The SHA-256 (hex) of the text of each of `claims` that `viewer` can see:
+    /// equal digests, unchanged text.
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn content_digests(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        claims: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, String>, sqlx::Error> {
+        let sql = viewer.splice(
+            "SELECT c.id, encode(sha256(convert_to(c.content, 'UTF8')), 'hex')
+             FROM claims c
+             WHERE c.id = ANY($1) /* {VISIBILITY:c} */",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, String)>(&sql).bind(claims);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?.into_iter().collect())
+    }
+
     /// The five statements of the pair scorer for `(a, b)`, in order:
     /// embedding cosine and the scalar fields; the Jaccard features (triples,
     /// entities, `claim_clusters`, `cites` targets); Adamic-Adar over in-force

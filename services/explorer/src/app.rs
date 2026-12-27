@@ -1,5 +1,7 @@
 //! Router assembly, `/health`, and background housekeeping.
 
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Request};
@@ -7,6 +9,7 @@ use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
+use tokio::time::Instant;
 use tower::{service_fn, ServiceExt};
 use tower_http::trace::TraceLayer;
 
@@ -49,6 +52,12 @@ pub const RESERVED_BASE_PATH_SEGMENTS: &[&str] = &[
 ];
 /// Sessions older than the upstream refresh-token lifetime are ended.
 pub const SESSION_MAX_AGE: chrono::Duration = chrono::Duration::days(30);
+/// How long a popup sign-in's session waits for a request with its cookie, from
+/// the sign-in and again from the redeem. Longer than its handoff code is good.
+const COOKIE_MAX_WAIT: Duration = auth::flow::HANDOFF_TTL.saturating_add(Duration::from_secs(30));
+/// How long after the shutdown signal [`serve`] may still be revoking tokens.
+/// Below the service unit's `TimeoutStopSec`, after which the process is killed.
+const STOP_WITHIN: Duration = Duration::from_secs(12);
 /// Global bound on the per-viewer response cache, enforced by housekeeping.
 pub const RESPONSE_CACHE_MAX_ENTRIES: usize = 10_000;
 
@@ -207,10 +216,36 @@ fn top_level_segments() -> Vec<String> {
     segments
 }
 
-/// Once a minute: end sessions past [`SESSION_MAX_AGE`], purge expired pending
-/// logins, handoff codes and cache entries, and settle the sessions that need
-/// an answer from upstream (`auth::settle_sessions`). The last runs beside
-/// the purges, which must not wait for a slow upstream.
+/// Serve the app until `shutdown` resolves and the requests in flight are
+/// answered, then revoke the tokens of the sessions that have ended, for up to
+/// [`STOP_WITHIN`] after the signal. A sign-out does not wait for its
+/// revocation, and nothing can repeat one after the process is gone.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let signalled = Arc::new(OnceLock::new());
+    let signal = Arc::clone(&signalled);
+    axum::serve(listener, build_app(state.clone()))
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            let _ = signal.set(Instant::now());
+        })
+        .await?;
+    let deadline = *signalled.get_or_init(Instant::now) + STOP_WITHIN;
+    let settled = tokio::time::timeout_at(deadline, auth::settle_revocations(&state)).await;
+    if settled.is_err() {
+        tracing::warn!("stopping before every ended session's tokens were revoked");
+    }
+    Ok(())
+}
+
+/// Once a minute: end sessions past [`SESSION_MAX_AGE`] and popup sessions
+/// whose cookie no request presented within [`COOKIE_MAX_WAIT`], purge expired
+/// pending logins, handoff codes and cache entries, and settle the sessions
+/// that need an answer from upstream (`auth::settle_sessions`). The last runs
+/// beside the purges, which must not wait for a slow upstream.
 pub fn spawn_housekeeping(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tokio::join!(purge_every_minute(&state), settle_every_minute(&state));
@@ -231,7 +266,8 @@ async fn purge_every_minute(state: &AppState) {
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     loop {
         tick.tick().await;
-        let sessions = state.sessions.end_older_than(SESSION_MAX_AGE);
+        let sessions = state.sessions.end_older_than(SESSION_MAX_AGE)
+            + state.sessions.end_awaiting_cookie(COOKIE_MAX_WAIT);
         let flow = state.auth_flow.purge_expired();
         let unconfirmed = state.claim_writes.purge_expired();
         let cached = state.cache.purge_expired();
@@ -252,6 +288,84 @@ async fn purge_every_minute(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Config, ENV_API_URL, ENV_PUBLIC_BASE_URL};
+
+    /// An API that never answers does not hold the stop past [`STOP_WITHIN`],
+    /// and the service unit allows that long.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_does_not_wait_for_an_api_that_never_answers() {
+        // Accepts connections and never reads them.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", silent.local_addr().unwrap());
+        let env = std::collections::HashMap::from([
+            (ENV_PUBLIC_BASE_URL, "https://explorer.example.com"),
+            (ENV_API_URL, api.as_str()),
+        ]);
+        let config = Config::from_lookup(|k| env.get(k).map(|v| (*v).to_string())).unwrap();
+        let state = AppState::new(config).unwrap();
+        let hour = chrono::Utc::now() + chrono::Duration::hours(1);
+        let id = state.sessions.create("a".into(), "r".into(), hour);
+        assert!(state.sessions.end(&id));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let started = Instant::now();
+        serve(listener, state, std::future::ready(()))
+            .await
+            .unwrap();
+        // The two revocations would take 16 s, at 8 s each.
+        let took = started.elapsed();
+        assert!(took >= STOP_WITHIN, "it does try: {took:?}");
+        assert!(took < STOP_WITHIN + Duration::from_secs(1), "{took:?}");
+
+        let unit = include_str!("../epigraph-explorer.service.example");
+        let stop = unit.lines().find_map(|l| l.strip_prefix("TimeoutStopSec="));
+        let stop = Duration::from_secs(stop.unwrap().parse().unwrap());
+        assert!(STOP_WITHIN + Duration::from_secs(2) <= stop, "{stop:?}");
+    }
+
+    /// Housekeeping ends a popup session whose cookie never came, some time
+    /// after its handoff code expired, and no other session of that age.
+    #[tokio::test]
+    async fn housekeeping_ends_a_popup_session_whose_cookie_never_came() {
+        let env = std::collections::HashMap::from([
+            (ENV_PUBLIC_BASE_URL, "https://explorer.example.com"),
+            (ENV_API_URL, "http://127.0.0.1:9"),
+        ]);
+        let config = Config::from_lookup(|k| env.get(k).map(|v| (*v).to_string())).unwrap();
+        let state = AppState::new(config).unwrap();
+        let session = |popup: bool, age: Duration| {
+            let hour = chrono::Utc::now() + chrono::Duration::hours(1);
+            let id = state.sessions.create("a".into(), "r".into(), hour);
+            if popup {
+                assert!(state.sessions.await_cookie(&id));
+                state.sessions.backdate_await_cookie(&id, age);
+            }
+            id
+        };
+        let ttl = auth::flow::HANDOFF_TTL;
+        let old = ttl + Duration::from_secs(30);
+        let expired = session(true, old);
+        let code_just_expired = session(true, ttl + Duration::from_secs(10));
+        let redeemed = session(true, old);
+        assert!(state.sessions.await_cookie(&redeemed));
+        let in_use = session(true, old);
+        assert!(state.sessions.present(&in_use).is_some());
+        let page_mode = session(false, old);
+
+        // The first tick runs immediately.
+        let task = spawn_housekeeping(state.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        assert!(state.sessions.get(&expired).is_none(), "ended");
+        for (id, what) in [
+            (code_just_expired, "a margin over its code's life"),
+            (redeemed, "redeemed just now"),
+            (in_use, "its cookie was presented"),
+            (page_mode, "page mode"),
+        ] {
+            assert!(state.sessions.get(&id).is_some(), "{what}");
+        }
+    }
 
     /// `RESERVED_BASE_PATH_SEGMENTS` is what stops a colliding base path from
     /// panicking the router build, so it must list exactly the segments the

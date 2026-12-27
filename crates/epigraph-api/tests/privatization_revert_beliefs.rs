@@ -910,10 +910,10 @@ async fn events_read(app: &ScopedPool, pool: &PgPool, agent: Uuid, claims: &[Uui
 }
 
 /// The replay's own records of the claims it repaired are read on the
-/// maintenance connection only (migration 499), whether it follows a plan's
+/// maintenance connection only (migration 514), whether it follows a plan's
 /// revert or a publicize: by no member or admin of the claims' group, by no
 /// custodian, the plan's own actor included, and by no stranger. They read
-/// what they read before otherwise. The end undoes 499: a custodian outside
+/// what they read before otherwise. The end undoes 514: a custodian outside
 /// the group then reads the records, and the others still none.
 #[sqlx::test(migrations = "../../migrations")]
 async fn no_application_session_reads_the_claims_a_repair_names(pool: PgPool) {
@@ -1037,11 +1037,11 @@ async fn no_application_session_reads_the_claims_a_repair_names(pool: PgPool) {
 
     let undo = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/runbooks/499-undo.sql"
+        "/../../docs/runbooks/514-undo.sql"
     ))
     .expect("the undo");
     for _ in 0..2 {
-        sqlx::raw_sql(&undo).execute(&pool).await.expect("undo 499");
+        sqlx::raw_sql(&undo).execute(&pool).await.expect("undo 514");
     }
     let mut read = Vec::new();
     for (who, id) in readers {

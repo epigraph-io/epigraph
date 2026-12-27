@@ -321,10 +321,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "compute_combined_belief",
         &["fold_profile"],
     ),
+    // The discount-and-combine half of the fn below, which the preview shares.
+    ("edge_factor.rs", "combine_admitted_rows", &["fold_profile"]),
     (
         "edge_factor.rs",
         "compute_combined_belief_over",
-        &["derivation_scope::retain_for_cache", "fold_profile"],
+        &["derivation_scope::retain_for_cache"],
+    ),
+    // narrows: the claim's stored rows, read through the viewer, to those its
+    // cache may hold.
+    (
+        "edge_factor.rs",
+        "preview_claim_belief_with_prospective",
+        &["derivation_scope::retain_for_cache"],
     ),
     // write: the canonical binary frame, created once.
     (
@@ -481,6 +490,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "retraction_cascade.rs",
         "lock_claims_then_edges",
         &["EdgeRepository::lock_in_force"],
+    ),
+    // keyed: the share's lock (migration 479) decides by the session's own
+    // rights and answers nothing.
+    (
+        "retraction_cascade.rs",
+        "lock_downstream",
+        &["ClaimRepository::lock_for_share_conn"],
     ),
     (
         "retraction_cascade.rs",
@@ -666,6 +682,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "admin_cascade::record_plan_revert",
             "admin_cascade::reverted_and_showing_their_cache",
             "admin_cascade::unchanged_while_held",
+        ],
+    ),
+    // session: clears, then reads, the transaction setting migration 476's act
+    // leaves its author report in. The names it adds are read on the caller's
+    // stamped session, under the row security of `agents`; the act in between
+    // is handed the viewer.
+    (
+        "visibility_act.rs",
+        "apply",
+        &[
+            "ClaimRepository::author_outcomes_conn",
+            "ClaimRepository::clear_author_outcomes_conn",
         ],
     ),
     // write: 396's definer decides which of the claims the stamped session may

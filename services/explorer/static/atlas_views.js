@@ -8,7 +8,10 @@
  * - Sources: papers and documents first, then agents that filed claims
  *   directly, then web sources, each in the order the API gave (most claims
  *   first). A paper links out only through a doi.org URL; an agent links
- *   only to a same-origin path. Counts are the API's, never summed.
+ *   only to a same-origin path, and so do the people it filed for. Counts
+ *   are the API's, never summed.
+ * - Both take a map key: with one, the page is what that map draws in the
+ *   theme. A key of another shape gives no URL, never a read without it.
  * - Timeline: x is the filing time (created_at) on a linear scale over the
  *   range in view, which zooms and pans inside the loaded claims' range. One
  *   lane, or one lane per source from /bff/atlas/timeline/sources: the
@@ -60,6 +63,8 @@
   const MAX_LANES = 12;
   /** Most claim ids in one lane-sources request (the route's cap). */
   const LANE_IDS = 25;
+  /** A key of the page's map list: `public` or a team's. */
+  const MAP_KEY_RE = /^(?:public|team-[0-9a-f]{32})$/;
   const VIEW_HASH_RE = /^#(tc|xc)-([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 
   function uuid(v) {
@@ -94,16 +99,28 @@
     return parts.length ? base + '?' + parts.join('&') : base;
   }
 
-  /** The sources of one theme (or of everything when `themeId` is null). */
-  function sourcesUrl(base, themeId, after) {
-    if (themeId !== null && themeId !== undefined && !uuid(themeId)) return null;
-    return viewUrl(base, { theme_id: themeId, after });
+  /** True for no map (null or undefined) and for a map key. */
+  function mapOk(map) {
+    return map === null || map === undefined || (typeof map === 'string' && MAP_KEY_RE.test(map));
   }
 
-  /** One theme's timeline page, from an instant on when `from` is given; a theme is required. */
-  function timelineUrl(base, themeId, after, from) {
-    if (!uuid(themeId)) return null;
-    return viewUrl(base, { theme_id: themeId, from, after });
+  /**
+   * The sources of one theme (or of everything when `themeId` is null); with
+   * a `map` key, of what that map draws in the theme, which is then required.
+   */
+  function sourcesUrl(base, themeId, after, map) {
+    if (!mapOk(map)) return null;
+    if ((map || (themeId !== null && themeId !== undefined)) && !uuid(themeId)) return null;
+    return viewUrl(base, { map, theme_id: themeId, after });
+  }
+
+  /**
+   * One theme's timeline page, from an instant on when `from` is given; a
+   * theme is required. With a `map` key, of what that map draws in the theme.
+   */
+  function timelineUrl(base, themeId, after, from, map) {
+    if (!uuid(themeId) || !mapOk(map)) return null;
+    return viewUrl(base, { map, theme_id: themeId, from, after });
   }
 
   /** The sources of up to LANE_IDS claims. */
@@ -139,6 +156,17 @@
     return names.join(', ') + (truncated ? ' and others' : '');
   }
 
+  /**
+   * The people an agent filed for: {people: [{label, href}], more}, or null
+   * when none is named (or the API did not look them up).
+   */
+  function peopleOf(s) {
+    const people = (Array.isArray(s.people) ? s.people : [])
+      .filter((p) => p && uuid(p.id))
+      .map((p) => ({ label: text(p.name) || 'Unnamed person', href: localHref(p.href) }));
+    return people.length ? { people, more: s.people_truncated === true } : null;
+  }
+
   function sourceItem(s) {
     if (!s || typeof s !== 'object') return null;
     if (s.kind === 'paper' && uuid(s.id)) {
@@ -157,6 +185,7 @@
         key: 'agent:' + s.id,
         label: text(s.name) || 'Unnamed agent',
         detail: null,
+        filedFor: peopleOf(s),
         count: count(s.claim_count),
         href: localHref(s.href),
         external: false,
@@ -170,7 +199,8 @@
 
   /**
    * The non-empty source groups of `sources` (one or more pages, in order):
-   * [{kind, title, items: [{key, label, detail, count, href, external}]}].
+   * [{kind, title, items: [{key, label, detail, count, href, external}]}];
+   * an agent's item also has `filedFor` (see peopleOf).
    * An item already listed (same key) is not listed again.
    */
   function sourceGroups(sources) {

@@ -37,6 +37,7 @@
 //!   `retire-repeated-edges` / `reverse-repeated-edges`,
 //!   `split-paper` / `reverse-split-paper`,
 //!   `merge-papers` / `reverse-merge-papers`, `paper-correct`,
+//!   `merge-authors` (reversed by `epigraph_revert_agent_merge`),
 //!   `scope-authors` / `reverse-scope-authors`,
 //!   `factor-audit` / `factor-audit-reverse`,
 //!   `link-legacy-authors`, `link-retired`;
@@ -46,7 +47,7 @@
 //!   (a conversion is reversed by `unmark_duplicate`),
 //!   `reconcile-hash-agent-duplicates`;
 //! * report-only screens: `hallucination-screen orphans|snowballs`,
-//!   `list-split-plans`;
+//!   `list-split-plans`, `retirement-drift`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|handover|seed|reverse`.
 //!
 //! History: the binary began as the operator ownership backfill that
@@ -285,6 +286,7 @@
 //!     epigraph-operator privatization revert --plan <uuid> --actor <uuid> --assignment <uuid> \
 //!         --reason TEXT [--apply --plan-digest b3:<hex>]
 //!     epigraph-operator privatization purge-sealed-centroids --reason TEXT [--apply]
+//!     epigraph-operator privatization clear-sealed-map-rows --reason TEXT [--apply]
 //!     epigraph-operator agent-scopes list --agent <uuid> [--include-revoked]
 //!     epigraph-operator agent-scopes grant --agent <uuid> --group <uuid> --class C [--class C ...] \
 //!         --reason TEXT [--valid-from <RFC3339>] [--valid-to <RFC3339>] \
@@ -303,6 +305,8 @@
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
 //!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
+//!     epigraph-operator merge-authors --canonical <uuid> --duplicate <uuid> --reason TEXT \
+//!         [--apply]
 //!     epigraph-operator scope-authors --group <uuid> [--limit N] \
 //!         [--apply --confirm-count N --confirm-digest HEX --manifest-out authors-1.jsonl \
 //!          --reason TEXT]
@@ -323,14 +327,14 @@ use epigraph_cli::operator::agent_scopes;
 use epigraph_cli::operator::{
     self, admin_scopes, approve_client, arm, author_orcid_report, authority_scope,
     backfill_markers, bind, binding_client, clear_belief_cache, client_scope, client_status,
-    confirmations, custodian, dcr_sweep, default_group, delete_frames, elevation, evidence_edges,
-    evidence_strip, factor_audit, frame_belief_profile, group_role, hallucination_screen,
-    hash_agent_duplicates, hide, human, legacy, legacy_dedup_residue, link, merge_papers,
-    paper_correct, passkey, privatization, reciprocal_edges, regroup, reown, reown_linked,
-    reown_seed, reown_workflows, repeated_edges, restrict, retire_link, reverse, role_agent,
-    role_restore, scope_authors, split_paper, split_plans, system_agent, team_authority_reader,
-    team_group, type_retirements, withdraw_claims, workflow_edges, workflow_submitter,
-    write_scopes,
+    confirmations, custodian, dcr_sweep, default_group, delete_frames, document_factors,
+    document_factors_apply, elevation, evidence_edges, evidence_strip, factor_audit,
+    frame_belief_profile, group_role, hallucination_screen, hash_agent_duplicates, hide, human,
+    legacy, legacy_dedup_residue, link, merge_authors, merge_papers, paper_correct, passkey,
+    privatization, reciprocal_edges, regroup, reown, reown_linked, reown_seed, reown_workflows,
+    repeated_edges, restrict, retire_link, retirement_drift, reverse, role_agent, role_restore,
+    scope_authors, split_paper, split_plans, system_agent, team_authority_reader, team_group,
+    type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
 };
 use epigraph_cli::operator::{backfill_snapshot_groups, reown_oauth_clients};
 use std::path::PathBuf;
@@ -845,8 +849,9 @@ enum Command {
     /// Recover a privatization plan (backlog bb682f72): `abort` a running or
     /// stranded one (`drain_jobs` exit 5), then `revert` it; or
     /// `purge-sealed-centroids`, the one-off pass for cluster centroids an
-    /// earlier seal left (backlog 06cdffaa). Each is a dry run without
-    /// `--apply`.
+    /// earlier seal left (backlog 06cdffaa); or `clear-sealed-map-rows`, the
+    /// same for cluster labels and map membership rows. Each is a dry run
+    /// without `--apply`.
     Privatization {
         #[command(subcommand)]
         action: PrivatizationAction,
@@ -1926,6 +1931,15 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Compare each retired claim's typed record with the pointers and edges its
+    /// act wrote (backlog de65d02f): one line per claim that differs, then the
+    /// counts. Exit 3 when any does, 0 when none does. A claim retired with no
+    /// record is counted, not listed. Read-only; it repairs nothing.
+    RetirementDrift {
+        /// The most claims to list. The counts always cover all.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     /// Reverse a `type-retirements` run from its manifest: clear exactly the
     /// records it wrote (restoring each row's prior time and actor), each only
     /// while the row is still retired with the kind and pointer the run wrote.
@@ -2393,6 +2407,71 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
+    /// Store the belief factors older document ingests left out: every
+    /// claim-to-claim belief edge whose two claims one paper asserts and that
+    /// has no factor. Dry run (default) is read-only, computes each claim's
+    /// new belief exactly, prints a summary and writes the plan to `--out`;
+    /// it needs nothing but a maintenance login and runs with
+    /// `default_transaction_read_only=on`. `--apply` needs the dry run's two
+    /// counts, stores each factor as the document's ingesting agent, in small
+    /// batches that can be stopped and resumed. Undone by
+    /// `reverse-document-factors --manifest`.
+    WireDocumentFactors {
+        /// Where to write the machine-readable plan (a new file, readable by
+        /// its owner only). Required without `--apply`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Store the factors. Without it, the dry run.
+        #[arg(long)]
+        apply: bool,
+        /// Under `--apply`, the dry run's `factors to store`, repeated back.
+        #[arg(long)]
+        confirm_edges: Option<u64>,
+        /// Under `--apply`, the dry run's `claims whose belief moves`.
+        #[arg(long)]
+        confirm_claims: Option<u64>,
+        /// Under `--apply`, where to record each stored factor (a new file).
+        #[arg(long)]
+        manifest_out: Option<PathBuf>,
+        /// Why (manifest and audit row). Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Stop after this many committed batches; a new dry run and
+        /// `--apply` go on from there.
+        #[arg(long)]
+        max_batches: Option<usize>,
+        /// `lock_timeout` for each batch (a PostgreSQL interval).
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// `statement_timeout` for each statement of the plan.
+        #[arg(long, default_value = "10min")]
+        statement_timeout: String,
+        /// Apply although the API server's belief modes cannot be read or
+        /// differ from this process's.
+        #[arg(long)]
+        allow_mode_skew: bool,
+    },
+    /// Retract the factors a `wire-document-factors` run stored, from its
+    /// manifest, newest first, each as its signer, and refold each claim.
+    /// Dry run (default) counts the rows that still stand.
+    ReverseDocumentFactors {
+        /// The run's manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Retract. Without it, the count only.
+        #[arg(long)]
+        apply: bool,
+        /// Why; recorded on each retracted row. Required under `--apply`.
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// `lock_timeout` for each row.
+        #[arg(long, default_value = "5s")]
+        lock_timeout: String,
+        /// Apply although the API server's belief modes cannot be read or
+        /// differ from this process's.
+        #[arg(long)]
+        allow_mode_skew: bool,
+    },
     /// Split a placeholder-keyed paper that merged several works into one
     /// paper per work (backlog 4ef74e83): each work's thesis subtrees move to
     /// a new `urn:epigraph:doc:` paper, their `asserts` edges and
@@ -2503,6 +2582,29 @@ enum Command {
         /// `lock_timeout` for the reversal's one transaction.
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
+    },
+    /// Merge a group's author record into another author record because a
+    /// person says the two are one author, through migration 476's audited
+    /// definer `epigraph_merge_authors` (backlog 34864fb5): its edges move
+    /// onto the canonical record, none becoming readable to anyone new, and
+    /// its id then resolves to that one. It ends a kept-distinct mark on the
+    /// pair. The dry run (default) calls the definer, then rolls back: it
+    /// meets every refusal (a public duplicate, two ORCIDs, a person or an
+    /// organisation) and writes nothing. Reverted by
+    /// `epigraph_revert_agent_merge(merge, reason)`, which marks the pair.
+    MergeAuthors {
+        /// The record that stays.
+        #[arg(long)]
+        canonical: Uuid,
+        /// The group's record that is merged into it.
+        #[arg(long)]
+        duplicate: Uuid,
+        /// How it is known that the two are one author (audit rows).
+        #[arg(long)]
+        reason: String,
+        /// Commit. Without it, the merge is rolled back.
+        #[arg(long)]
+        apply: bool,
     },
     /// Give a group the older PUBLIC author nodes that only its own papers,
     /// workflows and claims name (backlog 34864fb5; needs migration 475). The
@@ -2940,6 +3042,21 @@ enum PrivatizationAction {
         #[arg(long)]
         reason: String,
         /// Delete them. Without it, they are only listed.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// List (or, with `--apply`, replace with placeholders) the stored labels
+    /// of clustering runs that hold a sealed claim, the cluster labels whose
+    /// source members cannot be told, and the names of sealed claims' graph
+    /// neighbourhoods; and count (or delete) sealed claims' graph cluster and
+    /// neighbourhood membership rows. Run
+    /// `--apply` as the table owner. An applied run writes one
+    /// `operator.sealed_map_rows_cleared` audit row.
+    ClearSealedMapRows {
+        /// Why; recorded in the audit row.
+        #[arg(long)]
+        reason: String,
+        /// Clear them. Without it, they are only reported.
         #[arg(long)]
         apply: bool,
     },
@@ -3460,6 +3577,58 @@ async fn run_withdraw(
             Ok(result?.exit_code())
         }
     }
+}
+
+/// `wire-document-factors`' options, checked before connecting, and the belief
+/// modes of a run (it or its reversal) that writes beliefs.
+async fn document_factors_validate(
+    command: &Command,
+) -> anyhow::Result<Option<document_factors::Options>> {
+    use epigraph_cli::belief_mode_check::{enforce_build_fold_or_exit, enforce_or_exit, RunIntent};
+    const BIN: &str = "epigraph-operator wire-document-factors";
+    let (opts, writes, skew) = match command {
+        Command::WireDocumentFactors {
+            out,
+            apply,
+            confirm_edges,
+            confirm_claims,
+            manifest_out,
+            reason,
+            max_batches,
+            lock_timeout,
+            statement_timeout,
+            allow_mode_skew,
+        } => {
+            let o = document_factors::Options {
+                modes: document_factors::Modes::read(BIN).await,
+                apply: *apply,
+                confirm_edges: *confirm_edges,
+                confirm_claims: *confirm_claims,
+                out: out.clone(),
+                manifest_out: manifest_out.clone(),
+                reason: reason.clone(),
+                max_batches: *max_batches,
+                lock_timeout: lock_timeout.clone(),
+                statement_timeout: statement_timeout.clone(),
+            };
+            document_factors::validate(&o)?;
+            (Some(o), *apply, *allow_mode_skew)
+        }
+        Command::ReverseDocumentFactors {
+            apply,
+            allow_mode_skew,
+            ..
+        } => (None, *apply, *allow_mode_skew),
+        _ => return Ok(None),
+    };
+    let intent = if writes {
+        RunIntent::Writes
+    } else {
+        RunIntent::WritesNothing
+    };
+    enforce_or_exit(BIN, intent, skew).await;
+    enforce_build_fold_or_exit(BIN, intent);
+    Ok(opts)
 }
 
 async fn main_inner() -> anyhow::Result<i32> {
@@ -4051,6 +4220,9 @@ async fn main_inner() -> anyhow::Result<i32> {
     } else {
         None
     };
+    // wire-document-factors' options, likewise refused before any connection,
+    // and a writing run (either way) only under the server's belief modes.
+    let document_factor_opts = document_factors_validate(&cli.command).await?;
     // split-paper's options, likewise refused before any connection.
     let split_opts = if let Command::SplitPaper {
         paper,
@@ -4103,6 +4275,25 @@ async fn main_inner() -> anyhow::Result<i32> {
             lock_timeout: lock_timeout.clone(),
         };
         merge_papers::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    // merge-authors' options, likewise refused before any connection.
+    let merge_authors_opts = if let Command::MergeAuthors {
+        canonical,
+        duplicate,
+        reason,
+        apply,
+    } = &cli.command
+    {
+        let o = merge_authors::Options {
+            canonical: *canonical,
+            duplicate: *duplicate,
+            reason: reason.clone(),
+            apply: *apply,
+        };
+        merge_authors::validate(&o)?;
         Some(o)
     } else {
         None
@@ -5131,6 +5322,32 @@ async fn main_inner() -> anyhow::Result<i32> {
                 );
                 Ok(0)
             }
+            PrivatizationAction::ClearSealedMapRows { reason, apply } => {
+                let rows = privatization::clear_sealed_map_rows(&mut conn, apply, &reason).await?;
+                let done = if apply { "REPLACED " } else { "" };
+                for (kind, labels) in [
+                    ("SEALED-MEMBER-LABEL", &rows.labels),
+                    ("UNTRACED-LABEL", &rows.untraced_labels),
+                ] {
+                    for (run, cluster) in labels {
+                        println!("{done}{kind}\trun={run}\tcluster={cluster}");
+                    }
+                }
+                for id in &rows.neighborhoods {
+                    println!("{done}SEALED-MEMBER-NEIGHBORHOOD-LABEL\tneighborhood={id}");
+                }
+                let verb = if apply { "cleared" } else { "DRY RUN: found" };
+                println!("{verb} {} cluster label(s)", rows.labels.len());
+                println!(
+                    "{verb} {} cluster label(s) whose source members cannot be told",
+                    rows.untraced_labels.len()
+                );
+                println!("{verb} {} neighborhood label(s)", rows.neighborhoods.len());
+                for (table, n) in &rows.memberships {
+                    println!("{verb} {n} {table} row(s)");
+                }
+                Ok(0)
+            }
         },
         Command::RetireLink {
             agent,
@@ -5643,6 +5860,14 @@ async fn main_inner() -> anyhow::Result<i32> {
             workflow_edges::run(&mut conn, &opts, &who, &mut stdout).await?;
             Ok(0)
         }
+        Command::RetirementDrift { limit } => {
+            let report = retirement_drift::check(&mut conn).await?;
+            for row in report.rows.iter().take(limit) {
+                println!("{row}");
+            }
+            println!("{report}");
+            Ok(if report.rows.is_empty() { 0 } else { 3 })
+        }
         Command::ListSplitPlans { include_retired } => {
             let rows = split_plans::list(&mut conn, include_retired).await?;
             for row in &rows {
@@ -6063,6 +6288,53 @@ async fn main_inner() -> anyhow::Result<i32> {
             .await?;
             Ok(r.exit_code())
         }
+        Command::WireDocumentFactors { .. } => {
+            let opts = document_factor_opts.expect("built above");
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::BeliefRecomputation)
+                .await?;
+            session.assert_privileged().await?;
+            let (conn, viewer) = session.split();
+            if opts.apply {
+                let applied = document_factors_apply::apply(
+                    conn,
+                    viewer,
+                    &opts,
+                    &db.session_user,
+                    &mut stdout,
+                )
+                .await?;
+                Ok(applied.exit_code())
+            } else {
+                document_factors::dry_run(conn, viewer, &opts, &db.session_user, &mut stdout)
+                    .await?;
+                Ok(0)
+            }
+        }
+        Command::ReverseDocumentFactors {
+            manifest,
+            apply,
+            reason,
+            lock_timeout,
+            ..
+        } => {
+            let mut session = db
+                .session(epigraph_db::visibility::SystemReason::BeliefRecomputation)
+                .await?;
+            session.assert_privileged().await?;
+            let (conn, viewer) = session.split();
+            let reversed = document_factors_apply::reverse(
+                conn,
+                viewer,
+                &manifest,
+                apply,
+                &reason,
+                &lock_timeout,
+                &mut stdout,
+            )
+            .await?;
+            Ok(reversed.exit_code())
+        }
         Command::SplitPaper { .. } => {
             let opts = split_opts.expect("built above");
             split_paper::run(&mut conn, &opts, &db.session_user, &mut stdout).await?;
@@ -6120,6 +6392,11 @@ async fn main_inner() -> anyhow::Result<i32> {
             )
             .await?;
             Ok(r.exit_code())
+        }
+        Command::MergeAuthors { .. } => {
+            let opts = merge_authors_opts.expect("built above");
+            merge_authors::run(&mut conn, &opts, &mut stdout).await?;
+            Ok(0)
         }
         Command::ScopeAuthors { .. } => {
             let opts = scope_authors_opts.expect("built above");

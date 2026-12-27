@@ -502,6 +502,68 @@ async fn a_caller_who_writes_neither_claim_cannot_unmark(pool: PgPool) {
     assert_eq!(state(&pool, dup).await, (Some(canonical), false, 1));
 }
 
+/// An un-mark needs write authority over BOTH claims. The test above is
+/// refused on the duplicate, the first of the two asks, so it says nothing
+/// about the canonical. Here each caller writes exactly one side: the
+/// duplicate's writer is refused naming the canonical, and the canonical's
+/// writer naming the duplicate. The canonical is public, so the database's own
+/// attach rule (FA04) would admit the first: the tool's ask is what refuses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_caller_who_writes_only_one_of_the_two_claims_cannot_unmark(pool: PgPool) {
+    let server = app_role_server_with_maintenance(&pool).await;
+    let (a, a_auth, a_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
+    let (b, b_auth, b_viewer) = common::seed_caller(&pool, &["claims:write"]).await;
+    let dup = owned_public_claim(&pool, a, "one side: duplicate").await;
+    let canonical = owned_public_claim(&pool, b, "one side: canonical").await;
+    // Neither caller could make this mark through the tool; the act runs on
+    // the privileged connection, as an operator's sweep across owners does.
+    let mut conn = pool.acquire().await.expect("acquire");
+    epigraph_db::ClaimRepository::mark_duplicate_with_repair_attributed_conn(
+        &mut conn,
+        None,
+        epigraph_core::ClaimId::from_uuid(dup),
+        epigraph_core::ClaimId::from_uuid(canonical),
+        &epigraph_db::DuplicateProvenance::new("test", "exact_restatement"),
+    )
+    .await
+    .expect("mark across owners");
+    drop(conn);
+    assert_eq!(state(&pool, dup).await, (Some(canonical), false, 1));
+
+    for (viewer, auth, unwritable, writable, who) in [
+        (&a_viewer, &a_auth, canonical, dup, "the duplicate's writer"),
+        (&b_viewer, &b_auth, dup, canonical, "the canonical's writer"),
+    ] {
+        let err = unmark_duplicate(
+            &server,
+            viewer,
+            UnmarkDuplicateParams {
+                claim_id: dup.to_string(),
+            },
+            Some(auth),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{who} un-marked with authority over one side"));
+        assert_eq!(
+            err.data.as_ref().map(|d| d["rule"].clone()),
+            Some(serde_json::json!("not_claim_writer")),
+            "{who}: {err:?}"
+        );
+        assert!(
+            err.message.contains(&unwritable.to_string())
+                && !err.message.contains(&writable.to_string()),
+            "{who} is refused on the claim it does not write: {}",
+            err.message
+        );
+        assert_eq!(
+            state(&pool, dup).await,
+            (Some(canonical), false, 1),
+            "{who}: nothing was written"
+        );
+    }
+}
+
 /// A server whose request pools are `epigraph_app` and whose administrative
 /// (maintenance) connection is the harness's privileged pool: the production
 /// shape of an un-mark, whose gate runs on the caller's stamped transaction

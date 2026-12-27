@@ -159,6 +159,36 @@ impl DerivationScopeRepository {
         Ok(ids.into_iter().collect())
     }
 
+    /// Whether the edge factor of `edge_id` on `target_id`, were it stored now
+    /// with the tenancy of its target claim (what an ordinary writer's row
+    /// gets), could enter that claim's cached belief: the rule
+    /// [`Self::cache_admissible`] applies to the stored row, asked before
+    /// there is one. Read-only; for a dry run that predicts a wire.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn edge_factor_would_be_admissible<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        edge_id: Uuid,
+        target_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM claims c \
+               CROSS JOIN LATERAL (SELECT NULL::timestamptz AS retracted_at, \
+                      c.visibility, c.owner_group_id, NULL::uuid AS evidence_id, \
+                      'edge_factor'::text AS combination_method, \
+                      NULL::uuid AS perspective_id, 'edge'::text AS slot_kind, \
+                      $1::uuid AS slot_id) mf \
+              WHERE c.id = $2 AND {admissible})",
+            admissible = cache_admissible_predicate("mf", "c"),
+        );
+        Ok(sqlx::query_scalar(&sql)
+            .bind(edge_id)
+            .bind(target_id)
+            .fetch_one(executor)
+            .await?)
+    }
+
     /// The tenancy (`is public`, owner group) of each claim among `ids` that
     /// `viewer` can read; an id that is no claim, or one the viewer cannot
     /// read, is absent.
@@ -425,7 +455,9 @@ impl DerivationScopeRepository {
     /// commands that move claims between groups, or reverse a restriction, name
     /// them in a manifest file only. A narrowing adds no reader and is left out.
     ///
-    /// `true` for a claim the viewer cannot read. Maintenance connection only:
+    /// Asked of a compound's cache only: an atom's is refolded, not judged, so
+    /// the answer for a claim that is no compound is `true`, as it is for a
+    /// claim the viewer cannot read. Maintenance connection only:
     /// row security hides both audit tables from any other session, which
     /// would be answered from the claim row alone.
     ///
@@ -485,11 +517,15 @@ impl DerivationScopeRepository {
             &format!(
                 "SELECT NOT EXISTS (SELECT 1 FROM claims c \
                      WHERE c.id = $1 \
+                       AND (SELECT {is_compound}) \
                        AND c.belief_folded_at < $2 \
                        AND COALESCE(c.belief, 0) < 1 - 1e-9 \
                        AND COALESCE(c.plausibility, 1) > 1e-9 \
                        {unmoved} \
-                       /* {{VISIBILITY:c}} */)"
+                       /* {{VISIBILITY:c}} */)",
+                // Named in code, as in `cache_to_judge`, so the role-blind
+                // belief-read lint sees the role dispatch.
+                is_compound = IS_COMPOUND_DEFINER_CALL,
             ),
             3,
         );

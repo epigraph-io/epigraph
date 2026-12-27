@@ -2,8 +2,8 @@
 //! binaries: which claims they propose to the model, and what their exit
 //! status and report say when a model call or an edge write failed.
 //!
-//! No model is reached: `--provider mock` answers nothing, without a network
-//! call, and the failing provider is the built-in Anthropic client behind an
+//! No model is reached: `--provider mock` answers with an empty list, without a
+//! network call, and the failing provider is the built-in Anthropic client behind an
 //! HTTPS proxy address nothing listens on.
 
 #![cfg(feature = "genai")]
@@ -223,9 +223,8 @@ async fn bridge_sweep_gives_its_places_to_public_atoms(pool: PgPool) {
             assert!(c["error"].is_null(), "{}", r.show());
         }
     }
-    // Nothing to propose for one component, and an answer that left the other's
-    // pair out, are not failures.
-    assert_eq!(r.code, Some(0), "{}", r.show());
+    // The other component's answer held no verdict.
+    assert_eq!(r.code, Some(1), "{}", r.show());
 }
 
 /// The report of a run whose every model call failed says so.
@@ -241,6 +240,28 @@ fn assert_lost_call(rerank: &serde_json::Value, r: &Run) {
     );
 }
 
+/// So does the report of a run whose answer held no verdict. The model gave no
+/// reason, so none is reported.
+fn assert_empty_answer(rerank: &serde_json::Value, r: &Run) {
+    assert_eq!(rerank["errors"], 1, "{}", r.show());
+    assert_eq!(rerank["complete"], false, "{}", r.show());
+    assert_eq!(rerank["no_verdict"], serde_json::json!({}), "{}", r.show());
+    assert_eq!(rerank["batches_lost"], 1, "{}", r.show());
+    assert_eq!(r.code, Some(1), "{}", r.show());
+}
+
+/// With nothing to propose there is no batch to lose.
+#[sqlx::test(migrations = "../../migrations")]
+async fn bridge_sweep_exits_zero_when_there_is_nothing_to_propose(pool: PgPool) {
+    let hidden = graph(&pool).await.hidden.to_string();
+    let args = ["--components", &hidden, "--provider", "mock"];
+    let r = run(&pool, SWEEP, &args).await;
+    let component = &r.report()["components"][0];
+    assert!(component["rerank"].is_null(), "{}", r.show());
+    assert!(component["skipped"].is_string(), "{}", r.show());
+    assert_eq!(r.code, Some(0), "{}", r.show());
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn rerank_bridges_exits_non_zero_when_a_model_call_failed(pool: PgPool) {
     graph(&pool).await;
@@ -248,9 +269,10 @@ async fn rerank_bridges_exits_non_zero_when_a_model_call_failed(pool: PgPool) {
     assert!(r.stdout.contains("Errors:               1"), "{}", r.show());
     assert_eq!(r.code, Some(1), "{}", r.show());
 
-    // The same pair, left out of an answer that arrived.
+    // An answer that arrived, without a verdict in it.
     let r = run(&pool, RERANK, &["--dry-run", "--provider", "mock"]).await;
-    assert_eq!(r.code, Some(0), "{}", r.show());
+    assert!(r.stdout.contains("Batches lost:         1"), "{}", r.show());
+    assert_eq!(r.code, Some(1), "{}", r.show());
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -261,7 +283,7 @@ async fn bridge_component_reports_a_failed_model_call_and_exits_non_zero(pool: P
     assert_lost_call(&r.report()["rerank"], &r);
 
     let r = run(&pool, COMPONENT, &[&small, "--provider", "mock"]).await;
-    assert_eq!(r.code, Some(0), "{}", r.show());
+    assert_empty_answer(&r.report()["rerank"], &r);
 }
 
 #[sqlx::test(migrations = "../../migrations")]

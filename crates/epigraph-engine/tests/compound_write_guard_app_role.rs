@@ -76,15 +76,18 @@ async fn the_guard_decides_role_on_the_whole_graph_and_lists_only_the_callers_at
     let (caller, mine) = fixture::seed_agent_with_group(&pool, "7435772c-guard-caller").await;
     let (other, theirs) = fixture::seed_agent_with_group(&pool, "7435772c-guard-other").await;
 
-    // A public compound whose only child, and the edge to it, are private to
-    // another group.
+    // A public compound whose only child is private to another group, but whose
+    // decomposition edge the caller's OWN group owns, so the role counts (the
+    // caller still cannot see the child). An edge owned by `theirs` would be an
+    // outsider's and ignored (migration 497).
     let hidden = claim(&pool, caller, mine, "public", "hidden compound").await;
     let hidden_child = claim(&pool, other, theirs, "group", "private only child").await;
-    decomposes_to(&pool, hidden, hidden_child, "group", theirs).await;
+    decomposes_to(&pool, hidden, hidden_child, "group", mine).await;
 
     // A public compound with a visible atom, a hidden atom, and a visible
     // mid node whose own decomposition is hidden (a leaf for this caller,
-    // a compound by structure).
+    // a compound by structure). The caller's own group owns every edge, so
+    // each decomposition counts; `mid`'s child stays private to another group.
     let mixed = claim(&pool, caller, mine, "public", "mixed compound").await;
     let seen = claim(&pool, caller, mine, "public", "visible atom").await;
     let unseen = claim(&pool, other, theirs, "group", "hidden atom").await;
@@ -93,7 +96,7 @@ async fn the_guard_decides_role_on_the_whole_graph_and_lists_only_the_callers_at
     decomposes_to(&pool, mixed, seen, "public", mine).await;
     decomposes_to(&pool, mixed, unseen, "public", mine).await;
     decomposes_to(&pool, mixed, mid, "public", mine).await;
-    decomposes_to(&pool, mid, mid_child, "group", theirs).await;
+    decomposes_to(&pool, mid, mid_child, "group", mine).await;
 
     let standalone = claim(&pool, caller, mine, "public", "standalone").await;
 

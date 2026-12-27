@@ -147,3 +147,69 @@ async fn a_superseded_claim_is_not_a_node_of_the_louvain_run(pool: PgPool) {
         "the only edge between the cliques leaves the superseded claim, so there is none"
     );
 }
+
+/// A sealed claim is not a node of the Louvain run (backlog 06cdffaa): the
+/// seal takes it off the graph map and the next run does not put it back. An
+/// unsealed claim beside it is placed; so is the claim itself once its
+/// `claim_encryption` row is gone, as an unseal leaves it.
+///
+/// Verified to fail: without the node read's `claim_encryption` test, the
+/// first run gives the sealed claim a membership row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_sealed_claim_is_not_a_node_of_the_louvain_run(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    let sealed = seed_claim(&pool, agent, "sealed").await;
+    let open = seed_claim(&pool, agent, "open").await;
+    let group: Uuid = sqlx::query_scalar(
+        "INSERT INTO groups (did_key, public_key, kind, display_name) \
+         VALUES ('did:test:' || gen_random_uuid()::text, sha256(gen_random_uuid()::text::bytea), \
+                 'team', 'louvain seal') \
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("seed a group");
+    for statement in [
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active')",
+        "UPDATE claims SET owner_group_id = $1, visibility = 'group' WHERE content = 'sealed'",
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         SELECT id, $1, 0, 'fully_private', decode('0badc0de', 'hex') \
+           FROM claims WHERE content = 'sealed'",
+    ] {
+        sqlx::query(statement)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("seal the claim: {e}"));
+    }
+
+    let members = || async {
+        let run = run_clustering(
+            &pool,
+            &RunConfig {
+                resolution: 1.0,
+                retain_runs: 3,
+            },
+        )
+        .await
+        .expect("run_clustering");
+        let mut ids: Vec<Uuid> =
+            sqlx::query_scalar("SELECT claim_id FROM claim_cluster_membership WHERE run_id = $1")
+                .bind(run.run_id)
+                .fetch_all(&pool)
+                .await
+                .expect("the run's members");
+        ids.sort();
+        ids
+    };
+    assert_eq!(members().await, vec![open], "only the unsealed claim");
+
+    sqlx::query("DELETE FROM claim_encryption WHERE claim_id = $1")
+        .bind(sealed)
+        .execute(&pool)
+        .await
+        .expect("unseal");
+    let mut both = vec![open, sealed];
+    both.sort();
+    assert_eq!(members().await, both, "an unsealed claim is placed again");
+}

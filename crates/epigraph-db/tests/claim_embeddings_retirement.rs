@@ -26,12 +26,12 @@ async fn embedded_claim(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) 
     for (space, dim) in [(SMALL, 1536), (LARGE, 3072)] {
         let vector = format!("[{}]", vec!["0.5"; dim].join(","));
         assert!(
-            ClaimVectorRepository::store_if_missing(pool, claim, space, &vector)
+            ClaimVectorRepository::store_if_missing(pool, claim, space, content, &vector)
                 .await
                 .expect("store")
         );
         assert!(
-            !ClaimVectorRepository::store_if_missing(pool, claim, space, &vector)
+            !ClaimVectorRepository::store_if_missing(pool, claim, space, content, &vector)
                 .await
                 .expect("store again"),
             "a second store changes nothing"
@@ -374,6 +374,7 @@ async fn a_retirement_that_waited_for_a_vector_store_deletes_that_vector(pool: P
             &mut *store,
             claim,
             SMALL,
+            case,
             &small_vector()
         )
         .await
@@ -459,7 +460,8 @@ async fn a_store_that_waited_for_a_retirement_or_a_seal_stores_nothing(pool: PgP
         let storing = tokio::spawn({
             let pool = pool.clone();
             async move {
-                ClaimVectorRepository::store_if_missing(&pool, claim, SMALL, &small_vector()).await
+                ClaimVectorRepository::store_if_missing(&pool, claim, SMALL, case, &small_vector())
+                    .await
             }
         });
         until_a_session_waits(&pool).await;

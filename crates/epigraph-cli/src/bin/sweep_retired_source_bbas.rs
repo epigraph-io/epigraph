@@ -74,7 +74,7 @@ use epigraph_cli::k10_retro::{
     expected_block, read_snapshot, restore_rows, Operator, BIN, DEFAULT_TOP,
 };
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "sweep_retired_source_bbas",
     about = "The retroactive K10(3) sweep: remove the live edge-keyed BBAs retired claims froze \

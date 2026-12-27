@@ -12,14 +12,14 @@ in `docs/tenancy.md`. Written against the snapshot at `4ea9de5ea`
 ## 1. Database roles (`role |`, `member |`)
 
 No role the migrations create is a superuser or has `BYPASSRLS`. Row security
-is ON and FORCED on 77 tables (`table |` rows, `force_rls=true`), so a
+is ON and FORCED on 78 tables (`table |` rows, `force_rls=true`), so a
 privileged role's reach comes from policy ARMS (section 3), not an attribute.
 
 | Role | What it is for |
 |---|---|
 | the migrating login (`<migrator>`) | Provisioned by the deployment, not by a migration. Owns most tables and the invoker helpers. |
 | `epigraph_app` | The application DSN (`epigraph-api`, `epigraph-mcp`). Meets every policy, including the elevation arms (section 6). |
-| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 381 of the 387 SECURITY DEFINER functions. |
+| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 397 of the 403 SECURITY DEFINER functions. |
 | `epigraph_seed` | Test and seeding harnesses only. An explicit member (a superuser alone does not count, migration 216) may insert an undeclared row, which the require-tenancy triggers then stamp into the seed group instead of refusing; `epigraph_session_is_seed()` is the check. |
 | `epigraph_identity_attestor` | The host's agent-identity registrar (161). Its one privilege is EXECUTE on `epigraph_register_agent_identity`. |
 | `epigraph_bba_guard_owner` | Owns only `epigraph_mf_guard_grant`, `epigraph_mf_guard_consume` and `epigraph_mf_purge_granted` (251), so no maintenance login can forge the retracted-BBA purge ledger. |
@@ -65,7 +65,7 @@ Every tenancy policy starts with these two arms; for example `claims_tenancy` re
 that admit a maintenance SESSION only, not even a definer an application session calls (registry
 writes: `role_assignments_maintenance_insert`, `role_assignments_maintenance_update`,
 `platform_roles_maintenance_insert`, `privatization_audit_append`, ...; two reads of named event
-types: `security_events_seal_themes_read`, 445, and `security_events_widening_repair_read`, 499);
+types: `security_events_seal_themes_read`, 445, and `security_events_widening_repair_read`, 514);
 the world-readable catalogues (`agents_identity`, `platform_roles_read`); and the caller-only
 `submit_idempotency_records_read`, `submit_idempotency_records_insert`, `workflow_runs_read`, `workflow_runs_insert`.
 `epigraph_lockdown_privileged()` and `epigraph_session_is_privileged_writer()` widen the same idea
@@ -123,9 +123,9 @@ A claim INSERT passes every one of these; none widens another.
 
 `claims_block_widening` refuses a group-to-public widening without `epigraph.allow_declassify`.
 `epigraph_candidate_state_guard` (417): a stamped principal decides a candidate once (`CND04`).
-Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end edge
-(`epigraph_edge_source_owned`, 413) is its SOURCE end's group's, an epistemic one its writer's. 435:
-`epigraph_add_plan_member` needs an owner-group writer, `epigraph_retire_plan_members` an admin.
+Edges take their endpoints' tenancy (`edges_tenancy`); between public ends, a workflow-end (413) or
+claim -> claim (482, `LNK01`) edge is its SOURCE end's group's, an evidence-end one its writer's. 435:
+`epigraph_add_plan_member` (482: `_plan_claim_link`, `epigraph_remove_plan_step_link`) needs an owner-group writer, `epigraph_retire_plan_members` an admin.
 
 ## 6. Instance admin, the custodian role, and elevation
 
@@ -147,7 +147,7 @@ read by a custodian or auditor through `epigraph_platform_audit`.
 `epigraph_is_instance_admin` of the stamped principal; armed, only
 `epigraph_is_elevated()` (129). `security_events_read` admits an admin to
 every row but a seal's touched-theme record (445) and the claims a widening
-act's repair names (499); `privatization_plans_read`, `privatization_plan_items_read` and
+act's repair names (514); `privatization_plans_read`, `privatization_plan_items_read` and
 `privatization_audit_read` admit an admin only of the plan's target group
 (`epigraph_is_group_admin`), waived for an audit row with no entity.
 

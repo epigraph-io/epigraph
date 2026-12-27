@@ -78,7 +78,7 @@ pub const EVENT_BELIEF: &str = "cascade.belief_rederived";
 /// the triggering principal cannot read. Agent-less for the same reason as
 /// [`EVENT_APPLIED_IDS`]; names the belief row in `details.belief_event_id`
 /// and the applied row in `details.applied_event_id`. That of a widening act is
-/// read on the maintenance connection only (migration 499).
+/// read on the maintenance connection only (migration 514).
 pub const EVENT_BELIEF_IDS: &str = "cascade.belief_rederived_ids";
 
 /// `security_events.event_type` of a pending cascade an operator retired
@@ -94,7 +94,7 @@ pub const EVENT_RETIRED: &str = "cascade.retired";
 /// ([`WideningProgress`]). Written in the transaction of the pass, on the
 /// maintenance connection only. It names claims the act's caller may not read,
 /// so its `agent_id` is NULL and only the maintenance connection reads it
-/// (migration 499), and it answers no pending cascade.
+/// (migration 514), and it answers no pending cascade.
 pub const EVENT_CONTINUED: &str = "cascade.widening_continued";
 
 /// `security_events.event_type` of one batch of a privatization plan's revert
@@ -850,10 +850,11 @@ pub async fn retire_pending<'e, E: sqlx::PgExecutor<'e>>(
 /// its repair changed, kept beside the applied row it belongs to.
 pub const EVENT_DEDUP_REVERT: &str = "cascade.dedup_revert_record";
 
-/// The event type of the record that a retired claim was a workflow step whose
-/// `executes` edge a replacement took over
+/// The event type of the record that a retired claim was a workflow step with no
+/// mark of its own left on its row or edges
 /// (`claim/mod.rs::record_moved_steps`): the replay of that replacement reads
-/// it to classify the claim as the first run did.
+/// it to classify the claim as the first run did, and a replacement of a later
+/// version reads it to know that version for a step's.
 pub const EVENT_MOVED_STEP: &str = "cascade.moved_step";
 
 /// Keep a dedup repair's revert record, in the transaction of its applied row

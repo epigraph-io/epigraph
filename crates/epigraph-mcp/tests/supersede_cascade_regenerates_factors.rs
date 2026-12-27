@@ -126,6 +126,7 @@ async fn supersede(
             content: format!("k3 successor of {old}"),
             truth_value: 0.5,
             reason: "k3 factor regeneration fixture".to_string(),
+            cause: None,
         },
         Some(&auth),
     )

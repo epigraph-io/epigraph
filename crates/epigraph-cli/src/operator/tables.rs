@@ -965,6 +965,11 @@ type RowAndParentPair = (Uuid, Uuid, String, Option<Uuid>, Option<String>);
 /// of the parents and their results, and each must afterwards carry its
 /// parent's pair. The experiment halves are a no-op before 426.
 ///
+/// Since migration 494 (backlog 4e639884) a run's recorded revisions are
+/// `provenance_log` rows that follow the run, so the snapshot names those of
+/// the parents' experiments too. A no-op before 494. A run WITHOUT a hypothesis
+/// follows no claim and is never in a snapshot.
+///
 /// Since migration 472 (backlog 75d6dd3c) an `analyses` row carries the pair its
 /// concluded claims decide, and 472's follow trigger derives it again when one
 /// of them changes its pair. The snapshot names the analyses that conclude on a
@@ -1030,7 +1035,8 @@ type ProvenancePair = (Uuid, String, Option<Uuid>);
 /// and traces, and every edge with an endpoint among the parents or their
 /// evidence. Orphans are left out: no follow moves them.
 ///
-/// [`PROVENANCE_OF_ANALYSES_SQL`] adds the rows about the analyses.
+/// [`PROVENANCE_OF_ANALYSES_SQL`] adds the rows about the analyses and
+/// [`PROVENANCE_OF_RUNS_SQL`] those about the runs.
 const PROVENANCE_OF_PARENTS_SQL: &str = "\
     WITH ev AS (SELECT id FROM evidence WHERE claim_id = ANY($1)), \
          tr AS (SELECT id FROM reasoning_traces WHERE claim_id = ANY($1)), \
@@ -1053,14 +1059,24 @@ const PROVENANCE_OF_ANALYSES_SQL: &str = "\
      WHERE p.tenancy_basis = 'record' AND p.record_type = 'analysis' \
        AND a.concluded_claim_ids && $1";
 
+/// The `provenance_log` rows about the runs that test a claim of `$1`, one per
+/// recorded revision; only on a database with migration 494.
+const PROVENANCE_OF_RUNS_SQL: &str = "\
+    SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id \
+      FROM provenance_log p JOIN experiments x ON x.id = p.record_id \
+     WHERE p.tenancy_basis = 'record' AND p.record_type = 'experiment' \
+       AND x.hypothesis_id = ANY($1)";
+
 /// `provenance_log` rows by id with their record's CURRENT pair, or NULLs
 /// when the record no longer exists (or is of a kind a batch never moves), and
-/// whether the row carries a payload (migration 457).
+/// whether the row carries a payload (migration 457). A run is read only from
+/// migration 494 on ([`provenance_and_record_sql`]): below 426 `experiments`
+/// has no pair to read, and below 494 no row is about one.
 const PROVENANCE_AND_RECORD_SQL: &str = "\
     SELECT p.id, p.owner_group_id, p.visibility::text, p.co_owner_group_id, \
-           COALESCE(c.owner_group_id, e.owner_group_id, t.owner_group_id, g.owner_group_id), \
+           COALESCE(c.owner_group_id, e.owner_group_id, t.owner_group_id, g.owner_group_id{RUN_OWNER}), \
            COALESCE(c.visibility::text, e.visibility::text, t.visibility::text, \
-                    g.visibility::text), \
+                    g.visibility::text{RUN_VISIBILITY}), \
            g.co_owner_group_id, \
            p.patch_payload IS NOT NULL \
       FROM provenance_log p \
@@ -1068,7 +1084,25 @@ const PROVENANCE_AND_RECORD_SQL: &str = "\
       LEFT JOIN evidence e ON p.record_type = 'evidence' AND e.id = p.record_id \
       LEFT JOIN reasoning_traces t ON p.record_type = 'trace' AND t.id = p.record_id \
       LEFT JOIN edges g ON p.record_type = 'edge' AND g.id = p.record_id \
+      {RUN_JOIN} \
      WHERE p.id = ANY($1)";
+
+/// [`PROVENANCE_AND_RECORD_SQL`] for this database.
+async fn provenance_and_record_sql(conn: &mut PgConnection) -> anyhow::Result<String> {
+    let [owner, visibility, join] = if has_column(conn, "experiments", "revision").await? {
+        [
+            ", x.owner_group_id",
+            ", x.visibility::text",
+            "LEFT JOIN experiments x ON p.record_type = 'experiment' AND x.id = p.record_id",
+        ]
+    } else {
+        ["", "", ""]
+    };
+    Ok(PROVENANCE_AND_RECORD_SQL
+        .replace("{RUN_OWNER}", owner)
+        .replace("{RUN_VISIBILITY}", visibility)
+        .replace("{RUN_JOIN}", join))
+}
 
 /// A row of [`PROVENANCE_AND_RECORD_SQL`].
 type ProvenanceAndRecord = (
@@ -1212,12 +1246,23 @@ impl RunsFollow {
             } else {
                 Vec::new()
             };
+        // 494: the recorded revisions of a claim's runs follow the run.
+        if has_column(conn, "experiments", "revision").await? {
+            let rows: Vec<(Uuid, Uuid, String, Option<Uuid>)> =
+                sqlx::query_as(PROVENANCE_OF_RUNS_SQL)
+                    .bind(parents)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .context("reading the recorded revisions of the batch's runs")?;
+            provenance.extend(rows);
+        }
         // 457: a payload row already apart from its record stays there.
         let provenance_ids: Vec<Uuid> = provenance.iter().map(|(id, ..)| *id).collect();
         let provenance_apart: BTreeSet<Uuid> = if provenance_ids.is_empty() {
             BTreeSet::new()
         } else {
-            let rows: Vec<ProvenanceAndRecord> = sqlx::query_as(PROVENANCE_AND_RECORD_SQL)
+            let sql = provenance_and_record_sql(conn).await?;
+            let rows: Vec<ProvenanceAndRecord> = sqlx::query_as(&sql)
                 .bind(&provenance_ids)
                 .fetch_all(&mut *conn)
                 .await
@@ -1455,7 +1500,8 @@ impl RunsFollow {
         }
         if !self.provenance_before.is_empty() {
             let ids: Vec<Uuid> = self.provenance_before.keys().copied().collect();
-            let rows: Vec<ProvenanceAndRecord> = sqlx::query_as(PROVENANCE_AND_RECORD_SQL)
+            let sql = provenance_and_record_sql(conn).await?;
+            let rows: Vec<ProvenanceAndRecord> = sqlx::query_as(&sql)
                 .bind(&ids)
                 .fetch_all(&mut *conn)
                 .await

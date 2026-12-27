@@ -599,12 +599,15 @@ async fn propagation_is_one_pass_per_statement_not_one_per_row(pool: PgPool) {
     // without this the counter write fails with `permission denied for table
     // prop_counter`. That error is itself confirmation that arm (d) really does
     // run as the maintenance role rather than as the test's superuser.
+    // The trigger function pins its path, as every trigger function here does:
+    // without one it runs on the propagation's, which does not list `public`.
     sqlx::query("GRANT SELECT, INSERT, UPDATE ON prop_counter TO epigraph_maintenance")
         .execute(&pool)
         .await
         .expect("grant on counter");
     sqlx::query(
-        "CREATE FUNCTION count_evidence_updates() RETURNS trigger LANGUAGE plpgsql AS $$ \
+        "CREATE FUNCTION count_evidence_updates() RETURNS trigger LANGUAGE plpgsql \
+         SET search_path = public, pg_temp AS $$ \
          BEGIN UPDATE prop_counter SET n = n + 1; RETURN NULL; END $$",
     )
     .execute(&pool)
@@ -681,12 +684,15 @@ async fn a_non_tenancy_update_does_not_trigger_the_propagation_walk(pool: PgPool
     // without this the counter write fails with `permission denied for table
     // prop_counter`. That error is itself confirmation that arm (d) really does
     // run as the maintenance role rather than as the test's superuser.
+    // The trigger function pins its path, as every trigger function here does:
+    // without one it runs on the propagation's, which does not list `public`.
     sqlx::query("GRANT SELECT, INSERT, UPDATE ON prop_counter TO epigraph_maintenance")
         .execute(&pool)
         .await
         .expect("grant on counter");
     sqlx::query(
-        "CREATE FUNCTION count_evidence_updates() RETURNS trigger LANGUAGE plpgsql AS $$ \
+        "CREATE FUNCTION count_evidence_updates() RETURNS trigger LANGUAGE plpgsql \
+         SET search_path = public, pg_temp AS $$ \
          BEGIN UPDATE prop_counter SET n = n + 1; RETURN NULL; END $$",
     )
     .execute(&pool)
@@ -1060,17 +1066,21 @@ async fn every_tenancy_trigger_is_enabled(pool: PgPool) {
     // (`analyses_inherit_tenancy`), its follow
     // (`claims_analyses_inherit_tenancy`) and its ledger arm
     // (`analyses_provenance_log_inherit_tenancy`).
+    //
+    // 43 SINCE MIGRATION 494 (backlog 4e639884): the run's ledger arm
+    // (`experiments_provenance_log_inherit_tenancy`).
     assert_eq!(
-        armed, 42,
-        "expected 42 tenancy triggers (3 named + 17 claim-derived inheritors + \
+        armed, 43,
+        "expected 43 tenancy triggers (3 named + 17 claim-derived inheritors + \
          migration 240's three workflow→run inheritors + migration 363's two \
          workflow→report inheritors + migration 368's workflow→edge re-meet + \
          migration 421's ledger stamp and its six record→ledger arms + \
          migration 426's two experiment stamps and two parent→row follows + \
          migration 449's evidence-vector stamp and follow + \
-         migration 472's analysis stamp, follow and ledger arm); \
+         migration 472's analysis stamp, follow and ledger arm + \
+         migration 494's run ledger arm); \
          found {armed}. A changed count means arm (c)'s table set moved, or a \
-         240, 363, 368, 421, 426, 449 or 472 trigger is gone."
+         240, 363, 368, 421, 426, 449, 472 or 494 trigger is gone."
     );
 }
 
