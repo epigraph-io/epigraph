@@ -788,6 +788,75 @@ async fn narrow_over_http_admits_no_reader_losing_and_refuses_shr11(pool: PgPool
     assert_eq!(status, 400, "{body}");
 }
 
+/// `dry_run: true` on `POST /api/v1/claims/narrow` answers what the narrowing would
+/// do, the author names it would hide included (migration 516), and changes
+/// nothing; without it the same body acts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrow_dry_run_names_the_authors_and_changes_nothing(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let (h, home) = fixture::seed_human_operator(&pool, "http-narrow-dry").await;
+    let claim = fixture::seed_group_claim(&pool, h, home, "published too early").await;
+    let node: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind, scope_group_id, \
+                             scoped_name_key) \
+         VALUES (sha256(gen_random_uuid()::text::bytea), 'Ada Invented', 'seed-derived', $1, \
+                 sha256('ada'::bytea)) RETURNING id",
+    )
+    .bind(home)
+    .fetch_one(&pool)
+    .await
+    .expect("author record");
+    // As the ingest credits an author: a publicize takes the author along by it.
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'agent', $2, 'claim', 'asserts')",
+    )
+    .bind(node)
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("credit");
+    let (status, body) = send(
+        addr,
+        reqwest::Method::POST,
+        "/api/v1/claims/publicize",
+        h,
+        json!({"claim_ids": [claim], "reason": "ready", "dry_run": false}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["authors"][0]["outcome"], "widened", "{body}");
+
+    let hidden = json!([{"agent_id": node, "outcome": "hidden", "display_name": "Ada Invented"}]);
+    let undo = json!({"claim_ids": [claim], "to": "group", "reason": "not ready"});
+    let mut dry = undo.clone();
+    dry["dry_run"] = json!(true);
+    for (sent, dry_run, tenancy_after) in [(dry, true, "public"), (undo, false, "group")] {
+        let (status, body) = send(
+            addr,
+            reqwest::Method::POST,
+            "/api/v1/claims/narrow",
+            h,
+            sent,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["dry_run"], dry_run, "{body}");
+        assert_eq!(body["authors"], hidden, "{body}");
+        assert_eq!(
+            tenancy(&pool, claim).await,
+            (tenancy_after.to_string(), home)
+        );
+        let scope: Option<Uuid> =
+            sqlx::query_scalar("SELECT scope_group_id FROM agents WHERE id = $1")
+                .bind(node)
+                .fetch_one(&pool)
+                .await
+                .expect("scope");
+        assert_eq!(scope, (!dry_run).then_some(home));
+    }
+}
+
 /// Both acts are a person's own (share-with-team ruling R1): an agent
 /// client's token naming the registered person who may do both is refused
 /// 403 with nothing moved, and so is a person who was never registered; the

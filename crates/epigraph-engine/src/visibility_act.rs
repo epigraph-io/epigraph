@@ -343,6 +343,13 @@
 //! claim-derived rows follow the claim through the propagation trigger; the
 //! definer re-meets the edges on the claims' evidence, never widening one.
 //!
+//! The author records that a publicize or share had opened go back with the
+//! claims, so the names it had shown are hidden again (migration 516), unless
+//! something else still names them to that audience: another public (or team)
+//! claim, or the document, which stays public or the team's when the act moved
+//! it too. [`NarrowReport::authors`] lists them; a front end's dry run runs the
+//! same narrowing and rolls it back.
+//!
 //! Nothing is refolded after it. For `to: group` (public to the owning group)
 //! a cached belief, scoped fold or Beta track built for the wider audience
 //! admits only what that audience reads, so it leaks nothing to the narrower
@@ -695,10 +702,12 @@ pub async fn narrow_claims(
     };
     let revisions_left_behind =
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &narrowed, false).await?;
+    let authors = ClaimRepository::narrowed_author_outcomes_conn(&mut *conn).await?;
     Ok(NarrowReport {
         results,
         workflows,
         revisions_left_behind,
+        authors,
     })
 }
 
@@ -713,6 +722,9 @@ pub struct NarrowReport {
     /// The workflows the claims belong to (or the call named): the rows that
     /// went home, and those that stayed with the team and why.
     pub workflows: Vec<WorkflowRowOutcome>,
+    /// The author records an act had opened with these claims: `hidden`, or
+    /// `kept` with why (migration 516).
+    pub authors: Vec<AuthorOutcome>,
 }
 
 /// The `ds_combined_beliefs` keys of each of `claim_ids` the caller reads,
@@ -1649,7 +1661,8 @@ pub struct ActReport {
     pub workflows: Vec<WorkflowRowOutcome>,
     /// What happened to the authors of the moved claims and of the documents
     /// that moved with them, or on a dry run what would: a `widened` author's
-    /// name becomes readable to the new audience. An undo leaves it so.
+    /// name becomes readable to the new audience. An undo hides it again unless
+    /// something else names it ([`NarrowReport::authors`]).
     pub authors: Vec<AuthorOutcome>,
     /// A dry run whose act would go ahead; `false` when it would be refused
     /// or has nothing to move, and after an act.
@@ -1701,8 +1714,9 @@ impl ActReport {
 }
 
 /// How to take a widening act back inside the undo window: the
-/// `narrow_claims` call that reverses it. A widened paper stays widened, and
-/// so does a widened or merged author ([`ActReport::authors`]).
+/// `narrow_claims` call that reverses it. A widened paper stays widened, and a
+/// merged author merged; a widened author goes back unless something else, such
+/// as that paper, names it (migration 516).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Undo {
     /// `narrow_claims`' `to`.

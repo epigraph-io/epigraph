@@ -2773,6 +2773,19 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim_visibility.rs",
+        "author_report",
+        "The shared body of `author_outcomes_conn` and `narrowed_author_outcomes_conn`, private \
+         to the repo; what each says of its setting holds here.",
+    ),
+    (
+        "claim_visibility.rs",
+        "narrowed_author_outcomes_conn",
+        "As `author_outcomes_conn`, for the narrowing that just ran on this transaction and \
+         migration 516's setting. `epigraph_engine::visibility_act::narrow_claims` is the only \
+         caller.",
+    ),
+    (
+        "claim_visibility.rs",
         "set_agent_default_conn",
         "WRITE through 209's definer `epigraph_set_agent_default_group` on a STAMPED \
          transaction: one agent's `default_group_id` / `default_private`, authority decided in the \

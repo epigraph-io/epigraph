@@ -236,6 +236,7 @@ migration have an entry in `migrations/README.md`; a migration not listed there 
 | Migration 475 | A public author node may be narrowed only while nothing outside the target group names it; its edges follow |
 | Merged paper ids | `get_neighborhood`, `traverse` and the countersign route resolve the id of a merged paper |
 | Migration 476 | An author node follows its claims and documents on publicize and share; ORCID merge, redirect, revert (below) |
+| Migration 516 | Taking such an act back takes the author node back too, unless something else names it (below) |
 
 ### What 476 does
 
@@ -277,7 +278,39 @@ the authors, in one transaction. The authors considered are the source groups' n
   they are credited on, is readable in the target. An organization listed as an author itself is
   `organisation`. The affiliation edge waits with it, also when the organization is public
   already; a later act on the claim it came with does not look at it again.
-* **Undoing the act** (`narrow_claims`) does not move an author or an organization back.
+* **Undoing the act** (`narrow_claims`) takes the authors and organizations it opened back
+  (migration 516, next section).
+
+### Taking the act back (migration 516)
+
+`narrow_claims` takes the claims back, and with them each author or organization node that a
+publicize or share had taken out of that group. Its answer lists each one; `dry_run: true` gives the
+same answer and changes nothing.
+
+| Outcome | When |
+|---|---|
+| `hidden` | nothing else names it to the audience the claims left; the node is back in its group, under the key the group's ingest finds it by |
+| `kept`, `still_named` | something else does: another public (or team) claim, a document, another group's work, a link to a person, or another group's node merged into it |
+| `kept`, `principal` | it has become a person's or an agent's record |
+| `kept`, `declared_edge` | an edge of it is declared private to groups the move leaves no room for |
+
+* **A document stays where the act put it.** If the act published or shared the whole document, its
+  record stays public (or the team's) and goes on naming its authors, so they are `still_named`.
+  An author is hidden when only claims were published and the document stayed private.
+* **A node that was public from the start is not touched** and not listed, whoever's claims named it.
+* **An author and its organization do not keep each other.** The affiliation the act opened closes
+  with the author. The organization stays while such an author is still credited on public work of
+  the group (after a share, on the team's work), and otherwise goes back, also when the author is a
+  person and public.
+* **Merges stay merged**, and kept-distinct marks stay. A node goes back with everything merged into
+  it when all of that came from the same group, and a later revert works as before.
+* **What was kept is not looked at again** when the last other thing that names it is itself hidden
+  or removed, unless that too is a claim taken back from the same group.
+* **An administrator's narrowing** (`restrict-claims`, a visibility plan) moves no author;
+  `scope-authors` does.
+* A node published before 516 returns under a key of its own, since the group's was not kept, and
+  only when its act left a single group. The group's next ingest of that author on another document
+  then makes a second node.
 
 ### Merge, redirect, revert
 

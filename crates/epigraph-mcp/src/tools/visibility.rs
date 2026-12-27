@@ -245,7 +245,9 @@ pub async fn share_claims_with_team(
 /// (`epigraph_engine::visibility_act::narrow_claims`). One stamped
 /// transaction, committed only when the definer narrowed every claim. Taking
 /// back a share or a publicize needs the person's own token, as the act did;
-/// a claim no act shared does not.
+/// a claim no act shared does not. The author names the act had shown are hidden
+/// again unless something else names them (migration 516); `dry_run: true` says
+/// which, and changes nothing.
 ///
 /// # Errors
 /// `INVALID_PARAMS` for a bad request or a claim the caller cannot read (as if
@@ -287,11 +289,19 @@ pub async fn narrow_claims(
     )
     .await
     .map_err(act_error)?;
-    tx.commit().await.map_err(internal_error)?;
+    // A dry run is the narrowing itself, rolled back.
+    let dry_run = params.dry_run.unwrap_or(false);
+    if dry_run {
+        tx.rollback().await.map_err(internal_error)?;
+    } else {
+        tx.commit().await.map_err(internal_error)?;
+    }
     success_json(&NarrowClaimsResponse {
+        dry_run,
         revisions_left_behind: report.revisions_left_behind,
         unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&report.workflows),
         workflows: report.workflows,
+        authors: report.authors,
         results: report
             .results
             .into_iter()

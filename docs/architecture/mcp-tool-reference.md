@@ -931,9 +931,21 @@ generation or a plan claim stayed because the caller may not read it.
 Without the person's own sign-in no row moves; `workflows` then lists the rows
 whose plan claims went to another group (`refused_needs_own_sign_in`).
 
-**Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
+**Author names.** The author records your publicize or share had made readable
+with these claims are hidden again, unless something else names them to the same
+readers: another public (or team) claim, or the document itself, which stays
+public (or the team's) when it was published or shared with its claims.
+`authors` lists each: `hidden`, or `kept` with `why` (`still_named`,
+`principal`, `declared_edge`).
+
+**Dry run.** `dry_run: true` answers what the call would do, the author names it
+would hide included, and changes nothing. Left out, the call acts, unlike
+`publicize_claims` and `share_claims_with_team`. `AGM12` asks for a retry: other
+writes were using the author records, and nothing was changed.
+
+**Response.** `{dry_run, results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |
-undo_no_reader_loses}], revisions_left_behind}`: the last
+undo_no_reader_loses}], revisions_left_behind, authors}`: `revisions_left_behind`
 names saved revisions of these claims the wider audience still reads. To take a
 share back whole, pass every id in its `undo.claim_ids`.
 
@@ -957,7 +969,8 @@ before: authorships, and an affiliation once everything the organization's autho
 may be read there. Every other relation keeps its readers. `identity_link_moved: true`: the merge
 moved the record's link to a person along. `other_agent_id`, the edges and the link are given only
 when you can read them, and work you cannot read never changes an outcome. Taking the act back with
-`narrow_claims` does not take a widened or merged author back.
+`narrow_claims` hides a widened author again unless something else names it, such as the document
+when it was published too; a merged author stays merged.
 
 ## find_agent
 

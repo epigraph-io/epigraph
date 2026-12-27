@@ -697,7 +697,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write: 396's definer decides which of the claims the stamped session may
-    // take back; the revisions left behind are read through the viewer.
+    // take back; the revisions left behind are read through the viewer. Then the
+    // transaction setting migration 516's step leaves its author report in, as
+    // `apply` above.
     (
         "visibility_act.rs",
         "narrow_claims",
@@ -705,6 +707,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::narrow_conn",
             "WorkflowRepository::return_rows_conn",
             "lock_plans",
+            "ClaimRepository::narrowed_author_outcomes_conn",
         ],
     ),
     // write: the act, after `scoped_keys` read the claims through the viewer;

@@ -6656,6 +6656,17 @@ mod definer_register_tests {
         // too, and must see only what it reads; the two workflow acts that also
         // call it (registered above) are the definers.
         "epigraph_workflow_plan_claims",
+        // 516: the steps of the narrowing that take the author records an act
+        // opened back, and the trigger that keeps where such a record came from.
+        // Each runs as the maintenance owner of `epigraph_narrow_claims` or
+        // `epigraph_widen_act_authors`, both registered above; no other role holds
+        // EXECUTE.
+        "epigraph_agent_scope_left",
+        "epigraph_author_take_back_candidates",
+        "epigraph_author_opened_affiliations",
+        "epigraph_affiliation_still_credited",
+        "epigraph_narrow_act_authors_lock",
+        "epigraph_narrow_act_authors",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

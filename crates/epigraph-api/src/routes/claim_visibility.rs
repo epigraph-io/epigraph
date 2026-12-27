@@ -11,20 +11,23 @@
 //!   operated agent (migration 242); a workflow's row moves with its plan
 //!   (migration 510);
 //! * `POST /api/v1/claims/narrow`
-//!   `{claim_ids, workflow_ids?, to: group | private, reason}`:
+//!   `{claim_ids, workflow_ids?, to: group | private, dry_run?, reason}`:
 //!   a person takes claims back from public to their group, or from a team
 //!   to their home group, admitted when the claims are their own and no
 //!   current reader loses them, or inside the undo window of their own
 //!   publicize or share (migration 396; refused `SHR11` / `SHR13` otherwise).
 //!   Taking a publicize or a share back needs a registered person's own
-//!   sign-in, as those acts do (migration 455);
+//!   sign-in, as those acts do (migration 455). The author names such an act
+//!   had shown are hidden again unless something else names them (migration
+//!   516): `authors` lists them;
 //! * `PUT /api/v1/agents/me/default-group` `{group_id}` | `{private: true}` |
 //!   `{}` / `null`: the caller's default (D-V1; private since migration 209);
 //! * `PUT /api/v1/agents/:id/default-group`, the same body: the default of an
 //!   agent the caller operates through a live, non-retired operator link (or
 //!   of the caller itself), migration 209.
 //!
-//! Publicize and share PREVIEW by default: they act only on `dry_run: false`.
+//! Publicize and share PREVIEW by default: they act only on `dry_run: false`. Narrow
+//! acts by default and previews on `dry_run: true`.
 //!
 //! A share lets the team read the EARLIER values of everything shared, not only
 //! the current text. Earlier versions are included by default; `hull: false`
@@ -124,6 +127,10 @@ pub struct NarrowClaimsRequest {
     /// `group` (leave public, keep the owning group) or `private` (leave a
     /// team, back to the caller's home group).
     pub to: String,
+    /// `true`: say what would happen, the author names that would be hidden
+    /// included, and change nothing. `false`, the default, acts.
+    #[serde(default)]
+    pub dry_run: bool,
     /// Required; recorded in the `claim.narrowed` audit event.
     pub reason: String,
 }
@@ -143,6 +150,9 @@ pub struct NarrowClaimsItem {
 /// The response of `POST /api/v1/claims/narrow`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NarrowClaimsResponse {
+    /// Whether this was a dry run: nothing was changed, and `results` and
+    /// `authors` say what would happen.
+    pub dry_run: bool,
     pub results: Vec<NarrowClaimsItem>,
     /// Saved revisions of these claims still with the wider audience.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -156,6 +166,12 @@ pub struct NarrowClaimsResponse {
     /// because the caller may not read them. Never how many, or which.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreadable_parts_left_out: Option<bool>,
+    /// The authors the caller's publicize or share had made readable with these
+    /// claims, `{agent_id, outcome, why?, display_name?}`: `hidden`, or `kept`
+    /// with why (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 /// A root claim and the closure to walk from it
@@ -477,13 +493,21 @@ pub async fn narrow_claims(
     )
     .await
     .map_err(act_error)?;
-    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+    // A dry run is the narrowing itself, rolled back.
+    let done = if body.dry_run {
+        tx.rollback().await
+    } else {
+        tx.commit().await
+    };
+    done.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit: {e}"),
     })?;
     Ok(Json(NarrowClaimsResponse {
+        dry_run: body.dry_run,
         revisions_left_behind: report.revisions_left_behind,
         unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&report.workflows),
         workflows: report.workflows,
+        authors: report.authors,
         results: report
             .results
             .into_iter()

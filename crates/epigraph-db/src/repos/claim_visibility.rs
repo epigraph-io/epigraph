@@ -220,24 +220,31 @@ pub struct VisibilityActOutcome {
 
 /// What a widening act did with one author record of the claims it moved and
 /// of the documents that moved with them (migration 476), from
-/// [`ClaimRepository::author_outcomes_conn`].
+/// [`ClaimRepository::author_outcomes_conn`]; or what a take-back did with a
+/// record such an act had opened (migration 516), from
+/// [`ClaimRepository::narrowed_author_outcomes_conn`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthorOutcome {
     /// The author record.
     pub agent_id: Uuid,
     /// `widened`: its name is now readable to the new audience. `merged`: it
     /// had the same ORCID as `other_agent_id`, which its papers and claims now
-    /// name. `kept`: left as it was, for the reason in `why`.
+    /// name. `hidden` (a take-back): back in its group, its name no longer
+    /// readable to the audience the claims left. `kept`: left as it was, for
+    /// the reason in `why`.
     pub outcome: String,
     /// Why it was kept: `principal`, `organisation`, `conflicting_orcid`,
     /// `author_replacement`, `narrower_reference`, `name_match`,
-    /// `kept_distinct`, `identity_held` or `declared_edge`.
+    /// `kept_distinct`, `identity_held` or `declared_edge`; on a take-back
+    /// `still_named` (something else names it to that audience), `principal`
+    /// or `declared_edge`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// The other author record concerned, when the caller may read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_agent_id: Option<Uuid>,
-    /// The name of a `widened` record, which the new audience can now read.
+    /// The name of a `widened` record, which the new audience can now read; on
+    /// a take-back, the name of every record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// The edges of this record that somebody can read after the act and could
@@ -475,6 +482,48 @@ fn outcomes_or_refusal(
             revision_of,
         })
         .collect())
+}
+
+/// The author report an act left in the transaction setting `setting`, in the
+/// act's order. The names of the records that `named` picks are read on the
+/// caller's own session, so one it may not read is left out.
+async fn author_report(
+    conn: &mut PgConnection,
+    setting: &str,
+    named: fn(&AuthorOutcome) -> bool,
+) -> Result<Vec<AuthorOutcome>, DbError> {
+    let report: Option<String> =
+        sqlx::query_scalar("SELECT NULLIF(pg_catalog.current_setting($1, true), '')")
+            .bind(setting)
+            .fetch_one(&mut *conn)
+            .await?;
+    let Some(report) = report else {
+        return Ok(Vec::new());
+    };
+    let mut authors: Vec<AuthorOutcome> =
+        serde_json::from_str(&report).map_err(|e| DbError::InvalidData {
+            reason: format!("{setting}: {e}"),
+        })?;
+    let ids: Vec<Uuid> = authors
+        .iter()
+        .filter(|a| named(a))
+        .map(|a| a.agent_id)
+        .collect();
+    if !ids.is_empty() {
+        let names: std::collections::HashMap<Uuid, Option<String>> =
+            sqlx::query_as::<_, (Uuid, Option<String>)>(
+                "SELECT id, display_name FROM agents WHERE id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+        for a in &mut authors {
+            a.display_name = names.get(&a.agent_id).cloned().flatten();
+        }
+    }
+    Ok(authors)
 }
 
 /// The refusal for a narrowing's classification, or its outcomes when every
@@ -1309,6 +1358,10 @@ impl ClaimRepository {
     /// nothing to a narrower one, so no `epigraph_engine` step follows the
     /// definer here.
     ///
+    /// The author records a publicize or share had opened go back with the
+    /// claims, unless something else names them (migration 516):
+    /// [`Self::narrowed_author_outcomes_conn`].
+    ///
     /// # Errors
     /// `DbError::NotFound` for a claim the caller cannot read (as if missing);
     /// `DbError::Refused` for the act's refusals with nothing changed:
@@ -1400,38 +1453,23 @@ impl ClaimRepository {
     pub async fn author_outcomes_conn(
         conn: &mut PgConnection,
     ) -> Result<Vec<AuthorOutcome>, DbError> {
-        let report: Option<String> = sqlx::query_scalar(
-            "SELECT NULLIF(pg_catalog.current_setting('epigraph.author_widening_report', true), '')",
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        let Some(report) = report else {
-            return Ok(Vec::new());
-        };
-        let mut authors: Vec<AuthorOutcome> =
-            serde_json::from_str(&report).map_err(|e| DbError::InvalidData {
-                reason: format!("epigraph.author_widening_report: {e}"),
-            })?;
-        let widened: Vec<Uuid> = authors
-            .iter()
-            .filter(|a| a.outcome == "widened")
-            .map(|a| a.agent_id)
-            .collect();
-        if !widened.is_empty() {
-            let names: std::collections::HashMap<Uuid, Option<String>> =
-                sqlx::query_as::<_, (Uuid, Option<String>)>(
-                    "SELECT id, display_name FROM agents WHERE id = ANY($1)",
-                )
-                .bind(&widened)
-                .fetch_all(&mut *conn)
-                .await?
-                .into_iter()
-                .collect();
-            for a in &mut authors {
-                a.display_name = names.get(&a.agent_id).cloned().flatten();
-            }
-        }
-        Ok(authors)
+        author_report(conn, "epigraph.author_widening_report", |a| {
+            a.outcome == "widened"
+        })
+        .await
+    }
+
+    /// What the take-back that just ran on this transaction did with the
+    /// author records (migration 516's report); empty when it touched none, and
+    /// on a database below 516. The narrowing clears the report of an earlier
+    /// one itself.
+    ///
+    /// # Errors
+    /// As [`Self::author_outcomes_conn`].
+    pub async fn narrowed_author_outcomes_conn(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<AuthorOutcome>, DbError> {
+        author_report(conn, "epigraph.author_narrowing_report", |_| true).await
     }
 
     /// Saved revisions of `claim_ids` (the `supersedes` neighbours and the
