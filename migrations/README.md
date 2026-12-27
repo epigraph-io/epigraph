@@ -8217,15 +8217,20 @@ the commit that closes it. No block is open.
 
 
 
-- **503**: `author_merge_reason_codes` (backlog 34864fb5, in part). Two rules of 476's author
+- **503**: `author_merge_reason_codes` (backlog 34864fb5, in part). Three rules of 476's author
   merge. REASONS: `epigraph_merge_authors` and `epigraph_revert_agent_merge` take one of the codes
   of NEW `epigraph_author_merge_reasons('merge' | 'undo')` (maintenance only, SECURITY INVOKER)
   and refuse anything else with `AGM02` (22023), which lists the codes and does not repeat what
   was given. The merge of a publicize or a share is recorded as `same_orcid`; the act's own reason
-  is not touched. RELATIONS: `epigraph_author_move_edges` closes a moved edge the survivor already
+  is not touched. A person's `same_orcid` is refused (`AGM02`) unless both records carry the same
+  recorded ORCID. RELATIONS: `epigraph_author_move_edges` closes a moved edge the survivor already
   held only when it is an authorship of a claim or a document (a name of
   `epigraph_author_credit_names` but `amplified_by` and `interpreted_by`, which say that the agent
-  repeated or interpreted the work); any other relation is kept beside the one it resembles. Re-states those three and
+  repeated or interpreted the work); any other relation is kept beside the one it resembles. UNDO:
+  `epigraph_revert_agent_merge` no longer leaves the survivor without a credit that another standing
+  merge into it gave as well: for each edge in force it takes away, it reopens one that such a merge
+  closed as its repeat, unless one in force still says the same, and lists it in the report
+  (`reopened_for_survivor`). Re-states those three and
   `epigraph_merge_author_node`, md5-guarded (55000 over any body but 476's); signatures, owners
   and grants are unchanged. No row is changed: a merge recorded before it keeps its text and can
   be undone, which restores what it closed. The codes are no CHECK on the tables, since a CHECK

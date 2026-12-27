@@ -615,11 +615,13 @@ role's. What holds there, and what a later merge of person nodes keeps to:
 - **A merge closes a repeated authorship and no other relation.** Where both nodes are credited on
   one claim or document in the same way, one row is closed. Two rows of any other relation, such as
   two affiliations with different dates, or a claim the author repeated or interpreted, are both
-  kept. The undo restores exactly what its merge
-  closed, from the merge's record.
+  kept. The undo restores what its merge closed, from the merge's record. If it takes from the
+  survivor a credit that another standing merge also gave it, it reopens one of the edges that merge
+  had closed, so the credit is neither lost nor doubled, and says so in its report.
 - **The reason is a code** from a fixed list, for a merge and for an undo
   (`epigraph_author_merge_reasons`): no free text about a person enters the merge's record or the
-  security log.
+  events `author.merged` and `author.merge_reverted`. The code `same_orcid` is refused unless both
+  records carry the same recorded ORCID.
 
 Not built: a merge of person or organisation nodes, a merge or undo by a group's own writer over MCP
 or REST, the merge of two nodes of one scope when the second is given the ORCID of the first, and a
