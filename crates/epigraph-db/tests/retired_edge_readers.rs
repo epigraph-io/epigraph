@@ -1106,3 +1106,35 @@ async fn evidence_as_of_a_date_compares_valid_to_with_that_date(pool: PgPool) {
         assert_eq!(got, want, "as of {days_ago} days ago");
     }
 }
+
+/// The attribution list and its count describe one set.
+#[sqlx::test(migrations = "../../migrations")]
+async fn attributed_claims_skip_a_retired_link(pool: PgPool) {
+    let writer = agent(&pool).await;
+    let credited = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    let mut want = BTreeSet::new();
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let claim = seed_public_claim(&pool, writer, name).await;
+        typed_edge(
+            &pool,
+            (claim, "claim"),
+            (credited, "agent"),
+            "attributed_to",
+            offset,
+        )
+        .await;
+        if offset != RETIRED {
+            want.insert(claim);
+        }
+    }
+    let rows = EdgeRepository::get_claims_attributed_to(&pool, &viewer, credited, 0.0, 10, 0)
+        .await
+        .expect("get_claims_attributed_to");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(got, want);
+    let count = EdgeRepository::count_claims_attributed_to(&pool, &viewer, credited, 0.0)
+        .await
+        .expect("count_claims_attributed_to");
+    assert_eq!(count, 2);
+}
