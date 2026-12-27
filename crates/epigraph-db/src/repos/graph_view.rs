@@ -1493,7 +1493,9 @@ impl GraphViewRepository {
                 JOIN edge_to_factor_type(e.relationship) ft ON ft.forward_strength > 0
                 JOIN center_atoms ca
                     ON ca.atom_id = e.source_id OR ca.atom_id = e.target_id
-                WHERE e.source_id != e.target_id /* {EDGE_VISIBILITY:e} */
+                WHERE e.source_id != e.target_id
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
+                  /* {EDGE_VISIBILITY:e} */
             ),
             projected AS (
                 SELECT

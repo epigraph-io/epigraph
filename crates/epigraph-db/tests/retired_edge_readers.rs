@@ -408,3 +408,16 @@ async fn induced_compound_edge_skips_a_retired_edge(pool: PgPool) {
         .collect();
     assert_eq!(got, vec![(parent, other, 2)]);
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn compound_neighbors_skip_a_retired_edge(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for outgoing in [true, false] {
+        let star = Star::seed(&pool, "supports", outgoing).await;
+        let rows = GraphViewRepository::compound_neighbors(&pool, &viewer, star.centre, 10)
+            .await
+            .expect("compound_neighbors");
+        let got: BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(got, star.in_force(), "outgoing={outgoing}");
+    }
+}
