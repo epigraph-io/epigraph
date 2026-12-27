@@ -1141,6 +1141,45 @@ async fn a_live_member_at_an_earlier_epoch_is_told_it_is_one(pool: PgPool) {
     );
 }
 
+/// What `docs/deploy.md` advises for a community whose last admin has to go:
+/// that admin adds another one through the group route, and is then removable.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_communitys_last_admin_can_be_replaced_through_the_group_routes(pool: PgPool) {
+    let last = seed_agent(&pool, "community-last-admin").await;
+    let next = seed_agent(&pool, "community-next-admin").await;
+    let router = app_role_router(&pool).await;
+    let (status, answer) = send(
+        router.clone(),
+        Method::POST,
+        "/api/v1/communities",
+        last,
+        Some(json!({
+            "name": "replace the last admin",
+            "governance_type": "open",
+            "ownership_type": "public",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let id = answer["id"].as_str().expect("community id").to_string();
+    let members = format!("/api/v1/groups/{id}/members");
+    let one = format!("{members}/{last}");
+
+    let (status, answer) = send(router.clone(), Method::DELETE, &one, last, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    let (status, answer) = send(
+        router.clone(),
+        Method::POST,
+        &members,
+        last,
+        Some(member_body(next, "admin", "community-share")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let (status, answer) = send(router, Method::DELETE, &one, next, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+}
+
 /// An agent with a chosen id: rows of a roster are locked in agent order.
 async fn seed_agent_with_id(pool: &PgPool, id: u128) -> Uuid {
     let id = Uuid::from_u128(id);
