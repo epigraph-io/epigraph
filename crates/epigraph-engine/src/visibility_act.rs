@@ -254,10 +254,13 @@
 //! * [`narrow_claims`] `to: private` takes the rows back with the claims.
 //!
 //! The rows' edges, execution records and outcome reports follow them by
-//! trigger (368, 240, 363). A plan's level-3 operation atoms do not: an atom
-//! is one claim for every plan and document with its text, so the plan lists
-//! the ones left behind ([`PlannedWorkflow::operation_atoms_left`]).
-//! `publicize_claims` moves no row.
+//! trigger (368, 240, 363), except the records their reporter owns. An
+//! [`ActTarget::Workflow`] also takes the level-3 operation atoms that only
+//! this workflow uses. An atom is one claim for every plan and document with
+//! its text, so one that something else uses stays, as does one the caller may
+//! not share: the plan lists them ([`PlannedWorkflow::operation_atoms_left`]),
+//! and they do not hold the workflow back. A share by ids takes the atoms it
+//! names. `publicize_claims` moves no row.
 //!
 //! A step added while a plan is shared waits for its rows, and lands in the
 //! group the plan is in then.
@@ -483,7 +486,8 @@ pub struct Applied {
 /// so that no step joins the plan in between: the home group's, then the rows
 /// of every workflow the act will concern, in one id order. That is the named
 /// one's lineage and the others whose plans hold the claims it would take,
-/// which are asked for here only to know those others. A workflow the caller
+/// which are asked for here only to know those others. (An operation atom puts
+/// no other workflow in the act, so the ones it takes are not asked about.) A workflow the caller
 /// cannot read, or a plan over the cap, is refused by [`plan`] later.
 async fn lock_workflow_share(
     conn: &mut sqlx::PgConnection,
@@ -1231,9 +1235,10 @@ pub enum ActTarget {
 pub struct PlannedWorkflow {
     /// The id the call named.
     pub workflow_id: Uuid,
-    /// The plan's level-3 operation atoms that are private to another group
-    /// than the target, so its readers will not see them: they do not move
-    /// with a workflow. Share them by `claim_ids`.
+    /// The plan's level-3 operation atoms that stay private to another group
+    /// than the target, so its readers will not see them: another workflow or
+    /// a document uses them too, or the caller may not share them. The first
+    /// kind can be shared by `claim_ids`.
     pub operation_atoms_left: Vec<Uuid>,
 }
 
@@ -1680,11 +1685,28 @@ pub async fn plan(
                                 entity: "workflow".to_string(),
                                 id: *id,
                             })?;
+                    let mut take = found.claims;
+                    let mut left = found.atoms_used_elsewhere;
+                    if take.len() + found.own_atoms.len() > MAX_ACT_CLAIMS {
+                        // Capped below, whichever of them may move.
+                        take.extend(found.own_atoms);
+                    } else if !found.own_atoms.is_empty() {
+                        let may = act.classify_for_walk(&mut *conn, &found.own_atoms).await?;
+                        for atom in found.own_atoms {
+                            if may.get(&atom).is_some_and(|o| accepted(&o.outcome)) {
+                                take.push(atom);
+                            } else {
+                                left.push(atom);
+                            }
+                        }
+                    }
+                    take.sort_unstable();
+                    left.sort_unstable();
                     workflow = Some(PlannedWorkflow {
                         workflow_id: *id,
-                        operation_atoms_left: found.operation_atoms,
+                        operation_atoms_left: left,
                     });
-                    plan_ids = found.claims;
+                    plan_ids = take;
                     &plan_ids
                 }
                 ActTarget::Ids(ids) => ids,

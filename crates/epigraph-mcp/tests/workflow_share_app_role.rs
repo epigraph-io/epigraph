@@ -27,8 +27,9 @@
 //! * a narrowing without the person's own sign-in lists the rows that stay;
 //! * a generation or a plan claim the caller cannot read stays, is named
 //!   nowhere, and the answer says only that something was left out;
-//! * operation atoms stay, and a teammate's generation that repeats one needs it
-//!   shared too;
+//! * the operation atoms only the workflow uses go and come back with it; one
+//!   that is used elsewhere, or that may not move, stays and is listed;
+//! * its run records and outcome reports go and come back with it;
 //! * the share locks the row before any claim, as a plan edit does;
 //! * a step added while the share runs ends in the group the plan ends in, and
 //!   so does a generation ingested while it runs, or just before it.
@@ -555,9 +556,9 @@ async fn a_shared_workflow_moves_whole_and_comes_back_whole(pool: PgPool) {
         assert_eq!(outcome_of(effects, row), "shared", "{dry}");
     }
     assert_eq!(
-        uuids(&dry["plan"]["workflow"]["operation_atoms_left"]),
-        atoms.iter().copied().collect(),
-        "the atoms are listed: {dry}"
+        dry["plan"]["workflow"]["operation_atoms_left"],
+        serde_json::json!([]),
+        "no atom stays: {dry}"
     );
 
     let done = share_workflow(&pool, &c.s, c.alice, gen0, c.team, false)
@@ -577,7 +578,11 @@ async fn a_shared_workflow_moves_whole_and_comes_back_whole(pool: PgPool) {
         only(c.team),
         "rows, claims and edges together"
     );
-    assert_eq!(pairs(&pool, &[], &atoms).await, only(c.home), "atoms stay");
+    assert_eq!(
+        pairs(&pool, &rows, &atoms).await,
+        only(c.team),
+        "the atoms only this workflow uses, both generations'"
+    );
     let logged = audits(&pool, "workflow.shared_with_team").await;
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert_eq!(logged[0].0, Some(c.alice));
@@ -608,6 +613,7 @@ async fn a_shared_workflow_moves_whole_and_comes_back_whole(pool: PgPool) {
     }
     assert_eq!(back["unreadable_parts_left_out"], false, "{back}");
     assert_eq!(pairs(&pool, &rows, &plan).await, only(c.home));
+    assert_eq!(pairs(&pool, &rows, &atoms).await, only(c.home));
     assert_eq!(finds(&pool, &c.s, c.bob, name).await, 0);
     assert_eq!(audits(&pool, "workflow.returned_from_team").await.len(), 1);
 }
@@ -701,7 +707,14 @@ async fn a_row_left_behind_by_an_earlier_share_is_moved_by_sharing_the_workflow(
         .await
         .expect("completes the share");
     assert_eq!(done["changed"], true, "{done}");
-    assert_eq!(done["results"], serde_json::json!([]), "{done}");
+    let moved: BTreeSet<Uuid> = done["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| r["claim_id"].as_str().expect("id").parse().expect("uuid"))
+        .collect();
+    let atoms = plan_claims(&pool, &[wf], true).await;
+    assert_eq!(moved, atoms.iter().copied().collect(), "{done}");
     assert_eq!(outcome_of(&done, wf), "shared", "{done}");
     assert_eq!(pairs(&pool, &[wf], &plan).await, only(c.team));
     assert!(finds(&pool, &c.s, c.bob, "wfl-left-behind").await > 0);
@@ -1023,26 +1036,14 @@ async fn a_teammates_generation_keeps_the_row_with_the_team(pool: PgPool) {
     let done = share_workflow(&pool, &c.s, c.alice, grown, c.team, false)
         .await
         .expect("share");
-    // The steps' operation atoms stayed with alice, so a teammate's generation
-    // that repeats one is refused until she shares them too.
+    // Its atoms went along, so the generation reuses the one it repeats.
     let atoms = plan_claims(&pool, &[grown], true).await;
-    let refused = try_ingest(&pool, &c.s, c.bob, c.team, "wfg-generation", 1)
-        .await
-        .expect_err("an atom the team cannot read");
+    let next = ingest(&pool, &c.s, c.bob, c.team, "wfg-generation", 1).await;
+    let reused = plan_claims(&pool, &[next], true).await;
     assert!(
-        atoms
-            .iter()
-            .any(|a| refused.message.contains(&a.to_string())),
-        "{refused:?}"
+        reused.iter().any(|a| atoms.contains(a)),
+        "{atoms:?} {reused:?}"
     );
-    let left = Share {
-        claims: &atoms,
-        workflow: None,
-        group: c.team,
-        dry_run: false,
-    };
-    share(&pool, &c.s, c.alice, left).await.expect("the atoms");
-    ingest(&pool, &c.s, c.bob, c.team, "wfg-generation", 1).await;
     let before = image(&pool).await;
     let (claims, rows) = undo(&done);
     let err = take_back(&pool, &c.s, c.alice, claims, rows)
@@ -1063,6 +1064,94 @@ async fn a_teammates_generation_keeps_the_row_with_the_team(pool: PgPool) {
         );
     }
     assert_eq!(image(&pool).await, before);
+}
+
+/// An atom goes with the workflow only when nothing else uses it: another
+/// workflow, a claim outside the plan and a paper each keep theirs, until the
+/// use ends. One that may not move stays too. All are listed, and none holds
+/// the workflow back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_atom_used_elsewhere_or_not_shareable_stays_and_is_listed(pool: PgPool) {
+    let c = cast(&pool, "wfa").await;
+    let name = "wfa-atoms";
+    // Five generations: one atom each, and one that all of them run.
+    let mut rows = Vec::new();
+    for generation in 0..5 {
+        rows.push(ingest(&pool, &c.s, c.alice, c.home, name, generation).await);
+    }
+    let atoms = plan_claims(&pool, &rows, true).await;
+    assert_eq!(atoms.len(), 6, "PRECONDITION: {atoms:?}");
+    let plan = plan_claims(&pool, &rows, false).await;
+    let other = ingest(&pool, &c.s, c.alice, c.home, "wfa-other", 0).await;
+    let outside = plan_claims(&pool, &[other], false).await[0];
+    let paper: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, title) VALUES ('10.5555/wfa', 'A paper') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("paper");
+    let link = |from: Uuid, kind: &'static str, rel: &'static str, to: Uuid, ended: bool| {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                                valid_from, valid_to) \
+             VALUES ($1, $2, $3, 'claim', $4, now() - interval '2 days', \
+                     CASE WHEN $5 THEN now() - interval '1 day' END)",
+        )
+        .bind(from)
+        .bind(kind)
+        .bind(to)
+        .bind(rel)
+        .bind(ended)
+        .execute(&pool)
+    };
+    link(other, "workflow", "executes", atoms[0], false)
+        .await
+        .expect("another workflow");
+    link(outside, "claim", "decomposes_to", atoms[1], false)
+        .await
+        .expect("a claim outside the plan");
+    link(paper, "paper", "asserts", atoms[2], false)
+        .await
+        .expect("a paper");
+    // No use: a link that ended, and one that is not part of any structure.
+    link(other, "workflow", "executes", atoms[3], true)
+        .await
+        .expect("an ended link");
+    link(outside, "claim", "supports", atoms[4], false)
+        .await
+        .expect("a mention");
+    // One of a group the caller may not share from.
+    let (_, third) = fixture::seed_agent_with_group(&pool, "wfa-third").await;
+    add_member(&pool, third, c.alice, "reader").await;
+    past_the_triggers(
+        &pool,
+        "UPDATE claims SET owner_group_id = $1 WHERE id = $2",
+        third,
+        atoms[5],
+    )
+    .await;
+
+    let stay = BTreeSet::from([atoms[0], atoms[1], atoms[2], atoms[5]]);
+    let dry = share_workflow(&pool, &c.s, c.alice, rows[0], c.team, true)
+        .await
+        .expect("dry run");
+    let done = share_workflow(&pool, &c.s, c.alice, rows[0], c.team, false)
+        .await
+        .expect("share");
+    for said in [&dry, &done] {
+        assert_eq!(
+            uuids(&said["plan"]["workflow"]["operation_atoms_left"]),
+            stay,
+            "{said}"
+        );
+    }
+    for row in &rows {
+        assert_eq!(outcome_of(&done, *row), "shared", "{done}");
+    }
+    assert_eq!(pairs(&pool, &[], &plan).await, only(c.team));
+    assert_eq!(pairs(&pool, &[], &atoms[3..5]).await, only(c.team));
+    assert_eq!(pairs(&pool, &[], &atoms[..3]).await, only(c.home));
+    assert_eq!(pairs(&pool, &[], &atoms[5..]).await, only(third));
 }
 
 /// What a link says about who drew it: a tool's edge is signed by the server,

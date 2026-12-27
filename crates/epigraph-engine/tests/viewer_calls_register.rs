@@ -694,11 +694,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // id that names no claim makes it return before it writes, inside a
     // savepoint always rolled back (`ClaimRepository::preview_*_conn`). It
     // returns only the ids it was handed, with an outcome word; an unreadable
-    // root is `not_found` and answered as missing (backlog 02d9e9a1).
+    // root is `not_found` and answered as missing (backlog 02d9e9a1). For a
+    // workflow it is asked about the operation atoms `plan_to_share` read
+    // through the viewer.
     (
         "visibility_act.rs",
         "plan",
         &[
+            "classify_for_walk",
             "classify_for_walk",
             "classify_for_walk",
             "preview",

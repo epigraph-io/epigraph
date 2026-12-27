@@ -3576,7 +3576,7 @@ pub struct ShareClaimsWithTeamParams {
     pub selection: Option<SelectionParams>,
 
     #[schemars(
-        description = "Instead of claim_ids or selection: the UUID of a hierarchical workflow (any generation). Shares the WHOLE workflow: every generation's row, its edges, and every thesis, phase and step claim, with every version of its steps, so the team can find and run it, and its writers can add and change steps. All or nothing: refused if any of them may not move. Its execution records and outcome reports go with it, except the ones their reporter owns. Its level-3 operation atoms do not (plan.workflow.operation_atoms_left lists them; share them by claim_ids, or a teammate's new generation that repeats one is refused). Also moves a workflow whose claims are already the team's and whose row was left behind."
+        description = "Instead of claim_ids or selection: the UUID of a hierarchical workflow (any generation). Shares the WHOLE workflow: every generation's row, its edges, and every thesis, phase and step claim, with every version of its steps, so the team can find and run it, and its writers can add and change steps. All or nothing: refused if any of them may not move. Its execution records and outcome reports go with it, except the ones their reporter owns. Its level-3 operation atoms go too when only this workflow uses them; one that another workflow or a document also uses, or that you may not share, stays and is listed in plan.workflow.operation_atoms_left. Also moves a workflow whose claims are already the team's and whose row was left behind."
     )]
     #[serde(default)]
     pub workflow_id: Option<String>,

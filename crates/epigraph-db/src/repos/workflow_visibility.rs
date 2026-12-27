@@ -278,9 +278,12 @@ pub struct WorkflowPlanToShare {
     /// Plan claims (every generation, levels 0 to 2, every version of a step)
     /// that are private to a group other than the target.
     pub claims: Vec<Uuid>,
-    /// Level-3 operation atoms that are. They stay: an atom is one row for
-    /// every plan and document with its text.
-    pub operation_atoms: Vec<Uuid>,
+    /// Level-3 operation atoms that are, and that nothing but this lineage's
+    /// plan uses: they go with it.
+    pub own_atoms: Vec<Uuid>,
+    /// Those another workflow, a claim outside the plan or a paper uses too.
+    /// They stay: an atom is one row for every plan and document with its text.
+    pub atoms_used_elsewhere: Vec<Uuid>,
 }
 
 impl WorkflowRepository {
@@ -319,6 +322,11 @@ impl WorkflowRepository {
     /// definition) that the caller reads and the target does not own, public
     /// ones aside. `None` when the caller cannot read the workflow.
     ///
+    /// An atom is used by the workflows that execute it, the claims that
+    /// decompose to it and the papers that link it, over an edge in force that
+    /// the session reads. Where such an edge comes from is not itself
+    /// filtered: a source the caller cannot read still keeps the atom.
+    ///
     /// # Errors
     /// Returns `DbError` if a query fails.
     pub async fn plan_to_share(
@@ -345,26 +353,38 @@ impl WorkflowRepository {
             return Ok(None);
         }
         let sql = viewer.splice(
-            "SELECT c.id, bool_and(p.is_operation) \
-               FROM public.epigraph_workflow_plan_claims($1) p \
+            "WITH plan AS MATERIALIZED ( \
+                 SELECT p.claim_id, bool_and(p.is_operation) AS op \
+                   FROM public.epigraph_workflow_plan_claims($1) p GROUP BY p.claim_id) \
+             SELECT c.id, p.op, p.op AND EXISTS ( \
+                    SELECT 1 FROM edges e \
+                     WHERE e.target_id = c.id AND e.target_type = 'claim' \
+                       AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                       AND (e.source_type = 'paper' \
+                            OR (e.source_type = 'workflow' AND e.relationship = 'executes' \
+                                AND e.source_id <> ALL($1)) \
+                            OR (e.source_type = 'claim' AND e.relationship = 'decomposes_to' \
+                                AND NOT EXISTS (SELECT 1 FROM plan q \
+                                                 WHERE q.claim_id = e.source_id)))) \
+               FROM plan p \
                JOIN claims c ON c.id = p.claim_id \
               WHERE c.visibility = 'group' AND c.owner_group_id IS DISTINCT FROM $2 \
                     /* {VISIBILITY:c} */ \
-              GROUP BY c.id ORDER BY c.id",
+              ORDER BY c.id",
             3,
         );
-        let mut q = sqlx::query_as::<_, (Uuid, bool)>(&sql)
+        let mut q = sqlx::query_as::<_, (Uuid, bool, bool)>(&sql)
             .bind(&lineage)
             .bind(group_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
         let mut plan = WorkflowPlanToShare::default();
-        for (id, operation) in q.fetch_all(&mut *conn).await? {
-            if operation {
-                plan.operation_atoms.push(id);
-            } else {
-                plan.claims.push(id);
+        for (id, operation, elsewhere) in q.fetch_all(&mut *conn).await? {
+            match (operation, elsewhere) {
+                (false, _) => plan.claims.push(id),
+                (true, false) => plan.own_atoms.push(id),
+                (true, true) => plan.atoms_used_elsewhere.push(id),
             }
         }
         Ok(Some(plan))

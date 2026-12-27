@@ -648,9 +648,14 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
   person, a live writer of the home group the rows are in, a team they write by their own
   membership, no reader of the home group left out, no sealed edge.
 * **What follows the row:** its edges, and its execution records and outcome reports except the
-  ones their reporter owns. **What does not:** level-3 operation atoms, one claim for every plan and
-  document with that text; `plan.workflow.operation_atoms_left` lists the ones the team cannot read. A teammate's new generation that repeats such an atom is
-  refused until the atom is shared too (by `claim_ids`).
+  ones their reporter owns.
+* **Operation atoms (level 3)** go along with `workflow_id` when only this workflow uses them, and
+  come back with the undo. An atom is one claim for every plan and document with that text, so one
+  that another workflow executes, a claim outside the plan decomposes to or a paper links stays, and
+  so does one the caller may not share. Neither holds the workflow back;
+  `plan.workflow.operation_atoms_left` lists them (`claim_ids` shares the first kind). A teammate's
+  generation that repeats an atom the team cannot read gets an atom of the team's own. Atoms count
+  towards the 500 claims of one call. A share by ids takes the atoms it names.
 * **The undo** is the answer's `undo`: `narrow_claims {to: "private", claim_ids, workflow_ids}`,
   by the person who shared it, inside the undo window or while no reader loses the row. It is
   refused once the workflow was built on: a generation, a step or another link added since. A link

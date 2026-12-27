@@ -91,8 +91,8 @@ pub struct ShareClaimsWithTeamRequest {
     pub selection: Option<SelectionRequest>,
     /// Instead of both: a hierarchical workflow (any generation), shared whole
     /// or not at all: every generation's row, its edges and every plan claim
-    /// (migration 510). Its operation atoms stay, listed in
-    /// `plan.workflow.operation_atoms_left`.
+    /// (migration 510). So do the operation atoms only it uses;
+    /// the others are listed in `plan.workflow.operation_atoms_left`.
     #[serde(default)]
     pub workflow_id: Option<Uuid>,
     /// `true` (the default): change nothing, return the plan. `false`: act.
