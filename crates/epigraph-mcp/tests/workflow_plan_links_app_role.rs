@@ -821,6 +821,16 @@ async fn second_team(
     let (writer, _) = fixture::seed_human_operator(&c.pool, "m523-writer").await;
     let team = fixture::verb_team_group(&c.pool, "m523 plan team", lead).await;
     fixture::verb_team_group_add(&c.pool, team, writer, "writer").await;
+    hand_over(c, extraction, team).await;
+    (team, writer, lead)
+}
+
+/// The admin makes the plan's next generation, which is then `team`'s.
+async fn hand_over(
+    c: &Cast,
+    extraction: epigraph_ingest::workflow::WorkflowExtraction,
+    team: Uuid,
+) {
     tools::workflow_ingest::improve_workflow_hierarchy(
         &c.server,
         &c.admin_viewer,
@@ -848,7 +858,6 @@ async fn second_team(
     .expect("the second team owns it")
     .rows_affected();
     assert!(moved >= 4, "PREMISE: thesis, phase and two steps: {moved}");
-    (team, writer, lead)
 }
 
 impl Cast {
@@ -1186,15 +1195,16 @@ async fn a_generations_writer_links_out_of_a_reused_step_by_the_admin_arm_alone(
 /// The first team runs three steps in order. A generation of the second team
 /// does not order the last before the first, but orders a step of its own
 /// between them, and takes it out again: the removal succeeds and leaves the
-/// gap open, because closing it would order the two against the first team.
+/// gap open, because closing it would order the two against the first team. The
+/// answer names the gap.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_step_is_removed_where_closing_its_gap_would_turn_the_owners_order_round(pool: PgPool) {
+async fn a_step_is_removed_where_the_owner_has_no_such_order(pool: PgPool) {
     let c = cast(pool).await;
     let steps = ["The first step", "The second step", "The third step"];
     c.improve(c.writer, extraction(&steps, 0))
         .await
         .expect("PREMISE: the first team's three steps");
-    let (_, writer, lead) = second_team(&c, extraction(&steps, 0)).await;
+    let (team, writer, lead) = second_team(&c, extraction(&steps, 0)).await;
     let before = c.rows().await;
     let refused = c
         .improve(writer, extraction(&[steps[2], steps[0]], 0))
@@ -1202,7 +1212,9 @@ async fn a_step_is_removed_where_closing_its_gap_would_turn_the_owners_order_rou
         .expect_err("the last before the first");
     assert!(refused.message.contains("LNK01"), "{refused:?}");
     assert!(
-        refused.message.contains("no order the other way round"),
+        refused
+            .message
+            .contains("does not lead from this one to that one"),
         "{refused:?}"
     );
     assert_eq!(c.rows().await, before, "nothing written");
@@ -1211,38 +1223,294 @@ async fn a_step_is_removed_where_closing_its_gap_would_turn_the_owners_order_rou
         .await
         .expect("a step of its own between them");
     let before = c.links().await;
-    let lineage: Uuid =
-        sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE content = 'Mine'")
-            .fetch_one(&c.pool)
-            .await
-            .expect("lineage");
-    let viewer = Viewer::resolve(&c.pool, lead).await.expect("viewer");
-    tools::step_ops::delete_step(
-        &c.server,
-        &viewer,
-        tools::step_ops::DeleteStepParams {
-            canonical_name: NAME.to_string(),
-            step_lineage_id: lineage.to_string(),
-        },
-        Some(&token(lead)),
-    )
-    .await
-    .expect("the second team's admin takes its step out");
+    let answer = c
+        .delete(lead, "Mine")
+        .await
+        .expect("the second team's admin takes its step out");
+    assert_eq!(
+        body(&answer)["gap_left_open"],
+        json!([[c.claim(steps[2]).await, c.claim(steps[0]).await]]),
+        "{answer:?}"
+    );
     assert!(c.new_links(&before).await.is_empty(), "the gap stays open");
-    let plan: Vec<String> = sqlx::query_scalar(
-        "SELECT s.content FROM workflows w \
-           JOIN edges e ON e.source_id = w.id AND e.relationship = 'executes' \
-                       AND e.valid_to IS NULL \
-           JOIN claims s ON s.id = e.target_id AND s.properties->>'level' = '2' \
-          WHERE w.canonical_name = $1 \
-            AND w.generation = (SELECT max(generation) FROM workflows WHERE canonical_name = $1) \
-          ORDER BY (e.properties->>'plan_index')::int",
-    )
-    .bind(NAME)
-    .fetch_all(&c.pool)
-    .await
-    .expect("the plan");
+    let plan = c.order(team).await;
     assert_eq!(plan, [steps[2], steps[0]], "still in the plan's own order");
+}
+
+/// Any other refusal of the link that closes the gap fails the removal, and
+/// nothing is written: here another workflow has come to run the step before it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_removal_fails_with_any_other_refusal_of_its_link(pool: PgPool) {
+    let c = cast(pool).await;
+    c.add(None, "X").await.expect("PREMISE: the admin's step");
+    for step in ["Mine", "After"] {
+        c.add(Some(c.writer), step).await.expect("PREMISE");
+    }
+    sqlx::query(
+        "WITH other AS ( \
+             INSERT INTO workflows (id, canonical_name, generation, goal, metadata, visibility, \
+                                    owner_group_id) \
+             SELECT gen_random_uuid(), 'm523-another', 0, 'other', '{}'::jsonb, 'public', g.id \
+               FROM groups g WHERE g.kind = 'personal' AND g.created_by_agent_id = $1 \
+             RETURNING id) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         SELECT other.id, 'workflow', c.id, 'claim', 'executes', '{\"level\": 2}'::jsonb \
+           FROM other, claims c WHERE c.content = 'X'",
+    )
+    .bind(c.outsider)
+    .execute(&c.pool)
+    .await
+    .expect("another workflow executes X");
+    let lead = c.lead().await;
+    let before = c.rows().await;
+    let refused = c
+        .delete(lead, "Mine")
+        .await
+        .expect_err("the link that closes the gap is refused");
+    assert!(refused.message.contains("LNK01"), "{refused:?}");
+    assert!(!refused.message.contains("both claims"), "{refused:?}");
+    assert_eq!(c.rows().await, before, "nothing written");
+    assert_eq!(
+        c.order(c.team).await,
+        ["The first step", "The second step", "X", "Mine", "After"]
+    );
+}
+
+fn body(answer: &CallToolResult) -> serde_json::Value {
+    let text = serde_json::to_value(answer).expect("an answer")["content"][0]["text"]
+        .as_str()
+        .expect("text")
+        .to_string();
+    serde_json::from_str(&text).expect("JSON")
+}
+
+impl Cast {
+    async fn delete(&self, agent: Uuid, text: &str) -> Result<CallToolResult, McpError> {
+        let lineage: Uuid =
+            sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE content = $1")
+                .bind(text)
+                .fetch_one(&self.pool)
+                .await
+                .expect("lineage");
+        let viewer = Viewer::resolve(&self.pool, agent).await.expect("viewer");
+        tools::step_ops::delete_step(
+            &self.server,
+            &viewer,
+            tools::step_ops::DeleteStepParams {
+                canonical_name: NAME.to_string(),
+                step_lineage_id: lineage.to_string(),
+            },
+            Some(&token(agent)),
+        )
+        .await
+    }
+
+    async fn evolve(
+        &self,
+        agent: Uuid,
+        parent: &str,
+        text: &str,
+    ) -> Result<CallToolResult, McpError> {
+        let viewer = Viewer::resolve(&self.pool, agent).await.expect("viewer");
+        tools::evolve_step::evolve_step(
+            &self.server,
+            &viewer,
+            tools::evolve_step::EvolveStepParams {
+                parent_id: self.claim(parent).await.to_string(),
+                canonical_name: None,
+                step_index: None,
+                step_lineage_id: String::new(),
+                content: text.to_string(),
+                edge_type: "supersedes".to_string(),
+                rationale: None,
+                level: None,
+            },
+            Some(&token(agent)),
+        )
+        .await
+    }
+
+    /// The steps of the newest generation `team` owns, as `get_workflow_plan`
+    /// orders them for a member of the first team.
+    async fn order(&self, team: Uuid) -> Vec<String> {
+        let newest: Uuid = sqlx::query_scalar(
+            "SELECT id FROM workflows WHERE owner_group_id = $1 ORDER BY generation DESC LIMIT 1",
+        )
+        .bind(team)
+        .fetch_one(&self.pool)
+        .await
+        .expect("the team's newest generation");
+        let viewer = Viewer::resolve(&self.pool, self.writer)
+            .await
+            .expect("viewer");
+        let answer = tools::workflow_plan::get_workflow_plan(
+            &self.server,
+            &viewer,
+            epigraph_mcp::types::GetWorkflowPlanParams {
+                workflow_id: newest.to_string(),
+            },
+        )
+        .await
+        .expect("the plan");
+        let ids: Vec<Uuid> =
+            serde_json::from_value(body(&answer)["chain_order"].clone()).expect("chain_order");
+        sqlx::query_scalar(
+            "SELECT c.content FROM unnest($1::uuid[]) WITH ORDINALITY AS u (id, n) \
+               JOIN claims c ON c.id = u.id ORDER BY u.n",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .expect("the steps")
+    }
+
+    /// Refused by the order rule's own text; nothing written, and the first
+    /// team's plan reads as before.
+    async fn no_order(
+        &self,
+        what: &str,
+        agent: Uuid,
+        plan: epigraph_ingest::workflow::WorkflowExtraction,
+    ) {
+        let (rows, order) = (self.rows().await, self.order(self.team).await);
+        let refused = self.improve(agent, plan).await.expect_err(what);
+        assert_eq!(
+            refused.code,
+            rmcp::model::ErrorCode::INVALID_REQUEST,
+            "{what}: {refused:?}"
+        );
+        assert!(
+            refused
+                .message
+                .contains("does not lead from this one to that one"),
+            "{what}: {refused:?}"
+        );
+        assert_eq!(self.rows().await, rows, "{what}: nothing written");
+        assert_eq!(self.order(self.team).await, order, "{what}");
+    }
+}
+
+const CHECK: &str = "Check, its step";
+
+/// The first team's plan of two phases: `steps`, then one.
+fn two_phases(steps: &[&str]) -> epigraph_ingest::workflow::WorkflowExtraction {
+    with_phases(extraction(steps, 0), &["Check"])
+}
+
+/// A second team's generation orders the first team's steps and phases as the
+/// first team's plan does, across its phases too, and in no other way. That
+/// plan has a step its team inserted. It reads the same throughout.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_generation_orders_reused_steps_across_phases_as_their_team_does(pool: PgPool) {
+    let c = cast(pool).await;
+    c.improve(c.writer, two_phases(&PAIR))
+        .await
+        .expect("PREMISE: two phases");
+    c.add_at(Some(c.writer), "Inserted", Some(1))
+        .await
+        .expect("PREMISE: the first team inserts");
+    let kept = c.order(c.team).await;
+    assert_eq!(kept, [PAIR[0], "Inserted", PAIR[1], CHECK]);
+    let (team, writer, _) = second_team(&c, two_phases(&PAIR)).await;
+
+    for (what, steps) in [
+        ("a later phase's step first", [CHECK, PAIR[1]]),
+        ("a later phase's step within a phase", [PAIR[0], CHECK]),
+        ("the phases in one", [PAIR[1], CHECK]),
+        ("the phase turned round", [PAIR[1], PAIR[0]]),
+    ] {
+        c.no_order(what, writer, extraction(&steps, 0)).await;
+    }
+    let mut turned = two_phases(&PAIR);
+    turned.phases.reverse();
+    c.no_order("the phases turned round", writer, turned).await;
+
+    c.improve(writer, two_phases(&PAIR))
+        .await
+        .expect("the same plan");
+    c.improve(writer, two_phases(&[PAIR[0], "Mine", PAIR[1]]))
+        .await
+        .expect("a step of its own between reused ones");
+    assert_eq!(c.order(team).await, [PAIR[0], "Mine", PAIR[1], CHECK]);
+    assert_eq!(c.order(c.team).await, kept, "the first team's own order");
+}
+
+/// Two teams have live generations over the same steps. Each goes on editing
+/// its own in every way: insert, append, evolve, remove, a new generation. The
+/// steps' own team also puts them in another order.
+#[sqlx::test(migrations = "../../migrations")]
+async fn both_teams_go_on_editing_their_plans(pool: PgPool) {
+    let c = cast(pool).await;
+    c.improve(c.writer, two_phases(&PAIR))
+        .await
+        .expect("PREMISE: two phases");
+    let (team, writer, lead) = second_team(&c, two_phases(&PAIR)).await;
+    let first_lead = c.lead().await;
+
+    for (group, who, admin, tag) in [
+        (team, writer, lead, "second"),
+        (c.team, c.writer, first_lead, "first"),
+    ] {
+        if group == c.team {
+            hand_over(&c, two_phases(&PAIR), group).await;
+        }
+        let (put, last) = (format!("{tag}: put in"), format!("{tag}: last"));
+        c.add_at(Some(who), &put, Some(1)).await.expect(tag);
+        c.add(Some(who), &last).await.expect(tag);
+        assert_eq!(
+            c.order(group).await,
+            [PAIR[0], &put, PAIR[1], CHECK, &last],
+            "{tag}"
+        );
+        let evolved = format!("{tag}: put in, evolved");
+        c.evolve(who, &put, &evolved).await.expect(tag);
+        for step in [&evolved, &last] {
+            let answer = c.delete(admin, step).await.expect(tag);
+            assert_eq!(body(&answer)["gap_left_open"], json!([]), "{tag}: {step}");
+        }
+        assert_eq!(c.order(group).await, [PAIR[0], PAIR[1], CHECK], "{tag}");
+        c.improve(who, two_phases(&PAIR)).await.expect(tag);
+    }
+
+    // The steps' own team turns them round, and takes one out.
+    let mut turned = two_phases(&[PAIR[1], PAIR[0]]);
+    turned.phases.reverse();
+    c.improve(c.writer, turned)
+        .await
+        .expect("the first team's own reordering");
+    c.delete(first_lead, PAIR[0])
+        .await
+        .expect("a reused step is taken out");
+}
+
+/// Where the first team's live plan stores no link between its phases, a second
+/// team's generation writes none for it either. Once a writer of the first team
+/// has, the second team's generation repeats it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn phases_their_team_left_unlinked_are_linked_by_their_team(pool: PgPool) {
+    let c = cast(pool).await;
+    c.improve(c.writer, two_phases(&PAIR))
+        .await
+        .expect("PREMISE: two phases");
+    let (team, writer, _) = second_team(&c, two_phases(&PAIR)).await;
+    sqlx::query("DELETE FROM edges WHERE relationship = 'phase_follows'")
+        .execute(&c.pool)
+        .await
+        .expect("PREMISE: no link between the phases");
+    c.no_order("a phase link of its own", writer, two_phases(&PAIR))
+        .await;
+    c.improve(writer, extraction(&PAIR, 0))
+        .await
+        .expect("one phase of it, reused");
+    hand_over(&c, extraction(&PAIR, 0), c.team).await;
+    c.improve(c.writer, two_phases(&PAIR))
+        .await
+        .expect("the first team links its phases");
+    hand_over(&c, extraction(&PAIR, 0), team).await;
+    c.improve(writer, two_phases(&PAIR))
+        .await
+        .expect("the same plan");
 }
 
 const PAIR: [&str; 2] = ["The first step", "The second step"];

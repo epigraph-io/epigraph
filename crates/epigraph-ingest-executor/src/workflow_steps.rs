@@ -80,6 +80,10 @@ pub struct DeleteStepResult {
     /// The head workflow's `executes` edges into the lineage this call
     /// retired (`valid_to` set). Never empty on success.
     pub retired_edge_ids: Vec<Uuid>,
+    /// The `[before, after]` neighbours of a removed step that were NOT linked,
+    /// because the order is `before`'s owner's to state (migration 523). They
+    /// stay in the plan, read by `plan_index`. Empty when the chain is whole.
+    pub gap_left_open: Vec<[Uuid; 2]>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -378,31 +382,6 @@ async fn follows_with_chain(
     .bind(chain)
     .fetch_all(&mut *conn)
     .await?)
-}
-
-/// Whether public `step_follows` links in force lead from `from` to `to`,
-/// through any claims.
-async fn follows_leads_to(
-    conn: &mut sqlx::PgConnection,
-    from: Uuid,
-    to: Uuid,
-) -> Result<bool, StepOpError> {
-    let sql = format!(
-        "WITH RECURSIVE later (id) AS ( \
-             SELECT $1::uuid \
-             UNION \
-             SELECT e.target_id FROM later l \
-               JOIN edges e ON e.source_id = l.id AND e.source_type = 'claim' \
-                           AND e.target_type = 'claim' \
-              WHERE e.relationship = 'step_follows' AND e.visibility = 'public' \
-                AND {EDGE_IN_FORCE}) \
-         SELECT EXISTS (SELECT 1 FROM later WHERE id = $2)"
-    );
-    Ok(sqlx::query_scalar(&sql)
-        .bind(from)
-        .bind(to)
-        .fetch_one(&mut *conn)
-        .await?)
 }
 
 // ── plan_index for an added step ────────────────────────────────────────────
@@ -1149,6 +1128,7 @@ pub async fn delete_step(
     // refusal). The step's own pairs stay; the readers ignore them while it is
     // out of the plan, and `add_step` removes them if it is put back.
     let removed: std::collections::HashSet<Uuid> = members.iter().map(|(_, c)| *c).collect();
+    let mut gap_left_open = Vec::new();
     for (prev, next) in bridges_around(&chain, &removed, &follows) {
         match write_plan_link(
             &mut *conn,
@@ -1162,13 +1142,18 @@ pub async fn delete_step(
         {
             Ok(()) => {}
             Err(e) if is_plan_authority_refusal(&e) => return Err(not_writable()),
-            // The owner of `prev` runs the two the other way round (migration
-            // 523): the gap stays open, as `bridges_around` leaves it where
-            // `next -> prev` is a link of this plan. The refused insert was
-            // rolled back to its savepoint.
-            Err(e)
-                if e.is_source_claim_link_refusal()
-                    && follows_leads_to(&mut *conn, next, prev).await? => {}
+            // The owner of `prev` runs both steps in a live plan without this
+            // order (migration 523): the gap stays open and the answer says so.
+            // The refused insert was rolled back to its savepoint. Any other
+            // refusal fails the removal.
+            Err(e) if e.is_plan_order_refusal() => {
+                tracing::warn!(
+                    %workflow_id, before = %prev, after = %next,
+                    "delete_step: the link that closes the gap is the source step's owner's to \
+                     write; left out"
+                );
+                gap_left_open.push([prev, next]);
+            }
             Err(e) => return Err(StepOpError::Repo(e)),
         }
     }
@@ -1178,6 +1163,7 @@ pub async fn delete_step(
         step_claim_id: claim_id,
         step_lineage_id,
         retired_edge_ids,
+        gap_left_open,
     })
 }
 

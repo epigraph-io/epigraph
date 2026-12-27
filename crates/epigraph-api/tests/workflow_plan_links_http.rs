@@ -323,6 +323,67 @@ async fn a_statement_out_of_another_groups_step_is_a_403(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "a step after X: {body}");
 }
 
+/// The MCP twin's `a_step_is_removed_where_the_owner_has_no_such_order`: an
+/// order the reused steps' team does not have is a 403 with its text, and a
+/// removal answers with the gap it left open, or with none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_removal_names_the_gap_it_left_open(pool: PgPool) {
+    let c = cast(pool).await;
+    c.stepped(&c.writer, "Third", None).await;
+    let uri = "/api/v1/workflows/ingest";
+    let (status, body) = c
+        .post(uri, &c.admin, &extraction(&["First", "Second", "Third"], 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "PREMISE: its generation: {body}");
+    let before = c.rows().await;
+    let (status, body) = c
+        .post(uri, &c.admin_unscoped, &extraction(&["Third", "First"], 2))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("LNK01"), "{body}");
+    assert!(
+        body.contains("does not lead from this one to that one"),
+        "{body}"
+    );
+    assert_eq!(c.rows().await, before, "nothing written");
+
+    let (status, body) = c
+        .post(
+            uri,
+            &c.admin_unscoped,
+            &extraction(&["Third", "Mine", "First", "Last"], 2),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "steps of its own: {body}");
+    let id = |content: &'static str| {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM claims WHERE content = $1")
+            .bind(content)
+            .fetch_one(&c.pool)
+    };
+    let (first, third) = (
+        id("First").await.expect("First"),
+        id("Third").await.expect("Third"),
+    );
+    for (step, gap) in [("Last", json!([])), ("Mine", json!([[third, first]]))] {
+        let lineage: Uuid =
+            sqlx::query_scalar("SELECT step_lineage_id FROM claims WHERE content = $1")
+                .bind(step)
+                .fetch_one(&c.pool)
+                .await
+                .expect("lineage");
+        let (status, body) = c
+            .post(
+                "/api/v1/workflows/steps/delete",
+                &c.admin_unscoped,
+                &json!({"canonical_name": NAME, "step_lineage_id": lineage}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{step}: {body}");
+        let body: Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(body["gap_left_open"], gap, "{step}: {body}");
+    }
+}
+
 /// The MCP twin's `a_new_generation_repeats_a_stored_cross_reference`: the
 /// repeat is a 200, a new link in that relationship a 400 whose text names it
 /// and the accepted ones, nothing written.

@@ -4953,6 +4953,7 @@ pub async fn delete_step(
             "step_claim_id": r.step_claim_id,
             "step_lineage_id": r.step_lineage_id,
             "retired_edge_ids": r.retired_edge_ids,
+            "gap_left_open": r.gap_left_open,
         });
         // Never the admin arm: a retirement has none (ruling 99bf36ee).
         record_api_caller_workflow_write(
@@ -4975,6 +4976,7 @@ pub async fn delete_step(
         "step_claim_id": r.step_claim_id,
         "step_lineage_id": r.step_lineage_id,
         "retired_edge_ids": r.retired_edge_ids,
+        "gap_left_open": r.gap_left_open,
     })))
 }
 
