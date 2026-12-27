@@ -2708,9 +2708,14 @@ nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
 and `consolidate_claims` with `mode=merge` answer a sealed claim the same way.
 
 A sealed claim is not edited in place either: `patch_claim` with labels or
-properties, `update_labels`, `update_with_evidence` with labels,
-`resolve_backlog_item` and `refresh_workflow_promotion` answer it the same way
-with `data.code="claim_sealed"`.
+properties, `update_labels`, `resolve_backlog_item` and
+`refresh_workflow_promotion` answer it the same way with
+`data.code="claim_sealed"`.
+
+`update_with_evidence` by a writer of the sealed claim's own group, with labels
+or without, is refused by the evidence guard first: an internal error code
+(`-32603`) with `data.kind="conflict"` and `data.code="EVS01"`, and nothing is
+written. Unseal the claim, add the evidence, and seal it again.
 
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`

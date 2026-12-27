@@ -32,6 +32,7 @@ use epigraph_mcp::errors::McpError;
 use epigraph_mcp::types::{
     ConsolidateClaimsParams, EvaluateWorkflowPromotionParams, MarkDuplicateParams,
     PatchClaimParams, ResolveBacklogItemParams, RetractClaimParams, UpdateLabelsParams,
+    UpdateWithEvidenceParams,
 };
 use epigraph_mcp::{tools, EpiGraphMcpFull};
 use rmcp::model::{CallToolResult, ErrorCode};
@@ -316,6 +317,62 @@ async fn an_admins_edit_of_a_sealed_claim_is_claim_sealed(pool: PgPool) {
         2,
         "CONTROL: the admin's two edits of the open claim are audited"
     );
+}
+
+/// The claim's own group adds no evidence to it while it is sealed, with labels
+/// or without: the evidence guard (`EVS01`) answers before the label merge does.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_update_with_evidence_of_a_sealed_claim_is_evs01(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed-evidence").await;
+    let (sealed, open) = items(&pool, agent, group).await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let auth = token(
+        agent,
+        Uuid::new_v4(),
+        &["claims:read", "claims:write", "evidence:write"],
+    );
+    let params = |claim: Uuid, labels: &[&str]| -> UpdateWithEvidenceParams {
+        serde_json::from_value(json!({
+            "claim_id": claim.to_string(),
+            "evidence_data": format!("a {WORD} was measured, labels {labels:?}"),
+            "evidence_type": "empirical",
+            "supports": true,
+            "strength": 0.8,
+            "labels": labels,
+        }))
+        .expect("params")
+    };
+    for labels in [&[][..], &[WORD][..]] {
+        let err = tools::claims::update_with_evidence(
+            &server,
+            &viewer,
+            params(sealed, labels),
+            Some(&auth),
+        )
+        .await
+        .expect_err("evidence of the claim's own group under a seal");
+        let what = format!("labels {labels:?}: {err:?}");
+        assert_eq!(err.code, ErrorCode::INTERNAL_ERROR, "{what}");
+        let data = err.data.as_ref().expect("coded");
+        assert_eq!(data["kind"], "conflict", "{what}");
+        assert_eq!(data["code"], "EVS01", "{what}");
+        assert_eq!(
+            row(&pool, sealed).await,
+            (seal_content_sentinel(sealed), vec![], json!({})),
+            "{what}"
+        );
+        assert_eq!(
+            tables_with_word(&pool).await,
+            Vec::<String>::new(),
+            "{what}"
+        );
+    }
+    for labels in [&[][..], &[WORD][..]] {
+        tools::claims::update_with_evidence(&server, &viewer, params(open, labels), Some(&auth))
+            .await
+            .unwrap_or_else(|e| panic!("CONTROL labels {labels:?}: {e:?}"));
+    }
 }
 
 /// The promotion verdict is written into the variant's properties.

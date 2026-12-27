@@ -446,6 +446,9 @@ pub const SEAL_STAYS_PLAINTEXT: &[&str] = &[
      those edges, stay as they are, readable to whoever can read them now",
     "text that people or programs wrote elsewhere, in other claims, comments, reasons, events or \
      workflow runs, is not searched for words of a sealed claim and stays as it is",
+    "the audit record of an admin edit made before the seal keeps the claim's labels and \
+     properties as they were before and after that edit, readable to the admin who made it and \
+     to instance admins (where admin scopes are armed, only while elevated)",
 ];
 
 /// What a seal costs that a restrict does not.
