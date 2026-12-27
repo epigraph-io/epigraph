@@ -1,7 +1,7 @@
 //! `ClaimRepository::dispute_batch` — dispute-awareness signal for `recall()`
 //! (backlog 34d3400d / design F3).
 //!
-//! These tests pin the three behaviours that a naive implementation gets
+//! These tests pin the four behaviours that a naive implementation gets
 //! wrong, and that the recall-facing contract depends on:
 //!
 //! 1. Only `contradicts`/`refutes` count — not the rest of the epistemic
@@ -13,6 +13,9 @@
 //! 3. `contesting_claim_ids` is capped at the top 3 **ordered by contesting
 //!    truth_value DESC** — the cap must drop the weakest contester, not an
 //!    arbitrary one.
+//! 4. A dispute edge that has been retired (`valid_to` in the past) must NOT
+//!    count, whatever its contester's state; one whose `valid_to` is still
+//!    ahead must (`EDGE_IN_FORCE`).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -46,6 +49,21 @@ async fn seed_claim(pool: &PgPool, agent: Uuid, truth: f64, is_current: bool) ->
     .fetch_one(pool)
     .await
     .expect("seed claim")
+}
+
+/// Set `valid_to` on the one edge from `source` to `target` to
+/// `now() + offset` (a Postgres interval, e.g. `'-1 second'`).
+async fn set_valid_to(pool: &PgPool, source: Uuid, target: Uuid, offset: &str) {
+    let done = sqlx::query(
+        "UPDATE edges SET valid_to = now() + $3::interval WHERE source_id = $1 AND target_id = $2",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(offset)
+    .execute(pool)
+    .await
+    .expect("set valid_to");
+    assert_eq!(done.rows_affected(), 1, "fixture: exactly one edge");
 }
 
 async fn seed_edge(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) {
@@ -126,6 +144,65 @@ async fn superseded_contester_does_not_count(pool: PgPool) {
         !row.contesting_claim_ids.contains(&retired),
         "superseded contester must not be surfaced"
     );
+}
+
+/// A claim whose only dispute edges were retired is uncontested, although both
+/// contesters are still current claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn retired_dispute_edge_does_not_count(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = seed_agent(&pool).await;
+    let target = seed_claim(&pool, agent, 0.8, true).await;
+    for relationship in ["contradicts", "refutes"] {
+        let contester = seed_claim(&pool, agent, 0.7, true).await;
+        seed_edge(&pool, contester, target, relationship).await;
+        set_valid_to(&pool, contester, target, "-1 second").await;
+    }
+
+    let map = ClaimRepository::dispute_batch(&pool, &viewer, &[target])
+        .await
+        .expect("dispute_batch");
+    assert_eq!(map.get(&target), None, "every dispute edge was retired");
+}
+
+/// A `valid_to` still ahead is only a SCHEDULED retirement: the dispute stands
+/// until then.
+#[sqlx::test(migrations = "../../migrations")]
+async fn dispute_edge_with_a_future_valid_to_still_counts(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = seed_agent(&pool).await;
+    let target = seed_claim(&pool, agent, 0.8, true).await;
+    let contester = seed_claim(&pool, agent, 0.7, true).await;
+    seed_edge(&pool, contester, target, "contradicts").await;
+    set_valid_to(&pool, contester, target, "1 hour").await;
+
+    let map = ClaimRepository::dispute_batch(&pool, &viewer, &[target])
+        .await
+        .expect("dispute_batch");
+    let row = map.get(&target).expect("target is still contested");
+    assert_eq!(row.dispute_count, 1);
+    assert_eq!(row.contesting_claim_ids, vec![contester]);
+}
+
+/// Both the count and the id list drop the retired edge. Its contester is the
+/// stronger of the two, so it would lead the list if it were read.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_the_live_contester_of_two_is_reported(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = seed_agent(&pool).await;
+    let target = seed_claim(&pool, agent, 0.8, true).await;
+    let live = seed_claim(&pool, agent, 0.6, true).await;
+    let retired = seed_claim(&pool, agent, 0.9, true).await;
+    seed_edge(&pool, live, target, "contradicts").await;
+    seed_edge(&pool, retired, target, "contradicts").await;
+    set_valid_to(&pool, retired, target, "-1 second").await;
+
+    let map = ClaimRepository::dispute_batch(&pool, &viewer, &[target])
+        .await
+        .expect("dispute_batch");
+    let row = map.get(&target).expect("one dispute is live");
+    assert_eq!(row.dispute_count, 1);
+    assert_eq!(row.contesting_claim_ids, vec![live]);
 }
 
 /// The `contesting_claim_ids` cap keeps the three STRONGEST contesters.

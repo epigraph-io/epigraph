@@ -265,3 +265,63 @@ async fn retracted_contester_leaves_hit_uncontested(pool: PgPool) {
         "a retracted contester leaves the target uncontested"
     );
 }
+
+/// Retiring the dispute EDGE (its contester stays current) returns the hit to
+/// uncontested: the annotation disappears and `exclude_contested` keeps it.
+/// The same hit is contested first, so the absence afterwards is the edge's
+/// doing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn retired_dispute_edge_leaves_hit_uncontested(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent = seed_agent(&pool).await;
+    let target = seed_claim(&pool, agent, "brimquell lattice claim", 0.8).await;
+    let contester = seed_claim(&pool, agent, "brimquell lattice rebuttal", 0.7).await;
+    seed_edge(&pool, contester, target, "contradicts").await;
+    let server = build_test_server(pool.clone());
+
+    let hit = |exclude_contested| {
+        let (server, viewer) = (&server, &viewer);
+        async move {
+            let out = recall(
+                server,
+                viewer,
+                params("brimquell lattice", exclude_contested),
+            )
+            .await
+            .expect("recall ok");
+            parse_results(out)
+                .as_array()
+                .expect("array")
+                .iter()
+                .find(|r| r["claim_id"] == target.to_string())
+                .cloned()
+        }
+    };
+
+    let before = hit(false).await.expect("target returned");
+    assert_eq!(before["is_contested"], serde_json::json!(true));
+    assert_eq!(hit(true).await, None, "excluded while the dispute is live");
+
+    let done = sqlx::query(
+        "UPDATE edges SET valid_to = now() - interval '1 second' \
+         WHERE source_id = $1 AND target_id = $2",
+    )
+    .bind(contester)
+    .bind(target)
+    .execute(&pool)
+    .await
+    .expect("retire the dispute edge");
+    assert_eq!(done.rows_affected(), 1);
+
+    let after = hit(false).await.expect("target returned");
+    for field in ["dispute_count", "is_contested", "contesting_claim_ids"] {
+        assert!(
+            after.get(field).is_none(),
+            "{field} must be omitted once the only dispute is retired; got {after}"
+        );
+    }
+    assert!(
+        hit(true).await.is_some(),
+        "exclude_contested must keep a hit whose only dispute is retired"
+    );
+}

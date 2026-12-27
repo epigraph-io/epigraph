@@ -10175,10 +10175,13 @@ impl ClaimRepository {
     ///
     /// Deliberately narrower than [`Self::in_epistemic_degree_batch`], which
     /// counts the whole `EPISTEMIC_RELATIONSHIPS` allowlist: only
-    /// `contradicts`/`refutes` constitute dispute, and only from a contester
-    /// that is still `is_current`. A superseded challenger is not live
-    /// counter-evidence — without that filter a retracted contester would mark
-    /// its target contested permanently.
+    /// `contradicts`/`refutes` constitute dispute, and only over an edge that
+    /// is in force ([`EDGE_IN_FORCE`]: `valid_to` unset or still ahead) from a
+    /// contester that is still `is_current`. Neither a retired edge nor a
+    /// superseded challenger is live counter-evidence — without both filters a
+    /// withdrawn dispute would mark its target contested permanently.
+    ///
+    /// [`EDGE_IN_FORCE`]: crate::repos::edge::EDGE_IN_FORCE
     ///
     /// Claims with no live dispute are ABSENT from the returned map rather
     /// than present with a zero (same contract as
@@ -10216,6 +10219,7 @@ impl ClaimRepository {
             WHERE e.target_id = ANY($1)
               AND e.source_type = 'claim' AND e.target_type = 'claim'
               AND e.relationship IN ('contradicts', 'refutes')
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND ($2::bool OR e.visibility = 'public'
                    OR (e.owner_group_id = ANY($3::uuid[])
                        AND (e.co_owner_group_id IS NULL
@@ -10249,8 +10253,8 @@ impl ClaimRepository {
 /// [`ClaimRepository::dispute_batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimDispute {
-    /// Total number of `is_current` claims contesting this one via
-    /// `contradicts`/`refutes`. Uncapped.
+    /// Total number of in-force `contradicts`/`refutes` edges into this claim
+    /// from `is_current` claims. Uncapped.
     pub dispute_count: i64,
     /// The three strongest contesters (by their own `truth_value` DESC).
     pub contesting_claim_ids: Vec<Uuid>,
