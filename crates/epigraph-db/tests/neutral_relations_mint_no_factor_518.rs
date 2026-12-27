@@ -4,7 +4,7 @@
 //! candidate-commit triggers), `REGENERATE_EDGE_FACTORS_SQL` (the dedup and
 //! supersede cascades), and `mints_factor_sql` (the operator tools' "which
 //! edges can hold a factor"). These tests hold all three to one answer for
-//! relationships of every factor type.
+//! every mapped relationship, so skipping one too many fails as well.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -15,16 +15,31 @@ use sqlx::PgPool;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-/// Every relationship here maps to a factor type.
+/// Together, every relationship `edge_to_factor_type` maps to a factor type
+/// (`the_lists_are_the_whole_mapping`).
 const MINTS: &[&str] = &[
+    "CORROBORATES",
     "corroborates",
+    "same_as",
+    "equivalent_to",
+    "evidential_support",
+    "variant_of",
+    "definitional_variant_of",
+    "analogous",
+    "CONTRADICTS",
     "contradicts",
+    "REFUTES",
+    "refutes",
+    "challenges",
     "supports",
+    "SUPPORTS",
     "provides_evidence",
     "derives_from",
     "DERIVED_FROM",
     "specializes",
     "enables",
+    "has_method_capability",
+    "INFORMS",
 ];
 const MINTS_NONE: &[&str] = &["refines", "derived_from", "decomposes_to"];
 
@@ -73,6 +88,25 @@ async fn fan(pool: &PgPool, state: &str) -> (Uuid, Vec<Uuid>) {
         edges.push(edge(pool, hub, leaf, rel, state).await);
     }
     (hub, edges)
+}
+
+/// A relationship the mapping gains must be put in one list or the other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_lists_are_the_whole_mapping(pool: PgPool) {
+    let mapped: Vec<String> = sqlx::query_scalar(
+        "SELECT r.m[1] FROM pg_proc p \
+          CROSS JOIN LATERAL regexp_matches(p.prosrc, \
+                 $$\\(\\s*'(\\w+)'(?:::\\w+)?\\s*,\\s*'\\w+'$$, 'g') AS r(m) \
+          WHERE p.proname = 'edge_to_factor_type' \
+            AND p.pronamespace = 'public'::regnamespace",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the mapping's source");
+    assert_eq!(
+        mapped.into_iter().collect::<BTreeSet<_>>(),
+        set(&[MINTS, MINTS_NONE].concat())
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
