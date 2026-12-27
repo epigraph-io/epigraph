@@ -97,6 +97,18 @@ impl Star {
     }
 }
 
+/// `in_epistemic_degree_batch` feeds the graph-expansion rerank: a retired
+/// edge must not raise its target's rank.
+#[sqlx::test(migrations = "../../migrations")]
+async fn epistemic_degree_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", false).await;
+    let viewer = public_viewer(&pool).await;
+    let degrees = ClaimRepository::in_epistemic_degree_batch(&pool, &viewer, &[star.centre])
+        .await
+        .expect("in_epistemic_degree_batch");
+    assert_eq!(degrees.get(&star.centre), Some(&2));
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn semantic_neighbors_skip_a_retired_edge(pool: PgPool) {
     let probe = format!("[{}]", vec!["0.2"; 1536].join(","));

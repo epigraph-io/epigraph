@@ -10120,8 +10120,8 @@ impl ClaimRepository {
             .collect())
     }
 
-    /// In-degree of epistemic-relationship edges (the full `link_epistemic`
-    /// allowlist: supports/corroborates/elaborates/generalizes/specializes/
+    /// In-degree of in-force epistemic-relationship edges (the full
+    /// `link_epistemic` allowlist: supports/corroborates/elaborates/generalizes/specializes/
     /// contradicts/refutes) targeting each of `claim_ids`, batched in one
     /// round-trip. Claims with no such incoming edges are simply absent from
     /// the returned map (degree 0) rather than present with a zero — callers
@@ -10154,6 +10154,7 @@ impl ClaimRepository {
             WHERE target_id = ANY($1)
               AND source_type = 'claim' AND target_type = 'claim'
               AND relationship = ANY($2)
+              AND (valid_to IS NULL OR valid_to > now())
               AND ($3::bool OR visibility = 'public'
                    OR (owner_group_id = ANY($4::uuid[])
                        AND (co_owner_group_id IS NULL
