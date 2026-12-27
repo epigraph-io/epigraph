@@ -1,4 +1,4 @@
-//! Migration 510 refuses to apply where something its functions use is missing,
+//! Migration 524 refuses to apply where something its functions use is missing,
 //! or where it cannot see the audit rows it asks about; and its undo script
 //! takes it out so that it applies again.
 //!
@@ -10,15 +10,15 @@
 use sqlx::{Connection, PgPool};
 use std::collections::BTreeSet;
 
-const UP: &str = include_str!("../../../migrations/510_workflow_rows_follow_share.sql");
-const UNDO: &str = include_str!("../../../docs/runbooks/510-undo.sql");
+const UP: &str = include_str!("../../../migrations/524_workflow_rows_follow_share.sql");
+const UNDO: &str = include_str!("../../../docs/runbooks/524-undo.sql");
 const OWN: [&str; 3] = [
     "epigraph_workflow_plan_claims",
     "epigraph_share_workflow_rows",
     "epigraph_return_workflow_rows",
 ];
 
-/// Apply 510 in a transaction of its own after `break_it`, and roll it back.
+/// Apply 524 in a transaction of its own after `break_it`, and roll it back.
 /// `None` when it applied, else `(sqlstate, message)`.
 async fn apply_after(pool: &PgPool, break_it: &str) -> Option<(String, String)> {
     let mut conn = pool.acquire().await.expect("conn");
@@ -73,12 +73,12 @@ async fn it_refuses_where_something_it_uses_is_missing(pool: PgPool) {
             "DO $x$ DECLARE r record; BEGIN \
                FOR r IN SELECT oid::regprocedure AS sig FROM pg_proc \
                          WHERE proname = '{f}' AND pronamespace = 'public'::regnamespace LOOP \
-                 EXECUTE format('ALTER FUNCTION %s RENAME TO gone_510', r.sig); \
+                 EXECUTE format('ALTER FUNCTION %s RENAME TO gone_524', r.sig); \
                END LOOP; END $x$"
         );
         let (code, message) = apply_after(&pool, &gone)
             .await
-            .unwrap_or_else(|| panic!("510 applied without {f}"));
+            .unwrap_or_else(|| panic!("524 applied without {f}"));
         assert_eq!(code, "55000", "{f}: {message}");
         assert!(message.contains(&format!("{f}(")), "{f}: {message}");
     }
@@ -88,10 +88,10 @@ async fn it_refuses_where_something_it_uses_is_missing(pool: PgPool) {
         ("share_settings", "undo_window"),
         ("edges", "co_owner_group_id"),
     ] {
-        let gone = format!("ALTER TABLE public.{table} RENAME COLUMN {column} TO gone_510");
+        let gone = format!("ALTER TABLE public.{table} RENAME COLUMN {column} TO gone_524");
         let (code, message) = apply_after(&pool, &gone)
             .await
-            .unwrap_or_else(|| panic!("510 applied without {table}.{column}"));
+            .unwrap_or_else(|| panic!("524 applied without {table}.{column}"));
         assert_eq!(code, "55000", "{message}");
         assert!(message.contains(&format!("{table}.{column}")), "{message}");
     }
@@ -135,8 +135,8 @@ async fn surface(pool: &PgPool) -> BTreeSet<String> {
     .collect()
 }
 
-/// The undo removes 510's three functions and its policy and nothing else, may
-/// run twice, and 510 then applies again with the same result.
+/// The undo removes 524's three functions and its policy and nothing else, may
+/// run twice, and 524 then applies again with the same result.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_undo_runs_twice_and_the_migration_applies_again(pool: PgPool) {
     let with = surface(&pool).await;
@@ -159,7 +159,7 @@ async fn the_undo_runs_twice_and_the_migration_applies_again(pool: PgPool) {
     sqlx::raw_sql(UP)
         .execute(&mut *tx)
         .await
-        .expect("510 again");
+        .expect("524 again");
     tx.commit().await.expect("commit");
     assert_eq!(surface(&pool).await, with);
 }

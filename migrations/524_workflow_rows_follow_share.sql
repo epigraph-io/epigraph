@@ -1,4 +1,4 @@
--- 510_workflow_rows_follow_share.sql
+-- 524_workflow_rows_follow_share.sql
 -- A workflow's rows move with its plan claims when a person shares them with
 -- a team, and come back when that share is taken back (backlogs 159c1462,
 -- b40a1dfc; spec `docs/tenancy/share-with-team.md` section 3.2).
@@ -63,7 +63,7 @@
 -- default owner of a new plan, and every plan already split: sharing it again
 -- moves the rows left behind.
 --
--- UNDO: `docs/runbooks/510-undo.sql`, before `396-undo.sql` (which drops the
+-- UNDO: `docs/runbooks/524-undo.sql`, before `396-undo.sql` (which drops the
 -- settings (3) reads) and `240-undo.sql` / `363-undo.sql`. It re-states no
 -- object of another migration.
 --
@@ -117,7 +117,7 @@ BEGIN
                  WHERE a.attrelid = to_regclass('public.' || t.tab)
                    AND a.attname = c.col AND a.attnum > 0 AND NOT a.attisdropped)) x;
     IF v_missing IS NOT NULL THEN
-        RAISE EXCEPTION '510: this database lacks what the workflow share functions use: %. '
+        RAISE EXCEPTION '524: this database lacks what the workflow share functions use: %. '
                         'Nothing was changed', v_missing
             USING ERRCODE = '55000';
     END IF;
@@ -125,7 +125,7 @@ BEGIN
     -- would see none of the rows asked about next (446's rule).
     IF pg_catalog.row_security_active('public.security_events')
        AND NOT public.epigraph_bypass() THEN
-        RAISE EXCEPTION '510: role % does not read every row of security_events, so it cannot '
+        RAISE EXCEPTION '524: role % does not read every row of security_events, so it cannot '
                         'say that none is a workflow share; nothing was changed', current_user
             USING ERRCODE = '42501',
                   HINT = 'Run as a superuser, a BYPASSRLS role or the maintenance login.';
@@ -133,7 +133,7 @@ BEGIN
     IF EXISTS (SELECT 1 FROM public.security_events e
                 WHERE e.event_type IN ('workflow.shared_with_team',
                                        'workflow.returned_from_team')) THEN
-        RAISE EXCEPTION '510: security_events already holds workflow share rows, which no '
+        RAISE EXCEPTION '524: security_events already holds workflow share rows, which no '
                         'definer wrote; account for them first. Nothing was changed'
             USING ERRCODE = '55000';
     END IF;
@@ -165,7 +165,7 @@ SET search_path = pg_catalog, pg_temp AS $$
 $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_workflow_plan_claims(uuid[]) FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_workflow_plan_claims(uuid[]) IS
-    'Migration 510: the claims that make up the plans of these workflows rows (executed over an '
+    'Migration 524: the claims that make up the plans of these workflows rows (executed over an '
     'edge in force, and the other versions of their steps), with level-3 operation atoms marked. '
     'Reads as its caller.';
 
@@ -377,7 +377,7 @@ BEGIN
                                    'run_record_ids', to_jsonb(v_runs),
                                    'outcome_report_ids', to_jsonb(v_reports),
                                    'link_ids', to_jsonb(v_links),
-                                   'migration', 510, 'session_user', session_user::text));
+                                   'migration', 524, 'session_user', session_user::text));
         PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     END IF;
 
@@ -408,7 +408,7 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_share_workflow_rows(uuid[], uuid, text) FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_share_workflow_rows(uuid[], uuid, text) IS
-    'Migration 510: moves the rows of whole workflow lineages from the caller''s home group into '
+    'Migration 524: moves the rows of whole workflow lineages from the caller''s home group into '
     'a team, once the team can read every plan claim. Same gate as epigraph_share_claims_with_team; '
     'one workflow.shared_with_team audit row. A lineage that may not move is answered with the '
     'reason and left as it was.';
@@ -663,7 +663,7 @@ BEGIN
         INSERT INTO public.security_events (event_type, agent_id, success, details)
         VALUES ('workflow.returned_from_team', v_principal, true,
                 jsonb_build_object('workflow_ids', to_jsonb(v_go), 'to_group_id', v_home,
-                                   'reason', p_reason, 'migration', 510,
+                                   'reason', p_reason, 'migration', 524,
                                    'session_user', session_user::text));
         PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     END IF;
@@ -699,7 +699,7 @@ BEGIN
 END $$;
 REVOKE EXECUTE ON FUNCTION public.epigraph_return_workflow_rows(uuid[], text) FROM PUBLIC;
 COMMENT ON FUNCTION public.epigraph_return_workflow_rows(uuid[], text) IS
-    'Migration 510: takes back the caller''s own epigraph_share_workflow_rows, whole lineages, '
+    'Migration 524: takes back the caller''s own epigraph_share_workflow_rows, whole lineages, '
     'inside share_settings.undo_window (or when no reader loses them), while no generation, step '
     'or link was added that the home group did not itself sign, and it has no run record or '
     'outcome report the share did not list; one workflow.returned_from_team audit row.';
@@ -729,7 +729,7 @@ DO $$ BEGIN
         EXECUTE 'ALTER FUNCTION public.epigraph_return_workflow_rows(uuid[], text) '
                 'OWNER TO epigraph_maintenance';
     ELSE
-        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 510 bodies stay '
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the 524 bodies stay '
                      'owned by the migrating role. Run `epigraph-tenancy-backfill verify` '
                      'before deploying.';
     END IF;

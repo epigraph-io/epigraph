@@ -763,7 +763,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["ClaimRepository::claims_not_writable_on_session"],
     ),
     // write, after the lock of the caller's own home group (it reads no claim);
-    // then the rows' definer (510), which decides on the session's principal.
+    // then the rows' definer (524), which decides on the session's principal.
     // The claims whose scoped keys are read through the viewer before it runs
     // are named by `claims_taken`, and the workflows are locked by `lock_plans`,
     // whose lock definer (237) answers nothing to the caller.

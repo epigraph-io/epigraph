@@ -2818,7 +2818,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "workflow_visibility.rs",
         "share_rows_conn",
-        "WRITE through 510's definer `epigraph_share_workflow_rows` on a STAMPED transaction: \
+        "WRITE through 524's definer `epigraph_share_workflow_rows` on a STAMPED transaction: \
          the definer finds the lineages among the rows the session reads (an unreadable id is \
          `not_found`), decides on the principal's own memberships as the claim share does, \
          moves a lineage whole or not at all, and audits. The viewer is spent on the stamp.",
@@ -2826,7 +2826,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "workflow_visibility.rs",
         "return_rows_conn",
-        "WRITE through 510's definer `epigraph_return_workflow_rows` on a STAMPED transaction: \
+        "WRITE through 524's definer `epigraph_return_workflow_rows` on a STAMPED transaction: \
          as `share_rows_conn`, and only for the principal's own audited share. The viewer is \
          spent on the stamp.",
     ),

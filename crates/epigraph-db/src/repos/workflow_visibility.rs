@@ -1,4 +1,4 @@
-//! A hierarchical workflow's rows, moved with its plan claims (migration 510;
+//! A hierarchical workflow's rows, moved with its plan claims (migration 524;
 //! backlogs 159c1462, b40a1dfc; `docs/tenancy/share-with-team.md` section 3.2).
 //!
 //! A plan is a `workflows` row, its `executes` edges and the claims they name.

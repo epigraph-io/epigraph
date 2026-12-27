@@ -9,7 +9,7 @@
 //!   `{claim_ids | selection | workflow_id, dry_run?, hull?, group_id, reason}`:
 //!   private → a team the caller writes by its own membership, never by an
 //!   operated agent (migration 242); a workflow's row moves with its plan
-//!   (migration 510);
+//!   (migration 524);
 //! * `POST /api/v1/claims/narrow`
 //!   `{claim_ids, workflow_ids?, to: group | private, reason}`:
 //!   a person takes claims back from public to their group, or from a team
@@ -91,7 +91,7 @@ pub struct ShareClaimsWithTeamRequest {
     pub selection: Option<SelectionRequest>,
     /// Instead of both: a hierarchical workflow (any generation), shared whole
     /// or not at all: every generation's row, its edges and every plan claim
-    /// (migration 510). So do the operation atoms only it uses;
+    /// (migration 524). So do the operation atoms only it uses;
     /// the others are listed in `plan.workflow.operation_atoms_left`.
     #[serde(default)]
     pub workflow_id: Option<Uuid>,

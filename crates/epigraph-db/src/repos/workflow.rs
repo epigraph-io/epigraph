@@ -4101,7 +4101,7 @@ impl WorkflowRepository {
     /// lock only their own row, and the write skew above would be back.
     ///
     /// A share of a plan, and its undo, take the same locks first
-    /// (`epigraph_engine::visibility_act`, migration 510), and so does an
+    /// (`epigraph_engine::visibility_act`, migration 524), and so does an
     /// ingest that extends a lineage (`epigraph_ingest_executor`, before it
     /// reads the group the new generation takes), so no step or generation
     /// joins the lineage while its claims and rows move.
