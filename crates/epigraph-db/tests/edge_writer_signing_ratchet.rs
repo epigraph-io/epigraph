@@ -413,6 +413,13 @@ const REGISTER: &[Site] = &[
     ),
     // 2 -> 1 (backlog 97ae5b9c): one signed call in the loop over the structural
     // edges, whatever the claim's visibility.
+    // A run's `tests_hypothesis` edge (backlog 4e639884).
+    site(
+        "crates/epigraph-api/src/routes/runs.rs",
+        "create_run",
+        1,
+        Signed,
+    ),
     site(
         "crates/epigraph-api/src/routes/claims.rs",
         "create_claim_core",
@@ -529,6 +536,14 @@ const REGISTER: &[Site] = &[
         "crates/epigraph-db/src/repos/evidence.rs",
         "link_to_claims_signed_conn",
         1,
+        Signed,
+    ),
+    // An external import's edge, symmetric or directed (backlog 16f30831),
+    // signed with the key its caller passes.
+    site(
+        "crates/epigraph-db/src/repos/external_identity.rs",
+        "import_edge_conn",
+        2,
         Signed,
     ),
     site(

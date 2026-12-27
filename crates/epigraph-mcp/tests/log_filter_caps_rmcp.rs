@@ -190,3 +190,20 @@ fn default_filter_keeps_the_service_crates_warnings() {
     assert!(out.contains("KEEP-SERVICE-INFO"), "{out}");
     assert!(!out.contains("HIDDEN-SERVICE-DEBUG"), "{out}");
 }
+
+/// The default filter keeps the cause of a redacted fault, through the call
+/// every tool makes, and leaves out that target's WARN lines: they carry the
+/// database's DETAIL, which can quote a row.
+#[test]
+fn default_filter_keeps_the_cause_of_a_redacted_error() {
+    let mut reply = String::new();
+    let out = captured(None, false, || {
+        reply = epigraph_mcp::errors::internal_error("KEEP-CAUSE")
+            .message
+            .to_string();
+        tracing::warn!(target: "mcp.internal_error", db_detail = "HIDDEN-ROW", "refused");
+    });
+    assert!(!reply.contains("KEEP-CAUSE"), "{reply}");
+    assert!(out.contains("KEEP-CAUSE"), "{out}");
+    assert!(!out.contains("HIDDEN-ROW"), "{out}");
+}

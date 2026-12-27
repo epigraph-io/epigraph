@@ -249,11 +249,11 @@ fn a_secret_is_given_exactly_once_and_a_bad_file_is_named_without_its_content() 
 
     assert!(!epoch_key(&["--base-key", &key, "--base-key-file", file]).ok);
     // With neither, the error asks for the file option, not the deprecated one.
+    // A usage error names its flags and repeats nothing typed (`quiet_args`), so
+    // the file option is the one flag it names.
     let neither = epoch_key(&[]);
     assert!(
-        !neither.ok
-            && neither.stderr.contains("--base-key-file <BASE_KEY_FILE>")
-            && !neither.stderr.contains("--base-key <BASE_KEY>"),
+        !neither.ok && neither.stderr.contains("(--base-key-file)"),
         "{}",
         neither.stderr
     );

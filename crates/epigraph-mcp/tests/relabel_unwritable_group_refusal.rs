@@ -1,8 +1,7 @@
 //! A label write onto a claim whose owning group the caller's stamp cannot
 //! write is a clean, NAMED refusal (backlog 3e7bfee3), not an internal error.
 //!
-//! `update_labels` (and `patch_claim`'s `add_labels`, and every
-//! `apply_label_dedup` write unit, which share `relabel_claim`) runs one
+//! `update_labels` (and `patch_claim`'s `add_labels`) runs one
 //! `UPDATE claims` on a transaction stamped from the write identity. Migration
 //! 077's `claims_tenancy` `WITH CHECK` refuses that UPDATE with `42501` when the
 //! claim's `owner_group_id` is not in the stamp's writable set, and the tool

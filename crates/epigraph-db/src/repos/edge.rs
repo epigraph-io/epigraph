@@ -479,7 +479,27 @@ fn symmetric_edge_row(r: SymmetricRow) -> EdgeRow {
 /// Repository for Edge operations
 pub struct EdgeRepository;
 
-/// One claim-to-claim link of [`EdgeRepository::links_among_claims`].
+/// One page of a `(created_at, id)` walk over a set of claims, for
+/// [`EdgeRepository::links_onto_page`].
+#[derive(Debug, Clone, Copy)]
+pub struct PageLinkScope<'a> {
+    /// The page's claims.
+    pub page: &'a [Uuid],
+    /// Every claim the walk is over; a claim outside it is never an end.
+    pub among: &'a [Uuid],
+    /// The page's last row.
+    pub last: crate::repos::claim::LabelCursor,
+    /// The walk's direction.
+    pub order: crate::ClaimSortOrder,
+    /// Where the walk began, when it began at an instant: the lower bound of
+    /// an ascending walk, the upper bound of a descending one.
+    pub start: Option<chrono::DateTime<chrono::Utc>>,
+    /// The walk's current / superseded filter.
+    pub is_current: Option<bool>,
+}
+
+/// One claim-to-claim link of [`EdgeRepository::links_among_claims`] or
+/// [`EdgeRepository::links_onto_page`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimLinkRow {
     /// The edge's id.
@@ -670,6 +690,7 @@ impl EdgeRepository {
         valid_from: Option<chrono::DateTime<chrono::Utc>>,
         valid_to: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Uuid, DbError> {
+        crate::relation_types::check(relationship, source_type, target_type)?;
         let properties = properties.unwrap_or(serde_json::json!({}));
         let relationship = canonical_relationship(relationship);
 
@@ -1650,6 +1671,7 @@ impl EdgeRepository {
             tx.commit().await?;
             return Ok((row, true));
         }
+        crate::relation_types::check(relationship, source_type, target_type)?;
         let row = sqlx::query!(
             r#"
             INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties, valid_from, valid_to)
@@ -1914,6 +1936,7 @@ impl EdgeRepository {
                     .is_some(),
             );
         }
+        crate::relation_types::check(relationship, "claim", "claim")?;
         let result = sqlx::query(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties)
@@ -2056,6 +2079,7 @@ impl EdgeRepository {
             }
             return Self::symmetric_in_force_id(conn, a, b, relationship).await;
         }
+        crate::relation_types::check(relationship, endpoint_type, endpoint_type)?;
         // In force only (migration 120): a retracted link asserted again is a
         // new edge, never a silent `false` onto the retracted row. 091's
         // `edges_alternative_of_symmetric_uniq` covers `valid_to IS NULL` rows
@@ -2212,6 +2236,7 @@ impl EdgeRepository {
             }
             return Self::symmetric_in_force_oriented(conn, a, b, relationship).await;
         }
+        crate::relation_types::check(relationship, "claim", "claim")?;
         // In force only (migration 120), as `create_symmetric_if_absent_returning_conn`:
         // a retracted link asserted again is a new edge (and the belief wiring
         // keyed on it attaches to a row in force), never a silent
@@ -2378,6 +2403,7 @@ impl EdgeRepository {
             }
             return Self::symmetric_in_force_row(conn, a, b, relationship).await;
         }
+        crate::relation_types::check(relationship, "claim", "claim")?;
 
         // In force only (migration 120), as the other link-tool forms: a
         // retracted edge asserted again is a new edge.
@@ -3093,6 +3119,53 @@ impl EdgeRepository {
         Ok(q.fetch_one(executor).await?)
     }
 
+    /// The edge `id` as `viewer` reads it, retired or in force; `None` when no
+    /// edge has this id and when the viewer cannot read the one that does. The
+    /// predicate is [`Self::visible_to`]'s.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn get_visible<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        id: Uuid,
+    ) -> Result<Option<EdgeRow>, DbError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: Uuid,
+            source_id: Uuid,
+            source_type: String,
+            target_id: Uuid,
+            target_type: String,
+            relationship: String,
+            properties: serde_json::Value,
+            valid_from: Option<chrono::DateTime<chrono::Utc>>,
+            valid_to: Option<chrono::DateTime<chrono::Utc>>,
+        }
+        let sql = viewer.splice(
+            "SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
+                    e.relationship, e.properties, e.valid_from, e.valid_to \
+             FROM edges e WHERE e.id = $1 /* {EDGE_VISIBILITY:e} */",
+            2,
+        );
+        let mut q = sqlx::query_as::<_, Row>(&sql).bind(id);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?.map(|row| EdgeRow {
+            id: row.id,
+            source_id: row.source_id,
+            source_type: row.source_type,
+            target_id: row.target_id,
+            target_type: row.target_type,
+            relationship: row.relationship,
+            properties: row.properties,
+            valid_from: row.valid_from,
+            valid_to: row.valid_to,
+        }))
+    }
+
     /// The claim-to-claim edges `viewer` can read, as
     /// `(source_id, target_id, relationship, properties)`: the edge set
     /// `POST /api/v1/reasoning/analyze` reasons over when its caller supplies
@@ -3738,6 +3811,92 @@ impl EdgeRepository {
                 properties: row.properties,
                 valid_from: row.valid_from,
                 valid_to: row.valid_to,
+            })
+            .collect())
+    }
+
+    /// The in-force epistemic edges between a claim of one page of a walk and
+    /// a claim of that page or of an EARLIER one, as `viewer` may read them:
+    /// [`Self::links_among_claims`] with the links that cross a page boundary.
+    /// Each link is found once in a whole walk, on the page that holds its
+    /// later end, so a view that keeps the pages it has loaded can draw it as
+    /// soon as both ends are there.
+    ///
+    /// Earlier is read from the walk itself ([`PageLinkScope`]): the scope's
+    /// claims the viewer may read, on the page's side of the walk's start and
+    /// at or before the page's last row. Relationships, retraction and the
+    /// edge predicate are those of [`Self::links_among_claims`]. Links with
+    /// both ends on the page come first, then the crossing ones, each oldest
+    /// first, so a cap cuts crossing links before it cuts the page's own.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer, scope), fields(page = scope.page.len()))]
+    pub async fn links_onto_page<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        scope: &PageLinkScope<'_>,
+        limit: i64,
+    ) -> Result<Vec<ClaimLinkRow>, DbError> {
+        if scope.page.is_empty() {
+            return Ok(Vec::new());
+        }
+        let relationships: Vec<String> = crate::CONTEXT_EPISTEMIC_RELATIONSHIPS
+            .iter()
+            .map(|r| (*r).to_string())
+            .collect();
+        let (served, start) = match scope.order {
+            crate::ClaimSortOrder::Asc => ("<=", ">="),
+            crate::ClaimSortOrder::Desc => (">=", "<="),
+        };
+        let sql = viewer.splice(
+            &format!(
+                r#"
+            WITH walked AS (
+                SELECT c.id
+                FROM claims c
+                WHERE c.id = ANY($2)
+                  AND (c.created_at, c.id) {served} ($3::timestamptz, $4::uuid)
+                  AND ($5::timestamptz IS NULL OR c.created_at {start} $5)
+                  AND ($6::bool IS NULL OR COALESCE(c.is_current, true) = $6)
+                  /* {{VISIBILITY:c}} */
+            )
+            SELECT e.id, e.source_id, e.target_id, lower(e.relationship) AS relationship
+            FROM edges e
+            WHERE e.source_type = 'claim' AND e.target_type = 'claim'
+              AND (   (e.source_id = ANY($1)
+                       AND (e.target_id = ANY($1) OR e.target_id IN (SELECT id FROM walked)))
+                   OR (e.target_id = ANY($1) AND e.source_id IN (SELECT id FROM walked)))
+              AND lower(e.relationship) = ANY($7)
+              AND (e.valid_to IS NULL OR e.valid_to > now())
+              /* {{EDGE_VISIBILITY:e}} */
+            ORDER BY (e.source_id = ANY($1) AND e.target_id = ANY($1)) DESC,
+                     e.created_at, e.id
+            LIMIT $8
+            "#
+            ),
+            9,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, Uuid, String)>(&sql)
+            .bind(scope.page)
+            .bind(scope.among)
+            .bind(scope.last.created_at)
+            .bind(scope.last.id)
+            .bind(scope.start)
+            .bind(scope.is_current)
+            .bind(&relationships)
+            .bind(limit);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let rows = q.fetch_all(executor).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, source_id, target_id, relationship)| ClaimLinkRow {
+                id,
+                source_id,
+                target_id,
+                relationship,
             })
             .collect())
     }

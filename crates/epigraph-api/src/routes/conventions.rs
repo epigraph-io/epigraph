@@ -229,7 +229,7 @@ pub async fn learn_convention(
     // request's evidence and trace to it, would write onto a claim this
     // request did not create. Refused, with nothing written.
     let (_, inserted) = epigraph_db::ClaimRepository::create_signed_reporting_conn(
-        &mut tx, &claim, decl, signer_id,
+        &mut tx, &claim, decl, signer_id, None,
     )
     .await?;
     if !inserted {
@@ -703,11 +703,12 @@ pub async fn share_skill(
         .public_key;
 
     // Lock, then find, then insert. The team's pair serializes two shares into
-    // it; the sharer's is the lock an ordinary create by the same author takes.
+    // it; the sharer's and the text's are the locks an ordinary public create by
+    // the same author takes.
     let content_hash = epigraph_crypto::ContentHasher::hash(original.content.as_bytes());
     epigraph_db::ClaimRepository::lock_content_hash_agents(
         &mut tx,
-        &[team, sharer].map(|id| (content_hash.to_vec(), id)),
+        &[team, sharer, epigraph_db::TEXT_LOCK_HOLDER].map(|id| (content_hash.to_vec(), id)),
     )
     .await?;
     if let Some(existing) = epigraph_db::ClaimRepository::find_current_by_content_hash_and_owner(

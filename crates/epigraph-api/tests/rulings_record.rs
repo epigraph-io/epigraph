@@ -155,12 +155,19 @@ async fn send_with(
     )
 }
 
+/// `agent`'s ruling on their OWN sign-in (a person's token), which the route
+/// requires; [`rule_with`] sends any other token.
 async fn rule(addr: SocketAddr, agent: Uuid, item: Uuid, body: Value) -> (u16, Value) {
-    send(
+    let token = common::mint_person_token(&["claims:read", "claims:write"], agent);
+    rule_with(addr, &token, item, body).await
+}
+
+async fn rule_with(addr: SocketAddr, token: &str, item: Uuid, body: Value) -> (u16, Value) {
+    send_with(
         addr,
         reqwest::Method::POST,
         &format!("/api/v1/rulings/docket/{item}/ruling"),
-        agent,
+        token,
         body,
     )
     .await
@@ -255,7 +262,9 @@ fn id_of(v: &Value) -> Uuid {
 }
 
 /// The world: a TEAM `t` that `alice` writes and `bob` only reads, `carol`
-/// (a foreign author, also a writer of `t`), and `dave` in no team.
+/// (a foreign author, also a writer of `t`), and `dave` in no team. `alice`,
+/// `bob` and `dave` are registered human operators, so a refusal of theirs is
+/// the check under test and not the person check; `carol` is an agent.
 struct World {
     t: Uuid,
     alice: Uuid,
@@ -267,10 +276,10 @@ struct World {
 
 async fn world(pool: &PgPool) -> World {
     let t = team(pool, "rul-team").await;
-    let (alice, alice_home) = fixture::seed_agent_with_group(pool, "rul-alice").await;
-    let (bob, _) = fixture::seed_agent_with_group(pool, "rul-bob").await;
+    let (alice, alice_home) = fixture::seed_human_operator(pool, "rul-alice").await;
+    let (bob, _) = fixture::seed_human_operator(pool, "rul-bob").await;
     let (carol, _) = fixture::seed_agent_with_group(pool, "rul-carol").await;
-    let (dave, _) = fixture::seed_agent_with_group(pool, "rul-dave").await;
+    let (dave, _) = fixture::seed_human_operator(pool, "rul-dave").await;
     add_member(pool, t, alice, "writer").await;
     add_member(pool, t, bob, "reader").await;
     add_member(pool, t, carol, "writer").await;
@@ -406,6 +415,10 @@ async fn personal_group_is_400_and_a_non_writer_is_403_with_nothing_written(pool
     for (who, name) in [(w.bob, "reader"), (w.dave, "outsider")] {
         let (status, body) = rule(addr, who, item, ruling(w.t)).await;
         assert_eq!(status, 403, "{name}: {body}");
+        assert!(
+            body.to_string().contains("not a writer of team group"),
+            "{name} is refused by the team check: {body}"
+        );
         let (status, body) = put_dossier(addr, who, item, dossier(w.t)).await;
         assert_eq!(status, 403, "{name} (dossier): {body}");
     }
@@ -417,6 +430,123 @@ async fn personal_group_is_400_and_a_non_writer_is_403_with_nothing_written(pool
         .await
         .unwrap();
     assert_eq!(n, 0, "nothing written");
+}
+
+/// Only a registered human operator's own token records a ruling. Refused 403
+/// with nothing written: an agent that writes the team, an agent client's
+/// token naming the operator, a writer of the team whose human client nobody
+/// registered, a delegated run token naming the operator, and the operator
+/// once their client is suspended or their registration is revoked. The token
+/// is judged before the body, and the person before the item, so a refused
+/// caller learns nothing about either. The agent still files the dossier, and
+/// the operator's own token then rules.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_a_registered_persons_own_token_records_a_ruling(pool: PgPool) {
+    const PERSON: &str = "only a registered human operator signed in as themselves";
+    let (addr, _stop, _) = spawn(&pool).await;
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic person item").await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
+    let scopes = ["claims:read", "claims:write"];
+    let good = json!({"group_id": w.t, "choice": "a", "note": "n"});
+    let bad = json!({"group_id": w.t, "choice": "x".repeat(201), "note": ""});
+    let own = common::mint_person_token(&scopes, w.alice);
+    let agent = common::mint_token_with_agent(&scopes, w.carol);
+    let naming = common::mint_token_with_agent(&scopes, w.alice);
+    let unregistered = common::mint_person_token(&scopes, w.carol);
+    let delegated = common::mint_delegated_token(&scopes, w.alice, w.bob);
+
+    for (who, token, says) in [
+        ("an agent that writes the team", &agent, PERSON),
+        (
+            "an agent client's token naming the operator",
+            &naming,
+            PERSON,
+        ),
+        ("an unregistered human client", &unregistered, PERSON),
+        ("a delegated run token", &delegated, "delegation"),
+    ] {
+        let (status, b) = rule_with(addr, token, item, good.clone()).await;
+        assert_eq!(status, 403, "{who}: {b}");
+        assert!(b.to_string().contains(says), "{who}: {b}");
+        let (status, b) = rule_with(addr, token, Uuid::new_v4(), good.clone()).await;
+        assert_eq!(status, 403, "{who}, on an item that does not exist: {b}");
+    }
+    for token in [&agent, &naming] {
+        let (status, b) = rule_with(addr, token, item, bad.clone()).await;
+        assert_eq!(status, 403, "the token is judged before the body: {b}");
+    }
+
+    // `dave` writes the team, and that registration is revoked (which is final);
+    // `alice`'s client is suspended and then active again.
+    add_member(&pool, w.t, w.dave, "writer").await;
+    fixture::revoke_human_operator(&pool, w.dave).await;
+    let revoked = common::mint_person_token(&scopes, w.dave);
+    let set_client = |status: &'static str| {
+        sqlx::query("UPDATE oauth_clients SET status = $1 WHERE agent_id = $2")
+            .bind(status)
+            .bind(w.alice)
+            .execute(&pool)
+    };
+    set_client("suspended").await.expect("suspend");
+    for (who, token) in [
+        ("a revoked registration", &revoked),
+        ("a suspended client", &own),
+    ] {
+        let (status, b) = rule_with(addr, token, item, good.clone()).await;
+        assert_eq!(status, 403, "{who}: {b}");
+        assert!(b.to_string().contains(PERSON), "{who}: {b}");
+    }
+    set_client("active").await.expect("reactivate");
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
+    assert_eq!(count_edges(&pool, item, "RESOLVED_BY").await, 0);
+
+    let dossier = json!({"group_id": w.t, "dossier": synthetic_dossier("person")});
+    let (status, b) = put_dossier(addr, w.carol, item, dossier).await;
+    assert_eq!(status, 201, "an agent still files the dossier: {b}");
+    let (status, b) = rule_with(addr, &own, item, good).await;
+    assert_eq!(status, 201, "the operator's own token rules: {b}");
+    assert_eq!(id_of(&b["ruling"]["author_agent_id"]), w.alice);
+}
+
+/// The shared core refuses an agent by itself, whatever its front end checked:
+/// in the read-only gate, and again on the write transaction (a registration
+/// revoked in between). An agent that writes the team still passes the gate
+/// for a dossier.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_core_asks_for_a_registered_person_in_its_gate_and_on_its_write(pool: PgPool) {
+    use epigraph_service::rulings_docket::{record, DocketError};
+    let w = world(&pool).await;
+    let item = fixture::seed_public_claim(&pool, w.carol, "rul synthetic core item").await;
+    label_item(&pool, item, &["decision", "backlog"]).await;
+    let viewer = epigraph_db::Viewer::resolve(&pool, w.carol)
+        .await
+        .expect("the agent's viewer");
+    let mut tx = pool.begin().await.expect("begin");
+    for (write, refused) in [
+        (record::DocketWrite::Ruling, true),
+        (record::DocketWrite::Dossier, false),
+    ] {
+        let gate = record::gate(&mut tx, &viewer, w.carol, item, w.t, write).await;
+        assert_eq!(
+            matches!(gate, Err(DocketError::Forbidden(_))),
+            refused,
+            "{gate:?}"
+        );
+    }
+    let request = record::RecordRulingRequest {
+        group_id: w.t,
+        choice: "a".into(),
+        note: String::new(),
+        ruled_at: None,
+        option_label: None,
+        legacy_claim_ids: vec![],
+    };
+    let at = "2026-01-01T00:00:00Z";
+    let wrote = record::record_ruling_on(&mut tx, None, &viewer, w.carol, item, &request, at).await;
+    assert!(matches!(wrote, Err(DocketError::Forbidden(_))), "{wrote:?}");
+    drop(tx);
+    assert_eq!(count_labelled(&pool, "operator-ruling").await, 0);
 }
 
 /// An unreadable item is a 404; a readable claim that is not a docket item
@@ -466,16 +596,10 @@ async fn unreadable_is_404_non_docket_is_400_and_the_scope_is_required(pool: PgP
 
     let docket = fixture::seed_public_claim(&pool, w.carol, "rul synthetic scoped").await;
     label_item(&pool, docket, &["decision", "backlog"]).await;
-    let read_only = common::mint_token_with_agent(&["claims:read"], w.alice);
-    let (status, b) = send_with(
-        addr,
-        reqwest::Method::POST,
-        &format!("/api/v1/rulings/docket/{docket}/ruling"),
-        &read_only,
-        body.clone(),
-    )
-    .await;
+    let read_only = common::mint_person_token(&["claims:read"], w.alice);
+    let (status, b) = rule_with(addr, &read_only, docket, body.clone()).await;
     assert_eq!(status, 403, "claims:write is required: {b}");
+    assert!(b.to_string().contains("claims:write"), "{b}");
 
     let (status, b) = rule(
         addr,

@@ -62,10 +62,10 @@ const settle = async () => {
 async function open(hash, opts) {
   const { count = 100, answer = () => undefined, maps = null } = opts || {};
   const root = new El('div');
-  for (const role of ['stage', 'canvas', 'notice', 'caption', 'crumbs', 'panel-title', 'panel-status', 'panel-body']) {
+  for (const role of ['stage', 'canvas', 'notice', 'caption', 'crumbs', 'panel-title', 'panel-status', 'panel-body', 'map', 'map-picker']) {
     root.appendChild(new El('div')).setAttribute('data-role', role);
   }
-  const attrs = { 'atlas-mode': 'signed-in', 'layout-url': '/b/layout', 'theme-claims-prefix': '/b/theme/', 'claim-prefix': '/b/claim/', 'links-url': '/b/links', 'search-url': '/b/search', 'resolve-prefix': '/b/resolve/', 'themes-url': '/b/themes', 'login-url': '/login', 'sources-url': '/b/sources', 'timeline-url': '/b/timeline', 'timeline-sources-url': '/b/lanes' };
+  const attrs = { 'atlas-mode': 'signed-in', 'layout-url': '/b/layout', 'theme-claims-prefix': '/b/theme/', 'claim-prefix': '/b/claim/', 'links-url': '/b/links', 'search-url': '/b/search', 'resolve-prefix': '/b/resolve/', 'themes-url': '/b/themes', 'login-url': '/login', 'sources-url': '/b/sources', 'timeline-url': '/b/timeline', 'timeline-sources-url': '/b/lanes', 'atlas-claim-leaf-url': '/b/leaf/' };
   if (maps) attrs['atlas-maps'] = JSON.stringify(maps);
   for (const [k, v] of Object.entries(attrs)) root.setAttribute('data-' + k, v);
 
@@ -148,6 +148,14 @@ async function open(hash, opts) {
     notice: () => role('notice').textContent,
     text: () => role('panel-body').textContent,
     dots: () => role('panel-body').all().filter((e) => e.attrs.class === 'atlas__timeline-dot'),
+    arcs: () => role('panel-body').all().filter((e) => e.tagName === 'PATH'),
+    links: () => role('panel-body').all().filter((e) => e.tagName === 'A').map((e) => [e.textContent, e.attrs.href]),
+    pick: async (key) => {
+      const picker = role('map');
+      picker.value = key;
+      for (const fn of picker.listeners.change) fn();
+      await settle();
+    },
     asked: (p) => asked.filter((u) => u.startsWith(p)),
     has: (label) => role('panel-body').all().some((e) => e.tagName === 'BUTTON' && e.textContent === label),
     press: async (label) => {
@@ -493,11 +501,111 @@ test('Sources marks the followed claim’s source only while the claim is curren
   assert.match(retired.status(), /no longer current/);
 });
 
-test('with a map list a view link says the view is not offered and why the claim did not open', async () => {
-  const maps = { schema_version: 1, maps: [{ key: 'public', scope: 'public', group_id: null, label: 'Public', level_url: '/b/level/', themes: [{ theme_id: THEME, label: 'A theme', claim_count: 5, roots: { meaning: uid(1), links: uid(2) } }] }] };
-  for (const [key, view] of [['tc', 'Timeline'], ['xc', 'Sources']]) {
-    const page = await open('#' + key + '-' + simple(49), { maps });
-    assert.match(page.notice(), new RegExp('^The ' + view + ' view is not offered on this map.* That claim is in this theme'));
+const TEAM_KEY = 'team-' + simple(900020);
+const ROOT = uid(900010);
+/** Two maps, both drawing the theme; claims 1 to 5 sit in the root leaf of each. */
+const MAPS = {
+  schema_version: 1,
+  maps: [[TEAM_KEY, 'team', uid(900020)], ['public', 'public', null]].map(([key, scope, group]) => ({
+    key, scope, group_id: group, label: key, level_url: '/b/level/' + key + '/',
+    themes: [{ theme_id: THEME, label: 'On ' + scope, claim_count: 5, roots: { meaning: ROOT, links: uid(900011) } }],
+  })),
+};
+const placed = (u, extra) => {
+  const team = u.pathname.includes('/' + TEAM_KEY + '/');
+  return Object.assign({ schema_version: 1, map_scope: team ? 'team' : 'public', map_group_id: team ? uid(900020) : null, hierarchy: 'meaning', theme_id: THEME, level_id: ROOT }, extra);
+};
+/** The claim-to-leaf lookup and the leaf itself, as the picked map serves them. */
+const onMap = (u) => {
+  if (u.pathname.startsWith('/b/leaf/')) return placed(u, { claim_id: u.pathname.split('/').pop() });
+  if (u.pathname.startsWith('/b/level/')) return placed(u, { kind: 'leaf', breadcrumbs: [], edges: [], nodes: [1, 2, 3, 4, 5].map((n) => ({ id: uid(n), kind: 'claim', label: 'Claim ' + n, x: 0, y: 0 })) });
+  return undefined;
+};
+const mapsAsked = (page, p) => page.asked(p).map((u) => new URL(u, 'http://atlas.test').searchParams.get('map'));
+
+test('with a map list a view link opens the view, and every read of it names the picked map', async () => {
+  const time = await open('#tc-' + simple(3), { maps: MAPS, answer: onMap, count: 150 });
+  assert.match(time.title(), /^Timeline · On team/);
+  assert.deepEqual(selected(time), ['Claim 3']);
+  await time.press('Show later claims');
+  assert.deepEqual(mapsAsked(time, '/b/timeline'), [TEAM_KEY, TEAM_KEY], 'the later page stays on the map');
+  const src = await open('#xc-' + simple(3), { maps: MAPS, answer: onMap });
+  assert.match(src.title(), /^Sources · On team/);
+  assert.match(src.text(), /The claim you followed is counted here/);
+  assert.deepEqual(mapsAsked(src, '/b/sources'), [TEAM_KEY]);
+  assert.equal(time.asked('/b/theme/').length + src.asked('/b/theme/').length, 0, 'the viewer’s own claim list is not read');
+  const plain = await open('#tc-' + simple(3));
+  assert.deepEqual(mapsAsked(plain, '/b/timeline'), [null], 'no map list, no map');
+});
+
+test('a claim drawn on the map offers its Timeline and Sources on that map', async () => {
+  const page = await open('#c-' + simple(3), { maps: MAPS, answer: onMap });
+  assert.equal(page.title(), 'Claim');
+  await page.press('Show in Timeline');
+  assert.deepEqual(selected(page), ['Claim 3']);
+  assert.deepEqual(mapsAsked(page, '/b/timeline'), [TEAM_KEY]);
+  await page.press('← On team');
+  await page.press('Sources');
+  assert.deepEqual(mapsAsked(page, '/b/sources'), [TEAM_KEY]);
+});
+
+test('picking another map closes the view, and the next one reads the new map', async () => {
+  const held = hold('/b/timeline');
+  const page = await open('#tc-' + simple(3), { maps: MAPS, answer: (u) => onMap(u) || held.answer(u) });
+  await page.pick('public');
+  assert.equal(page.title(), 'All regions');
+  await held.release();
+  assert.equal(page.title(), 'All regions', 'the closed view does not draw');
+  assert.equal(page.dots().length, 0);
+  await page.press('Region');
+  await page.press('On public');
+  await page.press('Timeline');
+  assert.deepEqual(mapsAsked(page, '/b/timeline'), [TEAM_KEY, 'public']);
+});
+
+test('a view link that is looked up while the viewer picks another map opens nothing', async () => {
+  const held = hold('/b/leaf/');
+  const page = await open('#tc-' + simple(3), { maps: MAPS, answer: (u) => (held.answer(u) ? held.answer(u).then(() => onMap(u)) : onMap(u)) });
+  await page.pick('public');
+  await held.release();
+  assert.equal(page.asked('/b/timeline').length, 0);
+  assert.doesNotMatch(page.title(), /^Timeline/);
+});
+
+test('a view link to a claim the picked map does not draw says so and reads nothing', async () => {
+  for (const key of ['tc', 'xc']) {
+    const page = await open('#' + key + '-' + simple(49), { maps: MAPS });
+    assert.equal(page.notice(), 'That claim is not on the map you picked.');
     assert.equal(page.asked('/b/timeline').length + page.asked('/b/sources').length, 0);
   }
+});
+
+test('links between pages are drawn when the answer has them, else the list says they are not', async () => {
+  const later = { id: uid(800001), source_id: uid(120), target_id: uid(2), relationship: 'supports' };
+  const answer = (across) => (u) => {
+    if (u.pathname !== '/b/timeline') return undefined;
+    const second = u.searchParams.get('after') === '100';
+    const claims = Array.from({ length: second ? 50 : 100 }, (_, i) => i + (second ? 101 : 1));
+    const body = { claims: claims.map((n) => ({ id: uid(n), label: 'Claim ' + n, truth_value: 0.5, created_at: filed(n) })), links: second && across ? [later] : [], links_truncated: false, next: second ? null : '100' };
+    return across === undefined ? body : Object.assign(body, { links_across_pages: across });
+  };
+  const joined = await open('#tc-' + simple(2), { answer: answer(true) });
+  assert.doesNotMatch(joined.text(), /not between pages/);
+  await joined.press('Show later claims');
+  assert.equal(joined.arcs().length, 1);
+  assert.doesNotMatch(joined.text(), /not between pages/);
+  for (const across of [false, undefined]) {
+    const apart = await open('#tc-' + simple(2), { answer: answer(across) });
+    assert.match(apart.text(), /Links are drawn within each page of claims, not between pages/);
+  }
+});
+
+test('Sources names the people behind an agent’s claims', async () => {
+  const agent = (more) => ({ sources: [{ kind: 'agent', id: AGENT, name: 'An agent', claim_count: 2, people: [{ id: uid(7), name: 'Ada', href: '/agent/' + uid(7) }, { id: uid(8), name: null, href: '//evil.example' }], people_truncated: more }], next: null });
+  const page = await open('#xc-' + simple(1), { answer: (u) => (u.pathname === '/b/sources' ? agent(false) : undefined) });
+  assert.match(page.text(), /Filed for Ada, Unnamed person(?! and)/);
+  assert.deepEqual(page.links().filter((a) => a[0] === 'Ada' || a[0] === 'Unnamed person'), [['Ada', '/agent/' + uid(7)]]);
+  const more = await open('#xc-' + simple(1), { answer: (u) => (u.pathname === '/b/sources' ? agent(true) : undefined) });
+  assert.match(more.text(), /Unnamed person and perhaps others/);
+  assert.doesNotMatch((await open('#xc-' + simple(1))).text(), /Filed for/);
 });

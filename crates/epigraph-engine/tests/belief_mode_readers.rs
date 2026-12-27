@@ -182,7 +182,7 @@ const ACTED_ON_BY: &[(&str, &[&str])] = &[
     ),
     ("atom_cache_mode", &[]),
     ("inference", &[]),
-    ("bp_apply", &["crates/epigraph-api/src/bin/server.rs"]),
+    ("bp_apply", &["crates/epigraph-api/src/boot/start.rs"]),
 ];
 
 /// The names one file gives `BeliefModes` besides its own: `use …::BeliefModes
@@ -645,11 +645,11 @@ fn the_register_check_is_not_vacuous() {
     let f = acted_on_findings(&sources, &dropped, &table);
     assert!(
         f.iter()
-            .any(|l| l.contains("bin/server.rs calls its accessor but is not listed")),
+            .any(|l| l.contains("boot/start.rs calls its accessor but is not listed")),
         "{f:?}"
     );
     let extra_files: &[&str] = &[
-        "crates/epigraph-api/src/bin/server.rs",
+        "crates/epigraph-api/src/boot/start.rs",
         "crates/epigraph-api/src/routes/health.rs",
     ];
     let extra: Vec<(&str, &[&str])> = ACTED_ON_BY

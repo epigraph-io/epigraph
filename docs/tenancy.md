@@ -1034,6 +1034,12 @@ token, and name the team: `group_id = <team>`.
   never a team.
 * `GET /api/v1/claims/:id` shows the filer's agent as `authored_by.agent` and
   the operator as `authored_by.human`.
+* Report a workflow run with `POST /api/v1/workflows/hierarchical/:id/outcome`
+  (`claims:write`). For a workflow the team owns, the report is recorded with
+  the filer's agent as its reporter and counts toward promotion, as any writer
+  of the owning team's does. Send an `idempotency_key` so that a retried
+  report is recorded once. After the allowance is revoked the workflow reads
+  as missing (404) and nothing is recorded.
 
 **What the one membership does and does not confine.** The `OPL01` and
 `OPL02` refusals here hold only once the binding is ARMED ("Arming, and the
@@ -2449,10 +2455,24 @@ first; one that has failed `--max-failures` times (default 5; the timer passes
 `epigraph-cascade-replay.timer` as a non-superuser maintenance login, takes its
 own advisory lock (a concurrent run does nothing), and
 `--report-only` prints
-`{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s"}`
+`{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s","waiting","oldest_waiting_age_s"}`
 read-only for the staleness alert. `unwalked` counts the publicize and share
-acts the replay has not followed up yet (`share-with-team.md`, section 4.6);
-they are not among `pending`.
+acts the replay has not finished following up (`share-with-team.md`, section
+4.6); they are not among `pending`. The replay repairs up to 2,000 claims of an
+act per run. An act that reaches more goes on in the next run from where the
+last one stopped (a `cascade.widening_continued` row, `continued` in the run's
+report), which is no failure.
+
+A client transaction can hold a belief it derived from a value read before the
+act, and commit it after the replay. The replay therefore repairs what it sees
+at once, and answers the act only after a further walk that began once every
+such transaction had ended and changed nothing. Until then the act waits: it is
+counted in `waiting` (and still in `unwalked`), the run's report names the
+server processes it waits for, and it takes no slot of the run. Only
+transactions that can have written a belief count, and only those open when the
+value changed. A transaction that holds a claim, an edge or a BBA the replay has
+to lock is waited for in the same way. After an hour the CLI exits 2 with the act and the process ids,
+until that transaction ends; nothing has to be retired.
 
 **Maintenance work lives in timers and operator CLIs (D9).** Besides the
 replay: the job queue is drained by `drain_jobs` (`epigraph-jobs-drain.timer`);
@@ -2780,11 +2800,45 @@ any difference first.
 a job of the earlier dispatch is refused, or stops at its next batch, and the
 plan's state stays with the newer one.
 
+**A sealed claim that carries evidence which is not sealed is not moved.** The
+database refuses that move (migration 477), so the preview and the apply of a
+`reassign` plan that would make one answer `409`
+(`privatization_sealed_claim_with_plaintext_evidence`) with how many such claims
+there are and no ids. A revert, by route or by the operator verb, is refused the
+same way. Unseal each claim, move it, and seal it again. If the evidence arrives while
+the job runs, the batch that meets it rolls back, the job fails naming the rule
+(`EVS01` or `EVS02`), and the plan ends `failed`; what the earlier batches moved stays
+moved and can be reverted.
+
 After an apply, a rescan looks for claims that restate the applied rows and are
 not in the plan. If it finds some, the plan lands in `applied_with_drift` and a
 follow-up plan is previewed. If the rescan **cannot complete**, the plan is still
 `applied`, but `drift_unknown` is `true` on `GET /plans/:id` and a
 `plan.drift_unknown` audit row says so: run the selection again by hand.
+
+**The restatement log.** Since migration 486 a `decomposes_to` or `derived_from`
+link written between two claims of which exactly one is public also leaves a row
+in `public_restatement_log`: ids, owners, which end is the group's, and who wrote
+it. It refuses nothing, and no route or tool reads it. It exists to measure which
+writers make such links. Read it on the maintenance DSN:
+
+```sql
+SELECT l.relationship, l.private_end, l.operation, l.db_role, l.writer_agent,
+       count(*) AS links,
+       count(*) FILTER (WHERE s.visibility = 'public' AND t.visibility = 'group'
+                           OR s.visibility = 'group' AND t.visibility = 'public')
+           AS still_so
+  FROM public_restatement_log l
+  LEFT JOIN claims s ON s.id = l.source_claim
+  LEFT JOIN claims t ON t.id = l.target_claim
+ WHERE l.recorded_at > now() - interval '30 days'
+ GROUP BY 1, 2, 3, 4, 5
+ ORDER BY links DESC;
+```
+
+A `derived_from` whose `private_end` is `source` is a group's claim that cites a
+public one as its origin. Nothing prunes the table: a maintenance login may read
+and add rows, and only the table's owner may delete them.
 
 A `seal` plan that costs an author access to their own claims needs
 `acknowledge_author_loss: true` in the apply request. It is recorded on the plan
@@ -2816,7 +2870,9 @@ a future change to any of these tables can be checked against it.
 | `claims.properties` | → `'{}'::jsonb`; ciphertext to `claim_encryption.encrypted_properties` | yes |
 | `claim_versions.content` | → sentinel; ciphertext to `claim_version_encryption` | yes |
 | `evidence.raw_content` | → `'[sealed]'`; ciphertext to `evidence_encryption` | yes |
-| `evidence.embedding`, `evidence.embedding_3072` | → `NULL` | **not restored** — see the gap below |
+| `evidence.embedding` | → `NULL` | for a figure, via an enqueued `evidence_embedding_generation` job per row, under the same condition as `claims.embedding`; a submission embeds no other kind |
+| `evidence.embedding_3072` | → `NULL` | **not restored** — see the gap below |
+| `evidence_embeddings` (per-space vectors, migration 449) | rows **DELETED** | **no** |
 | `evidence.properties` | → `'{}'`; ciphertext to `evidence_encryption.encrypted_properties` | yes |
 | `triples`, `entity_mentions`, `experiment_entity_mentions`, `reasoning_traces`, `challenges`, `experiment_triples` | rows **DELETED** | **no** — re-extraction is a separate, explicit operation |
 | `harvester_fragments.content_text`, `.context_window` (before migration 354 only) | blanked, including a fragment cited by claims outside the plan | **no, and not recoverable** — the fragment text *is* the source. Since 354 the table is dropped and the seal has no such step. |
@@ -2845,6 +2901,13 @@ plaintext is one `pg_dump` away.
   plan cannot be reverted to `public` until every one of its items has been
   unsealed. A sealed claim can never be declassified: the database refuses it
   with `42501` and there is no override.
+- **A plaintext supersession is refused.** `supersede_claim` (HTTP and MCP), the
+  operator's `custodial-supersede`, `evolve_step` with `supersedes`, and
+  `consolidate_claims` with `mode=merge` refuse a sealed claim with `SEAL01`
+  (HTTP 409) and write nothing: a sealed claim is superseded only by an
+  encrypted successor, and those paths store plaintext. Unseal the claim first.
+  `evolve_step` with `revises` and `consolidate_claims` with `mode=abstract`
+  retire nothing and are admitted: the sealed claim stays current.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.
@@ -2855,18 +2918,131 @@ As the previous section says, rotating a group key does not re-encrypt anything.
 Every `claim_encryption` row stays bound to the epoch it was sealed under, and
 `groups.reseal_required_at` is set on member removal to say so. Clearing it
 requires a key holder to run `epigraph-privatize reseal`, which unseals under the
-retiring epoch's key and re-seals under the new one. The server marks and
+retired epochs' keys and re-seals under the active one. The server marks and
 measures; it cannot complete the ceremony, and a job that could only ever fail
 is deliberately not built.
 
-#### Three known gaps in what unseal restores, stated rather than left to be found
+The re-seal works through a plan a page of 50 claims at a time. Between a page's
+unseal and its seal those claims are in plaintext on the server, readable by the
+group; no more than one page is ever in that state.
 
-Unseal enqueues one `embedding_generation` job per restored **claim**. Three
-things that does not amount to:
+- **Nothing is opened that could not be sealed again.** Every unseal-manifest
+  page carries `active_epoch` and `seal_refusal`, and the client stops on a
+  refusal before it opens the page. It also decrypts the whole page before it
+  posts anything, so a wrong or missing old key opens nothing.
+- **A ciphertext is labelled with the epoch of the key that made it.** Every key is
+  given with its epoch, and the client stops when the group's active epoch is another
+  one: a rotation in the middle of a run ends it. The server refuses a seal-commit
+  that states any epoch but the active one (`409`). Run the re-seal again with the
+  newest key as the new one and the others as old ones.
+- **A mistyped new key seals nothing.** The unseal manifest carries `key_check`, one
+  ciphertext the group holds at the active epoch, and `seal` and `reseal` decrypt it
+  before they seal. At the first seal of an epoch there is none, and the client
+  wants `--first-use` with the key's fingerprint, which `epigraph-group` prints when
+  it makes or unwraps a key. The client does not print the fingerprint of the key it
+  was given, so the two are compared and not copied from one to the other.
+- **An unseal restores only over the ciphertext it was made from.** Each manifest item
+  has a `ciphertext_digest`; the commit echoes it with the item's epoch, and the
+  server compares both, and that every version and evidence row is covered, under the
+  claim's lock. A claim sealed again since is a `409` and keeps its newer text. This
+  holds for a plain `unseal` too.
+- **An opened page is not embedded.** The unseal half of a re-seal queues no
+  embedding job, for a claim or its evidence, and a job an earlier unseal queued skips
+  a claim that a re-seal has open. The drain's jobs check that after they read a text
+  and before they send it (`PrivatizationRepository::seal_holds_text_conn`), and skip a
+  claim that an applied seal plan may still seal for the first time as well. A claim
+  left open that way has no vector until it is sealed and then unsealed for good, or a
+  backfill reaches it. `embed_backfill` and `epigraph-cli reembed` are operator runs
+  over every open claim: run them before or after a re-seal, not during one.
+- **A claim that changed hands is not opened.** The refusal covers a page with a
+  claim the plan's target group no longer owns, or whose ciphertext is under
+  another group's key, and names those claims. The unseal-commit says whether it is
+  half of a re-seal (`reseal`, required); if it is, the server checks the same
+  things again under the claim locks and refuses the whole request (`409`). A plain
+  `unseal` sends `reseal: false` and may open a claim that changed owner: it is the
+  way back.
+- **A claim under another group's key refuses the request.** A seal-commit and an
+  unseal-commit that name one are a `409` that lists such claims and writes nothing.
+  `already_done` therefore counts, for an unseal, only claims with no ciphertext, and
+  for a seal, only claims the target group had sealed, at any epoch. The plan's
+  manifests keep serving such a claim and the client commits whole pages, so the plan
+  cannot be finished while it is there. Preview and apply a new seal plan for the same
+  group whose selection leaves the claim out, and run `seal` or `unseal` with that
+  plan: it takes over the claims of the old one. If the preview still lists the claim,
+  it was reached from another seed: a lower `closure.max_depth` drops one reached over
+  an edge, but a claim of the same revision lineage is always included. The other way out
+  is the group whose key holds the claim: a plain `unseal` with its own plan opens it, and
+  this plan can then seal it if its preview is less than four hours old. After that,
+  preview and apply a new seal plan with the claim in it.
+- **A claim left open is reported.** The client exits non-zero and lists the claims,
+  the unseal manifest names them in `left_open` until they are sealed, the plan is
+  reverted or the claim changes owner, and the re-seal check does not clear
+  `groups.reseal_required_at` meanwhile. Their audit action is `item.reseal_open`,
+  where a plain unseal writes `item.unseal`. To keep one open on purpose, seal it and
+  then unseal it.
+- **A claim left open that changes owner is its new group's.** It stops counting for
+  the old group, and the next unseal manifest that group reads (every `reseal` starts
+  with one) queues the check that clears the flag. The new group is not flagged: to it
+  the claim is an ordinary private one, which it seals with a plan of its own. If the
+  claim comes back unsealed it counts for the old group again.
+- **A run that stopped is finished by the next one.** It first seals what a re-seal
+  of this plan opened and nothing sealed since
+  (`seal-manifest?reseal_opened_only=true`), and passes over claims already bound to
+  the active epoch. A claim an admin unsealed for good is not among them and stays
+  open; `epigraph-privatize seal` is how to seal it again.
+- **The plan's age does not matter for claims it sealed before.** A preview
+  expires after four hours, and a rotation usually comes later than that. For a
+  claim with an `item.seal` audit row under a plan of the same target group, both
+  seal routes keep answering; an expired plan none of whose claims was sealed is
+  still a `410`.
+- **The keys** come from `--old-base-key-file`, once for each retired epoch the plan's
+  claims are sealed under, and `--new-base-key-file`, each `EPOCH=PATH`, with
+  `EPOCH=-` for one key from standard input, or from the variables of the `-hex`
+  flags. Those flags still work on the command line and print a deprecation warning.
+  A key file that its group or every local user may read is used, with a warning.
 
-- **The handler is registered CONDITIONALLY.**
+#### What a seal-commit is checked against
+
+The client states the epoch it encrypted under and echoes the manifest's digest.
+The server reads everything it compares inside the seal's own transaction, after
+locking the claims, the epoch row and the version and evidence rows:
+
+- the stated epoch must be the group's active one, and stays so until the
+  ciphertext is stored (`409` otherwise);
+- the digest covers every value the seal blanks (content, labels, properties,
+  version text, evidence body and properties), so a value edited since the
+  manifest was served is a `409` and is kept;
+- an evidence row another session is adding is waited for and then counted.
+
+The digest is returned to the caller and stored nowhere: a digest of plaintext
+lets its holder test a guess. The audit rows record a digest of the row ids.
+
+After the seal, migration 477 refuses (`EVS01`) a plaintext evidence row that a
+statement would leave in the claim's own group: one inserted, re-pointed or
+re-owned, un-hiding included. Unseal, add the evidence, and seal again. Evidence
+another group holds on the claim is not sealed, and is still admitted. A sealed
+claim still changes group, and its encrypted evidence with it, except to a group that
+holds a plaintext row on it: that move is refused (`EVS02`). Unseal the claim, move it,
+and seal it again.
+
+#### Known gaps in what unseal restores, stated rather than left to be found
+
+A plain unseal enqueues one `embedding_generation` job per restored claim and one
+`evidence_embedding_generation` job per restored figure. The evidence job embeds what a
+packet submission embeds, by the same rule (`epigraph_db::evidence_embedding_text`): a
+figure's caption, or a constant for a figure without one, and no other kind of evidence.
+The claim job's rule holds for the figure's claim too: current, not telemetry, not
+sealed or due to be, not in a workflow plan that opted out. The job stores the vector
+only while the row's kind, caption, claim, owner and visibility are what it read. What
+the two do not amount to:
+
+- **Other kinds of evidence are not embedded.** A testimony, an observation or a
+  document that had a vector from an operator's re-embedding run
+  (`epigraph-cli reembed`) gets it back from the next such run.
+
+- **The handlers are registered CONDITIONALLY.**
   `crates/epigraph-api/src/jobs_drain.rs::build_job_runner` does register a
-  handler for that job type, so the enqueued job is a restoration rather than
+  handler for each job type, so the enqueued job is a restoration rather than
   a marker — but only in the `drain_jobs` timer binary (since D9 the server
   runs no job runner, so an instance without the drain timer drains nothing),
   and only where the configured embedding provider is the one that owns
@@ -2886,15 +3062,74 @@ things that does not amount to:
   reports `paused_provider_unavailable`), or that its `drain_jobs` timer is not
   running, which is a deployment signal rather than a
   missing-code one.
-- **It does not name an evidence row.** The job payload carries a claim id and
-  there is no evidence-shaped variant, so an unsealed evidence row keeps NULL
-  vectors until a backfill reaches it.
-- **It does not restore `embedding_3072` on either table.** That column is
-  written by `epigraph-cli reembed`, which is a separate operation from the job.
+- **No backfill fills `evidence.embedding`.** A figure unsealed before this job
+  existed, or whose job was cancelled, skipped or gave up, keeps a NULL vector until a
+  job is queued for it. The `drain_jobs` run in which a job gives up exits 1 and lists
+  it in `failures` with `terminal: true`; the row stays `failed`. A job that skipped
+  its figure ends as `completed`. To list the figures that had a job, have no vector
+  and may be sent now, on the maintenance login:
 
-All three are functional gaps and none is a confidentiality one — the seal nulled
+  ```sql
+  SELECT e.id
+    FROM evidence e
+    JOIN claims c ON c.id = e.claim_id
+   WHERE e.evidence_type = 'figure' AND e.embedding IS NULL
+     AND COALESCE(e.properties->>'caption', 'none') ~ '\S'
+     -- its jobs have ended
+     AND e.id::text IN (
+           SELECT j.payload #>> '{EvidenceEmbeddingGeneration,evidence_id}' FROM jobs j
+            WHERE j.job_type = 'evidence_embedding_generation'
+            GROUP BY 1
+           HAVING bool_and(j.state IN ('completed', 'failed', 'cancelled')))
+     -- the claim is one whose text is embedded
+     AND COALESCE(c.is_current, true)
+     AND NOT ('telemetry' = ANY(c.labels)) AND c.properties->>'event' IS NULL
+     AND NOT EXISTS (
+           SELECT 1 FROM claims m
+             JOIN edges x ON x.target_id = m.id AND x.target_type = 'claim'
+                         AND x.source_type = 'workflow' AND x.relationship = 'executes'
+             JOIN workflows w ON w.id = x.source_id AND w.embed_opt_out
+            WHERE m.id = c.id OR m.step_lineage_id = c.step_lineage_id)
+     -- it is not sealed
+     AND NOT EXISTS (SELECT 1 FROM claim_encryption s WHERE s.claim_id = c.id)
+     AND NOT EXISTS (SELECT 1 FROM evidence_encryption s WHERE s.evidence_id = e.id)
+     -- a re-seal does not have it open
+     AND COALESCE((
+           SELECT a.action <> 'item.reseal_open' OR p.state = 'reverted'
+             FROM privatization_audit a
+             JOIN privatization_plans p ON p.id = a.plan_id
+            WHERE a.entity_id = c.id AND p.target_group_id = c.owner_group_id
+              AND a.action IN ('item.seal', 'item.unseal', 'item.reseal_open')
+            ORDER BY a.id DESC LIMIT 1), true)
+     -- no applied seal plan may still seal it for the first time
+     AND NOT EXISTS (
+           SELECT 1 FROM privatization_plans p
+             JOIN privatization_plan_items i
+               ON i.plan_id = p.id AND i.kind = 'claim' AND i.entity_id = c.id
+            WHERE p.mode = 'seal' AND p.state IN ('applied', 'applied_with_drift')
+              AND p.created_at > now() - interval '4 hours'
+              AND p.target_group_id = c.owner_group_id
+              AND NOT EXISTS (
+                    SELECT 1 FROM privatization_audit a
+                      JOIN privatization_plans q ON q.id = a.plan_id
+                     WHERE a.entity_id = c.id AND q.target_group_id = p.target_group_id
+                       AND a.action IN ('item.seal', 'item.unseal', 'item.reseal_open')
+                       AND a.created_at >= p.created_at))
+   ORDER BY e.id;
+  ```
+
+  The conditions are the job's own (`privatization_seal.rs` runs this query and the job
+  over the same figures). A figure left out because its claim is sealed or due to be is
+  listed once that is over. A figure that never had a job is not listed.
+
+  Then queue each again, without `--unique`, which would stop at the first:
+  `enqueue_job --job '{"EvidenceEmbeddingGeneration":{"evidence_id":"<id>"}}'`.
+- **They do not restore `embedding_3072` on either table.** That column is
+  written by `epigraph-cli reembed`, which is a separate operation from the jobs.
+
+These are functional gaps and none is a confidentiality one — the seal nulled
 the vectors, which is the safe direction. An operator who wants full recall back
-after an unseal runs `epigraph-cli reembed`.
+after an unseal also runs `epigraph-cli reembed`.
 
 ### A plan stranded in `applying` or `reverting`
 
@@ -2903,8 +3138,9 @@ still `running` after `MAX_CRASH_REDELIVERIES` (3) crash re-deliveries, it fails
 the job with `REAPED_REDELIVERIES_SPENT_MESSAGE`; a handler that fails on a
 database fault (a deadlock or a lock timeout, say) also ends its job `failed`.
 Neither writes the plan: it stays in `applying` or `reverting`, with whatever
-prefix of its batches committed. A refusal is different: the handler sets the
-plan `failed` itself.
+prefix of its batches committed. A refusal is different, the handler's own or a guard
+trigger's with a guard code (`EVS02`, for one): the handler sets the plan `failed`
+itself.
 
 **How it is detected.** At the end of every run `drain_jobs` lists each plan in
 `applying` or `reverting` that no `pending` or `running` apply or revert job
@@ -2984,6 +3220,9 @@ content leaves the deployment (backlog 51280ea2).
   when it is configured.
 - The MCP server's embedder (`crates/epigraph-service/src/embed.rs`) is OpenAI only, with no mock
   fallback. It embeds the claims its write tools create, in every group.
+- An unseal for good queues the restored figures too: the job drain sends each one's caption, never
+  its image, under the claim's rule (`EvidenceRepository::evidence_for_embedding`). No other kind of
+  evidence is sent, by the drain or by a packet submission.
 - Once sealed, a claim's text is no longer sent: its `content` is a stub, and the embedding job
   refuses to hand a sealed claim's text to the provider
   (`ClaimRepository::claim_text_for_embedding`). Text embedded before the seal was sent then.

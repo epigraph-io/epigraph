@@ -16,7 +16,7 @@ use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::{
     AgentRepository, ClaimRepository, EdgeRepository, IngestAuthorRepository, WorkflowRepository,
 };
-use epigraph_ingest::common::plan::IngestPlan;
+use epigraph_ingest::common::plan::{IngestPlan, PlannedClaim};
 use epigraph_ingest::workflow::builder::root_workflow_id;
 use epigraph_ingest::workflow::WorkflowExtraction;
 
@@ -424,10 +424,10 @@ pub async fn revive_deprecation_retired(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReusedClaim {
     pub claim_id: Uuid,
-    /// `public` or `group`; `None` when the caller (or the ingest's own
-    /// stamp) cannot read the claim. Only an idempotent re-ingest
-    /// (which writes nothing) can report `None`: a fresh walk refuses such a
-    /// claim ([`IngestExecutorError::ReusedClaimOutsideCallerGroups`]).
+    /// `public` or `group`; `None` when the caller cannot read a claim that an
+    /// `executes` edge it can read names. Only an idempotent re-ingest (which
+    /// writes nothing) can report `None`: a fresh walk reuses only claims it
+    /// can read.
     pub visibility: Option<String>,
     /// The claim's owner group; `None` exactly when `visibility` is.
     pub owner_group_id: Option<Uuid>,
@@ -589,8 +589,8 @@ pub async fn execute_workflow_ingest_plan(
 ///
 /// Claims the walk reuses keep their tenancy; a declared ingest reports those
 /// of another tenancy in [`WorkflowIngestExecutionResult::reused_items`]. A
-/// reused claim private to a group outside the CALLER's writable set (or
-/// unreadable to the stamp) refuses the ingest before any edge is written
+/// reused claim private to a group outside the CALLER's writable set refuses
+/// the ingest before any edge is written
 /// ([`IngestExecutorError::ReusedClaimOutsideCallerGroups`]).
 ///
 /// # A row this call did not create (`admitted`)
@@ -746,7 +746,8 @@ async fn inherited_generation_tenancy(
 /// claim content ([`IngestExecutorError::InvalidContent`]), then a claim
 /// confidence outside `[0.0, 1.0]`
 /// ([`IngestExecutorError::ConfidenceOutOfRange`]), then a content-less
-/// generation ([`IngestExecutorError::EmptyGeneration`]), in that order. The
+/// generation ([`IngestExecutorError::EmptyGeneration`]), then an edge from a
+/// claim to itself ([`IngestExecutorError::RepeatedItem`]), in that order. The
 /// walk runs it before any write and before its idempotency gate; an entry
 /// point that answers a request WITHOUT the walk (the goal match of
 /// `ingest_workflow` on both transports, backlog 1e56802f) runs it first, so a
@@ -754,8 +755,9 @@ async fn inherited_generation_tenancy(
 ///
 /// # Errors
 /// [`IngestExecutorError::InvalidContent`],
-/// [`IngestExecutorError::ConfidenceOutOfRange`] or
-/// [`IngestExecutorError::EmptyGeneration`].
+/// [`IngestExecutorError::ConfidenceOutOfRange`],
+/// [`IngestExecutorError::EmptyGeneration`] or
+/// [`IngestExecutorError::RepeatedItem`].
 pub fn refuse_malformed_workflow_plan(
     plan: &IngestPlan,
     extraction: &WorkflowExtraction,
@@ -826,7 +828,36 @@ pub fn refuse_malformed_workflow_plan(
             });
         }
     }
+
+    // ── 0c. Pre-flight: refuse an edge from a claim to itself ───────────
+    if let Some(edge) = plan
+        .edges
+        .iter()
+        .find(|e| e.source_id == e.target_id && e.source_type == e.target_type)
+    {
+        return Err(IngestExecutorError::RepeatedItem {
+            relationship: edge.relationship.clone(),
+            items: paths_of(plan, edge.source_id).join(" and "),
+        });
+    }
     Ok(())
+}
+
+/// The extraction paths that name claim `id`, in document order.
+fn paths_of(plan: &IngestPlan, id: Uuid) -> Vec<&str> {
+    let mut paths: Vec<&str> = plan
+        .path_index
+        .iter()
+        .filter(|(_, claim)| **claim == id)
+        .map(|(path, _)| path.as_str())
+        .collect();
+    // By the indices in the path, so `steps[2]` comes before `steps[10]`.
+    paths.sort_by_key(|path| {
+        path.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect::<Vec<usize>>()
+    });
+    paths
 }
 
 /// An author of a group plan that names no system identity.
@@ -1096,15 +1127,9 @@ async fn execute_plan(
     if let Some(existing_id) =
         WorkflowRepository::find_root_by_canonical(&mut *conn, canonical_name, generation).await?
     {
-        if let Some(done) = already_ingested_result(
-            &mut *conn,
-            plan,
-            extraction,
-            caller,
-            declared_parts,
-            existing_id,
-        )
-        .await?
+        if let Some(done) =
+            already_ingested_result(&mut *conn, extraction, caller, declared_parts, existing_id)
+                .await?
         {
             return Ok(done);
         }
@@ -1218,15 +1243,9 @@ async fn execute_plan(
         };
         // The row another caller committed may carry its plan: then this is
         // a re-ingest, and it writes nothing.
-        if let Some(done) = already_ingested_result(
-            &mut *conn,
-            plan,
-            extraction,
-            caller,
-            declared_parts,
-            existing_id,
-        )
-        .await?
+        if let Some(done) =
+            already_ingested_result(&mut *conn, extraction, caller, declared_parts, existing_id)
+                .await?
         {
             return Ok(done);
         }
@@ -1365,9 +1384,27 @@ async fn execute_plan(
 
     // The tenancy declaration `decl` (step 2) covers every claim this walk
     // creates, as it covered the `workflows` row.
+    //
+    // `id_map` holds the id each planned claim is STORED under, which is the
+    // planned one unless this session cannot read the row that has it
+    // (`create_with_id_or_readable_twin_conn`); everything below links the
+    // stored id. The dedup locks come first, in key order, so two walks do not
+    // both insert such a claim.
     let mut reused_ids: Vec<Uuid> = Vec::new();
+    let pairs: Vec<(Vec<u8>, Uuid)> = plan
+        .claims
+        .iter()
+        .map(|planned| (planned.content_hash.to_vec(), author_id))
+        .collect();
+    ClaimRepository::lock_new_content_hash_agents(&mut *conn, &pairs, decl).await?;
 
     for planned in &plan.claims {
+        // A claim the plan names twice is stored once.
+        if let Some(stored_id) = id_map.get(&planned.id) {
+            claims_skipped_dedup += 1;
+            reused_ids.push(*stored_id);
+            continue;
+        }
         // Range-checked by the pre-flight (step 0); only the 0.01..0.99 band
         // of a computed truth applies here.
         let raw_truth = planned.confidence.clamp(0.01, 0.99);
@@ -1381,7 +1418,7 @@ async fn execute_plan(
             .unwrap_or("workflow_claim");
         let labels = labels_for_planned_kind(kind);
 
-        let was_new = ClaimRepository::create_with_id_if_absent_conn(
+        let (stored_id, was_new) = ClaimRepository::create_with_id_or_readable_twin_conn(
             &mut *conn,
             planned.id,
             &planned.content,
@@ -1390,6 +1427,7 @@ async fn execute_plan(
             truth,
             &labels,
             decl,
+            None,
         )
         .await?;
 
@@ -1424,17 +1462,17 @@ async fn execute_plan(
             sqlx::query("UPDATE claims SET properties = $1, step_lineage_id = $2 WHERE id = $3")
                 .bind(&properties)
                 .bind(lineage_uuid)
-                .bind(planned.id)
+                .bind(stored_id)
                 .execute(&mut *conn)
                 .await?;
             claims_ingested += 1;
-            inserted.push((planned.id, planned.content.clone()));
+            inserted.push((stored_id, planned.content.clone()));
         } else {
             claims_skipped_dedup += 1;
-            reused_ids.push(planned.id);
+            reused_ids.push(stored_id);
         }
 
-        id_map.insert(planned.id, planned.id);
+        id_map.insert(planned.id, stored_id);
     }
 
     // ── 5b. Every reused claim must be the caller's to link ─────────────
@@ -1445,9 +1483,12 @@ async fn execute_plan(
     // refuses an edge into a group the caller does not write; this check
     // refuses it first, by name, before any edge is written, for EVERY
     // caller-authored walk (an undeclared one is group-private too): every
-    // reused claim is read on the stamp and one the stamp cannot read, or one
-    // private to a group outside the caller's own writable set, is refused. A
-    // refusal rolls the whole ingest back.
+    // reused claim is read on the stamp, and one private to a group outside the
+    // caller's own writable set is refused. (Step 5 never reuses a claim the
+    // stamp cannot read.) A refusal rolls the whole ingest back.
+    // Every planned claim with the id it is stored under, in plan order.
+    let stored: Vec<(Uuid, &PlannedClaim)> =
+        plan.claims.iter().map(|c| (id_map[&c.id], c)).collect();
     let own_group = decl.owner_group_bind();
     if let Some(caller) = caller {
         let mut ids: Vec<Uuid> = Vec::new();
@@ -1482,12 +1523,12 @@ async fn execute_plan(
     // retired row. Only a deprecation's MARKED retirement is undone; an
     // `evolve_step` supersede is not (backlog 1767f2ae).
     let mut revived: Vec<(Uuid, String)> = Vec::new();
-    for planned in &plan.claims {
-        if reused_ids.contains(&planned.id)
-            && !revived.iter().any(|(id, _)| *id == planned.id)
-            && revive_deprecation_retired(&mut *conn, planned.id).await?
+    for (stored_id, planned) in &stored {
+        if reused_ids.contains(stored_id)
+            && !revived.iter().any(|(id, _)| id == stored_id)
+            && revive_deprecation_retired(&mut *conn, *stored_id).await?
         {
-            revived.push((planned.id, planned.content.clone()));
+            revived.push((*stored_id, planned.content.clone()));
         }
     }
 
@@ -1558,7 +1599,7 @@ async fn execute_plan(
             )
             .await?
             {
-                let ids: Vec<Uuid> = plan.claims.iter().map(|c| c.id).collect();
+                let ids: Vec<Uuid> = stored.iter().map(|(id, _)| *id).collect();
                 let public: std::collections::HashSet<Uuid> =
                     ClaimRepository::tenancy_of_conn(&mut *conn, viewer, &ids)
                         .await?
@@ -1566,14 +1607,14 @@ async fn execute_plan(
                         .filter(|(_, v, _)| v == "public")
                         .map(|(id, _, _)| id)
                         .collect();
-                for (plan_index, planned) in plan.claims.iter().enumerate() {
+                for (plan_index, (stored_id, planned)) in stored.iter().enumerate() {
                     // A claim the plan names twice is one membership (the
                     // ordinary loop's dedup keeps the first index too).
-                    if public.contains(&planned.id)
-                        && !definer_members.iter().any(|(id, _)| *id == planned.id)
+                    if public.contains(stored_id)
+                        && !definer_members.iter().any(|(id, _)| id == stored_id)
                     {
                         definer_members.push((
-                            planned.id,
+                            *stored_id,
                             serde_json::json!({
                                 "level": planned.level,
                                 "plan_index": plan_index,
@@ -1607,8 +1648,8 @@ async fn execute_plan(
         })?;
     }
     let mut executes_edges = definer_members.len();
-    for (plan_index, planned) in plan.claims.iter().enumerate() {
-        if definer_members.iter().any(|(id, _)| *id == planned.id) {
+    for (plan_index, (stored_id, planned)) in stored.iter().enumerate() {
+        if definer_members.iter().any(|(id, _)| id == stored_id) {
             continue;
         }
         let (_row, _was_created) =
@@ -1617,7 +1658,7 @@ async fn execute_plan(
                 key,
                 workflow_id,
                 "workflow",
-                planned.id,
+                *stored_id,
                 "claim",
                 "executes",
                 Some(serde_json::json!({
@@ -1750,15 +1791,19 @@ async fn execute_plan(
 /// `None` when the row shows no plan, so the walk is not a re-ingest.
 async fn already_ingested_result(
     conn: &mut sqlx::PgConnection,
-    plan: &IngestPlan,
     extraction: &WorkflowExtraction,
     caller: Option<&epigraph_db::visibility::Viewer>,
     declared_parts: Option<(&'static str, Uuid)>,
     existing_id: Uuid,
 ) -> Result<Option<WorkflowIngestExecutionResult>, IngestExecutorError> {
+    // Plan order, which `reused_items` answers in. The edges of one ingest share
+    // one `created_at`, so the time only orders edges without the ordinal.
     let targets: Vec<Uuid> = sqlx::query_scalar(
         "SELECT target_id FROM edges \
-         WHERE source_id = $1 AND source_type = 'workflow' AND relationship = 'executes'",
+         WHERE source_id = $1 AND source_type = 'workflow' AND relationship = 'executes' \
+         ORDER BY CASE WHEN properties->>'plan_index' ~ '^[0-9]{1,9}$' \
+                       THEN (properties->>'plan_index')::int ELSE 2147483647 END, \
+                  created_at, id",
     )
     .bind(existing_id)
     .fetch_all(&mut *conn)
@@ -1786,8 +1831,7 @@ async fn already_ingested_result(
     };
     let reused_items = match (declared_parts, caller) {
         (Some(parts), Some(caller)) => {
-            reused_with_another_tenancy(&mut *conn, plan.claims.iter().map(|c| c.id), caller, parts)
-                .await?
+            reused_with_another_tenancy(&mut *conn, targets.iter().copied(), caller, parts).await?
         }
         _ => Vec::new(),
     };
