@@ -870,7 +870,7 @@ pub struct AuthorNamingParams {
     /// already stored that packet.
     pub idempotency_key: Option<String>,
     /// Full git commit hashes, separated by commas (at most
-    /// [`MAX_COMMIT_HASHES`]), to learn which already have a claim.
+    /// [`MAX_COMMIT_HASHES`]), to learn which claims name them.
     pub commit_hashes: Option<String>,
 }
 
@@ -923,11 +923,12 @@ pub struct AuthorNamingResponse {
     /// `idempotency_key`. A repeat of that packet is answered from its record,
     /// whatever the verdict.
     pub stored: bool,
-    /// The claim that already stands for each commit of `commit_hashes`,
-    /// whoever its author is and whichever caller stored it: the oldest claim
-    /// of the git ingester with that hash in a group the caller writes. A
-    /// commit without one is left out.
-    pub commit_claims: std::collections::BTreeMap<String, Uuid>,
+    /// The claims that name each commit of `commit_hashes`, in the groups the
+    /// caller writes; a commit that none names is left out. Naming a commit
+    /// does not make a claim the commit's own, see
+    /// [`ClaimRepository::claims_naming_commits`].
+    pub commit_claims:
+        std::collections::BTreeMap<String, Vec<epigraph_db::repos::claim::CommitNamingClaim>>,
 }
 
 /// May the caller name this agent as a packet's author
@@ -946,8 +947,8 @@ pub struct AuthorNamingResponse {
 /// which can provision the author's personal group, so all of it runs on one
 /// transaction that is always rolled back.
 ///
-/// With `commit_hashes` it also says which of those commits already have a
-/// claim, so that client does not store one twice when the author or the
+/// With `commit_hashes` it also lists the claims that name those commits, so
+/// that client can stop before it stores a second one when the author or the
 /// caller of the first run was another.
 ///
 /// It answers for the author alone. A submit also checks the packet itself:
@@ -996,7 +997,7 @@ pub async fn author_naming(
     let commit_claims = match params.commit_hashes.as_deref() {
         Some(list) => {
             let hashes = parse_commit_hashes(list)?;
-            ClaimRepository::git_commit_claims(&mut tx, &viewer, &hashes).await?
+            ClaimRepository::claims_naming_commits(&mut tx, &viewer, &hashes).await?
         }
         None => std::collections::BTreeMap::new(),
     };

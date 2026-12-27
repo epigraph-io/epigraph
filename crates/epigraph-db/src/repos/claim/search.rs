@@ -105,13 +105,38 @@ impl EmbeddingPage {
     }
 }
 
+/// A claim that names a git commit, see
+/// [`ClaimRepository::claims_naming_commits`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CommitNamingClaim {
+    pub claim_id: uuid::Uuid,
+    /// Its author.
+    pub agent_id: uuid::Uuid,
+    /// BLAKE3 of its content, in hex.
+    pub content_hash: String,
+    /// False once it was retracted or replaced.
+    pub is_current: bool,
+}
+
 impl ClaimRepository {
-    /// The claim the git ingester stored for each of `hashes`, by commit hash:
-    /// the oldest one, whatever its author and whether or not it is current. A
-    /// hash without one is absent.
+    /// The claims that NAME each of `hashes` as the git ingester's do
+    /// (`source` = `git-history` and `commit_hash`), oldest first, by commit
+    /// hash. A hash that none names is absent. Only claims that `viewer` may
+    /// read, in a group it writes, are seen.
     ///
-    /// Only claims that `viewer` may read and that belong to a group it writes
-    /// count, so a claim someone else made up for a commit is not taken for it.
+    /// THE RULE. A claim listed here is not thereby the commit's claim: every
+    /// live writer of the owning group may set both properties on any of its
+    /// claims, whoever wrote it. What stands for a commit is decided by what no
+    /// writer can change afterwards:
+    /// - the submit record of the caller's own principal under the key
+    ///   `git:<sha>` (migration 380), which answers a repeat; or
+    /// - the claim store's find-or-create, which takes a claim for the packet
+    ///   only when author and content are the packet's.
+    ///
+    /// So the ingester submits a commit as if this list were empty, and uses
+    /// the list only to stop: a commit with neither of the two that a current
+    /// claim names is refused, until an operator confirms that claim by its id
+    /// or retracts it. Author and content hash are listed for that comparison.
     ///
     /// One statement for all the hashes on purpose: `properties ->>` is no index
     /// condition under row security, so each call reads the claims of the
@@ -119,32 +144,41 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.
-    pub async fn git_commit_claims(
+    pub async fn claims_naming_commits(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
         hashes: &[String],
-    ) -> Result<std::collections::BTreeMap<String, uuid::Uuid>, DbError> {
+    ) -> Result<std::collections::BTreeMap<String, Vec<CommitNamingClaim>>, DbError> {
+        let mut found = std::collections::BTreeMap::<String, Vec<CommitNamingClaim>>::new();
         if hashes.is_empty() {
-            return Ok(std::collections::BTreeMap::new());
+            return Ok(found);
         }
         let sql = viewer.splice(
-            "SELECT DISTINCT ON (c.properties->>'commit_hash') \
-                    c.properties->>'commit_hash', c.id \
+            "SELECT c.properties->>'commit_hash', c.id, c.agent_id, \
+                    encode(c.content_hash, 'hex'), COALESCE(c.is_current, true) \
                FROM claims c \
               WHERE c.owner_group_id = ANY($2) \
                 AND c.properties->>'source' = 'git-history' \
                 AND c.properties->>'commit_hash' = ANY($1) \
                 /* {VISIBILITY:c} */ \
-              ORDER BY c.properties->>'commit_hash', c.created_at, c.id",
+              ORDER BY c.created_at, c.id",
             3,
         );
-        let mut q = sqlx::query_as::<_, (String, uuid::Uuid)>(&sql)
+        let mut q = sqlx::query_as::<_, (String, uuid::Uuid, uuid::Uuid, String, bool)>(&sql)
             .bind(hashes)
             .bind(viewer.writable_groups());
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_all(conn).await?.into_iter().collect())
+        for (hash, claim_id, agent_id, content_hash, is_current) in q.fetch_all(conn).await? {
+            found.entry(hash).or_default().push(CommitNamingClaim {
+                claim_id,
+                agent_id,
+                content_hash,
+                is_current,
+            });
+        }
+        Ok(found)
     }
 
     /// Hybrid retrieval over current claims: RRF-fuse a dense

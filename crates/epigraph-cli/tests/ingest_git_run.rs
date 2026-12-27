@@ -687,6 +687,35 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
         live.show()
     );
 
+    // A commit whose claim the store already has, with the packet's author and
+    // content, is neither new nor in question.
+    let (head, system) = (repo.rev_parse("HEAD"), Uuid::new_v4());
+    let content = format!("[feat][x] one commit (commit {})", &head[..12]);
+    let answer = |claims: serde_json::Value| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": system, "verdict": "admitted", "caller_bound": true, "stored": false,
+            "commit_claims": claims
+        }))
+    };
+    let naming = || Mock::given(method("GET")).and(path("/api/v1/agents/author-naming"));
+    naming()
+        .and(query_param("commit_hashes", &head))
+        .respond_with(answer(json!({ &head: [{
+            "claim_id": Uuid::new_v4(), "agent_id": system, "is_current": true,
+            "content_hash": blake3::hash(content.as_bytes()).to_hex().to_string()
+        }] })))
+        .with_priority(1)
+        .mount(&api)
+        .await;
+    naming()
+        .respond_with(answer(json!({})))
+        .with_priority(2)
+        .mount(&api)
+        .await;
+    let again = repo.run_pr("", &["--endpoint", &api.uri()]);
+    assert_eq!(again.code, Some(0), "{}", again.show());
+    assert!(!again.stderr.contains("notice: "), "{}", again.show());
+
     let missing = repo.0.join("no-such-file");
     let dry = repo.run_pr(
         "",
@@ -699,7 +728,8 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
 /// A refused run still names every commit whose author has no linked agent,
 /// before the refusal, which lists only the agents it would write as: after a
 /// change of the key file that is where an operator sees its own people. A
-/// commit that has a claim, or whose packet is stored, gets no notice. The
+/// commit whose packet is stored gets no notice, and one that a claim names
+/// gets one about that claim. The
 /// name is left out when it is the author's address.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
@@ -721,13 +751,21 @@ async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
         }))
     };
     let naming = || Mock::given(method("GET")).and(path("/api/v1/agents/author-naming"));
+    let (other, agent) = (Uuid::new_v4(), Uuid::new_v4());
     let all = ["HEAD~3", "HEAD~2", "HEAD~1", "HEAD"].map(|rev| repo.rev_parse(rev));
     let mut newest_first = all.to_vec();
     newest_first.reverse();
     for order in [all.to_vec(), newest_first] {
         naming()
             .and(query_param("commit_hashes", order.join(",")))
-            .respond_with(answer(false, json!({ &all[2]: Uuid::new_v4() })))
+            .respond_with(answer(
+                false,
+                json!({ &all[2]: [
+                {"claim_id": other, "agent_id": agent, "content_hash": "00", "is_current": true},
+                {"claim_id": Uuid::new_v4(), "agent_id": agent, "content_hash": "00",
+                 "is_current": false}
+            ] }),
+            ))
             .with_priority(1)
             .mount(&api)
             .await;
@@ -757,10 +795,19 @@ async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
         "{}",
         r.show()
     );
-    let mut notices: Vec<&str> = before
+    let (named, mut notices): (Vec<&str>, Vec<&str>) = before
         .lines()
         .filter(|l| l.starts_with("notice: "))
-        .collect();
+        .partition(|l| l.contains("is also named by"));
+    assert_eq!(
+        named,
+        [format!(
+            "notice: commit {} is also named by claim {other} by agent {agent}, which is not used",
+            &all[2][..12]
+        )],
+        "{}",
+        r.show()
+    );
     notices.sort_by_key(|l| l.contains("(name withheld)"));
     assert_eq!(notices.len(), 2, "{}", r.show());
     assert!(

@@ -348,46 +348,84 @@ async fn the_check_says_whether_the_caller_stored_the_packet(pool: PgPool) {
     }
 }
 
-/// `commit_claims` finds the ingester's claim of a commit whoever wrote it, and
-/// only in a group the caller writes: neither a public claim nor one of a group
-/// the caller only reads stands for a commit, and another kind of claim that
-/// names the hash does not either. The oldest of two answers.
+/// `commit_claims` lists every claim that names a commit, with what tells
+/// whether it is the packet's: author, content, currency. Only claims in a
+/// group the caller writes are seen, and no other kind of claim. Being listed
+/// proves nothing: a teammate sets both properties on another author's claim
+/// by `PATCH` and by `PUT`, which change neither its author nor its content.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_check_says_which_commits_already_have_a_claim(pool: PgPool) {
+async fn the_check_lists_the_claims_that_name_a_commit(pool: PgPool) {
     let (human, _) = viewer_fixture::seed_human_operator(&pool, "human").await;
     let team = viewer_fixture::verb_team_group(&pool, "history", human).await;
-    let (caller, _) = viewer_fixture::seed_human_operator(&pool, "caller").await;
-    viewer_fixture::verb_team_group_add(&pool, team, caller, "writer").await;
+    let (teammate, _) = viewer_fixture::seed_human_operator(&pool, "teammate").await;
+    viewer_fixture::verb_team_group_add(&pool, team, teammate, "writer").await;
     let (reader, _) = viewer_fixture::seed_human_operator(&pool, "reader").await;
     viewer_fixture::verb_team_group_add(&pool, team, reader, "reader").await;
     let state = app_role_state(&pool).await;
 
     let hash = |digit: &str| digit.repeat(40);
-    let stamp = |claim: Uuid, source: &'static str, hash: String, age: i32| {
-        let pool = pool.clone();
+    let edit = |who: Uuid, how: Method, claim: Uuid, source: &'static str, digit: &'static str| {
+        let state = state.clone();
         async move {
-            sqlx::query(
-                "UPDATE claims SET properties = jsonb_build_object('source', $2::text, \
-                        'commit_hash', $3::text), created_at = now() - make_interval(days => $4) \
-                  WHERE id = $1",
-            )
-            .bind(claim)
-            .bind(source)
-            .bind(hash)
-            .bind(age)
-            .execute(&pool)
-            .await
-            .expect("stamp the claim");
+            // `PATCH` records the token's client, so it is a stored one here.
+            let secret = std::env::var("EPIGRAPH_JWT_SECRET")
+                .unwrap_or_else(|_| "epigraph-dev-secret-change-in-production!!".to_string());
+            let (token, _) = epigraph_api::oauth::JwtConfig::from_secret(secret.as_bytes())
+                .issue_access_token(
+                    who,
+                    WRITE.iter().map(|s| (*s).to_string()).collect(),
+                    "human",
+                    None,
+                    Some(who),
+                    chrono::Duration::minutes(5),
+                    epigraph_auth::AccessTokenBinding::NONE,
+                )
+                .expect("a token");
+            let body = json!({"properties": {"source": source, "commit_hash": digit.repeat(40)}});
+            let req = Request::builder()
+                .method(how)
+                .uri(format!("/api/v1/claims/{claim}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            let resp = create_router(state).oneshot(req).await.expect("response");
+            resp.status()
         }
     };
-    let ours = viewer_fixture::seed_group_claim(&pool, human, team, "a commit").await;
-    stamp(ours, "git-history", hash("a"), 2).await;
-    let later = viewer_fixture::seed_group_claim(&pool, caller, team, "the same commit").await;
-    stamp(later, "git-history", hash("a"), 1).await;
-    let public = viewer_fixture::seed_public_claim(&pool, human, "planted").await;
-    stamp(public, "git-history", hash("b"), 1).await;
-    let other_kind = viewer_fixture::seed_group_claim(&pool, human, team, "a review").await;
-    stamp(other_kind, "review", hash("c"), 1).await;
+    for client in [human, teammate, reader] {
+        common::seed_oauth_client(&pool, client).await;
+    }
+    let patched = viewer_fixture::seed_group_claim(&pool, human, team, "one").await;
+    let put = viewer_fixture::seed_group_claim(&pool, human, team, "two").await;
+    for (how, claim) in [(Method::PATCH, patched), (Method::PUT, put)] {
+        let refused = edit(reader, how.clone(), claim, "git-history", "a").await;
+        assert_eq!(refused, StatusCode::FORBIDDEN, "{how} by a reader");
+        let done = edit(teammate, how.clone(), claim, "git-history", "a").await;
+        assert_eq!(done, StatusCode::OK, "{how} by a teammate");
+    }
+    let other_kind = viewer_fixture::seed_group_claim(&pool, human, team, "three").await;
+    let done = edit(human, Method::PATCH, other_kind, "review", "b").await;
+    assert_eq!(done, StatusCode::OK);
+    let public = viewer_fixture::seed_public_claim(&pool, human, "four").await;
+    sqlx::query(
+        "UPDATE claims SET properties = jsonb_build_object('source', 'git-history', \
+                'commit_hash', repeat('c', 40)) WHERE id = $1",
+    )
+    .bind(public)
+    .execute(&pool)
+    .await
+    .expect("stamp the public claim");
+    sqlx::query("UPDATE claims SET is_current = false, created_at = now() WHERE id = $1")
+        .bind(put)
+        .execute(&pool)
+        .await
+        .expect("retire a claim");
+    sqlx::query("UPDATE claims SET created_at = now() - interval '1 day' WHERE id = $1")
+        .bind(patched)
+        .execute(&pool)
+        .await
+        .expect("age a claim");
 
     let commits = |who: Uuid, list: String| {
         let state = &state;
@@ -396,18 +434,23 @@ async fn the_check_says_which_commits_already_have_a_claim(pool: PgPool) {
             verdict(state, who, &query).await["commit_claims"].clone()
         }
     };
+    let entry = |claim: Uuid, content: &str, current: bool| {
+        // The fixture's stand-in for a content hash: the text, padded.
+        let mut hash = [0_u8; 32];
+        hash[..content.len()].copy_from_slice(content.as_bytes());
+        json!({"claim_id": claim, "agent_id": human, "is_current": current,
+               "content_hash": ContentHasher::to_hex(&hash)})
+    };
     let all = ["a", "b", "c", "d"].map(hash).join(",");
-    assert_eq!(
-        commits(caller, all.clone()).await,
-        json!({ hash("a"): ours })
-    );
-    assert_eq!(commits(caller, hash("A")).await, json!({ hash("a"): ours }));
+    let listed = json!({ hash("a"): [entry(patched, "one", true), entry(put, "two", false)] });
+    assert_eq!(commits(human, all.clone()).await, listed);
+    assert_eq!(commits(human, hash("A")).await, listed);
     assert_eq!(commits(reader, all).await, json!({}), "a reader");
 
     let many = vec![hash("a"); 101].join(",");
     for list in ["", "abc", many.as_str()] {
-        let query = format!("agent_id={caller}&commit_hashes={list}");
-        let (status, body) = ask(&state, Some((caller, WRITE)), &query).await;
+        let query = format!("agent_id={human}&commit_hashes={list}");
+        let (status, body) = ask(&state, Some((human, WRITE)), &query).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{list}: {body}");
     }
 }

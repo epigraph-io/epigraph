@@ -83,6 +83,8 @@ struct Args {
     /// File holding the orchestrator agent's own Ed25519 seed, which signs the
     /// PR node (`--orchestrator-key-file`, else `EPIGRAPH_ORCHESTRATOR_KEY_FILE`)
     orchestrator_key_file: Option<PathBuf>,
+    /// The claims an operator confirms as those of commits (`--commit-claim`)
+    commit_claims: Vec<(String, Uuid)>,
 }
 
 impl Args {
@@ -93,6 +95,7 @@ impl Args {
         let mut endpoint = "http://localhost:8080".to_string();
         let mut agent_key = "generate".to_string();
         let mut dry_run = false;
+        let mut commit_claims = Vec::new();
         let mut since = None;
         let mut limit = None;
         let mut enricher = EnricherMode::Noop;
@@ -265,6 +268,13 @@ impl Args {
                             .ok_or("--orchestrator-key-file requires a path argument")?,
                     ));
                 }
+                "--commit-claim" => {
+                    i += 1;
+                    commit_claims.push(parse_commit_claim(
+                        args.get(i)
+                            .ok_or("--commit-claim requires <sha>=<claim UUID>")?,
+                    )?);
+                }
                 "--help" | "-h" => {
                     return Err(USAGE.to_string());
                 }
@@ -308,6 +318,7 @@ impl Args {
             orchestrator_id,
             author_key_file,
             orchestrator_key_file,
+            commit_claims,
         })
     }
 }
@@ -361,7 +372,10 @@ each author's public key):
                               node when the PR's orchestrator is that agent,
                               as EPIGRAPH_REQUIRE_SIGNATURES needs. Without
                               it the PR node is unsigned
-                              [default: $EPIGRAPH_ORCHESTRATOR_KEY_FILE]";
+                              [default: $EPIGRAPH_ORCHESTRATOR_KEY_FILE]
+      --commit-claim <SHA>=<CLAIM>  Take this claim for the commit, after a run
+                              was refused because it names the commit; read the
+                              claim first (repeatable)";
 
 // =============================================================================
 // COMMIT TYPES & PARSING
@@ -1616,9 +1630,25 @@ struct AuthorNaming {
     /// Whether this token's agent has stored the packet asked about, whose
     /// repeat is then answered from its record whatever the verdict.
     stored: bool,
-    /// The claims of the commits asked about, by hash. Not optional: a server
-    /// that does not send it cannot say that a commit has a claim already.
-    commit_claims: HashMap<String, Uuid>,
+    /// The claims that name the commits asked about, by hash. Not optional: a
+    /// server that does not send it cannot say that a commit has one already.
+    commit_claims: HashMap<String, Vec<NamingClaim>>,
+}
+
+/// A claim that names a commit. That does not make it the commit's: any writer
+/// of its group can have it name one.
+#[derive(Debug, Deserialize)]
+struct NamingClaim {
+    claim_id: Uuid,
+    agent_id: Uuid,
+    content_hash: String,
+    is_current: bool,
+}
+
+impl std::fmt::Display for NamingClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "claim {} by agent {}", self.claim_id, self.agent_id)
+    }
 }
 
 impl AuthorNaming {
@@ -1726,15 +1756,14 @@ async fn ask_all(
     Ok(asked)
 }
 
-/// The claims that already stand for `commits`, by the key of the commit's
-/// packet, whichever agent they are credited to and whichever token stored
-/// them. `asking` is any agent of the run: the answer is about the token.
-async fn stored_commit_claims(
+/// The claims that name `commits`, by commit hash. `asking` is any agent of the
+/// run: the answer is about the token.
+async fn claims_naming(
     client: &reqwest::Client,
     endpoint: &str,
     asking: &RunAgent,
     commits: &[ParsedCommit],
-) -> Result<HashMap<String, Uuid>, String> {
+) -> Result<HashMap<String, Vec<NamingClaim>>, String> {
     let mut claims = HashMap::new();
     // The server takes 100 at a time.
     for some in commits.chunks(100) {
@@ -1742,14 +1771,22 @@ async fn stored_commit_claims(
         let answer = asking
             .ask_with(client, endpoint, Some(("commit_hashes", &hashes.join(","))))
             .await?;
-        claims.extend(
-            answer
-                .commit_claims
-                .into_iter()
-                .map(|(hash, id)| (commit_key(&hash), id)),
-        );
+        claims.extend(answer.commit_claims);
     }
     Ok(claims)
+}
+
+/// `<commit sha>=<claim id>`, the value of `--commit-claim`.
+fn parse_commit_claim(value: &str) -> Result<(String, Uuid), String> {
+    value
+        .split_once('=')
+        .and_then(|(sha, id)| Some((sha.to_ascii_lowercase(), Uuid::parse_str(id).ok()?)))
+        .filter(|(sha, _)| {
+            matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| {
+            format!("--commit-claim must be <full commit sha>=<claim UUID>, got: {value}")
+        })
 }
 
 /// The git authors of `commits`, each with the packets of its commits.
@@ -2032,10 +2069,7 @@ fn build_packet(
 
     // Reasoning explanation from Reasoning: bullets, or generate from claim
     let explanation = if commit.reasoning.is_empty() {
-        format!(
-            "[{}][{}] {}",
-            commit.commit_type, commit.scope, commit.claim_text
-        )
+        commit_content(commit)
     } else {
         commit.reasoning.join("; ")
     };
@@ -2069,12 +2103,6 @@ fn build_packet(
         signature: None,
     };
 
-    // Build claim content following the plan's format
-    let claim_content = format!(
-        "[{}][{}] {}",
-        commit.commit_type, commit.scope, commit.claim_text
-    );
-
     let properties = serde_json::json!({
         "source": "git-history",
         "commit_hash": commit.hash,
@@ -2085,7 +2113,7 @@ fn build_packet(
     });
 
     let claim_submission = ClaimSubmission {
-        content: claim_content,
+        content: commit_content(commit),
         initial_truth: Some(commit.commit_type.initial_truth(has_verification)),
         agent_id,
         idempotency_key: Some(commit_key(&commit.hash)),
@@ -2208,6 +2236,24 @@ impl EmailFilter {
     }
 }
 
+/// The content of a commit's claim: `[type][scope] header`.
+fn commit_content(commit: &ParsedCommit) -> String {
+    format!(
+        "[{}][{}] {}",
+        commit.commit_type, commit.scope, commit.claim_text
+    )
+}
+
+/// The content of an outside contributor's commit claim, see
+/// [`build_outside_packet`].
+fn outside_content(commit: &ParsedCommit, filter: &EmailFilter) -> String {
+    format!(
+        "{} (commit {})",
+        commit_content(&filter.commit(commit)),
+        prefix_on_char_boundary(&commit.hash, 12)
+    )
+}
+
 /// The packet of an outside contributor's commit, credited to (and signed by)
 /// the system agent. It differs from an ordinary commit packet in three ways:
 ///
@@ -2229,11 +2275,7 @@ fn build_outside_packet(
 ) -> EpistemicPacket {
     let signer = keys.repo_root();
     let mut packet = build_packet(&filter.commit(commit), &signer, system_agent_id, None);
-    packet.claim.content = format!(
-        "{} (commit {})",
-        packet.claim.content,
-        prefix_on_char_boundary(&commit.hash, 12)
-    );
+    packet.claim.content = outside_content(commit, filter);
     if let Some(properties) = packet.claim.properties.as_mut() {
         properties["git_author"] = serde_json::json!({
             "name": filter.name(&commit.author_name),
@@ -3193,17 +3235,11 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         );
     }
 
-    // The commits that have a claim already, whoever it is credited to: they
-    // are not submitted again, so that a commit keeps one claim and one credit
-    // when its author was linked, or the token or the key file changed, since.
     let mut system_agent = RunAgent::keyed(
         "the repository's system agent".to_string(),
         &author_keys.repo_root(),
         vec![repo_key(&repo_slug)],
     );
-    let stored_claims =
-        stored_commit_claims(&client, &args.endpoint, &system_agent, &commits).await?;
-
     // The git authors first: the commits of outside contributors are written
     // as the system agent, so they are among the packets it is checked for.
     let mut authors = Vec::new();
@@ -3211,22 +3247,17 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     let mut author_ids: HashMap<String, Uuid> = HashMap::new();
     // The packets this run credits to the system agent for the first time.
     let mut credited: HashSet<String> = HashSet::new();
-    for (mut agent, answer) in ask_all(
+    for (agent, answer) in ask_all(
         &client,
         &args.endpoint,
         commit_authors(&author_keys, &commits),
     )
     .await?
     {
-        agent
-            .packets
-            .retain(|packet| !stored_claims.contains_key(packet));
         match answer.agent_id.filter(|_| !answer.is_outside_author()) {
             Some(id) => {
                 author_ids.insert(agent.value.clone(), id);
-                if !agent.packets.is_empty() {
-                    authors.push((agent, answer));
-                }
+                authors.push((agent, answer));
             }
             None => {
                 for packet in &agent.packets {
@@ -3266,7 +3297,63 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         },
     ];
     let mut run_agents = ask_all(&client, &args.endpoint, run_agents).await?;
+    let system_agent_id = run_agents[0].1.agent_id;
     run_agents.extend(authors);
+
+    // A commit keeps one claim and one credit when its author was linked, or
+    // the token or the key file changed, since it was stored. Its submit is
+    // answered with the claim it has when this token has a record of it, or
+    // when a claim has the packet's author and content. Another claim that
+    // names it may be its import under another agent, or not be about it at
+    // all: that is the operator's to say, never this run's.
+    let naming = claims_naming(&client, &args.endpoint, &run_agents[0].0, &commits).await?;
+    let mut confirmed: HashMap<String, Uuid> = args.commit_claims.iter().cloned().collect();
+    let mut taken: HashMap<String, Uuid> = HashMap::new();
+    let mut unsettled = Vec::new();
+    for commit in &commits {
+        let Some(claims) = naming.get(&commit.hash) else {
+            continue;
+        };
+        let (packet, short) = (
+            commit_key(&commit.hash),
+            prefix_on_char_boundary(&commit.hash, 12),
+        );
+        let (author, content) = match author_id_of(commit) {
+            Some(id) => (Some(id), commit_content(&filter.commit(commit))),
+            None => (system_agent_id, outside_content(commit, &filter)),
+        };
+        let content_hash = hex::encode(ContentHasher::hash(content.as_bytes()));
+        let is_packets =
+            |c: &NamingClaim| Some(c.agent_id) == author && c.content_hash == content_hash;
+        if claims.iter().any(is_packets) {
+            credited.remove(&packet);
+        } else if !claims.iter().any(|c| c.is_current)
+            || run_agents[0]
+                .0
+                .ask(&client, &args.endpoint, Some(&packet))
+                .await?
+                .stored
+        {
+            continue;
+        } else {
+            credited.remove(&packet);
+            let wanted = confirmed.get(&commit.hash);
+            if let Some(claim) = claims.iter().find(|c| Some(&c.claim_id) == wanted) {
+                confirmed.remove(&commit.hash);
+                taken.insert(packet, claim.claim_id);
+                continue;
+            }
+        }
+        for claim in claims.iter().filter(|c| c.is_current && !is_packets(c)) {
+            eprintln!("notice: commit {short} is also named by {claim}, which is not used");
+            if !claims.iter().any(is_packets) {
+                unsettled.push(format!("  - {}={}: {claim}", commit.hash, claim.claim_id));
+            }
+        }
+    }
+    for (agent, _) in &mut run_agents {
+        agent.packets.retain(|packet| !taken.contains_key(packet));
+    }
     // Before the check, which may refuse the run: an operator who has just
     // changed the author key file sees here which of its own people to link.
     for commit in commits
@@ -3285,6 +3372,23 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         );
     }
     check_run_authors(&client, &args.endpoint, &run_agents).await?;
+    if !unsettled.is_empty() {
+        return Err(format!(
+            "nothing was written: a claim names each of these commits, and neither a submit \
+             record of this token nor the claim's author and content show that it is the \
+             commit's:\n{}\n\
+             Read the claim. If it is the commit's own, run again with --commit-claim and the \
+             <sha>=<claim> above; if not, retract it first. See \"Re-runs\" in \
+             docs/intro/03-walkthroughs.md.",
+            unsettled.join("\n")
+        ));
+    }
+    if let Some((sha, claim)) = confirmed.iter().next() {
+        return Err(format!(
+            "nothing was written: --commit-claim {sha}={claim} settles nothing: the commit is \
+             not in the range, needs no confirmation, or is not named by that claim"
+        ));
+    }
 
     // 2) Repo root node, attributed to a fixed system agent (NOT the per-PR
     //    orchestrator). Keying on the orchestrator made the repo node's
@@ -3326,10 +3430,11 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
 
     // 4) Commit children, each attributed to its git author's agent, or to the
     //    system agent when the author is an outside contributor. No agent is
-    //    registered for a git author. A commit that has a claim keeps it.
+    //    registered for a git author. A commit whose claim the operator
+    //    confirmed keeps it.
     let mut commit_ids = Vec::with_capacity(commits.len());
     for commit in &commits {
-        let commit_id = if let Some(id) = stored_claims.get(&commit_key(&commit.hash)) {
+        let commit_id = if let Some(id) = taken.get(&commit_key(&commit.hash)) {
             *id
         } else {
             let (signer, packet) = match author_id_of(commit) {

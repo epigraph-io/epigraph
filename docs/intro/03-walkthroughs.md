@@ -328,16 +328,31 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    another principal has its own keys, so its packets reach the claim
    store, which de-duplicates on content and author agent.
 
-   Commits have a second check: before its first write a run asks the server
-   which of them already have a claim, by commit hash, and submits only the
-   others. So a commit keeps one claim, and the credit it has, when its author
-   was linked since, when the token is another principal's, when the author key
-   file is new and when the first run left no record. The server looks in the
-   groups the token's agent writes, so a claim in any other group is not
-   found, nor is a commit that shares the claim of another (the last exception
-   below). Two runs of one pull request at the same moment with tokens of
-   different principals can still store a commit twice. A run without
-   `--pr-ingest` does not ask.
+   A commit keeps one claim, and the credit it has, by one rule. Its packet is
+   answered with an existing claim in two cases: this token has a submit record
+   of it (key `git:<sha>`), or a claim has the same author and the same content.
+   A claim that only names the commit in its properties proves nothing, because
+   every writer of its group can edit those. So before its first write a run
+   asks the server which claims name its commits. If a current one names a
+   commit that has neither of the two, the run is refused, writes nothing, and
+   lists the claim with its author. This happens when another principal's token
+   repeats a run and the author was linked, or the author key file changed,
+   since; with a claim stored before the server kept submit records; and with a
+   claim that is not about the commit at all. Read the claim, then:
+
+   - if it is the commit's own, run again with
+     `--commit-claim <full sha>=<claim id>` (once per commit; the refusal prints
+     the value). The commit keeps that claim. No record is made, so a later run
+     needs the option again;
+   - if it is not, retract it. A retracted claim stops nothing.
+
+   A `notice:` line names each such claim, also beside a commit that has its
+   own. A dry run asks no server and shows none of this. The server looks in the
+   groups the token's agent writes: a claim in another group, or one whose
+   properties do not name the commit (they were edited, or it was stored for
+   another commit with the same header), is not found. Two runs of one pull
+   request at the same moment with tokens of different principals can still
+   store a commit twice. A run without `--pr-ingest` does not ask.
 
    Every edge is posted with `if_not_exists`. So a re-run with the same inputs
    makes nothing new, with these exceptions:
@@ -386,10 +401,11 @@ Newest first.
 - 2026-12-27 (backlog 95e46610): a commit by an outside contributor no longer
   stops its pull request. It is credited to the repository's system agent, with
   the git author as a property; see "Outside contributors". A commit that has a
-  claim is not stored a second time under another author or token; see
-  "Re-runs". A dry run given the author key file prints each author's public
-  key. This `ingest_git` needs an API server at least as new: with an older one
-  it refuses the run and writes nothing.
+  claim is not stored a second time under another author or token: the run
+  repeats it or stops, and `--commit-claim` confirms a claim; see "Re-runs". A
+  dry run given the author key file prints each author's public key. This
+  `ingest_git` needs an API server at least as new: with an older one it
+  refuses the run and writes nothing.
 
 - 2026-12-25 (backlog 95e46610): a live run checks every agent it writes as
   before its first write and names those the server would refuse, for the

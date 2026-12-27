@@ -3387,6 +3387,19 @@ fn pr_ingest_args(repo: &ScratchRepo, endpoint: String, orchestrator_id: Uuid) -
         orchestrator_id: Some(orchestrator_id),
         author_key_file: Some(repo.key_file("author.key", &"a5".repeat(32))),
         orchestrator_key_file: Some(repo.key_file("orchestrator.key", &"5a".repeat(32))),
+        commit_claims: Vec::new(),
+    }
+}
+
+#[test]
+fn a_commit_claim_names_a_full_hash_and_a_claim() {
+    let (sha, id) = ("AB".repeat(20), Uuid::new_v4());
+    assert_eq!(
+        parse_commit_claim(&format!("{sha}={id}")),
+        Ok((sha.to_lowercase(), id))
+    );
+    for bad in [format!("abc={id}"), sha.clone(), format!("{sha}=x")] {
+        assert!(parse_commit_claim(&bad).is_err(), "{bad}");
     }
 }
 

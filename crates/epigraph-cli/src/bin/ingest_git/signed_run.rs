@@ -676,7 +676,7 @@ async fn a_retired_system_agent_stops_a_new_outside_commit_before_any_write(pool
     fx.commit_by(UNKNOWN_AUTHOR);
     let err = refused_unwritten(&pool, &args).await;
     assert!(
-        err.contains("1 of the 2 agents")
+        err.contains("1 of the 3 agents")
             && err.contains("the repository's system agent")
             && err.contains("retired, which is permanent"),
         "{err}"
@@ -822,7 +822,7 @@ async fn use_another_client(pool: &PgPool, fx: &mut Fx) {
     let client: Uuid = sqlx::query_scalar(
         "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, \
                                     status, agent_id, legal_entity_name, legal_contact_email) \
-         VALUES ('ingester-2', 'ingester-2', 'service', ARRAY['claims:write'], 'active', $1, \
+         VALUES ('ingester ' || $1, 'another ingester', 'service', ARRAY['claims:write'], 'active', $1, \
                  'Fixture Org', 'fixture@example.invalid') RETURNING id",
     )
     .bind(caller)
@@ -853,9 +853,21 @@ async fn credits(pool: &PgPool) -> (BTreeSet<(Uuid, Uuid, Option<String>)>, Vec<
     (claims, edges)
 }
 
-/// A commit keeps its one claim and its one credit when its author has been
-/// linked since and another service client repeats the run: the submit record
-/// of the first client does not answer the second.
+/// `args` with `claims` confirmed, each with the commit it is for.
+fn confirming(args: Args, claims: &BTreeSet<(Uuid, Uuid, Option<String>)>) -> Args {
+    Args {
+        commit_claims: claims
+            .iter()
+            .map(|(id, _, sha)| (sha.clone().expect("a commit"), *id))
+            .collect(),
+        ..args
+    }
+}
+
+/// Another service client repeats a run whose record it does not have. A
+/// commit whose author and content are the same is answered by the claim store.
+/// One whose author has been linked since is not credited a second time: the
+/// run stops, and goes on once the operator confirms the claim it has.
 #[sqlx::test(migrations = "../../migrations")]
 async fn another_clients_run_does_not_credit_a_commit_twice(pool: PgPool) {
     let mut fx = seed(&pool).await;
@@ -867,42 +879,175 @@ async fn another_clients_run_does_not_credit_a_commit_twice(pool: PgPool) {
     let before = credits(&pool).await;
     assert_eq!((before.0.len(), before.1.len()), (2, 2), "{before:?}");
 
+    use_another_client(&pool, &mut fx).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    run_pr_ingest(&fx.args(endpoint.clone(), token.clone()))
+        .await
+        .expect("the run of the other client");
+    assert_eq!(credits(&pool).await, before);
+
     let keys = test_keys();
     linked_signer(&pool, &keys.author(UNKNOWN_AUTHOR), "una", fx.human).await;
     use_another_client(&pool, &mut fx).await;
     let (endpoint, token) = serve(&pool, &fx).await;
-    run_pr_ingest(&fx.args(endpoint, token))
+    let args = fx.args(endpoint, token);
+    let err = refused_unwritten(&pool, &args).await;
+    let (theirs, others): (BTreeSet<_>, BTreeSet<_>) = before
+        .0
+        .iter()
+        .cloned()
+        .partition(|c| c.2.as_deref() == Some(fx.sha("HEAD").as_str()));
+    for (id, by, sha) in &theirs {
+        let line = format!("{}={id}: claim {id} by agent {by}", sha.as_ref().unwrap());
+        assert!(err.contains(&line), "{err}");
+    }
+    for (id, _, _) in &others {
+        assert!(!err.contains(&id.to_string()), "{err}");
+    }
+    run_pr_ingest(&confirming(args, &theirs))
         .await
-        .expect("the run of the other client");
+        .expect("the confirmed run");
     assert_eq!(credits(&pool).await, before);
 }
 
-/// Commits stored under their own authors keep that credit when the submit
-/// records are gone and a new author key file has made every author look like
-/// an outside contributor.
+/// Under a new author key file every author looks like an outside contributor.
+/// The token's submit records still answer for the commits it stored. Without
+/// them the run stops until the operator confirms each commit's claim, and
+/// takes no other claim for one.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_commit_without_a_submit_record_keeps_its_claim_under_another_key_file(pool: PgPool) {
+async fn a_new_key_file_does_not_credit_a_commit_twice(pool: PgPool) {
     let fx = seed(&pool).await;
     let (endpoint, token) = serve(&pool, &fx).await;
-    let args = fx.args(endpoint, token);
-    run_pr_ingest(&args).await.expect("the first run");
+    let run = || Args {
+        author_key_file: Some(fx.repo.key_file("other.key", &"b6".repeat(32))),
+        ..fx.args(endpoint.clone(), token.clone())
+    };
+    run_pr_ingest(&fx.args(endpoint.clone(), token.clone()))
+        .await
+        .expect("the first run");
     let before = credits(&pool).await;
     assert_eq!(
         before.0.iter().map(|c| c.1).collect::<BTreeSet<_>>(),
         BTreeSet::from([fx.first_author, fx.second_author])
     );
+    let rotated = GitAuthorKeys::parse(&"b6".repeat(32)).unwrap();
+    linked_signer(&pool, &rotated.repo_root(), "new repo root", fx.human).await;
+    run_pr_ingest(&run()).await.expect("the records answer");
+    assert_eq!(credits(&pool).await, before);
 
     sqlx::query("DELETE FROM submit_idempotency_records")
         .execute(&pool)
         .await
         .expect("drop the submit records");
-    let rotated = GitAuthorKeys::parse(&"b6".repeat(32)).unwrap();
-    linked_signer(&pool, &rotated.repo_root(), "new repo root", fx.human).await;
-    let args = Args {
-        author_key_file: Some(fx.repo.key_file("other.key", &"b6".repeat(32))),
-        ..args
+    let err = refused_unwritten(&pool, &run()).await;
+    for (id, _, sha) in &before.0 {
+        assert!(
+            err.contains(&format!("{}={id}", sha.as_ref().unwrap())),
+            "{err}"
+        );
+    }
+    let wrong = before
+        .0
+        .iter()
+        .map(|(_, by, sha)| (fx.resolved, *by, sha.clone()))
+        .collect();
+    refused_unwritten(&pool, &confirming(run(), &wrong)).await;
+    run_pr_ingest(&confirming(run(), &before.0))
+        .await
+        .expect("the confirmed run");
+    assert_eq!(credits(&pool).await, before);
+    // A confirmation that settles nothing is not passed over.
+    let elsewhere = BTreeSet::from([(fx.resolved, fx.human, Some("0".repeat(40)))]);
+    let all = before.0.union(&elsewhere).cloned().collect();
+    let err = refused_unwritten(&pool, &confirming(run(), &all)).await;
+    assert!(err.contains("settles nothing"), "{err}");
+}
+
+/// Naming a commit does not make a claim the commit's. A claim that a teammate
+/// wrote, one by an agent once linked to the commit author's human, and one of
+/// the author's own that was made to name the commit stop the run alike, before
+/// it writes, in the same words. Retracted they stop nothing. Beside the
+/// commit's own claim, older or newer, they change nothing, also for a token
+/// without a record.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
+    let mut fx = seed(&pool).await;
+    let (teammate, _) = fixture::seed_human_operator(&pool, "teammate").await;
+    fixture::verb_team_group_add(&pool, fx.team, teammate, "writer").await;
+    let (once_linked, _) = fixture::seed_agent_with_group(&pool, "once linked").await;
+    link(&pool, once_linked, fx.human).await;
+    let mut claims = Vec::new();
+    for by in [teammate, once_linked, fx.second_author] {
+        let id = fixture::seed_group_claim(&pool, by, fx.team, "another matter").await;
+        claims.push((id, by));
+    }
+    sqlx::query("SELECT * FROM public.epigraph_retire_operator_link($1, 'test', true)")
+        .bind(once_linked)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+    let head = fx.sha("HEAD");
+    let set_current = |id: Uuid, current: bool| {
+        sqlx::query("UPDATE claims SET is_current = $2 WHERE id = $1")
+            .bind(id)
+            .bind(current)
+            .execute(&pool)
     };
-    run_pr_ingest(&args).await.expect("the run repeats");
+
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = fx.args(endpoint, token);
+    let mut refusals = BTreeSet::new();
+    for &(id, by) in &claims {
+        sqlx::query(
+            "UPDATE claims SET created_at = now() - interval '9 days', properties = \
+                    jsonb_build_object('source', 'git-history', 'commit_hash', $2::text) \
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&head)
+        .execute(&pool)
+        .await
+        .expect("make the claim name the commit");
+        let err = refused_unwritten(&pool, &args).await;
+        let line = format!("{head}={id}: claim {id} by agent {by}");
+        assert!(err.contains(&line), "{err}");
+        assert!(!err.contains(&fx.sha("HEAD~1")), "{err}");
+        refusals.insert(
+            err.replace(&id.to_string(), "<claim>")
+                .replace(&by.to_string(), "<agent>"),
+        );
+        set_current(id, false).await.expect("retract the claim");
+    }
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+
+    run_pr_ingest(&args).await.expect("the run completes");
+    let before = credits(&pool).await;
+    assert_eq!(
+        before
+            .0
+            .iter()
+            .map(|(_, by, sha)| (*by, sha.clone().unwrap()))
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            (fx.first_author, fx.sha("HEAD~1")),
+            (fx.second_author, head.clone())
+        ])
+    );
+    assert!(
+        !claims
+            .iter()
+            .any(|(id, _)| before.0.iter().any(|c| c.0 == *id)),
+        "{before:?}"
+    );
+
+    for (id, _) in claims {
+        set_current(id, true).await.expect("restore the claim");
+    }
+    use_another_client(&pool, &mut fx).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    run_pr_ingest(&fx.args(endpoint, token))
+        .await
+        .expect("the repeat completes");
     assert_eq!(credits(&pool).await, before);
 }
 
