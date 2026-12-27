@@ -306,7 +306,9 @@ API, not GitHub — **no GitHub write scope is ever used**.
 the system agent, the orchestrator and your own git authors need a one-time
 setup first. A PR with an agent the server would refuse fails before it writes
 anything, and the log lists those agents and why. A commit by an author with no
-linked agent is credited to the system agent, and the log names it (`notice:`).
+linked agent is credited to the system agent for good; the log names each new
+one (`notice:`), also when the PR is refused. Install the API server first, then
+this script, then `ingest_git`.
 See "Before the first live run" in
 [`docs/intro/03-walkthroughs.md`](../docs/intro/03-walkthroughs.md).
 

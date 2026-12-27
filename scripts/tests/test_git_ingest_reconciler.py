@@ -476,16 +476,18 @@ class MainLoopTests(unittest.TestCase):
         self.assertLess(len(logs.output[0]), 9000)
 
     def test_a_successful_ingest_logs_the_commits_it_credited_to_the_system_agent(self):
-        """The credit is permanent, so an unattended run must leave a trace of it."""
+        """The credit is permanent, so an unattended run must leave a trace of it.
+        A refused run logs them too: there they name whom to link."""
         pr = gir.PullRequest(8, "fix(x): y", "body", "s8", "b", "u", "2026-06-03T11:59:00Z")
-        notice = "notice: commit 0123456789ab is credited to the system agent"
-        done = subprocess.CompletedProcess([], 0, "", f"warning: other\n{notice}\n")
-        with mock.patch.object(gir, "compute_rev_range", return_value="s8^1..s8^2"), \
-             mock.patch.object(gir.subprocess, "run", return_value=done), \
-             self.assertLogs(gir.LOG, level="INFO") as logs:
-            self.assertEqual(gir.ingest_pr(pr, "/m", "http://x", "o/r"), 0)
-        self.assertEqual([l for l in logs.output if "credited" in l],
-                         [f"INFO:git_ingest_reconciler:ingest PR #8: {notice}"])
+        notice = "notice: commit 0123456789ab is new and goes to the system agent"
+        for code in (0, 1):
+            done = subprocess.CompletedProcess([], code, "", f"warning: other\n{notice}\n")
+            with mock.patch.object(gir, "compute_rev_range", return_value="s8^1..s8^2"), \
+                 mock.patch.object(gir.subprocess, "run", return_value=done), \
+                 self.assertLogs(gir.LOG, level="INFO") as logs:
+                self.assertEqual(gir.ingest_pr(pr, "/m", "http://x", "o/r"), code)
+            self.assertEqual([l for l in logs.output if l.startswith("INFO") and "notice" in l],
+                             [f"INFO:git_ingest_reconciler:ingest PR #8: {notice}"])
 
     def test_a_long_refusal_keeps_its_start_and_counts_what_it_drops(self):
         """The first line says how many agents are refused; the list follows."""

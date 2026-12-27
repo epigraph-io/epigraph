@@ -676,7 +676,7 @@ async fn a_retired_system_agent_stops_a_new_outside_commit_before_any_write(pool
     fx.commit_by(UNKNOWN_AUTHOR);
     let err = refused_unwritten(&pool, &args).await;
     assert!(
-        err.contains("1 of the 3 agents")
+        err.contains("1 of the 2 agents")
             && err.contains("the repository's system agent")
             && err.contains("retired, which is permanent"),
         "{err}"
@@ -813,6 +813,97 @@ async fn a_retired_author_stops_a_new_pr_and_not_the_repeat_of_an_ingested_one(p
             && err.contains("new author key"),
         "{err}"
     );
+}
+
+/// Another service client of the same human, set up as the first; the next
+/// [`serve`] gives a token of it.
+async fn use_another_client(pool: &PgPool, fx: &mut Fx) {
+    let (caller, _) = fixture::seed_agent_with_group(pool, "second ingester").await;
+    let client: Uuid = sqlx::query_scalar(
+        "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, \
+                                    status, agent_id, legal_entity_name, legal_contact_email) \
+         VALUES ('ingester-2', 'ingester-2', 'service', ARRAY['claims:write'], 'active', $1, \
+                 'Fixture Org', 'fixture@example.invalid') RETURNING id",
+    )
+    .bind(caller)
+    .fetch_one(pool)
+    .await
+    .expect("the second service client");
+    sqlx::query("SELECT * FROM epigraph_allow_author_binding_client($1, $2, 'test')")
+        .bind(client)
+        .bind(fx.human)
+        .execute(pool)
+        .await
+        .expect("allow the second service client");
+    fixture::verb_team_group_add(pool, fx.team, caller, "writer").await;
+    (fx.client, fx.caller) = (client, caller);
+}
+
+/// The commit claims with their authors, and the edges from a PR node to each.
+async fn credits(pool: &PgPool) -> (BTreeSet<(Uuid, Uuid, Option<String>)>, Vec<Uuid>) {
+    let claims = nodes(pool, "commit").await.into_iter().collect();
+    let edges = sqlx::query_scalar(
+        "SELECT e.target_id FROM edges e JOIN claims c ON c.id = e.target_id \
+         WHERE e.relationship = 'decomposes_to' AND c.labels @> ARRAY['node:commit'] \
+         ORDER BY e.target_id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the edges to the commits");
+    (claims, edges)
+}
+
+/// A commit keeps its one claim and its one credit when its author has been
+/// linked since and another service client repeats the run: the submit record
+/// of the first client does not answer the second.
+#[sqlx::test(migrations = "../../migrations")]
+async fn another_clients_run_does_not_credit_a_commit_twice(pool: PgPool) {
+    let mut fx = seed(&pool).await;
+    fx.commit_as("Una Known", UNKNOWN_AUTHOR, "fix(cli): another change");
+    let (endpoint, token) = serve(&pool, &fx).await;
+    run_pr_ingest(&fx.args(endpoint, token))
+        .await
+        .expect("the first run");
+    let before = credits(&pool).await;
+    assert_eq!((before.0.len(), before.1.len()), (2, 2), "{before:?}");
+
+    let keys = test_keys();
+    linked_signer(&pool, &keys.author(UNKNOWN_AUTHOR), "una", fx.human).await;
+    use_another_client(&pool, &mut fx).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    run_pr_ingest(&fx.args(endpoint, token))
+        .await
+        .expect("the run of the other client");
+    assert_eq!(credits(&pool).await, before);
+}
+
+/// Commits stored under their own authors keep that credit when the submit
+/// records are gone and a new author key file has made every author look like
+/// an outside contributor.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_commit_without_a_submit_record_keeps_its_claim_under_another_key_file(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = fx.args(endpoint, token);
+    run_pr_ingest(&args).await.expect("the first run");
+    let before = credits(&pool).await;
+    assert_eq!(
+        before.0.iter().map(|c| c.1).collect::<BTreeSet<_>>(),
+        BTreeSet::from([fx.first_author, fx.second_author])
+    );
+
+    sqlx::query("DELETE FROM submit_idempotency_records")
+        .execute(&pool)
+        .await
+        .expect("drop the submit records");
+    let rotated = GitAuthorKeys::parse(&"b6".repeat(32)).unwrap();
+    linked_signer(&pool, &rotated.repo_root(), "new repo root", fx.human).await;
+    let args = Args {
+        author_key_file: Some(fx.repo.key_file("other.key", &"b6".repeat(32))),
+        ..args
+    };
+    run_pr_ingest(&args).await.expect("the run repeats");
+    assert_eq!(credits(&pool).await, before);
 }
 
 /// Every stored part of a commit is filtered, of the contributor's own and of

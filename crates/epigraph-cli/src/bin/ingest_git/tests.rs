@@ -3409,7 +3409,7 @@ async fn stub_api(lookup: wiremock::ResponseTemplate) -> wiremock::MockServer {
         .and(path("/api/v1/agents/author-naming"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
-            "stored": false
+            "stored": false, "commit_claims": {}
         })))
         .with_priority(10)
         .mount(&server)
@@ -3586,6 +3586,7 @@ fn an_author_without_a_linked_agent_is_an_outside_contributor() {
             verdict: verdict.into(),
             caller_bound,
             stored: false,
+            commit_claims: HashMap::new(),
         }
         .is_outside_author()
     };
@@ -3624,11 +3625,13 @@ async fn a_run_registers_no_agent_for_an_unknown_author_the_server_would_admit()
         .and(query_param("public_key", author.as_str()))
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "agent_id": null, "verdict": "admitted", "caller_bound": false, "stored": false
+                "agent_id": null, "verdict": "admitted", "caller_bound": false, "stored": false,
+                "commit_claims": {}
             })),
         )
         .with_priority(1)
-        .expect(1)
+        // About the author, then about its commit.
+        .expect(2)
         .mount(&server)
         .await;
     let repo = ScratchRepo::new();

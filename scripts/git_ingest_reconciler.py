@@ -471,8 +471,9 @@ def stderr_for_log(stderr: str, limit: int = STDERR_LOG_CHARS) -> str:
         kept.append(f"[{later} later lines not shown]")
     return "\n".join(kept)
 
-# How `ingest_git --pr-ingest` begins the line on each commit it credits to the
-# system agent because its author has no linked agent.
+# How `ingest_git --pr-ingest` begins the line on each commit that goes to the
+# system agent because its author has no linked agent. A refused run prints them
+# too.
 INGEST_NOTICE_PREFIX = "notice:"
 
 def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,

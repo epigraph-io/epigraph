@@ -110,9 +110,10 @@ orchestrator and the agent of each git author of yours (a run with
 `--agent-key per-author` has the git authors only). A pull request's commits by
 anyone else are credited to the system agent
 ([outside contributors](#outside-contributors)). **So link your own authors
-first**: a commit is credited once, and linking its author later does not move
-it. To see each author's public key, dry-run the pull request with
-`--author-key-file`.
+first**, and again after a change of the author key file, which gives every
+author a new agent: a commit keeps the credit it was stored with, and linking
+its author later does not move it. To see each author's public key, dry-run the
+pull request with `--author-key-file`.
 
 Before its first write a live run asks the server
 about each of them (`GET /api/v1/agents/author-naming`): may this token write
@@ -125,8 +126,12 @@ pr-ingest failed: nothing was written: 1 of the 3 agents this run writes as woul
   - the repository's system agent: not registered, public_key <64 hex>: linked to no live human operator
 ```
 
-An agent whose packets this token has all stored before does not stop the run,
-so repeating an ingested pull request succeeds and changes nothing, whatever
+The list has only the agents the run writes as. A `notice:` line before it names
+the author, by public key, of each commit that would go to the system agent. If
+one is yours, link that agent as well before you repeat the run.
+
+An agent whose packets are all stored already does not stop the run, so
+repeating an ingested pull request succeeds and changes nothing, whatever
 has become of its authors since.
 
 For each agent in the list, and each git author of yours, that a human of yours
@@ -190,9 +195,14 @@ registers no agent for a git author.
   be. A pull request without an outside contributor is stored as written.
 - The claim's content ends with `(commit <first 12 digits of the sha>)`, so two
   contributors' commits with the same header stay two claims.
-- The run prints a `notice:` line for each such commit, and the reconciler logs
-  it. A notice about one of your own people means an agent that is not linked
-  yet.
+- The run prints a `notice:` line for each such commit that is not stored yet,
+  before it writes anything, and the reconciler logs it, also when the run is
+  refused or fails. A notice about one of your own people means an agent that is
+  not linked yet.
+- An agent belongs to an address, not to a person. If several people commit under
+  one shared address (a common no-reply address, say), linking its agent to a
+  human credits every commit stored under that address from then on to them,
+  whoever wrote it.
 
 An author with a linked agent that may not write, for one of the reasons above,
 is not an outside contributor: the run is refused.
@@ -316,13 +326,27 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    claim for every key it sends again and writes nothing for it, even when
    the packet changed: an edited PR title or body is not written. A token of
    another principal has its own keys, so its packets reach the claim
-   store, which de-duplicates on content and author agent. Every edge is
-   posted with `if_not_exists`. So a re-run with the same inputs makes
-   nothing new, with two exceptions:
+   store, which de-duplicates on content and author agent.
+
+   Commits have a second check: before its first write a run asks the server
+   which of them already have a claim, by commit hash, and submits only the
+   others. So a commit keeps one claim, and the credit it has, when its author
+   was linked since, when the token is another principal's, when the author key
+   file is new and when the first run left no record. The server looks in the
+   groups the token's agent writes, so a claim in any other group is not
+   found, nor is a commit that shares the claim of another (the last exception
+   below). Two runs of one pull request at the same moment with tokens of
+   different principals can still store a commit twice. A run without
+   `--pr-ingest` does not ask.
+
+   Every edge is posted with `if_not_exists`. So a re-run with the same inputs
+   makes nothing new, with these exceptions:
 
    - a re-run with another principal's token under a different orchestrator
      makes a second PR claim and a second `repo decomposes_to PR` edge (with
      the same token, the `pr:` key answers with the first PR claim);
+   - a re-run with another principal's token under a new author key file makes a
+     second repository claim, because the system agent is a new one;
    - two commits by one author with the same header (`[chore][deps] bump
      lockfile`, say) become one commit claim: their `git:` keys differ, and
      the claim store de-duplicates them. An outside contributor's commits do
@@ -361,8 +385,11 @@ Newest first.
 
 - 2026-12-27 (backlog 95e46610): a commit by an outside contributor no longer
   stops its pull request. It is credited to the repository's system agent, with
-  the git author as a property; see "Outside contributors". A dry run given the
-  author key file prints each author's public key.
+  the git author as a property; see "Outside contributors". A commit that has a
+  claim is not stored a second time under another author or token; see
+  "Re-runs". A dry run given the author key file prints each author's public
+  key. This `ingest_git` needs an API server at least as new: with an older one
+  it refuses the run and writes nothing.
 
 - 2026-12-25 (backlog 95e46610): a live run checks every agent it writes as
   before its first write and names those the server would refuse, for the

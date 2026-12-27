@@ -57,6 +57,29 @@ impl Repo {
         self.git(&["commit", "-q", "--allow-empty", "-m", message]);
     }
 
+    fn empty_commit_by(&self, author: &str, message: &str) {
+        self.git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--author",
+            author,
+            "-m",
+            message,
+        ]);
+    }
+
+    fn rev_parse(&self, rev: &str) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.0)
+            .args(["rev-parse", rev])
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git rev-parse {rev}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
     fn run(&self, args: &[&str]) -> Run {
         let out = Command::new(BIN)
             .env_clear()
@@ -124,7 +147,7 @@ async fn stub_registration(api: &MockServer) {
         .and(path("/api/v1/agents/author-naming"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
-            "stored": false
+            "stored": false, "commit_claims": {}
         })))
         .mount(api)
         .await;
@@ -577,7 +600,8 @@ async fn a_per_author_run_with_a_refused_author_writes_nothing() {
     Mock::given(method("GET"))
         .and(path("/api/v1/agents/author-naming"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false
+            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false,
+            "commit_claims": {}
         })))
         .with_priority(1)
         .mount(&api)
@@ -641,7 +665,8 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
         .and(path("/api/v1/agents/author-naming"))
         .and(query_param("public_key", key))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false
+            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false,
+            "commit_claims": {}
         })))
         .with_priority(1)
         .mount(&api)
@@ -655,7 +680,7 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
         .collect();
     assert_eq!(notices.len(), 1, "{}", live.show());
     assert!(
-        notices[0].contains("is credited to the system agent")
+        notices[0].contains("goes to the system agent for good")
             && notices[0].contains(key)
             && !notices[0].contains('@'),
         "{}",
@@ -669,4 +694,84 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
     );
     assert_eq!(dry.code, Some(0), "{}", dry.show());
     assert!(!dry.stdout.contains("public_key"), "{}", dry.show());
+}
+
+/// A refused run still names every commit whose author has no linked agent,
+/// before the refusal, which lists only the agents it would write as: after a
+/// change of the key file that is where an operator sees its own people. A
+/// commit that has a claim, or whose packet is stored, gets no notice. The
+/// name is left out when it is the author's address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
+    let api = MockServer::start().await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    for (name, email) in [
+        ("Ada", "ada@example.com"),
+        ("Bob at example.com", "bob@example.com"),
+        ("Has A Claim", "claimed@example.com"),
+        ("Has A Record", "recorded@example.com"),
+    ] {
+        repo.empty_commit_by(&format!("{name} <{email}>"), &format!("feat(x): by {name}"));
+    }
+    let answer = |stored: bool, claims: serde_json::Value| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": stored,
+            "commit_claims": claims
+        }))
+    };
+    let naming = || Mock::given(method("GET")).and(path("/api/v1/agents/author-naming"));
+    let all = ["HEAD~3", "HEAD~2", "HEAD~1", "HEAD"].map(|rev| repo.rev_parse(rev));
+    let mut newest_first = all.to_vec();
+    newest_first.reverse();
+    for order in [all.to_vec(), newest_first] {
+        naming()
+            .and(query_param("commit_hashes", order.join(",")))
+            .respond_with(answer(false, json!({ &all[2]: Uuid::new_v4() })))
+            .with_priority(1)
+            .mount(&api)
+            .await;
+    }
+    naming()
+        .and(query_param("idempotency_key", format!("git:{}", all[3])))
+        .respond_with(answer(true, json!({})))
+        .with_priority(1)
+        .mount(&api)
+        .await;
+    naming()
+        .respond_with(answer(false, json!({})))
+        .mount(&api)
+        .await;
+
+    let r = repo.run_pr(
+        "",
+        &["--endpoint", &api.uri(), "--rev-range", "HEAD~4..HEAD"],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    let (before, refusal) = r
+        .stderr
+        .split_once("pr-ingest failed: nothing was written")
+        .unwrap_or_else(|| panic!("the run is refused: {}", r.show()));
+    assert!(
+        refusal.contains("the repository's system agent") && refusal.contains("`notice:` line"),
+        "{}",
+        r.show()
+    );
+    let mut notices: Vec<&str> = before
+        .lines()
+        .filter(|l| l.starts_with("notice: "))
+        .collect();
+    notices.sort_by_key(|l| l.contains("(name withheld)"));
+    assert_eq!(notices.len(), 2, "{}", r.show());
+    assert!(
+        notices[0].contains(&all[0][..12]) && notices[0].contains("git author Ada (public_key "),
+        "{}",
+        r.show()
+    );
+    assert!(
+        notices[1].contains(&all[1][..12]) && notices[1].contains("author (name withheld) ("),
+        "{}",
+        r.show()
+    );
+    assert!(!before.contains("example.com"), "{}", r.show());
 }

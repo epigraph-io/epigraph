@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use epigraph_cli::text::prefix_on_char_boundary;
 use epigraph_crypto::{AgentSigner, ContentHasher, SignedEntity};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use uuid::Uuid;
@@ -1616,6 +1616,9 @@ struct AuthorNaming {
     /// Whether this token's agent has stored the packet asked about, whose
     /// repeat is then answered from its record whatever the verdict.
     stored: bool,
+    /// The claims of the commits asked about, by hash. Not optional: a server
+    /// that does not send it cannot say that a commit has a claim already.
+    commit_claims: HashMap<String, Uuid>,
 }
 
 impl AuthorNaming {
@@ -1659,12 +1662,25 @@ impl RunAgent {
         endpoint: &str,
         packet: Option<&str>,
     ) -> Result<AuthorNaming, String> {
+        let packet = packet.map(|key| ("idempotency_key", key));
+        self.ask_with(client, endpoint, packet).await
+    }
+
+    /// Ask the server about the agent, with one more query parameter.
+    async fn ask_with(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &str,
+        more: Option<(&str, &str)>,
+    ) -> Result<AuthorNaming, String> {
         let mut query = vec![(self.param, self.value.as_str())];
-        query.extend(packet.map(|key| ("idempotency_key", key)));
+        query.extend(more);
         let resp = client
             .get(format!("{endpoint}/api/v1/agents/author-naming"))
             .query(&query)
-            .timeout(std::time::Duration::from_secs(10))
+            // Asked about commits, the server reads all the claims the token
+            // may write.
+            .timeout(std::time::Duration::from_secs(60))
             .send()
             .await
             .map_err(|e| format!("author check failed, nothing was written: {e}"))?;
@@ -1676,9 +1692,12 @@ impl RunAgent {
                 resp.text().await.unwrap_or_default()
             ));
         }
-        resp.json()
-            .await
-            .map_err(|e| format!("decode author check, nothing was written: {e}"))
+        resp.json().await.map_err(|e| {
+            format!(
+                "decode author check, nothing was written (the server must be at least as new \
+                     as this ingest_git): {e}"
+            )
+        })
     }
 
     /// Whether every packet of the agent is stored already, so that the run
@@ -1705,6 +1724,32 @@ async fn ask_all(
         asked.push((agent, answer));
     }
     Ok(asked)
+}
+
+/// The claims that already stand for `commits`, by the key of the commit's
+/// packet, whichever agent they are credited to and whichever token stored
+/// them. `asking` is any agent of the run: the answer is about the token.
+async fn stored_commit_claims(
+    client: &reqwest::Client,
+    endpoint: &str,
+    asking: &RunAgent,
+    commits: &[ParsedCommit],
+) -> Result<HashMap<String, Uuid>, String> {
+    let mut claims = HashMap::new();
+    // The server takes 100 at a time.
+    for some in commits.chunks(100) {
+        let hashes: Vec<&str> = some.iter().map(|c| c.hash.as_str()).collect();
+        let answer = asking
+            .ask_with(client, endpoint, Some(("commit_hashes", &hashes.join(","))))
+            .await?;
+        claims.extend(
+            answer
+                .commit_claims
+                .into_iter()
+                .map(|(hash, id)| (commit_key(&hash), id)),
+        );
+    }
+    Ok(claims)
 }
 
 /// The git authors of `commits`, each with the packets of its commits.
@@ -1799,7 +1844,9 @@ async fn check_run_authors(
         "nothing was written: {} of the {} agents this run writes as would be refused:\n{}\n\
          What to do for each is in docs/intro/03-walkthroughs.md (\"Before the first live run\"). \
          Link an agent only to the human who runs it, never an outside contributor's: a pull \
-         request's commits by those are credited to the system agent.{retired}",
+         request's commits by those are credited to the system agent. A `notice:` line above names \
+         each commit that would be: if its author is one of your people, link that agent too \
+         before the next run.{retired}",
         refused.len(),
         agents.len(),
         refused.join("\n")
@@ -3146,25 +3193,50 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         );
     }
 
+    // The commits that have a claim already, whoever it is credited to: they
+    // are not submitted again, so that a commit keeps one claim and one credit
+    // when its author was linked, or the token or the key file changed, since.
+    let mut system_agent = RunAgent::keyed(
+        "the repository's system agent".to_string(),
+        &author_keys.repo_root(),
+        vec![repo_key(&repo_slug)],
+    );
+    let stored_claims =
+        stored_commit_claims(&client, &args.endpoint, &system_agent, &commits).await?;
+
     // The git authors first: the commits of outside contributors are written
     // as the system agent, so they are among the packets it is checked for.
-    let mut system_packets = vec![repo_key(&repo_slug)];
     let mut authors = Vec::new();
     // Each other author's agent, by public key.
     let mut author_ids: HashMap<String, Uuid> = HashMap::new();
-    for (agent, answer) in ask_all(
+    // The packets this run credits to the system agent for the first time.
+    let mut credited: HashSet<String> = HashSet::new();
+    for (mut agent, answer) in ask_all(
         &client,
         &args.endpoint,
         commit_authors(&author_keys, &commits),
     )
     .await?
     {
+        agent
+            .packets
+            .retain(|packet| !stored_claims.contains_key(packet));
         match answer.agent_id.filter(|_| !answer.is_outside_author()) {
             Some(id) => {
                 author_ids.insert(agent.value.clone(), id);
-                authors.push((agent, answer));
+                if !agent.packets.is_empty() {
+                    authors.push((agent, answer));
+                }
             }
-            None => system_packets.extend(agent.packets),
+            None => {
+                for packet in &agent.packets {
+                    let answer = agent.ask(&client, &args.endpoint, Some(packet)).await?;
+                    if !answer.stored {
+                        credited.insert(packet.clone());
+                    }
+                }
+                system_agent.packets.extend(agent.packets);
+            }
         }
     }
     let author_id_of = |commit: &ParsedCommit| {
@@ -3185,11 +3257,7 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
 
     // Every agent the run writes as, checked before the first write.
     let run_agents = vec![
-        RunAgent::keyed(
-            "the repository's system agent".to_string(),
-            &author_keys.repo_root(),
-            system_packets,
-        ),
+        system_agent,
         RunAgent {
             who: "the PR's orchestrator".to_string(),
             param: "agent_id",
@@ -3199,12 +3267,16 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     ];
     let mut run_agents = ask_all(&client, &args.endpoint, run_agents).await?;
     run_agents.extend(authors);
-    check_run_authors(&client, &args.endpoint, &run_agents).await?;
-    for commit in commits.iter().filter(|c| author_id_of(c).is_none()) {
+    // Before the check, which may refuse the run: an operator who has just
+    // changed the author key file sees here which of its own people to link.
+    for commit in commits
+        .iter()
+        .filter(|c| credited.contains(&commit_key(&c.hash)))
+    {
         // No email: a caller may keep this output in a log.
         eprintln!(
-            "notice: commit {} is credited to the system agent: its git author {} (public_key \
-             {}) has no linked agent",
+            "notice: commit {} is new and goes to the system agent for good once a run succeeds: \
+             its git author {} (public_key {}) has no linked agent",
             prefix_on_char_boundary(&commit.hash, 12),
             filter
                 .name(&commit.author_name)
@@ -3212,6 +3284,7 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             hex::encode(author_keys.author(&commit.author_email).public_key()),
         );
     }
+    check_run_authors(&client, &args.endpoint, &run_agents).await?;
 
     // 2) Repo root node, attributed to a fixed system agent (NOT the per-PR
     //    orchestrator). Keying on the orchestrator made the repo node's
@@ -3253,29 +3326,33 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
 
     // 4) Commit children, each attributed to its git author's agent, or to the
     //    system agent when the author is an outside contributor. No agent is
-    //    registered for a git author.
+    //    registered for a git author. A commit that has a claim keeps it.
     let mut commit_ids = Vec::with_capacity(commits.len());
     for commit in &commits {
-        let (signer, packet) = match author_id_of(commit) {
-            Some(author_id) => {
-                let signer = author_keys.author(&commit.author_email);
-                let packet = build_packet(&filter.commit(commit), &signer, author_id, None);
-                (signer, packet)
-            }
-            None => (
-                author_keys.repo_root(),
-                build_outside_packet(commit, &filter, &author_keys, repo_root_id),
-            ),
+        let commit_id = if let Some(id) = stored_claims.get(&commit_key(&commit.hash)) {
+            *id
+        } else {
+            let (signer, packet) = match author_id_of(commit) {
+                Some(author_id) => {
+                    let signer = author_keys.author(&commit.author_email);
+                    let packet = build_packet(&filter.commit(commit), &signer, author_id, None);
+                    (signer, packet)
+                }
+                None => (
+                    author_keys.repo_root(),
+                    build_outside_packet(commit, &filter, &author_keys, repo_root_id),
+                ),
+            };
+            let commit_label = format!("repo:{repo_slug}");
+            submit_find_or_create(
+                &client,
+                &args.endpoint,
+                packet,
+                &["source:git-history", "node:commit", &commit_label],
+                Some(&signer),
+            )
+            .await?
         };
-        let commit_label = format!("repo:{repo_slug}");
-        let commit_id = submit_find_or_create(
-            &client,
-            &args.endpoint,
-            packet,
-            &["source:git-history", "node:commit", &commit_label],
-            Some(&signer),
-        )
-        .await?;
         // PR --decomposes_to--> commit, stamped at commit time.
         link_edge(
             &client,
