@@ -195,13 +195,14 @@ async fn callers_default(
 }
 
 /// The response note of an undeclared workflow that landed private. It names
-/// `tenancy` as the remedy and not `share_claims_with_team`, which moves
-/// claims and leaves the `workflows` row behind.
+/// `tenancy` as the choice before the ingest, and `share_claims_with_team`
+/// with the workflow id as the way to move the row and its plan afterwards.
 fn private_note(why: &str) -> String {
     format!(
         "no tenancy was declared and {why}, so this workflow (its row, steps and edges) is \
          PRIVATE (readable only by your home group). To choose, declare `tenancy` with a group \
          you write, or set a default team you write yourself (set_default_group), before you \
-         ingest a workflow; share_claims_with_team moves claims only, not the workflow"
+         ingest a workflow; to move this one with its whole plan later, call \
+         share_claims_with_team with its workflow_id"
     )
 }

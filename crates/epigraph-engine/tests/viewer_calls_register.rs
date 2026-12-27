@@ -701,7 +701,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "visibility_act.rs",
         "narrow_claims",
-        &["ClaimRepository::narrow_conn"],
+        &[
+            "ClaimRepository::narrow_conn",
+            "WorkflowRepository::return_rows_conn",
+            "lock_plans",
+        ],
     ),
     // write: the act, after `scoped_keys` read the claims through the viewer;
     // the repo act decides the caller's authority itself.
@@ -716,11 +720,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // id that names no claim makes it return before it writes, inside a
     // savepoint always rolled back (`ClaimRepository::preview_*_conn`). It
     // returns only the ids it was handed, with an outcome word; an unreadable
-    // root is `not_found` and answered as missing (backlog 02d9e9a1).
+    // root is `not_found` and answered as missing (backlog 02d9e9a1). For a
+    // workflow it is asked about the operation atoms `plan_to_share` read
+    // through the viewer.
     (
         "visibility_act.rs",
         "plan",
         &[
+            "classify_for_walk",
             "classify_for_walk",
             "classify_for_walk",
             "preview",
@@ -755,16 +762,31 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "refold_moved",
         &["ClaimRepository::claims_not_writable_on_session"],
     ),
-    // write, after the lock of the caller's own home group (it reads no claim)
-    // and after the act's own preview names the revisions it will take
-    // (their scoped keys are read through the viewer before it runs).
+    // write, after the lock of the caller's own home group (it reads no claim);
+    // then the rows' definer (510), which decides on the session's principal.
+    // The claims whose scoped keys are read through the viewer before it runs
+    // are named by `claims_taken`, and the workflows are locked by `lock_plans`,
+    // whose lock definer (237) answers nothing to the caller.
     (
         "visibility_act.rs",
         "share_claims_with_team",
         &[
             "ClaimRepository::lock_share_home_group_conn",
-            "ClaimRepository::preview_share_with_team_conn",
             "ClaimRepository::share_with_team_conn",
+            "WorkflowRepository::share_rows_conn",
+            "claims_taken",
+            "lock_plans",
+        ],
+    ),
+    // session: the locks of a share that names a workflow, taken before its plan
+    // is read. They return nothing to the caller.
+    (
+        "visibility_act.rs",
+        "lock_workflow_share",
+        &[
+            "ClaimRepository::lock_share_home_group_conn",
+            "claims_taken",
+            "lock_plans",
         ],
     ),
 ];

@@ -8314,6 +8314,31 @@ the commit that closes it. No block is open.
   binaries. Undo: `docs/runbooks/508-undo.sql`, before `488-undo.sql`. **Validated on throwaway
   databases only.**
 
+- **510**: `workflow_rows_follow_share` (backlogs 159c1462, b40a1dfc). A workflow's rows move with
+  its plan claims. NEW `epigraph_workflow_plan_claims(uuid[])` (SECURITY INVOKER) states what a plan
+  is: the claims a row executes over an edge in force and the other versions of its steps, with
+  level-3 operation atoms marked. NEW `epigraph_share_workflow_rows(uuid[], uuid, text)`, a
+  maintenance-owned definer, moves whole lineages from the caller's home group into a team under
+  456's gate, and only once the team can read every plan claim the caller reads; a lineage that may
+  not move is an outcome with its reason, not an error. NEW `epigraph_return_workflow_rows(uuid[],
+  text)` is its undo: the caller's own share, within `share_settings.undo_window` or while no reader
+  loses the row, refused once the workflow was built on (a generation, a step or another link; an
+  edge that is unsigned, or signed by an agent that does not read the home group, counts whoever
+  drew it), or once it has a run record, an outcome report or a link the caller reads that the
+  share's audit row does not list. Each writes one audit
+  row (`workflow.shared_with_team`, `workflow.returned_from_team`), reserved to the
+  definers by the RESTRICTIVE policy `security_events_workflow_share_privileged`. Edges, execution
+  records and outcome reports follow the row by the triggers of 368, 240 and 363. No existing body is
+  re-stated and no row is changed. **Locks:** the caller takes the home group's share lock, the
+  rows, the claims and the edges in that order; both definers take rows and claims `SKIP LOCKED`
+  and answer VIS04 for one that is held. It refuses
+  (55000) a database that already holds either event, or that lacks a function or column its bodies
+  use, and (42501) a role that `security_events`' row security filters. Pinned by
+  `epigraph-db/tests/workflow_share_migration_510.rs` and
+  `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** before the binaries,
+  which call it. Undo: `docs/runbooks/510-undo.sql`, before 396's, 363's, 240's and 183's.
+  **Validated on throwaway databases only.**
+
 - **514**: `widening_repair_record_maintenance_only` (backlog wave M1222-245). The maintenance
   replay of a publicize, a share or a privatization plan's revert keeps the ids of the claims
   downstream in two unattributed `security_events` rows: `cascade.widening_continued`, and

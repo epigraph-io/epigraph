@@ -313,8 +313,9 @@ No other record type has a default of its own to align:
 | frames, contexts, perspectives, communities | declared instance-wide by the writer: shared registries |
 
 `epigraph-operator list-split-plans` lists the workflows whose row, claims and `executes` edges
-do not share one tenancy, from before this rule or from a later share of the claims alone. It is
-read-only.
+do not share one tenancy, from before this rule, from a share of the claims alone before
+migration 510, or from a share of part of a plan. It is read-only. A person completes a share of
+their own by sharing the workflow (§4.6).
 
 ## 4. Part B: publish later (and share private work with a team)
 
@@ -534,10 +535,11 @@ Share and publicize **preview by default** (MCP and REST alike): the act runs on
 * `changed`: whether anything was changed;
 * `next_step`, on a dry run: how to go ahead, or that the call would be refused;
 * `results[].revision_of`: the claim a moved revision belongs to;
-* `undo`: `{to, claim_ids}`, the `narrow_claims` call that takes the act back: every moved
+* `undo`: `{to, claim_ids, workflow_ids?}`, the `narrow_claims` call that takes the act back: every moved
   claim, whoever wrote it (share-with-team ruling R12);
 * `revisions_left_behind`: revisions the caller reads and the new audience does not. After
-  `narrow_claims`, those the wider audience still reads.
+  `narrow_claims`, those the wider audience still reads;
+* `workflows`, on a share: the workflow rows that moved with their plan, or stayed (§4.6).
 
 `hull` (share, default true) turns the saved revisions of §4.3 off.
 
@@ -618,11 +620,70 @@ The response is the usual `{results}` plus, for a selection or a dry run,
 boundaries: [{claim_id, depth, reason, detail?, reached_from?, relationship?}], capped,
 effects?}}`.
 
-Moving workflow lineages stays out of scope; it remains an operator act. Tests:
+A selection follows no workflow link; a whole workflow is shared as in §4.6. Tests:
 `epigraph-mcp/tests/visibility_selection_app_role.rs`,
 `epigraph-db/tests/selection_walk_visibility.rs` (the walk's own claim and edge predicates, with
 row security off) and
 `epigraph-api/tests/claim_visibility_http.rs::share_a_selection_over_http_with_a_dry_run`.
+
+### 4.6 Sharing a workflow (migration 510, backlogs 159c1462 and b40a1dfc)
+
+A hierarchical plan is a `workflows` row, its `executes` edges and the claims they name.
+`share_claims_with_team` (MCP and REST) keeps them together:
+
+* **`workflow_id`** instead of `claim_ids` or `selection` shares the whole lineage of that id: every
+  generation's row, its edges, and every thesis, phase and step claim with every version of a step.
+  All or nothing. There may be no claim left to move, only rows: that completes an earlier share
+  of the claims alone. `hull: false` is refused.
+* **Claims by id or by selection** take their workflow's rows along once the team can read the
+  whole plan. A share of part of a plan is still allowed; the rows then stay.
+* **`workflows`** in the answer has one entry per generation: `{workflow_id, canonical_name,
+  generation, outcome, detail?, claims_behind?, records_moved}`. `shared` moved; `refused_*` stayed,
+  `detail` says why, and `claims_behind` names the plan claims the team cannot read yet.
+* **`unreadable_parts_left_out`**, once a row moved (or would, on a dry run), says `true` or `false`:
+  whether a generation or a plan claim stayed because the caller may not read it. It never says how
+  many or which. A `true` explains why the team cannot add a generation: its members must read the
+  whole lineage. `narrow_claims` answers it too.
+* **Who may** is the rule for claims (§4.3), decided by `epigraph_share_workflow_rows`: a registered
+  person, a live writer of the home group the rows are in, a team they write by their own
+  membership, no reader of the home group left out, no sealed edge.
+* **What follows the row:** its edges, and its execution records and outcome reports except the
+  ones their reporter owns.
+* **Operation atoms (level 3)** go along with `workflow_id` when only this workflow uses them, and
+  come back with the undo. An atom is one claim for every plan and document with that text, so one
+  that another workflow executes, a claim outside the plan decomposes to or a paper links stays, and
+  so does one the caller may not share. Each other version of an atom is judged the same way.
+  Neither holds the workflow back; `plan.workflow.operation_atoms_left` lists them (`claim_ids`
+  shares the first kind). A use counts when the caller can read the link it is made over. Any other
+  use is not mentioned, and the atom goes with the workflow as if it were not there. A teammate's
+  generation that repeats an atom the team cannot read gets an atom of the team's own. Atoms count
+  towards the 500 claims of one call. A share by ids takes the atoms it names.
+* **The undo** is the answer's `undo`: `narrow_claims {to: "private", claim_ids, workflow_ids}`,
+  by the person who shared it, inside the undo window or while no reader loses the row. When rows
+  moved, `claim_ids` also names the plan claims that were with the team already, because a row goes
+  home only with its plan. The operation atoms are not part of that: if one of them may not go home,
+  the refusal says so, and the call goes ahead without its id. That atom stays with the team. It is
+  refused once the workflow was built on: a generation, a step or another link added since. A link
+  names its signer, which for a tool's link is the server and not the person who drew it. So a link
+  that is unsigned, or signed by an agent that does not read the home group, counts whoever drew it:
+  the sharer's own later `add_step` too. "Since" is decided by a list of the rows' links in the
+  share's audit row. That row is the sharer's to read, so it holds only links the sharer reads, and
+  a link it leaves out for that reason counts by its time. It is also refused (`refused_records_since`) once the workflow has a run record or
+  an outcome report that the share's audit row does not list, whoever filed it, the sharer
+  included: `records_since` counts them and `records_since_ids` names the ones the caller reads. A
+  share whose audit row has no such lists is refused as `refused_records_unknown`.
+* **Without the person's own sign-in** (a stdio session, an agent client's token) `narrow_claims`
+  moves no row. The rows whose plan claims it took to another group are listed in `workflows` as
+  `refused_needs_own_sign_in`.
+* `publicize_claims` moves no row.
+
+**Locks.** A share takes its home group's share lock first (§4.3), then the rows of every workflow
+it concerns in id order, then the claims in id order, then the edges. A narrowing takes no group
+lock and starts with the rows. `add_step`, `evolve_step` and `delete_step` also lock the row before
+the claims, so a step added meanwhile waits and lands where the plan is. A row or claim found only
+after that pass is not waited for: the act answers "retry" and changes nothing. Tests:
+`epigraph-mcp/tests/workflow_share_app_role.rs`,
+`epigraph-api/tests/claim_visibility_http.rs::share_a_workflow_over_http_and_take_it_back`.
 
 ## 5. Tests (app role, `ScopedPool::connect_downgraded_for_tests(.., "epigraph_app")`)
 

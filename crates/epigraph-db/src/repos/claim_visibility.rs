@@ -387,7 +387,7 @@ fn label_of(visibility: Visibility, owner: Uuid, home: Uuid) -> &'static str {
 /// Map a migration-206/209 refusal (`VIS01`..`VIS06`) to a designed refusal
 /// of the kind the refusal-code registry gives it, and anything else to the
 /// ordinary conversion, a deadlock as [`deadlock_as_retry`] answers it.
-fn map_vis_error(e: sqlx::Error) -> DbError {
+pub(super) fn map_vis_error(e: sqlx::Error) -> DbError {
     deadlock_as_retry(DbError::from_definer(e, crate::refusal_codes::Family::Vis))
 }
 
@@ -480,7 +480,8 @@ fn outcomes_or_refusal(
 /// The refusal for a narrowing's classification, or its outcomes when every
 /// claim was narrowed. As [`outcomes_or_refusal`]: `not_found` first, as a
 /// missing claim; then every refused claim with its reason, and the readers
-/// it would remove where the definer counted them.
+/// it would remove where the definer counted them. A claim that could go but
+/// for the others is not listed.
 fn narrow_outcomes_or_refusal(
     rows: Vec<(Uuid, String, Option<i64>, Option<String>)>,
 ) -> Result<Vec<NarrowOutcome>, DbError> {
@@ -504,8 +505,11 @@ fn narrow_outcomes_or_refusal(
                     | "refused_no_home"
             )
         });
+        // `narrow` is a claim that could go: it stays because the act takes
+        // all or nothing, and it is not a reason.
         let detail = refused
             .iter()
+            .filter(|(_, o, ..)| o != "narrow")
             .map(|(id, o, losing, _)| match losing {
                 Some(n) if *n > 0 && o != "refused_undo_not_human" => {
                     format!("{id}: {} ({n} reader(s) would lose it)", refusal_text(o))
@@ -638,7 +642,7 @@ pub fn undo_needs_own_sign_in(outcomes: &[NarrowOutcome]) -> Option<DbError> {
     })
 }
 
-fn refusal_text(outcome: &str) -> &'static str {
+pub(super) fn refusal_text(outcome: &str) -> &'static str {
     match outcome {
         "refused_not_admin" => {
             "only a live admin of the claim's owning group may publish it (owner decision D-V2)"

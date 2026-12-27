@@ -925,6 +925,20 @@ Sealed claims are refused.
 claims; edges are narrowed, never widened. Audited as one `claim.narrowed`
 security event carrying the caller's reason.
 
+**Workflows.** With `to: "private"`, `workflow_ids` (the share's
+`undo.workflow_ids`) takes back workflows the caller's own share moved, with
+their claims; if one cannot go back, nothing changes. A workflow whose whole
+plan goes home on the caller's own sign-in goes back without being named, when
+it can. Refused once it was built on (a generation, a step or another link; one
+made through a tool counts whoever made it, the caller included, because the
+link does not record the person), or the workflow has a run record or an outcome report the share did not list
+(`records_since`, `records_since_ids`). The response's `workflows` lists each
+one, `returned` or left and why.
+`unreadable_parts_left_out`, in this answer and in the share's, says whether a
+generation or a plan claim stayed because the caller may not read it.
+Without the person's own sign-in no row moves; `workflows` then lists the rows
+whose plan claims went to another group (`refused_needs_own_sign_in`).
+
 **Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |
 undo_no_reader_loses}], revisions_left_behind}`: the last
