@@ -620,6 +620,36 @@ async fn a_committed_claim_answers_before_a_waiting_one(pool: PgPool) {
     }
 }
 
+/// Which row of the text is current comes first: a retired claim, though
+/// committed, does not answer for a waiting one, which is refused with its id
+/// (or converged on by an ingest) instead of a retired claim being handed back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_waiting_claim_answers_before_a_retired_one(pool: PgPool) {
+    let w = world(pool).await;
+    let viewer = w.viewer(w.writer.0).await;
+    for &name in CLAIM_WRITERS {
+        if name == "team_text" {
+            // It asks for current rows only.
+            continue;
+        }
+        let text = format!("retired, then waiting, for {name}");
+        let retired = w.claim(&text, w.writer.1, "committed").await;
+        sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+            .bind(retired)
+            .execute(&w.pool)
+            .await
+            .expect("retire");
+        let staged = w.claim(&text, w.writer.1, "candidate").await;
+        let expected = match name {
+            "ingest" => Answer::Row(staged, false),
+            _ => Answer::Waits(staged),
+        };
+        let mut tx = w.app.begin_as(&viewer).await.expect("begin");
+        let got = answer(write_claim(&mut tx, name, &viewer, w.writer, &text).await);
+        assert_eq!(got, expected, "{name}");
+    }
+}
+
 /// An id derived from the text can be held by a row the write does not count:
 /// one that was rejected, or another group's candidate. The write goes in
 /// under an id of its own.
@@ -759,6 +789,15 @@ async fn an_unreadable_ids_twin_is_one_that_counts_for_the_writer(pool: PgPool) 
     assert_eq!(write("twin: own").await, (own, false));
     let live = w.claim("twin: own", w.writer.1, "committed").await;
     assert_eq!(write("twin: own").await, (live, false));
+
+    let retired = w.claim("twin: retired", w.writer.1, "committed").await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(retired)
+        .execute(&w.pool)
+        .await
+        .expect("retire");
+    let own = w.claim("twin: retired", w.writer.1, "candidate").await;
+    assert_eq!(write("twin: retired").await, (own, false));
 }
 
 /// Every act that supersedes a claim or consolidates several.

@@ -3045,9 +3045,9 @@ impl ClaimRepository {
     /// 6. the oldest.
     ///
     /// Of the candidates (migration 417) only one this session could decide is
-    /// a match ([`write_sees_sql`]), and only when no committed row is: the
-    /// order above is the one among committed rows. It is answered as
-    /// `waiting` says.
+    /// a match ([`write_sees_sql`]). Between rules 1 and 2 a committed row comes
+    /// before a waiting one, so a waiting row is the match when no current
+    /// committed row is. It is answered as `waiting` says.
     async fn find_by_content_hash_legacy_conn(
         conn: &mut sqlx::PgConnection,
         claim: &Claim,
@@ -3061,8 +3061,8 @@ impl ClaimRepository {
             "-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.\n\
              SELECT {} FROM claims WHERE content_hash = $1 AND {} \
                 AND ($2::text IS DISTINCT FROM 'public' OR visibility = 'public') \
-              ORDER BY (candidate_state <> 'committed'), \
-                       COALESCE(is_current, true) DESC, \
+              ORDER BY COALESCE(is_current, true) DESC, \
+                       (candidate_state <> 'committed'), \
                        ($4::uuid IS NOT NULL AND EXISTS ( \
                             SELECT 1 FROM edges e \
                              WHERE e.source_id = $4 AND e.source_type = 'paper' \
@@ -7406,14 +7406,14 @@ impl ClaimRepository {
     ///
     /// This is the probe of a live write, so candidates (migration 417) answer
     /// as one: a row waiting for a review this session could give is a refusal
-    /// unless a committed one exists too, and no other candidate is a match
+    /// unless a current committed one exists too, and no other candidate is a match
     /// ([`write_sees_sql`]). `agent_id` does not say who wrote a row (a claim
     /// names its author, not its writer), so it does not decide this.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails;
     /// `DbError::Refused` (state, [`DbError::waiting_candidate_id`]) when the
-    /// only match is waiting for review.
+    /// match is waiting for review.
     pub async fn find_by_content_hash_and_agent(
         conn: &mut sqlx::PgConnection,
         viewer: &crate::visibility::Viewer,
@@ -7425,8 +7425,8 @@ impl ClaimRepository {
                 "SELECT {} FROM claims \
                   WHERE content_hash = $1 AND agent_id = $2 AND {} \
                     /* {{VISIBILITY:claims}} */ \
-                  ORDER BY (candidate_state <> 'committed'), \
-                           COALESCE(is_current, true) DESC, created_at, id \
+                  ORDER BY COALESCE(is_current, true) DESC, \
+                           (candidate_state <> 'committed'), created_at, id \
                   LIMIT 1",
                 claim_row_columns!("claims"),
                 write_sees_sql("claims")
@@ -8261,7 +8261,8 @@ impl ClaimRepository {
     /// public declaration, else one of the declared group), current ones first,
     /// then the oldest; and when there is none, a row inserted under a fresh
     /// id. A candidate (migration 417) is such a row as in every dedup probe
-    /// ([`write_sees_sql`]), after any committed one. The caller maps `id` to
+    /// ([`write_sees_sql`]); of two rows equally current, a committed one comes
+    /// before a waiting one. The caller maps `id` to
     /// the returned one everywhere it links the claim. Two walks that must not
     /// both insert take [`Self::lock_new_content_hash_agents`] for their claims
     /// first.
@@ -8305,8 +8306,8 @@ impl ClaimRepository {
                   WHERE id = $1 \
                      OR (content_hash = $2 AND visibility = $3 \
                          AND ($3 = 'public' OR owner_group_id = $4) AND {}) \
-                  ORDER BY (id = $1) DESC, (candidate_state <> 'committed'), \
-                           COALESCE(is_current, true) DESC, created_at, id \
+                  ORDER BY (id = $1) DESC, COALESCE(is_current, true) DESC, \
+                           (candidate_state <> 'committed'), created_at, id \
                   LIMIT 1",
                 write_sees_sql("claims")
             ))
@@ -11206,7 +11207,7 @@ impl ClaimRepository {
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
              SELECT id FROM claims WHERE content_hash = $1 AND agent_id = $2
                 AND {}
-              ORDER BY (candidate_state <> 'committed') LIMIT 1"#,
+              ORDER BY COALESCE(is_current, true) DESC, (candidate_state <> 'committed') LIMIT 1"#,
             write_sees_sql("claims")
         ))
         .bind(content_hash.as_slice())
