@@ -15,10 +15,36 @@
 -- CREATE OR REPLACE keeps the function's owner and ACL. To go further back,
 -- run docs/runbooks/429-undo.sql after this.
 --
--- PRECONDITION: the live body must be 493's (or already 429's: the undo is
--- idempotent), else this refuses 55000 and changes nothing.
+-- PRECONDITIONS, each refused 55000 with nothing changed: row security must not
+-- filter what the role reads of the crosswalk, `claims`, `edges` or `papers`,
+-- and the live body must be 493's (or already 429's: the undo is idempotent).
 BEGIN;
 SET LOCAL lock_timeout = '3s';
+
+-- Row security must not filter this session. A filtered role reads part of the
+-- crosswalk or none of it, so every check and re-derive below would run over
+-- the rows it happens to see.
+DO $$
+DECLARE
+    v_admitted boolean;
+BEGIN
+    -- The two memberships epigraph_bypass() and epigraph_definer_bypass() ask
+    -- for, spelled out: EXECUTE on the second is revoked from PUBLIC.
+    v_admitted := COALESCE((
+        SELECT pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')
+               OR pg_catalog.pg_has_role(current_user, r.oid, 'MEMBER')
+          FROM pg_catalog.pg_roles r WHERE r.rolname = 'epigraph_maintenance'), false);
+    IF NOT v_admitted
+       AND (pg_catalog.row_security_active('public.external_identifiers')
+            OR pg_catalog.row_security_active('public.claims')
+            OR pg_catalog.row_security_active('public.edges')
+            OR pg_catalog.row_security_active('public.papers')) THEN
+        RAISE EXCEPTION '493-undo: row security filters what role % reads of external_identifiers '
+                        'or its record tables; nothing was changed', current_user
+            USING ERRCODE = '55000',
+                  HINT = 'Run as a superuser or a maintenance login.';
+    END IF;
+END $$;
 
 DO $$
 DECLARE
@@ -169,18 +195,15 @@ DECLARE
     v_bad bigint;
 BEGIN
     -- Every record whose rows were deleted above must have its rows back. One
-    -- without them is a record this session cannot read (`claims`, `edges` and
-    -- `papers` are FORCEd) or a row whose record no longer declares the DOI.
+    -- without them is a row whose record is gone or no longer declares a DOI.
     SELECT count(*) INTO v_bad FROM pg_temp.ext493 t
      WHERE NOT EXISTS (SELECT 1 FROM public.external_identifiers x
                         WHERE x.record_kind = t.record_kind AND x.record_id = t.record_id
                           AND x.scheme = 'doi');
     IF v_bad > 0 THEN
-        RAISE EXCEPTION '493-undo: the DOI rows of % record(s) could not be re-derived: role % '
-                        'cannot read them, or they no longer declare a DOI; nothing was '
-                        'changed', v_bad, current_user
-            USING ERRCODE = '55000',
-                  HINT = 'Run as a superuser or a maintenance login.';
+        RAISE EXCEPTION '493-undo: the DOI rows of % record(s) could not be re-derived: the '
+                        'record is gone or no longer declares a DOI; nothing was changed', v_bad
+            USING ERRCODE = '55000';
     END IF;
 END $$;
 

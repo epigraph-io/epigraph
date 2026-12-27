@@ -737,7 +737,8 @@ pub async fn list_agents(
 /// Query parameters of `GET /api/v1/agents/search`.
 #[derive(Deserialize, Debug)]
 pub struct AgentSearchParams {
-    /// The name (or an ORCID / ROR id) to look up. Required.
+    /// The name, or the ORCID / ROR id on the agent's own record, to look up.
+    /// Required.
     pub name: String,
     /// Keep only agents of this kind: `human`, `llm_agent`, `system`, `role`,
     /// `ingest_author` or `unknown`.
@@ -758,8 +759,9 @@ pub const AGENT_SEARCH_SCOPE: &str = "claims:read";
 ///
 /// GET /api/v1/agents/search?name=&kind=&role=&limit=
 ///
-/// Case-insensitive, accent-folded name match (plus exact ORCID / ROR id
-/// where the caller may see it), ranked exact > prefix > similar, each result
+/// Case-insensitive, accent-folded name match (plus the exact ORCID / ROR id
+/// on the agent's own record, where the caller may see it; never the ORCID a
+/// document gives for an author), ranked exact > prefix > similar, each result
 /// carrying the card that tells near-duplicates apart: kind (derived from
 /// evidence the caller may see), the roles it may see, the human the agent
 /// is currently bound to (shown to every reader; none once its link is

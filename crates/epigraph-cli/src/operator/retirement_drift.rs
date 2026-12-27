@@ -23,10 +23,16 @@
 //!   spelling.
 //! * A `backfilled` record is not asked for its edge, except a `replaced` one,
 //!   which was read from it: the typing also reads acts older than those edges.
+//! * A `revision`, `merge` or `identity` record that says no provenance and has
+//!   no such edge is not drift; it is listed apart ([`Report::no_edge`]).
+//!   `type-retirements` wrote those kinds without saying `backfilled` before
+//!   migration 489, from pointers alone where there was no edge, and an act of
+//!   that time cannot be told from it. The pointer and the actor are compared.
 //! * A successor that was itself merged or marked a duplicate names that
 //!   claim in `supersedes`; the edge still says what it revised.
-//! * A `retracted_by` edge may have moved with the claim it named, so only its
-//!   presence is asked.
+//! * A `retracted_by` edge follows the claim it named when that claim is
+//!   superseded, merged or marked a duplicate, and `retired_into` does not. So
+//!   only an edge from the retracted claim is asked, whatever it points at.
 //! * [`Drift::Actor`]: `retired_by` is not the agent the act's own edge names
 //!   (the successor's `AUTHORED` edge of a supersession, the `retracted_by`
 //!   edge of a retraction). A record or an edge that names no one is not
@@ -73,6 +79,8 @@ pub struct Row {
     pub pointer: bool,
     pub edge: bool,
     pub actor: bool,
+    /// The act's edge is missing and the record does not say who wrote it.
+    pub no_edge: bool,
 }
 
 impl Row {
@@ -83,6 +91,27 @@ impl Row {
             Drift::Edge => self.edge,
             Drift::Actor => self.actor,
         }
+    }
+
+    #[must_use]
+    pub const fn drifts(&self) -> bool {
+        self.pointer || self.edge || self.actor
+    }
+
+    fn successor(&self) -> String {
+        self.retired_into
+            .map_or_else(|| "none".to_string(), |id| id.to_string())
+    }
+
+    /// This claim's line in the [`Report::no_edge`] list.
+    #[must_use]
+    pub fn no_edge_line(&self) -> String {
+        format!(
+            "NO-EDGE {} kind={} into={} provenance=none",
+            self.claim_id,
+            self.retired_kind,
+            self.successor()
+        )
     }
 }
 
@@ -98,8 +127,7 @@ impl fmt::Display for Row {
             "DRIFT {} kind={} into={} differs=[{}]",
             self.claim_id,
             self.retired_kind,
-            self.retired_into
-                .map_or_else(|| "none".to_string(), |id| id.to_string()),
+            self.successor(),
             how.join(", "),
         )
     }
@@ -114,6 +142,10 @@ pub struct Report {
     pub untyped: i64,
     /// Every claim whose record disagrees, in id order.
     pub rows: Vec<Row>,
+    /// Every claim whose act's edge is missing where the record does not say
+    /// whether an act wrote it, in id order. Not drift; one whose pointer or
+    /// actor disagrees is in `rows` too.
+    pub no_edge: Vec<Row>,
 }
 
 impl Report {
@@ -127,7 +159,7 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "RETIREMENT-DRIFT {} pointer={} edge={} actor={} typed={} untyped={} \
+            "RETIREMENT-DRIFT {} pointer={} edge={} actor={} typed={} untyped={} no_edge={} \
              (read-only; nothing was changed)",
             self.rows.len(),
             self.count(Drift::Pointer),
@@ -135,12 +167,14 @@ impl fmt::Display for Report {
             self.count(Drift::Actor),
             self.typed,
             self.untyped,
+            self.no_edge.len(),
         )
     }
 }
 
 const DRIFT_SQL: &str = r"
-SELECT claim_id, retired_kind, retired_into, pointer, edge, actor
+SELECT claim_id, retired_kind, retired_into, pointer, actor,
+       missing AND NOT unsaid AS edge, missing AND unsaid AS no_edge
   FROM (
     SELECT c.id AS claim_id, c.retired_kind, c.retired_into,
            NOT COALESCE(CASE c.retired_kind
@@ -168,7 +202,9 @@ SELECT claim_id, retired_kind, retired_into, pointer, edge, actor
                     WHERE e.source_id = c.retired_into AND e.target_id = c.id
                       AND lower(e.relationship) = 'supersedes'
                       AND (e.valid_to IS NULL OR e.valid_to > now()))
-           END AS edge,
+           END AS missing,
+           c.retired_provenance IS NULL
+               AND c.retired_kind IN ('revision', 'merge', 'identity') AS unsaid,
            c.retired_by IS NOT NULL AND COALESCE(CASE c.retired_kind
                WHEN 'revision' THEN
                    (SELECT bool_and(a.source_id <> c.retired_by) FROM public.edges a
@@ -183,7 +219,7 @@ SELECT claim_id, retired_kind, retired_into, pointer, edge, actor
       FROM public.claims c
       LEFT JOIN public.claims k ON k.id = c.retired_into
      WHERE NOT c.is_current AND c.retired_kind IS NOT NULL) d
- WHERE pointer OR edge OR actor
+ WHERE pointer OR missing OR actor
  ORDER BY claim_id
 ";
 
@@ -216,7 +252,7 @@ pub async fn check(conn: &mut PgConnection) -> anyhow::Result<Report> {
     .fetch_one(&mut *tx)
     .await
     .context("retirement-drift: count the retired claims")?;
-    let rows = sqlx::query_as(DRIFT_SQL)
+    let found: Vec<Row> = sqlx::query_as(DRIFT_SQL)
         .fetch_all(&mut *tx)
         .await
         .context("retirement-drift: compare the records")?;
@@ -224,6 +260,7 @@ pub async fn check(conn: &mut PgConnection) -> anyhow::Result<Report> {
     Ok(Report {
         typed,
         untyped,
-        rows,
+        rows: found.iter().filter(|r| r.drifts()).cloned().collect(),
+        no_edge: found.into_iter().filter(|r| r.no_edge).collect(),
     })
 }

@@ -806,6 +806,32 @@ pub async fn seed_public_claim(pool: &PgPool, agent: Uuid, content: &str) -> Uui
     seed_claim(pool, agent, content, "public", world_group(pool).await).await
 }
 
+/// A `visibility = 'public'` claim owned by `group`, as production owns a
+/// public claim: everyone may read it, `group`'s writers may write it.
+/// [`seed_public_claim`]'s row is world-owned, which nobody may write.
+pub async fn seed_owned_public_claim(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    content: &str,
+) -> Uuid {
+    seed_claim(pool, agent, content, "public", group).await
+}
+
+/// Make `agent` a live member of `group` with `role`.
+pub async fn seed_membership(pool: &PgPool, agent: Uuid, group: Uuid, role: &str) {
+    sqlx::query(
+        "INSERT INTO group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, ''::bytea, 0, $3)",
+    )
+    .bind(group)
+    .bind(agent)
+    .bind(role)
+    .execute(pool)
+    .await
+    .expect("seed membership");
+}
+
 /// A `visibility = 'group'` claim owned by `group`.
 pub async fn seed_group_claim(pool: &PgPool, agent: Uuid, group: Uuid, content: &str) -> Uuid {
     seed_claim(pool, agent, content, "group", group).await
@@ -1534,4 +1560,32 @@ pub async fn admit_every_claims_update(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("permissive UPDATE policy");
+}
+
+/// Seal `claim` (owned by `group`, with no version or evidence row) through
+/// [`epigraph_db::repos::privatization::PrivatizationRepository::seal_claims_conn`],
+/// in the caller's transaction. The ciphertext is a stand-in.
+pub async fn seal_bare_claim(conn: &mut sqlx::PgConnection, group: Uuid, claim: Uuid) {
+    use epigraph_db::repos::privatization::{PrivatizationRepository, SealCommitItem};
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) VALUES ($1, 0, 'active') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .execute(&mut *conn)
+    .await
+    .expect("seed the key epoch");
+    let item = SealCommitItem {
+        claim_id: claim,
+        content_ct: vec![0x5a; 64],
+        labels_ct: vec![0x5b; 64],
+        properties_ct: vec![0x5c; 64],
+        content_hash: claim.as_bytes().repeat(2),
+        versions: Vec::new(),
+        evidence: Vec::new(),
+    };
+    let sealed = PrivatizationRepository::seal_claims_conn(conn, group, 0, &[item], None)
+        .await
+        .expect("seal the claim");
+    assert_eq!(sealed, [claim]);
 }

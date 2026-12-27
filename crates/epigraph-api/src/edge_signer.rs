@@ -271,9 +271,12 @@ pub async fn resolve_signer(
     if let Some(found) = find_signer(pool, signer).await? {
         return Ok(found);
     }
-    let created = AgentRepository::create(
+    // Typed at INSERT: the plain create stores the column default, `'human'`
+    // (backlog 9d4673a0), and the application role cannot change it after.
+    let created = AgentRepository::create_signer(
         pool,
         &epigraph_core::Agent::new(signer.public_key(), Some(SIGNER_DISPLAY_NAME.to_string())),
+        epigraph_db::SignerAgentType::SoftwareAgent,
     )
     .await
     .map_err(|e| format!("{ENV_KEY_FILE}: could not register the signer agent: {e}"))?;

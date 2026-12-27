@@ -24,6 +24,41 @@ pub const VERDICT_BASIS_KEY: &str = "verdict_basis";
 /// [`MatchCandidateRow::verifier_declined`].
 pub const DECLINED_BASIS_KEY: &str = "declined_basis";
 
+/// The key of `match_candidates.features` under which the matcher keeps what it
+/// asked when the call about the pair, or about one of its claims, failed on a
+/// verifier that works, with the number of failures counted and the time of the
+/// last one: `{"digest": ..., "runs": n, "at": ...}`. A note without `at` is an
+/// old one, of unknown age. Like [`DECLINED_BASIS_KEY`] it is no verdict.
+/// [`MatchCandidateRepo::failed`] reads it; a reader of the row sees [`MatchCandidateRow::verifier_failed`]. A row
+/// has one of the two notes at most.
+pub const FAILED_BASIS_KEY: &str = "failed_basis";
+
+/// Failures counted against a pair ([`MatchCandidateRepo::note_failed`]), from
+/// which on it is parked: it rests for [`PARKED_DAYS`] after each, and holds none
+/// of its claims back. Before that it rests for an hour, so that trouble of a few
+/// minutes is one failure, however many runs it lasts.
+pub const FAILED_RUNS_BEFORE_PARKING: i32 = 3;
+
+/// How long a parked pair rests, in days: as long as the default sweep leaves a
+/// scanned claim alone.
+pub const PARKED_DAYS: i32 = 7;
+
+/// When the last failure on candidate `m` was counted. Long ago, for a note that
+/// does not say.
+fn failed_at_sql() -> String {
+    format!("COALESCE((m.features -> '{FAILED_BASIS_KEY}' ->> 'at')::timestamptz, '-infinity')")
+}
+
+/// Whether the pair of candidate `m`, which has a failure note, rests.
+fn resting_sql() -> String {
+    format!(
+        "({} > now() - CASE
+            WHEN (m.features -> '{FAILED_BASIS_KEY}' ->> 'runs')::int >= {FAILED_RUNS_BEFORE_PARKING}
+            THEN interval '{PARKED_DAYS} days' ELSE interval '1 hour' END)",
+        failed_at_sql()
+    )
+}
+
 /// The `features` column as stored.
 #[derive(sqlx::Type)]
 #[sqlx(transparent)]
@@ -34,6 +69,7 @@ impl From<StoredFeatures> for serde_json::Value {
         if let Some(map) = features.as_object_mut() {
             map.remove(VERDICT_BASIS_KEY);
             map.remove(DECLINED_BASIS_KEY);
+            map.remove(FAILED_BASIS_KEY);
         }
         features
     }
@@ -48,6 +84,28 @@ impl From<DeclinedNote> for bool {
     fn from(DeclinedNote(features): DeclinedNote) -> Self {
         features.get(DECLINED_BASIS_KEY).is_some()
     }
+}
+
+/// Whether the `features` column carries [`FAILED_BASIS_KEY`].
+#[derive(sqlx::Type)]
+#[sqlx(transparent)]
+struct FailedNote(serde_json::Value);
+
+impl From<FailedNote> for bool {
+    fn from(FailedNote(features): FailedNote) -> Self {
+        features.get(FAILED_BASIS_KEY).is_some()
+    }
+}
+
+/// What [`MatchCandidateRepo::note_failed`] has noted on a candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedPair {
+    /// What the verifier was asked.
+    pub digest: String,
+    /// The failures counted.
+    pub runs: i32,
+    /// It is too soon to ask again.
+    pub resting: bool,
 }
 
 /// The verdict of a candidate nobody has decided, with the matcher's note of
@@ -65,8 +123,8 @@ pub struct MatchCandidateRow {
     pub claim_a: Uuid,
     pub claim_b: Uuid,
     pub score: f32,
-    /// The scorer's features, without [`VERDICT_BASIS_KEY`] and
-    /// [`DECLINED_BASIS_KEY`].
+    /// The scorer's features, without [`VERDICT_BASIS_KEY`],
+    /// [`DECLINED_BASIS_KEY`] and [`FAILED_BASIS_KEY`].
     #[sqlx(try_from = "StoredFeatures")]
     pub features: serde_json::Value,
     /// The verifier was last asked about this pair and gave no verdict. A
@@ -76,6 +134,13 @@ pub struct MatchCandidateRow {
     #[sqlx(rename = "features", try_from = "DeclinedNote")]
     #[serde(default)]
     pub verifier_declined: bool,
+    /// The last call to the verifier about this pair or one of its claims failed,
+    /// so the pair is not compared. As with `verifier_declined`, a verdict on the
+    /// row is from before that, and [`MatchCandidateRepo::promote_if_pending`] refuses the candidate
+    /// until it has a new one.
+    #[sqlx(rename = "features", try_from = "FailedNote")]
+    #[serde(default)]
+    pub verifier_failed: bool,
     pub verifier_verdict: Option<String>,
     pub verifier_rationale: Option<String>,
     pub status: String,
@@ -113,6 +178,11 @@ pub const STRUCTURAL_ENDPOINT: &str = "STRUCTURAL_ENDPOINT";
 /// declined when it was last asked ([`DecideOutcome::VerifierDeclined`]),
 /// carried like [`STRUCTURAL_ENDPOINT`].
 pub const VERIFIER_DECLINED: &str = "VERIFIER_DECLINED";
+
+/// The named code of the refusal to promote a candidate whose last call to the
+/// verifier failed ([`DecideOutcome::VerifierFailed`]), carried like
+/// [`STRUCTURAL_ENDPOINT`].
+pub const VERIFIER_FAILED: &str = "VERIFIER_FAILED";
 
 /// Result of [`MatchCandidateRepo::upsert`].
 #[derive(Debug, Clone)]
@@ -167,6 +237,10 @@ pub enum DecideOutcome {
     /// row stays `pending`: it can be rejected, or promoted once it has a
     /// new verdict.
     VerifierDeclined,
+    /// Promote only: the last call to the verifier about the pair or one of its
+    /// claims failed ([`MatchCandidateRow::verifier_failed`]). Refused like
+    /// [`Self::VerifierDeclined`], with the same ways on.
+    VerifierFailed,
 }
 
 /// What [`MatchCandidateRepo::retire`] actually removed.
@@ -428,8 +502,8 @@ impl MatchCandidateRepo {
     /// the verifier gave no verdict when asked what `digest` stands for.
     ///
     /// A pair without a candidate gets a `pending` one without a verdict. On an
-    /// undecided candidate only the note is written: its status, verdict,
-    /// rationale and score stay. A decided candidate is left alone. The next
+    /// undecided candidate only the note is written, in place of one by
+    /// [`Self::note_failed`]: its status, verdict, rationale and score stay. A decided candidate is left alone. The next
     /// verdict on the pair ([`Self::upsert`]) removes the note.
     ///
     /// # Errors
@@ -449,7 +523,7 @@ impl MatchCandidateRepo {
                 (claim_a, claim_b, score, features, status, matcher_run_id)
              VALUES ($1, $2, $3, $4, 'pending', $5)
              ON CONFLICT (claim_a, claim_b) DO UPDATE SET
-                features = match_candidates.features
+                features = (match_candidates.features - $7::text)
                            || jsonb_build_object($6::text, EXCLUDED.features -> $6)
              WHERE match_candidates.decided_at IS NULL",
         )
@@ -459,6 +533,7 @@ impl MatchCandidateRepo {
         .bind(Json(features))
         .bind(run_id)
         .bind(DECLINED_BASIS_KEY)
+        .bind(FAILED_BASIS_KEY)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -491,6 +566,120 @@ impl MatchCandidateRepo {
             .into_iter()
             .map(|(a, b, digest)| ((a, b), digest))
             .collect())
+    }
+
+    /// Note on the candidate of `(claim_a, claim_b)` (in canonical order) that a
+    /// run's call to the verifier failed when it asked what `digest` stands for,
+    /// and return how many failures are counted now. One that follows the last
+    /// counted one within an hour is not counted, and leaves the note as it is. A
+    /// note about another digest starts again at one. A candidate with a verdict on
+    /// `digest` itself is left alone: another run got it while this one's call
+    /// failed.
+    ///
+    /// It writes what [`Self::note_declined`] writes, in place of a note by it.
+    /// `None`: the candidate was left alone, for that verdict or because it is
+    /// decided.
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn note_failed(
+        &self,
+        (claim_a, claim_b): (Uuid, Uuid),
+        score: f32,
+        features: serde_json::Value,
+        run_id: Uuid,
+        digest: &str,
+    ) -> sqlx::Result<Option<i32>> {
+        debug_assert!(claim_a < claim_b, "callers must pass canonical order");
+        sqlx::query_scalar(&format!(
+            "INSERT INTO match_candidates AS m
+                (claim_a, claim_b, score, features, status, matcher_run_id)
+             VALUES ($1, $2, $3, $4::jsonb || jsonb_build_object($6::text,
+                jsonb_build_object('digest', $8::text, 'runs', 1, 'at', now())),
+                'pending', $5)
+             ON CONFLICT (claim_a, claim_b) DO UPDATE SET
+                features = (m.features - $7::text) || jsonb_build_object($6::text, CASE
+                    WHEN m.features -> $6 ->> 'digest' IS DISTINCT FROM $8
+                    THEN EXCLUDED.features -> $6
+                    WHEN {at} > now() - interval '1 hour'
+                    THEN m.features -> $6
+                    ELSE jsonb_build_object('digest', $8, 'at', now(),
+                        'runs', (m.features -> $6 ->> 'runs')::int + 1)
+                END)
+             WHERE m.decided_at IS NULL
+               AND m.features -> $9 ->> 'digest' IS DISTINCT FROM $8
+             RETURNING (m.features -> $6 ->> 'runs')::int",
+            at = failed_at_sql()
+        ))
+        .bind(claim_a)
+        .bind(claim_b)
+        .bind(score)
+        .bind(Json(features))
+        .bind(run_id)
+        .bind(FAILED_BASIS_KEY)
+        .bind(DECLINED_BASIS_KEY)
+        .bind(digest)
+        .bind(VERDICT_BASIS_KEY)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// What [`Self::note_failed`] noted on the undecided candidates of `pairs`
+    /// (each `(least, greatest)`).
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn failed(
+        &self,
+        pairs: &[(Uuid, Uuid)],
+    ) -> sqlx::Result<std::collections::HashMap<(Uuid, Uuid), FailedPair>> {
+        let (a, b): (Vec<Uuid>, Vec<Uuid>) = pairs.iter().copied().unzip();
+        let rows: Vec<(Uuid, Uuid, String, i32, bool)> = sqlx::query_as(&format!(
+            "SELECT m.claim_a, m.claim_b, m.features -> $3 ->> 'digest',
+                    (m.features -> $3 ->> 'runs')::int, {}
+             FROM match_candidates m
+             JOIN unnest($1::uuid[], $2::uuid[]) AS p(a, b)
+               ON m.claim_a = p.a AND m.claim_b = p.b
+             WHERE m.decided_at IS NULL
+               AND m.features -> $3 IS NOT NULL",
+            resting_sql()
+        ))
+        .bind(&a)
+        .bind(&b)
+        .bind(FAILED_BASIS_KEY)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(a, b, digest, runs, resting)| {
+                let noted = FailedPair {
+                    digest,
+                    runs,
+                    resting,
+                };
+                ((a, b), noted)
+            })
+            .collect())
+    }
+
+    /// The claims of the undecided candidates with a note by [`Self::note_failed`],
+    /// each with whether the pair of one of them may be asked about again.
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn claims_with_failures(&self) -> sqlx::Result<Vec<(Uuid, bool)>> {
+        sqlx::query_as(&format!(
+            "SELECT c.id, bool_or(NOT {})
+             FROM match_candidates m
+             CROSS JOIN LATERAL (VALUES (m.claim_a), (m.claim_b)) AS c(id)
+             WHERE m.decided_at IS NULL
+               AND m.features -> $1 IS NOT NULL
+             GROUP BY c.id",
+            resting_sql()
+        ))
+        .bind(FAILED_BASIS_KEY)
+        .fetch_all(&self.pool)
+        .await
     }
 
     pub async fn get(&self, id: Uuid) -> sqlx::Result<MatchCandidateRow> {
@@ -645,8 +834,9 @@ impl MatchCandidateRepo {
     ///   row no longer supports.
     ///
     /// A candidate the verifier declined when it was last asked is refused with
-    /// [`DecideOutcome::VerifierDeclined`], in the flip itself, so a note written
-    /// after the caller's read counts too.
+    /// [`DecideOutcome::VerifierDeclined`], and one whose last call to it failed
+    /// with [`DecideOutcome::VerifierFailed`], in the flip itself, so a note
+    /// written after the caller's read counts too.
     ///
     /// The claim pair comes from the row the flip updated (`RETURNING`), not
     /// from the caller. The edge is written by
@@ -655,9 +845,9 @@ impl MatchCandidateRepo {
     /// at INSERT by `key` (backlog `dae795f8`): the deciding transport's own
     /// key (the MCP server's, the API's), never the deciding agent's. With
     /// `key = None` the edge is written unsigned. On
-    /// `AlreadyDecided`, `VerdictChanged`, `StructuralEndpoint` or
-    /// `VerifierDeclined` nothing is
-    /// written (the transaction rolls back).
+    /// `AlreadyDecided`, `VerdictChanged`, `StructuralEndpoint`,
+    /// `VerifierDeclined` or `VerifierFailed` nothing is written (the
+    /// transaction rolls back).
     ///
     /// # The connection
     ///
@@ -704,21 +894,26 @@ impl MatchCandidateRepo {
              SET status = 'promoted', decided_at = now(), decided_by = $2
              WHERE id = $1 AND status = 'pending'
                AND verifier_verdict IS NOT DISTINCT FROM $3
-               AND features ->> $4 IS NULL
+               AND features -> $4 IS NULL
+               AND features -> $5 IS NULL
              RETURNING claim_a, claim_b",
         )
         .bind(id)
         .bind(by)
         .bind(read_verdict)
         .bind(DECLINED_BASIS_KEY)
+        .bind(FAILED_BASIS_KEY)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((claim_a, claim_b)) = pair else {
             drop(tx);
-            let (status, verdict, declined) = current_decision(&mut *conn, id).await?;
+            let (status, verdict, declined, failed) = current_decision(&mut *conn, id).await?;
             if status == "pending" {
                 if declined {
                     return Ok(DecideOutcome::VerifierDeclined);
+                }
+                if failed {
+                    return Ok(DecideOutcome::VerifierFailed);
                 }
                 return Ok(DecideOutcome::VerdictChanged { verdict });
             }
@@ -1141,13 +1336,15 @@ impl MatchCandidateRepo {
 async fn current_decision(
     conn: &mut sqlx::PgConnection,
     id: Uuid,
-) -> sqlx::Result<(String, Option<String>, bool)> {
+) -> sqlx::Result<(String, Option<String>, bool, bool)> {
     sqlx::query_as(
-        "SELECT status, verifier_verdict, features ->> $2 IS NOT NULL
+        "SELECT status, verifier_verdict, features -> $2 IS NOT NULL,
+                features -> $3 IS NOT NULL
          FROM match_candidates WHERE id = $1",
     )
     .bind(id)
     .bind(DECLINED_BASIS_KEY)
+    .bind(FAILED_BASIS_KEY)
     .fetch_one(&mut *conn)
     .await
 }

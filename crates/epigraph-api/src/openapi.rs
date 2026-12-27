@@ -518,9 +518,10 @@ async fn get_claim_doc() {}
 
 /// Find agents by name (doc stub)
 ///
-/// Case-insensitive, accent-folded name match (plus exact ORCID / ROR id where
-/// the caller may see the profile), ranked `orcid`/`ror` > `exact` > `prefix` >
-/// `trigram`. The body is `{results: [...], candidates_truncated}`; each result
+/// Case-insensitive, accent-folded name match (plus the exact ORCID / ROR id on
+/// the agent's own record, where the caller may see the profile), ranked
+/// `orcid`/`ror` > `exact` > `prefix` > `trigram`. The ORCID a document gives
+/// for an author is not searched: look an ingested author up by name. The body is `{results: [...], candidates_truncated}`; each result
 /// is an agent card (`id`, `display_name`, `kind`, `kind_evidence`, `roles`,
 /// `role_attachments`, `orcid`, `ror_id`, `operator_human`, `created_at`,
 /// `counts`) plus `tier`
@@ -545,7 +546,7 @@ async fn get_claim_doc() {}
     path = "/api/v1/agents/search",
     tag = "agents",
     params(
-        ("name" = String, Query, description = "Name, ORCID or ROR id (2-200 characters)"),
+        ("name" = String, Query, description = "Name, or the ORCID or ROR id on the agent's own record (2-200 characters)"),
         ("kind" = Option<String>, Query, description = "human | llm_agent | system | role | ingest_author | unknown"),
         ("role" = Option<String>, Query, description = "Keep agents holding this role (role:<key> or <key>)"),
         ("limit" = Option<i64>, Query, description = "1-25, default 10"),

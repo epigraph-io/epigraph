@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 epigraph-db = { workspace = true }  # privatization repos and the statement-timeout helper
+epigraph-engine = { workspace = true }  # a plan revert refolds what it gives back, as the visibility acts do
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

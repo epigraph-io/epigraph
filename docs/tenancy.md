@@ -2486,8 +2486,9 @@ own advisory lock (a concurrent run does nothing), and
 `--report-only` prints
 `{"pending","stuck","oldest_age_s","unwalked","oldest_unwalked_age_s","waiting","oldest_waiting_age_s"}`
 read-only for the staleness alert. `unwalked` counts the publicize and share
-acts the replay has not finished following up (`share-with-team.md`, section
-4.6); they are not among `pending`. The replay repairs up to 2,000 claims of an
+acts, and the batches of a privatization plan's revert
+(`cascade.plan_reverted`), that the replay has not finished following up
+(`share-with-team.md`, section 4.6); they are not among `pending`. The replay repairs up to 2,000 claims of an
 act per run. An act that reaches more goes on in the next run from where the
 last one stopped (a `cascade.widening_continued` row, `continued` in the run's
 report), which is no failure.
@@ -2662,12 +2663,19 @@ pretending otherwise:
   to that epoch too. The exposure extends forward in time, not only backward
   over what was already sealed, which is why the window is meant to be short.
 - `epigraph_groups_reseal_required` counts groups whose debt is more than seven
-  days old. Zero is the healthy value; `-1` means the sampler has not run yet.
-  **In this release the series only ever rises.** Nothing clears
-  `reseal_required_at` — rotation deliberately does not, and the re-seal handler
-  that would is not built — so read it as "groups that have ever incurred an
-  unrotated removal older than seven days", not "groups currently owing one". An
-  alert wired to it will not clear when an admin remediates.
+  days old, over every group of the instance (migration 504's
+  `epigraph_groups_reseal_overdue()`, which returns that one number). Zero is the
+  healthy value; `-1` means not measured: the sampler has not run yet, or its
+  last sample took no count. One failed read shows `-1` until the next good
+  sample, so an alert on `< 0` should require several sample intervals.
+  Rotation does not clear `reseal_required_at`. `PrivatizationResealHandler`
+  does, in the `drain_jobs` run after a seal or unseal commit, once no ciphertext
+  row of the group is bound to an older epoch. The routes that enqueue that check
+  answer 501 on a server without a maintenance surface, which is every
+  `bin/server.rs`, so there the mark stays set and the series falls only when a
+  mark is cleared by hand. Read it as "groups with an unrotated removal older
+  than seven days that no re-seal check has cleared"; an alert on it does not
+  clear when an admin rotates.
 
 Nothing re-seals automatically, and that is deliberate. Re-sealing needs the
 group key, which the server does not have and by design will never have. The
@@ -2724,6 +2732,16 @@ walks the plan's items in the mirror order, restores each row's captured
 meet. There is no re-derivation, no re-embedding, and no new code path — which
 is the single strongest argument for `restrict` being the default, and the
 reason it is said out loud here rather than left in a design document.
+
+The numbers go back with the claim. A cached belief nobody changed while the plan
+held the claim stays as it is, with what the claim gives to other claims. One
+that was changed is computed again, or judged, for the readers the claim has
+again, as publicize and share do. In both cases the revert copies the cached
+belief into `truth_value`, so a `truth_value` that somebody set by hand beside a
+cached belief is replaced by that belief, also when nothing was added while the
+plan held the claim. (A claim with no cached belief, and one at the deprecation
+marker, keep theirs.) The value a claim was created with is in its
+`claim.created` event.
 
 `restrict` is right for roughly 95% of privatizations. The threat it does not
 cover — `pg_dump`, physical and logical replicas, filesystem backups, anyone
@@ -2848,7 +2866,8 @@ follow-up plan is previewed. If the rescan **cannot complete**, the plan is stil
 **The restatement log.** Since migration 486 a `decomposes_to` or `derived_from`
 link written between two claims of which exactly one is public also leaves a row
 in `public_restatement_log`: ids, owners, which end is the group's, and who wrote
-it. It refuses nothing, and no route or tool reads it. It exists to measure which
+it (`writer_agent`, `db_role` and `application_name`, a free text the client
+sets). It refuses nothing, and no route or tool reads it. It exists to measure which
 writers make such links. Read it on the maintenance DSN:
 
 ```sql
@@ -2866,7 +2885,11 @@ SELECT l.relationship, l.private_end, l.operation, l.db_role, l.writer_agent,
 ```
 
 A `derived_from` whose `private_end` is `source` is a group's claim that cites a
-public one as its origin. Nothing prunes the table: a maintenance login may read
+public one as its origin. `recorded_at` is the start of the writing transaction,
+so `GROUP BY recorded_at, writer_agent` shows how many rows one transaction
+recorded; each took a subtransaction (migration 507's header). A record that
+fails leaves a server-log WARNING, `public_restatement_log: one row was not
+recorded`, and no row. Nothing prunes the table: a maintenance login may read
 and add rows, and only the table's owner may delete them.
 
 A `seal` plan that costs an author access to their own claims needs
@@ -2947,7 +2970,9 @@ As the previous section says, rotating a group key does not re-encrypt anything.
 Every `claim_encryption` row stays bound to the epoch it was sealed under, and
 `groups.reseal_required_at` is set on member removal to say so. Clearing it
 requires a key holder to run `epigraph-privatize reseal`, which unseals under the
-retired epochs' keys and re-seals under the active one. The server marks and
+retired epochs' keys and re-seals under the active one. That command uses the seal
+and unseal routes, which answer 501 on a server without a maintenance surface
+(every `bin/server.rs`). The server marks and
 measures; it cannot complete the ceremony, and a job that could only ever fail
 is deliberately not built.
 

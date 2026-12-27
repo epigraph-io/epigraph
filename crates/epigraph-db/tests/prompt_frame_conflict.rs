@@ -23,6 +23,10 @@
 //! * 424 refuses to apply over a registration body it was not written from,
 //!   and its undo restores 388's body and drops the read.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
@@ -518,6 +522,7 @@ fn up_to_below(version: i64) -> sqlx::migrate::Migrator {
 async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) -> Result<(), String> {
     let mut conn = pool.acquire().await.expect("acquire");
     let r = migrator.run(&mut *conn).await.map_err(|e| format!("{e:?}"));
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

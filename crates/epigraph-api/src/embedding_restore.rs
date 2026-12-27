@@ -599,9 +599,8 @@ impl epigraph_jobs::EvidenceEmbeddingJobService for EvidenceEmbeddingRestoreServ
 /// claim, so the job waits without using up its attempts. Anything else, for
 /// example a 400 for one text, stays an ordinary failure of the job.
 ///
-/// A refused sign-in is reported by status alone: the provider's body quotes
-/// part of the API key, and this message is stored on the job row and printed
-/// in the drain's report.
+/// A refused sign-in is reported by status alone, which is all its fix needs:
+/// this message is stored on the job row and printed in the drain's report.
 #[cfg(feature = "db")]
 fn provider_job_error(e: epigraph_embeddings::EmbeddingError) -> epigraph_jobs::EmbeddingJobError {
     use epigraph_embeddings::EmbeddingError;
@@ -644,7 +643,7 @@ mod tests {
         use epigraph_embeddings::EmbeddingError;
         use epigraph_jobs::EmbeddingJobError;
         let http = |status_code| EmbeddingError::ApiError {
-            message: "body quoting sk-abc".to_string(),
+            message: "openai: a reason".to_string(),
             status_code,
         };
 
@@ -655,9 +654,9 @@ mod tests {
             };
             assert!(message.contains(&status.to_string()), "{message}");
             assert_eq!(
-                message.contains("sk-abc"),
+                message.contains("a reason"),
                 !matches!(status, 401 | 403),
-                "only a refused sign-in's body is withheld: {message}"
+                "only a refused sign-in is reported by status alone: {message}"
             );
         }
         for down in [

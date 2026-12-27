@@ -489,6 +489,27 @@ impl AtlasMapRepository {
         Ok(())
     }
 
+    /// [`Self::lock_map_for_publish`] for every map there can be (the public
+    /// one and each team's and community's), in group id order: a seal takes it
+    /// before it clears stored runs, so it misses none being published.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the statement fails (`55P03` under a
+    /// `lock_timeout`, while a build holds its map).
+    pub async fn lock_all_maps_for_publish(conn: &mut PgConnection) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended( \
+                 'atlas-map-publish|' || g.id::text || '|' || g.visibility, 0)) \
+               FROM (SELECT id, CASE WHEN kind = 'world' THEN 'public' ELSE 'group' END \
+                              AS visibility \
+                       FROM groups WHERE kind IN ('world', 'team', 'community') \
+                      ORDER BY id OFFSET 0) g",
+        )
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
     /// Hold the publish lock of `map` ([`Self::lock_map_for_publish`]'s key)
     /// for the SESSION, until [`Self::unlock_map_for_build`]: an operator
     /// build (`atlas_meaning apply`, `atlas_links apply`) takes it BEFORE its

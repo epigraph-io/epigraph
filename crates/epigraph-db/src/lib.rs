@@ -96,9 +96,9 @@ pub use label_validation::{
     check_label_bounds, reject_unexpanded_labels, MAX_LABELS_PER_CLAIM, MAX_LABEL_CHARS,
 };
 pub use pool::{
-    apply_statement_timeout, assert_maintenance_privilege, create_pool, create_pool_from_options,
-    create_pool_with_options, lower_local_statement_timeout, maintenance_database_url,
-    maintenance_verdict, probe_maintenance_privilege, probe_maintenance_privilege_conn,
+    apply_statement_timeout, assert_maintenance_privilege, create_pool, create_pool_with_options,
+    lower_local_statement_timeout, maintenance_database_url, maintenance_verdict,
+    probe_maintenance_privilege, probe_maintenance_privilege_conn,
     request_unit_maintenance_dsn_check, resolve_maintenance_url, stamp_transaction_as,
     MaintenanceConn, MaintenanceDsnSource, MaintenancePrivilege, MaintenanceSession,
     MaintenanceVerdict, ScopedConn, ScopedPool, ScopedPoolOptions, ScopedRead, ScopedTx,
@@ -164,9 +164,9 @@ pub use repos::{
     EvidenceSearchResult, EvidenceTenancy, EvidenceToEmbed, EvolveStepResult, ExperimentRepository,
     ExperimentResultRepository, ExperimentResultRow, ExperimentRow, FactorRepository,
     FigureClaimSearchResult, FlatPage, FlatRanking, FlatWorkflowClaim, FrameClaimBeliefHit,
-    FrameRepository, GapChallengeRow, GraphExpansionHit, GraphViewRepository, GroundedNeighbor,
-    GroupKeyEpochRepository, GroupMembershipRepository, GroupRepository, GroupRow,
-    HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
+    FrameRepository, GapChallengeRow, GoalMatchCandidate, GraphExpansionHit, GraphViewRepository,
+    GroundedNeighbor, GroupKeyEpochRepository, GroupMembershipRepository, GroupRepository,
+    GroupRow, HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
     HierarchicalWorkflowRow, HybridCandidates, HybridHit, HybridPage, IncidentEdgeTenancy,
     IndexCounts, InstanceAdminRepository, InstanceAdminRow, KeyEpochRow, LabelQuery,
     LearningEventRepository, LearningEventRow, LevelAndSourceType, LineageHead, LineageRepository,
@@ -280,7 +280,7 @@ pub use repos::{
     SourceAuthor, SourceCursor, SourceDetail, SourceEntry, SourceKind, SourceOverviewRepository,
     SourcePage, SourcePeople, SourcePerson, SourceQuery, SourceScope,
     SOURCES_OVERVIEW_STATEMENT_TIMEOUT, SOURCES_PAGE_DEFAULT, SOURCES_PAGE_MAX, SOURCE_AUTHORS_MAX,
-    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX,
+    SOURCE_PEOPLE_CLAIMS_MAX, SOURCE_PEOPLE_MAX, SOURCE_PEOPLE_STATEMENT_TIMEOUT,
 };
 // The ego/placement reads the Explorer's claim page and graph canvas call.
 pub use repos::{

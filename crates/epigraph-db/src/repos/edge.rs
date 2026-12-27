@@ -579,7 +579,7 @@ const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
 /// exclusive lock while it waits for the chain's rows, so a transaction that
 /// updated an existing head's row and then links that head deadlocks with it.
 /// A claim the transaction itself inserted is exempt: no cascade can name it.
-async fn lock_link_endpoints(
+pub(crate) async fn lock_link_endpoints(
     conn: &mut sqlx::PgConnection,
     source: (Uuid, &str),
     target: (Uuid, &str),
@@ -858,12 +858,12 @@ impl EdgeRepository {
                FROM edges \
               WHERE ((source_id = $1 AND target_id = $2) \
                   OR (source_id = $2 AND target_id = $1)) \
-                AND relationship = $3 AND valid_to IS NULL \
+                AND relationship = ANY($3) AND valid_to IS NULL \
               LIMIT 1",
         )
         .bind(a)
         .bind(b)
-        .bind(canonical_relationship(relationship))
+        .bind(relationship_spellings(relationship))
         .fetch_optional(&mut *conn)
         .await?;
         Ok(row.map(symmetric_edge_row))

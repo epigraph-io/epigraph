@@ -500,7 +500,8 @@ pub async fn add_member(
 /// - 403 Forbidden: missing `groups:admin`, or neither a live admin nor the
 ///   perspective's owner
 /// - 404 Not Found: no such membership
-/// - 409 Conflict: the removal would leave the community with no live admin
+/// - 409 Conflict: the removal would leave the community with no live admin, or
+///   it gave way to a concurrent change (nothing was written; retry)
 #[cfg(feature = "db")]
 pub async fn remove_member(
     _scope: crate::middleware::bearer::RequireScopeGroupsAdmin,
@@ -532,7 +533,17 @@ pub async fn remove_member(
         community_id,
         perspective_id,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        // The trigger lets these through, so the whole removal is undone.
+        if e.lost_to_concurrent_change() {
+            tracing::warn!(%community_id, %perspective_id, "membership removal undone: {e}");
+            // 409 with `code: lock_conflict`, unlike the last admin's refusal.
+            ApiError::from(epigraph_db::lock_conflict_refusal())
+        } else {
+            ApiError::from(e)
+        }
+    })?;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the membership change: {e}"),
     })?;

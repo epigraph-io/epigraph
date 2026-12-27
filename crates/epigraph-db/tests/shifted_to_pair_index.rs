@@ -372,3 +372,31 @@ async fn a_non_claim_endpoint_is_outside_the_pair_index(pool: PgPool) {
         .await
         .expect("so is the duplicate");
 }
+
+/// The pair relationships have one stored spelling each, the one their indexes
+/// are keyed on, so matching `relationship_spellings` finds the link in the way
+/// and nothing else. A row in another spelling holds no pair: the writer gets
+/// through beside it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_in_another_spelling_is_not_the_link_in_the_way(pool: PgPool) {
+    for rel in epigraph_db::repos::edge::PAIR_UNIQUE_RELATIONSHIPS {
+        assert_eq!(
+            epigraph_core::edge::relationships::relationship_spellings(rel),
+            [rel.to_string()],
+            "folding {rel} needs its pair index to cover both spellings first"
+        );
+    }
+    let agent = seed_agent(&pool).await;
+    let a = seed_claim(&pool, agent, "the earlier value").await;
+    let b = seed_claim(&pool, agent, "the later value").await;
+    try_edge(&pool, a, b, "SHIFTED_TO")
+        .await
+        .expect("a row in another spelling");
+    assert!(
+        ingest_writer(&pool, None, b, a)
+            .await
+            .expect("the upper-case row holds no pair"),
+        "the reversal is written"
+    );
+    assert_designed_refusal(ingest_writer(&pool, None, a, b).await, "its reversal");
+}

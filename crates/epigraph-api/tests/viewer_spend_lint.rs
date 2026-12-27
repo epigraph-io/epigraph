@@ -509,12 +509,14 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // gated: the claim is locked through the viewer first, and every BBA and
     // community the folds read takes the viewer. The membership lock reads
     // `community_members` (no row security: ids only, none returned); the
-    // write is each scope's fold, on the stamped transaction.
+    // write is each scope's fold, or the delete of one that has nothing left to
+    // fold, on the stamped transaction.
     (
         "belief.rs",
         "write_scoped_beliefs",
         &[
             "CommunityRepository::lock_communities_of_perspective",
+            "ScopedBeliefRepository::delete_fold",
             "ScopedBeliefRepository::upsert",
         ],
     ),
@@ -711,15 +713,20 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // transaction stamped with the caller's viewer (`state.write_as(&viewer,
     // ..)`, passed as `&mut *tx`): the evidence and edge triggers and WITH
     // CHECK decide the write. The truth update is on it too (backlog d7368e01),
-    // and only for a writer of the convention's owner group.
+    // and only for a writer of the convention's owner group. The new agent takes
+    // the kind of the OAuth client it stands for (backlog 9d4673a0):
+    // `get_by_id_conn` reads that client by the token's own `owner_id`, only for
+    // its `client_type`, and nothing of it is returned.
     (
         "conventions.rs",
         "forget_convention",
         &[
             "AgentRepository::create_conn",
+            "AgentRepository::create_signer_conn",
             "AgentRepository::get_by_public_key",
             "ClaimRepository::update_truth_value",
             "EvidenceRepository::create",
+            "OAuthClientRepository::get_by_id_conn",
             "sqlx::query_scalar(SELECT).fetch_optional",
         ],
     ),
