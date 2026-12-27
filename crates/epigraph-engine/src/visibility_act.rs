@@ -318,8 +318,7 @@ use epigraph_db::errors::RefusalKind;
 use epigraph_db::repos::admin_cascade;
 use epigraph_db::{
     AuthorOutcome, ClaimRepository, DbError, DivergenceRepository, EdgeRepository,
-    EvidenceRepository,
-    HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
+    EvidenceRepository, HypothesisRepository, ScopedBeliefRepository, VisibilityActOutcome,
 };
 pub use epigraph_db::{NarrowOutcome, NarrowTo};
 use uuid::Uuid;
