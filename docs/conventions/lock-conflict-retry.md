@@ -61,7 +61,10 @@ revisions along unless `hull` is false.
   for a deadlock and for a wait that passed the session's `lock_timeout`;
 - the acts that settle a dispute (resolve or withdraw a challenge, resolve a
   conflict) and those that publish, share or narrow claims, for a deadlock;
-- a share, preview included, for a late claim that another change holds.
+- a share, preview included, for a late claim that another change holds;
+- every write of a claim that waited three seconds for the lock that keeps two
+  rows of one text apart, because a document ingest or another write holds it
+  (or, rarely, one whose lock has the same 32-bit key).
 
 A `VIS04` refusal that says a claim changed owner or visibility meanwhile is
 not one of these: nothing was changed there either, but what the act would do

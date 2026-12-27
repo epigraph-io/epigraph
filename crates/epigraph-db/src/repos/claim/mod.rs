@@ -2342,8 +2342,8 @@ fn agents_to_lock_whole(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AgentWait {
     /// At most [`ClaimRepository::AGENT_LOCK_WAIT`], then a refusal the caller
-    /// can retry: every writer but an ingest, and never one that asks for the
-    /// lock exclusively.
+    /// can retry: every writer but an ingest. One that asks for an agent's lock
+    /// exclusively waits for that one as an ingest does.
     GiveUp,
     /// Until the holder commits: an ingest.
     Wait,
@@ -7653,12 +7653,17 @@ impl ClaimRepository {
     ///
     /// # How long a writer waits
     ///
-    /// The wait for an agent's lock is short for every writer but an ingest:
-    /// after [`Self::AGENT_LOCK_WAIT`] it is refused with
-    /// [`crate::errors::lock_conflict_refusal`], and the caller retries. Each
-    /// waiting request holds a connection of the server's pool, and a large
-    /// ingest can take minutes. An ingest waits until the lock is free, and the
-    /// wait for a pair has no limit of its own.
+    /// Every writer but an ingest waits at most [`Self::AGENT_LOCK_WAIT`] for
+    /// its agent's lock, and once more for its pairs and texts, all of them
+    /// together: twice that at worst. It is then refused with
+    /// [`crate::errors::lock_conflict_refusal`], has written nothing, and the
+    /// caller retries. A shorter `lock_timeout` or `statement_timeout` of the
+    /// session holds instead. Each waiting request holds a connection of the
+    /// server's pool, and a large ingest can take minutes. The exception is a
+    /// writer that is no ingest and names so many pairs that it takes an
+    /// agent's lock exclusively: it waits for that one as an ingest does.
+    ///
+    /// An ingest waits for these locks until they are free.
     ///
     /// Two writers of one pair therefore always meet: on the pair, or on the
     /// agent, whatever limit each of them had. The order is the agents' locks in
@@ -7679,33 +7684,29 @@ impl ClaimRepository {
     ///
     /// # Errors
     /// [`crate::errors::lock_conflict_refusal`] when another transaction kept
-    /// the agent's lock too long; `DbError::QueryFailed` if a statement fails.
+    /// the agent's, the pair's or the text's lock too long;
+    /// `DbError::QueryFailed` if a statement fails.
     pub async fn lock_content_hash_agent(
         conn: &mut sqlx::PgConnection,
         content_hash: &[u8],
         agent_id: Uuid,
     ) -> Result<(), DbError> {
-        const PAIR: &str = "SELECT pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), \
-                                                         hashtext(encode($1, 'hex') || $2::text))";
-        let locked: bool = sqlx::query_scalar(
+        let (locked, key): (bool, i32) = sqlx::query_as(
             // `CASE` evaluates its arms in order: the agent's lock, then the
             // pair's. The first arm: a text's lock, which has no agent level.
             // The second: this transaction holds the agent's lock exclusively,
             // which covers the pair. The last: another holds it, or waits for
-            // it.
+            // it. `false`: one of the two is taken.
             "SELECT CASE \
                 WHEN $2 = $4 \
-                THEN pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), \
-                                           hashtext(encode($1, 'hex') || $2::text))::text \
-                     IS NOT NULL \
+                THEN pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup'), k.key) \
                 WHEN $2::text = ANY (string_to_array(current_setting($3, true), ',')) THEN true \
                 WHEN pg_try_advisory_xact_lock_shared(hashtext('epigraph.claim_dedup_agent'), \
                                                       hashtext($2::text)) \
-                THEN pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), \
-                                           hashtext(encode($1, 'hex') || $2::text))::text \
-                     IS NOT NULL \
+                THEN pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup'), k.key) \
                 ELSE false \
-             END",
+             END, k.key \
+               FROM (SELECT hashtext(encode($1, 'hex') || $2::text) AS key OFFSET 0) k",
         )
         .bind(content_hash)
         .bind(agent_id)
@@ -7714,20 +7715,90 @@ impl ClaimRepository {
         .fetch_one(&mut *conn)
         .await?;
         if !locked {
-            Self::share_agents_or_give_up(&mut *conn, &[agent_id]).await?;
-            sqlx::query(PAIR)
-                .bind(content_hash)
-                .bind(agent_id)
-                .execute(&mut *conn)
-                .await?;
+            if agent_id != TEXT_LOCK_HOLDER {
+                Self::lock_claim_author(&mut *conn, agent_id).await?;
+            }
+            Self::lock_keys_or_give_up(&mut *conn, &[key]).await?;
         }
         Ok(())
     }
 
-    /// The longest a writer that is not an ingest waits for an agent's lock
-    /// ("Two levels" on [`Self::lock_content_hash_agent`]). Below the time a
-    /// request waits for a connection of the server's pool, so writers queued
-    /// behind a large ingest do not make an unrelated request fail.
+    /// The pair and text locks of `keys`, which are sorted and distinct, for a
+    /// writer that is not an ingest: without a wait if they are free, else after
+    /// at most [`Self::AGENT_LOCK_WAIT`] for all of them together, or the
+    /// session's own `statement_timeout` or `lock_timeout` if that is shorter.
+    ///
+    /// # Errors
+    /// [`crate::errors::lock_conflict_refusal`] when the time is over: the
+    /// transaction is aborted, so nothing of it is kept.
+    async fn lock_keys_or_give_up(
+        conn: &mut sqlx::PgConnection,
+        keys: &[i32],
+    ) -> Result<(), DbError> {
+        // Each step runs after the one before it and only if that one got its
+        // lock, so the keys taken are the first ones, and the wait below goes on
+        // in the same order.
+        let taken: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE t(i, ok) AS ( \
+                SELECT 1, pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup'), \
+                                                    ($1::int4[])[1]) \
+                 WHERE cardinality($1::int4[]) > 0 \
+                 UNION ALL \
+                SELECT t.i + 1, pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup'), \
+                                                          ($1::int4[])[t.i + 1]) \
+                  FROM t WHERE t.ok AND t.i < cardinality($1::int4[])) \
+             SELECT count(*) FROM t WHERE t.ok",
+        )
+        .bind(keys)
+        .fetch_one(&mut *conn)
+        .await?;
+        let left = &keys[usize::try_from(taken).unwrap_or(0).min(keys.len())..];
+        if left.is_empty() {
+            return Ok(());
+        }
+        // One statement, so its timeout limits all the waits together. An
+        // error's rollback puts the setting back.
+        let before = crate::pool::read_statement_timeout(&mut *conn).await?;
+        crate::pool::lower_local_statement_timeout(&mut *conn, Self::AGENT_LOCK_WAIT).await?;
+        Self::lock_keys(&mut *conn, left).await?;
+        Self::set_statement_timeout(&mut *conn, &before).await
+    }
+
+    /// The pair and text locks of `keys`, in key order, waited for as long as
+    /// the session's timeouts let one statement run.
+    ///
+    /// # Errors
+    /// [`crate::errors::lock_conflict_refusal`] when that time is over.
+    async fn lock_keys(conn: &mut sqlx::PgConnection, keys: &[i32]) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), k.key)::text \
+               FROM (SELECT DISTINCT key FROM unnest($1::int4[]) AS key) k \
+              ORDER BY k.key",
+        )
+        .bind(keys)
+        .execute(&mut *conn)
+        .await
+        .map_err(crate::errors::lock_wait_error)?;
+        Ok(())
+    }
+
+    /// Set `statement_timeout` to `value` until the transaction ends.
+    async fn set_statement_timeout(
+        conn: &mut sqlx::PgConnection,
+        value: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(value)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// The longest a writer that is not an ingest waits for an agent's lock, and
+    /// again for its pairs and texts together ("How long a writer waits" on
+    /// [`Self::lock_content_hash_agent`]). Below the time a request waits for a
+    /// connection of the server's pool, so writers queued behind a large ingest
+    /// do not make an unrelated request fail.
     pub const AGENT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
     /// The lock of `agent` alone, in SHARE mode, as a writer of one of its
@@ -8209,20 +8280,17 @@ impl ClaimRepository {
             .execute(&mut *conn)
             .await?;
         }
-        let pair_keys: Vec<i32> = wanted
+        let mut pair_keys: Vec<i32> = wanted
             .iter()
             .filter(|(agent, _)| !whole.contains(agent))
             .map(|(_, key)| *key)
             .collect();
-        if !pair_keys.is_empty() {
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtext('epigraph.claim_dedup'), k.key)::text \
-                   FROM (SELECT DISTINCT key FROM unnest($1::int4[]) AS key) k \
-                  ORDER BY k.key",
-            )
-            .bind(&pair_keys)
-            .execute(&mut *conn)
-            .await?;
+        pair_keys.sort_unstable();
+        pair_keys.dedup();
+        match wait {
+            _ if pair_keys.is_empty() => {}
+            AgentWait::GiveUp => Self::lock_keys_or_give_up(&mut *conn, &pair_keys).await?,
+            AgentWait::Wait => Self::lock_keys(&mut *conn, &pair_keys).await?,
         }
         Ok(wanted.len())
     }

@@ -21,8 +21,9 @@
 //!   texts of all bulk writers together;
 //! * how long a bulk writer waits for its slots, and that it holds no dedup lock
 //!   meanwhile;
-//! * how long a writer waits for its agent's lock: a single one gives up after
-//!   `AGENT_LOCK_WAIT` and can retry, an ingest waits until it is free.
+//! * how long a writer waits for its agent's lock, and for its pairs and texts:
+//!   a single one gives up after `AGENT_LOCK_WAIT` and can retry, an ingest
+//!   waits until they are free;
 //! * public creates of one text by two agents wait for each other, and which
 //!   of several rows holding the text a create resolves to;
 //! * a public pre-lock takes the texts' locks, which have no lock above them.
@@ -1339,6 +1340,181 @@ async fn an_ingest_waits_longer_than_a_single_writer(pool: PgPool) {
     holder.commit().await.expect("commit");
     for task in tasks {
         task.await.expect("join").expect("granted");
+    }
+}
+
+/// Two texts whose locks have the same key though they differ: `(a, b)`.
+async fn clashing_texts(pool: &PgPool) -> (String, String) {
+    let texts = contents("a text whose key may clash", 200_000);
+    let hashes: Vec<Vec<u8>> = pairs_of(&texts, epigraph_db::TEXT_LOCK_HOLDER)
+        .into_iter()
+        .map(|(hash, _)| hash)
+        .collect();
+    let (a, b): (i64, i64) = sqlx::query_as(
+        "SELECT min(i), max(i) \
+           FROM unnest($1::bytea[]) WITH ORDINALITY AS t(h, i) \
+          GROUP BY hashtext(encode(h, 'hex') || $2::text) HAVING count(*) > 1 \
+          ORDER BY 1 LIMIT 1",
+    )
+    .bind(&hashes)
+    .bind(epigraph_db::TEXT_LOCK_HOLDER)
+    .fetch_one(pool)
+    .await
+    .expect("fixture: 200,000 texts have a clash, always the same");
+    let text = |i: i64| texts[usize::try_from(i - 1).expect("index")].clone();
+    assert_ne!(text(a), text(b));
+    (text(a), text(b))
+}
+
+/// A single write waits for a text's or a pair's lock no longer than for its
+/// agent's: beside an ingest that holds the text, beside an open write of the
+/// same pair, and beside an ingest whose lock only has the same key. It is then
+/// refused with the answer a caller can retry, has written nothing, and its
+/// connection has the settings it came with.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_single_write_gives_up_on_a_taken_pair_or_text(pool: PgPool) {
+    use epigraph_core::TenancyDecl;
+    let (ingester, ingesters) = fixture::seed_agent_with_group(&pool, "wait-a").await;
+    let (writer, writers) = fixture::seed_agent_with_group(&pool, "wait-b").await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let (clash_a, clash_b) = clashing_texts(&pool).await;
+    let public = TenancyDecl::public(writers);
+    for (case, held, holder, held_as, wanted, decl) in [
+        (
+            "text",
+            "one text",
+            ingester,
+            TenancyDecl::public(ingesters),
+            "one text",
+            public,
+        ),
+        (
+            "pair",
+            "one pair",
+            writer,
+            TenancyDecl::group(writers),
+            "one pair",
+            TenancyDecl::group(writers),
+        ),
+        (
+            "clash",
+            &*clash_a,
+            ingester,
+            TenancyDecl::public(ingesters),
+            &*clash_b,
+            public,
+        ),
+    ] {
+        let mut ingest = pool.begin().await.expect("begin");
+        ClaimRepository::lock_new_claims(&mut ingest, &new_claims(&[pair(held, holder)]), held_as)
+            .await
+            .expect("pre-lock");
+        for by_get in [false, true] {
+            let mut conn = pool.acquire().await.expect("conn");
+            sqlx::query("SET statement_timeout = '45min'")
+                .execute(&mut *conn)
+                .await
+                .expect("the session's own setting");
+            let claim = make_claim(wanted, writer);
+            let asked = std::time::Instant::now();
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            let refused = if by_get {
+                gave_up(ClaimRepository::create_or_get(&mut tx, &viewer, &claim, decl).await)
+            } else {
+                gave_up(ClaimRepository::create_strict(&mut tx, &claim, decl).await)
+            };
+            let waited = asked.elapsed();
+            assert!(refused, "{case}, get={by_get}: refused, to be retried");
+            let limit = ClaimRepository::AGENT_LOCK_WAIT;
+            assert!(
+                waited >= limit && waited < limit + Duration::from_secs(2),
+                "{case}, get={by_get}: {waited:?}"
+            );
+            tx.rollback().await.expect("roll back");
+            let after: String = sqlx::query_scalar("SHOW statement_timeout")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("show");
+            assert_eq!(after, "45min", "{case}, get={by_get}");
+            let pid = backend_pid(&mut conn).await;
+            assert_eq!(advisory_locks_of(&pool, pid).await, 0, "nothing is kept");
+            conn.close().await.expect("close");
+        }
+        assert_eq!(rows_of_agent(&pool, writer).await, 0, "{case}");
+        ingest.rollback().await.expect("roll back");
+        // The retry succeeds.
+        let mut tx = pool.begin().await.expect("begin");
+        ClaimRepository::create_strict(&mut tx, &make_claim(wanted, writer), decl)
+            .await
+            .expect("the retry");
+        tx.rollback().await.expect("roll back");
+    }
+}
+
+/// A writer of several pairs that is no ingest takes them in key order and
+/// waits at most `AGENT_LOCK_WAIT` for all of them together, not for each. One
+/// that gets them in time has its own `statement_timeout` back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_of_several_pairs_waits_once_for_all(pool: PgPool) {
+    let texts = contents("several", 6);
+    let mut pairs = Vec::new();
+    for pair in pairs_of(&texts, epigraph_db::TEXT_LOCK_HOLDER) {
+        pairs.push((key_of(&pool, &pair).await, pair));
+    }
+    pairs.sort_unstable();
+    let limit = ClaimRepository::AGENT_LOCK_WAIT;
+    for frees_both in [true, false] {
+        // The third and the fifth key are taken.
+        let mut holders = Vec::new();
+        for i in [2, 4] {
+            let mut tx = pool.begin().await.expect("begin");
+            let (hash, holder) = &pairs[i].1;
+            ClaimRepository::lock_content_hash_agent(&mut tx, hash, *holder)
+                .await
+                .expect("free");
+            holders.push(tx);
+        }
+        let mut conn = pool.acquire().await.expect("conn");
+        let pid = backend_pid(&mut conn).await;
+        let input: Vec<_> = pairs.iter().rev().map(|(_, pair)| pair.clone()).collect();
+        let asked = std::time::Instant::now();
+        let task = tokio::spawn(async move {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            sqlx::query("SET LOCAL statement_timeout = '45min'")
+                .execute(&mut *tx)
+                .await?;
+            ClaimRepository::lock_content_hash_agents(&mut tx, &input).await?;
+            let after: String = sqlx::query_scalar("SHOW statement_timeout")
+                .fetch_one(&mut *tx)
+                .await?;
+            Ok::<_, epigraph_db::DbError>(after)
+        });
+        wait_until_waiting(&pool, pid).await;
+        let mut expected: Vec<(i64, bool)> = pairs[..3]
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _))| (as_objid(*key), i < 2))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(dedup_locks_of(&pool, pid).await, expected, "in key order");
+        let second = holders.pop().expect("two holders");
+        let first = holders.pop().expect("two holders");
+        if !frees_both {
+            tokio::time::sleep((limit / 2).saturating_sub(asked.elapsed())).await;
+        }
+        first.rollback().await.expect("roll back");
+        if frees_both {
+            second.rollback().await.expect("roll back");
+            assert_eq!(task.await.expect("join").expect("granted"), "45min");
+        } else {
+            assert!(gave_up(task.await.expect("join")), "refused");
+            let waited = asked.elapsed();
+            assert!(
+                waited < limit + limit / 3,
+                "one limit for all of them: {waited:?}"
+            );
+            second.rollback().await.expect("roll back");
+        }
     }
 }
 
