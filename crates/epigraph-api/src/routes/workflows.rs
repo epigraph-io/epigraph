@@ -4182,30 +4182,46 @@ async fn api_admin_arm(
     subject: &str,
     refuse: &(dyn Fn(String) -> ApiError + Send + Sync),
 ) -> Result<bool, ApiError> {
-    let (Some(a), Some(caller)) = (auth, caller) else {
-        return Ok(false);
-    };
-    if !a.has_scope("claims:admin") {
-        return Ok(false);
-    }
-    let live = epigraph_db::SecurityEventRepository::admin_grant_is_live(
-        &mut *conn,
-        a.client_id,
-        caller,
-        a.admin_scopes == epigraph_auth::AdminScopePosture::Armed,
-    )
-    .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("could not re-check the admin grant: {e}"),
-    })?;
-    if live {
-        return Ok(true);
+    match live_admin_grant(conn, auth, caller).await? {
+        None => return Ok(false),
+        Some(true) => return Ok(true),
+        Some(false) => {}
     }
     Err(refuse(format!(
         "{subject}; the token carries claims:admin, but its client record grants no live \
          claims:admin to this principal, so the audited admin path refused it (ADM02). Nothing \
          was written."
     )))
+}
+
+/// What the audited admin arm asks of a token (the MCP twin's
+/// `live_admin_grant`): `None` when the request holds no `claims:admin`
+/// authority (no token, no principal, no scope, or an unelevated request while
+/// the admin-scope switch is armed), else whether the token's client record
+/// still grants it to `caller`.
+#[cfg(feature = "db")]
+async fn live_admin_grant(
+    conn: &mut sqlx::PgConnection,
+    auth: Option<&crate::middleware::bearer::AuthContext>,
+    caller: Option<Uuid>,
+) -> Result<Option<bool>, ApiError> {
+    let (Some(a), Some(caller)) = (auth, caller) else {
+        return Ok(None);
+    };
+    if !a.has_scope("claims:admin") {
+        return Ok(None);
+    }
+    epigraph_db::SecurityEventRepository::admin_grant_is_live(
+        &mut *conn,
+        a.client_id,
+        caller,
+        a.admin_scopes == epigraph_auth::AdminScopePosture::Armed,
+    )
+    .await
+    .map(Some)
+    .map_err(|e| ApiError::InternalError {
+        message: format!("could not re-check the admin grant: {e}"),
+    })
 }
 
 /// Record a cross-owner workflow write admitted through the audited admin arm
@@ -4598,9 +4614,21 @@ async fn execute_admitted_ingest<'s>(
     ApiError,
 > {
     let mut admitted: Option<Uuid> = None;
-    // The audited admin act migration 414's plan membership definer re-checks
-    // when the caller was admitted over the existing row through the admin arm.
-    let mut admin_act: Option<epigraph_db::repos::PlanMemberAdminAct> = None;
+    // The audited admin act, for a row of the plan no writer arm admits: a
+    // generation the caller's own group owns may link out of a reused claim
+    // another team owns. Its own check, never implied by the gate's arm. The
+    // plan definers re-check it and audit such a row as `admin`; without it the
+    // row meets their own refusal.
+    let admin_act = match (
+        auth,
+        live_admin_grant(&mut tx, auth, viewer.principal()).await?,
+    ) {
+        (Some(a), Some(true)) => Some(epigraph_db::repos::PlanMemberAdminAct {
+            client_id: a.client_id,
+            token_jti: a.jti,
+        }),
+        _ => None,
+    };
     let result = loop {
         match epigraph_ingest_executor::execute_workflow_ingest_plan_in_group(
             &mut tx, key, plan, extraction, viewer, declared, admitted, admin_act,
@@ -4635,17 +4663,6 @@ async fn execute_admitted_ingest<'s>(
                     decision.grants.push((existing, grant));
                 }
                 admitted = Some(existing);
-                admin_act = auth
-                    .filter(|_| {
-                        decision
-                            .grants
-                            .iter()
-                            .any(|(a, g)| *a == existing && g.is_admin())
-                    })
-                    .map(|a| epigraph_db::repos::PlanMemberAdminAct {
-                        client_id: a.client_id,
-                        token_jti: a.jti,
-                    });
             }
             other => break other.map_err(workflow_ingest_error)?,
         }

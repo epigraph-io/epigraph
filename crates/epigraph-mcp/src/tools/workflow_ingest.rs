@@ -350,9 +350,12 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
     // checked here, on the same transaction, and only if the caller is
     // admitted does the walk run again with that row admitted.
     let mut admitted: Option<uuid::Uuid> = None;
-    // The audited admin act migration 414's plan membership definer re-checks
-    // when the caller was admitted over the existing row through the admin arm.
-    let mut admin_act: Option<epigraph_db::repos::PlanMemberAdminAct> = None;
+    // The audited admin act, for a row of the plan no writer arm admits: a
+    // generation the caller's own group owns may link out of a reused claim
+    // another team owns. Its own check, never implied by the arm above.
+    let admin_act =
+        crate::tools::workflow_authority::plan_admin_act(&mut tx, auth, caller, "workflow_ingest")
+            .await?;
     let result = loop {
         match epigraph_ingest_executor::execute_workflow_ingest_plan_in_group(
             &mut tx,
@@ -389,12 +392,6 @@ pub(crate) async fn execute_workflow_ingest_with_inserted(
                     grants.push((existing, grant));
                 }
                 admitted = Some(existing);
-                admin_act = auth
-                    .filter(|_| grants.iter().any(|(a, g)| *a == existing && g.is_admin()))
-                    .map(|a| epigraph_db::repos::PlanMemberAdminAct {
-                        client_id: a.client_id,
-                        token_jti: a.jti,
-                    });
             }
             other => {
                 break other
