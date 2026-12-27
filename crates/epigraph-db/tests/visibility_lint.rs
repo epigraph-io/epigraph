@@ -4681,7 +4681,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "clear_atlas_runs",
         "WRITE. Private body of `clear_atlas_text_conn` and `clear_atlas_run_since_conn`: replaces \
          sealed nodes' labels and every name in the `atlas_map_levels` documents, and the naming \
-         record in `atlas_map_runs.params`, of runs that drew a sealed claim; it returns owner ids. \
+         record in `atlas_map_runs.params`, of runs that drew a sealed claim; it returns run ids. \
          Which runs go depends on `claim_encryption`, not on who asks.",
     ),
     (
