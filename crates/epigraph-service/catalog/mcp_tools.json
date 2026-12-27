@@ -406,7 +406,7 @@
     "name": "check_already_ingested"
   },
   {
-    "description": "Check CDST sheaf consistency across all claims. Scans every claim's whole in-force epistemic neighbourhood (relationship names matched case-insensitively) and computes per-node consistency radii using restriction maps — identifies claims whose local belief diverges from what their epistemic neighbors would predict. Supporting neighbours (supports, elaborates, specializes, generalizes, corroborates) act as a one-sided floor: a claim is flagged only when its belief sits BELOW the strongest supporter's discounted belief, never for being over-supported. supports, elaborates, specializes and generalizes constrain only their target, not their source; corroborates constrains both ends. Refuting, contradicting and frame neighbours are scored symmetrically. `profile` selects the restriction factors. Returns sections sorted by inconsistency (worst first); `limit` caps the output, not the scan. Use this to find belief staleness, local contradictions, and open-world spread in the knowledge graph.",
+    "description": "Check CDST sheaf consistency across all claims. Scans every claim's whole in-force epistemic neighbourhood (relationship names matched case-insensitively) and computes per-node consistency radii using restriction maps — identifies claims whose local belief diverges from what their epistemic neighbors would predict. Supporting neighbours (supports, elaborates, specializes, generalizes, corroborates) act as a one-sided floor: a claim is flagged only when its belief sits BELOW the strongest supporter's discounted belief, never for being over-supported. supports, elaborates, specializes and generalizes constrain only their target, not their source; corroborates constrains both ends. Refuting, contradicting and frame neighbours are scored symmetrically. `profile` selects the restriction factors. Returns sections sorted by inconsistency (worst first); `limit` caps the output, not the scan. When only rivals linked by alternative_of contradict a claim, its shortfall against its supporters is competition, not an inconsistency: it is left out of the radius and listed in `alternative_competition` with the rivals. Each entry gives `strongest_rival_disbelief` and `claim_disbelief` (1 - Pl): a rival far below the claim's own disbelief explains little of it. Use this to find belief staleness, local contradictions, and open-world spread in the knowledge graph.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -834,7 +834,71 @@
     "name": "create_team_group"
   },
   {
-    "description": "Decide a match candidate: 'promote' marks the row promoted and writes the edge its verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts, and refused for distinct (no truthful edge exists; reject it instead). 'promote' is also refused, with data.code STRUCTURAL_ENDPOINT, when either claim is a structural node (a thesis, section or paragraph, properties.level 0-2), which is never a cross-source match, and with data.code VERIFIER_DECLINED when the verifier declined the pair when it was last asked (verifier_declined: true). 'reject' marks it rejected. To undo a promotion use retire_match_candidate (claims:admin). Honours read-only mode.",
+    "description": "Commit or reject candidate claims, up to 500 in one call, all in one transaction. 'commit' makes each claim an ordinary one and gives the committed edges out of it the evidence they were waiting for, then refolds the claims those edges point at. 'reject' keeps the claim with your reason and it never moves belief. A committed claim whose text another live claim you can read already states is listed in live_twins with that claim's id; both stand. A decision is final. You can decide only claims owned by a group you write for; an id that is not a candidate claim you can decide is left as it is and listed in not_decided, without saying why. Refused, with nothing decided, when ids is empty or over 500, when decision is neither word, or when a rejection has no reason. Edges between the claims are decided separately, with decide_candidate_edges. Honours read-only mode.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "decision": {
+          "description": "'commit' or 'reject', applied to every id",
+          "type": "string"
+        },
+        "ids": {
+          "description": "1 to 500 candidate UUIDs of this tool's kind, from list_candidates. A repeated id counts once.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "description": "Why, up to 2000 characters, stored with each row. Required to reject; optional to commit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ids",
+        "decision"
+      ],
+      "type": "object"
+    },
+    "name": "decide_candidate_claims"
+  },
+  {
+    "description": "Commit or reject candidate edges, up to 500 in one call, all in one transaction. 'commit' puts each edge in force as link_epistemic would have: its evidence is stored from the source claim's belief and each target is refolded once. An edge out of a claim that is itself still a candidate is committed but moves nothing until that claim is committed too (decide_candidate_claims). 'reject' keeps the edge with your reason and it never moves belief. A committed edge that repeats a live link you can read is listed in live_twins with that link's id; both stand. A decision is final. You can decide only edges owned by a group you write for; an id that is not a candidate edge you can decide is left as it is and listed in not_decided, without saying why. Refused, with nothing decided, when ids is empty or over 500, when decision is neither word, or when a rejection has no reason. Requires scope edges:write. Honours read-only mode.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "decision": {
+          "description": "'commit' or 'reject', applied to every id",
+          "type": "string"
+        },
+        "ids": {
+          "description": "1 to 500 candidate UUIDs of this tool's kind, from list_candidates. A repeated id counts once.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "description": "Why, up to 2000 characters, stored with each row. Required to reject; optional to commit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ids",
+        "decision"
+      ],
+      "type": "object"
+    },
+    "name": "decide_candidate_edges"
+  },
+  {
+    "description": "Decide a match candidate: 'promote' marks the row promoted and writes the edge its verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts, and refused for distinct (no truthful edge exists; reject it instead). 'promote' is also refused, with data.code STRUCTURAL_ENDPOINT, when either claim is a structural node (a thesis, section or paragraph, properties.level 0-2), which is never a cross-source match, and with data.code VERIFIER_DECLINED when the verifier declined the pair when it was last asked (verifier_declined: true) or VERIFIER_FAILED when the last call about the pair or one of its claims failed (verifier_failed: true). 'reject' marks it rejected. To undo a promotion use retire_match_candidate (claims:admin). Honours read-only mode.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -890,7 +954,7 @@
     "name": "delete_edge"
   },
   {
-    "description": "Remove a workflow step from the plan of the workflow's latest generation, by step_lineage_id. The latest generation's executes edge into the step is retired (valid_to set): find_workflow, find_workflow_hierarchical, get_workflow_plan, the outcome reports' step_index and add_step's position no longer count it, so the steps after it move up one slot. The step claim itself is not changed (its truth_value is belief, and older generations that share the claim keep it in their plans); history is preserved. A repeat call on a step the plan no longer runs is an error. The step_follows chain is kept whole: the steps before and after the removed one are linked with a new step_follows edge, so they keep their order. add_step with the same text puts the step back at the position it is given (its old step_follows edges are removed first; refused, with nothing written, when they cannot be removed or another generation's shared edges would place it elsewhere). The response lists the retired edge ids (retired_edge_ids). AUTHORITY: removing a step is a retirement: only a live ADMIN of the workflow's owner group may do it (the database re-checks exactly that on the write), and no token scope replaces that; a writer, the recorded submitter, its operator and its delegates are refused with nothing written, and a workflow you cannot read is answered exactly as an unknown canonical_name. On stdio this server's own agent must read the workflow and be a live admin of its owner group. Admitted writes are audited. Details: docs/architecture/mcp-tool-reference.md#delete_step",
+    "description": "Remove a workflow step from the plan of the workflow's latest generation, by step_lineage_id. The latest generation's executes edge into the step is retired (valid_to set): find_workflow, find_workflow_hierarchical, get_workflow_plan, the outcome reports' step_index and add_step's position no longer count it, so the steps after it move up one slot. The step claim itself is not changed (its truth_value is belief, and older generations that share the claim keep it in their plans); history is preserved. A repeat call on a step the plan no longer runs is an error. The step_follows chain is kept whole: the steps before and after the removed one are linked with a new step_follows edge, so they keep their order (unless that order is another team's to state: the pair is then listed in gap_left_open and read by plan_index). add_step with the same text puts the step back at the position it is given (its old step_follows edges are removed first; refused, with nothing written, when they cannot be removed or another generation's shared edges would place it elsewhere). The response lists the retired edge ids (retired_edge_ids). AUTHORITY: removing a step is a retirement: only a live ADMIN of the workflow's owner group may do it (the database re-checks exactly that on the write), and no token scope replaces that; a writer, the recorded submitter, its operator and its delegates are refused with nothing written, and a workflow you cannot read is answered exactly as an unknown canonical_name. On stdio this server's own agent must read the workflow and be a live admin of its owner group. Admitted writes are audited. Details: docs/architecture/mcp-tool-reference.md#delete_step",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1581,7 +1645,7 @@
     "name": "export_provenance_prov_o"
   },
   {
-    "description": "Find a person, an LLM agent or a system identity by NAME (or by exact ORCID / ROR id). Case-, accent- and punctuation-folded; an ORCID matches with or without hyphens or the orcid.org prefix; ranked orcid/ror > exact > prefix > similar (trigram), then oldest first. A PERSON is named only to readers the visibility rule admits (itself, admins, co-members, everyone once it opted in with set_profile_visibility or made a public assertion, readers of what it filed or countersigned); to anyone else it reads as a nameless service principal (display_name oauth:<client row id>, kind unknown, no roles) and is never found by its name or ORCID. Each result: id, display_name, kind (human / llm_agent / system / role / ingest_author / unknown, from evidence you may see), kind_evidence, roles, role_attachments (shown only to the agent, its live human and maintenance sessions), orcid / ror_id (visible profile only), operator_human {id, display_name} (its live operator link, else its client allowance; never an OPERATED_BY edge), linked_identities (on a person), created_at, counts (authored_papers, pending_authored_papers, asserted_claims; only over what you can read, capped at 10000 with capped=true), tier and score. kind and role filters apply before the limit; candidates_truncated=true means more than 200 matched, so narrow the name. Matches display_name only, never contact fields. Same rules as GET /api/v1/agents/search. Details: docs/architecture/mcp-tool-reference.md#find_agent",
+    "description": "Find a person, an LLM agent or a system identity by NAME (or by the exact ORCID / ROR id on its own record; the ORCID a document gives for an author is not searched, so look an ingested author up by name). Case-, accent- and punctuation-folded; an ORCID matches with or without hyphens or the orcid.org prefix; ranked orcid/ror > exact > prefix > similar (trigram), then oldest first. A PERSON is named only to readers the visibility rule admits (itself, admins, co-members, everyone once it opted in with set_profile_visibility or made a public assertion, readers of what it filed or countersigned); to anyone else it reads as a nameless service principal (display_name oauth:<client row id>, kind unknown, no roles) and is never found by its name or ORCID. Each result: id, display_name, kind (human / llm_agent / system / role / ingest_author / unknown, from evidence you may see), kind_evidence, roles, role_attachments (shown only to the agent, its live human and maintenance sessions), orcid / ror_id (visible profile only), operator_human {id, display_name} (its live operator link, else its client allowance; never an OPERATED_BY edge), linked_identities (on a person), created_at, counts (authored_papers, pending_authored_papers, asserted_claims; only over what you can read, capped at 10000 with capped=true), tier and score. kind and role filters apply before the limit; candidates_truncated=true means more than 200 matched, so narrow the name. Matches display_name only, never contact fields. Same rules as GET /api/v1/agents/search. Details: docs/architecture/mcp-tool-reference.md#find_agent",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1603,7 +1667,7 @@
           ]
         },
         "name": {
-          "description": "The name to look up (2 to 200 characters), or an ORCID / ROR id. Case-insensitive and accent-folded: 'jose nunez' finds 'José Núñez'.",
+          "description": "The name to look up (2 to 200 characters), or the ORCID / ROR id on the agent's own record (not one a document gives for its author). Case-insensitive and accent-folded: 'jose nunez' finds 'José Núñez'.",
           "type": "string"
         },
         "role": {
@@ -1779,7 +1843,7 @@
         },
         "viewer_lens": {
           "default": null,
-          "description": "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. Never stored. Cannot be combined with frame_id or perspective_id.",
+          "description": "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. Absent on a compound or a claim with no input you may read. Never stored. Cannot be combined with frame_id or perspective_id.",
           "type": [
             "boolean",
             "null"
@@ -1820,7 +1884,7 @@
         },
         "viewer_lens": {
           "default": null,
-          "description": "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. Never stored. Cannot be combined with frame_id or perspective_id.",
+          "description": "Optional. true adds lensed_belief with kind \"viewer\": this claim's belief folded on read from every input YOU may read, including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. Absent on a compound or a claim with no input you may read. Never stored. Cannot be combined with frame_id or perspective_id.",
           "type": [
             "boolean",
             "null"
@@ -1852,7 +1916,7 @@
     "name": "get_divergence"
   },
   {
-    "description": "Get the immediate graph neighborhood of any node (a claim, paper, workflow, agent, or any other entity type) — the connected edges you can see that are in force (include_retired adds the retired ones; every edge carries valid_to and retired), with optional relationship and direction filters. The node's type is read from its visible edges and returned as node_types; edges are read under each of those types, so a paper's asserts edges or a workflow's executes edges are returned, not only a claim's. truncated: true means more edges matched than limit (at most 200): narrow with relationship or direction. The id of a paper since merged into another copy of the same document answers for that copy when you can read both: node_id is then the surviving paper and resolved_from the id you gave.",
+    "description": "Get the immediate graph neighborhood of any node (a claim, paper, workflow, agent, or any other entity type) — the connected edges you can see that are in force (include_retired adds the retired ones; every edge carries valid_to and retired), with optional relationship and direction filters. The node's type is read from its visible edges and returned as node_types; edges are read under each of those types, so a paper's asserts edges or a workflow's executes edges are returned, not only a claim's. truncated: true means more edges matched than limit (at most 200): narrow with relationship or direction. The id of a paper or an author record since merged into another record of the same document or author answers for that record when you can read both: node_id is then the surviving record and resolved_from the id you gave.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -3459,7 +3523,7 @@
     "name": "ingest_document_spine"
   },
   {
-    "description": "Ingest a hierarchical WorkflowExtraction: persists thesis -> phases -> steps -> operation atoms as claims, with `executes` edges from the root to every planned claim (plan order). All-or-nothing: an error or refusal writes nothing. Re-ingesting an existing canonical_name+generation writes nothing. Returns workflow_id and step_claim_ids, the stored plan's step claims in plan order: entry i is step_index i in the outcome tools; after a re-ingest these are the existing steps. The list ends before the first step you cannot read. Thesis, phase and step claims are scoped to this canonical_name (atoms are shared by text); never reuse the thesis as a phase summary. The caller (OAuth agent over HTTP; this server's agent on stdio) is recorded as submitter and authors each claim it creates (one AUTHORED edge). The submitter is provenance and grants nothing: only a live owner-group writer, or over HTTP the audited claims:admin path, may later add steps or a generation. A new generation links to its parent: the parent_canonical_name row at generation - 1 when it exists, otherwise the highest existing generation of this canonical_name below it, unless parent_canonical_name names another lineage (then no parent). Naming a parent at generation 0 is refused. A generation above 0 with no steps is refused, and so is an extraction with no thesis and no phases. Generation 0 with a thesis and no steps is accepted (the store_workflow scaffold). TENANCY: a NEW workflow is PRIVATE to its owner group by default (your default team, else your home group); a new generation keeps its lineage's visibility. Pass tenancy={visibility: group|public, owner_group_id: G} to choose; the caller itself must be a live writer or admin of G. public alone publishes a new workflow, and is refused on a new generation of a group-private lineage. Reusing a claim private to a group you do not write is refused; reused claims are listed in reused_items when tenancy is given. embed=false (default true) embeds nothing. Authors resolve by name; source.authors[].agent_id or .orcid is refused. Details: docs/architecture/mcp-tool-reference.md#ingest_workflow",
+    "description": "Ingest a hierarchical WorkflowExtraction: persists thesis -> phases -> steps -> operation atoms as claims, with `executes` edges from the root to every planned claim (plan order). All-or-nothing: an error or refusal writes nothing. Re-ingesting an existing canonical_name+generation writes nothing. Returns workflow_id and step_claim_ids, the stored plan's step claims: entry i is step_index i in the outcome tools. Match entries by claim, not by the order you sent: a re-ingest lists the existing steps, and an older generation's order can reorder steps a new one shares with it. The list can be shorter than the plan: it ends at the first step whose position cannot be established, one you cannot read or one after a repeated step or operation text. get_workflow_plan's chain_order lists every step you can read. Thesis, phase and step claims are scoped to this canonical_name (atoms are shared by text); never reuse the thesis as a phase summary. The caller (OAuth agent over HTTP; this server's agent on stdio) is recorded as submitter and authors each claim it creates (one AUTHORED edge). The submitter is provenance and grants nothing: only a live owner-group writer, or over HTTP the audited claims:admin path, may later add steps or a generation. A new generation links to its parent: the parent_canonical_name row at generation - 1 when it exists, otherwise the highest existing generation of this canonical_name below it, unless parent_canonical_name names another lineage (then no parent). Naming a parent at generation 0 is refused. A generation above 0 with no steps is refused, and so is an extraction with no thesis and no phases. Generation 0 with a thesis and no steps is accepted (the store_workflow scaffold). TENANCY: a NEW workflow is PRIVATE to its owner group by default (your default team, else your home group); a new generation keeps its lineage's visibility. Pass tenancy={visibility: group|public, owner_group_id: G} to choose; the caller itself must be a live writer or admin of G. public alone publishes a new workflow, and is refused on a new generation of a group-private lineage. Reusing a claim private to a group you do not write is refused; reused claims are listed in reused_items when tenancy is given. embed=false (default true) embeds nothing. Authors resolve by name; source.authors[].agent_id or .orcid is refused. Details: docs/architecture/mcp-tool-reference.md#ingest_workflow",
     "inputSchema": {
       "$defs": {
         "AuthorEntry": {
@@ -4017,6 +4081,38 @@
     "name": "lint_claim_id_citations"
   },
   {
+    "description": "List the claims and edges waiting for review (candidates) that you can read, oldest first. A candidate is stored but moves no belief until it is committed. Each row gives its kind and id, a claim's content and author or an edge's relationship, source_id and target_id, the owning group, and can_decide: whether you write for that group and so may decide it with decide_candidate_claims or decide_candidate_edges. Filter with kind; page with limit and after (pass back next_cursor, which is absent on the last page). These are not the cross-source match rows of list_match_candidates.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "after": {
+          "description": "The next_cursor of the page before, to read the next one",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Optional: 'claim' or 'edge' to list one kind; both when omitted",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Rows per page (default 50, clamped to 1..=500)",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "list_candidates"
+  },
+  {
     "description": "List all challenges filed against a specific claim. With include_parents=true, also lists the open challenges filed on its decomposes_to parents, each tagged via_parent. A challenge that was settled, or was filed by a later resolution, carries resolutions: each resolution claim's id, author, verdict, and whether it is in_force and disputed.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4042,7 +4138,7 @@
     "name": "list_challenges"
   },
   {
-    "description": "List the BBAs (mass functions) stored for ONE claim on ONE frame, one row per BBA: mass_function_id, source_agent_id, perspective_id, slot_kind, slot_id, masses (as stored, after any reliability discount), combination_method, source_strength, evidence_type, locality_tag, evidence_id, created_at. Read it before submit_ds_evidence: a BBA is keyed on (claim, frame, source agent, perspective_id), so a submission under a perspective_id that one of your agent's rows already holds REPLACES that row. A null perspective_id is a key like any other; a row with a slot_kind (an edge, evidence, assessment or analysis BBA) never holds a submission's key. If you do not know which source_agent_id is yours, treat every listed perspective_id as taken. The list holds the BBAs you may read, whose every source you can read too: cached combinations are not listed, nor are retracted BBAs, which keep their key (submitting there is refused with RT07). So a key that is not listed is not guaranteed free: check write_outcome after submitting. For a hypothesis promoted to research, evidence named on hypothesis_assessment is stored on research_validity: list that frame. Rows come oldest first, (created_at, id), the order of compare_methods' fold_order; page with after = next_cursor until it is null (limit 1 to 100, default 100). No BBA on the frame is an empty list. Read-only.",
+    "description": "List the BBAs (mass functions) stored for ONE claim on ONE frame, one row per BBA: mass_function_id, source_agent_id, perspective_id, slot_kind, slot_id, masses (as stored, after any reliability discount), combination_method, source_strength, evidence_type, locality_tag, evidence_id, created_at. Read it before submit_ds_evidence: a BBA is keyed on (claim, frame, source agent, perspective_id), so a submission under a perspective_id that one of your agent's rows already holds REPLACES that row (or is refused with RT07 when a retracted BBA holds the key too). A null perspective_id is a key like any other; a row with a slot_kind (an edge, evidence, assessment or analysis BBA) never holds a submission's key, and slot_id is given only for an edge or evidence slot whose source was checked for you. If you do not know which source_agent_id is yours, treat every listed perspective_id as taken. The list holds the BBAs you may read, whose every source you can read too: cached combinations are not listed, nor are retracted BBAs, which keep their key (submitting there is refused with RT07). So a key that is not listed is not guaranteed free: check write_outcome after submitting. For a hypothesis promoted to research, evidence named on hypothesis_assessment is stored on research_validity: list that frame. Rows come oldest first, (created_at, id), the order of compare_methods' fold_order; page with after = next_cursor until it is null (limit 1 to 100, default 100). No BBA on the frame is an empty list. Read-only.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -4159,7 +4255,7 @@
     "name": "list_frames"
   },
   {
-    "description": "List match_candidates rows, sorted by score desc. Filter by status (pending|promoted|rejected|stale) or get all. `verifier_declined: true` means the verifier was last asked about the pair and gave no verdict. Use this to triage what the matcher has surfaced.",
+    "description": "List match_candidates rows, sorted by score desc. Filter by status (pending|promoted|rejected|stale) or get all. `verifier_declined: true` means the verifier was last asked about the pair and gave no verdict; `verifier_failed: true` means the last call about the pair or one of its claims failed. Use this to triage what the matcher has surfaced.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -4336,7 +4432,7 @@
           "type": "string"
         },
         "reason": {
-          "description": "Reason for marking duplicate",
+          "description": "Reason for marking duplicate; not kept when either claim is sealed",
           "type": [
             "string",
             "null"
@@ -4441,37 +4537,57 @@
     "name": "memory_health_stats"
   },
   {
-    "description": "Narrow YOUR claims (yours, or an agent's you operate), or undo YOUR OWN share or publicize of someone else's: to: \"group\" takes PUBLIC claims back to their owning group (you must be a live member of it), to: \"private\" takes TEAM claims back to your home group. A person only; undoing a share or publicize needs a registered person's own sign-in. Allowed only when no current reader loses the claims (yours only), or inside the undo window of your OWN publicize_claims or share_claims_with_team of them while nobody outside the narrower audience has built on them; else refused SHR11 or SHR13 and nothing changes. All or nothing; audited. Details: docs/architecture/mcp-tool-reference.md#narrow_claims",
+    "description": "Narrow YOUR claims (yours, or an agent's you operate), or undo YOUR OWN share or publicize of someone else's: to: \"group\" takes PUBLIC claims back to their owning group (you must be a live member of it), to: \"private\" takes TEAM claims back to your home group. A person only; undoing a share or publicize needs a registered person's own sign-in. Allowed only when no current reader loses the claims (yours only), or inside the undo window of your OWN publicize_claims or share_claims_with_team of them while nobody outside the narrower audience has built on them; else refused SHR11 or SHR13 and nothing changes. A workflow your share moved goes back with its claims (workflow_ids: name it; see workflows). Author names your act had shown are hidden again unless something else names them; dry_run: true without a reason lists them and changes nothing (default: acts, and needs a reason). All or nothing; audited. Details: docs/architecture/mcp-tool-reference.md#narrow_claims",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
       "properties": {
         "claim_ids": {
-          "description": "UUIDs to narrow (1 to 500): claims you or an agent you operate wrote, or ones your own share or publicize moved. All or nothing.",
+          "default": [],
+          "description": "UUIDs to narrow (1 to 500): claims you or an agent you operate wrote, or ones your own share or publicize moved. All or nothing. May be empty with workflow_ids.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
+        "dry_run": {
+          "default": null,
+          "description": "true: say what would happen, including which author names would be hidden, and change nothing. Default false: the call acts.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "reason": {
-          "description": "Why. Required, and recorded in the claim.narrowed audit event.",
-          "type": "string"
+          "default": null,
+          "description": "Why; recorded in the claim.narrowed audit event. Required to act. Leave it out with dry_run: true, which refuses it: a server too old to know dry_run then refuses the call instead of acting.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "to": {
           "description": "\"group\": take PUBLIC claims back to their owning group (the inverse of publicize_claims; you must be a live member of that group). \"private\": take TEAM claims back to your home group (the inverse of share_claims_with_team). A public claim goes to \"group\" first.",
           "type": "string"
+        },
+        "workflow_ids": {
+          "default": [],
+          "description": "Only with to: \"private\": UUIDs of workflows your own share_claims_with_team moved into a team (undo.workflow_ids of that call), to take back with their claims. If one cannot go back, nothing changes. A workflow whose claims you take back on your own sign-in without naming it goes back too when it can, and is listed in workflows when it cannot.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "claim_ids",
-        "to",
-        "reason"
+        "to"
       ],
       "type": "object"
     },
     "name": "narrow_claims"
   },
   {
-    "description": "Patch a claim atomically (trace_id, properties JSONB merge, label add/remove). FAST PATH — does NOT emit provenance. Use REST PATCH /api/v1/claims/:id if audit trail required. WHO MAY, on every transport: the whole patch needs control of the group that OWNS the claim (a writer or admin of it; authorship alone is not write authority; a labels-only patch is also admitted by the operator-team label grant), or claims:admin over HTTP; anyone else is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\" and nothing written. All-or-nothing: the whole patch lands or nothing does. A claim you cannot read is reported as not found. A claim owned by a group the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio) cannot write (another agent's claim) is refused with nothing written. With a claims:admin token (HTTP) a claim owned by a group you cannot write is written through the AUDITED ADMIN PATH instead: the write records you (the admin) as principal, never the claim's author, and a security_events audit row (claims.admin_write) names you, your token, the claim and the before/after state; it requires a live claims:admin grant on your token's own client record, and is refused with nothing written otherwise. On an --allow-unauthenticated-http listener the injected context carries claims:admin but no client record, so a claim owned by a group this server cannot write is refused there (ADM02) with nothing written. The response's admin_path field says which path ran.",
+    "description": "Patch a claim atomically (trace_id, properties JSONB merge, label add/remove). A patch made with a token (HTTP) leaves a provenance_log row holding each changed field's value before and after; a stdio call has no token and leaves none. If that row is refused the patch is kept without it; REST PATCH /api/v1/claims/:id leaves the same row and refuses the patch when the row is refused. WHO MAY, on every transport: the whole patch needs control of the group that OWNS the claim (a writer or admin of it; authorship alone is not write authority; a labels-only patch is also admitted by the operator-team label grant), or claims:admin over HTTP; anyone else is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\" and nothing written. All-or-nothing: the whole patch lands or nothing does. A claim you cannot read is reported as not found. A claim owned by a group the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio) cannot write (another agent's claim) is refused with nothing written. With a claims:admin token (HTTP) a claim owned by a group you cannot write is written through the AUDITED ADMIN PATH instead: the write records you (the admin) as principal, never the claim's author, and a security_events audit row (claims.admin_write) names you, your token, the claim and the before/after state; it requires a live claims:admin grant on your token's own client record, and is refused with nothing written otherwise. On an --allow-unauthenticated-http listener the injected context carries claims:admin but no client record, so a claim owned by a group this server cannot write is refused there (ADM02) with nothing written. The response's admin_path field says which path ran.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -5275,6 +5391,14 @@
             "string",
             "null"
           ]
+        },
+        "viewer_lens": {
+          "default": null,
+          "description": "Optional. true adds to each hit you can fold lensed_belief with kind \"viewer\": the claim's belief folded on read from every input YOU may read, including inputs narrower than the claim (an edge co-owned by two of your groups) that the shared belief never folds. Absent on a compound or a claim with no input you may read. Never stored; ranking and min_truth stay on the shared belief. Cannot be combined with frame_id or perspective_id.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -5473,6 +5597,13 @@
           "description": "Embedding space to search, by registered name. Omit for the default,\n`openai-3-small-1536`. Another space is searched only when this server\nhas its embedding provider (rejected otherwise, never answered from the\ndefault); it is echoed as `space`, and `centroid_dim_used` is its\ndimension. Rejected with `diverse=true`, which reads theme centroids\nonly the default space has, and with `centroid_dim`.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "viewer_lens": {
+          "description": "Optional. `true` adds to each hit you can fold `lensed_belief` with\n`kind` `\"viewer\"`: the claim's belief folded on read from every input\nYOU may read, including inputs narrower than the claim (an edge\nco-owned by two of your groups) that the shared belief never folds.\nAbsent on a compound hit (a paragraph with atoms) or one with no input\nyou may read.\nNever stored; retrieval, rerank and `min_truth` stay on the shared\nbelief. Cannot be combined with `frame_id` or `perspective_id`.",
+          "type": [
+            "boolean",
             "null"
           ]
         }
@@ -6023,7 +6154,7 @@
           "type": "string"
         },
         "reason": {
-          "description": "Why the claim is retracted (required; recorded on the retracted_by edge)",
+          "description": "Why the claim is retracted (required; recorded on the retracted_by edge, not kept when either claim is sealed)",
           "type": "string"
         },
         "retracted_by": {
@@ -6198,7 +6329,7 @@
     "name": "set_workflow_portability"
   },
   {
-    "description": "Move PRIVATE claims (owned by your home group: your personal group, or your operator's) into a team you write, so the team's members can read them, with their saved revisions (hull: false: without). PREVIEWS by default: only dry_run: false changes anything. Visibility stays group-only; publicize_claims publishes. Only a registered PERSON, signed in as themselves, with their own live writer or admin membership of the home group (whoever wrote each claim) and of the team; every agent is refused. Refused too: public and team claims, sealed ones (or with sealed evidence, versions or edges), rejected proposals, and a share that would take the claim from someone who reads your home group but not the team. All or nothing, and audited (claim.shared_with_team, with your reason). Evidence and traces move with the claims. So do their authors' names, as recorded by the ingest (`authors` lists them; Details: docs/architecture/mcp-tool-reference.md#publicize_claims). WARNING: the team will be able to read the EARLIER VALUES of everything shared (what each edit replaced), not only the current text. Earlier versions are included by default; hull: false leaves them out, and the shared claims' own old values are still readable then. Undoing the share ends that access. Tell the person this before you send dry_run: false. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} shares a root and what it decomposes_to and supports (by default): every claim reached that you may share moves with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. Returns {results: [{claim_id, outcome: shared, revision_of}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind}, and for a selection or a dry run {dry_run, plan}.",
+    "description": "Move PRIVATE claims (owned by your home group: your personal group, or your operator's) into a team you write, so the team's members can read them, with their saved revisions (hull: false: without). PREVIEWS by default: only dry_run: false changes anything. Visibility stays group-only; publicize_claims publishes. Only a registered PERSON, signed in as themselves, with their own live writer or admin membership of the home group (whoever wrote each claim) and of the team; every agent is refused. Refused too: public and team claims, sealed ones (or with sealed evidence, versions or edges), rejected proposals, and a share that would take the claim from someone who reads your home group but not the team. All or nothing, and audited (claim.shared_with_team, with your reason). Evidence and traces move with the claims. So do their authors' names, as recorded by the ingest (`authors` lists them; Details: docs/architecture/mcp-tool-reference.md#publicize_claims). WARNING: the team will be able to read the EARLIER VALUES of everything shared (what each edit replaced), not only the current text. Earlier versions are included by default; hull: false leaves them out, and the shared claims' own old values are still readable then. Undoing the share ends that access. Tell the person this before you send dry_run: false. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} shares a root and what it decomposes_to and supports (by default): every claim reached that you may share moves with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. A WORKFLOW: workflow_id shares a whole hierarchical workflow (every generation's row, its edges and every plan claim) or nothing; claims shared the other two ways take their workflow's row along once the team can read its whole plan, and workflows lists each row that moved or stayed, with why. Returns {results: [{claim_id, outcome: shared, revision_of}], changed, next_step, undo: {to, claim_ids, workflow_ids}, revisions_left_behind, workflows}, and for a selection or a dry run {dry_run, plan}.",
     "inputSchema": {
       "$defs": {
         "SelectionParams": {
@@ -6288,6 +6419,14 @@
             }
           ],
           "description": "Instead of claim_ids: a root claim and the closure to walk from it (by default what it decomposes_to and supports, outgoing, 3 edges deep). Every claim reached that you may share moves with the root; a claim you may not (public, already a team's, private to a home group you do not write, sealed, superseded) is a boundary: listed with its reason, left untouched, and not walked through. A claim you cannot read is never followed or named. All or nothing, at most 500 claims."
+        },
+        "workflow_id": {
+          "default": null,
+          "description": "Instead of claim_ids or selection: the UUID of a hierarchical workflow (any generation). Shares the WHOLE workflow: every generation's row, its edges, and every thesis, phase and step claim, with every version of its steps, so the team can find and run it, and its writers can add and change steps. All or nothing: refused if any of them may not move. Its execution records and outcome reports go with it, except the ones their reporter owns. Its level-3 operation atoms go too when only this workflow uses them; one (or a version of one) that another workflow or a document also uses, or that you may not share, stays and is listed in plan.workflow.operation_atoms_left. Also moves a workflow whose claims are already the team's and whose row was left behind.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -6299,7 +6438,7 @@
     "name": "share_claims_with_team"
   },
   {
-    "description": "Compute CDST sheaf cohomology — the global inconsistency measure for the knowledge graph. Returns decomposed H¹ with three channels: conflict_h1 (genuine belief contradictions), ignorance_h1 (epistemic staleness), and open_world_h1 (frame incompleteness spread). Use this to assess overall knowledge-graph health and triage which type of inconsistency dominates.",
+    "description": "Compute CDST sheaf cohomology — the global inconsistency measure for the knowledge graph. Returns decomposed H¹ with three channels: conflict_h1 (genuine belief contradictions), ignorance_h1 (epistemic staleness), and open_world_h1 (frame incompleteness spread). A supporting edge into a claim that only its alternative_of rivals contradict is competition, not an obstruction: it is left out of H¹ and listed in `alternative_competition` with the rivals. Each entry gives `strongest_rival_disbelief` and `claim_disbelief` (1 - Pl): a rival far below the target's own disbelief explains little of it. Use this to assess overall knowledge-graph health and triage which type of inconsistency dominates.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -6315,6 +6454,212 @@
       "type": "object"
     },
     "name": "sheaf_cohomology"
+  },
+  {
+    "description": "Store a new claim for review instead of publishing it as settled: the claim is a candidate, and the edges out of it move no other claim's belief until a writer of its owning group commits it with decide_candidate_claims. Takes submit_claim's inputs (content, methodology, evidence_data, evidence_type and confidence are required) and stores the same evidence, trace and visibility. Readers of the owning group can already read it. Unlike submit_claim it never adds to an existing claim: content you already submitted, or a near-duplicate within novelty_threshold, is refused with the existing claim's id and nothing is written. Use submit_claim when no review is wanted. Honours read-only mode.",
+    "inputSchema": {
+      "$defs": {
+        "DatasetEvidenceParams": {
+          "description": "A dataset evidence input (backlog c8beb101): `submit_claim`'s and\n`batch_submit_claims`'s `dataset`, turned into\n`epigraph_core::EvidenceType::Dataset` by `EvidenceType::dataset`, which\nnormalises and validates it.",
+          "properties": {
+            "blob_ids": {
+              "default": [],
+              "description": "Blob store ids of dataset files that were uploaded (optional, at most 64).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "file_count": {
+              "description": "How many files the manifest lists.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "hash_algorithm": {
+              "default": null,
+              "description": "The digest's algorithm (blake3, sha256 or sha512). Optional when manifest_hash carries the prefix; must agree with it when both are given.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "manifest_blob_id": {
+              "default": null,
+              "description": "The blob store id of the manifest, if it was uploaded as a blob (optional).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "manifest_hash": {
+              "description": "The manifest's digest as <algorithm>:<hex>, e.g. blake3:af13... or sha256:e3b0... (bare hex is accepted when hash_algorithm is given). Algorithms: blake3, sha256, sha512. Stored lower-case with its prefix.",
+              "type": "string"
+            },
+            "manifest_uri": {
+              "default": null,
+              "description": "Where the manifest can be fetched, if not at a known name under root_uri (optional).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "root_uri": {
+              "description": "Where the dataset lives: a URI or path naming its root directory (e.g. s3://bucket/campaign/run-0042/). Also stored as the evidence's source_url when the call passes no source_url of its own.",
+              "type": "string"
+            },
+            "sample_id": {
+              "default": null,
+              "description": "An episcience sample id the dataset belongs to (optional).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "total_bytes": {
+              "description": "The summed size in bytes of the files the manifest lists.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "root_uri",
+            "manifest_hash",
+            "file_count",
+            "total_bytes"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "confidence": {
+          "description": "Confidence level 0.0-1.0",
+          "format": "double",
+          "type": "number"
+        },
+        "content": {
+          "description": "The epistemic claim content (e.g. 'Water boils at 100C at standard pressure')",
+          "type": "string"
+        },
+        "dataset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DatasetEvidenceParams"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Structured dataset evidence (optional): the evidence commits to a multi-file dataset by its manifest's digest, so a reader can resolve and verify the data without parsing evidence_data. When given, the evidence row is stored as type \"dataset\" with these fields plus an attestation: this server's Ed25519 signature over them, bound to the evidence and claim ids (returned by get_claim's datasets and get_provenance); evidence_type still types the evidence row as usual (it does not weight the belief; confidence is wired as an agent assessment), and evidence_data is still required (a one-line description of the run is enough). Evidence on one claim is de-duplicated on evidence_data, so two datasets on the same claim need different evidence_data. An invalid dataset refuses the call and writes nothing."
+        },
+        "evidence_data": {
+          "description": "The supporting evidence text. Stored permanently for human audit — not just hashed.",
+          "type": "string"
+        },
+        "evidence_type": {
+          "description": "Evidence type: empirical, statistical, logical, testimonial, circumstantial. Types the evidence row; it does not weight the belief (the number you supply is wired once as an agent assessment, at the testimonial weight)",
+          "type": "string"
+        },
+        "group_id": {
+          "default": null,
+          "description": "Team group UUID for visibility \"team\" (naming it implies \"team\" when visibility is omitted). Refused beside \"private\" or \"public\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "default": [],
+          "description": "Optional labels to attach to the new claim (e.g. ['backlog','bug'])",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "methodology": {
+          "description": "How the claim was derived. Use direct_observation (aliases: observation, observational) when you saw it yourself — a run, a test failure, a measured defect; this is the usual answer for an engineering finding. Other accepted values: instrumental, statistical_analysis, computational, negative_result, bayesian_inference, deductive_logic, theoretical_derivation, formal_proof, inductive_generalization, meta_analysis, abductive, visual_inspection, extraction, legal_document_review, textbook_assertion, expert_elicitation.",
+          "type": "string"
+        },
+        "novelty_threshold": {
+          "default": null,
+          "description": "Semantic novelty gate threshold on ANN cosine distance to the nearest existing (is_current) claim, checked only on genuinely new content (after content-hash dedup). Default 0.05: a nearer match returns the EXISTING claim id instead of inserting a new claim, and this call's evidence corroborates it (an evidence row, its BBA combined into the claim's belief, a CORROBORATED edge from you; the claim's truth_value, labels and content stay its owner's): the response carries deduplicated.by='novelty_gate' and corroboration.evidence_id. If you cannot write that claim, or it has a different visibility than this write, your own claim is inserted instead, labeled 'near-duplicate' when everyone who can read it can also read the match, and corroboration.refused says why. A match in [threshold, 0.15) still inserts but is labeled 'near-duplicate'. Set to 0.0 to always insert (escape hatch) — the 0.15 near-duplicate label still applies. Not needed for recurring status reports: a claim labelled status or telemetry (exact match, any other labels alongside) is never deduplicated by this gate (as if 0.0 were passed), so successive runs that differ only in numbers and dates each persist as their own claim.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "reasoning": {
+          "description": "Why does the evidence support this claim? Explicit reasoning produces richer provenance.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "description": "Source URL, DOI, or reference for the evidence. Optional but strongly recommended.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "visibility": {
+          "default": null,
+          "description": "Who may read the claim: \"team\" (the default), \"private\" or \"public\". Omitted: PRIVATE if your own default is private (set_default_group private: true), else your default team (set_default_group) while you may still write it, else your human operator's default (private, or its team on the same condition), else your only team, else PRIVATE with a visibility_note saying why; never public unless you ask for it. \"team\" writes into group_id, or your default team, and needs a live writer or admin membership of that team, yours or your human operator's (a reader membership is refused and nothing is written). \"private\" is readable only by your home group (your personal group, or your operator's). \"public\" is readable by every authenticated agent. The claim's evidence, trace and edges inherit it. If the same content already exists from you with another visibility, the existing claim is returned unchanged and visibility_note says so. publicize_claims (team admins) and share_claims_with_team change it later.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "content",
+        "methodology",
+        "evidence_data",
+        "evidence_type",
+        "confidence"
+      ],
+      "type": "object"
+    },
+    "name": "stage_candidate_claim"
+  },
+  {
+    "description": "Store a link between two claims for review instead of putting it in force: the edge is a candidate and moves no belief until a writer of its owning group commits it with decide_candidate_edges. Takes link_epistemic's inputs and relationships (not shifted_to), and refuses what it refuses: a claim you cannot read, a self-loop, an unknown relationship. Also refused, with nothing written, when the link already exists or is already waiting for review; a rejected one may be staged again. Returns edge_id and owned_by_caller. Use link_epistemic when no review is wanted. Requires scope edges:write. Honours read-only mode.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "properties": {
+          "additionalProperties": true,
+          "default": null,
+          "description": "Optional JSON object attached to the edge. Keys reserved for a supersession act or the document ingest (for example dedup, supersede_act, ingest_written) are refused, and nothing is written.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "relationship": {
+          "description": "Epistemic relationship type. One of: supports, corroborates, elaborates, generalizes, specializes, contradicts, refutes; or the structural relations that move no belief: cites, qualifies (a scope caveat: the source bounds the conditions under which the target applies; moves no belief), SAME_MEANING_AS (an identity assertion: the two claims say the same thing and both stay current; moves no belief), in that exact upper-case spelling (it replaces EQUIVALENT_TO, which is refused for new edges; existing EQUIVALENT_TO edges still read as this link; for evidence of equivalence, which feeds an evidential_support belief-propagation factor, write the lower-case equivalent_to over POST /api/v1/edges), and shifted_to (temporal succession: the target's value replaced the source's; moves no belief, and recall ranks the source below the target; a pair carries at most one, so the reversal is refused). Use qualifies, not contradicts, for a caveat that limits where the target holds without saying it is false. (supersedes is intentionally NOT accepted — use supersede_claim.)",
+          "type": "string"
+        },
+        "source_claim_id": {
+          "description": "UUID of the source claim (the evidence / asserting side). Written with YOUR agent's authority (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio): a group-private claim of your own group works; a group-private claim you cannot read reports not found, and one owned by a group your agent cannot write is refused, with nothing written.",
+          "type": "string"
+        },
+        "target_claim_id": {
+          "description": "UUID of the target claim (the side whose belief is recomputed). Same authority rule as source_claim_id for the edge itself. A PUBLIC target owned by a group your agent cannot write still gets the edge, but its belief is not moved: the response reports belief_wired=false.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_claim_id",
+        "target_claim_id",
+        "relationship"
+      ],
+      "type": "object"
+    },
+    "name": "stage_candidate_edge"
   },
   {
     "description": "Start a run of a hierarchical workflow: lock one generation and get its frozen plan. Give workflow_id or canonical_name (its live head). Returns run_id, workflow_id, generation, wfd1 and plan (get_workflow_plan's payload). wfd1 is null when the plan has no digest (a nonzero integrity count, or a plan read only as reconstructed): the run still starts and locks the generation, but no plan digest. Pass run_id to report_hierarchical_outcome, which then refuses another generation. The run is visible only to you. With portability set (e.g. \"portable\"), a generation the filter does not admit is refused and no run starts; an older generation is never substituted. This is the authoritative portability check: a marker counts only while the plan you would lock has the wfd1 stored with it, so a plan edited since it was marked (add_step, delete_step, a re-pointing cascade) is unmarked (host-bound) here, even where a finder still lists it as marked.",
@@ -7027,7 +7372,7 @@
       "properties": {
         "cause": {
           "default": null,
-          "description": "correction (default: the old claim was wrong), update (it was right, and what it describes changed) or restatement (the same, reworded). Recorded only.",
+          "description": "correction (the old claim was wrong), update (it was right, and what it describes changed) or restatement (the same, reworded). Recorded only; omitted, it is recorded as not given.",
           "type": [
             "string",
             "null"
@@ -7137,7 +7482,7 @@
     "name": "sweep_semantic_duplicates"
   },
   {
-    "description": "Get aggregate system statistics — claim, evidence, edge, agent, and frame counts. Set detailed=true for breakdowns, including edges_signed / edges_unsigned (readable edges with and without a signature; edges_signed includes signatures made before the edge attestation scheme, so it bounds verifiable edges from above) and claims_signed / claims_unsigned (readable claims with and without a signature; claims_signed counts any stored signature, server attestation or agent signature, by presence and not verification). It also reports the cross-source sweep: cross_source_last_scan_at is when the sweep last marked a claim you can read as scanned (null if never; a sweep that marked none does not move it), and cross_source_never_scanned counts the readable claims it can take (current, embedded, not a document or workflow thesis, section/phase or paragraph/step) but has never scanned.",
+    "description": "Get aggregate system statistics — claim, evidence, edge, agent, and frame counts. Set detailed=true for breakdowns, including edges_signed / edges_unsigned (readable edges with and without a signature; edges_signed includes signatures made before the edge attestation scheme, so it bounds verifiable edges from above) and claims_signed / claims_unsigned (readable claims with and without a signature; claims_signed counts any stored signature, server attestation or agent signature, by presence and not verification). It also reports the cross-source sweep: cross_source_last_scan_at is when the sweep last marked a claim you can read as scanned (null if never; a sweep that marked none does not move it), and cross_source_never_scanned counts the readable claims it can take (current, embedded, not a document or workflow thesis, section/phase or paragraph/step) but has never marked as scanned.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -7154,7 +7499,7 @@
     "name": "system_stats"
   },
   {
-    "description": "Walk the graph from a starting node of any entity type (multi-hop). BFS over outgoing edges with optional relationship filter and truth threshold. Each node reports node_type: 'claim' for a claim (with label, its authored truth_value, and belief_score: the effective Dempster-Shafer belief, the same value recall and recall_with_context report as belief_score, falling back to truth_value for a claim with no DS state), otherwise the type recorded on the edge that reached it ('paper', 'workflow', 'agent', ...), and 'unknown' only when no visible edge records one. The walk continues through non-claim nodes (e.g. paper -> asserts -> claim, workflow -> executes -> claim); min_truth filters claim nodes only, on belief_score. Edges are only those between returned nodes; edges_omitted counts the edges followed to nodes not returned (node limit reached or min_truth filtered), truncated: true means the walk is incomplete: the node limit stopped it, or a node had more than the 200 outgoing edges followed per node (newest first; edges_omitted is then a lower bound). Raise limit if it is below its maximum of 100, otherwise narrow the walk with relationship or max_depth. A start_id naming a paper since merged into another copy of the same document starts at that copy when you can read both: start_id is then the surviving paper and resolved_from the id you gave. A failed read fails the call.",
+    "description": "Walk the graph from a starting node of any entity type (multi-hop). BFS over outgoing edges with optional relationship filter and truth threshold. Each node reports node_type: 'claim' for a claim (with label, its authored truth_value, and belief_score: the effective Dempster-Shafer belief, the same value recall and recall_with_context report as belief_score, falling back to truth_value for a claim with no DS state), otherwise the type recorded on the edge that reached it ('paper', 'workflow', 'agent', ...), and 'unknown' only when no visible edge records one. The walk continues through non-claim nodes (e.g. paper -> asserts -> claim, workflow -> executes -> claim); min_truth filters claim nodes only, on belief_score. Edges are only those between returned nodes; edges_omitted counts the edges followed to nodes not returned (node limit reached or min_truth filtered), truncated: true means the walk is incomplete: the node limit stopped it, or a node had more than the 200 outgoing edges followed per node (newest first; edges_omitted is then a lower bound). Raise limit if it is below its maximum of 100, otherwise narrow the walk with relationship or max_depth. A start_id naming a paper or an author record since merged into another record of the same document or author starts at that record when you can read both: start_id is then the surviving record and resolved_from the id you gave. A failed read fails the call.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
