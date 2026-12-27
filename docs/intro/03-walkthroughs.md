@@ -175,6 +175,11 @@ registers no agent for a git author.
   guess of it against the key without the author key file. `name` is null when
   the git name holds an `@`, as an email address does. A commit credited to its
   own author has no `git_author`.
+- The contributor's email is also taken out of the commit's text and of the pull
+  request's title and body, with every other address in angle brackets
+  (`Signed-off-by: Name <address>`); `(email withheld)` stands in its place. An
+  address of someone else in running text is kept, and the commits of your own
+  authors are stored as written.
 - The claim's content ends with `(commit <first 12 digits of the sha>)`, so two
   contributors' commits with the same header stay two claims.
 - The run prints a `notice:` line for each such commit, and the reconciler logs

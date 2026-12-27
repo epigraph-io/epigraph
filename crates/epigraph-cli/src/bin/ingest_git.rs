@@ -2065,8 +2065,44 @@ fn storable_author_name(name: &str) -> Option<&str> {
     Some(name.trim()).filter(|n| !n.is_empty() && !n.contains('@'))
 }
 
+/// What stands in stored text where [`without_emails`] took an address out.
+const EMAIL_WITHHELD: &str = "(email withheld)";
+
+/// `text` without the addresses in `emails`, in any case, and without any other
+/// address in angle brackets, as a `Signed-off-by: Name <address>` line has.
+/// Such a line stays in the text when it is not in a trailer block of its own
+/// ([`split_trailers`]). Other text with an `@` (`actions/checkout@v4`) is kept.
+fn without_emails(text: &str, emails: &[String]) -> String {
+    let mut text = text.to_string();
+    // A git email need not be an address; a bare word is no address to hide.
+    for email in emails.iter().filter(|e| e.contains('@')) {
+        // ASCII lower-casing keeps every byte offset.
+        let email = email.to_ascii_lowercase();
+        while let Some(at) = text.to_ascii_lowercase().find(&email) {
+            text.replace_range(at..at + email.len(), EMAIL_WITHHELD);
+        }
+    }
+    let is_address = |s: &str| {
+        s.split_once('@')
+            .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
+            && !s.contains(|c: char| c.is_whitespace() || "<:/".contains(c))
+    };
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(open) = rest.find('<') {
+        let (before, tail) = rest.split_at(open + 1);
+        kept.push_str(before);
+        rest = tail;
+        if let Some(close) = rest.find('>').filter(|&end| is_address(&rest[..end])) {
+            kept.push_str(EMAIL_WITHHELD);
+            rest = &rest[close..];
+        }
+    }
+    kept + rest
+}
+
 /// The packet of an outside contributor's commit, credited to (and signed by)
-/// the system agent. It differs from an ordinary commit packet in two ways:
+/// the system agent. It differs from an ordinary commit packet in three ways:
 ///
 /// - `properties.git_author` names who wrote the commit: the git name and the
 ///   public key that `keys` derives from the email. The key is the same for
@@ -2076,12 +2112,27 @@ fn storable_author_name(name: &str) -> Option<&str> {
 /// - The content ends with the short commit hash. The claim store keeps one
 ///   claim per content and agent, so two contributors' commits with the same
 ///   header would otherwise become one claim with one of the two authors.
+/// - The text has no email address of `outside_emails`, the outside
+///   contributors of the run ([`without_emails`]). It is taken out before the
+///   text is hashed and signed.
 fn build_outside_packet(
     commit: &ParsedCommit,
+    outside_emails: &[String],
     keys: &GitAuthorKeys,
     system_agent_id: Uuid,
 ) -> EpistemicPacket {
     let signer = keys.repo_root();
+    let clean = |text: &String| without_emails(text, outside_emails);
+    let clean_all = |texts: &[String]| texts.iter().map(clean).collect::<Vec<_>>();
+    let commit = &ParsedCommit {
+        scope: clean(&commit.scope),
+        claim_text: clean(&commit.claim_text),
+        evidence: clean_all(&commit.evidence),
+        reasoning: clean_all(&commit.reasoning),
+        verification: clean_all(&commit.verification),
+        files_changed: clean_all(&commit.files_changed),
+        ..commit.clone()
+    };
     let mut packet = build_packet(commit, &signer, system_agent_id, None);
     packet.claim.content = format!(
         "{} (commit {})",
@@ -2943,7 +2994,7 @@ fn build_http_client(token: Option<&str>) -> reqwest::Client {
 async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     let client = build_http_client(args.token.as_deref());
     let repo_slug = args.repo_slug.clone().ok_or("--repo-slug required")?;
-    let meta = PrMeta {
+    let mut meta = PrMeta {
         repo_slug: repo_slug.clone(),
         number: args.pr_number.ok_or("--pr-number required")?,
         title: args.pr_title.clone().ok_or("--pr-title required")?,
@@ -3073,6 +3124,18 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         author_ids.get(&hex::encode(key)).copied()
     };
 
+    // The PR node repeats what a contributor wrote about the PR, so the
+    // outside contributors' addresses are taken out of it as well.
+    let outside_emails: Vec<String> = commits
+        .iter()
+        .filter(|c| author_id_of(c).is_none())
+        .map(|c| c.author_email.clone())
+        .collect();
+    if !outside_emails.is_empty() {
+        meta.title = without_emails(&meta.title, &outside_emails);
+        meta.body = without_emails(&meta.body, &outside_emails);
+    }
+
     // Every agent the run writes as, checked before the first write.
     let run_agents = vec![
         RunAgent::keyed(
@@ -3152,7 +3215,7 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             }
             None => (
                 author_keys.repo_root(),
-                build_outside_packet(commit, &author_keys, repo_root_id),
+                build_outside_packet(commit, &outside_emails, &author_keys, repo_root_id),
             ),
         };
         let commit_label = format!("repo:{repo_slug}");

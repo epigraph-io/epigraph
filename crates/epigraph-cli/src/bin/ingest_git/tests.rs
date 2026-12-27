@@ -3716,3 +3716,23 @@ fn a_refs_line_is_read_wherever_the_commit_lint_accepts_it() {
         ["A-B: c", "D-E: f", "Refs: 0a1b2c3d"]
     );
 }
+
+#[test]
+fn only_addresses_are_taken_out_of_an_outside_contributors_text() {
+    let emails = ["ada@example.com".to_string(), "root".to_string()];
+    for (text, kept) in [
+        (
+            "ada@example.com, ADA@EXAMPLE.COM",
+            "(email withheld), (email withheld)",
+        ),
+        ("é <bob@example.com> é", "é <(email withheld)> é"),
+        ("a < b <cy@example.com>", "a < b <(email withheld)>"),
+        // Not addresses: a pinned action, a link, a type, a plain word.
+        ("uses actions/checkout@v4", "uses actions/checkout@v4"),
+        ("<https://example.com/@ada>", "<https://example.com/@ada>"),
+        ("Vec<u8> <@ada> <open", "Vec<u8> <@ada> <open"),
+        ("run as root", "run as root"),
+    ] {
+        assert_eq!(without_emails(text, &emails), kept);
+    }
+}

@@ -593,6 +593,70 @@ async fn outside_commits_with_one_header_keep_a_claim_and_an_author_each(pool: P
     assert_no_email(&pool, &["ada@example.com", "bob@example.com"]).await;
 }
 
+/// An outside contributor's address in the text of a commit or of the PR is not
+/// stored either. A sign-off right after the last bullet is part of that bullet,
+/// and one in a paragraph with other text is part of the section.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outside_contributors_address_in_a_message_is_not_stored(pool: PgPool) {
+    let fx = seed(&pool).await;
+    fx.commit_as(
+        "Ada Example",
+        "ada@example.com",
+        "chore(build): pin the action, by Ada@Example.com\n\n**Evidence:**\n- asked by ada@example.com\n\n\
+         **Reasoning:**\n- keeps actions/checkout@v4\n\n**Verification:**\n- the job passes\n\
+         Signed-off-by: Ada Example <ada@example.com>\n\nSee the job.\n\
+         Co-authored-by: Cy Example <cy@example.com>",
+    );
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = Args {
+        pr_title: Some("Pin the action (ada@example.com)".into()),
+        pr_body: Some("Pins it.\n\nSigned-off-by: Ada Example <ADA@example.com>".into()),
+        ..fx.args(endpoint, token)
+    };
+    run_pr_ingest(&args).await.expect("the run completes");
+
+    let (agent, content, _) = commit_claim(&pool, &fx.sha("HEAD")).await;
+    assert_eq!(agent, fx.repo_root);
+    assert!(
+        content.starts_with("[chore][build] pin the action, by (email withheld) (commit "),
+        "{content}"
+    );
+    let stored: Vec<String> = sqlx::query_scalar("SELECT raw_content FROM evidence")
+        .fetch_all(&pool)
+        .await
+        .expect("read the evidence");
+    for text in [
+        "asked by (email withheld)",
+        "the job passes Signed-off-by: Ada Example <(email withheld)>",
+        "See the job. Co-authored-by: Cy Example <(email withheld)>",
+        "Pins it.\n\nSigned-off-by: Ada Example <(email withheld)>",
+    ] {
+        assert!(stored.iter().any(|s| s == text), "{text:?} in {stored:?}");
+    }
+    let reasons: Vec<String> = sqlx::query_scalar("SELECT explanation FROM reasoning_traces")
+        .fetch_all(&pool)
+        .await
+        .expect("read the reasoning");
+    assert!(
+        reasons.iter().any(|r| r == "keeps actions/checkout@v4"),
+        "{reasons:?}"
+    );
+    assert_no_email(
+        &pool,
+        &[
+            "ada@example.com",
+            "Ada@Example.com",
+            "ADA@example.com",
+            "cy@example.com",
+        ],
+    )
+    .await;
+
+    let before = graph(&pool).await;
+    run_pr_ingest(&args).await.expect("the repeat succeeds");
+    assert!(graph(&pool).await == before, "the repeat changed the graph");
+}
+
 /// The system agent writes the outside commits, so a PR with a new one is
 /// refused before any write when that agent can no longer write, even though
 /// its repository node is stored already.
