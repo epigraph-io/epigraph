@@ -25,6 +25,7 @@
 //! | Verification: bullets| Evidence (Digital) |
 //! | Author email         | Agent              |
 //! | Commit hash          | Content hash       |
+//! | `Refs:` line         | `cites` edge from the commit's claim to each claim it names |
 
 use async_trait::async_trait;
 use epigraph_cli::text::prefix_on_char_boundary;
@@ -325,6 +326,9 @@ Options:
   -r, --repo <PATH>      Path to git repository [default: .]
   -e, --endpoint <URL>    API endpoint [default: http://localhost:8080]
   -k, --agent-key <KEY>   Base64-encoded 32-byte agent key, 'generate', or 'per-author' [default: generate]
+                          A live per-author run asks the server about every
+                          git author first and writes nothing if it would
+                          refuse one
   -n, --dry-run           Parse and display without submitting
   -s, --since <DATE>      Only process commits after this date (YYYY-MM-DD)
   -l, --limit <N>         Maximum number of commits to process
@@ -464,7 +468,8 @@ struct ParsedCommit {
     parent_hashes: Vec<String>,
     files_changed: Vec<String>,
     /// The message's trailer block (`Key: value` lines), e.g.
-    /// `Epigraph-Orchestrator-Id: <uuid>`; never part of a section.
+    /// `Epigraph-Orchestrator-Id: <uuid>`; never part of a section. Also every
+    /// `Refs:` line outside that block ([`commit_trailers`]).
     trailers: Vec<String>,
 }
 
@@ -648,7 +653,7 @@ impl LlmEnricher {
 
         // Parse response as Vec<ExtractedRelationship>
         let relationships: Vec<prompts::ExtractedRelationship> =
-            serde_json::from_value(response)
+            epigraph_cli::enrichment::llm_client::typed_answer(response)
                 .map_err(|e| format!("Failed to parse LLM relationship response: {e}"))?;
 
         // Validate and filter
@@ -866,6 +871,26 @@ fn split_trailers(message: &str) -> (String, Vec<String>) {
     let body = lines[..last_blank].join("\n").trim_end().to_string();
     let trailers = block.iter().map(|l| l.trim().to_string()).collect();
     (body, trailers)
+}
+
+/// The value of a `Refs:` line, the key in any case and at the start of the
+/// line, as the commit lint reads one (`REFS_RE` in commit-message-lint.py).
+fn refs_value(line: &str) -> Option<&str> {
+    let (key, value) = line.split_once(':')?;
+    key.eq_ignore_ascii_case("Refs").then_some(value)
+}
+
+/// The trailer block of `message`, and after it the `Refs:` lines that stand
+/// elsewhere in the message: most commits put theirs in a paragraph of its own
+/// above the block, and the commit lint accepts it anywhere.
+fn commit_trailers(message: &str) -> Vec<String> {
+    let (body, mut trailers) = split_trailers(message);
+    trailers.extend(
+        body.lines()
+            .filter(|l| refs_value(l).is_some())
+            .map(|l| l.trim_end().to_string()),
+    );
+    trailers
 }
 
 /// Strip a list marker (`- `, `* `, `+ `, `1. `, `1) `) from a trimmed line.
@@ -1088,7 +1113,7 @@ fn parse_git_log_output(output: &str) -> Result<Vec<ParsedCommit>, String> {
 
         let (commit_type, scope, claim_text, evidence, reasoning, verification) =
             parse_commit_message(message);
-        let (_, trailers) = split_trailers(message);
+        let trailers = commit_trailers(message);
 
         commits.push(ParsedCommit {
             hash,
@@ -1591,6 +1616,194 @@ fn extract_references(text: &str) -> References {
     r
 }
 
+/// The idempotency key of a commit's packet.
+fn commit_key(hash: &str) -> String {
+    format!("git:{hash}")
+}
+
+/// The idempotency key of a repository node's packet.
+fn repo_key(repo_slug: &str) -> String {
+    format!("repo:{repo_slug}")
+}
+
+/// The idempotency key of a PR node's packet.
+fn pr_key(meta: &PrMeta) -> String {
+    format!("pr:{}#{}", meta.repo_slug, meta.number)
+}
+
+/// The server's answer to "may this token write as that agent".
+#[derive(Debug, Deserialize)]
+struct AuthorNaming {
+    agent_id: Option<Uuid>,
+    verdict: String,
+    caller_bound: bool,
+    /// Whether this token's agent has stored the packet asked about, whose
+    /// repeat is then answered from its record whatever the verdict.
+    stored: bool,
+}
+
+/// One agent a run writes as.
+struct RunAgent {
+    /// How a refusal names it.
+    who: String,
+    /// The query parameter that names it to the server, `public_key` or
+    /// `agent_id`, and its value.
+    param: &'static str,
+    value: String,
+    /// The idempotency keys of the packets the run submits in its name.
+    packets: Vec<String>,
+}
+
+impl RunAgent {
+    fn keyed(who: String, signer: &AgentSigner, packets: Vec<String>) -> Self {
+        Self {
+            who,
+            param: "public_key",
+            value: hex::encode(signer.public_key()),
+            packets,
+        }
+    }
+
+    /// Ask the server whether this token may write as the agent, and whether
+    /// it has stored `packet`. The server writes nothing, and answers for a
+    /// key it has not registered too.
+    async fn ask(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &str,
+        packet: Option<&str>,
+    ) -> Result<AuthorNaming, String> {
+        let mut query = vec![(self.param, self.value.as_str())];
+        query.extend(packet.map(|key| ("idempotency_key", key)));
+        let resp = client
+            .get(format!("{endpoint}/api/v1/agents/author-naming"))
+            .query(&query)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("author check failed, nothing was written: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "author check {status}, nothing was written (the server must have \
+                 GET /api/v1/agents/author-naming): {}",
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+        resp.json()
+            .await
+            .map_err(|e| format!("decode author check, nothing was written: {e}"))
+    }
+
+    /// Whether every packet of the agent is stored already, so that the run
+    /// only repeats them.
+    async fn only_repeats(&self, client: &reqwest::Client, endpoint: &str) -> Result<bool, String> {
+        for packet in &self.packets {
+            if !self.ask(client, endpoint, Some(packet)).await?.stored {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The git authors of `commits`, each with the packets of its commits.
+fn commit_authors(keys: &GitAuthorKeys, commits: &[ParsedCommit]) -> Vec<RunAgent> {
+    let mut authors: Vec<RunAgent> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for c in commits {
+        let at = *seen
+            .entry(c.author_email.trim().to_ascii_lowercase())
+            .or_insert_with(|| {
+                authors.push(RunAgent::keyed(
+                    format!("git author {} <{}>", c.author_name, c.author_email),
+                    &keys.author(&c.author_email),
+                    Vec::new(),
+                ));
+                authors.len() - 1
+            });
+        authors[at].packets.push(commit_key(&c.hash));
+    }
+    authors
+}
+
+/// Why the server refuses an agent, for the operator who reads the refusal.
+fn refusal_reason(verdict: &str) -> &str {
+    match verdict {
+        "no_such_agent" => "no such agent",
+        "unbound" => "linked to no live human operator",
+        "retired" => "its operator link was retired, which is permanent",
+        "other_human" => "belongs to another human than this token's agent",
+        "author_revoked" => "its membership of its own group was revoked",
+        "not_writable" => {
+            "its claims would go to a group this token's agent does not write (its default, or \
+             its human's, is private or another team, or it is linked to no human)"
+        }
+        "no_role_holder" => "acts for a role that has no live holder",
+        other => other,
+    }
+}
+
+/// Check every agent a run writes as before the run's first write, and refuse
+/// the run naming all of those the server would refuse (backlog 95e46610).
+/// Without it a run stopped at the first such packet, with the nodes before it
+/// already written. A refused agent does not stop a run that only repeats
+/// packets already stored in its name.
+///
+/// Registers nobody: an author the server does not know is listed with the
+/// public key to register. A check that gets no answer refuses the run too,
+/// since the answer is what the run needs in order to start.
+async fn check_run_authors(
+    client: &reqwest::Client,
+    endpoint: &str,
+    agents: &[RunAgent],
+) -> Result<(), String> {
+    let mut refused = Vec::new();
+    let mut retired = false;
+    for agent in agents {
+        let answer = agent.ask(client, endpoint, None).await?;
+        if answer.verdict == "admitted" || agent.only_repeats(client, endpoint).await? {
+            continue;
+        }
+        if answer.verdict == "unbound" && !answer.caller_bound {
+            return Err(
+                "nothing was written: the agent this token acts as is bound to no human \
+                 operator, so it can write as no author. Set it up as the \"Non-interactive \
+                 service filer\" of docs/tenancy.md first"
+                    .to_string(),
+            );
+        }
+        retired |= answer.verdict == "retired";
+        let id = match answer.agent_id {
+            Some(id) => format!("agent {id}"),
+            None => format!("not registered, {} {}", agent.param, agent.value),
+        };
+        refused.push(format!(
+            "  - {}: {id}: {}",
+            agent.who,
+            refusal_reason(&answer.verdict)
+        ));
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let retired = if retired {
+        "\nA retired link cannot be restored, and `epigraph-operator link` leaves it retired. \
+         Name another orchestrator if it is the orchestrator's. Otherwise only a new author key \
+         file helps: it gives the system agent and every git author a new agent to link."
+    } else {
+        ""
+    };
+    Err(format!(
+        "nothing was written: {} of the {} agents this run writes as would be refused:\n{}\n\
+         What to do for each is in docs/intro/03-walkthroughs.md (\"Before the first live run\"). \
+         Link an agent only to the human who runs it, never an outside contributor's.{retired}",
+        refused.len(),
+        agents.len(),
+        refused.join("\n")
+    ))
+}
+
 /// Per-author agent state: each unique git author gets their own signer and agent ID
 struct AuthorAgent {
     signer: AgentSigner,
@@ -1826,7 +2039,7 @@ fn build_packet(
         content: claim_content,
         initial_truth: Some(commit.commit_type.initial_truth(has_verification)),
         agent_id,
-        idempotency_key: Some(format!("git:{}", commit.hash)),
+        idempotency_key: Some(commit_key(&commit.hash)),
         properties: Some(properties),
         labels: Vec::new(), // set by submit_find_or_create at creation
     };
@@ -1882,7 +2095,7 @@ fn build_repo_packet(repo_slug: &str, agent_id: Uuid, signer: &AgentSigner) -> E
             content,
             initial_truth: Some(0.95),
             agent_id,
-            idempotency_key: Some(format!("repo:{repo_slug}")),
+            idempotency_key: Some(repo_key(repo_slug)),
             properties: Some(serde_json::json!({
                 "source": "git-history", "node": "repo", "repo": repo_slug
             })),
@@ -1946,7 +2159,7 @@ fn build_pr_packet(meta: &PrMeta, orchestrator_id: Uuid) -> EpistemicPacket {
             content,
             initial_truth: Some(0.8),
             agent_id: orchestrator_id,
-            idempotency_key: Some(format!("pr:{}#{}", meta.repo_slug, meta.number)),
+            idempotency_key: Some(pr_key(meta)),
             properties: Some(serde_json::json!({
                 "source": "git-history", "node": "pr",
                 "repo": meta.repo_slug, "pr_number": meta.number,
@@ -2448,6 +2661,118 @@ async fn link_resolutions(
     Ok(linked)
 }
 
+// =============================================================================
+// REFS LINKING
+// =============================================================================
+
+/// The claim ids that the `Refs:` lines among `trailers` name, lower-cased and
+/// without repeats: a UUID, or its first 8 hex digits. The other forms the
+/// protocol allows (a numbered ruling, an issue or pull request number) and any
+/// other word ("backlog", "and") name no claim id and are left out.
+fn refs_claim_ids(trailers: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for word in trailers
+        .iter()
+        .filter_map(|line| refs_value(line))
+        .flat_map(|v| v.split(|c: char| c.is_whitespace() || c == ',' || c == ';'))
+        .filter(|w| !w.contains('#'))
+        .flat_map(|w| w.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_'))
+    {
+        let short = word.len() == 8 && word.chars().all(|c| c.is_ascii_hexdigit());
+        let full = word.len() == 36 && word.parse::<Uuid>().is_ok();
+        let id = word.to_ascii_lowercase();
+        if (short || full) && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// The one claim that `id` ([`refs_claim_ids`]) names among those the caller
+/// may read. `None` when there is none, or when a short id fits more than one:
+/// the server gives a claim the caller cannot read the answer it gives an id
+/// that does not exist, and so does this.
+///
+/// # Errors
+/// The question was not answered (network, or a status that is no answer).
+async fn resolve_ref(
+    client: &reqwest::Client,
+    endpoint: &str,
+    id: &str,
+) -> Result<Option<Uuid>, String> {
+    if let Ok(uuid) = id.parse::<Uuid>() {
+        return Ok(claim_exists(client, endpoint, uuid).await?.then_some(uuid));
+    }
+    let resp = client
+        .get(format!("{endpoint}/api/v1/resolve/prefix"))
+        .query(&[("prefix", id), ("kind", "claim"), ("limit", "2")])
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("look up id {id}: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!(
+            "look up id {id}: {status}: {}",
+            resp.text().await.unwrap_or_default()
+        ));
+    }
+    let answer: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("decode the answer for id {id}: {e}"))?;
+    let matches = answer["matches"]
+        .as_array()
+        .ok_or_else(|| format!("look up id {id}: no `matches` list in the answer"))?;
+    match matches.as_slice() {
+        [one] => one["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .map(Some)
+            .ok_or_else(|| format!("look up id {id}: a match without an id")),
+        _ => Ok(None),
+    }
+}
+
+/// Create `commit --cites--> claim` for every claim the commit's `Refs:` lines
+/// name, datestamped at commit time, and return how many there are. `cites` is
+/// belief-neutral, and says no more than the line does: only a resolving word
+/// makes a `RESOLVED_BY` edge ([`extract_references`]). An id that names no
+/// claim the caller may read is reported on stderr and is not an error.
+///
+/// # Errors
+/// A lookup or an edge failed. Both are safe to repeat.
+async fn link_refs(
+    client: &reqwest::Client,
+    endpoint: &str,
+    commit: &ParsedCommit,
+    commit_claim_id: Uuid,
+) -> Result<usize, String> {
+    let mut linked = 0;
+    for id in refs_claim_ids(&commit.trailers) {
+        let Some(target) = resolve_ref(client, endpoint, &id).await? else {
+            eprintln!(
+                "{}: Refs {id}: names no single claim this caller can read; not linked",
+                prefix_on_char_boundary(&commit.hash, 12)
+            );
+            continue;
+        };
+        if target != commit_claim_id {
+            link_edge(
+                client,
+                endpoint,
+                commit_claim_id,
+                target,
+                "cites",
+                Some(&commit.date),
+            )
+            .await?;
+            linked += 1;
+        }
+    }
+    Ok(linked)
+}
+
 /// Resolve semantic edges from enrichment data and submit them as API edges.
 ///
 /// For each commit's enrichment, maps `target_hash` → `claim_id` via the
@@ -2609,6 +2934,16 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             commits.len(),
             refs
         );
+        for c in &commits {
+            let ids = refs_claim_ids(&c.trailers);
+            if !ids.is_empty() {
+                println!(
+                    "[dry-run] {} cites {}",
+                    prefix_on_char_boundary(&c.hash, 12),
+                    ids.join(", ")
+                );
+            }
+        }
         return Ok(());
     }
 
@@ -2655,6 +2990,23 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         );
     }
 
+    // Every agent the run writes as, checked before the first write.
+    let mut run_agents = vec![
+        RunAgent::keyed(
+            "the repository's system agent".to_string(),
+            &author_keys.repo_root(),
+            vec![repo_key(&repo_slug)],
+        ),
+        RunAgent {
+            who: "the PR's orchestrator".to_string(),
+            param: "agent_id",
+            value: orchestrator_id.to_string(),
+            packets: vec![pr_key(&meta)],
+        },
+    ];
+    run_agents.extend(commit_authors(&author_keys, &commits));
+    check_run_authors(&client, &args.endpoint, &run_agents).await?;
+
     // 2) Repo root node, attributed to a fixed system agent (NOT the per-PR
     //    orchestrator). Keying on the orchestrator made the repo node's
     //    (content_hash, agent_id) vary per PR, defeating the server's find-or-create
@@ -2695,6 +3047,7 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
 
     // 4) Commit children, attributed to their (stable) git-author agents.
     let mut author_cache = std::collections::HashMap::new();
+    let mut commit_ids = Vec::with_capacity(commits.len());
     for commit in &commits {
         let (signer, author_id) = resolve_author_agent(
             &client,
@@ -2725,13 +3078,21 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             Some(&commit.date),
         )
         .await?;
+        commit_ids.push(commit_id);
     }
 
     // 5) Resolution links (PR-level): create the RESOLVED_BY edges for the
     //    references gathered above (UUID refs + PR-number citations).
     let linked = link_resolutions(&client, &args.endpoint, pr_id, &refs, &meta.merged_at).await?;
+
+    // 6) Refs links (commit-level): each commit cites the claims its `Refs:`
+    //    lines name. Last, so that a failure here leaves the rest written.
+    let mut cited = 0;
+    for (commit, id) in commits.iter().zip(commit_ids) {
+        cited += link_refs(&client, &args.endpoint, commit, id).await?;
+    }
     println!(
-        "PR #{}: repo={repo_id} pr={pr_id} commits={} resolved_links={linked}",
+        "PR #{}: repo={repo_id} pr={pr_id} commits={} resolved_links={linked} refs_links={cited}",
         meta.number,
         commits.len()
     );
@@ -2846,6 +3207,17 @@ async fn main() {
     } else {
         GitAuthorKeys::ephemeral()
     };
+
+    // Per-author mode writes as every git author, so all of them are checked
+    // before the run registers or submits anything, as in PR mode.
+    if primary_signer.is_none() && !args.dry_run {
+        let client = build_http_client(args.token.as_deref());
+        let authors = commit_authors(&author_keys, &commits);
+        if let Err(e) = check_run_authors(&client, &args.endpoint, &authors).await {
+            eprintln!("per-author ingest failed: {e}");
+            std::process::exit(1);
+        }
+    }
 
     // Agent management: single shared agent or per-author agents
     let mut registry = AgentRegistry::new(author_keys);
@@ -2989,6 +3361,10 @@ async fn main() {
                 packet.claim.initial_truth.unwrap_or(0.0),
             );
             println!("  Files changed: {}", commit.files_changed.len());
+            let refs = refs_claim_ids(&commit.trailers);
+            if !refs.is_empty() {
+                println!("  Cites: {}", refs.join(", "));
+            }
 
             // Show detected relationships
             if let Some(challenged) = tracker.find_challenged_feat(commit) {
@@ -3043,6 +3419,10 @@ async fn main() {
     )
     .await;
 
+    // `cites` edges of the commits' `Refs:` lines.
+    let mut refs_linked = 0;
+    let mut refs_failed = 0;
+
     // Provenance the run could not record: the claims are stored all the same.
     let mut provenance_failed = 0;
     if let Some(ref id) = activity_id {
@@ -3073,6 +3453,14 @@ async fn main() {
                 );
                 tracker.record(commit, result.claim_id);
                 submitted += 1;
+
+                match link_refs(&client, &args.endpoint, commit, result.claim_id).await {
+                    Ok(n) => refs_linked += n,
+                    Err(e) => {
+                        eprintln!("{progress} Refs not linked: {e}");
+                        refs_failed += 1;
+                    }
+                }
 
                 // Create edge: Activity --generated--> Claim
                 if let Some(act_id) = activity_id {
@@ -3110,6 +3498,10 @@ async fn main() {
         "\nClaim ingestion: {submitted} submitted, {skipped} skipped, {failed} failed, {} total",
         packets.len()
     );
+
+    if refs_linked > 0 || refs_failed > 0 {
+        println!("Refs links: {refs_linked} linked, {refs_failed} commit(s) failed");
+    }
 
     // Submit semantic edges discovered by enrichment
     let total_edges = count_semantic_edges(&enrichments);
@@ -3149,7 +3541,7 @@ async fn main() {
     }
     println!("\nIngestion complete.");
 
-    if failed > 0 || provenance_failed > 0 {
+    if failed > 0 || refs_failed > 0 || provenance_failed > 0 {
         std::process::exit(1);
     }
 }
@@ -3166,8 +3558,22 @@ enum Submission {
     Failed(String),
 }
 
-/// Submit one packet. A 429 or a 5xx is tried again after 1, 2 and 4 seconds;
-/// a packet still refused then is a failed one.
+/// Whether an answer to `POST /api/v1/submit/packet` is worth sending the
+/// packet again: a 429, a 5xx, or the 409 whose `details.code` says the
+/// database stopped the submission over a lock and kept nothing of it
+/// ([`epigraph_core::lock_conflict`]). No other 409, whatever its words.
+fn packet_answer_is_retryable(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+        || (status == reqwest::StatusCode::CONFLICT
+            && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|answer| {
+                answer["details"]["code"] == epigraph_core::lock_conflict::LOCK_CONFLICT_CODE
+            }))
+}
+
+/// Submit one packet. An answer worth another try
+/// ([`packet_answer_is_retryable`]) gets one after 1, 2 and 4 seconds; a
+/// packet still refused then is a failed one.
 async fn submit_with_retry(
     client: &reqwest::Client,
     url: &str,
@@ -3198,8 +3604,7 @@ async fn submit_with_retry(
             return Submission::Invalid(body);
         }
         let error = format!("HTTP {status}: {body}");
-        let retryable =
-            status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        let retryable = packet_answer_is_retryable(status, &body);
         match delays.next().filter(|_| retryable) {
             Some(delay) => {
                 eprintln!("{progress} {error}; trying again in {delay} s");

@@ -71,7 +71,7 @@ impl IngestHost for CliHost {
     }
 }
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "ingest-document",
     about = "Ingest a DocumentExtraction JSON into a target EpiGraph database"

@@ -321,8 +321,12 @@ async fn write_claim(
     );
     let decl = TenancyDecl::public(group);
     let created = match writer {
-        "create" => ClaimRepository::create_signed_reporting_conn(conn, &claim, decl, None).await,
-        "ingest" => ClaimRepository::create_signed_converging_conn(conn, &claim, decl, None).await,
+        "create" => {
+            ClaimRepository::create_signed_reporting_conn(conn, &claim, decl, None, None).await
+        }
+        "ingest" => {
+            ClaimRepository::create_signed_converging_conn(conn, &claim, decl, None, None).await
+        }
         "create_or_get" => ClaimRepository::create_or_get(conn, viewer, &claim, decl).await,
         "team_text" => {
             let hash = ContentHasher::hash(text.as_bytes());

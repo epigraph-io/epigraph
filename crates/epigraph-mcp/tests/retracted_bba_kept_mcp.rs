@@ -222,6 +222,7 @@ fn supersede_params(claim: Uuid) -> SupersedeClaimParams {
         content: format!("a correction of {claim}"),
         truth_value: 0.6,
         reason: "k4a mcp".to_string(),
+        cause: None,
     }
 }
 

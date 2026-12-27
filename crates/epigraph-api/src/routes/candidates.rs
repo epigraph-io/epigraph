@@ -183,9 +183,11 @@ pub async fn list_queue(
 pub async fn decide_claims(
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
-    RequireScopeWrite(_auth): RequireScopeWrite,
+    RequireScopeWrite(auth): RequireScopeWrite,
     Json(body): Json<DecideCandidatesRequest>,
 ) -> Result<Json<DecideCandidatesResponse>, ApiError> {
+    // As every claim and edge write route does (backlog 49efaec1).
+    crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "decide_claims").await;
     decide(&state, &viewer, CandidateKind::Claim, body).await
 }
 
@@ -200,7 +202,6 @@ pub async fn decide_edges(
     RequireScopeEdgesWrite(auth): RequireScopeEdgesWrite,
     Json(body): Json<DecideCandidatesRequest>,
 ) -> Result<Json<DecideCandidatesResponse>, ApiError> {
-    // As every edge write route does (backlog 49efaec1).
     crate::middleware::provenance::record_write_call(&state, &viewer, &auth, "decide_edges").await;
     decide(&state, &viewer, CandidateKind::Edge, body).await
 }

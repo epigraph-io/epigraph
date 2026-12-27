@@ -31,10 +31,10 @@
 //! * **Scoped writes issued from outside `src/repos/` and outside
 //!   `epigraph-api/src/routes/`.** They are measured by
 //!   `write_gate_crates_lint.rs` for `epigraph-ingest-executor`,
-//!   `epigraph-embeddings` and `epigraph-cli`: an exact register keyed on
-//!   `(crate, file, fn)`, each row with a reason, `INSERT` included. A new
-//!   scoped write in one of those crates fails there until it is listed. It
-//!   reads those three crates and no other, so three empty registers would not
+//!   `epigraph-embeddings`, `epigraph-engine` and `epigraph-cli`: an exact
+//!   register keyed on `(crate, file, fn)`, each row with a reason, `INSERT`
+//!   included. A new scoped write in one of those crates fails there until it
+//!   is listed. It reads those four crates and no other, so empty registers would not
 //!   by themselves say that every scoped write in the workspace is gated. The
 //!   MCP write tools issue none of their own; they call the repo layer and are
 //!   covered through [`UNGATED_REPO_WRITES`].

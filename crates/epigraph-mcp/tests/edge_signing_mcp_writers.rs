@@ -1037,6 +1037,53 @@ async fn consolidate_claims_attests_its_edges_with_the_server_key(pool: PgPool) 
     assert_eq!(lineage, 2, "one supersedes edge per source");
 }
 
+/// consolidate_claims in identity mode: the `same_as` identity edge of every
+/// source, written by the batch act (`supersede.rs::mark_duplicates_onto`),
+/// which passes the server's key itself rather than through `mark_duplicate`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn identity_consolidation_attests_each_identity_edge_with_the_server_key(pool: PgPool) {
+    let (server, caller, token, viewer) = server_and_caller(&pool).await;
+    let survivor = caller_claim(&server, &viewer, &token, "dae795f8 mcp: the survivor").await;
+    let d1 = caller_claim(&server, &viewer, &token, "dae795f8 mcp: restatement one").await;
+    let d2 = caller_claim(&server, &viewer, &token, "dae795f8 mcp: restatement two").await;
+    let before = edge_ids(&pool).await;
+    epigraph_mcp::tools::consolidate::consolidate_claims(
+        &server,
+        &viewer,
+        params(serde_json::json!({
+            "source_claim_ids": [d1.to_string(), survivor.to_string(), d2.to_string()],
+            "merged_content": "",
+            "mode": "identity",
+            "survivor_claim_id": survivor.to_string(),
+            "reason": "the same point three times",
+        })),
+        Some(&token),
+    )
+    .await
+    .expect("identity consolidation");
+    let what = "identity consolidation";
+    let rels = assert_new_edges_attested(&pool, &before, Some(caller), what).await;
+    require(&rels, &["same_as"], what);
+    let identity: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id, source_id FROM edges WHERE relationship = 'same_as' AND target_id = $1 \
+            AND properties ? 'dedup' ORDER BY created_at, id",
+    )
+    .bind(survivor)
+    .fetch_all(&pool)
+    .await
+    .expect("identity edges");
+    let sources: std::collections::BTreeSet<Uuid> = identity.iter().map(|(_, s)| *s).collect();
+    assert_eq!(
+        sources,
+        std::collections::BTreeSet::from([d1, d2]),
+        "one identity edge per non-survivor source"
+    );
+    assert_eq!(identity.len(), 2, "{identity:?}");
+    for (edge, _) in identity {
+        assert_server_not_caller(&pool, edge, caller, "identity consolidation same_as").await;
+    }
+}
+
 /// evolve_step: the step edge (`revises`).
 #[sqlx::test(migrations = "../../migrations")]
 async fn evolve_step_attests_its_step_edge_with_the_server_key(pool: PgPool) {

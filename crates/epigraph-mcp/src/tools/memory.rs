@@ -406,6 +406,12 @@ pub async fn memorize(
         None
     };
 
+    if was_created {
+        let recorded = crate::write_identity::write_actor(Some(agent_id), auth);
+        epigraph_db::WriteRecord::claim_created(&mut tx, &recorded, claim_uuid, &content_hash)
+            .await;
+    }
+
     // COMMIT. Everything below this line is post-commit and best-effort.
     tx.commit().await.map_err(internal_error)?;
 
@@ -603,7 +609,7 @@ pub async fn recall(
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                query = %params.query,
+                query_bytes = params.query.len(),
                 "recall: embedder failed; degrading to lexical-only claims leg, no workflows leg"
             );
             None

@@ -260,7 +260,9 @@ pub enum FederationError {
     /// invalid-params refusal, an unknown tool, …). Kept as the downstream's
     /// `ErrorData`, code and message, so the gateway can hand it to the caller
     /// as the tool error it is instead of redacting it to an internal error.
-    #[error("extension returned an error: {}", .0.message)]
+    /// Its `Display` has the code and the message's length: the message is the
+    /// extension's own text and can repeat the call.
+    #[error("{}", described_answer(.0))]
     Downstream(rmcp::ErrorData),
 
     /// The gateway could not obtain an extension-audience token for the
@@ -336,7 +338,7 @@ pub async fn list_all_tools_on(
 ) -> Result<Vec<Tool>, FederationError> {
     match tokio::time::timeout(LIST_TIMEOUT, peer.list_all_tools()).await {
         Ok(Ok(tools)) => Ok(tools),
-        Ok(Err(e)) => Err(FederationError::Request(e.to_string())),
+        Ok(Err(e)) => Err(FederationError::Request(described_failure(&e))),
         Err(_elapsed) => Err(FederationError::Request(format!(
             "tools/list did not complete within {LIST_TIMEOUT:?}"
         ))),
@@ -382,7 +384,7 @@ pub async fn invoke_once(
     let result = match tokio::time::timeout(call_timeout, client.peer().call_tool(params)).await {
         Ok(Ok(result)) => Ok(as_complete_result(result)),
         Ok(Err(rmcp::ServiceError::McpError(e))) => Err(FederationError::Downstream(e)),
-        Ok(Err(e)) => Err(FederationError::Request(e.to_string())),
+        Ok(Err(e)) => Err(FederationError::Request(described_failure(&e))),
         Err(_elapsed) => Err(FederationError::CallTimeout {
             timeout: call_timeout,
             tool: name.to_string(),
@@ -421,6 +423,77 @@ fn as_complete_result(mut result: CallToolResult) -> CallToolResult {
     result
 }
 
+/// An extension's JSON-RPC error without its message, which is the extension's
+/// own text and can repeat the call.
+#[must_use]
+pub fn described_answer(answer: &rmcp::ErrorData) -> String {
+    format!(
+        "extension answered with JSON-RPC error {} ({} bytes of message not shown)",
+        answer.code.0,
+        answer.message.len()
+    )
+}
+
+/// A failed request on a session, without what the extension sent.
+fn described_failure(e: &rmcp::ServiceError) -> String {
+    use rmcp::ServiceError as E;
+    match e {
+        E::McpError(answer) => described_answer(answer),
+        E::TransportSend(transport) => described_transport(transport),
+        E::Cancelled { .. } => "the request was cancelled".to_string(),
+        E::TransportClosed
+        | E::UnexpectedResponse
+        | E::SubscriptionLagged { .. }
+        | E::Timeout { .. }
+        | E::InputRequiredRoundsExceeded { .. } => e.to_string(),
+        other => format!(
+            "the request failed ({} bytes of detail not shown)",
+            other.to_string().len()
+        ),
+    }
+}
+
+/// A failed `initialize`, without what the extension sent.
+fn described_handshake(e: &rmcp::service::ClientInitializeError) -> String {
+    use rmcp::service::ClientInitializeError as E;
+    match e {
+        E::TransportError { error, context } => {
+            format!("{}, when {context}", described_transport(error))
+        }
+        E::JsonRpcError(answer) => described_answer(answer),
+        E::ExpectedInitResponse(_) | E::ExpectedInitResult(_) => {
+            "the extension's answer to initialize was not an initialize result".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A transport failure: its kind and, for an HTTP answer that was not usable,
+/// the status and the length of what is not shown.
+fn described_transport(e: &rmcp::transport::DynamicTransportError) -> String {
+    use rmcp::transport::streamable_http_client::StreamableHttpError as E;
+    let hidden = |kind: &str, text: &str| format!("{kind} ({} bytes not shown)", text.len());
+    match e.error.downcast_ref::<E<reqwest_rmcp::Error>>() {
+        Some(E::UnexpectedServerResponse(text)) => {
+            // rmcp writes `HTTP <status>: <body>` for an answer it cannot use.
+            let status = text
+                .strip_prefix("HTTP ")
+                .and_then(|rest| rest.get(..3))
+                .filter(|code| code.bytes().all(|b| b.is_ascii_digit()))
+                .map_or_else(String::new, |code| format!(" HTTP {code}"));
+            hidden(&format!("unexpected{status} answer"), text)
+        }
+        Some(E::UnexpectedContentType(kind)) => {
+            hidden("unexpected content type", kind.as_deref().unwrap_or(""))
+        }
+        Some(E::Deserialize(e)) => hidden("answer is not the expected JSON", &e.to_string()),
+        Some(E::ReinitializationFailed(answer)) => described_answer(answer),
+        // The rest are rmcp's own words, or the HTTP client's, which name no body.
+        Some(known) => known.to_string(),
+        None => hidden("the transport failed", &e.to_string()),
+    }
+}
+
 /// Core connect path shared by discovery and invocation: build a reqwest
 /// streamable-HTTP transport with the given bearer (if any) and run the
 /// `serve_client` `initialize` handshake under [`HANDSHAKE_TIMEOUT`].
@@ -445,7 +518,7 @@ async fn connect(addr: &str, token: Option<&str>) -> Result<ExtensionClient, Fed
         Ok(Ok(client)) => Ok(client),
         Ok(Err(e)) => Err(FederationError::Connect {
             uri,
-            cause: e.to_string(),
+            cause: described_handshake(&e),
         }),
         Err(_elapsed) => Err(FederationError::Timeout(HANDSHAKE_TIMEOUT, uri)),
     }

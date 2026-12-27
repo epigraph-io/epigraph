@@ -220,7 +220,8 @@ async fn a_private_sources_first_wire_onto_a_public_claim_leaves_its_cache(pool:
 async fn a_public_sources_first_wire_still_refolds_the_target(pool: PgPool) {
     let w = world(&pool).await;
     let target = claim(&pool, w.author, w.author_group, "public", "public target").await;
-    let source = claim(&pool, w.author, w.author_group, "public", "public source").await;
+    // The linker's group owns the source, so the linker may link from it (482).
+    let source = claim(&pool, w.author, w.linker_group, "public", "public source").await;
     believe(&pool, source).await;
     let before = cached_without_input(&pool, target, w.binary).await;
 
@@ -244,7 +245,8 @@ async fn a_rewire_of_a_since_narrowed_edge_still_refolds(pool: PgPool) {
     let (_bypass_pool, bypass) = fixture::bypass(&pool).await;
     let w = world(&pool).await;
     let target = claim(&pool, w.author, w.author_group, "public", "public target").await;
-    let source = claim(&pool, w.author, w.author_group, "public", "public source").await;
+    // The linker's group owns the source, so the linker may link from it (482).
+    let source = claim(&pool, w.author, w.linker_group, "public", "public source").await;
     believe(&pool, source).await;
     cached_without_input(&pool, target, w.binary).await;
     let (edge, outcome) = link(&w, source, w.author, target).await;

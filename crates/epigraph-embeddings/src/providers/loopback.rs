@@ -194,14 +194,10 @@ async fn checked_info(
 /// `response`, or an `ApiError` for any non-2xx status. A redirect is one:
 /// the client follows none.
 async fn success(response: reqwest::Response) -> Result<reqwest::Response, EmbeddingError> {
-    let status = response.status();
-    if status.is_success() {
+    if response.status().is_success() {
         return Ok(response);
     }
-    Err(EmbeddingError::ApiError {
-        message: response.text().await.unwrap_or_default(),
-        status_code: Some(status.as_u16()),
-    })
+    Err(crate::refusal::refused("local embedding server", response).await)
 }
 
 /// `raw` as `http://<loopback ip>[:port]`, or a refusal.

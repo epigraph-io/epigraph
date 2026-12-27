@@ -455,8 +455,9 @@ fn squash(s: &str) -> String {
 }
 
 /// The definer inlines the owner rule's three predicates. Each must be the
-/// Rust-generated text verbatim (whitespace aside), so a change on the Rust
-/// side fails here until a migration re-states the body.
+/// Rust-generated text verbatim (white space aside, and the `public.` 491
+/// writes before each table: `public` is not on the definer's path), so a
+/// change on the Rust side fails here until a migration re-states the body.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_definer_carries_the_owner_rules_predicates_verbatim(pool: PgPool) {
     let body: String =
@@ -465,7 +466,7 @@ async fn the_definer_carries_the_owner_rules_predicates_verbatim(pool: PgPool) {
             .fetch_one(&pool)
             .await
             .expect("read the definer body");
-    let body = squash(&body);
+    let body = squash(&body).replace("public.", "");
     for (name, predicate) in [
         (
             "cached_combination_predicate",

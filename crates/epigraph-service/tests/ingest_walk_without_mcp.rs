@@ -355,12 +355,21 @@ async fn an_ingest_reports_what_is_waiting_and_writes_over_what_was_rejected(poo
             "atoms": ["Waiting atom", "Rejected atom"],
             "generality": [3, 3], "confidence": 0.8
         }]}],
-        "relationships": []
+        "relationships": [{
+            "source_path": "sections/0/paragraphs/0/atoms/0",
+            "target_path": "sections/0/paragraphs/0/atoms/1",
+            "relationship": "supports", "rationale": "the first is why"
+        }]
     }))
     .expect("extraction");
-    // A non-public walk finds the atom among its group's rows, a public one by
-    // content hash.
-    for visibility in [VisibilityChoice::Private, VisibilityChoice::Public] {
+    // The waiting atom is the group's, in private: the private walk converges
+    // on it, the public one writes a public copy. The link out of the waiting
+    // atom gives no belief, and is not reported as lacking its factor.
+    let own = vec![("claim", waiting.to_string())];
+    for (visibility, expected) in [
+        (VisibilityChoice::Private, own),
+        (VisibilityChoice::Public, vec![]),
+    ] {
         let out = do_ingest_document(&host, &viewer, &document, Some(&token), visibility)
             .await
             .unwrap_or_else(|e| panic!("the ingest failed: {e}"));
@@ -369,23 +378,27 @@ async fn an_ingest_reports_what_is_waiting_and_writes_over_what_was_rejected(poo
             .iter()
             .map(|w| (w.kind, w.id.clone()))
             .collect();
-        assert_eq!(reported, [("claim", waiting.to_string())], "{visibility:?}");
+        assert_eq!(reported, expected, "{visibility:?}");
+        assert_eq!(out.edges_missing_factor, Some(0), "{visibility:?}");
     }
     let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT c.id, c.candidate_state::text, \
                 (SELECT count(*) FROM mass_functions m WHERE m.claim_id = c.id) \
-           FROM claims c WHERE c.content = ANY($1) ORDER BY c.content, c.candidate_state",
+           FROM claims c WHERE c.content = ANY($1) \
+          ORDER BY c.content, c.candidate_state, c.visibility::text",
     )
     .bind(vec!["Rejected atom", "Waiting atom"])
     .fetch_all(&pool)
     .await
     .expect("the atoms");
-    // Each scope's walk writes its own copy of the rejected atom.
+    // Each scope's walk writes its own copy of the rejected atom. Only the
+    // public copy is supported by a live atom, which is its second mass.
     let states: Vec<(&str, i64)> = rows.iter().map(|r| (r.1.as_str(), r.2)).collect();
     let fresh = ("committed", 1);
+    let supported = ("committed", 2);
     assert_eq!(
         states,
-        [fresh, fresh, ("rejected", 0), ("candidate", 0)],
+        [fresh, supported, ("rejected", 0), ("candidate", 0), fresh],
         "{rows:?}"
     );
     assert_eq!((rows[2].0, rows[3].0), (rejected, waiting));

@@ -803,7 +803,8 @@ pub async fn get_group(
 ///   server cannot check is not a gate.
 /// * **400, roster mismatch.** The submission must cover exactly the live
 ///   roster the transaction locked. A missing member would be advanced past a
-///   key they do not hold; an extra share names someone who is not a member.
+///   key they do not hold; an extra share names someone with no live
+///   membership row to carry it (a non-member, or a member through a role).
 /// * **400, duplicate shares.** One agent named twice is two contradictory
 ///   answers to the same question, not a submission to disambiguate.
 /// * **409, no current epoch.** A group with no `active` or `rotating` epoch is
@@ -922,7 +923,9 @@ pub async fn rotate_key(
             return Err(ApiError::BadRequest {
                 message: format!(
                     "shares must cover exactly the live roster: {} live member(s) have no \
-                     share ({:?}) and {} submitted share(s) name a non-member ({:?})",
+                     share ({:?}) and {} submitted share(s) name an agent with no live \
+                     membership row ({:?}). A live member through a role holds no membership \
+                     row to carry a share, so leave that member out",
                     missing.len(),
                     missing,
                     unknown.len(),

@@ -76,6 +76,10 @@
 //! * withdrawal: a live operator withdrawal record (`claim_withdrawals`), when
 //!   there is one.
 //!
+//! Every row the run types says `retired_provenance = 'backfilled'` (migration
+//! 489). No cause and no operator the retirer acted for is written: nothing
+//! read here records either.
+//!
 //! A row that already carries a time or an actor keeps it. The UPDATE does
 //! not set `updated_at`, but the `claims_updated_at` trigger bumps it on
 //! every typed row (as migrations 052 and 144 accepted for their backfills).
@@ -101,7 +105,8 @@
 //! `reverse-retirement-types --manifest <file>` clears exactly the records the
 //! manifest names (restoring the prior time and actor), and only on a row
 //! that is still retired and still carries exactly the record the run wrote
-//! (kind, pointer, time and actor); any other row (reopened, re-typed or
+//! (kind, pointer, time and actor, and a provenance of `backfilled`, or none
+//! from a build older than migration 489); any other row (reopened, re-typed or
 //! re-retired by a live act since) is kept and counted. Only the rows of a
 //! batch that a `committed_batch` line confirms are cleared: a batch with no
 //! marker (the run stopped between its fsync and its marker, so it may or
@@ -849,7 +854,8 @@ async fn apply_batch(
         "UPDATE public.claims c \
             SET retired_kind = v.kind, retired_into = v.into_id, \
                 retired_at = COALESCE(c.retired_at, v.at), \
-                retired_by = COALESCE(c.retired_by, v.by) \
+                retired_by = COALESCE(c.retired_by, v.by), \
+                retired_provenance = 'backfilled' \
            FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::timestamptz[], $5::uuid[]) \
                 AS v(id, kind, into_id, at, by) \
           WHERE c.id = v.id AND NOT c.is_current AND c.retired_kind IS NULL",
@@ -1068,14 +1074,16 @@ async fn reverse_locked(
     let cleared = sqlx::query(
         "UPDATE public.claims c \
             SET retired_kind = NULL, retired_into = NULL, \
-                retired_at = v.prior_at, retired_by = v.prior_by \
+                retired_at = v.prior_at, retired_by = v.prior_by, \
+                retired_provenance = NULL \
            FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::timestamptz[], $5::uuid[], \
                        $6::timestamptz[], $7::uuid[]) \
                 AS v(id, kind, into_id, prior_at, prior_by, run_at, run_by) \
           WHERE c.id = v.id AND NOT c.is_current AND c.retired_kind = v.kind \
             AND c.retired_into IS NOT DISTINCT FROM v.into_id \
             AND c.retired_at IS NOT DISTINCT FROM v.run_at \
-            AND c.retired_by IS NOT DISTINCT FROM v.run_by",
+            AND c.retired_by IS NOT DISTINCT FROM v.run_by \
+            AND (c.retired_provenance IS NULL OR c.retired_provenance = 'backfilled')",
     )
     .bind(&ids)
     .bind(&kinds)

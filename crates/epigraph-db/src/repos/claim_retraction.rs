@@ -76,7 +76,22 @@ pub struct RetirementRecord {
     pub retired_into: Option<Uuid>,
     /// When the claim was retired.
     pub retired_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why, within the kind (migration 489); `None` when the act named none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// `live` or `backfilled` (migration 489); `None` when not recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
 }
+
+/// One row of [`ClaimRepository::retirement_record`]'s read.
+type RetirementRow = (
+    String,
+    Option<Uuid>,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<String>,
+    Option<String>,
+);
 
 /// What the retraction act wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,7 +305,7 @@ impl ClaimRepository {
     ) -> Result<Option<RetirementRecord>, DbError> {
         let sql = viewer.splice(
             r#"
-            SELECT c.retired_kind, k.id, c.retired_at
+            SELECT c.retired_kind, k.id, c.retired_at, c.retired_cause, c.retired_provenance
             FROM claims c
             LEFT JOIN claims k ON k.id = c.retired_into /* {VISIBILITY:k} */
             WHERE c.id = $1
@@ -299,21 +314,19 @@ impl ClaimRepository {
             "#,
             2,
         );
-        let mut q = sqlx::query_as::<
-            _,
-            (String, Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>),
-        >(&sql)
-        .bind(claim_id);
+        let mut q = sqlx::query_as::<_, RetirementRow>(&sql).bind(claim_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_optional(executor)
-            .await?
-            .map(|(kind, retired_into, retired_at)| RetirementRecord {
+        Ok(q.fetch_optional(executor).await?.map(
+            |(kind, retired_into, retired_at, cause, provenance)| RetirementRecord {
                 kind,
                 retired_into,
                 retired_at,
-            }))
+                cause,
+                provenance,
+            },
+        ))
     }
 
     /// Whether `retracted` carries a committed retraction record pointing at
