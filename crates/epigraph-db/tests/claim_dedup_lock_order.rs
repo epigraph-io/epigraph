@@ -1189,6 +1189,14 @@ fn gave_up<T>(result: Result<T, epigraph_db::DbError>) -> bool {
     result.is_err_and(|e| e.is_lock_conflict_refusal())
 }
 
+/// The output of `wait`, a wait that has to end by itself after 3 s or 6 s. One
+/// that does not (its limit is gone) fails here, and does not hang the run.
+async fn in_time<F: std::future::Future>(wait: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("the wait has a limit of its own")
+}
+
 /// Writers that wait behind a large ingest of their agent give up in time: nine
 /// of them on a pool of ten, whose last connection the ingest has, do not make
 /// an unrelated query fail to get a connection (a server's pool waits 5 s). They
@@ -1267,7 +1275,10 @@ async fn nine_waiting_writers_do_not_starve_an_unrelated_query(pool: PgPool) {
         "it waited no longer than the writers do: {waited:?}"
     );
     for writer in writers {
-        assert!(writer.await.expect("join"), "refused, to be retried");
+        assert!(
+            in_time(writer).await.expect("join"),
+            "refused, to be retried"
+        );
     }
     bulk.commit().await.expect("commit");
     assert_eq!(rows_of_agent(&pool, agent).await, 0, "nothing was written");
@@ -1325,7 +1336,12 @@ async fn a_writer_that_waited_keeps_its_own_lock_timeout(pool: PgPool) {
         .expect("the writer's own setting");
     let asked = std::time::Instant::now();
     assert!(gave_up(
-        ClaimRepository::lock_content_hash_agent(&mut tx, &pair("one", agent).0, agent).await
+        in_time(ClaimRepository::lock_content_hash_agent(
+            &mut tx,
+            &pair("one", agent).0,
+            agent
+        ))
+        .await
     ));
     assert!(
         asked.elapsed() < Duration::from_secs(2),
@@ -1446,9 +1462,14 @@ async fn a_single_write_gives_up_on_a_taken_pair_or_text(pool: PgPool) {
             let asked = std::time::Instant::now();
             let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
             let refused = if by_get {
-                gave_up(ClaimRepository::create_or_get(&mut tx, &viewer, &claim, decl).await)
+                gave_up(
+                    in_time(ClaimRepository::create_or_get(
+                        &mut tx, &viewer, &claim, decl,
+                    ))
+                    .await,
+                )
             } else {
-                gave_up(ClaimRepository::create_strict(&mut tx, &claim, decl).await)
+                gave_up(in_time(ClaimRepository::create_strict(&mut tx, &claim, decl)).await)
             };
             let waited = asked.elapsed();
             assert!(refused, "{case}, get={by_get}: refused, to be retried");
@@ -1532,9 +1553,12 @@ async fn a_writer_of_several_pairs_waits_once_for_all(pool: PgPool) {
         first.rollback().await.expect("roll back");
         if frees_both {
             second.rollback().await.expect("roll back");
-            assert_eq!(task.await.expect("join").expect("granted"), "45min");
+            assert_eq!(
+                in_time(task).await.expect("join").expect("granted"),
+                "45min"
+            );
         } else {
-            assert!(gave_up(task.await.expect("join")), "refused");
+            assert!(gave_up(in_time(task).await.expect("join")), "refused");
             let waited = asked.elapsed();
             assert!(
                 waited < limit + limit / 3,
