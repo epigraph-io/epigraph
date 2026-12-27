@@ -289,9 +289,11 @@ pub struct RetirementView {
     /// whether that is because the act named none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
-    /// `true` on a `revision` whose act could record a cause and was given
-    /// none. Omitted otherwise: with no `cause` either, nothing is known about
-    /// the cause (as for a claim retired before causes were recorded).
+    /// `true` on a `revision` recorded `live` without a cause, also when the
+    /// act takes none (step evolution, custodial supersession); a written
+    /// reason may still be on the `supersedes` edge. Omitted otherwise: with
+    /// no `cause` either, nothing is known about the cause (as for a claim
+    /// retired before causes were recorded).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cause_not_given: bool,
     /// `live`: written by the act that retired the claim. `backfilled`: typed

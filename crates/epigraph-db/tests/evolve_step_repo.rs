@@ -49,12 +49,14 @@ async fn evolve_step_supersedes_flips_parent(pool: PgPool) {
     .await
     .unwrap();
 
-    let (parent_current,): (bool,) = sqlx::query_as("SELECT is_current FROM claims WHERE id = $1")
-        .bind(parent)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let (parent_current, parent_cause): (bool, Option<String>) =
+        sqlx::query_as("SELECT is_current, retired_cause FROM claims WHERE id = $1")
+            .bind(parent)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(!parent_current);
+    assert_eq!(parent_cause, None, "a step evolution names no cause");
 
     let (child_lineage, child_props): (Option<Uuid>, serde_json::Value) =
         sqlx::query_as("SELECT step_lineage_id, properties FROM claims WHERE id = $1")
