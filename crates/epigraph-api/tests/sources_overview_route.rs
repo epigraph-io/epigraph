@@ -1235,8 +1235,14 @@ async fn a_slow_look_up_of_people_costs_the_page_its_people_only(pool: PgPool) {
         assert_eq!(whole["sources"][0]["people"][0]["id"], json!(operator.0));
 
         wrap_the_binding(&pool, slow, "PERFORM pg_sleep(60);").await;
+        let asked = std::time::Instant::now();
         let (status, late) = get(&state, reader, &with_people).await;
+        let took = asked.elapsed();
         assert_eq!(status, StatusCode::OK, "{mode:?}: {late}");
+        assert!(
+            took < epigraph_db::SOURCES_OVERVIEW_STATEMENT_TIMEOUT * 7 / 10,
+            "{mode:?}: the look-up has a bound of its own, well inside the page's: {took:?}"
+        );
         assert_eq!(late["people_unavailable"], json!(true), "{mode:?}: {late}");
         assert_eq!(late["sources"], plain["sources"], "{mode:?}");
 
