@@ -657,6 +657,26 @@ impl MatchCandidateRepo {
             .collect())
     }
 
+    /// The claims of the undecided candidates with a note by [`Self::note_failed`],
+    /// each with whether the pair of one of them may be asked about again.
+    ///
+    /// # Errors
+    /// The query's error.
+    pub async fn claims_with_failures(&self) -> sqlx::Result<Vec<(Uuid, bool)>> {
+        sqlx::query_as(&format!(
+            "SELECT c.id, bool_or(NOT {})
+             FROM match_candidates m
+             CROSS JOIN LATERAL (VALUES (m.claim_a), (m.claim_b)) AS c(id)
+             WHERE m.decided_at IS NULL
+               AND m.features -> $1 IS NOT NULL
+             GROUP BY c.id",
+            resting_sql()
+        ))
+        .bind(FAILED_BASIS_KEY)
+        .fetch_all(&self.pool)
+        .await
+    }
+
     pub async fn get(&self, id: Uuid) -> sqlx::Result<MatchCandidateRow> {
         let mut conn = self.pool.acquire().await?;
         Self::get_conn(&mut conn, id).await

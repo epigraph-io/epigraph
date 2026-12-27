@@ -81,7 +81,9 @@ struct Args {
     /// scanned (`last_match_scan_at IS NULL`), were created within `--window`,
     /// have an embedding, carry no status label (`status`, `telemetry` and the
     /// novelty gate's status-claim labels) and pass the matcher's eligibility
-    /// gate (`[matcher.eligibility]`), oldest first. Same matcher, verifier, policy and
+    /// gate (`[matcher.eligibility]`), oldest first. After them, claims of any
+    /// age with a pair whose verifier call failed, when that pair may be asked
+    /// about again and the claim was not scanned for 7 days. Same matcher, verifier, policy and
     /// stamping as the default sweep.
     #[arg(long)]
     recent: bool,

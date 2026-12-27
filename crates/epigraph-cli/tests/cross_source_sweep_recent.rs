@@ -865,6 +865,49 @@ async fn a_short_outage_parks_no_pair(pool: PgPool) {
     assert!(due(&pool).await.is_empty());
 }
 
+/// Pairs parked by trouble that lasted for hours are asked about again after a
+/// week, although `--recent` had finished their claim and it is older than the
+/// window. A claim scanned since is left alone, whatever the note says.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_parked_pair_is_asked_about_again_after_a_week(pool: PgPool) {
+    let [claim, _] = a_claim_with_many_matches(&pool, 32).await;
+    let mut runs = 0;
+    while !due(&pool).await.is_empty() {
+        runs += 1;
+        assert!(runs < 10);
+        let seeds = due(&pool).await;
+        let (outcome, _) = sweep_without(&pool, &seeds, &[claim], true, 50).await;
+        if let Err(e) = outcome {
+            assert!(e.is::<NoUsableVerdict>(), "{e}");
+        }
+        minutes_pass(&pool, HOUR + 1).await;
+    }
+    assert_eq!(recorded(&pool, claim).await, (0, 1), "all 32 are parked");
+
+    minutes_pass(&pool, 6 * 24 * HOUR).await;
+    assert!(due(&pool).await.is_empty());
+    minutes_pass(&pool, 24 * HOUR).await;
+    assert!(due(&pool).await.contains(&claim));
+    let by_default = select_due_seeds(&pool, 200).await.expect("select");
+    assert!(by_default.contains(&claim));
+
+    sqlx::query("UPDATE claims SET last_match_scan_at = now()")
+        .execute(&pool)
+        .await
+        .expect("scanned");
+    assert!(due(&pool).await.is_empty(), "scanned, the notes remain");
+    minutes_pass(&pool, 7 * 24 * HOUR + 1).await;
+
+    // Its matches are due as well. As seeds they would bring pairs of their own.
+    assert!(due(&pool).await.contains(&claim));
+    let (outcome, asked) = sweep_without(&pool, &[claim], &[], true, 50).await;
+    outcome.expect("the calls work");
+    assert_eq!(asked.concat().len(), 32, "{asked:?}");
+    assert_eq!(recorded(&pool, claim).await, (32, 1));
+    minutes_pass(&pool, 8 * 24 * HOUR).await;
+    assert!(due(&pool).await.is_empty(), "no note is left");
+}
+
 /// One pair whose call always fails, in a batch with others: they get their
 /// verdicts, in one run or in as many as a low cap takes. The pair is reported,
 /// gets no verdict, and its seed stays due until the pair is parked.
@@ -964,7 +1007,8 @@ async fn a_claim_along(pool: &PgPool, axis: usize, minutes_old: usize, stamped: 
 
 /// More recent claims than one run takes, all matching one claim whose calls
 /// always fail, do not keep a newer claim from its turn: the timer's own
-/// selection reaches it, and every claim is finished in the end.
+/// selection reaches it while they wait for the hour to pass, and every claim is
+/// finished in the end.
 #[sqlx::test(migrations = "../../migrations")]
 async fn claims_beside_a_failing_one_do_not_keep_the_others_waiting(pool: PgPool) {
     let failing = a_claim_along(&pool, 0, 60, true).await;
@@ -989,7 +1033,9 @@ async fn claims_beside_a_failing_one_do_not_keep_the_others_waiting(pool: PgPool
         if good_after.is_none() && !due(&pool).await.contains(&good) {
             good_after = Some(runs);
         }
-        minutes_pass(&pool, HOUR + 1).await;
+        if good_after.is_some() {
+            minutes_pass(&pool, HOUR + 1).await;
+        }
     }
     assert!(good_after.is_some_and(|n| n <= 8), "{good_after:?}");
     assert!(due(&pool).await.is_empty(), "still due after {runs} runs");
