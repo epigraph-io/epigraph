@@ -1341,6 +1341,10 @@ impl Cast {
     /// The steps of the newest generation `team` owns, as `get_workflow_plan`
     /// orders them for a member of the first team.
     async fn order(&self, team: Uuid) -> Vec<String> {
+        self.order_read_by(self.writer, team).await
+    }
+
+    async fn order_read_by(&self, reader: Uuid, team: Uuid) -> Vec<String> {
         let newest: Uuid = sqlx::query_scalar(
             "SELECT id FROM workflows WHERE owner_group_id = $1 AND canonical_name = $2 \
               ORDER BY generation DESC LIMIT 1",
@@ -1350,9 +1354,7 @@ impl Cast {
         .fetch_one(&self.pool)
         .await
         .expect("the team's newest generation");
-        let viewer = Viewer::resolve(&self.pool, self.writer)
-            .await
-            .expect("viewer");
+        let viewer = Viewer::resolve(&self.pool, reader).await.expect("viewer");
         let answer = tools::workflow_plan::get_workflow_plan(
             &self.server,
             &viewer,
@@ -1894,7 +1896,7 @@ impl<'a> Edited<'a> {
     /// The order as `get_workflow_plan`, `add_step`, the step texts of a search
     /// and the outcome reports' step index give it.
     async fn read(&self, what: &str) -> Vec<String> {
-        let order = self.c.order(self.team).await;
+        let order = self.c.order_read_by(self.writer, self.team).await;
         let pool = &self.c.pool;
         let newest: Uuid = sqlx::query_scalar(
             "SELECT id FROM workflows WHERE owner_group_id = $1 AND canonical_name = $2 \
@@ -2079,6 +2081,66 @@ async fn steps_of_two_phases_are_put_back_in_any_order(pool: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn steps_of_three_phases_are_put_back_in_any_order(pool: PgPool) {
     put_back_in_any_order(pool, 1).await;
+}
+
+/// A plan with one `executes` link that only its team may read: a step put back
+/// stands where the plan had it, or the call is refused with nothing written.
+/// Its own `executes` link is public and so names no place.
+async fn put_back_beside_a_private_step_link(pool: PgPool, shape: usize) {
+    let c = cast(pool).await;
+    let mut plan = Edited::new(&c, plan_of("private", shape)).await;
+    let steps = plan.whole.clone();
+    let private: Vec<bool> = sqlx::query_scalar(
+        "UPDATE edges SET visibility = 'group' \
+          WHERE owner_group_id = $1 AND source_type = 'workflow' \
+            AND relationship = 'executes' AND target_id = $2 \
+         RETURNING visibility::text = 'group'",
+    )
+    .bind(plan.team)
+    .bind(c.claim(&steps[0]).await)
+    .fetch_all(&c.pool)
+    .await
+    .expect("one private link");
+    assert_eq!(private, [true], "PREMISE");
+    assert_eq!(plan.read("PREMISE").await, steps, "the same order");
+
+    let mut back = 0;
+    for step in &steps[1..] {
+        let what = format!("{step} out of {:?}", plan.now);
+        plan.edit(&what, Edit::Out(step.clone())).await;
+        let home = |s: &String| steps.iter().position(|w| w == s);
+        let at = plan.now.iter().filter(|s| home(s) < home(step)).count();
+        let what = format!("{step} into {:?} at {at}", plan.now);
+        if plan.edit(&what, Edit::In(step.clone(), Some(at))).await {
+            back += 1;
+        } else {
+            println!("refused: {what}");
+        }
+        let placed: Vec<bool> = sqlx::query_scalar(
+            "SELECT properties->>'plan_index' IS NOT NULL FROM edges \
+              WHERE owner_group_id = $1 AND source_type = 'workflow' \
+                AND relationship = 'executes' AND target_id = $2 AND valid_to IS NULL",
+        )
+        .bind(plan.team)
+        .bind(c.claim(step).await)
+        .fetch_all(&c.pool)
+        .await
+        .expect("its links");
+        assert!(placed.iter().all(|p| !p), "{what}: {placed:?}");
+    }
+    println!("{back} of {} put back", steps.len() - 1);
+    assert!(back > 0, "PREMISE: a step is put back");
+    assert_eq!(c.order(c.team).await, steps, "the first team's plan");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_of_two_phases_with_a_private_step_link_keeps_its_order(pool: PgPool) {
+    put_back_beside_a_private_step_link(pool, 0).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_of_three_phases_with_a_private_step_link_keeps_its_order(pool: PgPool) {
+    put_back_beside_a_private_step_link(pool, 1).await;
 }
 
 /// Runs of 60 edits, steps of the team's own and other slots among them, on a
