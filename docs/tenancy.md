@@ -693,9 +693,11 @@ refuses); ending an agent's writes is a revoke or a retire. Residual, named: a
 writer row that predates the link, or outlives the operator's own membership,
 is not revisited by the door; `epigraph-operator link` lists such rows as
 `FOREIGN-WRITE` and revokes them with `--revoke-foreign-writes`, except a
-group's last admin row, which it keeps and reports (it does not refuse the link, because any application session can enrol an unlinked agent as
-a writer in its own group), and the query in "Existing rows" audits them. `OPL02`
-holds whenever the database is armed, whatever the valve says. The refusal is a
+group's last admin row, which it keeps and reports (in a team, make another
+member an admin and run it again; in a personal group no command does that, so
+the row stays). It does not refuse the link, because any application session can
+enrol an unlinked agent as a writer in its own group. The query in "Existing rows"
+audits them. `OPL02` holds whenever the database is armed, whatever the valve says. The refusal is a
 trigger on `claims` (`claims_require_tenancy_then_operator_binding`, migration
 122, named to fire after the tenancy trigger fills an inherited owner), so it
 holds for every claim INSERT on every path: REST, MCP over HTTP and stdio, the

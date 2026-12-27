@@ -1667,6 +1667,60 @@ async fn revoking_foreign_writes_keeps_a_groups_last_admin_and_marks_the_rest(po
     }
 }
 
+/// A kept last admin says what can be done about it. In a team that is making
+/// another member an admin; in a personal group no command does that, so the
+/// line says the row stays instead of asking for it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_kept_last_admin_is_advised_only_what_its_group_allows(pool: PgPool) {
+    let (human, _) = fixture::seed_agent_with_group(&pool, "human").await;
+    make_human(&pool, human).await;
+    let (owner, personal) = fixture::seed_agent_with_group(&pool, "owner").await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "agent").await;
+    let team = keyed_team(&pool, "team", agent, "admin").await;
+    member(&pool, personal, agent, "admin").await;
+    sqlx::query(
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(personal)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .expect("end the owner's row");
+
+    let run = run_op(
+        &pool,
+        &[
+            "link",
+            "--agent",
+            &agent.to_string(),
+            "--operator",
+            &human.to_string(),
+            "--revoke-foreign-writes",
+            "--apply",
+        ],
+    )
+    .await;
+    assert_eq!(run.code, 0, "{}", run.show());
+    let line = |group: Uuid| {
+        run.stdout
+            .lines()
+            .find(|l| l.starts_with("FOREIGN-WRITE") && l.contains(&group.to_string()))
+            .unwrap_or_else(|| panic!("no line for {group}: {}", run.show()))
+    };
+    let advice = "make another member an admin first";
+    assert!(line(team).contains(advice), "{}", line(team));
+    let kept = line(personal);
+    assert!(
+        kept.contains("KEPT (the group's last admin") && !kept.contains(advice),
+        "{kept}"
+    );
+    assert!(
+        kept.contains("personal group") && kept.contains("the row stays"),
+        "{kept}"
+    );
+    assert_eq!(live_writer_rows(&pool, personal, agent).await, 1);
+}
+
 /// Review C5: an LLM identity whose process created its own agent row on an
 /// app DSN (where it could not record its LLM provenance) gets the provenance
 /// when the host links it by `--agent-model` / `--agent-system-prompt-hash`,

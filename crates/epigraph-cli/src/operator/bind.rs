@@ -55,8 +55,9 @@
 //! `--revoke-foreign-writes` revokes them in the same transaction as the link,
 //! through the guard every other removal uses
 //! (`GroupMembershipRepository::revoke_member_unless_last_admin_conn`): a
-//! group's last admin row is KEPT and reported, the group is marked for
-//! re-keying, and one `security_events` row names what was revoked and kept.
+//! group's last admin row is KEPT and reported (in a personal group for good:
+//! no command gives it another admin), the group is marked for re-keying, and
+//! one `security_events` row names what was revoked and kept.
 //! Not a refusal: any application session can enrol an unlinked agent as a
 //! writer in its own group, so refusing on these rows would let any session
 //! strand a new agent.
@@ -174,6 +175,8 @@ pub struct BindOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForeignWrite {
     pub group: Uuid,
+    /// The group is somebody else's personal group.
+    pub personal: bool,
     pub role: String,
     pub state: ForeignState,
 }
@@ -197,6 +200,12 @@ impl ForeignWrite {
             (ForeignState::Revoked, true) => "REVOKED",
             (ForeignState::Revoked, false) => "WOULD BE REVOKED",
             (ForeignState::Kept, _) => "KEPT (pass --revoke-foreign-writes to revoke it)",
+            // The team-group verbs add no admin to a personal group and change
+            // no role in it (migration 235), so there is nothing to advise.
+            (ForeignState::LastAdmin, _) if self.personal => {
+                "KEPT (the group's last admin, never revoked here; no command makes a member of a \
+                 personal group its admin, so the row stays)"
+            }
             (ForeignState::LastAdmin, _) => {
                 "KEPT (the group's last admin, never revoked here; make another member an admin \
                  first, then re-run)"
@@ -222,8 +231,9 @@ pub async fn foreign_writes(
     agent: Uuid,
     operator: Uuid,
 ) -> anyhow::Result<Vec<ForeignWrite>> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT m.group_id, m.role::text FROM group_memberships m JOIN groups g ON g.id = m.group_id \
+    let rows: Vec<(Uuid, bool, String)> = sqlx::query_as(
+        "SELECT m.group_id, g.kind = 'personal', m.role::text \
+           FROM group_memberships m JOIN groups g ON g.id = m.group_id \
           WHERE m.agent_id = $1 AND m.revoked_at IS NULL AND m.role IN ('writer', 'admin') \
             AND NOT (g.kind = 'personal' AND g.created_by_agent_id = $1) \
             AND NOT public.epigraph_operator_writes_group($2, m.group_id) \
@@ -235,8 +245,9 @@ pub async fn foreign_writes(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(group, role)| ForeignWrite {
+        .map(|(group, personal, role)| ForeignWrite {
             group,
+            personal,
             role,
             state: ForeignState::Kept,
         })
