@@ -314,7 +314,7 @@ No other record type has a default of its own to align:
 
 `epigraph-operator list-split-plans` lists the workflows whose row, claims and `executes` edges
 do not share one tenancy, from before this rule, from a share of the claims alone before
-migration 510, or from a share of part of a plan. It is read-only. A person completes a share of
+migration 524, or from a share of part of a plan. It is read-only. A person completes a share of
 their own by sharing the workflow (§4.6).
 
 ## 4. Part B: publish later (and share private work with a team)
@@ -626,7 +626,7 @@ A selection follows no workflow link; a whole workflow is shared as in §4.6. Te
 row security off) and
 `epigraph-api/tests/claim_visibility_http.rs::share_a_selection_over_http_with_a_dry_run`.
 
-### 4.6 Sharing a workflow (migration 510, backlogs 159c1462 and b40a1dfc)
+### 4.6 Sharing a workflow (migration 524, backlogs 159c1462 and b40a1dfc)
 
 A hierarchical plan is a `workflows` row, its `executes` edges and the claims they name.
 `share_claims_with_team` (MCP and REST) keeps them together:

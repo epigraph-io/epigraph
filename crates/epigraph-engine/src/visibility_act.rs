@@ -238,7 +238,7 @@
 //! A selection follows no workflow link. A whole workflow has its own target
 //! (below).
 //!
-//! # Workflows (migration 510, backlogs 159c1462 and b40a1dfc)
+//! # Workflows (migration 524, backlogs 159c1462 and b40a1dfc)
 //!
 //! A hierarchical plan is a `workflows` row, its `executes` edges and the
 //! claims they name, and the row moves with the claims:

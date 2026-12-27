@@ -1005,7 +1005,7 @@ async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
     assert_eq!(tenancy(&pool, b).await, ("group".to_string(), home));
 }
 
-/// The REST twin of the MCP workflow share (migration 510): `workflow_id`
+/// The REST twin of the MCP workflow share (migration 524): `workflow_id`
 /// moves the row with its plan, with a dry run first, and
 /// `/claims/narrow {workflow_ids}` takes both back.
 #[sqlx::test(migrations = "../../migrations")]

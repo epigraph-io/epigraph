@@ -1,5 +1,5 @@
 //! A hierarchical workflow's row moves with its plan claims when they are
-//! shared with a team, and comes back with them (migration 510; backlogs
+//! shared with a team, and comes back with them (migration 524; backlogs
 //! 159c1462, b40a1dfc), on the APPLICATION ROLE.
 //!
 //! Every server is built from ONE `ScopedPool` downgraded to `epigraph_app`,
@@ -696,7 +696,7 @@ async fn a_row_left_behind_by_an_earlier_share_is_moved_by_sharing_the_workflow(
     let c = cast(&pool, "wfl").await;
     let wf = ingest(&pool, &c.s, c.alice, c.home, "wfl-left-behind", 0).await;
     let plan = plan_claims(&pool, &[wf], false).await;
-    // The claims alone, by their own definer: what a share did before 510.
+    // The claims alone, by their own definer: what a share did before 524.
     let v = viewer(&pool, c.alice).await;
     let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
     share_claims_only(&mut conn, &plan, c.team).await;

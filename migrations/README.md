@@ -8215,7 +8215,7 @@ the commit that closes it. No block is open.
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
 
-- **510**: `workflow_rows_follow_share` (backlogs 159c1462, b40a1dfc). A workflow's rows move with
+- **524**: `workflow_rows_follow_share` (backlogs 159c1462, b40a1dfc). A workflow's rows move with
   its plan claims. NEW `epigraph_workflow_plan_claims(uuid[])` (SECURITY INVOKER) states what a plan
   is: the claims a row executes over an edge in force and the other versions of its steps, with
   level-3 operation atoms marked. NEW `epigraph_share_workflow_rows(uuid[], uuid, text)`, a
@@ -8235,9 +8235,9 @@ the commit that closes it. No block is open.
   and answer VIS04 for one that is held. It refuses
   (55000) a database that already holds either event, or that lacks a function or column its bodies
   use, and (42501) a role that `security_events`' row security filters. Pinned by
-  `epigraph-db/tests/workflow_share_migration_510.rs` and
+  `epigraph-db/tests/workflow_share_migration_524.rs` and
   `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** before the binaries,
-  which call it. Undo: `docs/runbooks/510-undo.sql`, before 396's, 363's, 240's and 183's.
+  which call it. Undo: `docs/runbooks/524-undo.sql`, before 396's, 363's, 240's and 183's.
   **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
