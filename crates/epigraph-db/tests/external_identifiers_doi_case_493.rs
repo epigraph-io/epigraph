@@ -13,7 +13,8 @@
 //! * under a role that row security filters, even one that owns everything it
 //!   changes, it fails and changes nothing;
 //! * `docs/runbooks/493-undo.sql` restores 429's body and the rows as written,
-//!   is idempotent and refuses a later re-statement.
+//!   is idempotent and refuses a later re-statement. Under such a role it
+//!   refuses 55000 and changes nothing; a maintenance login completes it.
 
 #[path = "support/migration_lock.rs"]
 mod migration_lock;
@@ -21,6 +22,9 @@ use migration_lock::release_migration_lock;
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
+
+#[path = "support/maintenance_login.rs"]
+mod login;
 
 use epigraph_db::ExternalRef;
 use serde_json::{json, Value};
@@ -373,12 +377,8 @@ async fn run_filtered(pool: &PgPool, sql: &str) -> Result<(), sqlx::Error> {
     r
 }
 
-#[sqlx::test(migrations = false)]
-async fn a_role_row_security_filters_changes_nothing(pool: PgPool) {
-    migrate(&pool, 492).await.expect("migrate below 493");
-    let (_, group) = fixture::seed_agent_with_group(&pool, "k9filter").await;
-    let doi = json!([{"scheme": "doi", "id": "10.5555/FILTER"}]);
-    let p = paper(&pool, "10.5555/filter", group, doi).await;
+/// Make [`FILTERED`] the owner of the crosswalk and its sync function.
+async fn own_as_filtered(pool: &PgPool) {
     // A role is cluster-wide: another run may have left it.
     sqlx::raw_sql(&format!(
         "DO $$ BEGIN CREATE ROLE {FILTERED} NOSUPERUSER NOBYPASSRLS; \
@@ -389,9 +389,18 @@ async fn a_role_row_security_filters_changes_nothing(pool: PgPool) {
          ALTER TABLE public.external_identifiers OWNER TO {FILTERED}; \
          ALTER FUNCTION public.epigraph_sync_external_identifiers() OWNER TO {FILTERED}"
     ))
-    .execute(&pool)
+    .execute(pool)
     .await
     .expect("the filtered role");
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_role_row_security_filters_changes_nothing(pool: PgPool) {
+    migrate(&pool, 492).await.expect("migrate below 493");
+    let (_, group) = fixture::seed_agent_with_group(&pool, "k9filter").await;
+    let doi = json!([{"scheme": "doi", "id": "10.5555/FILTER"}]);
+    let p = paper(&pool, "10.5555/filter", group, doi).await;
+    own_as_filtered(&pool).await;
     let file = MIGRATOR
         .migrations
         .iter()
@@ -422,4 +431,100 @@ async fn a_role_row_security_filters_changes_nothing(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("drop what the role owns in this database");
+}
+
+/// The undo reads the rows it puts back, so it must not start under a login that
+/// row security filters: with no row in sight it once reported success.
+#[sqlx::test(migrations = false)]
+async fn the_undo_refuses_a_login_that_does_not_see_every_row(pool: PgPool) {
+    migrate(&pool, 493).await.expect("migrate to 493");
+    let (_, group) = fixture::seed_agent_with_group(&pool, "k9undo").await;
+    let hidden = paper(
+        &pool,
+        "10.5555/hidden",
+        group,
+        json!([{"scheme": "doi", "id": "10.5555/HIDDEN"}]),
+    )
+    .await;
+    let open: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, title, visibility, owner_group_id, properties) \
+         VALUES ('10.5555/open', 'An open paper', 'public', $1, $2) RETURNING id",
+    )
+    .bind(fixture::world_group(&pool).await)
+    .bind(json!({"external": [{"scheme": "doi", "id": "10.5555/OPEN"}]}))
+    .fetch_one(&pool)
+    .await
+    .expect("a paper everybody reads");
+    own_as_filtered(&pool).await;
+    let body = sync_fn(&pool).await;
+
+    for seen in [1_i64, 0] {
+        if seen == 0 {
+            sqlx::query("DELETE FROM external_identifiers WHERE record_id = $1")
+                .bind(open)
+                .execute(&pool)
+                .await
+                .expect("take the visible row away");
+        }
+        let premise = format!(
+            "DO $$ BEGIN ASSERT (SELECT count(*) FROM public.external_identifiers) = {seen}; END $$"
+        );
+        run_filtered(&pool, &premise)
+            .await
+            .unwrap_or_else(|e| panic!("PREMISE: the login sees {seen} row(s): {e}"));
+
+        let e = run_filtered(&pool, UNDO)
+            .await
+            .expect_err("the undo must refuse a login that sees part of the rows");
+        assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e}");
+        assert!(e.to_string().contains("row security filters"), "{e}");
+        assert_eq!(sync_fn(&pool).await, body, "nothing was undone");
+        assert_eq!(
+            rows_of(&pool, hidden).await,
+            vec![row("doi", "10.5555/hidden", None)]
+        );
+    }
+
+    sqlx::raw_sql(&format!("DROP OWNED BY {FILTERED} CASCADE"))
+        .execute(&pool)
+        .await
+        .expect("drop what the role owns in this database");
+}
+
+/// A maintenance login is under row security too, but its policies admit it to
+/// every row: the undo completes.
+#[sqlx::test(migrations = false)]
+async fn a_maintenance_login_completes_the_undo(pool: PgPool) {
+    migrate(&pool, 493).await.expect("migrate to 493");
+    let (_, group) = fixture::seed_agent_with_group(&pool, "k9maint").await;
+    let doi = json!([{"scheme": "doi", "id": "10.5555/MAINT"}]);
+    let p = paper(&pool, "10.5555/maint", group, doi).await;
+    let (role, session) = login::maintenance_login(&pool, "k9_493").await;
+    sqlx::raw_sql(&format!(
+        "GRANT CREATE ON SCHEMA public TO {role}; \
+         ALTER TABLE public.external_identifiers OWNER TO {role}; \
+         ALTER FUNCTION public.epigraph_sync_external_identifiers() OWNER TO {role}"
+    ))
+    .execute(&pool)
+    .await
+    .expect("the login owns what the undo changes");
+    let filtered: bool =
+        sqlx::query_scalar("SELECT row_security_active('public.external_identifiers')")
+            .fetch_one(&session)
+            .await
+            .expect("row_security_active");
+    assert!(filtered, "PREMISE: row security applies to the login");
+
+    let undone = sqlx::raw_sql(UNDO).execute(&session).await.map(|_| ());
+    let (body, rows) = (sync_fn(&pool).await.0, rows_of(&pool, p).await);
+    sqlx::raw_sql(&format!(
+        "REASSIGN OWNED BY {role} TO CURRENT_USER; DROP OWNED BY {role}"
+    ))
+    .execute(&pool)
+    .await
+    .expect("take back what the login owned");
+    login::drop_login(&pool, &role, session).await;
+    undone.expect("a login that sees every row completes the undo");
+    assert_eq!(body, BODY_429);
+    assert_eq!(rows, vec![row("doi", "10.5555/MAINT", None)]);
 }

@@ -8145,9 +8145,10 @@ the commit that closes it. No block is open.
   Refused 55000, nothing changed, when a record's rows cannot be re-derived (a migrating role
   that does not read it): apply as a superuser or a maintenance login.
   Pinned by `epigraph-db/tests/external_identifiers_doi_case_493.rs`. Undo:
-  `docs/runbooks/493-undo.sql` (md5-guarded, idempotent; re-derives the rows as written), before
-  `429-undo.sql`. **Deploy order:** migrate, then the binaries at once: a binary without it looks
-  a DOI up as typed. Run the listing query first. **Validated on throwaway databases only.**
+  `docs/runbooks/493-undo.sql` (md5-guarded, idempotent; re-derives the rows as written; refused
+  55000, nothing changed, under a role that row security filters: run it as a superuser or a
+  maintenance login), before `429-undo.sql`. **Deploy order:** migrate, then the binaries at once:
+  a binary without it looks a DOI up as typed. Run the listing query first. **Validated on throwaway databases only.**
 - **494**: `run_columns` (backlog 4e639884, the columns that need no plan pin). An `experiments` row
   can describe a run: `kind`, `parent_run_id`, `conditions`, `operator_agent_ids`,
   `controller_agent_id`, `outcome`, `outcome_details`, an `idempotency_key` unique per owner group,
