@@ -121,7 +121,7 @@ impl RecordIriBase {
 /// * each of [`RECORD_KINDS`] as `<base>/r/<kind>/`, so `claim:<uuid>`
 ///   expands to the issuing instance's record IRI;
 /// * `@vocab` as [`EPIGRAPH_RR_VOCAB`], so the plain keys (`content`,
-///   `truncated`, ...) are properties rather than dropped on expansion;
+///   `truncated`, `candidate_state`, ...) are properties rather than dropped on expansion;
 /// * `entities`, `agents` and `relations` as aliases of `@included`, so the
 ///   node objects they list are nodes of the graph;
 /// * `@id` coercion on the keys whose values are node references
@@ -396,7 +396,9 @@ pub async fn export_provenance_prov_o(
     limits: ProvExportLimits,
     iri_base: &RecordIriBase,
 ) -> Result<serde_json::Value, epigraph_db::DbError> {
-    use epigraph_db::{ClaimRepository, EdgeRepository, LineageRepository};
+    use epigraph_db::{
+        CandidateStateRepository, ClaimRepository, EdgeRepository, LineageRepository,
+    };
     use std::collections::{HashMap, HashSet};
 
     // --- Pass 1: assemble the candidate claim set -----------------------
@@ -471,15 +473,18 @@ pub async fn export_provenance_prov_o(
             truncated = true;
         }
     }
-    let readable_ids: HashSet<uuid::Uuid> = readable.iter().map(|(id, _)| *id).collect();
+    let entity_ids: Vec<uuid::Uuid> = readable.iter().map(|(id, _)| *id).collect();
+    let readable_ids: HashSet<uuid::Uuid> = entity_ids.iter().copied().collect();
 
     let mut entities = Vec::new();
     let mut agents_seen = HashSet::new();
     let mut agent_entities = Vec::new();
     let mut relations = Vec::new();
     // Keyed on the FACT, not the row: parallel rows of one
-    // `(source, target, relationship)` are one relation.
-    let mut facts_seen: HashSet<(uuid::Uuid, uuid::Uuid, String)> = HashSet::new();
+    // `(source, target, relationship)` are one relation. Each keeps its place
+    // in `relations` and the ids of its rows.
+    let mut facts_seen: HashMap<(uuid::Uuid, uuid::Uuid, String), usize> = HashMap::new();
+    let mut fact_rows: Vec<(usize, Vec<uuid::Uuid>)> = Vec::new();
 
     for (claim_id, claim) in readable {
         let (content, content_chars) = clip_content(claim.content, limits.max_content_chars);
@@ -558,9 +563,13 @@ pub async fn export_provenance_prov_o(
             let Some(predicate) = relationship_to_prov_predicate(&edge.relationship) else {
                 continue;
             };
-            if !facts_seen.insert((edge.source_id, edge.target_id, edge.relationship.clone())) {
+            let fact = (edge.source_id, edge.target_id, edge.relationship.clone());
+            if let Some(seen) = facts_seen.get(&fact) {
+                fact_rows[*seen].1.push(edge.id);
                 continue;
             }
+            facts_seen.insert(fact, fact_rows.len());
+            fact_rows.push((relations.len(), vec![edge.id]));
             let (generated, used) =
                 prov_relation_endpoints(&edge.relationship, edge.source_id, edge.target_id);
             relations.push(serde_json::json!({
@@ -571,6 +580,26 @@ pub async fn export_provenance_prov_o(
                 "predicate": predicate,
                 "source_relationship": edge.relationship,
             }));
+        }
+    }
+
+    // Rows that are not committed (migration 417) carry their state: an entity
+    // by its claim, a relation when none of its rows is committed (else it is
+    // named by one that is).
+    let edges: Vec<uuid::Uuid> = fact_rows.iter().flat_map(|(_, ids)| ids.clone()).collect();
+    let uncommitted =
+        CandidateStateRepository::uncommitted_among(&mut *conn, viewer, &entity_ids, &edges)
+            .await?;
+    for (claim_id, entity) in entity_ids.iter().zip(&mut entities) {
+        if let Some(state) = uncommitted.state_of(*claim_id) {
+            entity["candidate_state"] = state.into();
+        }
+    }
+    for (at, ids) in fact_rows {
+        if let Some(live) = ids.iter().find(|id| !uncommitted.contains(**id)) {
+            relations[at]["@id"] = format!("edge:{live}").into();
+        } else if let Some(state) = ids.first().and_then(|id| uncommitted.state_of(*id)) {
+            relations[at]["candidate_state"] = state.into();
         }
     }
 

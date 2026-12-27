@@ -3132,6 +3132,10 @@ pub struct DsEvidenceResponse {
 #[derive(Debug, Serialize)]
 pub struct BeliefResponse {
     pub claim_id: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
     pub belief: f64,
     pub plausibility: f64,
     pub ignorance: f64,

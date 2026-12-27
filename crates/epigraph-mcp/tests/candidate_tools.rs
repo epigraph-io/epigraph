@@ -533,6 +533,21 @@ async fn readers_mark_what_is_not_committed(pool: PgPool) {
         assert_eq!(mark(&listed, "id", *claim), *state);
         assert_eq!(mark(&recalled, "claim_id", *claim), *state);
     }
+    let prefix = |id: Uuid, kind: &str| {
+        let params = p(json!({"prefix": id, "kind": kind}));
+        tools::claim_ids::resolve_claim_id_prefix(&w.server, &viewer, params)
+    };
+    for (claim, state) in &expected {
+        let believed = json_of(&belief(*claim).await.expect("belief"));
+        let marked = believed.get("candidate_state").cloned();
+        assert_eq!(marked.unwrap_or(Value::Null), *state);
+        let resolved = json_of(&prefix(*claim, "claim").await.expect("prefix"));
+        assert_eq!(mark(&resolved["matches"], "id", *claim), *state);
+    }
+    for (link, state) in [(edge, json!("candidate")), (from_waiting, Value::Null)] {
+        let resolved = json_of(&prefix(link, "edge").await.expect("prefix"));
+        assert_eq!(mark(&resolved["matches"], "id", link), state);
+    }
     let hit = recalled.as_array().expect("hits").iter();
     let hit = hit.clone().find(|h| h["claim_id"] == json!(target));
     assert_eq!(hit.expect("the target").get("is_contested"), None);
