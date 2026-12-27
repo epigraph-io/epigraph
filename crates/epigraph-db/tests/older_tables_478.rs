@@ -484,6 +484,8 @@ async fn apply_and_undo_476_to_484(pool: &PgPool, shape: &str) {
     }
     for file in [
         "docs/runbooks/484-undo.sql",
+        "docs/runbooks/483-undo.sql",
+        "docs/runbooks/482-undo.sql",
         "docs/runbooks/480-undo.sql",
         "docs/runbooks/479-undo.sql",
         "docs/runbooks/478-undo.sql",

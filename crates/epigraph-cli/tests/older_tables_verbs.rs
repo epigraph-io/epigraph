@@ -3,10 +3,10 @@
 //! after migration 478: a supersession, a share with a team,
 //! `epigraph-operator scope-authors` and `retire-repeated-edges`.
 //!
-//! The database is migrated to head and then brought to that shape: 478's undo,
-//! the column dropped, the table replaced. 478 is then run as it stands in
-//! `migrations/`. `epigraph-db/tests/older_tables_478.rs` has the migration's
-//! own rules, and takes such a database through 446 and up.
+//! The database is migrated to head, then 494 and 478 are undone in that
+//! order before dropping the column and replacing the table. 478 is then
+//! run as it stands in `migrations/`. The migration's own tests are in
+//! `epigraph-db/tests/older_tables_478.rs`.
 
 #[path = "viewer_fixture.rs"]
 mod viewer_fixture;
@@ -267,6 +267,8 @@ async fn share(pool: &PgPool, fx: &Fx, claim: Uuid) {
 /// a share does not read it. After 478 all four do their work.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_verbs_work_on_older_tables_once_478_has_run(pool: PgPool) {
+    // 494 replaces the principal-reason body that 478's undo checks.
+    exec(&pool, &repo_file("docs/runbooks/494-undo.sql")).await;
     exec(&pool, &repo_file("docs/runbooks/478-undo.sql")).await;
     exec(&pool, OLDER_SHAPE).await;
     let fx = seed(&pool).await;
