@@ -3767,7 +3767,8 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
                 &["source:git-history", "node:commit", &commit_label],
                 Some(&signer),
             )
-            .await?
+            .await
+            .map_err(|e| format!("commit {}: {e}", commit.hash))?
         };
         // PR --decomposes_to--> commit, stamped at commit time.
         link_edge(

@@ -224,8 +224,11 @@ an agent that is not linked stops the run: its claims would go to its own
 group, which the token's agent does not write.
 
 The check covers the authors, not each packet. A packet can still be refused
-later for its signature, for a scope the token lacks, or because a link or a
-membership changed during the run.
+later for its signature, for its size, for a scope the token lacks, because a link
+or a membership changed during the run, or because the claim it would repeat was
+retracted or replaced (see "Re-runs" below). Such a refusal comes after the first
+writes, and names the commit if it is a commit's packet. A repeat of the run
+stores nothing twice.
 
 ## Three worked entries
 
@@ -389,7 +392,9 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    group, or one whose properties do not name the commit (they were edited, or it
    was stored for another commit with the same header), is not found, and if such a
    claim is the commit's own and not current, the server refuses the commit after
-   the repository and PR nodes were written. Two runs of one pull request at the
+   the repository and PR nodes were written, with a message that names the commit.
+   The PR node is not checked beforehand: when another client repeats a run whose PR
+   claim is no longer current, the server refuses that node. Two runs of one pull request at the
    same moment with tokens of different principals can still store a commit twice.
    A run without `--pr-ingest` does not ask.
 

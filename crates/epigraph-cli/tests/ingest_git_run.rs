@@ -1005,3 +1005,42 @@ async fn a_claim_replaced_by_one_the_token_does_not_write_is_reported() {
         r.show()
     );
 }
+
+/// A packet the server refuses after the first writes is named by its commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_refusal_names_the_commit() {
+    let api = MockServer::start().await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    repo.empty_commit("feat(x): the first");
+    repo.empty_commit("feat(x): the second");
+    let shas = ["HEAD~1", "HEAD"].map(|rev| repo.rev_parse(rev));
+    let key = format!("git:{}", shas[1]);
+    Mock::given(method("POST"))
+        .and(path("/api/v1/submit/packet"))
+        .respond_with(move |req: &wiremock::Request| {
+            let packet: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            if packet["claim"]["idempotency_key"] == json!(key) {
+                return ResponseTemplate::new(409).set_body_json(json!({ "error": "Conflict" }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "claim_id": Uuid::new_v4(), "truth_value": 0.5, "was_duplicate": false
+            }))
+        })
+        .mount(&api)
+        .await;
+    stub_registration(&api).await;
+    stub_edges(&api, 201).await;
+    let r = repo.run_pr(
+        "",
+        &["--endpoint", &api.uri(), "--rev-range", "HEAD~2..HEAD"],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    assert!(
+        r.stderr
+            .contains(&format!("pr-ingest failed: commit {}: submit 409", shas[1])),
+        "{}",
+        r.show()
+    );
+    assert!(!r.stderr.contains(&shas[0]), "{}", r.show());
+}
