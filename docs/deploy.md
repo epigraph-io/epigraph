@@ -4804,7 +4804,10 @@ The policy:
   API re-checks an `android-key` passkey's stored chain against the CURRENT
   list: a listed certificate (the leaf, a batch intermediate, the root)
   answers `403 attestation_not_in_good_standing`, the ticket or act left
-  live, is logged at WARN (`elevate.ticket` / `elevate.act`), and is
+  live, is logged at WARN (`elevate.ticket` / `elevate.act`; the log names
+  a ticket, session, act or enrollment by a tag, `epigraph_crypto::log_tag`,
+  which SQL computes from an id as
+  `left(encode(sha256(convert_to(id::text, 'UTF8')), 'hex'), 12)`), and is
   audited as a `platform.passkey_standing_refused` row (migration 285; so is
   every `503 attestation_status_unavailable`, without the reason, which
   stays in the log). Only the standing is re-checked there: certificate

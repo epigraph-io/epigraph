@@ -59,6 +59,7 @@ pub mod config;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use epigraph_crypto::log_tag;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -792,7 +793,7 @@ impl Passkeys {
                     .map_err(|e| refused(&e))?;
                 tracing::info!(
                     target: "passkey.anchor",
-                    act = %anchor.act_id,
+                    act = %log_tag(anchor.act_id),
                     reason = %first,
                     "the library refused an anchored enrollment's attestation statement; it \
                      is dropped and the passkey recorded `none`"
@@ -819,7 +820,7 @@ impl Passkeys {
             Ok(()) => {
                 tracing::info!(
                     target: "passkey.anchor",
-                    act = %anchor.act_id,
+                    act = %log_tag(anchor.act_id),
                     format = %registered.attestation_format,
                     aaguid = %registered.aaguid,
                     "an anchored enrollment registered a hardware-attested passkey; it is \
@@ -833,7 +834,7 @@ impl Passkeys {
                 // (never recorded `none`, which would hide the outage).
                 tracing::warn!(
                     target: "passkey.anchor",
-                    act = %anchor.act_id,
+                    act = %log_tag(anchor.act_id),
                     format = %registered.attestation_format,
                     reason = %why,
                     "an anchored enrollment's Android key is refused: its attestation status \
@@ -844,7 +845,7 @@ impl Passkeys {
             Err(Distrust::Untrusted(why)) => {
                 tracing::info!(
                     target: "passkey.anchor",
-                    act = %anchor.act_id,
+                    act = %log_tag(anchor.act_id),
                     format = %registered.attestation_format,
                     reason = %why,
                     "an anchored enrollment's attestation is not trusted here; it is dropped and \
@@ -1026,7 +1027,7 @@ impl Passkeys {
         ) {
             tracing::warn!(
                 target: "passkey.anchor",
-                act = %anchor.act_id,
+                act = %log_tag(anchor.act_id),
                 reason = %why,
                 "the act's confirming passkey is not hardware-attested under this configuration"
             );
@@ -1035,7 +1036,7 @@ impl Passkeys {
         if !anchor.anchor_lineage_complete {
             tracing::warn!(
                 target: "passkey.anchor",
-                act = %anchor.act_id,
+                act = %log_tag(anchor.act_id),
                 "the confirming passkey's lineage does not reach a maintenance-enrolled passkey"
             );
             return Err(AnchorRefusal::LineageNotAttested);
@@ -1053,7 +1054,7 @@ impl Passkeys {
             ) {
                 tracing::warn!(
                     target: "passkey.anchor",
-                    act = %anchor.act_id,
+                    act = %log_tag(anchor.act_id),
                     ancestor = %ancestor.passkey_id,
                     reason = %why,
                     "a passkey on the confirming passkey's lineage is not hardware-attested \

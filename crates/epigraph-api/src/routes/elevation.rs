@@ -247,7 +247,7 @@ pub async fn create_ticket(
         .map_err(|e| internal("elevation::create_ticket", "commit the ticket", &e))?;
     tracing::info!(
         target: "elevation",
-        ticket = %ticket,
+        ticket = %epigraph_crypto::log_tag(ticket),
         principal = ?auth.agent_id,
         client = %auth.client_id,
         "elevation ticket opened (grant mode)"
@@ -311,7 +311,7 @@ pub async fn end_elevation(
         .map_err(|e| internal("elevation::end_elevation", "commit the end", &e))?;
     tracing::info!(
         target: "elevation",
-        session = %session,
+        session = %epigraph_crypto::log_tag(session),
         principal = ?auth.agent_id,
         ended,
         "elevation end requested"
