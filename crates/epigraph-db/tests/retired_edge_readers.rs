@@ -1234,6 +1234,22 @@ async fn evidence_as_of_a_date_compares_valid_to_with_that_date(pool: PgPool) {
         let got: BTreeSet<Uuid> = rows.iter().map(|r| r.id).collect();
         assert_eq!(got, want, "as of {days_ago} days ago");
     }
+
+    // `valid_to` is the first moment the link no longer holds, as in `> now()`.
+    let ends: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT valid_to FROM edges WHERE source_id = $1")
+            .bind(past)
+            .fetch_one(&pool)
+            .await
+            .expect("valid_to");
+    for (before, held) in [(1, true), (0, false)] {
+        let as_of = ends - chrono::Duration::microseconds(before);
+        let rows = EvidenceRepository::provided_for_claim_as_of(&pool, &viewer, claim, as_of)
+            .await
+            .expect("provided_for_claim_as_of");
+        let got = rows.iter().any(|r| r.id == past);
+        assert_eq!(got, held, "{before} microseconds before valid_to");
+    }
 }
 
 /// The attribution list and its count describe one set.
