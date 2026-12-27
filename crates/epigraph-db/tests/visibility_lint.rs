@@ -4452,8 +4452,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "ingest_author.rs",
         "hold_identities_conn",
-        "LOCK. Shared transaction advisory locks on the public author identities an ingest is \
-         about to look up (backlog 34864fb5); touches no table.",
+        "LOCK. Shared transaction advisory locks on the public author identities a document \
+         ingest may credit (backlog 34864fb5); touches no table.",
     ),
     (
         "ingest_author.rs",

@@ -1903,6 +1903,81 @@ async fn record_source_digest(
     }
 }
 
+/// What [`PaperRepository::get_or_create_stored`] is given for the document.
+#[derive(Clone, Copy)]
+struct PaperRow<'a> {
+    doi: &'a str,
+    title: &'a str,
+    journal: Option<&'a str>,
+    decl: epigraph_core::TenancyDecl,
+    group_copy_id: Option<Uuid>,
+}
+
+/// How often [`hold_authors_and_paper_row`] looks again. Each time, another
+/// ingest or a merge committed between two statements of this one.
+const AUTHOR_LOCK_TRIES: usize = 5;
+
+/// The document's row, got or created and locked, in a transaction that holds
+/// the locks against a merge of every public author it may credit
+/// ([`super::authors::author_merge_locks`]). Those come first, so an ingest
+/// waits for a merge while it keeps nobody waiting ("The order of all locks" on
+/// `ClaimRepository::lock_content_hash_agent`).
+///
+/// Which authors the document lists is final only under its row's lock. When
+/// that shows one that is not held yet, the savepoint gives the row and the
+/// locks back, and all of them are taken again in one go: a lock taken late
+/// would be out of order.
+///
+/// # Errors
+/// [`epigraph_db::lock_conflict_refusal`] when the authors kept changing, or
+/// another writer kept a lock too long; a fault if a statement fails.
+async fn hold_authors_and_paper_row(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    author_scope: Option<Uuid>,
+    authors: &[epigraph_ingest::common::schema::AuthorEntry],
+    own_row: Option<Uuid>,
+    tool_name: &'static str,
+    row: PaperRow<'_>,
+) -> Result<epigraph_db::repos::paper::StoredPaper, ServiceError> {
+    use sqlx::Acquire;
+    let mut held =
+        super::authors::author_merge_locks(conn, viewer, author_scope, authors, own_row).await?;
+    for _ in 0..AUTHOR_LOCK_TRIES {
+        let mut sp = conn.begin().await.map_err(internal_error)?;
+        let identities: Vec<String> = held.iter().cloned().collect();
+        epigraph_db::IngestAuthorRepository::hold_identities_conn(&mut sp, &identities)
+            .await
+            .map_err(internal_error)?;
+        let paper = PaperRepository::get_or_create_stored(
+            &mut sp,
+            row.doi,
+            Some(row.title),
+            row.journal,
+            row.decl,
+            row.group_copy_id,
+        )
+        .await
+        .map_err(internal_error)?;
+        let now = super::authors::author_merge_locks(
+            &mut sp,
+            viewer,
+            author_scope,
+            authors,
+            Some(paper.id),
+        )
+        .await?;
+        if now.is_subset(&held) {
+            sp.commit().await.map_err(internal_error)?;
+            return Ok(paper);
+        }
+        sp.rollback().await.map_err(internal_error)?;
+        held.extend(now);
+    }
+    tracing::warn!("{tool_name}: the document's authors kept changing; the ingest gives way");
+    Err(internal_error(epigraph_db::lock_conflict_refusal()))
+}
+
 /// The document walk, at `levels`. `group_copy_id` is the id a NEW group copy
 /// of the paper is inserted under (`None`: a fresh random one); `workflow_id`
 /// is the ingest workflow the paper's ingest entry records (`None`: none).
@@ -2039,74 +2114,8 @@ async fn walk_document(
         refuse_other_scope_copy(&doi, &other_scope_copies, own_row.is_none())?;
     }
     let other_scope_warning = other_scope_copy_warning(&doi, &other_scope_copies);
-    // ── 2. Get-or-create the paper node, in the declared scope ──
-    let paper = PaperRepository::get_or_create_stored(
-        &mut tx,
-        &doi,
-        Some(&paper_title),
-        extraction.source.journal.as_deref(),
-        decl,
-        group_copy_id,
-    )
-    .await
-    .map_err(internal_error)?;
-    let paper_id = paper.id;
-    // The source digest (migration 377), on this transaction, so a walk that
-    // fails records none.
-    let source_digest_mismatch =
-        record_source_digest(&mut tx, extraction, paper_id, tool_name).await?;
-    // The title the row HOLDS, for the response only (backlog 288801f8): the
-    // upsert is fill-only, so a re-ingest under another title keeps the stored
-    // one. Evidence text and provenance keep the extraction's.
-    let stored_title = paper.title.unwrap_or_else(|| paper_title.clone());
-    // The source's recorded licence decides whether evidence may keep the
-    // verbatim passage (backlog 8709d128). Read once, from the row, never
-    // from the extraction.
-    let licence = PaperRepository::licence(&mut *tx, paper_id)
-        .await
-        .map_err(internal_error)?;
-    // The plan, with ids derived for the scope `decl` owns (backlog 8f56a641):
-    // built only now, once the scope and this scope's paper row are known.
-    let (plan, adopted) = ingest_plan_for_scope(&mut tx, extraction, decl, &doi, paper_id).await?;
-
-    // The planned claims at levels this walk does not write (a spine walk's
-    // atoms): skipped, with every plan edge that touches one. Empty for a
-    // full walk.
-    let skipped_ids: HashSet<Uuid> = plan
-        .claims
-        .iter()
-        .filter(|c| !levels.includes(c.level))
-        .map(|c| c.id)
-        .collect();
-
-    // Map para planned ID → document path e.g. "sections[0].paragraphs[1]".
-    // Builder iterates sections/paragraphs in extraction order so zipping is safe.
-    let para_id_to_path: HashMap<Uuid, String> = {
-        let mut map = HashMap::new();
-        let mut level2_iter = plan.claims.iter().filter(|c| c.level == 2);
-        for (si, section) in extraction.sections.iter().enumerate() {
-            for (pi, _para) in section.paragraphs.iter().enumerate() {
-                if let Some(pc) = level2_iter.next() {
-                    map.insert(pc.id, format!("sections[{si}].paragraphs[{pi}]"));
-                }
-            }
-        }
-        map
-    };
-
-    // ── 3. Ensure author agents + agent --authored--> paper ──
-    // An author with an `agent_id` IS that existing agent (backlog 94cc12db).
-    // Every other author is matched on ORCID, or known by name only: the node
-    // the ingest itself recorded for that ORCID or name, the same across
-    // papers, which is how co-authorship lights up in the graph; a team or private
-    // ingest uses its owning group's own node for the name instead, so the
-    // name is never a world-readable row (migration 405) — and is never
-    // attached to another agent that merely shares the name (those are
-    // reported as `candidates`; see `tools::ingest_authors`). Affiliations and roles are
-    // not yet first-class on Agent and remain in the extraction JSON
-    // pending an AgentRepository properties surface.
-    let mut author_responses = Vec::new();
-    let mut author_agent_map: HashMap<usize, Uuid> = HashMap::new();
+    // The authors this walk credits, before the paper row: the locks on them
+    // come first.
     // Defensive backstop (backlog a55aac45): hierarchical extraction sometimes
     // drops `source.authors` (empty array), so a paper would be recorded with no
     // real authors. When the structured list has no real author (empty or
@@ -2168,12 +2177,87 @@ async fn walk_document(
     } else {
         &extraction.source.authors
     };
+    let author_scope = super::authors::author_scope(decl)?;
+    // ── 2. Get-or-create the paper node, in the declared scope ──
+    let paper = hold_authors_and_paper_row(
+        &mut tx,
+        viewer,
+        author_scope,
+        authors,
+        own_row,
+        tool_name,
+        PaperRow {
+            doi: &doi,
+            title: &paper_title,
+            journal: extraction.source.journal.as_deref(),
+            decl,
+            group_copy_id,
+        },
+    )
+    .await?;
+    let paper_id = paper.id;
+    // The source digest (migration 377), on this transaction, so a walk that
+    // fails records none.
+    let source_digest_mismatch =
+        record_source_digest(&mut tx, extraction, paper_id, tool_name).await?;
+    // The title the row HOLDS, for the response only (backlog 288801f8): the
+    // upsert is fill-only, so a re-ingest under another title keeps the stored
+    // one. Evidence text and provenance keep the extraction's.
+    let stored_title = paper.title.unwrap_or_else(|| paper_title.clone());
+    // The source's recorded licence decides whether evidence may keep the
+    // verbatim passage (backlog 8709d128). Read once, from the row, never
+    // from the extraction.
+    let licence = PaperRepository::licence(&mut *tx, paper_id)
+        .await
+        .map_err(internal_error)?;
+    // The plan, with ids derived for the scope `decl` owns (backlog 8f56a641):
+    // built only now, once the scope and this scope's paper row are known.
+    let (plan, adopted) = ingest_plan_for_scope(&mut tx, extraction, decl, &doi, paper_id).await?;
+
+    // The planned claims at levels this walk does not write (a spine walk's
+    // atoms): skipped, with every plan edge that touches one. Empty for a
+    // full walk.
+    let skipped_ids: HashSet<Uuid> = plan
+        .claims
+        .iter()
+        .filter(|c| !levels.includes(c.level))
+        .map(|c| c.id)
+        .collect();
+
+    // Map para planned ID → document path e.g. "sections[0].paragraphs[1]".
+    // Builder iterates sections/paragraphs in extraction order so zipping is safe.
+    let para_id_to_path: HashMap<Uuid, String> = {
+        let mut map = HashMap::new();
+        let mut level2_iter = plan.claims.iter().filter(|c| c.level == 2);
+        for (si, section) in extraction.sections.iter().enumerate() {
+            for (pi, _para) in section.paragraphs.iter().enumerate() {
+                if let Some(pc) = level2_iter.next() {
+                    map.insert(pc.id, format!("sections[{si}].paragraphs[{pi}]"));
+                }
+            }
+        }
+        map
+    };
+
+    // ── 3. Ensure author agents + agent --authored--> paper ──
+    // An author with an `agent_id` IS that existing agent (backlog 94cc12db).
+    // Every other author is matched on ORCID, or known by name only: the node
+    // the ingest itself recorded for that ORCID or name, the same across
+    // papers, which is how co-authorship lights up in the graph; a team or private
+    // ingest uses its owning group's own node for the name instead, so the
+    // name is never a world-readable row (migration 405) — and is never
+    // attached to another agent that merely shares the name (those are
+    // reported as `candidates`; see `tools::ingest_authors`). Affiliations and roles are
+    // not yet first-class on Agent and remain in the extraction JSON
+    // pending an AgentRepository properties surface.
+    let mut author_responses = Vec::new();
+    let mut author_agent_map: HashMap<usize, Uuid> = HashMap::new();
     // Explicit `agent_id`s, the name-derived default, migration 148's
     // system-identity skips and the per-author report: `tools::ingest_authors`.
     let resolved = super::authors::resolve_document_authors(
         &mut tx,
         viewer,
-        super::authors::author_scope(decl)?,
+        author_scope,
         authors,
         agent_id,
         paper_id,

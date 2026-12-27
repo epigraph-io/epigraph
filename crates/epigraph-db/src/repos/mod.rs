@@ -314,7 +314,7 @@ pub use graph_view::{
     SubgraphEvidenceRow, SubgraphTraceRow,
 };
 pub use hypothesis::HypothesisRepository;
-pub use ingest_author::IngestAuthorRepository;
+pub use ingest_author::{IngestAuthorRepository, MayCredit};
 pub use ingest_written::{
     create_ingest_author_edge_if_absent_conn, create_ingest_written_edge_if_absent_conn,
     ingest_written_by_sql, ingest_written_edge_sql, record_author_replacement_signed_conn,

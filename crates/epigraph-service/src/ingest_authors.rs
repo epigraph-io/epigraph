@@ -121,7 +121,7 @@
 //! ingester listed the name-only author, its word stands: the ORCID's author
 //! is added beside it and the entry reports it in `also_at_position`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use uuid::Uuid;
 
@@ -134,7 +134,7 @@ use crate::errors::{internal_error, invalid_params, ServiceError};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
     AgentDisclosureRepository, AgentLookupRepository, AgentRepository, AuthorNode, AuthorRecord,
-    DbError, IngestAuthorRepository, PaperAuthorEdge, PaperRepository, SpeaksFor,
+    DbError, IngestAuthorRepository, MayCredit, PaperAuthorEdge, PaperRepository, SpeaksFor,
 };
 use epigraph_ingest::common::schema::AuthorEntry;
 
@@ -718,8 +718,62 @@ fn two_entries_one_agent(first: usize, second: usize) -> ServiceError {
     ))
 }
 
+/// The locks (`IngestAuthorRepository::hold_identities_conn`) that keep every
+/// PUBLIC author record this ingest may credit from being merged away until it
+/// commits: what `authors` say, and every identity under which one of the
+/// records they can come to is publicly recorded. Those are the agents given by
+/// id, the authors `paper_id` lists and, for a public ingest, the records and
+/// the key holders of the ORCIDs and names; a group's ingest looks those up
+/// among its own nodes.
+///
+/// None when no entry names an author.
+pub async fn author_merge_locks(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    scope: Option<Uuid>,
+    authors: &[AuthorEntry],
+    paper_id: Option<Uuid>,
+) -> Result<BTreeSet<String>, ServiceError> {
+    let orcids = parse_author_orcids(authors)?;
+    let mut locks = BTreeSet::new();
+    let mut may = MayCredit {
+        agents: parse_explicit_author_ids(authors)?
+            .into_iter()
+            .flatten()
+            .collect(),
+        listed_on: paper_id,
+        ..MayCredit::default()
+    };
+    if authors.iter().all(AuthorEntry::is_placeholder) {
+        return Ok(locks);
+    }
+    if scope.is_none() {
+        for (a, orcid) in authors.iter().zip(&orcids) {
+            if a.is_placeholder() {
+                continue;
+            }
+            let identity = Identity::of(&a.name, orcid.as_deref());
+            locks.insert(identity.lock_name(None));
+            match identity {
+                Identity::Orcid(orcid) => may.orcids.push(orcid),
+                Identity::Name(name) => {
+                    may.names.push(name);
+                    may.keys.push(name_key(&a.name).to_vec());
+                }
+            }
+        }
+    }
+    locks.extend(
+        IngestAuthorRepository::merge_identities_conn(conn, viewer, &may)
+            .await
+            .map_err(internal_error)?,
+    );
+    Ok(locks)
+}
+
 /// Resolve every author of a document to the agent its edges come from, on
-/// the walk's transaction (module doc). Placeholder names and authors that
+/// the walk's transaction (module doc), under [`author_merge_locks`].
+/// Placeholder names and authors that
 /// resolve to a system identity are skipped, as before (and logged); every
 /// other author gets one [`ResolvedAuthor`]. `writer` is the ingester's write
 /// identity; `paper_id` the document's `papers` row.
@@ -736,19 +790,6 @@ pub async fn resolve_document_authors(
     paper_title: &str,
 ) -> Result<Vec<ResolvedAuthor>, ServiceError> {
     let orcids = parse_author_orcids(authors)?;
-    if scope.is_none() {
-        // No person merges a public author away between its look-up here and
-        // the commit of the credit it is given.
-        let identities: Vec<String> = authors
-            .iter()
-            .zip(&orcids)
-            .filter(|(a, _)| !a.is_placeholder())
-            .map(|(a, orcid)| Identity::of(&a.name, orcid.as_deref()).lock_name(None))
-            .collect();
-        IngestAuthorRepository::hold_identities_conn(conn, &identities)
-            .await
-            .map_err(internal_error)?;
-    }
     let explicit = check_explicit_author_ids(conn, authors, writer).await?;
     // The document's authors as earlier ingests left them.
     let edges = if authors.is_empty() {
