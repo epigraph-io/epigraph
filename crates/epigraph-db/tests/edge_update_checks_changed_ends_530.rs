@@ -5,7 +5,8 @@
 //!   be ended and edited; under 001's body (`530-undo.sql`) it cannot;
 //! * no UPDATE gives an edge an end that does not exist or that the session does
 //!   not read, whichever part of the end changes;
-//! * an edge whose private end is gone never gets a wider audience;
+//! * an edge whose private end is gone never gets a wider audience; it can get a
+//!   co-owner;
 //! * an INSERT, `ON CONFLICT DO UPDATE` included, checks both ends;
 //! * the check runs after every trigger that computes the audience;
 //! * `docs/runbooks/530-undo.sql`, and both files over another body.
@@ -329,6 +330,51 @@ async fn a_missing_private_end_never_widens_an_edge(pool: PgPool) {
         assert_eq!(code(&ran), None, "both can be ended");
         assert_eq!(stored(&pool, shared).await, before);
     }
+}
+
+/// A private edge with a missing end takes a co-owner, which only removes
+/// readers, and not another owner in place of one it has.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_missing_end_does_not_stop_a_narrowing_by_a_co_owner(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "edge-530-n").await;
+    let (_, second) = fixture::seed_agent_with_group(&pool, "edge-530-m").await;
+    let (_, third) = fixture::seed_agent_with_group(&pool, "edge-530-o").await;
+    let claim = fixture::seed_group_claim(&pool, agent, group, "a group claim").await;
+    let gone = activity(&pool, agent).await;
+    let e = edge(&pool, (claim, "claim"), (gone, "activity")).await;
+    remove(&pool, "activities", gone, e).await;
+    let set = |owner: Uuid, co: Option<Uuid>| {
+        sqlx::query("UPDATE edges SET owner_group_id = $2, co_owner_group_id = $3 WHERE id = $1")
+            .bind(e)
+            .bind(owner)
+            .bind(co)
+            .execute(&pool)
+    };
+    let ran = sqlx::query("UPDATE edges SET visibility = 'public' WHERE id = $1")
+        .bind(e)
+        .execute(&pool)
+        .await;
+    assert_eq!(
+        code(&ran).as_deref(),
+        REFUSED,
+        "public, under the same owner"
+    );
+    for (owner, co, expected) in [
+        (second, None, REFUSED),
+        (second, Some(third), REFUSED),
+        (group, Some(second), None),
+        (group, Some(third), REFUSED),
+        (second, None, REFUSED),
+        (group, None, REFUSED),
+    ] {
+        let ran = set(owner, co).await;
+        assert_eq!(code(&ran).as_deref(), expected, "{owner} {co:?}");
+    }
+    let (visibility, owner, co, ..) = stored(&pool, e).await;
+    assert_eq!(
+        (visibility.as_str(), owner, co),
+        ("group", group, Some(second))
+    );
 }
 
 /// An INSERT still checks both ends, and so does an upsert that ends up

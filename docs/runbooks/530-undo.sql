@@ -26,7 +26,7 @@ BEGIN
     SELECT md5(p.prosrc) INTO v_body FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.trigger_validate_edge_refs()');
     IF v_body IS NULL OR v_body NOT IN ('a5191bde7e69610743949890fb4f7495',
-                                        '2ee29c855258eab0de815b9a25d4d950') THEN
+                                        'b84ad52ee5a724bab2d6be98d943569a') THEN
         RAISE EXCEPTION '530-undo: trigger_validate_edge_refs() (prosrc md5 %) is neither 001''s body '
                         'nor 530''s: another migration re-stated it. Undo that migration first; nothing was changed', v_body
               USING ERRCODE = '55000';
