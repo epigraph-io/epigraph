@@ -8214,6 +8214,18 @@ the commit that closes it. No block is open.
   and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/499-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
+- **519**: `ledger_rows_of_sealed_claims`. A seal covers the `provenance_log` rows about the claim
+  and about its sealed evidence that the claim's owner group holds: `patch_payload` and
+  `content_hash` travel in the claim's encrypted properties, the row keeps a placeholder of each
+  (its sealed form, a function of the row id), and an unseal restores both. Re-states 421's
+  `epigraph_provenance_log_append_only()` (md5-guarded) to admit that one change of those two
+  columns, into or out of the sealed form, while the record has a `claim_encryption` or
+  `evidence_encryption` row; DELETE and every other UPDATE stay refused. No row is read or changed;
+  no grant, policy or trigger. Pinned by `epigraph-db/tests/seal_ledger_rows.rs` and
+  `epigraph-cli/tests/privatize_real_routes.rs`. **Deploy order:** before the binaries built with it;
+  without it such a binary fails the seal of a claim that has ledger rows (P0001), nothing written.
+  Undo: `docs/runbooks/519-undo.sql` (roll the binary back first), before 421's; it refuses (55000)
+  while a ledger row is in its sealed form. **Validated on throwaway databases only.**
 
 
 
