@@ -145,6 +145,10 @@ async fn world(pool: &PgPool) -> World {
     )
     .await;
 
+    // A third, `refines`: it mints no factor (migration 518), so the delete
+    // costs it none and it is not counted.
+    edge(pool, k, a2, "refines").await;
+
     // Keep: the trigger's ordinary keyed factor of a supports edge.
     let sup = edge(pool, s, t, "supports").await;
     let ordinary: Uuid =
@@ -326,7 +330,7 @@ async fn a_stranger_reads_no_decomposition_factor_after_the_sweep(pool: PgPool) 
     assert_eq!(
         keyed_row.parallel_unfactored_edges, 1,
         "the supports edge whose slot the keyed row holds is counted, and the parallel edge \
-         with a factor keyed to it is not"
+         with a factor keyed to it and the `refines` edge are not"
     );
     assert_eq!(
         rows.iter()
