@@ -1022,7 +1022,7 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
         .await
         .expect("retire the link");
     let (endpoint, token) = serve(&pool, &fx).await;
-    let args = fx.args(endpoint, token);
+    let args = fx.args(endpoint.clone(), token.clone());
     let mut refusals = BTreeSet::new();
     for &(id, by) in &claims {
         set_current(&pool, id, true).await;
@@ -1037,6 +1037,15 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
         set_current(&pool, id, false).await;
     }
     assert_eq!(refusals.len(), 1, "{refusals:?}");
+    // Nor can one that was retracted be confirmed, alone or beside another.
+    let retracted = BTreeSet::from([(claims[0].0, teammate, Some(head.clone()))]);
+    for beside in [false, true] {
+        set_current(&pool, claims[1].0, beside).await;
+        let args = fx.args(endpoint.clone(), token.clone());
+        let err = refused_unwritten(&pool, &confirming(args, &retracted)).await;
+        assert_eq!(err.contains("settles nothing"), !beside, "{err}");
+    }
+    set_current(&pool, claims[1].0, false).await;
 
     run_pr_ingest(&args).await.expect("the run completes");
     let before = credits(&pool).await;
@@ -1063,6 +1072,10 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
     }
     use_another_client(&pool, &mut fx).await;
     let (endpoint, token) = serve(&pool, &fx).await;
+    // The commits' own claims need no confirmation.
+    let args = fx.args(endpoint.clone(), token.clone());
+    let err = refused_unwritten(&pool, &confirming(args, &before.0)).await;
+    assert!(err.contains("settles nothing"), "{err}");
     run_pr_ingest(&fx.args(endpoint, token))
         .await
         .expect("the repeat completes");

@@ -688,7 +688,8 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
     );
 
     // A commit whose claim the store already has, with the packet's author and
-    // content, is neither new nor in question.
+    // content, is neither new nor in question. One that only a retracted claim
+    // by another agent names is new.
     let (head, system) = (repo.rev_parse("HEAD"), Uuid::new_v4());
     let content = format!("[feat][x] one commit (commit {})", &head[..12]);
     let answer = |claims: serde_json::Value| {
@@ -698,15 +699,18 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
         }))
     };
     let naming = || Mock::given(method("GET")).and(path("/api/v1/agents/author-naming"));
-    naming()
-        .and(query_param("commit_hashes", &head))
-        .respond_with(answer(json!({ &head: [{
-            "claim_id": Uuid::new_v4(), "agent_id": system, "is_current": true,
-            "content_hash": blake3::hash(content.as_bytes()).to_hex().to_string()
-        }] })))
-        .with_priority(1)
-        .mount(&api)
-        .await;
+    for (by, current) in [(system, true), (Uuid::new_v4(), false)] {
+        naming()
+            .and(query_param("commit_hashes", &head))
+            .respond_with(answer(json!({ &head: [{
+                "claim_id": Uuid::new_v4(), "agent_id": by, "is_current": current,
+                "content_hash": blake3::hash(content.as_bytes()).to_hex().to_string()
+            }] })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&api)
+            .await;
+    }
     naming()
         .respond_with(answer(json!({})))
         .with_priority(2)
@@ -715,6 +719,13 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
     let again = repo.run_pr("", &["--endpoint", &api.uri()]);
     assert_eq!(again.code, Some(0), "{}", again.show());
     assert!(!again.stderr.contains("notice: "), "{}", again.show());
+    let retracted = repo.run_pr("", &["--endpoint", &api.uri()]);
+    assert_eq!(retracted.code, Some(0), "{}", retracted.show());
+    assert!(
+        retracted.stderr.contains(notices[0]),
+        "{}",
+        retracted.show()
+    );
 
     let missing = repo.0.join("no-such-file");
     let dry = repo.run_pr(

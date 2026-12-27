@@ -3338,7 +3338,10 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         } else {
             credited.remove(&packet);
             let wanted = confirmed.get(&commit.hash);
-            if let Some(claim) = claims.iter().find(|c| Some(&c.claim_id) == wanted) {
+            if let Some(claim) = claims
+                .iter()
+                .find(|c| c.is_current && Some(&c.claim_id) == wanted)
+            {
                 confirmed.remove(&commit.hash);
                 taken.insert(packet, claim.claim_id);
                 continue;

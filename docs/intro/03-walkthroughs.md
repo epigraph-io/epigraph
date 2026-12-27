@@ -344,7 +344,8 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
      `--commit-claim <full sha>=<claim id>` (once per commit; the refusal prints
      the value). The commit keeps that claim. No record is made, so a later run
      needs the option again;
-   - if it is not, retract it. A retracted claim stops nothing.
+   - if it is not, have an admin of its group retract it. A retracted claim
+     stops nothing and cannot be confirmed.
 
    A `notice:` line names each such claim, also beside a commit that has its
    own. A dry run asks no server and shows none of this. The server looks in the
