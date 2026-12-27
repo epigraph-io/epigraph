@@ -987,6 +987,43 @@ async fn a_late_credit_an_older_merge_closed_is_given_back(pool: PgPool) {
     assert!(credits(&pool, s, doc).await.is_empty(), "{out}");
 }
 
+/// The undo of a paper merge takes the epoch rows before anything a narrowing
+/// may hold: while it waits for one, `edges` and its own rows are free. It runs
+/// on once the row is. Mutation: the step dropped, or taken after a row of the
+/// merge.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_paper_undo_takes_the_epoch_rows_first(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "pl-a").await;
+    let (_, copy, claim) = two_copies(&pool, a, ga, "pl-1").await;
+    publicize(&pool, a, claim).await;
+    let (m, _) = paper_merge(&pool, copy).await;
+    let mut narrowing = pool.begin().await.expect("tx");
+    let rows = sqlx::query(
+        "SELECT 1 FROM readable_set_epochs \
+          WHERE owner_group_id = '00000000-0000-0000-0000-000000000000' FOR NO KEY UPDATE",
+    )
+    .execute(&mut *narrowing)
+    .await
+    .expect("the epoch row")
+    .rows_affected();
+    assert_eq!(rows, 1, "CALIBRATION");
+    let p2 = pool.clone();
+    let undo = tokio::spawn(async move { revert_paper(&p2, m, Some("rollback")).await });
+    assert!(blocked(&pool, || undo.is_finished()).await, "it waits");
+    for sql in [
+        "LOCK TABLE edges IN SHARE ROW EXCLUSIVE MODE NOWAIT",
+        "SELECT 1 FROM paper_merges FOR UPDATE NOWAIT",
+        "SELECT 1 FROM papers FOR UPDATE NOWAIT",
+    ] {
+        sqlx::query(sql)
+            .execute(&mut *narrowing)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    narrowing.commit().await.expect("commit");
+    undo.await.expect("join").expect("undone");
+}
+
 /// The record had itself taken in another one credited on the same copy, whose
 /// credit that merge closed. That is no retraction: the undo still gives the
 /// record its credit. Mutation: only what paper merges closed is passed over.

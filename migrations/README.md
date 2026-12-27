@@ -8262,7 +8262,8 @@ the commit that closes it. No block is open.
   that a publicize or a share makes (`epigraph_widen_act_papers`) is recorded as
   `same_document_key`, in `paper_merges` and in the key correction; the act's own reason stays in
   its events. `epigraph_revert_paper_merge` takes a code of `undo` and refuses anything else with
-  `PTM02` (22023), which lists the codes and does not repeat what was given. The codes are 503's
+  `PTM02` (22023), which lists the codes and does not repeat what was given. It locks the rows of
+  `readable_set_epochs` before anything else, the order of a narrowing (516). The codes are 503's
   where they can be true of a document. Re-states those four and `epigraph_merge_author_node`,
   md5-guarded (55000 over any body but those of 503, 476 and 406); signatures, owners and grants
   are unchanged. No row is changed, and a merge recorded with a text can still be undone.

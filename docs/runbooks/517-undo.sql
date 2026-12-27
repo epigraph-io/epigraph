@@ -44,7 +44,7 @@ BEGIN
         ('public.epigraph_widen_act_papers(uuid[], uuid[], uuid, text, text)',
          '41ecbb1c9b4e4d78c384e40bf386e40d', '4a64714ea1e231b9855d07d8334800d3'),
         ('public.epigraph_revert_paper_merge(uuid, text)',
-         '86344421a059f802c26a841ca5da19a8', '6d1de5a17c92eb45ef0946bf76313388'))
+         'cb3a8dc3218dffab4a63a98174f5e258', '6d1de5a17c92eb45ef0946bf76313388'))
         AS t(sig, md5, md5_before)
     LOOP
         SELECT pg_catalog.md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p

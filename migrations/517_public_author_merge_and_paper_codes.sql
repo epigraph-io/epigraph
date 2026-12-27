@@ -69,6 +69,10 @@
 -- same as one in force, or as a retracted one, stays closed. The undo of the paper
 -- merge finds the credit open and moves it back with the rest.
 --
+-- LOCK ORDER. A narrowing locks the rows of `readable_set_epochs` before `edges`
+-- (516). The undo of a paper merge reached the first through 452's triggers on the
+-- second; it now locks all of them, in 452's order, before anything else.
+--
 -- ===================================================================
 -- PRECONDITION: each of the five functions has the body named below, else 55000 and
 -- nothing is changed. Signatures, owners and grants stay.
@@ -1199,6 +1203,8 @@ BEGIN
                         array_to_string(public.epigraph_paper_merge_reasons('undo'), ', ')
             USING ERRCODE = '22023';
     END IF;
+    -- 517: before `edges`, as a narrowing (header).
+    PERFORM 1 FROM public.readable_set_epochs s ORDER BY s.owner_group_id FOR NO KEY UPDATE;
     SELECT * INTO m FROM public.paper_merges pm WHERE pm.id = p_merge FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'PTM01: no paper merge %; nothing was changed', p_merge
