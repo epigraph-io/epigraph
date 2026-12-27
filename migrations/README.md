@@ -8221,39 +8221,6 @@ the commit that closes it. No block is open.
   and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/499-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
-- **516**: `take_back_hides_authors` (backlog 34864fb5). `epigraph_narrow_claims` (455's body plus
-  three statements; md5 precondition, 55000) takes the author records and organizations that 476
-  had opened with the claims back to the group they came from, each only while nothing else names it
-  to that audience (475's count, `epigraph_agent_foreign_references`): `hidden`, or `kept` with
-  `still_named`, `principal` or `declared_edge`. A record that was public from the start never
-  moves; merges and kept-distinct marks are untouched, and a record another group's was merged into
-  stays. A trigger on `agents` (`agents_scope_left`) keeps the group and the group key a widening
-  takes from a record in one unattributed `author.scope_left` audit row, so that the group's next
-  ingest finds it again; `security_events_author_act_privileged` (RESTRICTIVE) keeps the three
-  `author.*` types to the definers. The answer is the transaction setting
-  `epigraph.author_narrowing_report`; one `author.narrowed` audit row per act. **Locks:** `edges`
-  against writers and the records, after the claims (479's order), 3 s at most, else AGM12 (retry).
-  Not covered: a document published or shared with its claims stays so (406) and goes on naming its
-  authors; an administrator's narrowing moves no author. The six helpers are INVOKER functions
-  registered in `tenancy_backfill`. Pinned by `epigraph-db/tests/author_take_back_516.rs` and, as
-  the application role, `epigraph-mcp/tests/author_widening_app_role.rs` and
-  `epigraph-api/tests/claim_visibility_http.rs`. Undo: `docs/runbooks/516-undo.sql`, before 476's
-  (which refuses while 516 stands), 475's and 455's. **Deploy order:** none against the binaries.
-  **Validated on a throwaway database when written.**
-
-- **519**: `ledger_rows_of_sealed_claims`. A seal covers the `provenance_log` rows about the claim
-  and about its sealed evidence that the claim's owner group holds: `patch_payload` and
-  `content_hash` travel in the claim's encrypted properties, the row keeps a placeholder of each
-  (its sealed form, a function of the row id), and an unseal restores both. Re-states 421's
-  `epigraph_provenance_log_append_only()` (md5-guarded) to admit that one change of those two
-  columns, into or out of the sealed form, while the record has a `claim_encryption` or
-  `evidence_encryption` row; DELETE and every other UPDATE stay refused. No row is read or changed;
-  no grant, policy or trigger. Pinned by `epigraph-db/tests/seal_ledger_rows.rs` and
-  `epigraph-cli/tests/privatize_real_routes.rs`. **Deploy order:** before the binaries built with it;
-  without it such a binary fails the seal of a claim that has ledger rows (P0001), nothing written.
-  Undo: `docs/runbooks/519-undo.sql` (roll the binary back first), before 421's; it refuses (55000)
-  while a ledger row is in its sealed form. **Validated on throwaway databases only.**
-
 - **510**: `workflow_rows_follow_share` (backlogs 159c1462, b40a1dfc). A workflow's rows move with
   its plan claims. NEW `epigraph_workflow_plan_claims(uuid[])` (SECURITY INVOKER) states what a plan
   is: the claims a row executes over an edge in force and the other versions of its steps, with
@@ -8277,18 +8244,6 @@ the commit that closes it. No block is open.
   `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** before the binaries,
   which call it. Undo: `docs/runbooks/510-undo.sql`, before 396's, 363's, 240's and 183's.
   **Validated on throwaway databases only.**
-
-- **518**: `neutral_relations_mint_no_factor`. `epigraph_mint_edge_factor(edges)`
-  (417) returns early for a `refines` or `derived_from` edge, as it does for `decomposes_to`: both
-  are neutral, so neither the INSERT trigger nor a candidate's commit mints a factor for one. The
-  match is exact: `DERIVED_FROM` is a different relationship, and it and `derives_from` still mint.
-  `edge_to_factor_type` keeps both rows (graph views read it for weights), and
-  `REGENERATE_EDGE_FACTORS_SQL` and the operator tools' `mints_factor_sql` change with it. No table,
-  policy, grant or row changes; existing factors stay until `factor-audit --class C2` removes them.
-  **Precondition** (`55000`, nothing changed): 417's body, `f081aa665438adec8835ea4e416ce80a`.
-  Pinned by `epigraph-db/tests/neutral_relations_mint_no_factor_518.rs`. Undo:
-  `docs/runbooks/518-undo.sql` (518 before 417). **Deploy order:** none against the binaries.
-  **Validated on a throwaway database when written.**
 
 - **511**: `idx_claims_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
   `claims (created_at, id) WHERE candidate_state = 'candidate'`, which serves the claims arm of the
@@ -8327,6 +8282,51 @@ the commit that closes it. No block is open.
   `docs/runbooks/514-undo.sql`. **Deploy order:** before, or with, the binary. Policy DDL under
   `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a
   throwaway database when written.**
+
+- **516**: `take_back_hides_authors` (backlog 34864fb5). `epigraph_narrow_claims` (455's body plus
+  three statements; md5 precondition, 55000) takes the author records and organizations that 476
+  had opened with the claims back to the group they came from, each only while nothing else names it
+  to that audience (475's count, `epigraph_agent_foreign_references`): `hidden`, or `kept` with
+  `still_named`, `principal` or `declared_edge`. A record that was public from the start never
+  moves; merges and kept-distinct marks are untouched, and a record another group's was merged into
+  stays. A trigger on `agents` (`agents_scope_left`) keeps the group and the group key a widening
+  takes from a record in one unattributed `author.scope_left` audit row, so that the group's next
+  ingest finds it again; `security_events_author_act_privileged` (RESTRICTIVE) keeps the three
+  `author.*` types to the definers. The answer is the transaction setting
+  `epigraph.author_narrowing_report`; one `author.narrowed` audit row per act. **Locks:** `edges`
+  against writers and the records, after the claims (479's order), 3 s at most, else AGM12 (retry).
+  Not covered: a document published or shared with its claims stays so (406) and goes on naming its
+  authors; an administrator's narrowing moves no author. The six helpers are INVOKER functions
+  registered in `tenancy_backfill`. Pinned by `epigraph-db/tests/author_take_back_516.rs` and, as
+  the application role, `epigraph-mcp/tests/author_widening_app_role.rs` and
+  `epigraph-api/tests/claim_visibility_http.rs`. Undo: `docs/runbooks/516-undo.sql`, before 476's
+  (which refuses while 516 stands), 475's and 455's. **Deploy order:** none against the binaries.
+  **Validated on a throwaway database when written.**
+
+- **518**: `neutral_relations_mint_no_factor`. `epigraph_mint_edge_factor(edges)`
+  (417) returns early for a `refines` or `derived_from` edge, as it does for `decomposes_to`: both
+  are neutral, so neither the INSERT trigger nor a candidate's commit mints a factor for one. The
+  match is exact: `DERIVED_FROM` is a different relationship, and it and `derives_from` still mint.
+  `edge_to_factor_type` keeps both rows (graph views read it for weights), and
+  `REGENERATE_EDGE_FACTORS_SQL` and the operator tools' `mints_factor_sql` change with it. No table,
+  policy, grant or row changes; existing factors stay until `factor-audit --class C2` removes them.
+  **Precondition** (`55000`, nothing changed): 417's body, `f081aa665438adec8835ea4e416ce80a`.
+  Pinned by `epigraph-db/tests/neutral_relations_mint_no_factor_518.rs`. Undo:
+  `docs/runbooks/518-undo.sql` (518 before 417). **Deploy order:** none against the binaries.
+  **Validated on a throwaway database when written.**
+
+- **519**: `ledger_rows_of_sealed_claims`. A seal covers the `provenance_log` rows about the claim
+  and about its sealed evidence that the claim's owner group holds: `patch_payload` and
+  `content_hash` travel in the claim's encrypted properties, the row keeps a placeholder of each
+  (its sealed form, a function of the row id), and an unseal restores both. Re-states 421's
+  `epigraph_provenance_log_append_only()` (md5-guarded) to admit that one change of those two
+  columns, into or out of the sealed form, while the record has a `claim_encryption` or
+  `evidence_encryption` row; DELETE and every other UPDATE stay refused. No row is read or changed;
+  no grant, policy or trigger. Pinned by `epigraph-db/tests/seal_ledger_rows.rs` and
+  `epigraph-cli/tests/privatize_real_routes.rs`. **Deploy order:** before the binaries built with it;
+  without it such a binary fails the seal of a claim that has ledger rows (P0001), nothing written.
+  Undo: `docs/runbooks/519-undo.sql` (roll the binary back first), before 421's; it refuses (55000)
+  while a ledger row is in its sealed form. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 
