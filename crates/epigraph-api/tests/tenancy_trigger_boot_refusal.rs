@@ -143,6 +143,9 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 457 undo applies at head");
+    // 519 re-states 421's append-only rule and adds a trigger on it, so its undo
+    // runs before 421's.
+    undo(&pool, "../../docs/runbooks/519-undo.sql").await;
     // 421's `agents` follow trigger names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first (its runbook's ORDER note).
     let undo_421 = std::fs::read_to_string(
@@ -561,6 +564,9 @@ async fn a_database_with_421_undone_still_boots(pool: PgPool) {
     // 494's undo, then 472's: each re-states an oracle this one restores or drops.
     undo(&pool, "../../docs/runbooks/494-undo.sql").await;
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
+    // 519 re-states 421's append-only rule and adds a trigger on it, so its undo
+    // runs before 421's.
+    undo(&pool, "../../docs/runbooks/519-undo.sql").await;
     // 457's undo first: 421's refuses while 457's trigger is there.
     let undo_457 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/457-undo.sql"),

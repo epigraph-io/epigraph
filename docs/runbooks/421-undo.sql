@@ -29,7 +29,9 @@
 -- ORDER: run docs/runbooks/457-undo.sql FIRST where migration 457 has run. 457
 -- re-states `epigraph_provenance_log_follow()` and adds an INSERT trigger that
 -- reads `tenancy_basis`, so this file refuses there (2BP01) and changes
--- nothing. Run this file before any older undo it shares an object with (405's
+-- nothing. The same holds for docs/runbooks/519-undo.sql where migration 519 has
+-- run: it re-states `epigraph_provenance_log_append_only()` and adds a trigger
+-- that calls it on INSERT. Run this file before any older undo it shares an object with (405's
 -- undo drops `agents.scope_group_id`, which 421's `agents` follow trigger names).
 -- ===================================================================
 

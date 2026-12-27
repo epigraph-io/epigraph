@@ -17,9 +17,11 @@
 //! (`tests/refusal_code_matches_ratchet.rs`): a repo converts its definers'
 //! refusals with `DbError::from_definer`, `From<sqlx::Error>` asks [`lookup`]
 //! for the codes it answers for every caller, and a route that answers a code
-//! itself compares [`route_code`] with this file's constant. The one
-//! exception is `CX03`, recognised in `epigraph-auth` (which does not depend
-//! on this crate) and registered here as well; the ratchet names it.
+//! itself compares [`route_code`] with this file's constant. The two
+//! exceptions are `CX03`, recognised in `epigraph-auth` (which does not depend
+//! on this crate), and `SLP04`, recognised by the client `epigraph-privatize`
+//! in the server's answer (its source names no database type). Both are
+//! registered here as well; the ratchet names them.
 //!
 //! # The HTTP-disclosed lists
 //!
@@ -432,6 +434,11 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the registry knows every code a caller answers (the ratchet ties the
     // two: tests/refusal_code_matches_ratchet.rs).
     in_42501("CX03", Answer::Route),
+    // No migration: the unseal route refuses to open a claim whose ledger rows
+    // are too large to seal again in one request (409, nothing opened).
+    // `epigraph-privatize` recognises the code in the server's answer (the
+    // ratchet ties the two, as for CX03).
+    prefix("SLP04", Answer::Route),
     // Migration 365: a level-2 paragraph claim of a paper whose licence does
     // not permit retention is not made public, by any statement (the
     // publicize act, a public ingest's record). Only as 42501.
