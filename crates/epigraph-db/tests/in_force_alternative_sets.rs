@@ -1,6 +1,6 @@
 //! `FactorRepository::in_force_alternative_sets` follows only what the sheaf
-//! scan may let explain a shortfall: `alternative_of` edges in force, between
-//! current claims the viewer reads. One set per way of falling out, beside a
+//! scan may let explain a shortfall: committed `alternative_of` edges in force,
+//! between current claims the viewer reads. One set per way of falling out, beside a
 //! three-member set that must come back whole.
 
 use epigraph_db::repos::factor::FactorRepository;
@@ -100,7 +100,43 @@ async fn only_in_force_links_between_current_readable_claims_make_a_set(pool: Pg
     .await
     .expect("hide the link");
 
+    // Nor does a link nobody has decided on, or one that was rejected.
+    let proposed: [Uuid; 2] = public_claims(&pool, agent, "proposed").await;
+    let rejected: [Uuid; 2] = public_claims(&pool, agent, "rejected").await;
+    for (pair, reject) in [(proposed, false), (rejected, true)] {
+        let mut tx = pool.begin().await.expect("begin");
+        let link: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (id, source_id, source_type, target_id, target_type, \
+                                relationship, candidate_state) \
+             VALUES (gen_random_uuid(), $1, 'claim', $2, 'claim', 'alternative_of', 'candidate') \
+             RETURNING id",
+        )
+        .bind(pair[0])
+        .bind(pair[1])
+        .fetch_one(&mut *tx)
+        .await
+        .expect("a candidate link");
+        if reject {
+            sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+                .bind(agent.to_string())
+                .execute(&mut *tx)
+                .await
+                .expect("who decides");
+            sqlx::query(
+                "UPDATE edges SET candidate_state = 'rejected', candidate_reason = 'r' \
+                  WHERE id = $1",
+            )
+            .bind(link)
+            .execute(&mut *tx)
+            .await
+            .expect("reject the link");
+        }
+        tx.commit().await.expect("commit");
+    }
+
     let ids = [
+        proposed[0],
+        rejected[0],
         whole[0],
         withdrawn[0],
         withdrawn[1],
