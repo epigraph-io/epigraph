@@ -2988,6 +2988,11 @@ plaintext is one `pg_dump` away.
   and goes on. Its truth value, its trace link and its belief are not sealed:
   they stay readable and writable, because a sealed claim's truth value is meant
   to follow changes in its evidence.
+- **Evidence on a sealed claim is given without text.** MCP
+  `update_with_evidence` with `evidence_type`, `supports` and `strength` alone
+  moves the claim's truth value and belief as on an open claim, for the same
+  callers. It writes a BBA and no evidence row. With `evidence_data`,
+  `source_url` or `labels` it is refused (`EVS01`) and writes nothing.
 - **The audit record of an earlier admin edit is not scrubbed.** An edit on the
   audited `claims:admin` path writes a `claims.admin_write` row to
   `security_events` with the claim's labels and properties before and after it. A
@@ -3117,7 +3122,8 @@ lets its holder test a guess. The audit rows record a digest of the row ids.
 
 After the seal, migration 477 refuses (`EVS01`) a plaintext evidence row that a
 statement would leave in the claim's own group: one inserted, re-pointed or
-re-owned, un-hiding included. Unseal, add the evidence, and seal again. Evidence
+re-owned, un-hiding included. Unseal, add the evidence, and seal again, or give it
+without text (`update_with_evidence`, above). Evidence
 another group holds on the claim is not sealed, and is still admitted. A sealed
 claim still changes group, and its encrypted evidence with it, except to a group that
 holds a plaintext row on it: that move is refused (`EVS02`). Unseal the claim, move it,

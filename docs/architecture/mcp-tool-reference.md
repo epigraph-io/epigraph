@@ -1875,6 +1875,26 @@ gets none.
 
 ## update_with_evidence
 
+**A sealed claim.** The evidence of a sealed claim is given without text: send
+`evidence_type`, `supports` and `strength`, and leave out `evidence_data`,
+`source_url` and `labels`. The claim's `truth_value` and cached belief then move
+by the same numbers as on a claim that is not sealed, for the same callers: a
+writer of the group that owns the claim, or an agent whose operator writes it.
+`truth_value` needs `claims:write` as well, as everywhere.
+
+- A call that carries any of the three text fields answers `INVALID_REQUEST`
+  with `data.kind="conflict"` and `data.code="EVS01"`, names the fields to leave
+  out, and writes nothing. To keep the text with the claim, unseal it, add the
+  evidence, and seal it again.
+- No evidence row is written: `evidence_id` is `null`, and the evidence is the
+  BBA `mass_function_id`. `evidence_type` is checked against its fixed list and
+  not stored.
+- There is no text to recognise a repeat by, so every call counts. Undo one with
+  `retract_bba` on its `mass_function_id`; the reason given there is stored
+  readable.
+- On a claim that is not sealed `evidence_data` is required, and a call without
+  it (or with a blank one) is `INVALID_PARAMS`.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -2773,10 +2793,8 @@ properties, `update_labels`, `resolve_backlog_item` and
 `refresh_workflow_promotion` answer it the same way with
 `data.code="claim_sealed"`.
 
-`update_with_evidence` by a writer of the sealed claim's own group, with labels
-or without, is refused by the evidence guard first: an internal error code
-(`-32603`) with `data.kind="conflict"` and `data.code="EVS01"`, and nothing is
-written. Unseal the claim, add the evidence, and seal it again.
+`update_with_evidence` on a sealed claim takes evidence without text and moves
+its `truth_value`; see [update_with_evidence](#update_with_evidence).
 
 **A claim that is not committed.** A claim that waits for review, or was
 rejected in review, is not superseded: `INVALID_REQUEST` with

@@ -319,8 +319,10 @@ async fn an_admins_edit_of_a_sealed_claim_is_claim_sealed(pool: PgPool) {
     );
 }
 
-/// The claim's own group adds no evidence to it while it is sealed, with labels
-/// or without: the evidence guard (`EVS01`) answers before the label merge does.
+/// The claim's own group adds no evidence TEXT to it while it is sealed, with labels
+/// or without: it is refused with the evidence guard's code (`EVS01`) before the
+/// label merge is reached. (Evidence without text:
+/// `sealed_claim_evidence_without_text.rs`.)
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_update_with_evidence_of_a_sealed_claim_is_evs01(pool: PgPool) {
     let server = app_role_server(&pool).await;
@@ -353,7 +355,7 @@ async fn an_update_with_evidence_of_a_sealed_claim_is_evs01(pool: PgPool) {
         .await
         .expect_err("evidence of the claim's own group under a seal");
         let what = format!("labels {labels:?}: {err:?}");
-        assert_eq!(err.code, ErrorCode::INTERNAL_ERROR, "{what}");
+        assert_eq!(err.code, ErrorCode::INVALID_REQUEST, "{what}");
         let data = err.data.as_ref().expect("coded");
         assert_eq!(data["kind"], "conflict", "{what}");
         assert_eq!(data["code"], "EVS01", "{what}");

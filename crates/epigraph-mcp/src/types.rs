@@ -500,8 +500,9 @@ pub struct UpdateWithEvidenceParams {
     pub step_index: Option<usize>,
 
     #[schemars(
-        description = "The new evidence text. Stored permanently for human audit — not just hashed."
+        description = "The new evidence text. Stored permanently for human audit — not just hashed. Required, except on a sealed claim, which takes evidence without text: leave it out there, with source_url and labels"
     )]
+    #[serde(default)]
     pub evidence_data: String,
 
     #[schemars(
@@ -1951,7 +1952,9 @@ pub struct UpdateResponse {
     /// public claim it does not own and the evidence and BBA are owned by the
     /// caller's own group (migration 114).
     pub evidence_owner: &'static str,
-    pub evidence_id: String,
+    /// The evidence row this call wrote; `null` on a sealed claim, where the
+    /// evidence is the BBA alone.
+    pub evidence_id: Option<String>,
     /// The `mass_functions` row id of the BBA this call stored for its
     /// evidence (backlog b191f198): the id `retract_bba` takes, which
     /// `evidence_id` is not. Retracting it marks this call's BBA retracted

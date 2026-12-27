@@ -1406,7 +1406,7 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     viewer: &epigraph_db::visibility::Viewer,
     claim_id: Uuid,
     agent_id: Uuid,
-    evidence_id: Uuid,
+    evidence: ds_auto::EvidenceSource,
     strength: f64,
     supports: bool,
     seed_truth: bool,
@@ -1472,7 +1472,7 @@ pub(crate) async fn wire_attached_evidence_in_tx(
         weight, // from calibration.toml (C1 fix: single weight source)
         supports,
         Some(epigraph_engine::calibration::AGENT_ASSESSMENT_EVIDENCE_TYPE),
-        Some(evidence_id), // C-1: evidence UUID prevents BBA upsert overwrite
+        evidence, // C-1: the evidence's own slot prevents BBA upsert overwrite
         seed_truth,
         file_on,
     )
@@ -1499,7 +1499,8 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     // and the row records this call's BetP against that posterior on the
     // cache's frame, for `get_divergence`. Every call here stores a new BBA
     // (an identical `evidence_data` is refused at the insert), so it is always
-    // counted. Both are best-effort, each under its own savepoint: the row is
+    // counted, and so is every text-free submission on a sealed claim, which has
+    // no body to recognise a repeat by. Both are best-effort, each under its own savepoint: the row is
     // claim-derived, and a non-owner of a public claim is refused it (and the
     // Beta write) without losing the evidence. A cold start (the claim's track
     // still at the Beta(1, 1) prior before this call) records no row: see
@@ -1560,6 +1561,17 @@ pub(crate) async fn wire_attached_evidence_in_tx(
 ///   a PUBLIC claim it may attach to (migration 114), the evidence and its
 ///   BBA are its own and the claim row stays its owner's (`truth_written =
 ///   false`, `truth_after = truth_before`), and labels are refused.
+///
+/// # A sealed claim takes evidence without text
+///
+/// A sealed claim's `truth_value` moves with evidence as an open claim's does,
+/// for the same callers. No evidence row may stand in plaintext under a seal
+/// (`EVS01`, migration 477), so the call must carry none of the fields that
+/// hold free text (`evidence_data`, `source_url`, `labels`): `evidence_type`
+/// (a fixed list), `supports` and `strength` are filed as a BBA that cites no
+/// evidence row. One that does carry text is refused with `EVS01`, nothing
+/// written, and the refusal names the fields to leave out. On a claim that is
+/// not sealed `evidence_data` stays required.
 ///
 /// Authorship gates only the LABELS such a call carries (over HTTP every
 /// label, on every transport the retirement label), below.
@@ -1624,6 +1636,8 @@ pub async fn update_with_evidence(
     };
     let evidence_type = parse_evidence_type(&params.evidence_type, params.source_url.as_deref())
         .map_err(invalid_params)?;
+    let text_fields = readable_text_fields(&params);
+    let has_evidence_data = !params.evidence_data.trim().is_empty();
 
     // Same placement rule as `submit_claim`: validate the caller's labels
     // before anything is written. The additive label merge at the bottom of
@@ -1773,31 +1787,63 @@ pub async fn update_with_evidence(
         )));
     }
 
+    // Asked under the lock taken above, so a seal that commits first is seen
+    // here and one that comes later waits for this call.
+    let sealed = epigraph_db::claim_is_sealed_conn(&mut tx, claim_id)
+        .await
+        .map_err(internal_error)?;
+    let evidence_source = if sealed {
+        // Who may is asked first: a caller that may not add evidence gets the
+        // answer an open claim gives it. The BBA alone would not ask all of it
+        // (`may_add_own_evidence`).
+        if !epigraph_db::repos::foreign_attach::may_add_own_evidence(&mut tx, claim_id)
+            .await
+            .map_err(internal_error)?
+        {
+            return Err(evidence_not_writer(claim_id));
+        }
+        if !text_fields.is_empty() {
+            return Err(sealed_claim_takes_no_text(claim_id, &text_fields));
+        }
+        ds_auto::EvidenceSource::Textless(Uuid::new_v4())
+    } else {
+        if !has_evidence_data {
+            return Err(invalid_params(format!(
+                "evidence_data is required: claim {claim_id} is not sealed, and only a sealed \
+                 claim takes evidence without text; nothing was written"
+            )));
+        }
+        ds_auto::EvidenceSource::Row(evidence.id.as_uuid())
+    };
+
     // As in `write_submission`: the column holds the caller's URL for every
     // evidence type, including `empirical` (backlog 43ab8c73). It is the
     // source identity the combine step uses to fold a re-observation of the
     // SAME source cautiously rather than as independent corroboration
     // (backlog 4c42c0bf, `epigraph_engine::source_dependence`).
-    EvidenceRepository::create_with_source_url(
-        &mut *tx,
-        &evidence,
-        params
-            .source_url
-            .as_deref()
-            .or_else(|| EvidenceRepository::source_url_of(&evidence.evidence_type)),
-        // The evidence's edge to the claim, in this transaction, in the
-        // direction its BBA is filed (`supports` / `refutes`, backlog 2d60f619).
-        epigraph_db::EvidenceEdge::new(Some(server.edge_signing_key().await?), params.supports),
-    )
-    .await
-    // A claim this caller can read but not write (not public, so not
-    // migration 114's attach): the evidence inherits the claim's group and
-    // row security refuses it. A named refusal, not an internal error
-    // (backlog 1c93eec8); `tx` is dropped, so nothing is written. On a
-    // foreign PUBLIC claim the same refusal has a different cause (no
-    // writable personal or operator group to own the attachment), so it takes
-    // its own refusal.
-    .map_err(|e| evidence_insert_error(e, claim_id, foreign_claim))?;
+    if evidence_source.row().is_some() {
+        EvidenceRepository::create_with_source_url(
+            &mut *tx,
+            &evidence,
+            params
+                .source_url
+                .as_deref()
+                .or_else(|| EvidenceRepository::source_url_of(&evidence.evidence_type)),
+            // The evidence's edge to the claim, in this transaction, in the
+            // direction its BBA is filed (`supports` / `refutes`, backlog
+            // 2d60f619).
+            epigraph_db::EvidenceEdge::new(Some(server.edge_signing_key().await?), params.supports),
+        )
+        .await
+        // A claim this caller can read but not write (not public, so not
+        // migration 114's attach): the evidence inherits the claim's group and
+        // row security refuses it. A named refusal, not an internal error
+        // (backlog 1c93eec8); `tx` is dropped, so nothing is written. On a
+        // foreign PUBLIC claim the same refusal has a different cause (no
+        // writable personal or operator group to own the attachment), so it
+        // takes its own refusal.
+        .map_err(|e| evidence_insert_error(e, claim_id, foreign_claim))?;
+    }
 
     let before = claim.truth_value.value();
 
@@ -1822,7 +1868,7 @@ pub async fn update_with_evidence(
         viewer,
         claim_id,
         agent_id,
-        evidence.id.as_uuid(),
+        evidence_source,
         strength,
         params.supports,
         // Seed the authored truth_value only on a claim this caller writes.
@@ -1950,14 +1996,25 @@ pub async fn update_with_evidence(
         ));
     }
     if !foreign_claim && !truth_written {
-        warnings.push(
+        let again = if sealed {
+            "Do not send this evidence again: with no text to recognise it by, it would count a \
+             second time"
+        } else {
+            "Sending this evidence again is refused as a repeat and does not write truth_value"
+        };
+        warnings.push(format!(
             "truth_value was not written: that needs scope claims:write, which this token does \
              not have. The evidence and its BBA are stored, and belief, plausibility and \
-             pignistic_prob in this response include them. Sending this evidence again is \
-             refused as a repeat and does not write truth_value; the next new evidence sent \
+             pignistic_prob in this response include them. {again}; the next new evidence sent \
              with claims:write writes it from the recombined belief."
-                .to_string(),
-        );
+        ));
+    }
+    if sealed {
+        warnings.push(format!(
+            "claim {claim_id} is sealed, so no evidence row was written (evidence_id is null): \
+             the strength and direction are stored as the BBA mass_function_id, and \
+             evidence_type was checked but not stored. A repeat of this call is counted again."
+        ));
     }
     // Migration 114: a non-owner refreshes a claim's cached belief only on the
     // frame the cache already carries, and seeds one only on `binary_truth`
@@ -2035,7 +2092,7 @@ pub async fn update_with_evidence(
         } else {
             "claim_owner"
         },
-        evidence_id: evidence.id.as_uuid().to_string(),
+        evidence_id: evidence_source.row().map(|id| id.to_string()),
         mass_function_id: ds.mass_function_id.to_string(),
         belief_wired: true,
         bba_stored: true,
@@ -2805,6 +2862,54 @@ pub(crate) fn repeated_evidence_refusal(
         claim_id,
         format!("claim {claim_id} already holds this evidence; nothing was written. {remedy}"),
     ))
+}
+
+/// The fields of an `update_with_evidence` call that hold free text and are
+/// given, by name. Every other field is an id, a number, a boolean, the fixed
+/// `evidence_type` list, or the `canonical_name` a step is looked up by, which
+/// is stored nowhere.
+fn readable_text_fields(params: &UpdateWithEvidenceParams) -> Vec<&'static str> {
+    // Destructured, so that a field added later has to be placed here.
+    let UpdateWithEvidenceParams {
+        claim_id: _,
+        canonical_name: _,
+        step_index: _,
+        evidence_data,
+        evidence_type: _,
+        supports: _,
+        strength: _,
+        source_url,
+        labels,
+    } = params;
+    [
+        ("evidence_data", !evidence_data.trim().is_empty()),
+        (
+            "source_url",
+            source_url.as_deref().is_some_and(|u| !u.trim().is_empty()),
+        ),
+        ("labels", !labels.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(name, given)| given.then_some(name))
+    .collect()
+}
+
+/// The refusal of `update_with_evidence` on a sealed claim when the call
+/// carries text: the code the database's own guard answers with (`EVS01`,
+/// migration 477), and how to send the evidence without it. It never repeats
+/// the text.
+fn sealed_claim_takes_no_text(claim_id: Uuid, fields: &[&str]) -> McpError {
+    crate::errors::refused(
+        epigraph_db::errors::RefusalKind::State,
+        format!(
+            "{}: claim {claim_id} is sealed, and evidence on a sealed claim carries no readable \
+             text; nothing was written. Send it again without {}: evidence_type, supports and \
+             strength are enough, and they move the claim's truth_value as on a claim that is \
+             not sealed",
+            epigraph_db::refusal_codes::EVIDENCE_UNDER_SEAL_REFUSED,
+            fields.join(", "),
+        ),
+    )
 }
 
 /// Map the error of `update_with_evidence`'s evidence INSERT: a body the claim
