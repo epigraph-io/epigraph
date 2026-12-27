@@ -464,14 +464,16 @@ pub(crate) async fn insert_plan_members_by_definer_conn(
 
 /// INSERT one link between two of plan `workflow_id`'s own claims (`link`: a
 /// `claim -> claim` attestation from [`new_attestation`]) through migration
-/// 482's SECURITY DEFINER `epigraph_add_plan_claim_link`, ATTESTED AT INSERT
+/// 482's SECURITY DEFINER `epigraph_add_plan_claim_link` (last re-stated by
+/// 505), ATTESTED AT INSERT
 /// (ruling R-50) as [`insert_plan_members_by_definer_conn`] attests: the digest
 /// and the v1 edge signature over it by `key` are computed here and bound, the
 /// stored row is recomputed, and a row the database rewrote is rolled back to
 /// its savepoint and made once more over the stored values.
 ///
 /// Returns the row and whether this call wrote it; `false` is the public link
-/// already there (in force, or in any state with `any_state`).
+/// already there (in force, or in any state with `any_state`), with its ends as
+/// stored: an `alternative_of` may be the pair's, filed the other way round.
 ///
 /// # Errors
 /// `DbError::QueryFailed` carrying the definer's refusal (`WFO01` / `WFO07` /
@@ -511,13 +513,20 @@ pub(crate) async fn insert_plan_claim_link_by_definer_conn(
         .fetch_one(&mut *sp)
         .await?;
         let created: bool = row.get("out_created");
-        let stored = EdgeAttestation {
+        let mut stored = EdgeAttestation {
             id: row.get("out_id"),
             properties: row.get("out_properties"),
             valid_from: row.get("out_valid_from"),
             created_at: row.get("out_created_at"),
             ..link
         };
+        if !created && stored.relationship == "alternative_of" {
+            (stored.source_id, stored.target_id) =
+                sqlx::query_as("SELECT source_id, target_id FROM edges WHERE id = $1")
+                    .bind(stored.id)
+                    .fetch_one(&mut *sp)
+                    .await?;
+        }
         if !created || key.is_none() || edge_attestation_digest(&stored)? == digest {
             sp.commit().await?;
             return Ok((

@@ -600,9 +600,34 @@ async fn the_link_tools_keep_the_rule_between_a_plans_claims(pool: PgPool) {
         Some(&admin),
     )
     .await;
+    let succession = tools::link_epistemic::link_epistemic(
+        &c.server,
+        &c.admin_viewer,
+        LinkEpistemicParams {
+            source_claim_id: phase.to_string(),
+            target_claim_id: second.to_string(),
+            relationship: "shifted_to".to_string(),
+            properties: None,
+        },
+        Some(&admin),
+    )
+    .await;
+    let alternative = tools::link_alternative::link_alternative(
+        &c.server,
+        &c.admin_viewer,
+        serde_json::from_value(json!({
+            "claim_a": phase.to_string(),
+            "claim_b": second.to_string(),
+        }))
+        .expect("params"),
+        Some(&admin),
+    )
+    .await;
     for (tool, outcome) in [
         ("link_hierarchical", hierarchical),
         ("link_epistemic", epistemic),
+        ("link_epistemic shifted_to", succession),
+        ("link_alternative", alternative),
     ] {
         let refused = outcome.expect_err(tool);
         assert!(refused.message.contains("LNK01"), "{tool}: {refused:?}");
@@ -683,5 +708,69 @@ async fn a_new_generation_repeats_a_stored_cross_reference(pool: PgPool) {
     for text in ["WFO08", "\"enables\"", "supports", "relates_to"] {
         assert!(refused.message.contains(text), "{text}: {refused:?}");
     }
+    assert_eq!(c.rows().await, rows, "nothing written");
+}
+
+/// An admin's new generation states an alternative and a succession between two
+/// of the team's reused steps: each link is the team's. The next generation
+/// states the alternative the other way round and finds the same link; the
+/// succession reversed contradicts the stored one, and the caller reads why.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_generation_states_alternatives_and_successions(pool: PgPool) {
+    let c = cast(pool).await;
+    let steps = ["The first step", "The second step", "A third step"];
+    let improve = |steps: &[&str], links: &[(usize, usize, &str)]| {
+        let relationships: Vec<_> = links
+            .iter()
+            .flat_map(|l| cross_reference(extraction(steps, 0), l.0, l.1, l.2).relationships)
+            .collect();
+        let mut e = extraction(steps, 0);
+        e.relationships = relationships;
+        tools::workflow_ingest::improve_workflow_hierarchy(
+            &c.server,
+            &c.admin_viewer,
+            ImproveWorkflowHierarchyParams {
+                parent_canonical_name: NAME.to_string(),
+                extraction: e,
+            },
+            Some(&c.admin),
+        )
+    };
+    let pair_links = |links: Vec<Link>| -> Vec<Link> {
+        links
+            .into_iter()
+            .filter(|l| l.1 == "alternative_of" || l.1 == "shifted_to")
+            .collect()
+    };
+    let before = c.links().await;
+    improve(&steps, &[(0, 1, "alternative_of"), (0, 1, "shifted_to")])
+        .await
+        .expect("the admin's generation");
+    let new = c.new_links(&before).await;
+    for relationship in ["alternative_of", "shifted_to"] {
+        let link = written(relationship, "The first step", c.team);
+        assert!(new.contains(&link), "{link:?} in {new:?}");
+    }
+    let stored = pair_links(c.links().await);
+    assert_eq!(stored.len(), 2, "PREMISE: {stored:?}");
+
+    let steps = [steps[0], steps[1], steps[2], "A fourth step"];
+    improve(&steps, &[(1, 0, "alternative_of"), (0, 1, "shifted_to")])
+        .await
+        .expect("the same pair, stated the other way round");
+    assert_eq!(pair_links(c.links().await), stored, "one link each");
+
+    let rows = c.rows().await;
+    let steps = [steps[0], steps[1], steps[2], steps[3], "A fifth step"];
+    let refused = improve(&steps, &[(1, 0, "shifted_to")])
+        .await
+        .expect_err("a succession stated both ways");
+    assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_REQUEST);
+    assert!(
+        refused
+            .message
+            .contains("already carry an in-force `shifted_to`"),
+        "{refused:?}"
+    );
     assert_eq!(c.rows().await, rows, "nothing written");
 }

@@ -318,3 +318,59 @@ async fn a_new_generation_repeats_a_stored_cross_reference(pool: PgPool) {
     }
     assert_eq!(c.rows().await, before, "nothing written");
 }
+
+/// The MCP twin's `a_new_generation_states_alternatives_and_successions`: the
+/// links are the team's, and a succession stated both ways is a 409 that says
+/// why.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_new_generation_states_alternatives_and_successions(pool: PgPool) {
+    let c = cast(pool).await;
+    let linked = |steps: &[&str], generation, links: &[(usize, usize, &str)]| {
+        let mut plan = extraction(steps, generation);
+        plan["relationships"] = links
+            .iter()
+            .map(|(source, target, relationship)| {
+                json!({
+                    "source_path": format!("phases/0/steps/{source}"),
+                    "target_path": format!("phases/0/steps/{target}"),
+                    "relationship": relationship,
+                })
+            })
+            .collect();
+        plan
+    };
+    let uri = "/api/v1/workflows/ingest";
+    let (status, body) = c
+        .post(uri, &c.writer, &extraction(&["First", "Second"], 1))
+        .await;
+    assert_eq!(status, StatusCode::OK, "the team's generation: {body}");
+    let both = [(0, 1, "alternative_of"), (0, 1, "shifted_to")];
+    let (status, body) = c
+        .post(
+            uri,
+            &c.admin,
+            &linked(&["First", "Second", "Third"], 2, &both),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the admin's generation: {body}");
+    let stored: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT e.relationship, e.owner_group_id = s.owner_group_id \
+           FROM edges e JOIN claims s ON s.id = e.source_id \
+          WHERE e.relationship IN ('alternative_of', 'shifted_to') ORDER BY 1",
+    )
+    .fetch_all(&c.pool)
+    .await
+    .expect("the links");
+    assert_eq!(
+        stored,
+        [("alternative_of".into(), true), ("shifted_to".into(), true)]
+    );
+
+    let before = c.rows().await;
+    let steps = ["First", "Second", "Third", "Fourth"];
+    let reversed = [(1, 0, "shifted_to")];
+    let (status, body) = c.post(uri, &c.admin, &linked(&steps, 3, &reversed)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("shifted_to"), "{body}");
+    assert_eq!(c.rows().await, before, "nothing written");
+}

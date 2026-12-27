@@ -203,9 +203,9 @@ pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
 /// a batch writer that leaves out the one link and goes on.
 pub const SOURCE_CLAIM_LINK_REFUSED: &str = "LNK01";
 
-/// `WFO08: ` as `22023` (migrations 414, 435 and 482): a workflow edit asked
+/// `WFO08: ` as `22023` (migrations 414, 435, 482 and 505): a workflow edit asked
 /// the plan definers for a membership or a link they do not write (a claim
-/// outside the plan, or a new link in a relationship not on 482's list, which
+/// outside the plan, or a new link in a relationship not on 505's list, which
 /// the text names with the accepted ones). The caller's payload to fix, so it
 /// is answered as an input refusal ([`Answer::Guard`]);
 /// [`DbError::is_plan_shape_refusal`] names it.
@@ -473,7 +473,7 @@ pub const REGISTRY: &[RefusalCode] = &[
     // Migration 482: a link from a public claim of a group the session does
     // not write, by any statement. Only as 42501.
     in_42501(SOURCE_CLAIM_LINK_REFUSED, Answer::Guard(RefusalKind::Authority)),
-    // Migrations 414, 435 and 482: what the plan definers do not write. Only
+    // Migrations 414, 435, 482 and 505: what the plan definers do not write. Only
     // as 22023.
     RefusalCode {
         code: PLAN_SHAPE_REFUSED,

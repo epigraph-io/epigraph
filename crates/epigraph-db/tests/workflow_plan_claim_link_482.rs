@@ -1,5 +1,6 @@
 //! Migration 482's plan link definers (backlog 63018764):
-//! `epigraph_add_plan_claim_link`, a workflow edit's link between two of a
+//! `epigraph_add_plan_claim_link` (last re-stated by 505, whose own migration
+//! tests are `plan_claim_link_relationships_505.rs`), a workflow edit's link between two of a
 //! plan's own claims where the caller does not write the source claim's group,
 //! and `epigraph_remove_plan_step_link`, the `step_follows` link such an edit
 //! takes out. Called the way the workflow tools call them
@@ -524,7 +525,7 @@ async fn a_pair_outside_the_plan_and_any_other_shape_is_refused(pool: PgPool) {
 
 /// What the definer writes: the plan's own chain and hierarchy, then the
 /// cross-references of an extraction.
-const ACCEPTED: [&str; 14] = [
+const ACCEPTED: [&str; 16] = [
     "decomposes_to",
     "step_follows",
     "phase_follows",
@@ -539,6 +540,8 @@ const ACCEPTED: [&str; 14] = [
     "qualifies",
     "cites",
     "relates_to",
+    "alternative_of",
+    "shifted_to",
 ];
 
 /// A cross-reference of an extraction is written in each relationship of the
@@ -639,6 +642,162 @@ async fn a_stored_link_is_answered_before_its_relationship_is_judged(pool: PgPoo
     let text = refused.to_string();
     for name in ["\"enables\""].into_iter().chain(ACCEPTED) {
         assert!(text.contains(name), "{name}: {text}");
+    }
+}
+
+/// The two relationships a pair of claims holds once. `alternative_of` is
+/// symmetric: the link stored the other way round is the answer, with its own
+/// ends, and nothing is written. Every other relationship has a direction: the
+/// reverse of a stored `supports` is a new link, and of a stored `shifted_to` a
+/// contradiction, which 358's pair index refuses.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stored_alternative_is_found_in_either_direction(pool: PgPool) {
+    let w = world(pool).await;
+    let z = act(w.z_client);
+    let alternative = w.seed_link(w.two, w.one, "alternative_of", None).await;
+    let retired = w.seed_link(w.phase, w.one, "alternative_of", None).await;
+    sqlx::query("UPDATE edges SET valid_to = now() - interval '1 minute' WHERE id = $1")
+        .bind(retired)
+        .execute(&w.pool)
+        .await
+        .expect("retire it");
+    for (source, target) in [(w.one, w.two), (w.two, w.one)] {
+        for any_state in [true, false] {
+            let viewer = Viewer::resolve(&w.pool, w.z).await.expect("resolve");
+            let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+            let (row, created) = EdgeRepository::create_plan_claim_link_signed_conn(
+                &mut tx,
+                None,
+                w.wf,
+                source,
+                target,
+                "alternative_of",
+                json!({}),
+                z,
+                any_state,
+            )
+            .await
+            .expect("the stored pair is the answer");
+            assert_eq!(
+                (row.id, row.source_id, row.target_id, created),
+                (alternative, w.two, w.one, false),
+                "any_state {any_state}"
+            );
+        }
+    }
+    let pair = (w.one, w.phase, "alternative_of");
+    assert_eq!(
+        w.link(w.z, w.wf, pair, z, true).await,
+        Ok((retired, false)),
+        "a retired pair repeated by an ingest"
+    );
+    assert_eq!(w.written().await, (2, 0), "nothing written");
+    let (again, created) = w
+        .link(w.z, w.wf, pair, z, false)
+        .await
+        .expect("a retired pair does not stop a new one");
+    assert!(created && again != retired);
+    assert_eq!(w.written().await, (3, 1));
+
+    w.seed_link(w.two, w.one, "supports", None).await;
+    let (_, created) = w
+        .link(w.z, w.wf, (w.one, w.two, "supports"), z, true)
+        .await
+        .expect("a link of the other direction");
+    assert!(created, "supports has a direction");
+
+    let succession = (w.one, w.two, "shifted_to");
+    let (shifted, created) = w
+        .link(w.z, w.wf, succession, z, true)
+        .await
+        .expect("a new succession");
+    assert!(created);
+    assert_eq!(
+        w.link(w.z, w.wf, succession, z, true).await,
+        Ok((shifted, false))
+    );
+    let before = w.written().await;
+    let viewer = Viewer::resolve(&w.pool, w.z).await.expect("resolve");
+    let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+    let refused = EdgeRepository::create_plan_claim_link_signed_conn(
+        &mut tx,
+        None,
+        w.wf,
+        w.two,
+        w.one,
+        "shifted_to",
+        json!({}),
+        z,
+        true,
+    )
+    .await
+    .expect_err("the reverse of a stored succession");
+    assert!(refused.is_shifted_to_pair_refusal(), "{refused:?}");
+    drop(tx);
+    assert_eq!(w.written().await, before, "nothing written");
+}
+
+/// The two relationships open nothing outside a plan edit: without authority
+/// over the plan (`WFO07`), out of another team's step named in a plan of one's
+/// own, or through the ordinary writer (`LNK01`), nothing is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_alternative_or_succession_out_of_a_teams_step_needs_its_plan(pool: PgPool) {
+    let w = world(pool).await;
+    let mine = plan(&w.pool, "m482-mine", w.n_g, w.n).await;
+    let my_step = member(&w.pool, w.n, w.n_g, "public", STEP, &[mine]).await;
+    let shared = member(&w.pool, w.w, w.g, "public", STEP, &[w.wf, mine]).await;
+    for relationship in ["alternative_of", "shifted_to"] {
+        let before = w.written().await;
+        assert_eq!(
+            w.link(w.n, w.wf, (w.one, w.two, relationship), None, true)
+                .await,
+            Err(("WFO07".into(), "42501".into())),
+            "{relationship}: no authority over the plan"
+        );
+        assert_eq!(
+            w.link(w.n, mine, (shared, my_step, relationship), None, true)
+                .await,
+            Err(("LNK01".into(), "42501".into())),
+            "{relationship}: another team's step"
+        );
+        let viewer = Viewer::resolve(&w.pool, w.z).await.expect("resolve");
+        let mut tx = w.scoped.begin_as(&viewer).await.expect("begin_as");
+        let generic = EdgeRepository::create_if_not_exists_signed_conn(
+            &mut tx,
+            None,
+            w.one,
+            "claim",
+            w.two,
+            "claim",
+            relationship,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("the ordinary writer keeps the rule");
+        assert!(generic.is_source_claim_link_refusal(), "{generic}");
+        drop(tx);
+        assert_eq!(w.written().await, before, "{relationship}: nothing written");
+
+        let (edge, _) = w
+            .link(
+                w.z,
+                w.wf,
+                (w.one, w.two, relationship),
+                act(w.z_client),
+                true,
+            )
+            .await
+            .expect("PREMISE: the same pair is open to the plan's admitted editor");
+        let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM edges WHERE id = $1")
+            .bind(edge)
+            .fetch_one(&w.pool)
+            .await
+            .expect("the edge");
+        assert_eq!(owner, w.g, "{relationship}: the step's team owns it");
+        let after = w.written().await;
+        assert_eq!(after, (before.0 + 1, before.1 + 1), "one link, one record");
     }
 }
 

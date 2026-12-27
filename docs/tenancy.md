@@ -2308,10 +2308,13 @@ definer: it re-checks the live authority, takes only two claims in force in that
 plan whose source is the plan's own (owned by the plan's group, or a step, phase
 or thesis no other workflow executes and somebody besides the caller put in the
 plan), writes only a chain, hierarchy or claim-to-claim relationship from its
-list, stamps the source claim's group and records the act in `security_events`
+list (505 adds `alternative_of` and `shifted_to`), stamps the source claim's group and records the act in `security_events`
 (`workflows.plan_claim_link_write`). A public link already stored between the
-two claims is answered as it is, in any relationship and with nothing written,
-so a new generation may repeat every link its reused steps have. What the
+two claims is answered as it is, in any relationship and with nothing written
+(505), so a new generation may repeat every link its reused steps have. A stored
+`alternative_of` answers either direction, because a pair of claims holds one;
+the reverse of a stored `shifted_to` contradicts it and is refused (HTTP 409, MCP
+`INVALID_REQUEST`). What the
 definers do not write is the caller's input error, `WFO08` (HTTP 400, MCP
 `INVALID_PARAMS`); for a relationship not on the list the message names it and
 the accepted ones.
@@ -2327,7 +2330,15 @@ withdraws the belief rows keyed on the link and records
 before 482 or before its source claim moved, is left: the insert is refused with
 nothing written, and the message says who can remove it. Appending the step still
 works. No link tool or route calls either function; retiring such a link any
-other way stays its owner's act.
+other way stays its owner's act, and `link_alternative` or `link_epistemic` out of
+another group's public claim stay `LNK01`.
+
+Known limit: both functions ask for authority over the generation the edit
+names, by that generation's owner group, not over the groups that own earlier
+generations. Where an admin has made a generation that another group owns, that
+group's writers edit it, links out of the steps it reuses included. Such a link
+belongs to the group that owns the step, which can retire it, and
+`security_events` records each one.
 
 **An edge with a workflow end: its source end's group (413).**
 
