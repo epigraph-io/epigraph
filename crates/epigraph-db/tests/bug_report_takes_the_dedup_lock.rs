@@ -15,8 +15,8 @@
 //!   before every other lock of the call, as in the Rust writers.
 //! * `a_report_waits_for_a_bulk_writer_of_its_agent`: a bulk writer's lock on
 //!   the agent stands in for its pairs, and the function respects it.
-//! * `a_report_behind_a_bulk_writer_is_refused_after_three_seconds`: through
-//!   `submit_conn` that wait is as short as any other single writer's.
+//! * `a_report_is_refused_after_three_seconds`: through `submit_conn` the wait
+//!   for either is as short as any other single writer's.
 //! * `a_repeated_report_is_filed_again`: the lock adds no lookup. The answer
 //!   to a report that already exists is what it was: a new receipt.
 //! * `the_513_undo_and_redo`: `docs/runbooks/513-undo.sql` returns the catalog
@@ -313,18 +313,17 @@ async fn a_report_waits_for_the_pair_before_its_reporter_lock(pool: PgPool) {
     let task = tokio::spawn(async move {
         let mut tx = scoped.begin_as(&viewer).await.expect("stamped");
         pid_tx.send(pid_of(&mut tx).await).expect("send the pid");
-        let r = BugReportRepository::submit_conn(&mut tx, &input)
-            .await
-            .expect("filed");
+        // The function alone: `submit_conn` has the pair before it calls it.
+        let claim_id = submit_by_sql(&mut tx, &input).await;
         tx.commit().await.expect("commit");
-        r
+        claim_id
     });
     let pid = pid_rx.await.expect("the report's pid");
     let waited = awaited_lock(&pool, pid, || task.is_finished()).await;
     let held = advisory_locks(&pool, pid, true).await;
     let before = current_rows(&pool, hash.as_slice(), agent).await;
     holder.commit().await.expect("release");
-    let receipt = tokio::time::timeout(Duration::from_secs(20), task)
+    let claim_id = tokio::time::timeout(Duration::from_secs(20), task)
         .await
         .expect("the report ends")
         .expect("join");
@@ -341,7 +340,7 @@ async fn a_report_waits_for_the_pair_before_its_reporter_lock(pool: PgPool) {
     assert_eq!(before, Vec::<Uuid>::new(), "nothing stored while it waits");
     assert_eq!(
         current_rows(&pool, hash.as_slice(), agent).await,
-        vec![receipt.claim_id],
+        vec![claim_id],
         "stored once the pair is free"
     );
 }
@@ -392,47 +391,58 @@ async fn a_report_waits_for_a_bulk_writer_of_its_agent(pool: PgPool) {
 }
 
 /// Through `submit_conn` a report gives up after `AGENT_LOCK_WAIT` with the
-/// refusal a caller can retry, and stores nothing. Sent again after the bulk
-/// writer's end, it is filed.
+/// refusal a caller can retry, and stores nothing: behind a bulk writer of its
+/// agent, and behind a writer of its own pair. Sent again after that one's end,
+/// it is filed.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_report_behind_a_bulk_writer_is_refused_after_three_seconds(pool: PgPool) {
+async fn a_report_is_refused_after_three_seconds(pool: PgPool) {
     let (agent, _) = intake_reporter(&pool, "bdl-refused").await;
-    let bulk = bulk_writer_of(&pool, agent).await;
-    let input = report("behind a large ingest");
-    let hash = ContentHasher::hash(input.content().as_bytes());
     let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
     let scoped = app(&pool).await;
+    for behind in ["a large ingest", "its own pair"] {
+        let input = report(behind);
+        let hash = ContentHasher::hash(input.content().as_bytes());
+        let holder = if behind == "its own pair" {
+            let mut one = pool.begin().await.expect("begin");
+            ClaimRepository::lock_content_hash_agent(&mut one, hash.as_slice(), agent)
+                .await
+                .expect("hold the pair");
+            one
+        } else {
+            bulk_writer_of(&pool, agent).await
+        };
 
-    let mut tx = scoped.begin_as(&viewer).await.expect("stamped");
-    let asked = std::time::Instant::now();
-    let refused = tokio::time::timeout(
-        Duration::from_secs(20),
-        BugReportRepository::submit_conn(&mut tx, &input),
-    )
-    .await
-    .expect("it gives up by itself")
-    .expect_err("refused");
-    let waited = asked.elapsed();
-    tx.rollback().await.expect("roll back");
-    assert!(refused.is_lock_conflict_refusal(), "{refused:?}");
-    let limit = ClaimRepository::AGENT_LOCK_WAIT;
-    assert_eq!(limit, Duration::from_secs(3));
-    assert!(
-        waited >= limit && waited < limit + Duration::from_secs(5),
-        "{waited:?}"
-    );
-    assert_eq!(
-        current_rows(&pool, hash.as_slice(), agent).await,
-        Vec::<Uuid>::new(),
-        "nothing was stored"
-    );
+        let mut tx = scoped.begin_as(&viewer).await.expect("stamped");
+        let asked = std::time::Instant::now();
+        let refused = tokio::time::timeout(
+            Duration::from_secs(20),
+            BugReportRepository::submit_conn(&mut tx, &input),
+        )
+        .await
+        .expect("it gives up by itself")
+        .expect_err("refused");
+        let waited = asked.elapsed();
+        tx.rollback().await.expect("roll back");
+        assert!(refused.is_lock_conflict_refusal(), "{behind}: {refused:?}");
+        let limit = ClaimRepository::AGENT_LOCK_WAIT;
+        assert_eq!(limit, Duration::from_secs(3));
+        assert!(
+            waited >= limit && waited < limit + Duration::from_secs(5),
+            "{behind}: {waited:?}"
+        );
+        assert_eq!(
+            current_rows(&pool, hash.as_slice(), agent).await,
+            Vec::<Uuid>::new(),
+            "nothing was stored"
+        );
 
-    bulk.commit().await.expect("release");
-    let filed = submit_as(&pool, agent, &input).await;
-    assert_eq!(
-        current_rows(&pool, hash.as_slice(), agent).await,
-        vec![filed.claim_id]
-    );
+        holder.commit().await.expect("release");
+        let filed = submit_as(&pool, agent, &input).await;
+        assert_eq!(
+            current_rows(&pool, hash.as_slice(), agent).await,
+            vec![filed.claim_id]
+        );
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]

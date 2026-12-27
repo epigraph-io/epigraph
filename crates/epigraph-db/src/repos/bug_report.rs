@@ -186,10 +186,11 @@ pub struct BugReportRepository;
 impl BugReportRepository {
     /// File `report` as the principal `conn` is stamped with.
     ///
-    /// Takes that author's claim lock before the call, as the Rust claim writers
-    /// do: a report filed while a large ingest of the same author runs is
-    /// refused after [`ClaimRepository::AGENT_LOCK_WAIT`]. Inside the definer,
-    /// which takes the lock itself (migration 513), it is then no wait.
+    /// Takes the report's claim lock before the call, as the Rust claim writers
+    /// do: a report filed while a large ingest of the same author runs, or while
+    /// another writer has the lock of the same text, is refused after
+    /// [`ClaimRepository::AGENT_LOCK_WAIT`]. The definer takes the same lock
+    /// itself (migration 513), which is then no wait.
     ///
     /// # Errors
     /// The retryable lock-conflict refusal
@@ -205,12 +206,12 @@ impl BugReportRepository {
         let author: Option<Uuid> = sqlx::query_scalar("SELECT public.epigraph_principal_id()")
             .fetch_one(&mut *conn)
             .await?;
-        // Without one the definer refuses the call (BUG01).
-        if let Some(author) = author {
-            ClaimRepository::lock_claim_author(&mut *conn, author).await?;
-        }
         let content = report.content();
         let content_hash = ContentHasher::hash(content.as_bytes());
+        // Without one the definer refuses the call (BUG01).
+        if let Some(author) = author {
+            ClaimRepository::lock_content_hash_agent(&mut *conn, &content_hash, author).await?;
+        }
         let evidence_hash = ContentHasher::hash(report.evidence_text().as_bytes());
         let (claim_id, submitted_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
             "SELECT claim_id, submitted_at FROM public.epigraph_submit_bug_report( \
