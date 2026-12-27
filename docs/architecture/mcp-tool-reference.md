@@ -160,6 +160,13 @@ is not found until the task commits, and `check_already_ingested` is already
 true after `ingest_document_spine` or any earlier ingest of the same
 document. The queued acknowledgement carries no `authors[]`.
 
+**How many at once.** Each server runs one document ingest at a time for each
+author, `ingest_document`, `ingest_document_spine` and queued ones included,
+and at most a quarter of its connection pool's size in all (2 of the default
+10). One more is refused at once with `data.kind` `unavailable` and
+`retryable: true`, and nothing is written: send it again once the running one
+has ended. The HTTP routes have the same two limits and answer 503.
+
 **Idempotence and convergence.** Structural nodes (thesis, section,
 paragraph) are keyed on (document key, title, structural path, text) and atoms
 on content hash. (A document ingested before the key was part of the id keeps

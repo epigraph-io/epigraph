@@ -5,8 +5,6 @@ pub mod edge_signer;
 pub mod embedding_restore;
 pub mod errors;
 #[cfg(feature = "db")]
-pub mod ingest_walks;
-#[cfg(feature = "db")]
 pub mod jobs_drain;
 pub mod llm_provider;
 #[cfg(feature = "db")]
@@ -33,6 +31,8 @@ pub mod tenancy_disclosure;
 pub mod tenancy_gauge;
 pub mod tls;
 
+#[cfg(feature = "db")]
+pub use epigraph_service::ingest_walks;
 pub use errors::ApiError;
 pub use routes::extensions::{ExtensionNameError, RouterExtension, EXTENSION_PREFIX};
 pub use routes::{create_router, create_router_with_extensions};

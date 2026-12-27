@@ -205,6 +205,37 @@ pub fn deadlock_retry() -> McpError {
     }
 }
 
+/// The text of the refusal of an ingest when as many run as may.
+pub const TOO_MANY_WALKS: &str =
+    "as many documents are being ingested as this server runs at once; nothing was written, send \
+     the same call again later";
+
+/// The text of the refusal of an ingest while another of the same author's runs.
+pub const AUTHOR_WALK_RUNNING: &str =
+    "a document you sent is still being ingested, and this server runs one at a time for each \
+     author; nothing was written, send the same call again later";
+
+/// The answer to an ingest that may not start now, HTTP's 503: the kind is
+/// `unavailable`, with `"retryable": true` beside it. Its code is not
+/// `lock_conflict`: a client that knows that one sends the call again within
+/// seconds, and an ingest takes longer.
+#[must_use]
+pub fn walk_refused(refused: epigraph_service::ingest_walks::WalkRefused) -> McpError {
+    use epigraph_service::ingest_walks::WalkRefused;
+    McpError {
+        code: ErrorCode::INTERNAL_ERROR,
+        message: Cow::from(match refused {
+            WalkRefused::AuthorBusy => AUTHOR_WALK_RUNNING,
+            WalkRefused::Full => TOO_MANY_WALKS,
+        }),
+        data: Some(serde_json::json!({
+            "kind": McpErrorKind::Unavailable.as_str(),
+            "code": null,
+            "retryable": true,
+        })),
+    }
+}
+
 /// `e` with its kind in `data` (backlog 63e7fa8d): the dispatcher's last step
 /// for every kernel tool error, so an error built outside this module's
 /// helpers (rmcp's own constructors, a tool's designed `data` body) still

@@ -127,6 +127,7 @@ pub mod embed;
 pub mod errors;
 pub mod identifiers;
 pub mod ingest;
+pub mod ingest_walks;
 pub mod key_binding;
 pub mod lens;
 #[cfg(feature = "llm")]

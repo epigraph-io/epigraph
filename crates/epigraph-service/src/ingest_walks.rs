@@ -1,6 +1,7 @@
-//! Which document walks the write twins run at once (`routes::mcp_write_twins`,
-//! backlog fff61b9e): at most a fixed number in all, and at most one per
-//! author.
+//! Which document walks one server process runs at once, over HTTP
+//! (`routes::mcp_write_twins`, backlog fff61b9e) and over MCP (the document
+//! ingest tools): at most a fixed number in all, and at most one per author.
+//! Each server counts its own.
 //!
 //! The total bounds the request-pool connections walks hold. The rule per
 //! author keeps one caller from holding all of them, which takes no bad
@@ -12,6 +13,22 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
+
+/// How many document walks may run at once over a request pool of
+/// `pool_size` connections: a quarter of it, and at least one, so 2 of the
+/// default 10.
+///
+/// A walk keeps one connection for its whole transaction, which for a large
+/// document is minutes, and also while it waits for another ingest's locks; the
+/// same pool answers every other request. A quarter leaves at least half of a
+/// default pool free even while each running walk briefly takes a second
+/// connection (its preflight reads, an embedding store). It follows the pool's
+/// size, so there is no second setting to keep in step with
+/// `EPIGRAPH_DB_MAX_CONNECTIONS`.
+#[must_use]
+pub fn ingest_walk_limit(pool_size: u32) -> usize {
+    (pool_size / 4).max(1) as usize
+}
 
 /// The walks in flight. A clone shares them.
 #[derive(Clone)]
@@ -98,6 +115,15 @@ impl IngestWalks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quarter of the pool, so the walks never hold most of it, and never
+    /// zero, which would refuse every ingest.
+    #[test]
+    fn the_walk_limit_is_a_quarter_of_the_pool_and_at_least_one() {
+        for (pool, walks) in [(1, 1), (3, 1), (5, 1), (10, 2), (40, 10)] {
+            assert_eq!(ingest_walk_limit(pool), walks, "a pool of {pool}");
+        }
+    }
 
     /// Every way out of a walk frees its author: the end of the walk, a panic
     /// in it, and a refusal for the total (which must not leave the refused

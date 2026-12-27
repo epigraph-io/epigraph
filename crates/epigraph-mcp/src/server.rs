@@ -121,6 +121,13 @@ pub struct EpiGraphMcpFull {
     /// another MCP server) is rewritten by the first call after the entry
     /// expires, not left missing until this process restarts.
     pub(crate) seen_auth_lineage: Arc<Mutex<HashMap<uuid::Uuid, std::time::Instant>>>,
+    /// The document walks the ingest tools have in flight, waited for and
+    /// queued alike: at most a quarter of the pool in all, and one per author,
+    /// as over HTTP. A walk keeps a connection to its commit and while it waits
+    /// for another ingest's locks, so without this ten of them leave none for
+    /// any other call. Past either limit an ingest is refused, to be sent
+    /// again. Every session's clone shares it.
+    pub(crate) ingest_walks: epigraph_service::ingest_walks::IngestWalks,
     /// How long a [`Self::seen_auth_lineage`] entry short-circuits the
     /// `OPERATED_BY` write: [`DEFAULT_AUTH_LINEAGE_TTL`] unless a test sets it
     /// with [`Self::with_auth_lineage_ttl`]. It bounds how long a retracted or
@@ -367,6 +374,12 @@ impl EpiGraphMcpFull {
 #[derive(Clone)]
 pub struct SessionFactory {
     template: EpiGraphMcpFull,
+}
+
+/// [`EpiGraphMcpFull::ingest_walks`] for `pool`.
+fn ingest_walks_for(pool: &PgPool) -> epigraph_service::ingest_walks::IngestWalks {
+    use epigraph_service::ingest_walks::{ingest_walk_limit, IngestWalks};
+    IngestWalks::new(ingest_walk_limit(pool.options().get_max_connections()))
 }
 
 impl SessionFactory {
@@ -1150,6 +1163,7 @@ impl EpiGraphMcpFull {
     ) -> Self {
         Self {
             tool_router: Self::tool_router(),
+            ingest_walks: ingest_walks_for(&pool),
             ctx: epigraph_service::Ctx::new(pool, Arc::new(signer), llm_identity),
             embedder: Arc::new(embedder),
             read_only,
@@ -1307,6 +1321,7 @@ impl EpiGraphMcpFull {
     ) -> Self {
         Self {
             tool_router: Self::tool_router(),
+            ingest_walks: ingest_walks_for(&pool),
             ctx: epigraph_service::Ctx::new(pool, signer, llm_identity),
             embedder,
             read_only,

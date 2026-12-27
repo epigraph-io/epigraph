@@ -506,3 +506,119 @@ async fn a_queued_ingest_without_slots_tries_again_by_itself(pool: PgPool) {
     }
     panic!("the queued ingest never landed");
 }
+
+fn token(agent: Uuid) -> epigraph_auth::AuthContext {
+    epigraph_auth::AuthContext {
+        client_id: Uuid::new_v4(),
+        agent_id: Some(agent),
+        owner_id: Some(Uuid::new_v4()),
+        client_type: epigraph_auth::ClientType::Agent,
+        scopes: vec!["claims:write".to_string()],
+        jti: Uuid::new_v4(),
+        family_id: None,
+        elevation_claim: None,
+        elevation: None,
+        admin_scopes: epigraph_auth::AdminScopePosture::Unarmed,
+        delegated_by: None,
+    }
+}
+
+/// An ingest that waits for its bulk slots holds a connection of the server's
+/// pool, so a server runs only a quarter of its pool's size of them (here one of
+/// five), and one per author. The next one, inline, spine or queued, its author's
+/// own or another's, is refused at once with an answer that says to retry, and
+/// leaves nothing. When the first has ended it lands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_past_the_servers_limit_is_refused_to_be_retried(pool: PgPool) {
+    use epigraph_mcp::errors::{AUTHOR_WALK_RUNNING, TOO_MANY_WALKS};
+    use epigraph_mcp::tools::ingestion::{ingest_document_inline, ingest_document_spine};
+    let server = app_role_server(&pool).await;
+    let session = server.clone();
+    let (first, _) = fixture::seed_agent_with_group(&pool, "walks first").await;
+    let (second, _) = fixture::seed_agent_with_group(&pool, "walks second").await;
+    let holder = hold_every_slot(&pool).await;
+    let send = |server: EpiGraphMcpFull, agent: Uuid, doi: String, spine: bool, atoms, wait| async move {
+        let auth = token(agent);
+        let viewer = epigraph_mcp::tools::viewer::request_viewer(&server, Some(&auth))
+            .await
+            .expect("viewer");
+        let atoms: Vec<String> = (0..atoms).map(|n| format!("{doi} atom {n}")).collect();
+        let mut params = serde_json::json!({
+            "extraction": extraction(&doi, &atoms), "visibility": "private"
+        });
+        if spine {
+            let params = serde_json::from_value(params).expect("params");
+            ingest_document_spine(&server, &viewer, params, Some(&auth)).await
+        } else {
+            params["wait"] = serde_json::json!(wait);
+            let params = serde_json::from_value(params).expect("params");
+            ingest_document_inline(&server, &viewer, params, Some(&auth)).await
+        }
+    };
+    send(
+        server.clone(),
+        first,
+        "10.9999/walk-first".into(),
+        false,
+        130,
+        false,
+    )
+    .await
+    .expect("queued, and waits for its slots");
+
+    for (agent, text) in [(first, AUTHOR_WALK_RUNNING), (second, TOO_MANY_WALKS)] {
+        for (spine, wait) in [(false, true), (false, false), (true, true)] {
+            // Another session of the same server.
+            let refused = send(
+                session.clone(),
+                agent,
+                "10.9999/walk-next".into(),
+                spine,
+                2,
+                wait,
+            )
+            .await
+            .expect_err("one runs");
+            assert_eq!(refused.message, text, "spine={spine} wait={wait}");
+            assert_eq!(
+                refused.data,
+                Some(serde_json::json!({
+                    "kind": "unavailable", "code": null, "retryable": true
+                }))
+            );
+        }
+    }
+    assert_eq!(papers(&pool).await, 0, "nothing was written");
+
+    holder.rollback().await.expect("free the slots");
+    for _ in 0..120 {
+        match send(
+            session.clone(),
+            second,
+            "10.9999/walk-next".into(),
+            false,
+            2,
+            true,
+        )
+        .await
+        {
+            Ok(_) => {
+                assert_eq!(papers(&pool).await, 2, "both landed");
+                send(
+                    session.clone(),
+                    first,
+                    "10.9999/walk-spine".into(),
+                    true,
+                    2,
+                    true,
+                )
+                .await
+                .expect("the first author is free again");
+                return;
+            }
+            Err(e) => assert_eq!(e.message, TOO_MANY_WALKS),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the first ingest never ended");
+}
