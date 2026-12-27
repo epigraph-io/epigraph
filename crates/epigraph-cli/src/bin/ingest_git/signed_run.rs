@@ -963,35 +963,48 @@ async fn a_new_key_file_does_not_credit_a_commit_twice(pool: PgPool) {
     assert!(err.contains("settles nothing"), "{err}");
 }
 
-/// A retracted claim by `by` that names the commit `sha`, older than the run.
+/// Statements that seed or change a claim directly. In a `#[cfg(test)]` module
+/// of their own because `tests/readme_bin_classification.rs` reads which
+/// binaries write claims with their own SQL, and leaves out only such modules.
 #[cfg(test)]
-async fn seed_naming_claim(pool: &PgPool, by: Uuid, team: Uuid, content: &str, sha: &str) -> Uuid {
-    sqlx::query_scalar(
-        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
-                             visibility, owner_group_id, created_at, properties) \
-         VALUES ($1, $2, 0.8, $3, false, 'group', $4, now() - interval '9 days', \
-                 jsonb_build_object('source', 'git-history', 'commit_hash', $5::text)) \
-         RETURNING id",
-    )
-    .bind(content)
-    .bind(ContentHasher::hash(content.as_bytes()).to_vec())
-    .bind(by)
-    .bind(team)
-    .bind(sha)
-    .fetch_one(pool)
-    .await
-    .expect("seed a claim that names a commit")
-}
+mod claim_rows {
+    use super::*;
 
-#[cfg(test)]
-async fn set_current(pool: &PgPool, claim: Uuid, current: bool) {
-    sqlx::query("UPDATE claims SET is_current = $2 WHERE id = $1")
-        .bind(claim)
-        .bind(current)
-        .execute(pool)
+    /// A retracted claim by `by` that names the commit `sha`, older than the run.
+    pub(super) async fn seed_naming_claim(
+        pool: &PgPool,
+        by: Uuid,
+        team: Uuid,
+        content: &str,
+        sha: &str,
+    ) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                                 visibility, owner_group_id, created_at, properties) \
+             VALUES ($1, $2, 0.8, $3, false, 'group', $4, now() - interval '9 days', \
+                     jsonb_build_object('source', 'git-history', 'commit_hash', $5::text)) \
+             RETURNING id",
+        )
+        .bind(content)
+        .bind(ContentHasher::hash(content.as_bytes()).to_vec())
+        .bind(by)
+        .bind(team)
+        .bind(sha)
+        .fetch_one(pool)
         .await
-        .expect("set is_current");
+        .expect("seed a claim that names a commit")
+    }
+
+    pub(super) async fn set_current(pool: &PgPool, claim: Uuid, current: bool) {
+        sqlx::query("UPDATE claims SET is_current = $2 WHERE id = $1")
+            .bind(claim)
+            .bind(current)
+            .execute(pool)
+            .await
+            .expect("set is_current");
+    }
 }
+use claim_rows::{seed_naming_claim, set_current};
 
 /// Naming a commit does not make a claim the commit's. A claim that a teammate
 /// wrote and one by an agent once linked to the commit author's human, both with
