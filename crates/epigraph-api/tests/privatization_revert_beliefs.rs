@@ -16,7 +16,8 @@ mod fx;
 
 use std::sync::Arc;
 
-use epigraph_db::{MassFunctionRepository, ScopedPool};
+use epigraph_db::repos::claim::ConsolidateMode;
+use epigraph_db::{ClaimRepository, DbError, MassFunctionRepository, ScopedPool};
 use epigraph_engine::edge_factor::{
     auto_wire_ds_for_edge, ensure_binary_frame, recompute_claim_cached_belief, EdgeFactorOutcome,
 };
@@ -1001,6 +1002,169 @@ async fn a_revert_locks_what_it_will_refold_before_its_own_claims(pool: PgPool) 
         .expect("the revert holds no claim of its batch yet");
     holder.rollback().await.expect("rollback");
     task.await.expect("the revert finishes");
+}
+
+/// A revert and a consolidate that both want two claims downstream of the plan
+/// (`down`: three claims it feeds, in id order), at the point where locks taken
+/// in another order than by id close a cycle: the revert has the first claim
+/// and waits for the second, which a third connection holds, while `other`,
+/// which wants the first and the last, starts. On disk the last claim comes
+/// before the first, which is the order an unsorted lock takes them in.
+async fn beside_a_revert_waiting_between<F>(
+    pool: &PgPool,
+    revert: impl std::future::Future<Output = ()> + Send + 'static,
+    down: &[Uuid],
+    other: F,
+) -> (Result<(), tokio::task::JoinError>, F::Output)
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut reversed = false;
+    for _ in 0..50 {
+        reversed = sqlx::query_scalar(
+            "SELECT (SELECT ctid FROM claims WHERE id = $1) > (SELECT ctid FROM claims WHERE id = $2)",
+        )
+        .bind(down[0])
+        .bind(down[2])
+        .fetch_one(pool)
+        .await
+        .expect("the order on disk");
+        if reversed {
+            break;
+        }
+        sqlx::query("UPDATE claims SET updated_at = now() WHERE id = $1")
+            .bind(down[0])
+            .execute(pool)
+            .await
+            .expect("write the first claim again");
+    }
+    assert!(reversed, "PREMISE: the last claim is first on disk");
+
+    let mut holder = pool.begin().await.expect("begin");
+    sqlx::query("SELECT id FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(down[1])
+        .execute(&mut *holder)
+        .await
+        .expect("hold");
+    let revert = tokio::spawn(revert);
+    lock_waiters(pool, 1).await;
+    let other = tokio::spawn(other);
+    lock_waiters(pool, 2).await;
+    holder.rollback().await.expect("release");
+    (revert.await, other.await.expect("the other act"))
+}
+
+/// Wait until `n` sessions of this database wait for a lock.
+async fn lock_waiters(pool: &PgPool, n: i64) {
+    let mut found = 0;
+    for _ in 0..200 {
+        found = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("waiters");
+        if found >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("PREMISE: {n} sessions wait for a lock, not {found}");
+}
+
+/// A held claim, and three public claims it feeds, in id order.
+async fn feeding_three(
+    pool: &PgPool,
+    world: &fx::World,
+    scoped: &Arc<ScopedPool>,
+) -> (Uuid, Uuid, Vec<Uuid>) {
+    let agent = world.actor;
+    let held = claim(pool, agent, "held").await;
+    let down = claims(pool, agent, "downstream", 3, false).await;
+    for &d in &down {
+        let mut conn = pool.acquire().await.expect("acquire");
+        wire(&mut conn, pool, agent, held, d).await;
+        drop(conn);
+        refold(pool, d).await;
+    }
+    let plan = hold(pool, world, scoped, &[held]).await;
+    (plan, held, down)
+}
+
+/// Consolidate `sources` in a transaction of its own; the merged claim.
+async fn consolidate(pool: &PgPool, agent: Uuid, sources: &[Uuid]) -> Result<Uuid, DbError> {
+    let mut conn = pool.acquire().await.expect("acquire");
+    ClaimRepository::consolidate_act_conn(
+        &mut conn,
+        None,
+        sources,
+        "merged",
+        0.5,
+        ConsolidateMode::Merge,
+        "test",
+        agent,
+    )
+    .await
+    .map(|r| r.merged_id)
+}
+
+/// A consolidate locks its sources in id order, as the revert does, so the two
+/// queue and both finish.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_and_a_consolidate_of_two_claims_downstream_both_finish(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let (plan, held, down) = feeding_three(&pool, &world, &scoped).await;
+    let act = {
+        let (pool, on) = (pool.clone(), [down[0], down[2]]);
+        async move { consolidate(&pool, agent, &on).await }
+    };
+    let job = {
+        let pool = pool.clone();
+        async move { revert(&pool, &world, &scoped, plan, &[held], 50).await }
+    };
+    let (reverted, merged) = beside_a_revert_waiting_between(&pool, job, &down, act).await;
+    assert!(
+        reverted.is_ok() && merged.is_ok(),
+        "revert {reverted:?}, consolidate {merged:?}"
+    );
+}
+
+/// The consolidation's edge migration, which runs after the act committed,
+/// locks the sources in the same order.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_and_a_consolidations_edge_migration_both_finish(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let world = fx::World::seed(&pool).await;
+    let agent = world.actor;
+    let (plan, held, down) = feeding_three(&pool, &world, &scoped).await;
+    let on = [down[0], down[2]];
+    let merged = consolidate(&pool, agent, &on).await.expect("consolidate");
+    let migration = {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.expect("acquire");
+            ClaimRepository::migrate_consolidated_edges_conn(&mut conn, merged, &on).await
+        }
+    };
+    let job = {
+        let pool = pool.clone();
+        async move { revert(&pool, &world, &scoped, plan, &[held], 50).await }
+    };
+    let (reverted, migrated) = beside_a_revert_waiting_between(&pool, job, &down, migration).await;
+    assert!(
+        reverted.is_ok() && migrated.is_ok(),
+        "revert {reverted:?}, migration {migrated:?}"
+    );
+    let moved = migrated.expect("migrated");
+    assert_eq!(
+        moved.migrated.len() + moved.retracted.len(),
+        2,
+        "both sources' edges are dealt with: {moved:?}"
+    );
 }
 
 /// How many `security_events` rows that spell one of `claims` an application
