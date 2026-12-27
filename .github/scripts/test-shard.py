@@ -75,19 +75,25 @@ computed. Whatever is selected, `check` always runs over the full plan.
 LIGHT PLAN (operator ruling 2026-11-27, "light CI on fix PRs"). A pull
 request from a branch in LIGHT_BRANCHES (the backlog burndown's
 `fix/triage-*` PRs) runs neither every shard nor the affected ones: its plan
-holds only the `source-scans` shard over LIGHT_TARGETS, the cross-crate
-ratchets and registers that parallel burndown PRs break, and turns off every
+holds only the `source-scans` shard over the light targets, and turns off every
 other gated job (`test-extra`, `lint-features`, the NON_LIGHT_JOBS, and the
 ci.yml jobs that read the plan's `mode` output). The diff is not consulted, so a migration or a
 `.github/` change on such a head is still light. These PRs reach `main` only
 through a staging PR (FULL_BRANCHES), whose full run is the authoritative
 one: ci.yml names a light run's gate `test (light plan)`, not `test`, so a
 light run never satisfies the required check. The FULL_LABEL label still runs
-every shard on a light head. `check`
-fails if a LIGHT_TARGETS entry is not a test target of its package.
+every shard on a light head.
+
+The light targets are every test target that only reads files
+(`source_only_targets` finds them from their sources, so a new ratchet is
+picked up without an edit here), plus LIGHT_TARGETS, the few that need a
+database or start a program. `check` fails if a LIGHT_TARGETS entry is not a
+test target of its package, and prints the whole-tree scans that no light plan
+runs because their file also holds database tests.
 """
 
 import fnmatch
+import functools
 import json
 import os
 import posixpath
@@ -172,22 +178,23 @@ FULL_EVENTS = ("push", "merge_group", "workflow_dispatch", "schedule")
 # the module docstring): the backlog burndown's fix PRs, which reach main only
 # through a staging PR. fnmatch, as FULL_BRANCHES.
 LIGHT_BRANCHES = ("fix/triage-*",)
-# What the light plan runs, in the `source-scans` shard: the ratchets and
-# registers that a parallel burndown PR most often breaks (the ones the staging
-# runs of 2026-11-23..27 had to re-derive or fix), all source scans or catalog
-# checks that run in seconds once built. Their cost is compiling six
-# packages' test targets, not running them. A name here that is not a test
-# target of its package fails `check`, so a renamed ratchet fails `plan`
+# What the light plan runs besides the targets `source_only_targets` finds: the
+# catalog checks and registers that a parallel burndown PR most often breaks and
+# that need a database, a program or no file, so the rule cannot find them. A
+# scan listed here that the rule also finds runs once. A name here that is not a
+# test target of its package fails `check`, so a renamed ratchet fails `plan`
 # instead of the shard.
 LIGHT_TARGETS = {
     "epigraph-api": (
         "no_inline_sql_in_routes",
         "raw_pool_register",
         "router_extension_seam_lint",
+        "tls_dependency_boundary",
         "viewer_route_table_lint",
         "viewer_spend_lint",
     ),
     "epigraph-atlas": ("viewer_calls_register",),
+    "epigraph-cli": ("maintenance_units",),
     "epigraph-db": (
         "bba_retract_read_lint",
         "definer_search_path_ratchet",
@@ -1018,9 +1025,100 @@ def event_light_reason(event, head_ref):
     return None
 
 
-def light_targets():
-    """LIGHT_TARGETS in `affected`'s `partial` shape: {package: {target: why}}."""
-    return {p: {t: "light plan" for t in ts} for p, ts in LIGHT_TARGETS.items()}
+_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+_TEXT = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+_MOD = re.compile(r"\bmod\s+(\w+)\s*;")
+_MOD_PATH = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?$')
+_READS_FILES = re.compile(
+    r"\bread_to_string\b|\bread_dir\b|\bfs::read\b|\bWalkDir\b|\binclude_str!|\bCARGO_MANIFEST_DIR\b"
+)
+# A test that is more than a read of files: an async test (`#[sqlx::test]`,
+# `#[tokio::test]`), a runtime of its own, a child process or a socket. A plain
+# `#[test]` without one of these cannot query a database, whatever it links.
+_RUNS_MORE = re.compile(
+    r"#\[\s*(?:\w+::)+test\b|\bblock_on\b|\btokio::runtime\b|\bCommand::new\b"
+    r"|\breqwest::blocking\b|\bTcp(?:Stream|Listener)\b"
+)
+
+
+def rust_code(text):
+    """`text` without whole-line comments, and the same, equally long, with
+    every string literal and block comment blanked."""
+    text = "\n".join("" if line.lstrip().startswith("//") else line for line in text.splitlines())
+    # A char literal holding a quote would pair the wrong quotes.
+    text = text.replace("'\"'", "'.'").replace("'\\\"'", "'..'")
+
+    def blank(m):
+        return re.sub(r"[^\n]", " ", m.group(0))
+
+    code = _TEXT.sub(blank, _RAW.sub(blank, text))
+    return text, _COMMENT.sub(blank, code)
+
+
+@functools.lru_cache(maxsize=None)
+def rust_file(path):
+    """(text, code, [(name, `#[path]` or None) of each `mod name;`])."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        text, code = rust_code(fh.read())
+    mods = []
+    for m in _MOD.finditer(code):
+        at = _MOD_PATH.search(text[max(0, m.start() - 300) : m.start()])
+        mods.append((m.group(1), at and at.group(1)))
+    return text, code, mods
+
+
+def target_sources(root, src):
+    """[(text, code)] of a test target's file and the modules it declares."""
+    out, seen, todo = [], set(), [(src, True)]
+    while todo:
+        f, is_root = todo.pop()
+        path = os.path.join(root, f)
+        if f in seen or not os.path.isfile(path):
+            continue
+        seen.add(f)
+        text, code, mods = rust_file(path)
+        out.append((text, code))
+        here, name = posixpath.split(f)
+        inner = here if is_root or name == "mod.rs" else posixpath.join(here, name[: -len(".rs")])
+        for mod, at in mods:
+            if at:
+                todo.append((posixpath.normpath(posixpath.join(here, at)), True))
+            else:
+                todo.append((posixpath.join(inner, mod + ".rs"), False))
+                todo.append((posixpath.join(inner, mod, "mod.rs"), False))
+    return out
+
+
+def source_only_targets(root, pkgs):
+    """{package: [test target]}: those that read files and do nothing more."""
+    out = {}
+    for src, (package, target) in test_targets(root, pkgs, package_dirs(root, pkgs)).items():
+        sources = target_sources(root, src)
+        # In the text, not the code: `CARGO_MANIFEST_DIR` stands in a string literal.
+        if any(_READS_FILES.search(text) for text, _code in sources) and not any(
+            _RUNS_MORE.search(code) for _text, code in sources
+        ):
+            out.setdefault(package, []).append(target)
+    return out
+
+
+def light_targets(root, pkgs):
+    """What a light plan runs, in `affected`'s `partial` shape."""
+    out = {p: {t: "only reads files" for t in ts} for p, ts in source_only_targets(root, pkgs).items()}
+    for p, ts in LIGHT_TARGETS.items():
+        for t in ts:
+            out.setdefault(p, {}).setdefault(t, "listed in LIGHT_TARGETS")
+    return out
+
+
+def print_light_plan(root, pkgs, reads, out=None):
+    """The size of the light plan, and the whole-tree scans it leaves out."""
+    out = sys.stdout if out is None else out
+    light = light_targets(root, pkgs)
+    print(f"ok   light plan: {sum(map(len, light.values()))} test targets in {len(light)} packages", file=out)
+    left = {(p, t) for p, _kind, _pat, _reach, ts, f in reads if f in WALKERS for t in ts if t not in light.get(p, ())}
+    for p, t in sorted(left):
+        print(f"     not in the light plan (it does more than read files): {p} --test {t}", file=out)
 
 
 def check_light_targets(pkgs, out=None):
@@ -1036,9 +1134,6 @@ def check_light_targets(pkgs, out=None):
         for name in sorted(set(names) - known):
             ok = False
             print(f"FAIL LIGHT_TARGETS: {package} has no test target {name}", file=out)
-    if ok:
-        n = sum(len(ts) for ts in LIGHT_TARGETS.values())
-        print(f"ok   light plan: {n} test targets in {len(LIGHT_TARGETS)} packages, all present", file=out)
     return ok
 
 
@@ -1116,7 +1211,7 @@ def decide(root, pkgs, shards, env, changed=None, reads=None):
     `reads` (`scan_reads`'s first result) from the tree. Returns a
     dict: mode ("full", "affected" or "light"), reason, ids (the matrix's
     shard ids, source-scans included), whole and partial (see `affected`;
-    in a light plan `partial` is LIGHT_TARGETS), matrix, run, runs_on,
+    in a light plan `partial` is `light_targets`), matrix, run, runs_on,
     max_parallel, warnings."""
     event = env.get("GITHUB_EVENT_NAME", "")
     try:
@@ -1131,7 +1226,7 @@ def decide(root, pkgs, shards, env, changed=None, reads=None):
         # The diff is not consulted: a light head is light whatever it
         # touches (migrations and .github/ included). Its staging PR is full.
         mode, reason = "light", light
-        whole, partial, ids = {}, light_targets(), []
+        whole, partial, ids = {}, light_targets(root, pkgs), []
     elif reason is None and changed is None:
         base = env.get("DIFF_BASE", "")
         if not base:
@@ -1283,9 +1378,10 @@ def main(argv):
     shards = plan(pkgs)
     if mode == "check":
         ok = check(pkgs, shards)
-        _reads, walkers = scan_reads(root, pkgs, package_dirs(root, pkgs), git_files(root))
+        reads, walkers = scan_reads(root, pkgs, package_dirs(root, pkgs), git_files(root))
         ok = check_walkers(walkers) and ok
         ok = check_light_targets(pkgs) and ok
+        print_light_plan(root, pkgs, reads)
         unknown = sorted({p for ps in EXTRA_JOBS.values() for p in ps} - set(pkgs))
         if unknown:
             ok = False
