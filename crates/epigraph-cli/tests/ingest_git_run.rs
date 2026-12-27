@@ -895,3 +895,42 @@ async fn a_long_run_is_asked_about_whole_and_refused_in_a_message_that_fits_a_lo
     );
     assert!(refusal.len() < 7_900, "{}: {}", refusal.len(), r.show());
 }
+
+/// One commit cannot be given two claims, in whatever case its hash is written.
+/// The same claim twice is one confirmation, and two commits may have one each.
+#[test]
+fn a_commit_is_confirmed_with_one_claim() {
+    let repo = Repo::new();
+    let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let run = |confirmed: &[String]| {
+        let mut args = vec!["--dry-run"];
+        for pair in confirmed {
+            args.extend(["--commit-claim", pair]);
+        }
+        repo.empty_commit("feat(x): one more");
+        repo.run(&args)
+    };
+    let sha = "ab".repeat(20);
+    let r = run(&[
+        format!("{sha}={one}"),
+        format!("{}={other}", sha.to_uppercase()),
+    ]);
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    assert!(
+        r.stderr.contains(&format!(
+            "gives commit {sha} two claims, {one} and {other}: "
+        )),
+        "{}",
+        r.show()
+    );
+    for confirmed in [
+        [format!("{sha}={one}"), format!("{sha}={one}")],
+        [
+            format!("{sha}={one}"),
+            format!("{}={other}", "cd".repeat(20)),
+        ],
+    ] {
+        let r = run(&confirmed);
+        assert_eq!(r.code, Some(0), "{}", r.show());
+    }
+}

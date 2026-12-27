@@ -363,8 +363,9 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    - if it is the commit's own, or a corrected version of it, run again with
      `--commit-claim <full sha>=<claim id>` (once per commit; the refusal prints
      the value). When its text is not the commit's, add
-     `--commit-claim-differs <full sha>`. The commit keeps that claim. No record is
-     made, so a later run needs the options again;
+     `--commit-claim-differs <full sha>`. The commit keeps that claim. If several
+     claims are listed for one commit, confirm one: two for one commit are refused.
+     No record is made, so a later run needs the options again;
    - if it is not, take the commit's name out of it. The run's own token may do
      that, as a writer of the group: `PATCH /api/v1/claims/<claim id>` with
      `{"properties": {"commit_hash": null}}`. An admin of its group can retract the

@@ -274,10 +274,22 @@ impl Args {
                 }
                 "--commit-claim" => {
                     i += 1;
-                    commit_claims.push(parse_commit_claim(
+                    let (sha, claim) = parse_commit_claim(
                         args.get(i)
                             .ok_or("--commit-claim requires <sha>=<claim UUID>")?,
-                    )?);
+                    )?;
+                    // A refusal lists every claim that names a commit: passing
+                    // the whole list back must not settle it by its order.
+                    if let Some((_, other)) = commit_claims
+                        .iter()
+                        .find(|(named, other)| *named == sha && *other != claim)
+                    {
+                        return Err(format!(
+                            "--commit-claim gives commit {sha} two claims, {other} and {claim}: \
+                             a commit keeps one, so read both and confirm one"
+                        ));
+                    }
+                    commit_claims.push((sha, claim));
                 }
                 "--commit-claim-differs" => {
                     i += 1;
