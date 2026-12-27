@@ -250,6 +250,27 @@ async fn join(pool: &PgPool, run: Uuid, claim: Uuid, group: Uuid) {
     }
 }
 
+/// The clustering job counts only edges in force, and the overview promises
+/// the weights the job stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cluster_overview_weight_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    let viewer = public_viewer(&pool).await;
+    let edges = GraphViewRepository::cluster_overview_edges(
+        &pool,
+        &viewer,
+        views.run,
+        &["supports"],
+        None,
+        None,
+    )
+    .await
+    .expect("cluster_overview_edges");
+    let weights: Vec<i32> = edges.iter().map(|e| e.weight).collect();
+    assert_eq!(weights, vec![2]);
+}
+
 /// The weight equals the sum over the two edges in force: the same reader over
 /// the same graph with the retired edge removed.
 #[sqlx::test(migrations = "../../migrations")]

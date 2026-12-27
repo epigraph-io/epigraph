@@ -651,6 +651,7 @@ impl GraphViewRepository {
              JOIN claim_cluster_membership mb ON mb.claim_id = e.target_id AND mb.run_id = $1
              JOIN claims cb ON cb.id = mb.claim_id
              WHERE e.relationship = ANY($2)
+               AND (e.valid_to IS NULL OR e.valid_to > now())
                AND ma.cluster_id <> mb.cluster_id
                AND ($3::uuid[] IS NULL
                     OR (ma.cluster_id IN (SELECT unnest($3::uuid[]))
