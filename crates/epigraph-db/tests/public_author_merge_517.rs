@@ -317,6 +317,23 @@ async fn two_public_records_of_one_orcid_merge_and_the_undo_is_exact(pool: PgPoo
         "the third record of that ORCID is not the survivor's either"
     );
     assert!(!kept_distinct(&pool, d, third).await);
+    // Both acts leave their event, under the names an auditor looks for.
+    let events: Vec<(String, String)> = sqlx::query_as(
+        "SELECT event_type, details ->> 'agent_id' FROM security_events \
+          WHERE details ->> 'merge_id' = $1 ORDER BY event_type COLLATE \"C\"",
+    )
+    .bind(m.to_string())
+    .fetch_all(&pool)
+    .await
+    .expect("events");
+    let d_id = d.to_string();
+    assert_eq!(
+        events,
+        [
+            ("author.merge_reverted".into(), d_id.clone()),
+            ("author.merged".into(), d_id)
+        ]
+    );
 
     // A person who names both joins them again, which ends the mark.
     merge(&pool, s, d, "mistaken_undo").await.expect("again");
@@ -637,6 +654,72 @@ async fn a_value_that_is_no_orcid_joins_no_public_records(pool: PgPool) {
             Err(e) => assert!(!joins && e.contains("AGM07"), "{value:?}: {e}"),
         }
     }
+}
+
+/// The undo names the public records still merged into the survivor that are the
+/// same author. Mutation: the groups of the two merges compared with `=`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_undo_names_the_later_public_merge(pool: PgPool) {
+    let s = public_author(&pool, "pn-s", Some(ORCID)).await;
+    let mut of = Vec::new();
+    for tag in ["pn-1", "pn-2"] {
+        let d = public_author(&pool, tag, Some(ORCID)).await;
+        of.push((d, merge(&pool, s, d, "same_orcid").await.expect("merge")));
+    }
+    let out = revert(&pool, of[0].1).await.expect("undo");
+    assert_eq!(out["newer_still_merged"], json!([of[1].0]), "{out}");
+}
+
+/// The undo of a GROUP's merge keeps the group's records apart from the
+/// survivor, and says nothing about public records of that ORCID. Mutation: the
+/// public records looked up for every undo.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_undo_of_a_groups_merge_marks_no_public_record(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "pg-a").await;
+    let s = public_author(&pool, "pg-s", Some(ORCID)).await;
+    let other = public_author(&pool, "pg-o", Some(ORCID)).await;
+    let own = node(&pool, Some(ga), "A. Invented").await;
+    credit(&pool, own, (a, ga), "pg-own", "group", Some(ORCID)).await;
+    let m = merge(&pool, s, own, "same_orcid").await.expect("merge");
+    revert(&pool, m).await.expect("undo");
+    assert!(kept_distinct(&pool, s, own).await);
+    assert!(!kept_distinct(&pool, s, other).await);
+}
+
+/// A credit the merge closed, on a document that is gone since, does not stop
+/// the undo and is not touched. Mutation: the ends not asked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_closed_credit_on_a_document_that_is_gone_stays_closed(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "pe-a").await;
+    let doc = paper(&pool, "10.5555/pe-1", "group", ga).await;
+    let s = node(&pool, Some(ga), "pe s").await;
+    let d = node(&pool, Some(ga), "pe d").await;
+    credited(&pool, s, doc, a).await;
+    let of_d = credited(&pool, d, doc, a).await;
+    let m = merge(&pool, s, d, "author_confirmed").await.expect("merge");
+    assert!(
+        credits(&pool, d, doc).await.is_empty(),
+        "CALIBRATION: closed"
+    );
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica");
+    sqlx::query("DELETE FROM papers WHERE id = $1")
+        .bind(doc)
+        .execute(&mut *tx)
+        .await
+        .expect("gone");
+    tx.commit().await.expect("commit");
+    let out = revert(&pool, m).await.expect("the undo still runs");
+    assert_eq!(out["edges_reopened"], 0, "{out}");
+    let closed: bool = sqlx::query_scalar("SELECT valid_to IS NOT NULL FROM edges WHERE id = $1")
+        .bind(of_d)
+        .fetch_one(&pool)
+        .await
+        .expect("edge");
+    assert!(closed);
 }
 
 // ===========================================================================
@@ -985,6 +1068,86 @@ async fn a_late_credit_an_older_merge_closed_is_given_back(pool: PgPool) {
     let out = revert(&pool, m).await.expect("undo");
     assert_eq!(out["reopened_for_survivor"], json!([]), "{out}");
     assert!(credits(&pool, s, doc).await.is_empty(), "{out}");
+}
+
+/// What of a record's credits a paper merge closed as a repeat of the survivor's,
+/// and the undo gives back. `plain`: that one. `other ingester`: also when the
+/// record has another in force there that another ingester wrote. Not when it
+/// was `moved` to a third record since, which the undo leaves, nor when it would
+/// have `ended` by now without the paper merge. Mutation: `ingested_by` not
+/// compared; an edge that was left considered; the earlier end date not asked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn which_closed_credit_of_the_record_the_undo_reopens(pool: PgPool) {
+    let (a, ga) = fixture::seed_human_operator(&pool, "pq-a").await;
+    for case in ["plain", "other ingester", "moved", "ended"] {
+        let tag = format!("pq-{}", case.replace(' ', "-"));
+        let (public, copy, claim) = two_copies(&pool, a, ga, &tag).await;
+        let s = node(&pool, Some(ga), &format!("{tag} s")).await;
+        let d = node(&pool, Some(ga), &format!("{tag} d")).await;
+        let third = node(&pool, Some(ga), &format!("{tag} t")).await;
+        let of_s = credited(&pool, s, public, a).await;
+        let of_d = credited(&pool, d, copy, a).await;
+        let mut kept = vec![of_s];
+        if case == "other ingester" {
+            let props = json!({"ingest_written": {"tool": "test", "by": a}, "position": 0,
+                               "ingested_by": third});
+            kept.push(edge(&pool, (d, "agent"), (public, "paper"), "authored", props).await);
+        }
+        let m = merge(&pool, s, d, "author_confirmed").await.expect("merge");
+        publicize(&pool, a, claim).await;
+        let (papers, _) = paper_merge(&pool, copy).await;
+        let mut held = credits(&pool, s, public).await;
+        held.sort();
+        kept.sort();
+        assert_eq!(
+            held, kept,
+            "{case}: CALIBRATION, the copy's credit is closed"
+        );
+        let mut tx = pool.begin().await.expect("tx");
+        sqlx::query("SELECT set_config('epigraph.ingest_written_edge', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .expect("declare");
+        match case {
+            "moved" => {
+                sqlx::query("UPDATE edges SET source_id = $2 WHERE id = $1")
+                    .bind(of_d)
+                    .bind(third)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("moved by hand");
+            }
+            "ended" => {
+                sqlx::query(
+                    "UPDATE paper_merges SET closed_edges = jsonb_set(closed_edges, \
+                            ARRAY[$2::text, 'prior_valid_to'], \
+                            to_jsonb(now() - interval '1 hour')) WHERE id = $1",
+                )
+                .bind(papers)
+                .bind(of_d)
+                .execute(&mut *tx)
+                .await
+                .expect("an end date of its own");
+            }
+            _ => {}
+        }
+        tx.commit().await.expect("commit");
+        let out = revert(&pool, m).await.expect("undo");
+        let gives = matches!(case, "plain" | "other ingester");
+        assert_eq!(out["edges_reopened"], i32::from(gives), "{case}: {out}");
+        let left = if case == "moved" {
+            json!([of_d])
+        } else {
+            json!([])
+        };
+        assert_eq!(out["edges_left"], left, "{case}: {out}");
+        assert_eq!(
+            credits(&pool, d, public).await.contains(&of_d),
+            gives,
+            "{case}"
+        );
+        assert!(credits(&pool, third, public).await.is_empty(), "{case}");
+    }
 }
 
 /// The undo of a paper merge takes the epoch rows before anything a narrowing
