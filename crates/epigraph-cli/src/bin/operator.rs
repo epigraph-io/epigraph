@@ -2842,8 +2842,8 @@ enum HallucinationCheck {
     },
     /// Check 2, contradictions within one paper: pairs of current claims one
     /// paper asserts, joined by an in-force `contradicts` or `refutes` edge,
-    /// whose BetPs add up to more than 1 (two claims that exclude each other
-    /// are both believed), as the VIEWER may read them. Reads recorded
+    /// each at a BetP of at least 0.5 and together above 1 (two claims that
+    /// exclude each other are both believed), as the VIEWER may read them. Reads recorded
     /// contradictions only: it does not compare the claims' texts.
     /// Deterministic JSON, as for `orphans`.
     Contradictions {
