@@ -1,14 +1,15 @@
-//! What the `experiment` and `hypothesis` binaries show and change, by the
-//! agent they run as (backlog d24cfff7).
+//! What the `experiment` and `hypothesis` binaries, and the `protocol_gen` and
+//! `method_search` that `experiment` runs, show and change, by the agent they
+//! run as (backlog d24cfff7).
 //!
-//! Both run as the agent `--agent-id` names, on the application login in
+//! Each runs as the agent `--agent-id` names, on the application login in
 //! `DATABASE_URL`, stamped with that agent's viewer. Pinned here on a real
 //! NOSUPERUSER `epigraph_app` login: a writer of the hypothesis's group reads
 //! and changes it; a reader of the group reads it and changes nothing; an
 //! agent outside the group gets the answer a hypothesis that does not exist
 //! gets, none of the private text, and changes nothing. The same holds on a
 //! login that row security does not bind, so the commands' own gate is
-//! measured and not only the policies. Without an agent both binaries stop
+//! measured and not only the policies. Without an agent every binary stops
 //! before connecting.
 
 mod viewer_fixture;
@@ -21,6 +22,8 @@ use viewer_fixture as fixture;
 
 const EXPERIMENT: &str = env!("CARGO_BIN_EXE_experiment");
 const HYPOTHESIS: &str = env!("CARGO_BIN_EXE_hypothesis");
+const PROTOCOL_GEN: &str = env!("CARGO_BIN_EXE_protocol_gen");
+const METHOD_SEARCH: &str = env!("CARGO_BIN_EXE_method_search");
 
 const STATEMENT: &str = "private hypothesis: the seeded surface stays passivated";
 
@@ -50,13 +53,16 @@ struct Run {
 }
 
 /// Run `bin` with only the DSN and the agent in its environment, and no
-/// maintenance DSN. `PATH` is empty, so a delegated program is never found.
+/// maintenance DSN. `PATH` is empty, so a delegated program is never found. The
+/// model key is not one: `protocol_gen` starts only with a key, and no run here
+/// gets as far as the model.
 fn run(bin: &str, args: &[&str], database_url: &str, agent: Option<Uuid>) -> Run {
     let mut cmd = Command::new(bin);
     cmd.env_clear()
         .env("DATABASE_URL", database_url)
         .env("MAINTENANCE_DATABASE_URL", "")
         .env("PATH", "")
+        .env("ANTHROPIC_API_KEY", "no-key")
         .env("RUST_LOG", "warn")
         .args(args)
         .current_dir(std::env::temp_dir());
@@ -142,7 +148,7 @@ async fn the_clis_show_and_change_only_what_their_agent_may(pool: PgPool) {
         (HYPOTHESIS, vec!["status", &hyp]),
         (EXPERIMENT, vec!["design", &hyp]),
     ];
-    let writes: [(&str, Vec<&str>); 7] = [
+    let writes: [(&str, Vec<&str>); 8] = [
         (HYPOTHESIS, vec!["promote", &hyp]),
         (EXPERIMENT, vec!["create", &hyp]),
         (EXPERIMENT, vec!["design", &hyp, "--llm"]),
@@ -150,8 +156,12 @@ async fn the_clis_show_and_change_only_what_their_agent_may(pool: PgPool) {
         (EXPERIMENT, vec!["submit", &exp, &results]),
         (EXPERIMENT, vec!["add", &res, &more]),
         (EXPERIMENT, vec!["analyze", &res, "--direction", "supports"]),
+        (PROTOCOL_GEN, vec!["--overwrite", &hyp]),
     ];
-    let search = (EXPERIMENT, vec!["search-methods", hyp.as_str()]);
+    let searches = [
+        (EXPERIMENT, vec!["search-methods", hyp.as_str()]),
+        (METHOD_SEARCH, vec!["--gaps-only", hyp.as_str()]),
+    ];
 
     let before = state(&pool, experiment).await;
     let (app_role, app) = app_login(&pool).await;
@@ -159,7 +169,7 @@ async fn the_clis_show_and_change_only_what_their_agent_may(pool: PgPool) {
     let mut strangers = Vec::new();
     let mut readers = Vec::new();
     for (login, dsn) in [("app", app.as_str()), ("row security not binding", &owner)] {
-        for (bin, args) in reads.iter().chain(&writes).chain([&search]) {
+        for (bin, args) in reads.iter().chain(&writes).chain(&searches) {
             strangers.push((login, args.clone(), run(bin, args, dsn, Some(stranger))));
         }
         for (bin, args) in &writes {
@@ -178,9 +188,10 @@ async fn the_clis_show_and_change_only_what_their_agent_may(pool: PgPool) {
         .collect();
     let author_writes: Vec<(&Vec<&str>, Run)> = writes[1..]
         .iter()
-        .filter(|(_, args)| !args.contains(&"--llm"))
+        .filter(|(bin, args)| *bin != PROTOCOL_GEN && !args.contains(&"--llm"))
         .map(|(bin, args)| (args, run(bin, args, &app, Some(author))))
         .collect();
+    let searched = run(METHOD_SEARCH, &searches[1].1, &app, Some(reader));
     let after = state(&pool, experiment).await;
     let authored: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM analyses WHERE agent_id = $1), \
@@ -229,6 +240,8 @@ async fn the_clis_show_and_change_only_what_their_agent_may(pool: PgPool) {
         }
         assert!(runs[1].stdout.contains(&exp), "{who}:\n{}", runs[1].stdout);
     }
+    assert_eq!(searched.code, Some(0), "{}", searched.stderr);
+    assert!(searched.stdout.contains("No evidence gaps found"));
     for (args, r) in &author_writes {
         assert_eq!(r.code, Some(0), "author {args:?}:\n{}", r.stderr);
     }
@@ -353,11 +366,13 @@ async fn analyze_names_the_migration_it_needs(pool: PgPool) {
 /// No agent named: clap's usage error, before any connection (the DSN names
 /// nothing that listens).
 #[test]
-fn both_clis_stop_without_an_agent() {
+fn no_cli_runs_without_an_agent() {
     let id = Uuid::new_v4().to_string();
     for (bin, args) in [
         (HYPOTHESIS, ["status", id.as_str()]),
         (EXPERIMENT, ["start", id.as_str()]),
+        (PROTOCOL_GEN, ["--overwrite", id.as_str()]),
+        (METHOD_SEARCH, ["--gaps-only", id.as_str()]),
     ] {
         let r = run(bin, &args, "postgres://nobody@127.0.0.1:1/none", None);
         assert_eq!(r.code, Some(2), "{args:?}:\n{}", r.stderr);

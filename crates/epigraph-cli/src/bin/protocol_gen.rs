@@ -4,15 +4,20 @@
 //! similar grounded neighbor claims, then calls Claude CLI to generate a structured
 //! experimental protocol in markdown format.
 //!
-//! Usage: protocol_gen <hypothesis_id> [--output docs/protocols/YYYY-MM-DD-name.md]
-//!                      [--overwrite]
+//! Usage: protocol_gen --agent-id UUID <hypothesis_id>
+//!                      [--output docs/protocols/YYYY-MM-DD-name.md] [--overwrite]
+//!
+//! It runs as the agent it names, on connections stamped with that agent's
+//! viewer ([`epigraph_cli::agent_session`]): a hypothesis the agent cannot read
+//! is not found, and one it cannot write is refused before the model is asked.
 //!
 //! The protocol is stored on the experiment, which everyone who reads the
 //! hypothesis reads. So the claims given to the model are the ones all of them
 //! may read (the audience rule of `ClaimRepository::grounded_neighborhood`),
-//! whatever this maintenance connection could read.
+//! whatever else the agent could read.
 
 use clap::Parser;
+use epigraph_cli::agent_session::{Access, AgentSession};
 use epigraph_cli::enrichment::llm_client::{create_llm_client, LlmProvider};
 use std::io::Write;
 use uuid::Uuid;
@@ -25,6 +30,17 @@ use uuid::Uuid;
 struct Args {
     /// Hypothesis claim UUID
     hypothesis_id: Uuid,
+
+    /// The agent the command runs as (required). It reads what this agent may
+    /// read, and stores the protocol
+    /// only where it may write.
+    #[arg(
+        long,
+        env = "EPIGRAPH_AGENT_ID",
+        hide_env_values = true,
+        value_name = "UUID"
+    )]
+    agent_id: Uuid,
 
     /// Output file path for the protocol markdown
     #[arg(long, default_value = "docs/protocols/generated-protocol.md")]
@@ -50,26 +66,9 @@ async fn main() {
 
     let args = Args::parse();
 
-    // CLI maintenance bin: the operator is the authority and the work is
-    // corpus-wide. See `epigraph_cli::MaintenancePool` for why that earns a
-    // bypass and a request handler does not.
-    //
-    // Built AFTER clap has parsed: an argv error must be reported as an argv
-    // error, not as a connection failure. And `_maint_conn` is held for the
-    // whole run — the lease attests to THAT connection, and the pre-PR-15
-    // template dropped it while the viewer lived on.
-    let maint = epigraph_cli::MaintenancePool::connect("protocol_gen")
-        .await
-        .expect("maintenance pool");
-    let session = maint
-        .viewer(epigraph_db::visibility::SystemReason::SchemaContractTest)
-        .await
-        .expect("maintenance viewer");
-    let viewer = session.viewer();
-
     // The LLM comes from the shared `epigraph` provider auto-detect.
     let result = match create_llm_client("epigraph") {
-        Ok(client) => run(&args, maint.pool(), viewer, client.as_ref()).await,
+        Ok(client) => connect_and_run(&args, client.as_ref()).await,
         Err(e) => Err(e.to_string().into()),
     };
     if let Err(e) = result {
@@ -78,12 +77,25 @@ async fn main() {
     }
 }
 
-async fn run(
+async fn connect_and_run(
     args: &Args,
-    pool: &sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
     client: &dyn LlmProvider,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let session = AgentSession::from_env(args.agent_id).await?;
+    run(args, &session, client).await
+}
+
+async fn run(
+    args: &Args,
+    session: &AgentSession,
+    client: &dyn LlmProvider,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let viewer = session.viewer();
+    let mut read = session.read().await?;
+    session
+        .require_hypothesis(&mut read, args.hypothesis_id, Access::Write)
+        .await?;
+
     // 1. Load hypothesis claim
     let hypothesis: (String, serde_json::Value, Option<Uuid>, Option<String>) = sqlx::query_as(
         "SELECT content, properties, \
@@ -91,7 +103,7 @@ async fn run(
            FROM claims WHERE id = $1",
     )
     .bind(args.hypothesis_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *read)
     .await
     .map_err(|e| format!("Hypothesis {}: {e}", args.hypothesis_id))?;
 
@@ -102,7 +114,8 @@ async fn run(
 
     // 2. Load experiments and methods with evidence scores
     let experiments =
-        epigraph_db::ExperimentRepository::get_for_hypothesis(pool, args.hypothesis_id).await?;
+        epigraph_db::ExperimentRepository::get_for_hypothesis(&mut *read, args.hypothesis_id)
+            .await?;
     tracing::info!("Found {} experiments", experiments.len());
 
     // Before the model call: what this run would replace.
@@ -128,9 +141,9 @@ async fn run(
     for exp in &experiments {
         if let Some(method_ids) = &exp.method_ids {
             for mid in method_ids {
-                if let Some(method) = epigraph_db::MethodRepository::get(pool, *mid).await? {
+                if let Some(method) = epigraph_db::MethodRepository::get(&mut *read, *mid).await? {
                     let evidence = epigraph_db::MethodRepository::evidence_strength_for_audience(
-                        pool, viewer, method.id, audience,
+                        &mut *read, viewer, method.id, audience,
                     )
                     .await?;
                     method_context.push(serde_json::json!({
@@ -157,7 +170,7 @@ async fn run(
     let mut neighbor_claims: Vec<(String, f64)> = Vec::new();
     if let Some(vector) = &vector {
         let near = epigraph_db::ClaimRepository::grounded_neighborhood(
-            pool,
+            &mut *read,
             viewer,
             vector,
             args.hypothesis_id,
@@ -177,9 +190,11 @@ async fn run(
         )
         .bind(&ids)
         .bind(audience)
-        .fetch_all(pool)
+        .fetch_all(&mut *read)
         .await?;
     }
+    // No connection is held while the model answers.
+    drop(read);
 
     tracing::info!(
         "Found {} neighbor claims (threshold={search_radius})",
@@ -266,7 +281,11 @@ IMPORTANT: Return ONLY the JSON object. No markdown wrapping, no explanation."##
     // 7. Store it on the most recent experiment and write the output file. The
     // row commits last, so a refused write leaves no file and a failed file
     // write leaves the row as it was.
-    let mut tx = pool.begin().await?;
+    let mut tx = session.begin().await?;
+    // Asked again: the hypothesis may have changed hands during the model call.
+    session
+        .require_hypothesis(&mut tx, args.hypothesis_id, Access::Write)
+        .await?;
     if let Some(exp) = experiments.first() {
         let stored = sqlx::query(
             "UPDATE experiments SET protocol = $1 WHERE id = $2 AND ($3 OR protocol IS NULL)",
@@ -328,9 +347,10 @@ mod viewer_fixture;
 
 #[cfg(test)]
 mod tests {
-    use super::{run, Args};
+    use super::{run, AgentSession, Args};
     use crate::viewer_fixture as fixture;
     use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
+    use epigraph_db::SessionGucMode;
     use sqlx::PgPool;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -370,20 +390,32 @@ mod tests {
         std::env::temp_dir().join(format!("protocol-gen-{}.md", Uuid::new_v4()))
     }
 
+    /// `agent`'s session, as the command opens it: on the test database, with
+    /// every connection in the application role.
+    async fn session(pool: &PgPool, agent: Uuid) -> AgentSession {
+        let url = fixture::database_url_for(pool).await;
+        let joint = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{joint}options[role]=epigraph_app");
+        AgentSession::connect(&url, SessionGucMode::Session, agent)
+            .await
+            .expect("the agent's session")
+    }
+
     async fn generate(
         pool: &PgPool,
-        client: &Recorder,
+        agent: Uuid,
+        client: &dyn LlmProvider,
         hypothesis_id: Uuid,
         output: &std::path::Path,
         overwrite: bool,
     ) -> Result<(), String> {
-        let (_scoped, viewer) = fixture::bypass(pool).await;
         let args = Args {
             hypothesis_id,
+            agent_id: agent,
             output: output.to_str().expect("utf-8").to_string(),
             overwrite,
         };
-        run(&args, pool, &viewer, client)
+        run(&args, &session(pool, agent).await, client)
             .await
             .map_err(|e| e.to_string())
     }
@@ -451,11 +483,13 @@ mod tests {
     /// The prompt and the stored protocol are read by whoever reads the
     /// hypothesis, so only claims all of them may read go in: public ones, and
     /// for a hypothesis private to a group that group's own. A method
-    /// is scored on the same claims.
+    /// is scored on the same claims. The agent itself reads more: it is in the
+    /// other group too.
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_prompt_holds_only_claims_the_hypothesis_readers_may_read(pool: PgPool) {
         let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-own").await;
         let (other_agent, other) = fixture::seed_agent_with_group(&pool, "pg-other").await;
+        fixture::seed_membership(&pool, agent, other, "reader").await;
         let public = fixture::seed_public_claim(&pool, agent, "neighbour: public").await;
         let mine = fixture::seed_group_claim(&pool, agent, own, "neighbour: own group").await;
         let theirs =
@@ -480,7 +514,7 @@ mod tests {
         .await
         .expect("seed method");
 
-        let open = fixture::seed_public_claim(&pool, agent, "hypothesis: public").await;
+        let open = fixture::seed_owned_public_claim(&pool, agent, own, "hypothesis: public").await;
         let closed = fixture::seed_group_claim(&pool, agent, own, "hypothesis: group").await;
         for (hypothesis, own_group, score, sources) in
             [(open, false, 0.2, 1), (closed, true, 0.3, 2)]
@@ -489,7 +523,7 @@ mod tests {
             experiment(&pool, hypothesis, agent, &[method], None).await;
             let client = Recorder::default();
             let file = output();
-            generate(&pool, &client, hypothesis, &file, false)
+            generate(&pool, agent, &client, hypothesis, &file, false)
                 .await
                 .expect("generate");
             std::fs::remove_file(&file).expect("the protocol file was written");
@@ -513,13 +547,14 @@ mod tests {
     /// only with `--overwrite`; without it the run stops before the model call.
     #[sqlx::test(migrations = "../../migrations")]
     async fn an_existing_protocol_is_kept_unless_overwrite_is_given(pool: PgPool) {
-        let (agent, _) = fixture::seed_agent_with_group(&pool, "pg-keep").await;
-        let hypothesis = fixture::seed_public_claim(&pool, agent, "hypothesis: written").await;
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-keep").await;
+        let hypothesis =
+            fixture::seed_owned_public_claim(&pool, agent, own, "hypothesis: written").await;
         let run_id = experiment(&pool, hypothesis, agent, &[], Some("written by hand")).await;
         let client = Recorder::default();
 
         let file = output();
-        let refused = generate(&pool, &client, hypothesis, &file, false).await;
+        let refused = generate(&pool, agent, &client, hypothesis, &file, false).await;
         assert!(refused.is_err_and(|e| e.contains("--overwrite")));
         assert_eq!(
             stored(&pool, run_id).await.as_deref(),
@@ -533,7 +568,7 @@ mod tests {
             .await
             .expect("clear the stored protocol");
         std::fs::write(&file, "a file by hand").expect("write the file");
-        let refused = generate(&pool, &client, hypothesis, &file, false).await;
+        let refused = generate(&pool, agent, &client, hypothesis, &file, false).await;
         assert!(refused.is_err_and(|e| e.contains("--overwrite")));
         assert_eq!(
             std::fs::read_to_string(&file).expect("read"),
@@ -542,7 +577,7 @@ mod tests {
         assert_eq!(stored(&pool, run_id).await, None);
         assert!(client.prompts().is_empty(), "no model call was made");
 
-        generate(&pool, &client, hypothesis, &file, true)
+        generate(&pool, agent, &client, hypothesis, &file, true)
             .await
             .expect("overwrite");
         assert_eq!(
@@ -560,8 +595,9 @@ mod tests {
     /// otherwise.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_refused_protocol_write_fails_the_run(pool: PgPool) {
-        let (agent, _) = fixture::seed_agent_with_group(&pool, "pg-refused").await;
-        let hypothesis = fixture::seed_public_claim(&pool, agent, "hypothesis: refused").await;
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-refused").await;
+        let hypothesis =
+            fixture::seed_owned_public_claim(&pool, agent, own, "hypothesis: refused").await;
         experiment(&pool, hypothesis, agent, &[], None).await;
         sqlx::raw_sql(
             "CREATE FUNCTION zz_refuse() RETURNS trigger LANGUAGE plpgsql AS \
@@ -573,7 +609,7 @@ mod tests {
         .await
         .expect("install the refusing trigger");
         let file = output();
-        let refused = generate(&pool, &Recorder::default(), hypothesis, &file, false).await;
+        let refused = generate(&pool, agent, &Recorder::default(), hypothesis, &file, false).await;
         assert!(refused.is_err_and(|e| e.contains("protocol refused")));
         assert!(!file.exists(), "no file is left behind");
     }
@@ -581,8 +617,9 @@ mod tests {
     /// A failed neighbourhood read is the run's failure, not "no neighbours".
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_failed_neighbourhood_read_fails_the_run(pool: PgPool) {
-        let (agent, _) = fixture::seed_agent_with_group(&pool, "pg-read").await;
-        let hypothesis = fixture::seed_public_claim(&pool, agent, "hypothesis: unread").await;
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-read").await;
+        let hypothesis =
+            fixture::seed_owned_public_claim(&pool, agent, own, "hypothesis: unread").await;
         embed(&pool, hypothesis).await;
         sqlx::query("ALTER TABLE edges RENAME TO edges_gone")
             .execute(&pool)
@@ -590,8 +627,44 @@ mod tests {
             .expect("make the read fail");
         let client = Recorder::default();
         let file = output();
-        let failed = generate(&pool, &client, hypothesis, &file, false).await;
+        let failed = generate(&pool, agent, &client, hypothesis, &file, false).await;
         assert!(failed.is_err_and(|e| e.contains("edges")));
         assert!(client.prompts().is_empty(), "no model call was made");
+    }
+
+    /// The model is asked, and a protocol stored, only for an agent that may
+    /// write the hypothesis: to an agent outside its group it does not exist,
+    /// and a reader of the group is refused.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn only_a_writer_of_the_hypothesis_gets_a_protocol(pool: PgPool) {
+        let (author, group) = fixture::seed_agent_with_group(&pool, "pg-writer").await;
+        let (reader, _) = fixture::seed_agent_with_group(&pool, "pg-reader").await;
+        fixture::seed_membership(&pool, reader, group, "reader").await;
+        let (stranger, _) = fixture::seed_agent_with_group(&pool, "pg-stranger").await;
+        let hypothesis = fixture::seed_group_claim(&pool, author, group, "hypothesis: ours").await;
+        let run_id = experiment(&pool, hypothesis, author, &[], None).await;
+        let file = output();
+        for (agent, said) in [
+            (stranger, format!("hypothesis {hypothesis} not found")),
+            (reader, "holds no admin or writer membership".to_string()),
+        ] {
+            let client = Recorder::default();
+            let refused = generate(&pool, agent, &client, hypothesis, &file, true).await;
+            assert!(
+                refused.as_ref().is_err_and(|e| e.contains(&said)),
+                "{refused:?}"
+            );
+            assert!(client.prompts().is_empty(), "no model call was made");
+            assert_eq!(stored(&pool, run_id).await, None);
+            assert!(!file.exists(), "a refused run writes no file");
+        }
+        generate(&pool, author, &Recorder::default(), hypothesis, &file, true)
+            .await
+            .expect("a writer");
+        std::fs::remove_file(&file).expect("the protocol file was written");
+        assert_eq!(
+            stored(&pool, run_id).await.as_deref(),
+            Some("# the generated protocol")
+        );
     }
 }

@@ -5848,10 +5848,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          leaking. SCOPE: \
          conversion shard 6 widened the executor only. The SQL, its single bind and the \
          projected row shape are unchanged and were not re-derived here. REACH IS WIDER THAN \
-         MOTIVATION: other production call sites -- the `method_search`, `experiment` and \
-         `protocol_gen` binaries in `epigraph-cli`, and \
-         `epigraph-api/src/routes/experiment_loop.rs` -- still pass `&PgPool`, which satisfies \
-         `E: PgExecutor<'e>`, and none was edited.",
+         MOTIVATION: the `method_search`, `experiment` and `protocol_gen` binaries in \
+         `epigraph-cli` read on a connection stamped with the agent they run as, and \
+         `epigraph-api/src/routes/experiment_loop.rs` reads through it too.",
     ),
     (
         "method.rs",
