@@ -239,6 +239,7 @@ async fn a_reworded_ingest_matches_the_existing_lineage_unless_forced(pool: PgPo
 
     let original = ingest(&server, &viewer, extraction(&name, &goal), None, None).await;
     assert_eq!(original["matched_existing"], false, "{original}");
+    assert!(original["step_claim_ids"].is_array(), "{original}");
     assert_eq!(row_count(&pool).await, base + 1);
     let claims_before: i64 = sqlx::query_scalar("SELECT count(*) FROM claims")
         .fetch_one(&pool)
@@ -262,6 +263,10 @@ async fn a_reworded_ingest_matches_the_existing_lineage_unless_forced(pool: PgPo
     assert_eq!(reworded["canonical_name"], name.as_str(), "{reworded}");
     assert_eq!(reworded["goal"], goal.as_str(), "{reworded}");
     assert_eq!(reworded["claims_ingested"], 0, "{reworded}");
+    assert!(
+        reworded.get("step_claim_ids").is_none(),
+        "nothing was stored, so there is no plan to list: {reworded}"
+    );
     assert_eq!(reworded["already_ingested"], false, "{reworded}");
     assert!(
         reworded["similarity"].as_f64().unwrap_or(0.0) >= 0.9,

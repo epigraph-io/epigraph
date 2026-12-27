@@ -95,6 +95,7 @@ fn respond(report: ActReport, dry_run: bool) -> Result<CallToolResult, McpError>
         next_step,
         undo: report.undo,
         revisions_left_behind: report.revisions_left_behind,
+        authors: report.authors,
     })
 }
 

@@ -31,7 +31,7 @@ use epigraph_embeddings::{
     OpenAiProvider,
 };
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "embed_backfill",
     about = "Backfill missing primary claim embeddings and hierarchical workflow goal embeddings"

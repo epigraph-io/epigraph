@@ -160,7 +160,7 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("conflicts::classify_conflict", Exempt(READ_ONLY_POST)),
     ("conflicts::resolve_conflict", Scope("claims:admin")),
     ("conflicts::store_counterfactuals", Scope("claims:write")),
-    ("context::create_context", Scope("claims:write")),
+    ("context::create_context", Scope("claims:admin")),
     ("conventions::forget_convention", Scope("claims:admin")),
     ("conventions::learn_convention", Scope("claims:admin")),
     ("conventions::share_skill", Scope("claims:write")),
@@ -290,6 +290,8 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     // Rulings Docket write path (backlog f717ae8c): team-owned claims.
     ("rulings_record::put_dossier", Scope("claims:write")),
     ("rulings_record::record_ruling", Scope("claims:write")),
+    ("runs::create_run", Scope("claims:write")),
+    ("runs::revise_run", Scope("claims:write")),
     ("search::semantic_search", Exempt(READ_ONLY_POST)),
     ("sketch_search::sketch_search", Exempt(READ_ONLY_POST)),
     ("submit::submit_packet", Scope("claims:write")),

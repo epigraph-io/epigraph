@@ -246,6 +246,15 @@ const REDACTED: &[(&[&str], &str)] = &[
          blocks, not functions)",
     ),
     (
+        &[
+            "RUN01", "RUN02", "RUN03", "RUN04", "RUN05", "RUN06", "RUN07", "RUN08",
+        ],
+        "494's experiments stamp and the guards of a run and its recorded revisions. \
+         `routes/runs.rs` reads the parent and the group through the viewer first, and \
+         `repos/run.rs` writes a revision and its ledger row together, so only another writer \
+         reaches them",
+    ),
+    (
         &["FA01", "FA02", "FA03", "FA04", "FA05", "FA06", "FA07", "FA08", "FA09"],
         "the foreign aggregate, belief cache, claim frame and dedup BBA-move guards \
          (FA06 is a DETAIL), and the belief cache's open-world mass range check (FA09, \
@@ -314,6 +323,11 @@ const REDACTED: &[(&[&str], &str)] = &[
          retract/unretract and its guard (RT01-RT06); only RT07 is mapped",
     ),
     (
+        &["SGR01"],
+        "498's signature revocation on a session with no principal, or an elevated one, \
+         which the route's own scope check excludes; only SGR02 is mapped",
+    ),
+    (
         &[
             "WFO01", "WFO02", "WFO03", "WFO04", "WFO05", "WFO06", "WFO07", "WFO08", "WFO09",
         ],
@@ -363,6 +377,20 @@ const REDACTED: &[(&[&str], &str)] = &[
          check the two acts never fail (they pass a fixed act), PTW02 (40001) a paper \
          that changed while the act ran, answered as QueryFailed (not a retryable \
          State refusal like VIS04)",
+    ),
+    // Migration 476: the author widening, merge and revert (backlog 34864fb5).
+    (
+        &[
+            "AGM01", "AGM02", "AGM03", "AGM04", "AGM05", "AGM06", "AGM07", "AGM08", "AGM09",
+            "AGM10",
+        ],
+        "migration 476's named author merge and merge revert definers, reached only by a \
+         maintenance SESSION over SQL (`merge-authors` prints the message as it is); no Rust arm",
+    ),
+    (
+        &["AGM11"],
+        "migration 476's author step of the publicize / share acts: a shape check the acts \
+         never fail (they pass a fixed act)",
     ),
 ];
 

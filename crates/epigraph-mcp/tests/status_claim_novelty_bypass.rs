@@ -4,10 +4,10 @@
 //! A scheduled reporter writes one status claim per run from a fixed template:
 //! only the run tag, the dates and the counts change. Under a real embedder
 //! those runs sit well inside the novelty gate's default 0.05 cosine band, so
-//! `submit_claim` answered run N+1 with run N's claim id and wrote nothing: the
-//! norcal-rfp generator status for 2026-07-19 came back as the 2026-06-29 claim,
-//! and the roster of cycles that the generators rebuild from
-//! `query_claims_by_label(["norcal-rfp-gen-status"])` lost that week.
+//! `submit_claim` answered run N+1 with run N's claim id and wrote nothing: a
+//! weekly generator's status for 2026-07-19 came back as the 2026-06-29 claim,
+//! and the roster of cycles that the generator rebuilds from
+//! `query_claims_by_label` lost that week.
 //!
 //! # How the gate is made to fire in a test process
 //!
@@ -25,7 +25,8 @@
 //! suppressed into the prior run (`deduplicated.by == "novelty_gate"`). The
 //! control is what proves the gate fires in this harness at all, so the status
 //! arm cannot pass vacuously; it also pins that the bypass is keyed on status
-//! labels, not a blanket off-switch.
+//! labels, not a blanket off-switch. A reporter's own `*-status` label is on the
+//! control side: only `status` and `telemetry` exempt (backlog f90ae7fe).
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -42,34 +43,9 @@ use epigraph_mcp::{tools, EpiGraphMcpFull};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The status labels: the kernel's generic `status` (backlog 093a17b1; a
-/// near-paraphrase of the prior run labelled `status` must insert, not
-/// collapse), then the labels the host's scheduled agent prompts attach to
-/// their per-run summary claims (norcal-rfp and grant-monitor generators,
-/// reviewers, revisers, cross-generator dedup, the grant run summary), plus
-/// `telemetry` (per-run observations such as url-discovery and A/E filter
-/// drops) and the bare forms the same reporters used before their labels were
-/// prefixed, and the daily journal's dated summary.
-const STATUS_LABELS_IN_USE: [&str; 15] = [
-    "status",
-    "telemetry",
-    "gen-status",
-    "generator-summary",
-    "review-status",
-    "revise-status",
-    "research-scan",
-    "norcal-rfp-gen-status",
-    "norcal-rfp-review-status",
-    "norcal-rfp-revise-status",
-    "norcal-rfp-dedup-status",
-    "grant-gen-status",
-    "grant-run-status",
-    "grant-dedup-status",
-    // The dated daily-journal summary (backlog ea5fdd7f). Its topic label,
-    // `daily-journal`, stays in TOPIC_LABELS: the control arm below proves a
-    // journal entry carrying only that label is still suppressed.
-    "journal-status",
-];
+/// The exempt labels, spelled out rather than read from the constant, so a
+/// change of the constant shows here.
+const STATUS_LABELS: [&str; 2] = ["status", "telemetry"];
 
 /// Labels that co-occur with status claims but say what a claim is ABOUT, not
 /// that it is a periodic report. They must leave the gate armed.
@@ -193,8 +169,7 @@ async fn labels_of(pool: &PgPool, id: &str) -> Vec<String> {
 }
 
 /// `submit_claim`: week 2 of a status-labelled report inserts as its own claim
-/// (still soft-flagged `near-duplicate`), for every status label the scheduled
-/// writers use; the same report with topic labels only is still suppressed.
+/// (still soft-flagged `near-duplicate`), for each of the two status labels; the same report with topic labels only is still suppressed.
 #[sqlx::test(migrations = "../../migrations")]
 async fn submit_claim_keeps_every_run_of_a_status_labelled_report(pool: PgPool) {
     let (server, viewer) = server_with_template_embedder(&pool).await;
@@ -232,7 +207,7 @@ async fn submit_claim_keeps_every_run_of_a_status_labelled_report(pool: PgPool) 
     assert_eq!(w2["claim_id"], w1["claim_id"], "{w2}");
 
     let mut gen_status_run_ids = None;
-    for label in STATUS_LABELS_IN_USE {
+    for label in STATUS_LABELS {
         let kind = format!("{label} bucket-aggregators status");
         let labels = [label, "bucket-aggregators"];
         let w1 = first_text(
@@ -273,7 +248,7 @@ async fn submit_claim_keeps_every_run_of_a_status_labelled_report(pool: PgPool) 
             "`{label}`: the bypass lifts suppression only; the near-duplicate soft-flag stays: \
              {stored:?}"
         );
-        if label == "norcal-rfp-gen-status" {
+        if label == "status" {
             let w1_id = w1["claim_id"].as_str().expect("claim_id").to_string();
             gen_status_run_ids = Some((w1_id, w2_id.to_string()));
         }
@@ -281,10 +256,10 @@ async fn submit_claim_keeps_every_run_of_a_status_labelled_report(pool: PgPool) 
 
     // The symptom in 0a97ba24 is a week with "no retrievable status claim":
     // the generators rebuild their roster with
-    // query_claims_by_label(["norcal-rfp-gen-status"]). Both runs must come
+    // query_claims_by_label. Both runs must come
     // back through that read, not only exist as rows.
-    let (w1_id, w2_id) = gen_status_run_ids.expect("norcal-rfp-gen-status is in the label list");
-    let roster = roster_ids(&server, &viewer, "norcal-rfp-gen-status").await;
+    let (w1_id, w2_id) = gen_status_run_ids.expect("status is in the label list");
+    let roster = roster_ids(&server, &viewer, "status").await;
     assert_eq!(
         roster.len(),
         2,
@@ -294,6 +269,49 @@ async fn submit_claim_keeps_every_run_of_a_status_labelled_report(pool: PgPool) 
         roster.contains(&w1_id) && roster.contains(&w2_id),
         "the roster read must return week 1 ({w1_id}) AND week 2 ({w2_id}): {roster:?}"
     );
+}
+
+/// A reporter's own `*-status` label no longer exempts its report (backlog
+/// f90ae7fe): the near-paraphrase of the prior run collapses into it. Adding
+/// `status` beside that label is what keeps each run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reporters_own_status_label_alone_leaves_the_gate_armed(pool: PgPool) {
+    let (server, viewer) = server_with_template_embedder(&pool).await;
+
+    let mut runs = Vec::new();
+    for (kind, labels) in [
+        ("own label only", &["grant-gen-status"][..]),
+        ("own label plus status", &["grant-gen-status", "status"][..]),
+    ] {
+        for week in 1..=2 {
+            runs.push(first_text(
+                &tools::claims::submit_claim(
+                    &server,
+                    &viewer,
+                    submit(&weekly_report(kind, week), labels),
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{kind}, week {week}: {e:?}")),
+            ));
+        }
+    }
+    assert_eq!(runs[0]["embedded"], true, "fixture: {}", runs[0]);
+    assert_eq!(runs[2]["embedded"], true, "fixture: {}", runs[2]);
+
+    assert_eq!(
+        runs[1]["deduplicated"]["by"], "novelty_gate",
+        "`grant-gen-status` alone must be subject to the gate: {}",
+        runs[1]
+    );
+    assert_eq!(runs[1]["claim_id"], runs[0]["claim_id"], "{}", runs[1]);
+
+    assert!(
+        runs[3].get("deduplicated").is_none(),
+        "`status` beside the reporter's own label exempts the report: {}",
+        runs[3]
+    );
+    assert_ne!(runs[3]["claim_id"], runs[2]["claim_id"], "{}", runs[3]);
 }
 
 /// `memorize`: its tags are its labels, so a status-tagged memory gets the same
@@ -337,8 +355,8 @@ async fn memorize_keeps_every_run_of_a_status_tagged_memory(pool: PgPool) {
     assert_eq!(c2["deduplicated"]["by"], "novelty_gate", "control: {c2}");
     assert_eq!(c2["claim_id"], c1["claim_id"], "{c2}");
 
-    let kind = "norcal-rfp generator status memory";
-    let tags = || Some(vec!["norcal-rfp-gen-status".to_string()]);
+    let kind = "weekly generator status memory";
+    let tags = || Some(vec!["status".to_string()]);
     let s1 = first_text(
         &tools::memory::memorize(
             &server,
@@ -373,7 +391,7 @@ async fn memorize_keeps_every_run_of_a_status_tagged_memory(pool: PgPool) {
     let s2_id = s2["claim_id"].as_str().expect("claim_id").to_string();
     let stored = labels_of(&pool, &s2_id).await;
     assert!(
-        stored.iter().any(|l| l == "norcal-rfp-gen-status"),
+        stored.iter().any(|l| l == "status"),
         "the week-2 memory is stored with its status tag: {stored:?}"
     );
     assert!(
@@ -381,7 +399,7 @@ async fn memorize_keeps_every_run_of_a_status_tagged_memory(pool: PgPool) {
         "memorize: the bypass lifts suppression only; the near-duplicate soft-flag stays: \
          {stored:?}"
     );
-    let roster = roster_ids(&server, &viewer, "norcal-rfp-gen-status").await;
+    let roster = roster_ids(&server, &viewer, "status").await;
     assert!(
         roster.contains(&s1_id) && roster.contains(&s2_id),
         "the roster read must return both memorized runs: {roster:?}"
@@ -394,8 +412,8 @@ async fn memorize_keeps_every_run_of_a_status_tagged_memory(pool: PgPool) {
 async fn batch_submit_claims_keeps_every_run_of_a_status_labelled_entry(pool: PgPool) {
     let (server, viewer) = server_with_template_embedder(&pool).await;
 
-    let status = "grant-monitor run summary";
-    let topic = "grant-monitor topic note";
+    let status = "weekly collector run summary";
+    let topic = "weekly collector topic note";
     let entry = |content: String, labels: &[&str]| {
         serde_json::json!({
             "content": content,
@@ -406,10 +424,10 @@ async fn batch_submit_claims_keeps_every_run_of_a_status_labelled_entry(pool: Pg
     };
     let params: BatchSubmitClaimsParams = serde_json::from_value(serde_json::json!({
         "claims": [
-            entry(weekly_report(status, 1), &["grant-run-status"]),
-            entry(weekly_report(status, 2), &["grant-run-status"]),
-            entry(weekly_report(topic, 1), &["grant-pipeline"]),
-            entry(weekly_report(topic, 2), &["grant-pipeline"]),
+            entry(weekly_report(status, 1), &["status"]),
+            entry(weekly_report(status, 2), &["status"]),
+            entry(weekly_report(topic, 1), &["maintenance"]),
+            entry(weekly_report(topic, 2), &["maintenance"]),
         ]
     }))
     .expect("batch params");
@@ -438,8 +456,7 @@ async fn batch_submit_claims_keeps_every_run_of_a_status_labelled_entry(pool: Pg
     assert_ne!(r[1]["claim_id"], r[0]["claim_id"], "{json}");
     let stored = labels_of(&pool, r[1]["claim_id"].as_str().expect("claim_id")).await;
     assert!(
-        stored.iter().any(|l| l == "grant-run-status")
-            && stored.iter().any(|l| l == "near-duplicate"),
+        stored.iter().any(|l| l == "status") && stored.iter().any(|l| l == "near-duplicate"),
         "batch: the week-2 entry keeps its status label and is still soft-flagged \
          near-duplicate: {stored:?}"
     );

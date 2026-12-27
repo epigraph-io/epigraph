@@ -4,7 +4,14 @@
 //! `GET /api/v1/claims?theme_id=&created_after=&created_before=&sort_by=created_at&sort_order=asc&is_current=true&include_links=true&after=&limit=`
 //! (backlog ea26d7aa), read with the viewer's own bearer: one theme's current
 //! claims in filing order, keyset-paged on `(created_at, id)`, with the
-//! in-force epistemic links whose two ends are both on the page.
+//! in-force epistemic links whose two ends are both on the page. The call also
+//! asks for `links_across_pages=true`: a link to a claim of an earlier page
+//! then arrives with its later end, and the answer says so
+//! ([`ClaimsPage::links_across_pages`]); an API that does not know the
+//! parameter answers without that field.
+//!
+//! `GET /api/v1/atlas/maps/:map/themes/:theme_id/claims` is the same read of
+//! what one map draws in a theme. Its links always cross pages.
 //!
 //! An API from before those filters either refuses `theme_id` (400) or, on
 //! an older build that drops unknown keys, answers without `links` although
@@ -20,6 +27,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::atlas_maps::KernelMap;
 use super::{Api, UpstreamError};
 
 /// Page-size range of `GET /claims` (the kernel's `1..=100`).
@@ -51,6 +59,20 @@ struct Wire<'a> {
     sort_order: &'static str,
     is_current: bool,
     include_links: bool,
+    links_across_pages: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<&'a str>,
+    limit: u32,
+}
+
+/// The wire form for a map's theme: the path names the map and the theme, and
+/// the order, the current-only filter and the links are the route's own.
+#[derive(Serialize)]
+struct MapWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_after: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_before: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     after: Option<&'a str>,
     limit: u32,
@@ -72,7 +94,7 @@ pub struct PageClaim {
     pub created_at: DateTime<Utc>,
 }
 
-/// One claim-to-claim link among the claims of a page.
+/// One claim-to-claim link of a page.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PageLink {
     pub id: Uuid,
@@ -94,6 +116,10 @@ pub struct ClaimsPage {
     pub links: Option<Vec<PageLink>>,
     #[serde(default)]
     pub links_truncated: Option<bool>,
+    /// `true`: `links` also holds those to claims of earlier pages. Absent
+    /// from an API that keeps links within a page.
+    #[serde(default)]
+    pub links_across_pages: Option<bool>,
 }
 
 impl Api<'_> {
@@ -110,10 +136,36 @@ impl Api<'_> {
             sort_order: "asc",
             is_current: true,
             include_links: true,
+            links_across_pages: true,
             after: q.after,
             limit: q.limit.clamp(CLAIMS_PAGE_RANGE.0, CLAIMS_PAGE_RANGE.1),
         };
         self.get_query("/api/v1/claims", &wire).await
+    }
+
+    /// `GET /api/v1/atlas/maps/:map/themes/:theme_id/claims`: the page of
+    /// what `map` draws in the theme.
+    pub async fn atlas_map_theme_claims(
+        &self,
+        map: KernelMap,
+        q: &TimelineQuery<'_>,
+    ) -> Result<ClaimsPage, UpstreamError> {
+        let wire = MapWire {
+            created_after: q.created_after,
+            created_before: q.created_before,
+            after: q.after,
+            limit: q.limit.clamp(CLAIMS_PAGE_RANGE.0, CLAIMS_PAGE_RANGE.1),
+        };
+        let path = format!(
+            "/api/v1/atlas/maps/{}/themes/{}/claims",
+            map.segment(),
+            q.theme_id
+        );
+        let page: ClaimsPage = self.get_query(&path, &wire).await?;
+        Ok(ClaimsPage {
+            links_across_pages: Some(true),
+            ..page
+        })
     }
 }
 

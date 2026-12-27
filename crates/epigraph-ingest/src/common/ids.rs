@@ -181,6 +181,9 @@ pub fn compound_content_hash(content_hash: &[u8; 32], artifact_seed: &str) -> [u
 
 /// Generate a deterministic UUID for an atomic claim (level 3) from its
 /// content hash. Globally unique to the text — converges across artifacts.
+///
+/// Usually, not always, the id the atom is stored under: read a stored atom's
+/// id from the graph.
 #[must_use]
 pub fn atom_id(content_hash: &[u8; 32]) -> Uuid {
     Uuid::new_v5(&ATOM_NAMESPACE, content_hash)

@@ -214,7 +214,7 @@ const REGISTER: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "epigraph-engine/src/matching/policy.rs",
-        "act",
+        "act_on",
         1,
         MATCHER_POLICY_EDGE,
     ),

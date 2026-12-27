@@ -1,3 +1,5 @@
+#[cfg(feature = "db")]
+pub mod attach_conflict;
 pub mod bearer;
 #[cfg(feature = "db")]
 pub mod elevated_access;

@@ -42,6 +42,7 @@ const FOLD_MODULES: &[&str] = &[
     "belief_query.rs",
     "edge_factor.rs",
     "source_dependence.rs",
+    "model_dependence.rs",
     "atom_items.rs",
     "belief_profile.rs",
     "rule_comparison.rs",
