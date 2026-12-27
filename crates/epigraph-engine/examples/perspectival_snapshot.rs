@@ -129,7 +129,10 @@ async fn main() {
     let dir = require_env("SEED_DIR");
     let out = require_env("SNAPSHOT_OUT");
     let pool = PgPool::connect(&url).await.expect("connect");
-    sqlx::migrate!("../../migrations").run(&pool).await.ok();
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .expect("migrate the database");
 
     let frames_j = read(&dir, "seeds/frames.json");
     let entities_j = read(&dir, "seeds/entities.json");
