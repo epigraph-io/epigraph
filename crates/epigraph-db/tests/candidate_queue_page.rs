@@ -1,10 +1,10 @@
-//! The review queue read, page by page (backlog d24e7189; migrations 490, 492).
+//! The review queue read, page by page (backlog d24e7189; migrations 511, 512).
 //!
 //! `CandidateStateRepository::list_queue` pages candidate claims and edges
 //! together, oldest first. Pinned here: a walk returns every candidate once
 //! whatever the page size, rows created in the same instant included; `kind`
 //! narrows a page to one table; and each arm of the shipped statement reads
-//! its partial index (490's on `claims`, 492's on `edges`) under that table's
+//! its partial index (511's on `claims`, 512's on `edges`) under that table's
 //! row security, in order, without a sort.
 //! The plan is read under `SET ROLE epigraph_app`: on the superuser pool row
 //! security never applies.
@@ -127,14 +127,14 @@ async fn a_walk_returns_every_candidate_once_in_order(pool: PgPool) {
         .all(|r| r.kind == "edge" && r.source_id == Some(live) && r.target_id.is_some()));
 }
 
-/// Fails with 492's file dropped, with its predicate or key changed, and with
+/// Fails with 512's file dropped, with its predicate or key changed, and with
 /// the statement's keyset, order or literal state moved out of the arm.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_edge_arm_reads_492s_index_in_order_under_row_security(pool: PgPool) {
     arm_reads_its_index(&pool, CandidateKind::Edge, "idx_edges_candidate_queue").await;
 }
 
-/// The claims twin, on 490's index.
+/// The claims twin, on 511's index.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_claim_arm_reads_490s_index_in_order_under_row_security(pool: PgPool) {
     arm_reads_its_index(&pool, CandidateKind::Claim, "idx_claims_candidate_queue").await;

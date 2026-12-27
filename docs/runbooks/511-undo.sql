@@ -1,5 +1,5 @@
 -- ===================================================================
--- 490-undo.sql: take migration 490 (`idx_claims_candidate_queue`, backlog
+-- 511-undo.sql: take migration 511 (`idx_claims_candidate_queue`, backlog
 -- d24e7189) back out, on the migration (superuser) DSN.
 --
 -- ORDER: none. No binary needs the index to run; the review queue's claim
@@ -9,7 +9,7 @@
 -- WHAT IT DOES: drops the index, CONCURRENTLY (run it outside a transaction
 -- block, as its own statement), so claim writes are not blocked.
 --
--- WHAT IT LEAVES: every `claims` row; 490's `_sqlx_migrations` row. Delete
--- that row as well if 490 is to be re-applied by `epigraph-migrate`.
+-- WHAT IT LEAVES: every `claims` row; 511's `_sqlx_migrations` row. Delete
+-- that row as well if 511 is to be re-applied by `epigraph-migrate`.
 -- ===================================================================
 DROP INDEX CONCURRENTLY IF EXISTS public.idx_claims_candidate_queue;

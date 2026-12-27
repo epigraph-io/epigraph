@@ -1,6 +1,6 @@
 -- no-transaction
 --
--- Migration 492 (backlog d24e7189): the review queue's index on `edges`.
+-- Migration 512 (backlog d24e7189): the review queue's index on `edges`.
 -- `CandidateStateRepository::list_queue` pages the candidate rows (417) oldest
 -- first by `(created_at, id)`; without an index each page reads the whole
 -- table to find the few rows still waiting. This partial index holds only the
@@ -17,7 +17,7 @@
 -- INVALID index of this name, and IF NOT EXISTS then skips it on a re-run.
 -- Recovery: DROP INDEX CONCURRENTLY idx_edges_candidate_queue, re-apply.
 --
--- UNDO: `docs/runbooks/492-undo.sql`.
+-- UNDO: `docs/runbooks/512-undo.sql`.
 -- **Applied to throwaway databases only, NOT to any deployed database.**
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_edges_candidate_queue
     ON public.edges (created_at, id)

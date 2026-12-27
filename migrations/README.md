@@ -8216,18 +8216,17 @@ the commit that closes it. No block is open.
   `after` requests fail. **Validated on a throwaway database when written.**
 
 
-
-- **490**: `idx_claims_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
+- **511**: `idx_claims_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
   `claims (created_at, id) WHERE candidate_state = 'candidate'`, which serves the claims arm of the
-  review queue's page, as 492 serves the edge arm. Undo: `docs/runbooks/490-undo.sql`.
+  review queue's page, as 512 serves the edge arm. Undo: `docs/runbooks/511-undo.sql`.
   **Deploy order:** after 417; no binary depends on it. **Validated on a throwaway database when
   written.**
 
-- **492**: `idx_edges_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
+- **512**: `idx_edges_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
   `edges (created_at, id) WHERE candidate_state = 'candidate'`, which serves the edge arm of the
   review queue's page (`CandidateStateRepository::list_queue`). It holds only the edges waiting for
-  review. The claims arm's index is 490's: an index file holds one statement (below). Undo:
-  `docs/runbooks/492-undo.sql`. **Deploy order:** after 417; no binary depends on it. **Validated on
+  review. The claims arm's index is 511's: an index file holds one statement (below). Undo:
+  `docs/runbooks/512-undo.sql`. **Deploy order:** after 417; no binary depends on it. **Validated on
   a throwaway database when written.**
 
 ## `-- no-transaction` migrations
