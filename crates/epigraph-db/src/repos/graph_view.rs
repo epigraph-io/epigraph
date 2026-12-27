@@ -1752,7 +1752,8 @@ impl GraphViewRepository {
     /// them. The anchor table carries `{VISIBILITY:n}` (except `agents`, which
     /// has no tenancy columns, as in `load_subgraph`), and the recursive step
     /// carries `{EDGE_VISIBILITY:e}`, so the walk follows only edges the viewer
-    /// can read. Both markers bind the same group array.
+    /// can read. Both markers bind the same group array. The walk crosses only
+    /// an edge in force, as [`Self::claim_neighborhood_ids`] does.
     ///
     /// # Errors
     /// `DbError::InvalidData` for a property name outside `[A-Za-z0-9_]`, or a
@@ -1880,7 +1881,9 @@ impl GraphViewRepository {
                        SELECT CASE WHEN e.source_id = p.id THEN e.target_id ELSE e.source_id END, \
                               p.depth + 1 \
                        FROM edges e JOIN paths p ON {join} \
-                       WHERE p.depth < {max}{rel} /* {{EDGE_VISIBILITY:e}} */ \
+                       WHERE p.depth < {max}{rel} \
+                         AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                         /* {{EDGE_VISIBILITY:e}} */ \
                      ) \
                      SELECT DISTINCT id FROM paths WHERE depth >= {min}",
                     max = w.max_hops,

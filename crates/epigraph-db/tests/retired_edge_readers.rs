@@ -10,8 +10,8 @@ mod viewer_fixture;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AlternativeSetRepository, ClaimRepository, EdgeRepository, GraphViewRepository,
-    MatchCandidateRepo,
+    AlternativeSetRepository, ClaimRepository, EdgeRepository, GqlColumn, GqlCondition,
+    GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphViewRepository, MatchCandidateRepo,
 };
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -491,4 +491,51 @@ async fn subgraph_edges_skip_a_retired_edge(pool: PgPool) {
         .expect("subgraph_edges");
     let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
     assert_eq!(got, star.in_force());
+}
+
+/// The walk of `POST /api/v1/graph/query`, in each direction it can take.
+#[sqlx::test(migrations = "../../migrations")]
+async fn graph_query_walk_does_not_cross_a_retired_edge(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for (outgoing, direction) in [
+        (true, GqlDirection::Outgoing),
+        (false, GqlDirection::Incoming),
+        (true, GqlDirection::Any),
+        (false, GqlDirection::Any),
+    ] {
+        let star = Star::seed(&pool, "supports", outgoing).await;
+        let tag = star.centre.simple().to_string();
+        sqlx::query(
+            "UPDATE claims SET properties = jsonb_build_object('tag', $2::text) WHERE id = $1",
+        )
+        .bind(star.centre)
+        .bind(&tag)
+        .execute(&pool)
+        .await
+        .expect("tag the centre");
+        let ids = GraphViewRepository::graph_query_node_ids(
+            &pool,
+            &viewer,
+            GqlNodeTable::Claims,
+            &[GqlCondition {
+                column: GqlColumn::Property("tag".to_string()),
+                op: GqlOp::Eq,
+                value: GqlValue::Text(tag),
+            }],
+            10,
+            Some(GqlWalk {
+                relationship: Some("supports"),
+                direction,
+                min_hops: 1,
+                max_hops: 1,
+            }),
+        )
+        .await
+        .expect("graph_query_node_ids");
+        assert_eq!(
+            ids.into_iter().collect::<BTreeSet<_>>(),
+            star.in_force(),
+            "outgoing={outgoing} {direction:?}"
+        );
+    }
 }
