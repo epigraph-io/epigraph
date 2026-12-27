@@ -392,9 +392,12 @@ impl SealMapRowsRepository {
 
     /// For a publisher of `map`, holding its publish lock, before it finishes
     /// `run_id`: when a row left the map (or the public map) since the
-    /// publisher read `read`, clear the run as a seal clears a stored one.
+    /// counters `read`, clear the run as a seal clears a stored one. `read` are
+    /// the counters of the oldest snapshot that text of the run comes from: the
+    /// publisher's own, or, when it copies a stored run's documents, those that
+    /// run recorded.
     ///
-    /// An unmoved pair means that no text the publisher read was sealed since.
+    /// An unmoved pair means that no text read in that snapshot was sealed since.
     /// A claim is sealed only under its owning group and only while private, so
     /// just before the seal the group's own map is the only one that may draw
     /// it, and a seal always moves that map's counter. Any other map could draw
