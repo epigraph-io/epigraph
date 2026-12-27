@@ -3,15 +3,17 @@
 -- structure is written for the team that owns its source claim) back out, in
 -- ONE transaction, on the migration (superuser) DSN.
 --
--- WHAT IT DOES: re-states 505's `epigraph_add_plan_claim_link` byte for byte
--- (CREATE OR REPLACE keeps its owner and grants). No binary has to be rolled
--- back. Afterwards the function asks what 505 asked.
+-- WHAT IT DOES: re-states 505's `epigraph_add_plan_claim_link` and 364's
+-- `epigraph_plan_step_skeleton` byte for byte (CREATE OR REPLACE keeps their
+-- owners and grants). No binary has to be rolled back. Afterwards the first asks
+-- what 505 asked, and the second counts withdrawn `step_follows` links again.
 --
--- GUARD: it refuses (55000, nothing changed) unless the body is 523's, or
--- already 505's (a second run). Where the function is absent, 482 is undone
+-- GUARD: it refuses (55000, nothing changed) unless each body is 523's, or
+-- already the earlier one (a second run). Where the function is absent, 482 is undone
 -- (its undo drops the function in any state) and this does nothing.
 --
--- ORDER: before `docs/runbooks/505-undo.sql` and `docs/runbooks/482-undo.sql`.
+-- ORDER: before `docs/runbooks/505-undo.sql`, `docs/runbooks/482-undo.sql` and
+-- `docs/runbooks/364-undo.sql`.
 --
 -- WHAT IT LEAVES: every link written while 523 was applied, and 523's
 -- `_sqlx_migrations` row. Delete that row if 523 is to be re-applied by
@@ -34,7 +36,7 @@ BEGIN
                      'to restore';
         RETURN;
     END IF;
-    IF v_found NOT IN ('7bf9a2ad32cd612edbde5434c3a999e9', 'b2d9be2ad0e1ec15b9ae52980a4729ce') THEN
+    IF v_found NOT IN ('e77ca3dde5ff92bb0c44f4f412539688', 'b2d9be2ad0e1ec15b9ae52980a4729ce') THEN
         RAISE EXCEPTION '523-undo: epigraph_add_plan_claim_link (prosrc md5 %) is neither 523''s '
                         'body nor 505''s; a later migration re-stated it, undo that first; '
                         'nothing was changed', v_found
@@ -242,6 +244,83 @@ BEGIN
         CASE WHEN v_arm = 'admin' THEN pg_catalog.left(p_admin_jti::text, 64) END);
     RETURN NEXT;
 END $$;
+$epigraph_523_body$;
+END $epigraph_523_undo$;
+
+DO $epigraph_523_undo$
+DECLARE v_found text;
+BEGIN
+    SELECT pg_catalog.md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('public.epigraph_plan_step_skeleton(uuid, uuid[])');
+    IF v_found IS NULL THEN
+        RAISE NOTICE '523-undo: epigraph_plan_step_skeleton is absent (259 is undone); nothing '
+                     'to restore';
+        RETURN;
+    END IF;
+    IF v_found NOT IN ('d70fa3fbe7f4c1c144ea73cbe540f274', '2670c44286d954203fbfa26acfe39d0c') THEN
+        RAISE EXCEPTION '523-undo: epigraph_plan_step_skeleton (prosrc md5 %) is neither 523''s '
+                        'body nor 364''s; a later migration re-stated it, undo that first; '
+                        'nothing was changed', v_found
+            USING ERRCODE = '55000';
+    END IF;
+    -- 364's body, byte for byte.
+    EXECUTE $epigraph_523_body$
+CREATE OR REPLACE FUNCTION public.epigraph_plan_step_skeleton(p_workflow uuid, p_visible uuid[])
+RETURNS TABLE (
+    slot integer,
+    token integer,
+    claim_id uuid,
+    level text,
+    plan_index integer,
+    successors integer[]
+)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+    WITH ex AS (
+        SELECT e.target_id,
+               CASE WHEN e.valid_to IS NULL OR e.valid_to > pg_catalog.now()
+                    THEN c.properties->>'level' END AS level,
+               CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$'
+                    THEN (e.properties->>'plan_index')::int END AS plan_index,
+               (row_number() OVER (
+                    ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$'
+                                  THEN (e.properties->>'plan_index')::int
+                                  ELSE 2147483647 END,
+                             e.created_at ASC, c.id ASC))::int AS slot
+          FROM public.edges e
+          JOIN public.claims c ON c.id = e.target_id
+         WHERE e.source_id = p_workflow AND e.relationship = 'executes'
+           AND ((e.valid_to IS NULL OR e.valid_to > pg_catalog.now()) OR NOT EXISTS (
+                SELECT 1 FROM public.edges l
+                 WHERE l.source_id = p_workflow AND l.relationship = 'executes'
+                   AND l.id <> e.id
+                   AND ((l.valid_to IS NULL OR l.valid_to > pg_catalog.now())
+                        OR (l.created_at, l.id) < (e.created_at, e.id))
+                   AND (CASE WHEN l.properties->>'plan_index' ~ '^[0-9]{1,9}$'
+                             THEN (l.properties->>'plan_index')::int END)
+                     = (CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$'
+                             THEN (e.properties->>'plan_index')::int END)))
+    ), tok AS (
+        SELECT ex.*, (min(ex.slot) OVER (PARTITION BY ex.target_id))::int AS token
+          FROM ex
+    ), ids AS (
+        SELECT DISTINCT tok.target_id, tok.token FROM tok
+    )
+    SELECT t.slot,
+           t.token,
+           CASE WHEN t.target_id = ANY (p_visible) THEN t.target_id END,
+           t.level,
+           t.plan_index,
+           COALESCE((SELECT array_agg(DISTINCT n.token ORDER BY n.token)
+                       FROM public.edges f
+                       JOIN ids n ON n.target_id = f.target_id
+                      WHERE f.relationship = 'step_follows'
+                        AND f.source_id = t.target_id
+                        AND f.target_id <> t.target_id),
+                    '{}'::int[])
+      FROM tok t
+     ORDER BY t.slot
+$$;
 $epigraph_523_body$;
 END $epigraph_523_undo$;
 

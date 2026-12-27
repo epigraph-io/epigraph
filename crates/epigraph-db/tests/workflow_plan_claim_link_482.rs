@@ -2552,6 +2552,102 @@ async fn that_order_is_read_from_live_public_links_of_a_live_plan(pool: PgPool) 
     }
 }
 
+const NOT_NESTED: &str = "does not have that one under this one";
+
+/// Another team's live generation of the plan's name is asked as the claims' own
+/// team's is, whoever owns the claims. A retired one and the generations of the
+/// team that writes are not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_order_is_also_another_teams_live_generations_of_the_name(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let row = |set: String| {
+        let (w, wf) = (&w, w.wf);
+        async move {
+            w.harness(&format!("UPDATE workflows SET {set} WHERE id = '{wf}'"))
+                .await;
+        }
+    };
+    for (relationship, level) in ORDER_CASES {
+        let kind = step_or_phase(level);
+        let chain = w.chain_of(&l, level, &[true, false]).await;
+        let (first, middle) = (chain[0], chain[1]);
+        // The admin's group owns it; it has no plan of its own.
+        let last = member_with(
+            &w.pool,
+            w.z,
+            w.z_g,
+            "public",
+            STEP,
+            kind,
+            level,
+            &[w.wf, l.wf],
+        )
+        .await;
+        w.seed_link(first, middle, relationship, None).await;
+        w.seed_link(middle, last, relationship, None).await;
+        let (ahead, back) = (
+            l.call(first, last, relationship),
+            l.call(last, first, relationship),
+        );
+        w.orders(&l, &ahead, "its own order").await;
+        w.no_order(&l, &back, NOT_ITS_ORDER, "of the same name")
+            .await;
+        let admin = w.asks(w.z, Some(w.z_client), &back).await;
+        assert!(matches!(admin, Ok(true)), "the admin arm: {admin:?}");
+
+        for (set, restore) in [
+            (
+                "retired_at = now()".to_string(),
+                "retired_at = NULL".to_string(),
+            ),
+            (
+                format!("owner_group_id = '{}'", l.h),
+                format!("owner_group_id = '{}'", w.g),
+            ),
+        ] {
+            let what = set.clone();
+            row(set).await;
+            w.orders(&l, &back, &what).await;
+            row(restore).await;
+        }
+        w.no_order(&l, &back, NOT_ITS_ORDER, "restored").await;
+    }
+}
+
+/// Between two claims a protected generation runs, a new nesting takes the
+/// source claim's team or an admin too.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_nesting_between_a_live_generations_claims_is_that_generations(pool: PgPool) {
+    let w = world(pool).await;
+    let l = later(&w).await;
+    let phase = w.chain_of(&l, 1, &[true]).await[0];
+    let step = w.chain_of(&l, 2, &[true]).await[0];
+    // The step is under another phase of that plan already.
+    w.seed_link(w.phase, step, "decomposes_to", None).await;
+    let call = l.call(phase, step, "decomposes_to");
+    w.no_order(&l, &call, NOT_NESTED, "a reused step under a reused phase")
+        .await;
+    for (agent, client) in [(l.both, None), (w.z, Some(w.z_client))] {
+        let got = w.asks(agent, client, &call).await;
+        assert!(matches!(got, Ok(true)), "{got:?}");
+    }
+    w.orders(
+        &l,
+        &l.call(phase, l.my_step, "decomposes_to"),
+        "a step of its own",
+    )
+    .await;
+
+    // No protected generation runs both: the plan nests it.
+    w.harness(&format!(
+        "UPDATE workflows SET retired_at = now() WHERE id = '{}'",
+        w.wf
+    ))
+    .await;
+    w.orders(&l, &call, "no live generation runs them").await;
+}
+
 /// The search ends at its bounds in seconds, and a plan past them is refused to
 /// a caller without the authority by a text that says so, never let through.
 #[sqlx::test(migrations = "../../migrations")]

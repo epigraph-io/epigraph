@@ -1,10 +1,11 @@
 //! Migration 523 re-states 505's `epigraph_add_plan_claim_link` (what it writes
-//! is `workflow_plan_claim_link_482.rs`). Here, the file itself:
+//! is `workflow_plan_claim_link_482.rs`) and 364's `epigraph_plan_step_skeleton`
+//! (what it reads is `plan_step_skeleton_definer.rs`). Here, the file itself:
 //!
-//! * on a database at the migration before it, it changes that one body and
-//!   nothing else about the function;
-//! * `docs/runbooks/523-undo.sql`, applied twice, restores 505's body byte for
-//!   byte, and 523 re-applied is what it was;
+//! * on a database at the migration before it, it changes those two bodies and
+//!   nothing else about the functions;
+//! * `docs/runbooks/523-undo.sql`, applied twice, restores both byte for byte,
+//!   and 523 re-applied is what it was;
 //! * both refuse (55000) over a body they were not written for, and 505's undo
 //!   refuses until 523's has run;
 //! * 482's undo takes the function out, and the other two then do nothing.
@@ -19,6 +20,10 @@ const MIGRATION_523: i64 = 523;
 /// `md5(prosrc)` of 505's body.
 const BODY_505_MD5: &str = "b2d9be2ad0e1ec15b9ae52980a4729ce";
 
+/// `md5(prosrc)` of 364's `epigraph_plan_step_skeleton`.
+const SKELETON_364_MD5: &str = "2670c44286d954203fbfa26acfe39d0c";
+
+const SKELETON: &str = "public.epigraph_plan_step_skeleton(uuid, uuid[])";
 const SIGNATURE: &str = "public.epigraph_add_plan_claim_link(uuid, uuid, uuid, text, jsonb, uuid, \
                          timestamptz, bytea, bytea, uuid, uuid, uuid, boolean)";
 
@@ -57,8 +62,12 @@ async fn functions(pool: &PgPool) -> Vec<(String, String, String)> {
 
 /// The body's md5, `None` where the function is absent.
 async fn body(pool: &PgPool) -> Option<String> {
+    body_of(pool, SIGNATURE).await
+}
+
+async fn body_of(pool: &PgPool, signature: &str) -> Option<String> {
     sqlx::query_scalar("SELECT md5(prosrc) FROM pg_proc WHERE oid = to_regprocedure($1)")
-        .bind(SIGNATURE)
+        .bind(signature)
         .fetch_optional(pool)
         .await
         .expect("read the body")
@@ -93,21 +102,43 @@ const FOREIGN: &str = "DO $do$ BEGIN EXECUTE replace(pg_get_functiondef( \
                       timestamptz, bytea, bytea, uuid, uuid, uuid, boolean)')), \
      'WFO01: an elevated', 'WFO01: any elevated'); END $do$";
 
-/// [`FOREIGN`] taken back.
-fn foreign_back() -> String {
-    FOREIGN.replace(
-        "'WFO01: an elevated', 'WFO01: any elevated'",
-        "'WFO01: any elevated', 'WFO01: an elevated'",
-    )
+/// The same for the other function.
+const FOREIGN_SKELETON: &str = "DO $do$ BEGIN EXECUTE replace(pg_get_functiondef( \
+     to_regprocedure('public.epigraph_plan_step_skeleton(uuid, uuid[])')), \
+     'step_follows', 'step_follow_'); END $do$";
+
+/// Each other body, and what takes it back.
+fn foreign() -> [(&'static str, String); 2] {
+    [
+        (
+            FOREIGN,
+            FOREIGN.replace(
+                "'WFO01: an elevated', 'WFO01: any elevated'",
+                "'WFO01: any elevated', 'WFO01: an elevated'",
+            ),
+        ),
+        (
+            FOREIGN_SKELETON,
+            FOREIGN_SKELETON.replace(
+                "'step_follows', 'step_follow_'",
+                "'step_follow_', 'step_follows'",
+            ),
+        ),
+    ]
 }
 
 #[sqlx::test(migrations = false)]
-async fn it_changes_one_body_and_its_undo_restores_it(pool: PgPool) {
+async fn it_changes_two_bodies_and_its_undo_restores_them(pool: PgPool) {
     migrate(&pool, MIGRATION_523 - 1).await.expect("below 523");
     assert_eq!(
         body(&pool).await.as_deref(),
         Some(BODY_505_MD5),
         "PREMISE: 505's body below 523"
+    );
+    assert_eq!(
+        body_of(&pool, SKELETON).await.as_deref(),
+        Some(SKELETON_364_MD5),
+        "PREMISE: 364's body below 523"
     );
     let below = functions(&pool).await;
 
@@ -115,14 +146,21 @@ async fn it_changes_one_body_and_its_undo_restores_it(pool: PgPool) {
     let at = functions(&pool).await;
     assert_eq!(below.len(), at.len(), "no function comes or goes");
     let changed: Vec<_> = below.iter().zip(&at).filter(|(a, b)| a != b).collect();
-    let [(old, new)] = changed.as_slice() else {
-        panic!("one function changes: {changed:#?}")
-    };
-    assert!(
-        new.0.starts_with("epigraph_add_plan_claim_link("),
-        "{new:?}"
+    let names: Vec<_> = changed
+        .iter()
+        .map(|(_, new)| new.0.split('(').next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "epigraph_add_plan_claim_link",
+            "epigraph_plan_step_skeleton"
+        ],
+        "{changed:#?}"
     );
-    assert_eq!((&old.0, &old.2), (&new.0, &new.2), "only its body");
+    for (old, new) in changed {
+        assert_eq!((&old.0, &old.2), (&new.0, &new.2), "only its body");
+    }
 
     let undo = undo_523();
     for time in ["once", "twice"] {
@@ -141,39 +179,46 @@ async fn it_changes_one_body_and_its_undo_restores_it(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn it_refuses_over_a_body_that_is_not_505s(pool: PgPool) {
+async fn it_refuses_over_a_body_that_is_not_the_one_it_restates(pool: PgPool) {
     migrate(&pool, MIGRATION_523 - 1).await.expect("below 523");
-    run(&pool, FOREIGN).await.expect("another body");
-    let foreign = functions(&pool).await;
-    assert_ne!(body(&pool).await.as_deref(), Some(BODY_505_MD5), "PREMISE");
-    let e = migrate(&pool, MIGRATION_523)
-        .await
-        .expect_err("523 refuses");
-    let (sqlx::migrate::MigrateError::Execute(err)
-    | sqlx::migrate::MigrateError::ExecuteMigration(err, _)) = &e
-    else {
-        panic!("a database refusal: {e}")
-    };
-    let code = err.as_database_error().and_then(|d| d.code());
-    assert_eq!(code.as_deref(), Some("55000"), "{e}");
-    assert_eq!(functions(&pool).await, foreign, "nothing changed");
-    assert!(!applied(&pool).await, "and 523 is not recorded");
+    let below = functions(&pool).await;
+    for (other, back) in foreign() {
+        run(&pool, other).await.expect("another body");
+        let foreign = functions(&pool).await;
+        assert_ne!(foreign, below, "PREMISE");
+        let e = migrate(&pool, MIGRATION_523)
+            .await
+            .expect_err("523 refuses");
+        let (sqlx::migrate::MigrateError::Execute(err)
+        | sqlx::migrate::MigrateError::ExecuteMigration(err, _)) = &e
+        else {
+            panic!("a database refusal: {e}")
+        };
+        let code = err.as_database_error().and_then(|d| d.code());
+        assert_eq!(code.as_deref(), Some("55000"), "{e}");
+        assert_eq!(functions(&pool).await, foreign, "nothing changed");
+        assert!(!applied(&pool).await, "and 523 is not recorded");
+        run(&pool, &back).await.expect("the body back");
+        assert_eq!(functions(&pool).await, below, "PREMISE");
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_undos_run_newest_first(pool: PgPool) {
     let head = functions(&pool).await;
-    run(&pool, FOREIGN).await.expect("a later re-statement");
-    let foreign = functions(&pool).await;
-    assert_ne!(foreign, head, "PREMISE");
-    let e = run(&pool, &undo_523()).await.expect_err("the undo refuses");
-    let code = e.as_database_error().and_then(|d| d.code());
-    assert_eq!(code.as_deref(), Some("55000"), "{e}");
-    assert_eq!(functions(&pool).await, foreign, "nothing changed");
+    for (other, back) in foreign() {
+        run(&pool, other).await.expect("a later re-statement");
+        let foreign = functions(&pool).await;
+        assert_ne!(foreign, head, "PREMISE");
+        let e = run(&pool, &undo_523()).await.expect_err("the undo refuses");
+        let code = e.as_database_error().and_then(|d| d.code());
+        assert_eq!(code.as_deref(), Some("55000"), "{e}");
+        assert_eq!(functions(&pool).await, foreign, "nothing changed");
+        run(&pool, &back).await.expect("523's body back");
+        assert_eq!(functions(&pool).await, head);
+    }
 
     // On the shipped body 505's undo refuses until 523's has run.
-    run(&pool, &foreign_back()).await.expect("523's body back");
-    assert_eq!(functions(&pool).await, head);
     let undo_505 = runbook("../../docs/runbooks/505-undo.sql");
     let e = run(&pool, &undo_505).await.expect_err("505's undo refuses");
     let code = e.as_database_error().and_then(|d| d.code());

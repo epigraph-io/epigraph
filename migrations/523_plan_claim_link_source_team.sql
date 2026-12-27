@@ -1,6 +1,6 @@
 -- 523: a plan link that is not the plan's structure is written for the team
--- that owns its source claim (follow-up to 482 and 505, backlog 63018764;
--- ruling 88a74b48).
+-- that owns its source claim, and a withdrawn order link orders nothing
+-- (follow-up to 482 and 505, backlog 63018764; ruling 88a74b48).
 --
 -- ===================================================================
 -- 1. THE RULE
@@ -20,13 +20,20 @@
 --     owns the SOURCE claim, or acts by the audited `claims:admin` arm. Anyone
 --     else is refused `LNK01` (42501; HTTP 403), nothing written.
 --
--- An ordering link between two claims that a live generation of the source's
--- team executes counts as structure only where that generation already has the
--- order: its own claims lead from the source to the target, next to each other
--- or further apart, by public links of that relationship in force. Two steps of
--- different phases have no such order. Every live generation of that team that
--- executes both is asked. Anything else between two of its claims is of the
--- second kind.
+-- Between two claims that a PROTECTED generation executes, a link counts as
+-- structure only where that generation already has it. Protected are the live
+-- generations of the source claim's team, and every other team's live
+-- generation of the name of the plan being written.
+--
+--   * An ordering link: the generation's own claims lead from the source to
+--     the target, next to each other or further apart, by public links of that
+--     relationship in force. Two steps of different phases have no such order.
+--     Every protected generation that executes both is asked.
+--   * A nesting link: it is stored already, and is then the answer.
+--
+-- Anything else between two such claims is of the second kind. So two teams
+-- with live generations of one name do not order a claim neither writes for in
+-- different ways: a writer of the claim's team, or an admin, does.
 --
 -- The search is bounded: 100,000 rows read for one new link over all those
 -- generations (the links of equal ones are read once), and 5,000 claims and
@@ -46,6 +53,11 @@
 --     above, and where it is not, the removal succeeds without it and says so.
 --   * `epigraph_remove_plan_step_link`, the link tools, and every stored row.
 --
+-- `epigraph_plan_step_skeleton` (259, 364), the masked plan behind an outcome
+-- report's step indexes, names the `step_follows` successors in force only, as
+-- the binary's plan readers built with this file do. Its signature and what it
+-- masks are 364's.
+--
 -- ===================================================================
 -- 3. DEPLOY AND UNDO
 -- ===================================================================
@@ -55,12 +67,14 @@
 -- when a `claims:admin` caller makes a NEW generation, so until it is replaced
 -- such a generation is refused (`LNK01`) where it states a new link of the
 -- second kind out of a reused claim, and a step removal is refused where its gap
--- link is not structure instead of leaving that link out.
+-- link is not structure instead of leaving that link out. It also still counts
+-- a withdrawn `step_follows` in the order it shows, so on a plan with one an
+-- outcome report can prove fewer step indexes until it is replaced.
 --
--- GUARD: re-states only over 505's body (md5 of `prosrc`); anything else fails
--- (55000), nothing changed. No table is locked and no row is changed.
+-- GUARD: re-states only over 505's and 364's bodies (md5 of `prosrc`); anything
+-- else fails (55000), nothing changed. No table is locked and no row is changed.
 --
--- Undo: `docs/runbooks/523-undo.sql`, before `505-undo.sql`.
+-- Undo: `docs/runbooks/523-undo.sql`, before `505-undo.sql` and `364-undo.sql`.
 
 SET LOCAL lock_timeout = '3s';
 
@@ -74,6 +88,14 @@ BEGIN
     IF v_found IS DISTINCT FROM 'b2d9be2ad0e1ec15b9ae52980a4729ce' THEN
         RAISE EXCEPTION '523: epigraph_add_plan_claim_link (prosrc md5 %) is not the body this '
                         'file was written from (505''s); re-state the merged body in a later '
+                        'migration instead', COALESCE(v_found, '(absent)')
+            USING ERRCODE = '55000';
+    END IF;
+    SELECT pg_catalog.md5(p.prosrc) INTO v_found FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('public.epigraph_plan_step_skeleton(uuid, uuid[])');
+    IF v_found IS DISTINCT FROM '2670c44286d954203fbfa26acfe39d0c' THEN
+        RAISE EXCEPTION '523: epigraph_plan_step_skeleton (prosrc md5 %) is not the body this '
+                        'file was written from (364''s); re-state the merged body in a later '
                         'migration instead', COALESCE(v_found, '(absent)')
             USING ERRCODE = '55000';
     END IF;
@@ -116,7 +138,7 @@ DECLARE
     v_group      uuid;
     v_own        boolean;
     v_structural boolean;
-    -- The search for an order between two claims of the source's team.
+    -- The search for a protected plan that runs both claims.
     c_rows   CONSTANT bigint := 100000;  -- read in all
     c_size   CONSTANT bigint := 5000;    -- claims, and ordering links, of one plan
     v_rows   bigint := 0;
@@ -290,15 +312,18 @@ BEGIN
                                                       ELSE k.t_level END))
       INTO v_structural;
 
-    -- An ORDER between two claims of a live plan of the source's team is the one
-    -- that plan already has, along its own chain: it leads from the source to the
-    -- target there, in each such plan. Each step reads by one key and stops at its
-    -- bound, so the time it takes does not follow what others linked.
-    IF v_structural AND v_arm <> 'admin'
-       AND p_relationship IN ('phase_follows', 'step_follows') THEN
+    -- Between two claims of a PROTECTED plan, a live one of the source's team or
+    -- of another team under this plan's name, the structure is what that plan
+    -- has. A nesting it has is stored, and was answered above. An ORDER leads
+    -- from the source to the target along the plan's own chain, in each such
+    -- plan. Each step reads by one key and stops at its bound, so the time it
+    -- takes does not follow what others linked.
+    IF v_structural AND v_arm <> 'admin' THEN
         FOR v_plan IN
             SELECT g.id FROM public.workflows g
-             WHERE g.owner_group_id = v_group AND g.retired_at IS NULL
+             WHERE (g.owner_group_id = v_group
+                    OR (g.canonical_name = v_name AND g.owner_group_id IS DISTINCT FROM v_owner))
+               AND g.retired_at IS NULL
                AND 2 = (SELECT pg_catalog.count(DISTINCT x.target_id) FROM public.edges x
                          WHERE x.source_id = g.id AND x.source_type = 'workflow'
                            AND x.target_id IN (p_source, p_target) AND x.target_type = 'claim'
@@ -306,6 +331,10 @@ BEGIN
                            AND (x.valid_to IS NULL OR x.valid_to > pg_catalog.now()))
              ORDER BY g.id
         LOOP
+            IF p_relationship = 'decomposes_to' THEN
+                v_order := 'not nested';
+                EXIT;
+            END IF;
             SELECT pg_catalog.count(*),
                    pg_catalog.array_agg(DISTINCT r.target_id ORDER BY r.target_id)
                        FILTER (WHERE r.target_type = 'claim' AND r.relationship = 'executes'
@@ -376,12 +405,14 @@ BEGIN
                           AND 'claims:admin' = ANY (c.granted_scopes)) THEN
             v_arm := 'admin';
         ELSIF v_order IS NOT NULL THEN
-            RAISE EXCEPTION 'LNK01: the team or person that owns the source claim runs both claims in '
-                            'a live plan of its own, %; nothing was written. A workflow edit states '
-                            'between them only an order that plan already has. Another one is for a '
-                            'writer of that team',
+            RAISE EXCEPTION 'LNK01: a live plan of the source claim''s team, or of another team under '
+                            'this plan''s name, runs both claims, %; nothing was written. A workflow '
+                            'edit states between them only the order and nesting that plan already '
+                            'has. Another one is written by a writer of the team that owns the '
+                            'source claim, or by an operator with claims:admin',
                             CASE v_order
                                 WHEN 'too long' THEN 'which is too large to look for an order in'
+                                WHEN 'not nested' THEN 'which does not have that one under this one'
                                 ELSE 'which does not lead from this one to that one' END
                 USING ERRCODE = '42501';
         ELSE
@@ -450,6 +481,80 @@ DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_add_plan_claim_link(uuid, uuid, uuid, '
                 'text, jsonb, uuid, timestamptz, bytea, bytea, uuid, uuid, uuid, boolean) '
+                'TO epigraph_app';
+    END IF;
+END $$;
+
+-- ===================================================================
+-- THE PLAN STEP SKELETON: 364's, a withdrawn order link left out
+-- ===================================================================
+CREATE OR REPLACE FUNCTION public.epigraph_plan_step_skeleton(p_workflow uuid, p_visible uuid[])
+RETURNS TABLE (
+    slot integer,
+    token integer,
+    claim_id uuid,
+    level text,
+    plan_index integer,
+    successors integer[]
+)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+    WITH ex AS (
+        SELECT e.target_id,
+               CASE WHEN e.valid_to IS NULL OR e.valid_to > pg_catalog.now()
+                    THEN c.properties->>'level' END AS level,
+               CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$'
+                    THEN (e.properties->>'plan_index')::int END AS plan_index,
+               (row_number() OVER (
+                    ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$'
+                                  THEN (e.properties->>'plan_index')::int
+                                  ELSE 2147483647 END,
+                             e.created_at ASC, c.id ASC))::int AS slot
+          FROM public.edges e
+          JOIN public.claims c ON c.id = e.target_id
+         WHERE e.source_id = p_workflow AND e.relationship = 'executes'
+           AND ((e.valid_to IS NULL OR e.valid_to > pg_catalog.now()) OR NOT EXISTS (
+                SELECT 1 FROM public.edges l
+                 WHERE l.source_id = p_workflow AND l.relationship = 'executes'
+                   AND l.id <> e.id
+                   AND ((l.valid_to IS NULL OR l.valid_to > pg_catalog.now())
+                        OR (l.created_at, l.id) < (e.created_at, e.id))
+                   AND (CASE WHEN l.properties->>'plan_index' ~ '^[0-9]{1,9}$'
+                             THEN (l.properties->>'plan_index')::int END)
+                     = (CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$'
+                             THEN (e.properties->>'plan_index')::int END)))
+    ), tok AS (
+        SELECT ex.*, (min(ex.slot) OVER (PARTITION BY ex.target_id))::int AS token
+          FROM ex
+    ), ids AS (
+        SELECT DISTINCT tok.target_id, tok.token FROM tok
+    )
+    SELECT t.slot,
+           t.token,
+           CASE WHEN t.target_id = ANY (p_visible) THEN t.target_id END,
+           t.level,
+           t.plan_index,
+           COALESCE((SELECT array_agg(DISTINCT n.token ORDER BY n.token)
+                       FROM public.edges f
+                       JOIN ids n ON n.target_id = f.target_id
+                      WHERE f.relationship = 'step_follows'
+                        AND (f.valid_to IS NULL OR f.valid_to > pg_catalog.now())
+                        AND f.source_id = t.target_id
+                        AND f.target_id <> t.target_id),
+                    '{}'::int[])
+      FROM tok t
+     ORDER BY t.slot
+$$;
+REVOKE EXECUTE ON FUNCTION public.epigraph_plan_step_skeleton(uuid, uuid[]) FROM PUBLIC;
+
+-- Its owner and grants are kept as well; re-asserted.
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_maintenance') THEN
+        EXECUTE 'ALTER FUNCTION public.epigraph_plan_step_skeleton(uuid, uuid[]) '
+                'OWNER TO epigraph_maintenance';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_app') THEN
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.epigraph_plan_step_skeleton(uuid, uuid[]) '
                 'TO epigraph_app';
     END IF;
 END $$;

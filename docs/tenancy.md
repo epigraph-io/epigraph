@@ -2337,26 +2337,37 @@ another group's public claim stay `LNK01`.
 The authority over the generation the edit names covers that plan's structure:
 thesis over phase and phase over step (`decomposes_to`), phase after phase
 (`phase_follows`) and step after step (`step_follows`), without properties. Both
-claims are judged by their level and kind and by their level in this plan, not by
-the relationship's name. Every other new link out of a claim, a step's link to an
-operation and an extraction's cross-reference included, says something about that
-claim. Its caller is a live writer of the group that owns the claim, or acts by
-the audited `claims:admin` arm (523). An ingest asks that arm for the link
-itself, by the workflow gate's own checks (the token's `claims:admin` under the
-admin-scope switch, and its client record's live grant), whichever arm admitted
-the caller over the workflow; writing for the group that owns the generation
-does not stand in for it, and a link it opens is audited as `admin`. With the
-switch armed no write transaction is elevated, so the arm is closed there as it
-is for every admin write. The same is asked for an ordering link between two
-claims that a live generation of that group executes, unless that generation
-already has the order: its own chain leads from the first to the second, next to
-each other or further apart. Two steps of different phases have no such order.
-The search is bounded, and a plan too large for it is refused with a text that
-says so. A step's removal still succeeds there: it leaves out the link that would
-close its gap and lists the pair in `gap_left_open`. Anyone else is refused
-`LNK01` with nothing written, a whole new generation included. A generation that another group owns therefore goes on
-adding, inserting and removing its own steps and phases around the ones it
-reuses. Whichever kind it is, the link belongs to the source claim's group.
+claims are judged by their level and kind and by their level in this plan, not
+by the relationship's name. Every other new link out of a claim, a step's link
+to an operation and an extraction's cross-reference included, says something
+about that claim. Its caller is a live writer of the group that owns the claim,
+or acts by the audited `claims:admin` arm (523). An ingest asks that arm for the
+link itself, by the workflow gate's own checks (the token's `claims:admin` under
+the admin-scope switch, and its client record's live grant), whichever arm
+admitted the caller over the workflow; writing for the group that owns the
+generation does not stand in for it, and a link it opens is audited as `admin`.
+With the switch armed no write transaction is elevated, so the arm is closed
+there as it is for every admin write. The same is asked for a structural link
+between two claims that a protected generation executes, unless that generation
+already has it. Protected are the live generations of the source claim's group,
+and every other group's live generation under the name of the plan being
+written. An ordering link is one it has where its own chain leads from the first
+to the second, next to each other or further apart; two steps of different
+phases have no such order. A nesting is one it has where the link is stored. The
+search for an order is bounded, and a plan too large for it is refused with a
+text that says so. So two teams with live plans of one name do not order or nest
+a claim neither writes for in different ways: a writer of the claim's own team,
+or an admin, does. A step's removal still succeeds there: it leaves out the link
+that would close its gap and lists the pair in `gap_left_open`. Anyone else is
+refused `LNK01` with nothing written, a whole new generation included. A
+generation that another group owns therefore goes on adding, inserting and
+removing its own steps and phases around the ones it reuses. Whichever kind it
+is, the link belongs to the source claim's group.
+
+A withdrawn `step_follows` (`valid_to` passed) orders nothing: every plan-order
+reader, `add_step` and the skeleton behind the outcome reports' step indexes walk
+the links in force. Withdrawing a wrong one (`delete_edge`, by whoever may retire
+that link) gives the plan its order back.
 
 **An edge with a workflow end: its source end's group (413).**
 

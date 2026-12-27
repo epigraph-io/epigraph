@@ -8283,6 +8283,7 @@ the commit that closes it. No block is open.
   `epigraph-db/tests/plan_claim_link_relationships_505.rs` and `workflow_plan_claim_link_482.rs`.
   **No order against the binaries.** Undo: `docs/runbooks/505-undo.sql`, BEFORE `482-undo.sql`.
   **Validated on throwaway databases only.**
+
 - **506**: `workflow_executions_no_app_delete` (backlog f4d3d65f, a follow-up of 485). The
   application role loses DELETE on `workflow_executions`, because no code deletes an execution; it
   keeps SELECT, INSERT and UPDATE. The maintenance role never had DELETE there, so a later job that
@@ -8326,21 +8327,24 @@ the commit that closes it. No block is open.
   `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a
   throwaway database when written.**
 - **523**: `plan_claim_link_source_team` (follow-up to 482 and 505, backlog 63018764). Re-states
-  505's `epigraph_add_plan_claim_link` alone, md5-guarded (55000). The plan's own order and nesting
-  (thesis over phase, phase over step, phase after phase, step after step, no properties), judged by
-  the level and kind of both claims and their level in this plan, are written on the plan's
-  authority as before. Every other new link out of a plan claim, and an ordering link between two
-  claims a live generation of the source's team executes unless its own chain already leads from the
-  first to the second (a bounded search), takes a live writer of the team that owns the source claim
-  or the audited `claims:admin` arm; anyone else is refused `LNK01` (HTTP 403),
-  nothing written. Who owns a link, the stored link as the answer, the accepted relationships and
-  the audit row are 505's. No table lock, no row change. Pinned by
-  `epigraph-db/tests/plan_claim_link_source_team_523.rs`, `workflow_plan_claim_link_482.rs` and
-  `epigraph-mcp/tests/workflow_plan_links_app_role.rs`. **No order against the binaries**, but one
-  built before 523 does not name the admin act for a NEW generation, so a `claims:admin` caller's is
-  refused where it states such a link out of a reused claim, and it refuses a step removal whose gap
-  link takes that authority. Undo: `docs/runbooks/523-undo.sql`,
-  BEFORE `505-undo.sql`. **Validated on throwaway databases only.**
+  505's `epigraph_add_plan_claim_link` and 364's `epigraph_plan_step_skeleton`, md5-guarded (55000).
+  The plan's own order and nesting (thesis over phase, phase over step, phase after phase, step after
+  step, no properties), judged by the level and kind of both claims and their level in this plan, are
+  written on the plan's authority as before. Every other new link out of a plan claim takes a live
+  writer of the team that owns the source claim or the audited `claims:admin` arm; anyone else is
+  refused `LNK01` (HTTP 403), nothing written. So does an order or nesting between two claims that a
+  live generation of the source's team, or another team's under the plan's name, executes, unless that
+  generation has it: its own chain leads from the first to the second (a bounded search), or the
+  nesting is stored. Who owns a link, the stored link as the answer, the
+  accepted relationships and the audit row are 505's. The skeleton names the `step_follows`
+  successors in force only, as the plan readers do. No table lock, no row change. Pinned by
+  `epigraph-db/tests/plan_claim_link_source_team_523.rs`, `workflow_plan_claim_link_482.rs`,
+  `plan_step_skeleton_definer.rs` and `epigraph-mcp/tests/workflow_plan_links_app_role.rs`. **No
+  order against the binaries**, but one built before 523 does not name the admin act for a NEW
+  generation, so a `claims:admin` caller's is refused where it states such a link out of a reused
+  claim, and it refuses a step removal whose gap link takes that authority. Undo:
+  `docs/runbooks/523-undo.sql`, BEFORE `505-undo.sql` and `364-undo.sql`. **Validated on throwaway
+  databases only.**
 
 ## `-- no-transaction` migrations
 

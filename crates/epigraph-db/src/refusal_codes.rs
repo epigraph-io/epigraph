@@ -205,15 +205,16 @@ pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
 /// a batch writer that leaves out the one link and goes on.
 pub const SOURCE_CLAIM_LINK_REFUSED: &str = "LNK01";
 
-/// Whether an `LNK01` text is migration 523's about an ORDER: the source claim's
-/// owner runs both claims in a live plan, and the link is not an order that plan
-/// already has (or it is too large to tell). A step's removal leaves such a link
+/// Whether an `LNK01` text is migration 523's about a protected plan: a live one
+/// of the source claim's team, or of another team under the plan's name, runs
+/// both claims, and the link is not an order or a nesting it already has (or it
+/// is too large to tell). A step's removal leaves such a link
 /// out and still reports every other `LNK01`.
 #[must_use]
 pub fn is_plan_order_text(message: &str) -> bool {
     message.starts_with(
-        "LNK01: the team or person that owns the source claim runs both claims in a live plan of \
-         its own, ",
+        "LNK01: a live plan of the source claim's team, or of another team under this plan's \
+         name, runs both claims, ",
     )
 }
 
