@@ -26,7 +26,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use epigraph_core::{AgentId, Claim, ClaimId, TruthValue};
 use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::visibility::Viewer;
-use epigraph_db::{ClaimRepository, DbError, EdgeRepository, GroupRepository};
+use epigraph_db::{
+    CandidateStateRepository, ClaimRepository, DbError, EdgeRepository, GroupRepository,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
@@ -530,12 +532,12 @@ pub enum DocketWrite {
 
 /// The claim's text for a refused item, naming the docket predicate.
 const NOT_A_DOCKET_ITEM: &str =
-    "a current claim, not labelled operator-ruling or decision-record, \
+    "a current, committed claim, not labelled operator-ruling or decision-record, \
      that carries docket, or both decision and backlog, or decision-needed or graph_conflict, or \
      has a dossier or a ruling you can read";
 
-/// Read the claim through `viewer`: 404 when it cannot be read, else its
-/// currency and labels.
+/// Read the claim through `viewer`: 404 when it cannot be read, else whether
+/// it is current and committed (migration 417), and its labels.
 async fn readable_item(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -544,12 +546,29 @@ async fn readable_item(
     match ClaimRepository::get_by_id_with_labels(&mut *conn, viewer, ClaimId::from_uuid(item_id))
         .await?
     {
-        Some((item, labels)) => Ok((item.is_current, labels)),
+        Some((item, labels)) => {
+            let live = item.is_current && is_committed(conn, viewer, item_id).await?;
+            Ok((live, labels))
+        }
         None => Err(DocketError::NotFound {
             entity: "claim".to_string(),
             id: item_id.to_string(),
         }),
     }
+}
+
+/// Whether no review holds `claim_id`, which `viewer` reads: it is neither
+/// waiting nor rejected.
+async fn is_committed(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    claim_id: Uuid,
+) -> Result<bool, DocketError> {
+    Ok(
+        CandidateStateRepository::uncommitted_state(conn, viewer, claim_id)
+            .await?
+            .is_none(),
+    )
 }
 
 /// Whether `item_id` is a docket item to `viewer`, by the docket read's own
@@ -594,7 +613,7 @@ pub async fn require_docket_item(
 }
 
 /// Read the item through `viewer`: 404 when it cannot be read, 400 when it
-/// takes no dossier. A current claim takes one when its labels are
+/// takes no dossier. A current, committed claim takes one when its labels are
 /// [`is_dossier_eligible`].
 ///
 /// # Errors
@@ -605,15 +624,15 @@ pub async fn require_dossier_target(
     viewer: &Viewer,
     item_id: Uuid,
 ) -> Result<(), DocketError> {
-    let (is_current, labels) = readable_item(&mut *conn, viewer, item_id).await?;
-    if is_current && is_dossier_eligible(&labels) {
+    let (live, labels) = readable_item(&mut *conn, viewer, item_id).await?;
+    if live && is_dossier_eligible(&labels) {
         return Ok(());
     }
     Err(DocketError::invalid(
         "item_id",
         format!(
-            "claim {item_id} takes no dossier: it must be a current claim labelled one of {}, \
-             {DOCKET_LABEL}, and not {OPERATOR_RULING_LABEL}",
+            "claim {item_id} takes no dossier: it must be a current, committed claim labelled \
+             one of {}, {DOCKET_LABEL}, and not {OPERATOR_RULING_LABEL}",
             DOCKET_LABELS.join(", ")
         ),
     ))
@@ -908,7 +927,8 @@ fn same_instant(a: &str, b: &str) -> bool {
 }
 
 /// A stored ruling claim as a [`Ruling`] (with `is_current` false), or
-/// `None` when the claim is not a current `operator-ruling` of `item_id`.
+/// `None` when the claim is not a current, committed `operator-ruling` of
+/// `item_id`.
 async fn read_ruling(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -921,7 +941,10 @@ async fn read_ruling(
     else {
         return Ok(None);
     };
-    if !claim.is_current || !labels.iter().any(|l| l == OPERATOR_RULING_LABEL) {
+    if !claim.is_current
+        || !labels.iter().any(|l| l == OPERATOR_RULING_LABEL)
+        || !is_committed(&mut *conn, viewer, claim_id).await?
+    {
         return Ok(None);
     }
     let props = ClaimRepository::get_properties(&mut *conn, viewer, claim.id)
