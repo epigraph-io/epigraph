@@ -613,3 +613,60 @@ async fn a_per_author_run_with_a_refused_author_writes_nothing() {
         r.show()
     );
 }
+
+/// The public keys an operator needs before a live run come from the dry run
+/// with the author key file; the live run names the commits it credits to the
+/// system agent, without the email. Without the file a dry run shows no key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits() {
+    let api = MockServer::start().await;
+    stub_registration(&api).await;
+    stub_submit_ok(&api).await;
+    stub_edges(&api, 201).await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    repo.empty_commit("feat(x): one commit");
+
+    let dry = repo.run_pr("", &["--dry-run"]);
+    assert_eq!(dry.code, Some(0), "{}", dry.show());
+    let line = dry
+        .stdout
+        .lines()
+        .find(|l| l.contains("git author T <t@example.com>: public_key "))
+        .unwrap_or_else(|| panic!("the author's key is shown: {}", dry.show()));
+    let key = line.rsplit(' ').next().unwrap();
+    assert_eq!(key.len(), 64, "{line}");
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .and(query_param("public_key", key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false
+        })))
+        .with_priority(1)
+        .mount(&api)
+        .await;
+    let live = repo.run_pr("", &["--endpoint", &api.uri()]);
+    assert_eq!(live.code, Some(0), "{}", live.show());
+    let notices: Vec<&str> = live
+        .stderr
+        .lines()
+        .filter(|l| l.starts_with("notice: "))
+        .collect();
+    assert_eq!(notices.len(), 1, "{}", live.show());
+    assert!(
+        notices[0].contains("is credited to the system agent")
+            && notices[0].contains(key)
+            && !notices[0].contains('@'),
+        "{}",
+        live.show()
+    );
+
+    let missing = repo.0.join("no-such-file");
+    let dry = repo.run_pr(
+        "",
+        &["--dry-run", "--author-key-file", missing.to_str().unwrap()],
+    );
+    assert_eq!(dry.code, Some(0), "{}", dry.show());
+    assert!(!dry.stdout.contains("public_key"), "{}", dry.show());
+}

@@ -3575,6 +3575,81 @@ async fn a_run_whose_author_check_gets_no_answer_writes_nothing() {
     }
 }
 
+/// Whether an answer makes its git author an outside contributor. A server on
+/// a superuser login admits a key it does not know, so the verdict alone does
+/// not say it; and an unbound token says nothing about a registered author.
+#[test]
+fn an_author_without_a_linked_agent_is_an_outside_contributor() {
+    let outside = |registered: bool, verdict: &str, caller_bound: bool| {
+        AuthorNaming {
+            agent_id: registered.then(Uuid::new_v4),
+            verdict: verdict.into(),
+            caller_bound,
+            stored: false,
+        }
+        .is_outside_author()
+    };
+    for verdict in ["unbound", "not_writable", "admitted"] {
+        assert!(outside(false, verdict, true), "unknown: {verdict}");
+    }
+    assert!(outside(true, "unbound", true));
+    assert!(!outside(true, "unbound", false));
+    for verdict in [
+        "admitted",
+        "retired",
+        "other_human",
+        "author_revoked",
+        "not_writable",
+        "no_role_holder",
+    ] {
+        assert!(!outside(true, verdict, true), "registered: {verdict}");
+    }
+}
+
+/// A server that would admit a new agent for an unknown author is not asked to
+/// make one: the only agent a run registers is the system agent.
+#[tokio::test]
+async fn a_run_registers_no_agent_for_an_unknown_author_the_server_would_admit() {
+    use wiremock::matchers::{method, path, query_param};
+    let orchestrator_id = Uuid::new_v4();
+    let server = stub_api(
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"items": [{"id": orchestrator_id}]})),
+    )
+    .await;
+    let keys = test_keys();
+    let author = hex::encode(keys.author("probe@example.com").public_key());
+    wiremock::Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .and(query_param("public_key", author.as_str()))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "agent_id": null, "verdict": "admitted", "caller_bound": false, "stored": false
+            })),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let repo = ScratchRepo::new();
+    run_pr_ingest(&pr_ingest_args(&repo, server.uri(), orchestrator_id))
+        .await
+        .expect("the run completes");
+    let registered: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/agents")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    assert_eq!(
+        registered[0]["public_key"],
+        hex::encode(keys.repo_root().public_key())
+    );
+}
+
 #[test]
 fn only_an_unavailable_server_counts_as_a_transient_key_lookup_failure() {
     use reqwest::StatusCode;

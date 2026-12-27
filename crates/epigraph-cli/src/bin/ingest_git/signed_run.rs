@@ -425,50 +425,198 @@ async fn refused_unwritten(pool: &PgPool, args: &Args) -> String {
 const UNLINKED_AUTHOR: &str = "unlinked@example.com";
 const UNKNOWN_AUTHOR: &str = "unknown@example.com";
 
-/// The recorded criterion of 95e46610: a range whose first commits are by
-/// linked authors and whose last two are not is refused before its first
-/// write (no agent is registered either), naming exactly those two; once they
-/// are linked the same run completes.
-#[sqlx::test(migrations = "../../migrations")]
-async fn a_run_names_every_unlinked_author_before_its_first_write(pool: PgPool) {
-    let fx = seed(&pool).await;
-    fx.commit_by(UNLINKED_AUTHOR);
-    fx.commit_by(UNKNOWN_AUTHOR);
-    let keys = test_keys();
-    let unlinked: Uuid = AgentRepository::create(
-        &pool,
-        &epigraph_core::Agent::new(keys.author(UNLINKED_AUTHOR).public_key(), None),
+impl Fx {
+    /// Add a commit by `name <email>` with the header `header`.
+    fn commit_as(&self, name: &str, email: &str, header: &str) {
+        self.repo.git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--author",
+            &format!("{name} <{email}>"),
+            "-m",
+            header,
+        ]);
+    }
+}
+
+/// Register the agent of the git author `email`, linked to nobody.
+async fn registered_author(pool: &PgPool, email: &str) -> Uuid {
+    AgentRepository::create(
+        pool,
+        &epigraph_core::Agent::new(test_keys().author(email).public_key(), None),
     )
     .await
     .expect("register the agent")
     .id
-    .into();
+    .into()
+}
+
+/// `(author, content, git_author)` of the commit claim of `sha`.
+async fn commit_claim(pool: &PgPool, sha: &str) -> (Uuid, String, Option<serde_json::Value>) {
+    sqlx::query_as(
+        "SELECT agent_id, content, properties->'git_author' FROM claims \
+         WHERE labels @> ARRAY['node:commit'] AND properties->>'commit_hash' = $1",
+    )
+    .bind(sha)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("the claim of {sha}: {e}"))
+}
+
+/// The git author an outside commit's claim carries.
+fn git_author(name: Option<&str>, email: &str) -> Option<serde_json::Value> {
+    Some(serde_json::json!({
+        "name": name,
+        "key": hex::encode(test_keys().author(email).public_key()),
+    }))
+}
+
+/// Assert that no row of any table holds one of `emails`.
+async fn assert_no_email(pool: &PgPool, emails: &[&str]) {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema')",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("list the tables");
+    assert!(
+        ["public.claims", "public.agents", "public.events"]
+            .iter()
+            .all(|t| tables.iter().any(|x| x == t)),
+        "CALIBRATION: the tables a run writes are listed: {tables:?}"
+    );
+    for table in tables {
+        let texts: Vec<String> = sqlx::query_scalar(&format!("SELECT t::text FROM {table} t"))
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|e| panic!("read {table}: {e}"));
+        for row in texts {
+            for email in emails {
+                assert!(!row.contains(email), "{table} holds {email}: {row}");
+            }
+        }
+    }
+}
+
+/// The recorded criterion of 95e46610: commits by outside contributors do not
+/// stop a PR. Those of an author the server does not know, and of one whose
+/// agent is linked to nobody, are written as the system agent with the git
+/// author as a property; the other commits keep their own authors. No agent is
+/// registered, and no outside email is stored anywhere. Repeating the run
+/// changes nothing, not even once one of the two has been linked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_outside_contributors_commits_are_credited_to_the_system_agent(pool: PgPool) {
+    let fx = seed(&pool).await;
+    fx.commit_as("Una Linked", UNLINKED_AUTHOR, "feat(cli): one change");
+    fx.commit_as("Una Known", UNKNOWN_AUTHOR, "fix(cli): another change");
+    let unlinked = registered_author(&pool, UNLINKED_AUTHOR).await;
     let (endpoint, token) = serve(&pool, &fx).await;
     let args = Args {
         rev_range: Some("HEAD~4..HEAD".into()),
         ..fx.args(endpoint, token)
     };
+    let agents = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM agents ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("read the agents")
+    };
+    let registered = agents(pool.clone()).await;
 
-    let err = refused_unwritten(&pool, &args).await;
-    assert!(err.contains("2 of the 6 agents"), "{err}");
-    let listed: Vec<&str> = err.lines().filter(|l| l.starts_with("  - ")).collect();
-    assert_eq!(listed.len(), 2, "{err}");
-    assert!(
-        listed[0].contains(UNLINKED_AUTHOR) && listed[0].contains(&unlinked.to_string()),
-        "a registered author by its agent id: {err}"
-    );
-    assert!(
-        listed[1].contains(UNKNOWN_AUTHOR)
-            && listed[1].contains(&hex::encode(keys.author(UNKNOWN_AUTHOR).public_key())),
-        "an unregistered author by the key to register: {err}"
-    );
+    run_pr_ingest(&args).await.expect("the run completes");
 
+    assert_eq!(nodes(&pool, "commit").await.len(), 4);
+    for (rev, author) in [("HEAD~3", fx.first_author), ("HEAD~2", fx.second_author)] {
+        let (agent, content, by) = commit_claim(&pool, &fx.sha(rev)).await;
+        assert_eq!((agent, by), (author, None), "{rev}: {content}");
+        assert!(!content.contains("(commit "), "{rev}: {content}");
+    }
+    for (rev, name, email) in [
+        ("HEAD~1", "Una Linked", UNLINKED_AUTHOR),
+        ("HEAD", "Una Known", UNKNOWN_AUTHOR),
+    ] {
+        let sha = fx.sha(rev);
+        let (agent, content, by) = commit_claim(&pool, &sha).await;
+        assert_eq!(agent, fx.repo_root, "{rev}: {content}");
+        assert_eq!(by, git_author(Some(name), email), "{rev}");
+        assert!(
+            content.ends_with(&format!(" (commit {})", &sha[..12])),
+            "{rev}: {content}"
+        );
+    }
+    let owners: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT owner_group_id FROM claims WHERE labels @> ARRAY['node:commit']",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the owners");
+    assert_eq!(owners, vec![fx.team], "every commit belongs to the team");
+    assert_eq!(agents(pool.clone()).await, registered, "no agent was made");
+
+    assert_no_email(&pool, &[UNLINKED_AUTHOR, UNKNOWN_AUTHOR]).await;
+
+    let before = graph(&pool).await;
+    run_pr_ingest(&args).await.expect("the repeat succeeds");
+    assert!(graph(&pool).await == before, "the repeat changed the graph");
     link(&pool, unlinked, fx.human).await;
-    linked_signer(&pool, &keys.author(UNKNOWN_AUTHOR), "unknown", fx.human).await;
+    let before = graph(&pool).await;
     run_pr_ingest(&args)
         .await
-        .expect("the run completes once its authors are linked");
-    assert_eq!(nodes(&pool, "commit").await.len(), 4);
+        .expect("the repeat succeeds once the author is linked");
+    assert!(
+        graph(&pool).await == before,
+        "a commit keeps the credit it was written with"
+    );
+}
+
+/// Two contributors who write the same header keep a claim each, with its own
+/// author; a name that is an email address is not stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn outside_commits_with_one_header_keep_a_claim_and_an_author_each(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let header = "docs(readme): fix a typo";
+    fx.commit_as("Ada Example", "ada@example.com", header);
+    fx.commit_as("bob@example.com", "bob@example.com", header);
+    let (endpoint, token) = serve(&pool, &fx).await;
+    run_pr_ingest(&fx.args(endpoint, token))
+        .await
+        .expect("the run completes");
+
+    let ada = commit_claim(&pool, &fx.sha("HEAD~1")).await;
+    let bob = commit_claim(&pool, &fx.sha("HEAD")).await;
+    assert_eq!((ada.0, bob.0), (fx.repo_root, fx.repo_root));
+    assert_eq!(ada.2, git_author(Some("Ada Example"), "ada@example.com"));
+    assert_eq!(bob.2, git_author(None, "bob@example.com"));
+    assert_no_email(&pool, &["ada@example.com", "bob@example.com"]).await;
+}
+
+/// The system agent writes the outside commits, so a PR with a new one is
+/// refused before any write when that agent can no longer write, even though
+/// its repository node is stored already.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_system_agent_stops_a_new_outside_commit_before_any_write(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = fx.args(endpoint, token);
+    run_pr_ingest(&args).await.expect("the first run");
+    sqlx::query("SELECT * FROM public.epigraph_retire_operator_link($1, 'test', true)")
+        .bind(fx.repo_root)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+    run_pr_ingest(&args).await.expect("the repeat succeeds");
+
+    fx.commit_by(UNKNOWN_AUTHOR);
+    let err = refused_unwritten(&pool, &args).await;
+    assert!(
+        err.contains("1 of the 3 agents")
+            && err.contains("the repository's system agent")
+            && err.contains("retired, which is permanent"),
+        "{err}"
+    );
 }
 
 /// The two agents that are not git authors are checked too: the PR node comes
@@ -492,13 +640,15 @@ async fn an_unlinked_system_agent_or_orchestrator_is_named_before_any_write(pool
         "{err}"
     );
 
-    // Another author key file: every agent it derives is a new one.
+    // Another author key file: every agent it derives is a new one, so the
+    // authors look like outside contributors, whom an unlinked system agent
+    // cannot be credited with either.
     let args = Args {
         author_key_file: Some(fx.repo.key_file("other.key", &"b6".repeat(32))),
         ..fx.args(endpoint, token)
     };
     let err = refused_unwritten(&pool, &args).await;
-    assert!(err.contains("3 of the 4 agents"), "{err}");
+    assert!(err.contains("1 of the 2 agents"), "{err}");
     assert!(err.contains("the repository's system agent"), "{err}");
 }
 
@@ -514,9 +664,10 @@ async fn a_token_bound_to_no_human_is_what_the_refusal_names(pool: PgPool) {
     assert!(!err.contains(FIRST_AUTHOR), "{err}");
 }
 
-/// Where the binding is not armed, an orchestrator that does not exist and an
-/// author whose claims would go to its own group are refused before the
-/// repository node too; the ordinary run completes.
+/// Where the binding is not armed, an orchestrator that does not exist and a
+/// registered author whose claims would go to its own group are refused before
+/// the repository node too. An author the server does not know is an outside
+/// contributor there too, and the run completes.
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_unarmed_server_refuses_what_its_submit_would(pool: PgPool) {
     let fx = seed_unarmed(&pool).await;
@@ -530,20 +681,23 @@ async fn an_unarmed_server_refuses_what_its_submit_would(pool: PgPool) {
     let err = refused_unwritten(&pool, &args).await;
     assert!(err.contains("no such agent"), "{err}");
 
-    fx.commit_by(UNKNOWN_AUTHOR);
+    fx.commit_by(UNLINKED_AUTHOR);
+    registered_author(&pool, UNLINKED_AUTHOR).await;
     let args = fx.args(endpoint.clone(), token.clone());
     let err = refused_unwritten(&pool, &args).await;
     assert!(err.contains("1 of the 4 agents"), "{err}");
     assert!(
-        err.contains(UNKNOWN_AUTHOR) && err.contains("does not write"),
+        err.contains(UNLINKED_AUTHOR) && err.contains("does not write"),
         "{err}"
     );
     fx.repo.git(&["reset", "-q", "--hard", "HEAD~1"]);
 
+    fx.commit_by(UNKNOWN_AUTHOR);
     run_pr_ingest(&fx.args(endpoint, token))
         .await
         .expect("the run completes on an unarmed server");
-    assert_eq!(nodes(&pool, "commit").await.len(), 2);
+    let commits: BTreeSet<Uuid> = nodes(&pool, "commit").await.iter().map(|n| n.1).collect();
+    assert_eq!(commits, BTreeSet::from([fx.second_author, fx.repo_root]));
 }
 
 /// A linked author whose claims are private by default: the submit refuses

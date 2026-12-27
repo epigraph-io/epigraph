@@ -69,7 +69,7 @@ current, or the writes are refused once the token expires.
 
 `author_key_file` (else the reconciler's own `EPIGRAPH_GIT_AUTHOR_KEY_FILE`)
 is passed as `--author-key-file`; the path is not secret, the file is. A
-live run without one fails before any PR is ingested. A dry run reads
+live run without one fails before any PR is ingested. A dry run needs
 neither the key file nor `token_file`.
 
 `state_dir` also holds one `<owner>__<repo>.state.json` per repo: a cursor
@@ -103,11 +103,18 @@ service filer" of [`docs/tenancy.md`](../tenancy.md):
    `epigraph-operator group-member add`. The human must write that team too.
 4. Grant it `claims:read`, `claims:write` (the packets and the author check),
    `edges:write` (the tree and the `RESOLVED_BY` links) and `agents:write`
-   (the run registers its authors). It needs no admin scope.
+   (the run registers its system agent). It needs no admin scope.
 
 **The agents the run writes as.** These are the repository's system agent, the
-orchestrator and one agent per git author (a run with `--agent-key per-author`
-has the git authors only). Before its first write a live run asks the server
+orchestrator and the agent of each git author of yours (a run with
+`--agent-key per-author` has the git authors only). A pull request's commits by
+anyone else are credited to the system agent
+([outside contributors](#outside-contributors)). **So link your own authors
+first**: a commit is credited once, and linking its author later does not move
+it. To see each author's public key, dry-run the pull request with
+`--author-key-file`.
+
+Before its first write a live run asks the server
 about each of them (`GET /api/v1/agents/author-naming`): may this token write
 as the agent, and does it write the group the agent's claims go to by default?
 If the server would refuse any, the run stops, writes nothing, registers
@@ -115,20 +122,20 @@ nobody, and lists every one of them:
 
 ```
 pr-ingest failed: nothing was written: 1 of the 3 agents this run writes as would be refused:
-  - git author Ada Example <ada@example.com>: not registered, public_key <64 hex>: linked to no live human operator
+  - the repository's system agent: not registered, public_key <64 hex>: linked to no live human operator
 ```
 
 An agent whose packets this token has all stored before does not stop the run,
 so repeating an ingested pull request succeeds and changes nothing, whatever
 has become of its authors since.
 
-For each agent in the list that a human of yours runs, and that is linked to
-nobody:
+For each agent in the list, and each git author of yours, that a human of yours
+runs and that is linked to nobody:
 
 1. If it is not registered, register its key: `POST /api/v1/agents` with
    `{"public_key": "<64 hex>", "display_name": "<name>"}`. The answer has its
-   agent id. (An author's key depends on the author key file, so settle that
-   file first.)
+   agent id. (The system agent's key and every author's depend on the author
+   key file, so settle that file first.)
 2. Run `epigraph-operator link --agent <agent id> --operator <human's agent
    id>` on the maintenance DSN. As written it only shows what it would do.
 3. Apply it with `epigraph-operator link --apply` and the same two ids. A link
@@ -144,21 +151,43 @@ Then repeat the run. The other reasons need something else:
   link` leaves the agent retired. For an orchestrator, name another one. For a
   git author or the system agent the only way is a new author key file, which
   gives the system agent and every git author a new agent, each to be linked as
-  above. Without that, a pull request with a new commit by the author is not
-  ingested.
+  above before the next run. Without that, a pull request with a new commit by
+  the author is not ingested.
 - **Its membership of its own group was revoked.** An operator took its write
   access away; it stays refused until an operator restores the membership.
 - **It belongs to another human.** It cannot be linked to yours.
 
+The reconciler logs the list and tries the pull request again after its
+backoff.
+
+### Outside contributors
+
 An agent answers to the person who runs it, so never link an outside
 contributor's agent to one of your humans. A pull request with a commit by such
-an author is not ingested. The reconciler logs the list and tries the pull
-request again after its backoff.
+an author is ingested, and that commit is credited to the repository's system
+agent, which also signs it. It counts as outside when the server knows no agent
+for the author's key, or knows one that is linked to no human. The run
+registers no agent for a git author.
 
-Link the authors where the binding is not armed too: an unlinked author's claim
-goes to that author's own group, which the token's agent does not write, so the
-run is refused there as well. (A server on a superuser database login, as in
-the quickstart, takes any author while it is unarmed.)
+- The claim's `git_author` property says who wrote the commit: `name`, the git
+  author name, and `key`, the author's public key. The key is the same for all
+  of that author's commits. The email is not stored, and nobody can check a
+  guess of it against the key without the author key file. `name` is null when
+  the git name holds an `@`, as an email address does. A commit credited to its
+  own author has no `git_author`.
+- The claim's content ends with `(commit <first 12 digits of the sha>)`, so two
+  contributors' commits with the same header stay two claims.
+- The run prints a `notice:` line for each such commit, and the reconciler logs
+  it. A notice about one of your own people means an agent that is not linked
+  yet.
+
+An author with a linked agent that may not write, for one of the reasons above,
+is not an outside contributor: the run is refused.
+
+Where the binding is not armed, link your own authors too. An author the server
+knows no agent for is credited to the system agent there as well, but one with
+an agent that is not linked stops the run: its claims would go to its own
+group, which the token's agent does not write.
 
 The check covers the authors, not each packet. A packet can still be refused
 later for its signature, for a scope the token lacks, or because a link or a
@@ -166,7 +195,8 @@ membership changed during the run.
 
 ## Three worked entries
 
-Each commit becomes one claim with the content `[type][scope] claim`:
+Each commit becomes one claim with the content `[type][scope] claim` (an
+[outside contributor's](#outside-contributors) has the commit hash after it):
 
 - Every item under **Evidence** or **Verification** becomes one evidence
   row. An item starts at a list marker (`- `, `* `, `+ `, `1. `), at any
@@ -253,8 +283,8 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    This step has not been run end to end for this page. The token's
    principal is never an author of these packets: the authors are the agents
    in the table below. A server that binds authors to humans is asked about
-   all of them first, and the run is refused before its first write if one is
-   not linked ([before the first live run](#before-the-first-live-run)).
+   all of them first, and the run is refused before its first write if one may
+   not write ([before the first live run](#before-the-first-live-run)).
    Where the run is allowed, the packets send no
    `visibility`, so each claim takes its author's default under
    [claim visibility controls](../tenancy/claim-visibility-controls.md)
@@ -264,7 +294,7 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    |---|---|---|
    | repository | `source:git-history`, `node:repo`, `repo:<slug>` | one fixed system agent |
    | pull request | `source:git-history`, `node:pr`, `repo:<slug>` | the orchestrator |
-   | commit | `source:git-history`, `node:commit`, `repo:<slug>` | an agent keyed by the author key file and the author's email |
+   | commit | `source:git-history`, `node:commit`, `repo:<slug>` | an agent keyed by the author key file and the author's email; for an [outside contributor](#outside-contributors), the system agent |
 
    **Re-runs.** The packets carry the idempotency keys `repo:<slug>`,
    `pr:<slug>#<n>` and `git:<sha>`. The server stores the first response to
@@ -282,7 +312,8 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
      the same token, the `pr:` key answers with the first PR claim);
    - two commits by one author with the same header (`[chore][deps] bump
      lockfile`, say) become one commit claim: their `git:` keys differ, and
-     the claim store de-duplicates them.
+     the claim store de-duplicates them. An outside contributor's commits do
+     not, because their content names the commit.
 
    The edges are `repo decomposes_to PR`, dated at the merge time, and
    `PR decomposes_to commit`, dated at the commit time. A claim UUID that the
@@ -314,6 +345,11 @@ re-run finds the same node again instead of making a new one.
 ## Change log
 
 Newest first.
+
+- 2026-12-27 (backlog 95e46610): a commit by an outside contributor no longer
+  stops its pull request. It is credited to the repository's system agent, with
+  the git author as a property; see "Outside contributors". A dry run given the
+  author key file prints each author's public key.
 
 - 2026-12-25 (backlog 95e46610): a live run checks every agent it writes as
   before its first write and names those the server would refuse, for the

@@ -23,7 +23,7 @@
 //! | Evidence: bullets    | Evidence (Digital) |
 //! | Reasoning: section   | ReasoningTrace     |
 //! | Verification: bullets| Evidence (Digital) |
-//! | Author email         | Agent              |
+//! | Author email         | Agent (an outside contributor's: a property, in PR mode) |
 //! | Commit hash          | Content hash       |
 //! | `Refs:` line         | `cites` edge from the commit's claim to each claim it names |
 
@@ -340,7 +340,10 @@ Options:
                               per-author run [default: $EPIGRAPH_GIT_AUTHOR_KEY_FILE]
   -h, --help              Show this help message
 
-PR-hierarchical mode (build a repo -> PR -> commit claim hierarchy):
+PR-hierarchical mode (build a repo -> PR -> commit claim hierarchy; a commit by
+an author with no linked agent is credited to the repository's system agent,
+with the git author as a property; --dry-run with the author key file prints
+each author's public key):
       --pr-ingest             Enable PR-hierarchical ingestion mode
       --repo-slug <OWNER/NAME>  Repository slug (e.g. epigraph-io/epigraph)
       --pr-number <N>         Pull-request number
@@ -1376,33 +1379,6 @@ fn author_keys_for_run(
     }
 }
 
-/// Resolve (and register if needed) the stable agent id for a git author.
-/// Caches the resolved agent id per email within a run to avoid duplicate POSTs.
-///
-/// `AgentSigner` is not `Clone` and the key is fully derived from the host secret
-/// and the (normalized) email, so the cache stores only the `Uuid`; the signer is
-/// rebuilt deterministically via `GitAuthorKeys::author` on every call. `POST /agents` is find-or-create on
-/// `public_key`, so a later run gets the same id back; the cache only saves the
-/// repeated POSTs within a run.
-#[allow(dead_code)]
-async fn resolve_author_agent(
-    client: &reqwest::Client,
-    endpoint: &str,
-    keys: &GitAuthorKeys,
-    cache: &mut std::collections::HashMap<String, Uuid>,
-    display_name: &str,
-    email: &str,
-) -> Result<(AgentSigner, Uuid), String> {
-    let key = email.trim().to_ascii_lowercase();
-    let signer = keys.author(email);
-    if let Some(&agent_id) = cache.get(&key) {
-        return Ok((signer, agent_id));
-    }
-    let agent_id = AgentRegistry::register_agent(client, endpoint, &signer, display_name).await?;
-    cache.insert(key, agent_id);
-    Ok((signer, agent_id))
-}
-
 /// Parse an `Epigraph-Orchestrator-Id: <uuid>` trailer from a PR body or commit message.
 /// Case-insensitive key match; last occurrence wins (trailers live at the bottom).
 fn parse_orchestrator_trailer(text: &str) -> Option<Uuid> {
@@ -1642,6 +1618,16 @@ struct AuthorNaming {
     stored: bool,
 }
 
+impl AuthorNaming {
+    /// Whether a git author is an outside contributor: the server knows no
+    /// agent for its key, whatever verdict it gives a new one, or it knows one
+    /// that is linked to no human. An unbound token is no sign of either, since
+    /// it may write as nobody.
+    fn is_outside_author(&self) -> bool {
+        self.agent_id.is_none() || (self.verdict == "unbound" && self.caller_bound)
+    }
+}
+
 /// One agent a run writes as.
 struct RunAgent {
     /// How a refusal names it.
@@ -1707,6 +1693,20 @@ impl RunAgent {
     }
 }
 
+/// Ask the server about each of `agents`, in order.
+async fn ask_all(
+    client: &reqwest::Client,
+    endpoint: &str,
+    agents: Vec<RunAgent>,
+) -> Result<Vec<(RunAgent, AuthorNaming)>, String> {
+    let mut asked = Vec::with_capacity(agents.len());
+    for agent in agents {
+        let answer = agent.ask(client, endpoint, None).await?;
+        asked.push((agent, answer));
+    }
+    Ok(asked)
+}
+
 /// The git authors of `commits`, each with the packets of its commits.
 fn commit_authors(keys: &GitAuthorKeys, commits: &[ParsedCommit]) -> Vec<RunAgent> {
     let mut authors: Vec<RunAgent> = Vec::new();
@@ -1750,18 +1750,18 @@ fn refusal_reason(verdict: &str) -> &str {
 /// already written. A refused agent does not stop a run that only repeats
 /// packets already stored in its name.
 ///
-/// Registers nobody: an author the server does not know is listed with the
-/// public key to register. A check that gets no answer refuses the run too,
-/// since the answer is what the run needs in order to start.
+/// Takes the server's answers from [`ask_all`], where a check that gets no
+/// answer refuses the run too, since the answer is what the run needs in order
+/// to start. Registers nobody: an agent the server does not know is listed with
+/// the public key to register.
 async fn check_run_authors(
     client: &reqwest::Client,
     endpoint: &str,
-    agents: &[RunAgent],
+    agents: &[(RunAgent, AuthorNaming)],
 ) -> Result<(), String> {
     let mut refused = Vec::new();
     let mut retired = false;
-    for agent in agents {
-        let answer = agent.ask(client, endpoint, None).await?;
+    for (agent, answer) in agents {
         if answer.verdict == "admitted" || agent.only_repeats(client, endpoint).await? {
             continue;
         }
@@ -1790,14 +1790,16 @@ async fn check_run_authors(
     let retired = if retired {
         "\nA retired link cannot be restored, and `epigraph-operator link` leaves it retired. \
          Name another orchestrator if it is the orchestrator's. Otherwise only a new author key \
-         file helps: it gives the system agent and every git author a new agent to link."
+         file helps: it gives the system agent and every git author a new agent. Link them all \
+         before the next run, which credits an author without a link to the system agent."
     } else {
         ""
     };
     Err(format!(
         "nothing was written: {} of the {} agents this run writes as would be refused:\n{}\n\
          What to do for each is in docs/intro/03-walkthroughs.md (\"Before the first live run\"). \
-         Link an agent only to the human who runs it, never an outside contributor's.{retired}",
+         Link an agent only to the human who runs it, never an outside contributor's: a pull \
+         request's commits by those are credited to the system agent.{retired}",
         refused.len(),
         agents.len(),
         refused.join("\n")
@@ -2054,6 +2056,45 @@ fn build_packet(
         signature: String::new(),
     };
     sign_packet(&mut packet, signer);
+    packet
+}
+
+/// A git author's name as it may be stored: `None` when it is empty or holds
+/// an `@`, because some git setups put the email address there.
+fn storable_author_name(name: &str) -> Option<&str> {
+    Some(name.trim()).filter(|n| !n.is_empty() && !n.contains('@'))
+}
+
+/// The packet of an outside contributor's commit, credited to (and signed by)
+/// the system agent. It differs from an ordinary commit packet in two ways:
+///
+/// - `properties.git_author` names who wrote the commit: the git name and the
+///   public key that `keys` derives from the email. The key is the same for
+///   every commit by that author and cannot be computed without the host
+///   secret, so the email is neither stored nor open to guessing, as it would
+///   be behind a plain hash.
+/// - The content ends with the short commit hash. The claim store keeps one
+///   claim per content and agent, so two contributors' commits with the same
+///   header would otherwise become one claim with one of the two authors.
+fn build_outside_packet(
+    commit: &ParsedCommit,
+    keys: &GitAuthorKeys,
+    system_agent_id: Uuid,
+) -> EpistemicPacket {
+    let signer = keys.repo_root();
+    let mut packet = build_packet(commit, &signer, system_agent_id, None);
+    packet.claim.content = format!(
+        "{} (commit {})",
+        packet.claim.content,
+        prefix_on_char_boundary(&commit.hash, 12)
+    );
+    if let Some(properties) = packet.claim.properties.as_mut() {
+        properties["git_author"] = serde_json::json!({
+            "name": storable_author_name(&commit.author_name),
+            "key": hex::encode(keys.author(&commit.author_email).public_key()),
+        });
+    }
+    sign_packet(&mut packet, &signer);
     packet
 }
 
@@ -2895,9 +2936,10 @@ fn build_http_client(token: Option<&str>) -> reqwest::Client {
 
 /// Assemble the `repo → PR → commit` claim hierarchy for one merged PR:
 /// find-or-create the repo root + PR node, attribute the PR to the orchestrator
-/// agent and each commit to its (stable) git-author agent, stamp the
-/// `decomposes_to` edges at merge/commit time, and link the PR to any backlog /
-/// resolution claims it resolves via `RESOLVED_BY` (design §4, §6, §7).
+/// agent and each commit to its git author's agent (an outside contributor's to
+/// the system agent, [`build_outside_packet`]), stamp the `decomposes_to` edges
+/// at merge/commit time, and link the PR to any backlog / resolution claims it
+/// resolves via `RESOLVED_BY` (design §4, §6, §7).
 async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     let client = build_http_client(args.token.as_deref());
     let repo_slug = args.repo_slug.clone().ok_or("--repo-slug required")?;
@@ -2943,6 +2985,21 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
                     ids.join(", ")
                 );
             }
+        }
+        // The keys an operator registers for the people of its own team, which
+        // only the real key file gives. This is the place to read them: a live
+        // run credits an author without a linked agent to the system agent.
+        match args.author_key_file.as_deref().map(GitAuthorKeys::load) {
+            Some(Ok(keys)) => {
+                for author in commit_authors(&keys, &commits) {
+                    println!(
+                        "[dry-run] {}: {} {}",
+                        author.who, author.param, author.value
+                    );
+                }
+            }
+            Some(Err(e)) => eprintln!("warning: the authors' keys are not shown: {e}"),
+            None => {}
         }
         return Ok(());
     }
@@ -2990,12 +3047,38 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         );
     }
 
+    // The git authors first: the commits of outside contributors are written
+    // as the system agent, so they are among the packets it is checked for.
+    let mut system_packets = vec![repo_key(&repo_slug)];
+    let mut authors = Vec::new();
+    // Each other author's agent, by public key.
+    let mut author_ids: HashMap<String, Uuid> = HashMap::new();
+    for (agent, answer) in ask_all(
+        &client,
+        &args.endpoint,
+        commit_authors(&author_keys, &commits),
+    )
+    .await?
+    {
+        match answer.agent_id.filter(|_| !answer.is_outside_author()) {
+            Some(id) => {
+                author_ids.insert(agent.value.clone(), id);
+                authors.push((agent, answer));
+            }
+            None => system_packets.extend(agent.packets),
+        }
+    }
+    let author_id_of = |commit: &ParsedCommit| {
+        let key = author_keys.author(&commit.author_email).public_key();
+        author_ids.get(&hex::encode(key)).copied()
+    };
+
     // Every agent the run writes as, checked before the first write.
-    let mut run_agents = vec![
+    let run_agents = vec![
         RunAgent::keyed(
             "the repository's system agent".to_string(),
             &author_keys.repo_root(),
-            vec![repo_key(&repo_slug)],
+            system_packets,
         ),
         RunAgent {
             who: "the PR's orchestrator".to_string(),
@@ -3004,8 +3087,19 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             packets: vec![pr_key(&meta)],
         },
     ];
-    run_agents.extend(commit_authors(&author_keys, &commits));
+    let mut run_agents = ask_all(&client, &args.endpoint, run_agents).await?;
+    run_agents.extend(authors);
     check_run_authors(&client, &args.endpoint, &run_agents).await?;
+    for commit in commits.iter().filter(|c| author_id_of(c).is_none()) {
+        // No email: a caller may keep this output in a log.
+        eprintln!(
+            "notice: commit {} is credited to the system agent: its git author {} (public_key \
+             {}) has no linked agent",
+            prefix_on_char_boundary(&commit.hash, 12),
+            storable_author_name(&commit.author_name).unwrap_or("(name withheld)"),
+            hex::encode(author_keys.author(&commit.author_email).public_key()),
+        );
+    }
 
     // 2) Repo root node, attributed to a fixed system agent (NOT the per-PR
     //    orchestrator). Keying on the orchestrator made the repo node's
@@ -3045,20 +3139,22 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     )
     .await?;
 
-    // 4) Commit children, attributed to their (stable) git-author agents.
-    let mut author_cache = std::collections::HashMap::new();
+    // 4) Commit children, each attributed to its git author's agent, or to the
+    //    system agent when the author is an outside contributor. No agent is
+    //    registered for a git author.
     let mut commit_ids = Vec::with_capacity(commits.len());
     for commit in &commits {
-        let (signer, author_id) = resolve_author_agent(
-            &client,
-            &args.endpoint,
-            &author_keys,
-            &mut author_cache,
-            &commit.author_name,
-            &commit.author_email,
-        )
-        .await?;
-        let packet = build_packet(commit, &signer, author_id, None);
+        let (signer, packet) = match author_id_of(commit) {
+            Some(author_id) => {
+                let signer = author_keys.author(&commit.author_email);
+                let packet = build_packet(commit, &signer, author_id, None);
+                (signer, packet)
+            }
+            None => (
+                author_keys.repo_root(),
+                build_outside_packet(commit, &author_keys, repo_root_id),
+            ),
+        };
         let commit_label = format!("repo:{repo_slug}");
         let commit_id = submit_find_or_create(
             &client,
@@ -3212,8 +3308,12 @@ async fn main() {
     // before the run registers or submits anything, as in PR mode.
     if primary_signer.is_none() && !args.dry_run {
         let client = build_http_client(args.token.as_deref());
-        let authors = commit_authors(&author_keys, &commits);
-        if let Err(e) = check_run_authors(&client, &args.endpoint, &authors).await {
+        let check = async {
+            let authors = commit_authors(&author_keys, &commits);
+            let asked = ask_all(&client, &args.endpoint, authors).await?;
+            check_run_authors(&client, &args.endpoint, &asked).await
+        };
+        if let Err(e) = check.await {
             eprintln!("per-author ingest failed: {e}");
             std::process::exit(1);
         }
