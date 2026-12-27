@@ -1259,8 +1259,8 @@ fn goal_query() -> Vec<f32> {
     v
 }
 
-/// MCP `find_workflow`'s hierarchical leg and the store-time workflow match
-/// (`search_hierarchical_by_embedding_scored`) read the same IVFFlat index
+/// MCP `find_workflow`'s hierarchical leg
+/// (`search_hierarchical_by_embedding_scored`) reads the same IVFFlat index
 /// with the visibility splice after it (backlog b00aa40e). A rare-scope
 /// viewer still fills its page with its own workflows, nearest first. Before
 /// the fix the read was a plain scan of the one nearest list, all foreign, and

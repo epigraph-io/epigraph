@@ -94,7 +94,7 @@ pub fn cache_admissible_predicate(mf: &str, c: &str) -> String {
 /// from (the evidence it cites; for an edge-factor row, the edge and the
 /// edge's source claim) is visible to the viewer. Placeholders are
 /// `Viewer::splice`'s.
-const VIEWER_DERIVED_PREDICATE: &str = "(mf.evidence_id IS NULL \
+pub(crate) const VIEWER_DERIVED_PREDICATE: &str = "(mf.evidence_id IS NULL \
             OR EXISTS (SELECT 1 FROM evidence e \
                         WHERE e.id = mf.evidence_id /* {VISIBILITY:e} */)) \
        AND (mf.combination_method IS DISTINCT FROM 'edge_factor' \

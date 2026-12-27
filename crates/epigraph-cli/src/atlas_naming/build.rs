@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context};
 use epigraph_atlas_contract::{LevelDocument, SCHEMA_VERSION};
-use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, LevelDoc, NewMapRun};
+use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, LevelDoc, MapEpochs, NewMapRun};
 use epigraph_db::repos::atlas_naming::FinishedRun;
+use epigraph_db::repos::seal_map_rows::SealMapRowsRepository;
 use epigraph_db::{AtlasMapRepository, AtlasMeaningRepository, AtlasNamingRepository, Viewer};
 use serde_json::json;
 use sqlx::{Connection, PgConnection};
@@ -102,6 +103,8 @@ pub struct NamingInput {
     pub plan: SamplePlan,
     pub texts: BTreeMap<Uuid, String>,
     pub previous: Previous,
+    /// The map's counters in the snapshot these were read in.
+    read_at: MapEpochs,
 }
 
 /// The read half of [`name_map`]: in one snapshot transaction, ended before
@@ -116,7 +119,7 @@ pub async fn read_for_naming(
     map: AtlasMap,
 ) -> anyhow::Result<NamingInput> {
     let mut tx = conn.begin().await.context("begin the naming read")?;
-    AtlasMapRepository::begin_build_snapshot(&mut tx, viewer, map).await?;
+    let read_at = AtlasMapRepository::begin_build_snapshot(&mut tx, viewer, map).await?;
     let source = AtlasNamingRepository::latest_finished_run(&mut tx, viewer, map, false)
         .await?
         .context("the map has no finished run to name")?;
@@ -157,6 +160,7 @@ pub async fn read_for_naming(
         plan,
         texts,
         previous,
+        read_at,
     })
 }
 
@@ -209,6 +213,7 @@ pub async fn name_and_write(
         plan,
         texts,
         previous,
+        read_at,
     } = input;
     let (record, report) = name_levels(
         &mut docs,
@@ -290,6 +295,8 @@ pub async fn name_and_write(
         )
         .await?;
     }
+    SealMapRowsRepository::clear_atlas_run_since_conn(&mut tx, viewer, map, run_id, read_at)
+        .await?;
     AtlasMapRepository::finish_run(&mut tx, run_id).await?;
     tx.commit().await.context("commit the named run")?;
     out["applied"] = json!(true);

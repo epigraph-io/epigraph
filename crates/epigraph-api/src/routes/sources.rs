@@ -41,7 +41,9 @@
 //! * `include_people`: `true` adds to each `agent` source the people it filed
 //!   those claims for, `"people": [{"id": "…", "display_name": "…"}]`, and
 //!   `"people_truncated"`. Only with `theme_id`: the look-up is one call per
-//!   claim, so it is not offered over the whole corpus.
+//!   claim, so it is not offered over the whole corpus. When the look-up runs
+//!   past its own bound, the page has no `people` and says
+//!   `"people_unavailable": true`.
 //!
 //! `GET /api/v1/atlas/maps/:map/themes/:theme_id/sources`
 //! (`routes::atlas_maps`) answers the same body for the claims an Atlas map
@@ -55,7 +57,9 @@
 //! Each statement of a page runs under
 //! [`epigraph_db::SOURCES_OVERVIEW_STATEMENT_TIMEOUT`]. A page that runs past
 //! it is a 503 telling the caller to narrow the read with `theme_id`; any
-//! other read failure is an opaque 500.
+//! other read failure is an opaque 500. The look-up of people has a shorter
+//! bound, [`epigraph_db::SOURCE_PEOPLE_STATEMENT_TIMEOUT`], and running past
+//! it costs the page its people only.
 //!
 //! All SQL lives in `epigraph_db` (`SourceOverviewRepository::page`).
 
@@ -159,6 +163,10 @@ pub struct SourcesOverviewResponse {
     pub sources: Vec<SourceOut>,
     /// `null` on the last page; otherwise pass it back as `after`.
     pub next_cursor: Option<String>,
+    /// `true` when the people were asked for and could not be looked up in
+    /// time; absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub people_unavailable: bool,
 }
 
 /// A parameter's value, with an empty or blank one read as absent.
@@ -303,6 +311,7 @@ pub(crate) fn sources_response(page: SourcePage) -> SourcesOverviewResponse {
     SourcesOverviewResponse {
         sources,
         next_cursor: page.next.map(|c| c.encode()),
+        people_unavailable: page.people_unavailable,
     }
 }
 

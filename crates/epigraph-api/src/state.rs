@@ -89,7 +89,7 @@ impl std::fmt::Debug for SealedWebhookSecret {
 /// (migration 085). The signing secret is held SEALED
 /// ([`SealedWebhookSecret`], migration 408) and is excluded from JSON in both
 /// directions, so it can never appear in an API response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WebhookSubscription {
     /// Unique identifier for this subscription
     pub id: Uuid,
@@ -124,6 +124,30 @@ pub struct WebhookSubscription {
     /// migration 085 is `NOT NULL`, so no persisted row can produce one.
     #[serde(skip_serializing, default)]
     pub agent_id: Option<Uuid>,
+}
+
+/// The URL without its path and query: a receiver may keep a credential there.
+impl std::fmt::Debug for WebhookSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            id,
+            url,
+            event_types,
+            created_at,
+            active,
+            sealed_secret,
+            agent_id,
+        } = self;
+        f.debug_struct("WebhookSubscription")
+            .field("id", id)
+            .field("url", &epigraph_jobs::egress::url_for_log(url))
+            .field("event_types", event_types)
+            .field("created_at", created_at)
+            .field("active", active)
+            .field("sealed_secret", sealed_secret)
+            .field("agent_id", agent_id)
+            .finish()
+    }
 }
 
 /// Thread-safe in-memory webhook subscription store.

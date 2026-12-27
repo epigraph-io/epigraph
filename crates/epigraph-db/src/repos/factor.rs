@@ -581,11 +581,47 @@ impl FactorRepository {
         viewer: &crate::visibility::Viewer,
         ids: &[Uuid],
     ) -> Result<Vec<(Uuid, Vec<Uuid>)>, crate::DbError> {
+        Self::alternative_sets(conn, viewer, ids, "", "").await
+    }
+
+    /// [`Self::bp_alternative_sets`] as the sheaf scan reads it: walked only
+    /// over `alternative_of` edges still in force and claims still current.
+    /// The scan reads no retired claim and no withdrawn edge, so neither may
+    /// explain an obstruction away (`epigraph_engine::alternative_competition`).
+    ///
+    /// # Errors
+    /// `DbError` when the statement fails.
+    pub async fn in_force_alternative_sets(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, Vec<Uuid>)>, crate::DbError> {
+        Self::alternative_sets(
+            conn,
+            viewer,
+            ids,
+            "AND (e.valid_to IS NULL OR e.valid_to > now())",
+            "AND m.is_current",
+        )
+        .await
+    }
+
+    /// The walk behind [`Self::bp_alternative_sets`] and
+    /// [`Self::in_force_alternative_sets`]. `edge_filter` narrows the edges
+    /// `e` it steps over and `member_filter` the claims `m` it steps onto.
+    async fn alternative_sets(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        ids: &[Uuid],
+        edge_filter: &'static str,
+        member_filter: &'static str,
+    ) -> Result<Vec<(Uuid, Vec<Uuid>)>, crate::DbError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let sql = viewer.splice(
-            "WITH RECURSIVE closure(a, b) AS ( \
+            &format!(
+                "WITH RECURSIVE closure(a, b) AS ( \
                  SELECT s.id, s.id FROM unnest($1::uuid[]) AS s(id) \
                  UNION \
                  SELECT cl.a, CASE WHEN e.source_id = cl.b THEN e.target_id \
@@ -594,14 +630,16 @@ impl FactorRepository {
                    JOIN edges e ON (e.source_id = cl.b OR e.target_id = cl.b) \
                   WHERE e.relationship = 'alternative_of' \
                     AND e.source_type = 'claim' AND e.target_type = 'claim' \
-                    /* {EDGE_VISIBILITY:e} */ \
+                    {edge_filter} \
+                    /* {{EDGE_VISIBILITY:e}} */ \
                     AND EXISTS (SELECT 1 FROM claims m \
                                  WHERE m.id = CASE WHEN e.source_id = cl.b THEN e.target_id \
                                                    ELSE e.source_id END \
-                                   /* {VISIBILITY:m} */) \
+                                   {member_filter} /* {{VISIBILITY:m}} */) \
              ) \
              SELECT cl.a, array_agg(DISTINCT cl.b ORDER BY cl.b) \
-               FROM closure cl WHERE cl.b <> cl.a GROUP BY cl.a",
+               FROM closure cl WHERE cl.b <> cl.a GROUP BY cl.a"
+            ),
             2,
         );
         let mut q = sqlx::query_as::<_, (Uuid, Vec<Uuid>)>(&sql).bind(ids);

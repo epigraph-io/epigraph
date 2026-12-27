@@ -247,6 +247,33 @@ async fn close(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) {
     assert_eq!(n, 1, "{relationship}");
 }
 
+/// An unmarked, in-force edge written by hand.
+async fn link(pool: &PgPool, source_type: &str, source: Uuid, target: Uuid, relationship: &str) {
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, $2, $3, 'claim', $4)",
+    )
+    .bind(source)
+    .bind(source_type)
+    .bind(target)
+    .bind(relationship)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("{relationship}: {e}"));
+}
+
+/// The checked claims, by the library call: `(drift, no_edge)`.
+async fn checked(pool: &PgPool) -> (Vec<String>, BTreeSet<Uuid>) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    let r = epigraph_cli::operator::retirement_drift::check(&mut conn)
+        .await
+        .expect("check");
+    (
+        r.rows.iter().map(ToString::to_string).collect(),
+        r.no_edge.iter().map(|x| x.claim_id).collect(),
+    )
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn what_the_acts_write_agrees_and_each_break_is_named(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "retdrift").await;
@@ -315,7 +342,7 @@ async fn what_the_acts_write_agrees_and_each_break_is_named(pool: PgPool) {
     assert_eq!(
         out,
         [format!(
-            "RETIREMENT-DRIFT 0 pointer=0 edge=0 actor=0 typed={typed} untyped=1 \
+            "RETIREMENT-DRIFT 0 pointer=0 edge=0 actor=0 typed={typed} untyped=1 no_edge=0 \
              (read-only; nothing was changed)"
         )]
     );
@@ -360,6 +387,11 @@ async fn what_the_acts_write_agrees_and_each_break_is_named(pool: PgPool) {
     for c in [rev, src, dup, old, ret] {
         want.insert((c, "edge"));
     }
+    // A plain `same_as` edge between the pair is not the mark's.
+    let (dup, canonical) = w.marked(&pool).await;
+    close(&pool, dup, canonical, "same_as").await;
+    link(&pool, "claim", dup, canonical, "same_as").await;
+    want.insert((dup, "edge"));
     // The record names another retirer than the act's edge.
     let (rev, _) = w.superseded(&pool).await;
     let (ret, _) = w.retracted(&pool).await;
@@ -383,7 +415,7 @@ async fn what_the_acts_write_agrees_and_each_break_is_named(pool: PgPool) {
     assert_eq!(got, want);
     assert_eq!(lines.len(), want.len());
     assert!(
-        total.starts_with("RETIREMENT-DRIFT 12 pointer=5 edge=8 actor=2 "),
+        total.starts_with("RETIREMENT-DRIFT 13 pointer=5 edge=9 actor=2 "),
         "{total}"
     );
     assert_eq!(image(&pool).await, before, "the check wrote something");
@@ -392,6 +424,213 @@ async fn what_the_acts_write_agrees_and_each_break_is_named(pool: PgPool) {
     let (code, out, _) = drift(&["--limit", "1"], &dsn);
     assert_eq!((code, out.len()), (3, 2), "{out:?}");
     assert_eq!(&out[1], total);
+}
+
+/// Give `agent`'s `AUTHORED` edge to `claim` the supersede act's marker, under
+/// the setting that act declares (migration 399 refuses it otherwise).
+async fn mark(pool: &PgPool, agent: Uuid, claim: Uuid) {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT set_config('epigraph.supersede_act_edge', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("declare the act edge");
+    let n = sqlx::query(
+        "UPDATE edges SET properties = properties || $3 \
+          WHERE source_id = $1 AND target_id = $2 AND relationship = 'AUTHORED'",
+    )
+    .bind(agent)
+    .bind(claim)
+    .bind(serde_json::json!({ "supersede_act": "supersede_claim" }))
+    .execute(&mut *tx)
+    .await
+    .expect("mark the act edge")
+    .rows_affected();
+    assert_eq!(n, 1, "one edge marked");
+    tx.commit().await.expect("commit");
+}
+
+/// The retirer is compared with the act's own `AUTHORED` edges, and one that
+/// names it is enough.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_the_acts_own_edges_name_the_retirer(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "retdrift-actor").await;
+    let (other, _) = fixture::seed_agent_with_group(&pool, "retdrift-actor-2").await;
+    let mut w = World { agent, group, n: 0 };
+    let unmark = "UPDATE edges SET properties = properties - 'supersede_act' \
+                   WHERE source_id = $1 AND target_id = $2 AND relationship = 'AUTHORED' \
+                     AND properties ? 'supersede_act'";
+
+    // Two act edges, of which one names the retirer.
+    let (_, new) = w.superseded(&pool).await;
+    link(&pool, "agent", other, new, "AUTHORED").await;
+    mark(&pool, other, new).await;
+    // An author who is not the retirer, and no act edge: nothing to compare.
+    let (old, new) = w.superseded(&pool).await;
+    let n = sqlx::query(unmark)
+        .bind(agent)
+        .bind(new)
+        .execute(&pool)
+        .await
+        .expect("an edge that is no act's")
+        .rows_affected();
+    assert_eq!(n, 1);
+    change(&pool, old, &format!("retired_by = '{other}'")).await;
+    assert_eq!(checked(&pool).await, (vec![], BTreeSet::new()));
+
+    // CALIBRATION: with the marker back, the same record is drift.
+    mark(&pool, agent, new).await;
+    let (rows, _) = checked(&pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains(&old.to_string()) && rows[0].ends_with("differs=[actor]"));
+}
+
+/// A record that says no provenance and has no edge may be one that
+/// `type-retirements` typed from a pointer before migration 489: it is listed
+/// apart, exit 0. The kinds that always had their edge are still drift, and
+/// so is a pointer that disagrees.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_of_unsaid_provenance_with_no_edge_is_listed_apart(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "retdrift-old").await;
+    let mut w = World { agent, group, n: 0 };
+    let dsn = maintenance_login(&pool).await;
+    let mut want = BTreeSet::new();
+    // Pointer only, as an older build typed them.
+    for (kind, old, new) in [
+        ("revision", w.claim(&pool).await, w.claim(&pool).await),
+        ("merge", w.claim(&pool).await, w.claim(&pool).await),
+        ("identity", w.claim(&pool).await, w.claim(&pool).await),
+    ] {
+        change(&pool, old, "is_current = false").await;
+        let (from, to) = if kind == "revision" {
+            (new, old)
+        } else {
+            (old, new)
+        };
+        change(&pool, from, &format!("supersedes = '{to}'")).await;
+        change(
+            &pool,
+            old,
+            &format!("retired_kind = '{kind}', retired_into = '{new}'"),
+        )
+        .await;
+        want.insert(old);
+    }
+    // One of that time with its edge.
+    let (old, _) = w.superseded(&pool).await;
+    change(&pool, old, "retired_provenance = NULL").await;
+    let (code, out, err) = drift(&[], &dsn);
+    assert_eq!(code, 0, "{out:?}\n{err}");
+    let (total, lines) = out.split_last().expect("output");
+    assert_eq!(
+        total,
+        "RETIREMENT-DRIFT 0 pointer=0 edge=0 actor=0 typed=4 untyped=0 no_edge=3 \
+         (read-only; nothing was changed)"
+    );
+    let listed: BTreeSet<Uuid> = lines
+        .iter()
+        .map(|l| {
+            assert!(
+                l.starts_with("NO-EDGE ") && l.ends_with(" provenance=none"),
+                "{l}"
+            );
+            l.split(' ').nth(1).expect("id").parse().expect("uuid")
+        })
+        .collect();
+    assert_eq!(listed, want);
+    let (code, out, _) = drift(&["--limit", "1"], &dsn);
+    assert_eq!((code, out.len()), (0, 2), "{out:?}");
+
+    // `type-retirements` types `replaced` from its edge and no retraction.
+    let (old, new) = w.replaced(&pool).await;
+    close(&pool, new, old, "supersedes").await;
+    let (ret, y) = w.retracted(&pool).await;
+    close(&pool, ret, y, "retracted_by").await;
+    for c in [old, ret] {
+        change(&pool, c, "retired_provenance = NULL").await;
+    }
+    let first = *want.first().expect("one");
+    let elsewhere = w.claim(&pool).await;
+    change(&pool, first, &format!("retired_into = '{elsewhere}'")).await;
+    let (code, out, _) = drift(&[], &dsn);
+    assert_eq!(code, 3, "{out:?}");
+    for (c, how) in [(old, "edge"), (ret, "edge"), (first, "pointer")] {
+        assert!(
+            out.iter().any(|l| l.starts_with(&format!("DRIFT {c} "))
+                && l.ends_with(&format!("differs=[{how}]"))),
+            "{c} {how}: {out:?}"
+        );
+    }
+    assert!(
+        out.last()
+            .is_some_and(|t| t.starts_with("RETIREMENT-DRIFT 3 ") && t.contains(" no_edge=3 ")),
+        "{out:?}"
+    );
+}
+
+/// The claim a retraction names can itself be superseded, merged or marked a
+/// duplicate. Its cascade moves the `retracted_by` edge on and the record keeps
+/// naming the claim the retraction was made against: no edge is left between
+/// the two, and that is not drift.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retraction_whose_edge_moved_on_is_not_drift(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "retdrift-moved").await;
+    let mut w = World { agent, group, n: 0 };
+    let mut pairs = Vec::new();
+    let mut conn = pool.acquire().await.expect("acquire");
+
+    let (x, y) = w.retracted(&pool).await;
+    let mut tx = pool.begin().await.expect("begin");
+    let (z, _) = ClaimRepository::supersede_act_conn(
+        &mut tx,
+        None,
+        ClaimId::from_uuid(y),
+        "retdrift: the retracting claim again",
+        TruthValue::new(0.6).expect("truth"),
+        "retdrift",
+        SupersedeActor::new(agent, SupersedeTool::SupersedeClaim),
+    )
+    .await
+    .expect("supersede");
+    tx.commit().await.expect("commit");
+    ClaimRepository::migrate_superseded_edges_conn(&mut conn, y, z)
+        .await
+        .expect("the cascade");
+    pairs.push((x, y, z));
+
+    let (x, y) = w.retracted(&pool).await;
+    let z = w.claim(&pool).await;
+    let provenance =
+        DuplicateProvenance::new("mark_duplicate", DuplicateProvenance::RULE_CALLER_ASSERTED)
+            .marked_by(Some(agent));
+    ClaimRepository::mark_duplicate_with_repair_attributed_conn(
+        &mut conn,
+        None,
+        ClaimId::from_uuid(y),
+        ClaimId::from_uuid(z),
+        &provenance,
+    )
+    .await
+    .expect("mark");
+    pairs.push((x, y, z));
+
+    for (x, y, z) in pairs {
+        let into: Option<Uuid> =
+            sqlx::query_scalar("SELECT retired_into FROM claims WHERE id = $1")
+                .bind(x)
+                .fetch_one(&pool)
+                .await
+                .expect("record");
+        assert_eq!(into, Some(y));
+        let targets: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT target_id FROM edges WHERE source_id = $1 AND relationship = 'retracted_by'",
+        )
+        .bind(x)
+        .fetch_all(&pool)
+        .await
+        .expect("edges");
+        assert_eq!(targets, [z], "CALIBRATION: the edge moved on");
+    }
+    assert_eq!(checked(&pool).await, (vec![], BTreeSet::new()));
 }
 
 /// A session row security filters is refused: a 0 over the claims it reads

@@ -19,7 +19,8 @@
 //!   `revoke-team-authority-reader`, `grant-client-scope`,
 //!   `revoke-client-scope`, `grant-authority-scope`,
 //!   `revoke-authority-scope`, `list-dcr-clients`, `sweep-dcr-clients`,
-//!   `reprovision-write-scopes`, `reown-oauth-clients` (and its `--reverse`);
+//!   `reprovision-write-scopes`, `reown-oauth-clients` and `retype-agents`
+//!   (each with its `--reverse`);
 //! * prompt history, set once with no reverse: `backfill-snapshot-groups`;
 //! * custody, ownership and restriction: `custodial-supersede`,
 //!   `reown-claims`, `reown-linked`, `restrict-claims`, `regroup-claims`,
@@ -46,7 +47,7 @@
 //! * dedup repairs: `legacy-dedup-residue` / `reverse-legacy-dedup-residue`
 //!   (a conversion is reversed by `unmark_duplicate`),
 //!   `reconcile-hash-agent-duplicates`;
-//! * report-only screens: `hallucination-screen orphans|snowballs`,
+//! * report-only screens: `hallucination-screen orphans|snowballs|contradictions`,
 //!   `list-split-plans`, `retirement-drift`;
 //! * declared agent scopes: `agent-scopes list|grant|revoke|handover|seed|reverse`.
 //!
@@ -104,7 +105,8 @@
 //! client or chain (changed since the run) or a client no longer exists.
 //! `reown-oauth-clients` and `backfill-snapshot-groups` exit 3 when they refused
 //! a listed line (nothing is written then, even under `--apply`), and
-//! `reown-oauth-clients --reverse` when it held a client.
+//! `reown-oauth-clients --reverse` when it held a client. `retype-agents` exits 3
+//! when it refused a listed agent (nothing is written) or its `--reverse` held one.
 //! `set-default-group` exits 1 when `--operator` is not a registered live
 //! human operator, or the definer refused an agent (REFUSED: not the
 //! operator's live-linked agent, or a team the agent may not write); nothing
@@ -265,6 +267,10 @@
 //!         --manifest-out owners-1.jsonl]
 //!     epigraph-operator reown-oauth-clients --reverse --manifest owners-1.jsonl --reason TEXT \
 //!         [--apply]
+//!     epigraph-operator retype-agents --agents-file agents.txt --to llm|software_agent \
+//!         --reason TEXT [--apply --confirm-count N --confirm-plan D \
+//!         --manifest-out types-1.jsonl]
+//!     epigraph-operator retype-agents --reverse --manifest types-1.jsonl --reason TEXT [--apply]
 //!     epigraph-operator backfill-snapshot-groups --list snapshots.tsv --reason TEXT \
 //!         [--allow-group-mismatch] [--allow-unreadable] \
 //!         [--apply --confirm-count N --confirm-plan D --manifest-out snapshots-1.jsonl]
@@ -302,16 +308,17 @@
 //!         (exit 3: a line was HELD, changed since the run, or MISSING)
 //!     epigraph-operator hallucination-screen orphans --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator hallucination-screen snowballs --viewer <agent-uuid> [--run-date YYYY-MM-DD]
+//!     epigraph-operator hallucination-screen contradictions --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
 //!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
-//!     epigraph-operator merge-authors --canonical <uuid> --duplicate <uuid> --reason TEXT \
-//!         [--apply]
+//!     epigraph-operator merge-authors --canonical <uuid> --duplicate <uuid> --reason CODE \
+//!         [--apply]   (CODE: see merge_authors::REASONS)
 //!     epigraph-operator scope-authors --group <uuid> [--limit N] \
 //!         [--apply --confirm-count N --confirm-digest HEX --manifest-out authors-1.jsonl \
 //!          --reason TEXT]
 //!     epigraph-operator reverse-scope-authors --manifest authors-1.jsonl [--apply]
-//!     epigraph-operator paper-correct --paper <uuid> [--title TEXT] [--journal TEXT] \
+//!     epigraph-operator paper-correct --paper <uuid> [--doi DOI] [--title TEXT] [--journal TEXT] \
 //!         --reason TEXT [--apply]
 //!     epigraph-operator clear-belief-cache --claims claims.txt [--expect-vacuous] \
 //!         [--allow-open-world-loss] \
@@ -336,7 +343,7 @@ use epigraph_cli::operator::{
     scope_authors, split_paper, split_plans, system_agent, team_authority_reader, team_group,
     type_retirements, withdraw_claims, workflow_edges, workflow_submitter, write_scopes,
 };
-use epigraph_cli::operator::{backfill_snapshot_groups, reown_oauth_clients};
+use epigraph_cli::operator::{backfill_snapshot_groups, reown_oauth_clients, retype_agents};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -1934,9 +1941,12 @@ enum Command {
     /// Compare each retired claim's typed record with the pointers and edges its
     /// act wrote (backlog de65d02f): one line per claim that differs, then the
     /// counts. Exit 3 when any does, 0 when none does. A claim retired with no
-    /// record is counted, not listed. Read-only; it repairs nothing.
+    /// record is counted, not listed. A record that says no provenance (written
+    /// before migration 489) and has no edge is a NO-EDGE line and its own
+    /// count, and does not set the exit code: a `type-retirements` of that time
+    /// typed claims from their pointers alone. Read-only; it repairs nothing.
     RetirementDrift {
-        /// The most claims to list. The counts always cover all.
+        /// The most claims to list, of each kind of line. The counts always cover all.
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
@@ -2131,6 +2141,47 @@ enum Command {
         confirm_count: Option<usize>,
         /// Under a forward `--apply`, the dry run's digest of every old and new
         /// owner, repeated back.
+        #[arg(long, conflicts_with = "reverse")]
+        confirm_plan: Option<String>,
+        /// Under a forward `--apply`, the undo manifest to write (must not exist).
+        #[arg(long, conflicts_with = "reverse")]
+        manifest_out: Option<PathBuf>,
+        /// Undo a run from its manifest instead (`--manifest`).
+        #[arg(long, requires = "manifest")]
+        reverse: bool,
+        /// The run's manifest, for `--reverse`.
+        #[arg(long, requires = "reverse")]
+        manifest: Option<PathBuf>,
+    },
+    /// Store the right type on listed software agents typed `human`.
+    /// `human` is the column's default, so software created without a type
+    /// carries it. An agent typed anything else is refused, and so is one that
+    /// anything on record says is a person: a human-operator registration, a
+    /// human OAuth client, an operator link naming it, an ORCID, a paper it
+    /// authored. No such record proves nothing: read each AGENT line. One
+    /// refused id stops the whole run (exit 3). Dry run (default) rolls back.
+    /// LEGACY-PARENT marks an agent no legacy succession can be recorded from
+    /// once it is retyped. `--reverse --manifest F` restores `human` (exit 3:
+    /// an agent changed or was attached to a role since, and was held).
+    RetypeAgents {
+        /// Agent ids, one per line (`#` comments allowed).
+        #[arg(long, required_unless_present = "reverse", conflicts_with = "reverse")]
+        agents_file: Option<PathBuf>,
+        /// The type to store: `llm` or `software_agent`.
+        #[arg(long, value_parser = retype_agents::parse_type,
+              required_unless_present = "reverse", conflicts_with = "reverse")]
+        to: Option<epigraph_db::SignerAgentType>,
+        /// Recorded in the audit row and the manifest.
+        #[arg(long)]
+        reason: String,
+        /// Commit. A forward run needs `--confirm-count`, `--confirm-plan` and
+        /// `--manifest-out`.
+        #[arg(long)]
+        apply: bool,
+        /// Under a forward `--apply`, the dry run's count, repeated back.
+        #[arg(long, conflicts_with = "reverse")]
+        confirm_count: Option<usize>,
+        /// Under a forward `--apply`, the dry run's digest, repeated back.
         #[arg(long, conflicts_with = "reverse")]
         confirm_plan: Option<String>,
         /// Under a forward `--apply`, the undo manifest to write (must not exist).
@@ -2412,8 +2463,8 @@ enum Command {
     /// has no factor. Dry run (default) is read-only, computes each claim's
     /// new belief exactly, prints a summary and writes the plan to `--out`;
     /// it needs nothing but a maintenance login and runs with
-    /// `default_transaction_read_only=on`. `--apply` needs the dry run's two
-    /// counts, stores each factor as the document's ingesting agent, in small
+    /// `default_transaction_read_only=on`. `--apply` needs the dry run's plan
+    /// digest, stores each factor as the document's ingesting agent, in small
     /// batches that can be stopped and resumed. Undone by
     /// `reverse-document-factors --manifest`.
     WireDocumentFactors {
@@ -2424,12 +2475,14 @@ enum Command {
         /// Store the factors. Without it, the dry run.
         #[arg(long)]
         apply: bool,
-        /// Under `--apply`, the dry run's `factors to store`, repeated back.
+        /// Under `--apply`, the SHA-256 of the calibration.toml the API server
+        /// runs with (`sha256sum`). It must be this process's too.
         #[arg(long)]
-        confirm_edges: Option<u64>,
-        /// Under `--apply`, the dry run's `claims whose belief moves`.
+        confirm_calibration: Option<String>,
+        /// Under `--apply`, the approved dry run's `plan digest`. The plan is
+        /// computed again and must still be that one.
         #[arg(long)]
-        confirm_claims: Option<u64>,
+        confirm_plan: Option<String>,
         /// Under `--apply`, where to record each stored factor (a new file).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
@@ -2464,6 +2517,10 @@ enum Command {
         /// Why; recorded on each retracted row. Required under `--apply`.
         #[arg(long, default_value = "")]
         reason: String,
+        /// Under `--apply`, the SHA-256 of the calibration.toml the API server
+        /// runs with (`sha256sum`). It must be this process's too.
+        #[arg(long)]
+        confirm_calibration: Option<String>,
         /// `lock_timeout` for each row.
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
@@ -2599,7 +2656,8 @@ enum Command {
         /// The group's record that is merged into it.
         #[arg(long)]
         duplicate: Uuid,
-        /// How it is known that the two are one author (audit rows).
+        /// How it is known that the two are one author: same_orcid,
+        /// author_confirmed, publication_record or mistaken_undo (audit rows).
         #[arg(long)]
         reason: String,
         /// Commit. Without it, the merge is rolled back.
@@ -2671,20 +2729,30 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
-    /// Correct a paper's title or journal through migration 376's audited
-    /// definer `epigraph_correct_paper_metadata` (backlog 75b37199).
+    /// Correct a paper's DOI, title or journal through migration 376's audited
+    /// definers `epigraph_correct_paper_doi` and
+    /// `epigraph_correct_paper_metadata` (backlog 75b37199, 0827d7c5).
     /// MAINTENANCE-ONLY: it connects on EPIGRAPH_OPERATOR_MAINTENANCE_DSN
     /// alone (never DATABASE_URL or MAINTENANCE_DATABASE_URL), refuses a
     /// session user that is not a member of `epigraph_maintenance`, and the
-    /// definer is EXECUTE-able by that role only. The dry run (default)
-    /// prints each field's old -> new value and calls the definer, then
-    /// rolls back: it meets every refusal (PMC01..PMC06) and writes nothing.
-    /// `--apply` commits the change and its one `metadata.correct` row in
+    /// definers are EXECUTE-able by that role only. The dry run (default)
+    /// prints each field's old -> new value and calls the definers, then
+    /// rolls back: it meets every refusal (PKC01..PKC08, PMC01..PMC06) and
+    /// writes nothing. `--apply` commits the change, all or nothing, with a
+    /// `doi.correct` and/or a `metadata.correct` row in
     /// `paper_correction_audit`.
     PaperCorrect {
         /// The paper's id.
         #[arg(long)]
         paper: Uuid,
+        /// The corrected bare DOI, `10.xxxx/...`, in the form ingest stores (an
+        /// arXiv paper is `10.48550/arXiv.<id>`, with no version). Omit to leave
+        /// it. Refused when another paper of the same scope holds it under any
+        /// spelling, or while this paper carries a licence set for its current
+        /// key; another scope's holder is only named. `doi:<key>` labels keep
+        /// the old key.
+        #[arg(long)]
+        doi: Option<String>,
         /// The corrected title (omit to leave it).
         #[arg(long)]
         title: Option<String>,
@@ -2831,6 +2899,21 @@ enum HallucinationCheck {
     /// edges as the VIEWER may read them. One chain per end claim, the
     /// longest. Deterministic JSON, as for `orphans`.
     Snowballs {
+        /// The agent whose read scope the screen applies (its live groups).
+        #[arg(long)]
+        viewer: Uuid,
+        /// The run date the report is labelled with (YYYY-MM-DD; default
+        /// today, UTC). A label only, as for `orphans`.
+        #[arg(long)]
+        run_date: Option<chrono::NaiveDate>,
+    },
+    /// Check 2, contradictions within one paper: pairs of current claims one
+    /// paper asserts, joined by an in-force `contradicts` or `refutes` edge,
+    /// whose BetPs add up to more than 1 (two claims that exclude each other
+    /// are both believed), as the VIEWER may read them. Reads recorded
+    /// contradictions only: it does not compare the claims' texts.
+    /// Deterministic JSON, as for `orphans`.
+    Contradictions {
         /// The agent whose read scope the screen applies (its live groups).
         #[arg(long)]
         viewer: Uuid,
@@ -3049,7 +3132,12 @@ enum PrivatizationAction {
     /// of clustering runs that hold a sealed claim, the cluster labels whose
     /// source members cannot be told, and the names of sealed claims' graph
     /// neighbourhoods; and count (or delete) sealed claims' graph cluster and
-    /// neighbourhood membership rows. Run
+    /// neighbourhood membership rows and the stored Atlas documents that hold
+    /// a sealed claim's text, or a name in a run that drew one (`--apply` takes
+    /// both out; those maps are then served again after the next Atlas nightly,
+    /// which names them again). Each applied run replaces
+    /// every label of a run that holds a sealed claim, also a newer one:
+    /// relabel afterwards. The dry run needs the maintenance login; run
     /// `--apply` as the table owner. An applied run writes one
     /// `operator.sealed_map_rows_cleared` audit row.
     ClearSealedMapRows {
@@ -3590,8 +3678,8 @@ async fn document_factors_validate(
         Command::WireDocumentFactors {
             out,
             apply,
-            confirm_edges,
-            confirm_claims,
+            confirm_calibration,
+            confirm_plan,
             manifest_out,
             reason,
             max_batches,
@@ -3600,10 +3688,11 @@ async fn document_factors_validate(
             allow_mode_skew,
         } => {
             let o = document_factors::Options {
+                calibration: document_factors::Calibration::read()?,
+                confirm_calibration: confirm_calibration.clone(),
                 modes: document_factors::Modes::read(BIN).await,
                 apply: *apply,
-                confirm_edges: *confirm_edges,
-                confirm_claims: *confirm_claims,
+                confirm_plan: confirm_plan.clone(),
                 out: out.clone(),
                 manifest_out: manifest_out.clone(),
                 reason: reason.clone(),
@@ -3616,9 +3705,16 @@ async fn document_factors_validate(
         }
         Command::ReverseDocumentFactors {
             apply,
+            confirm_calibration,
             allow_mode_skew,
             ..
-        } => (None, *apply, *allow_mode_skew),
+        } => {
+            let calibration = document_factors::Calibration::read()?;
+            if *apply {
+                calibration.confirm(confirm_calibration.as_deref())?;
+            }
+            (None, *apply, *allow_mode_skew)
+        }
         _ => return Ok(None),
     };
     let intent = if writes {
@@ -3689,6 +3785,31 @@ async fn main_inner() -> anyhow::Result<i32> {
             manifest_out: manifest_out.clone(),
         };
         reown_oauth_clients::validate(&o)?;
+        Some(o)
+    } else {
+        None
+    };
+    let retype_agents_opts = if let Command::RetypeAgents {
+        agents_file: Some(file),
+        to: Some(to),
+        reason,
+        apply,
+        confirm_count,
+        confirm_plan,
+        manifest_out,
+        ..
+    } = &cli.command
+    {
+        let o = retype_agents::Options {
+            agents: operator::read_ids_file(file)?,
+            to: *to,
+            reason: reason.clone(),
+            apply: *apply,
+            confirm_count: *confirm_count,
+            confirm_plan: confirm_plan.clone(),
+            manifest_out: manifest_out.clone(),
+        };
+        retype_agents::validate(&o)?;
         Some(o)
     } else {
         None
@@ -4355,6 +4476,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     // paper-correct's options, likewise refused before any connection.
     let paper_correct_opts = if let Command::PaperCorrect {
         paper,
+        doi,
         title,
         journal,
         reason,
@@ -4363,6 +4485,7 @@ async fn main_inner() -> anyhow::Result<i32> {
     {
         let o = paper_correct::Options {
             paper: *paper,
+            doi: doi.clone(),
             title: title.clone(),
             journal: journal.clone(),
             reason: reason.clone(),
@@ -5346,6 +5469,7 @@ async fn main_inner() -> anyhow::Result<i32> {
                 for (table, n) in &rows.memberships {
                     println!("{verb} {n} {table} row(s)");
                 }
+                println!("{verb} {} Atlas document(s)", rows.atlas_levels);
                 Ok(0)
             }
         },
@@ -5865,6 +5989,9 @@ async fn main_inner() -> anyhow::Result<i32> {
             for row in report.rows.iter().take(limit) {
                 println!("{row}");
             }
+            for row in report.no_edge.iter().take(limit) {
+                println!("{}", row.no_edge_line());
+            }
             println!("{report}");
             Ok(if report.rows.is_empty() { 0 } else { 3 })
         }
@@ -6091,6 +6218,30 @@ async fn main_inner() -> anyhow::Result<i32> {
             let who = client_scope::Operator::of_this_process(db.session_user.clone());
             let o = reown_oauth_clients::run(&mut conn, &opts, &who).await?;
             for line in reown_oauth_clients::describe(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
+        }
+        Command::RetypeAgents {
+            reverse: true,
+            manifest,
+            reason,
+            apply,
+            ..
+        } => {
+            let manifest = manifest.expect("clap: --reverse requires --manifest");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o = retype_agents::reverse(&mut conn, &manifest, &reason, apply, &who).await?;
+            for line in retype_agents::describe_reverse(&o) {
+                println!("{line}");
+            }
+            Ok(o.exit_code())
+        }
+        Command::RetypeAgents { .. } => {
+            let opts = retype_agents_opts.expect("built above");
+            let who = client_scope::Operator::of_this_process(db.session_user.clone());
+            let o = retype_agents::run(&mut conn, &opts, &who).await?;
+            for line in retype_agents::describe(&o) {
                 println!("{line}");
             }
             Ok(o.exit_code())
@@ -6368,6 +6519,16 @@ async fn main_inner() -> anyhow::Result<i32> {
                     let date = run_date.unwrap_or(today);
                     hallucination_screen::print_snowballs(db.pool(), viewer, date, &mut stdout)
                         .await?;
+                }
+                HallucinationCheck::Contradictions { viewer, run_date } => {
+                    let date = run_date.unwrap_or(today);
+                    hallucination_screen::print_contradictions(
+                        db.pool(),
+                        viewer,
+                        date,
+                        &mut stdout,
+                    )
+                    .await?;
                 }
             }
             Ok(0)

@@ -29,8 +29,9 @@
 //!   claim is a structural node (thesis, section or paragraph,
 //!   `properties.level` 0-2), with the named code `STRUCTURAL_ENDPOINT` in
 //!   `data.code`, and when the verifier declined the pair when it was last
-//!   asked, with the code `VERIFIER_DECLINED`. Both arms refuse a row that is already decided, matching
-//!   the HTTP route's 409. Refused on a read-only server, at dispatch like
+//!   asked, with the code `VERIFIER_DECLINED`, or that call failed, with the
+//!   code `VERIFIER_FAILED`. Both arms refuse a row that is already decided,
+//!   matching the HTTP route's 409. Refused on a read-only server, at dispatch like
 //!   every write tool, and here again for a direct caller.
 //! - `retire_match_candidate`: the undo of a promotion, and a SEPARATE tool
 //!   because it carries `claims:admin`. It retracts the matcher edge together
@@ -46,7 +47,9 @@ use crate::errors::{internal_error, invalid_params, parse_uuid, McpError};
 use crate::server::EpiGraphMcpFull;
 use crate::types::*;
 
-use epigraph_db::repos::match_candidate::{STRUCTURAL_ENDPOINT, VERIFIER_DECLINED};
+use epigraph_db::repos::match_candidate::{
+    STRUCTURAL_ENDPOINT, VERIFIER_DECLINED, VERIFIER_FAILED,
+};
 use epigraph_db::{ClaimRepository, DecideOutcome, MatchCandidateRepo};
 
 fn success_json(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
@@ -64,6 +67,8 @@ struct CandidateOut {
     status: String,
     /// The verifier was last asked about the pair and gave no verdict.
     verifier_declined: bool,
+    /// The last call to the verifier about the pair failed.
+    verifier_failed: bool,
     verifier_verdict: Option<String>,
     verifier_rationale: Option<String>,
     matcher_run_id: Option<String>,
@@ -79,6 +84,7 @@ fn row_to_out(r: epigraph_db::MatchCandidateRow) -> CandidateOut {
         score: r.score,
         status: r.status,
         verifier_declined: r.verifier_declined,
+        verifier_failed: r.verifier_failed,
         verifier_verdict: r.verifier_verdict,
         verifier_rationale: r.verifier_rationale,
         matcher_run_id: r.matcher_run_id.map(|u| u.to_string()),
@@ -258,6 +264,19 @@ fn refuse_if_lost_race(candidate_id: uuid::Uuid, outcome: DecideOutcome) -> Resu
             .into(),
             data: Some(serde_json::json!({
                 "code": VERIFIER_DECLINED,
+                "retryable": false,
+            })),
+        }),
+        DecideOutcome::VerifierFailed => Err(McpError {
+            code: ErrorCode::INVALID_PARAMS,
+            message: format!(
+                "{VERIFIER_FAILED}: cannot promote candidate {candidate_id}: the last call to \
+                 the verifier about this pair failed, so how the claims relate is not known; \
+                 nothing was written. Reject it, or promote it once it has a new verdict."
+            )
+            .into(),
+            data: Some(serde_json::json!({
+                "code": VERIFIER_FAILED,
                 "retryable": false,
             })),
         }),

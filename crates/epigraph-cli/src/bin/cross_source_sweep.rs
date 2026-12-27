@@ -4,7 +4,8 @@
 //! days, runs the matching pipeline against them, optionally applies the
 //! promotions, and stamps `claims.last_match_scan_at` so the next sweep
 //! advances. Output is a single JSON line on stdout, easy to feed into
-//! scheduled-job logs.
+//! scheduled-job logs. It exits 0, 1 when the run failed (a run in which the
+//! model gave no usable verdict on any pair included), or [`NEEDS_ATTENTION`].
 //!
 //! `--recent` (backlog efc1d318) switches the seed selection to the post-write
 //! drain: current, never-scanned, embedded, non-status claims created within
@@ -24,7 +25,13 @@ use epigraph_engine::matching::calibration::MatcherConfig;
 use epigraph_engine::matching::pipeline::{NoUsableVerdict, RunReport};
 use epigraph_engine::matching::verifier::{Verdict, VerifierClient};
 use std::num::NonZeroUsize;
+use std::process::ExitCode;
 use uuid::Uuid;
+
+/// The exit status of a run that ended normally, stamped the seeds it finished,
+/// and has something to report ([`RunReport::attention`]). Not 2, which is
+/// clap's for a usage error.
+const NEEDS_ATTENTION: u8 = 3;
 
 /// Stub verifier for `--count-only`: **no answer** for every pair, so the band
 /// distribution can be measured without spending LLM tokens and without the
@@ -144,8 +151,17 @@ fn report_of(
     }
 }
 
+/// How the run ends, its report being printed.
+fn exit_of(attention: &[&str], failure: Option<NoUsableVerdict>) -> anyhow::Result<ExitCode> {
+    match failure {
+        Some(none) => Err(none.into()),
+        None if attention.is_empty() => Ok(ExitCode::SUCCESS),
+        None => Ok(ExitCode::from(NEEDS_ATTENTION)),
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
 
     // --count-only forces dry-run (no edges written) and a stub verifier.
@@ -263,6 +279,16 @@ async fn main() -> anyhow::Result<()> {
             report.unasked_pairs.len()
         );
     }
+    let attention = report.attention();
+    if !attention.is_empty() {
+        eprintln!(
+            "cross_source_sweep: needs attention: {} ({} pair(s) whose call failed, {} of them \
+             parked)",
+            attention.join(", "),
+            report.failed_pairs.len(),
+            report.parked_pairs.len()
+        );
+    }
 
     println!(
         "{}",
@@ -317,8 +343,14 @@ async fn main() -> anyhow::Result<()> {
             // earlier run settled that way, which were not asked about.
             "unanswered":      report.unanswered_pairs.len(),
             "failed_pairs":    report.failed_pairs,
+            // Of the failed ones, those this run was the last to ask about, and
+            // the pairs earlier runs parked. They are not compared.
+            "parked_pairs":    report.parked_pairs,
+            "parked_before":   report.parked_before,
             "given_up":        report.given_up_pairs.len(),
             "declined_before": report.declined_before,
+            // Verdicts the model gave in this run, stored ones not included.
+            "verdicts_given":  report.verdicts_given,
             // Verifier model calls, the cap on them, whether they reached it,
             // and the pairs the run did not get to. Those are in no counter
             // above, and their seeds are left unstamped.
@@ -331,13 +363,15 @@ async fn main() -> anyhow::Result<()> {
             // whether the model answered the control question (null: not asked).
             "no_usable_verdict": failure.is_some(),
             "control_answered":  report.control_answered,
+            // Why a run that ended normally exits 3; empty for exit 0.
+            "attention":         attention,
             "apply":         auto_promote,
             "count_only":    args.count_only,
             "recent":        args.recent,
             "window_secs":   args.recent.then_some(args.window.as_secs()),
         })
     );
-    failure.map_or(Ok(()), |none| Err(none.into()))
+    exit_of(&attention, failure)
 }
 
 #[cfg(test)]
@@ -360,6 +394,16 @@ mod tests {
             .to_string();
         assert!(help.contains("--max-model-calls <N>"), "{help}");
         assert!(help.contains("[default: 100]"), "{help}");
+    }
+
+    /// A run that ended normally exits 3 when it has something to report, and 0
+    /// when not. A failed one is an error, which exits 1.
+    #[test]
+    fn a_run_that_needs_attention_exits_three() {
+        // `ExitCode` has no equality.
+        let code = |attention: &[&str]| format!("{:?}", exit_of(attention, None).unwrap());
+        assert_eq!(code(&[]), format!("{:?}", ExitCode::from(0)));
+        assert_eq!(code(&["pairs_parked"]), format!("{:?}", ExitCode::from(3)));
     }
 
     /// Only a run without a usable verdict has a report beside its error.
