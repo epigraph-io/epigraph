@@ -259,8 +259,9 @@
 //! this workflow uses. An atom is one claim for every plan and document with
 //! its text, so one that something else uses stays, as does one the caller may
 //! not share: the plan lists them ([`PlannedWorkflow::operation_atoms_left`]),
-//! and they do not hold the workflow back. A share by ids takes the atoms it
-//! names. `publicize_claims` moves no row.
+//! and they do not hold the workflow back. The same goes for each other version
+//! of an atom. A use counts when the caller can read it. A share by ids takes
+//! the atoms it names. `publicize_claims` moves no row.
 //!
 //! A step added while a plan is shared waits for its rows, and lands in the
 //! group the plan is in then.
@@ -408,7 +409,9 @@ pub async fn publicize_claims(
 /// every claim it shared, the saved revisions it took along (`hull`,
 /// migration 456) included, then the rows of the workflows whose plan the team
 /// can now read whole. With `workflow`, that workflow's rows must move (or be
-/// there already), and `claim_ids` may be empty. See the module doc.
+/// there already), and `claim_ids` may be empty; the versions of its operation
+/// atoms that something else uses stay ([`NamedWorkflow::versions_left`]). See
+/// the module doc.
 ///
 /// # Errors
 /// As [`publicize_claims`]; a `workflow` that may not move is refused as
@@ -420,8 +423,10 @@ pub async fn share_claims_with_team(
     group_id: Uuid,
     reason: &str,
     hull: bool,
-    workflow: Option<Uuid>,
+    workflow: Option<NamedWorkflow<'_>>,
 ) -> Result<Applied, VisibilityActError> {
+    let named = workflow.map(|w| w.id);
+    let stay = workflow.map_or(&[][..], |w| w.versions_left);
     // Module doc, "Lock order". A share that names a workflow comes here with
     // the first two locks held (`lock_workflow_share`), so it only reads which
     // workflows it concerns; one that came to share a claim since then is not
@@ -429,13 +434,26 @@ pub async fn share_claims_with_team(
     //
     // The scoped keys are read before the act deletes the rows, so the
     // revisions it will take along are asked for first.
+    let mut revision_of: HashMap<Uuid, Uuid> = HashMap::new();
     let taken: Vec<Uuid> = if hull {
         ClaimRepository::lock_share_home_group_conn(&mut *conn).await?;
-        claims_taken(&mut *conn, claim_ids, group_id).await?
+        let mut whole = claims_taken(&mut *conn, claim_ids, group_id).await?;
+        if !stay.is_empty() {
+            if let Some(refused) = epigraph_db::preview_refusal("share_claims_with_team", &whole) {
+                return Err(refused.into());
+            }
+        }
+        whole.retain(|o| !stay.contains(&o.claim_id));
+        revision_of.extend(
+            whole
+                .iter()
+                .filter_map(|o| Some((o.claim_id, o.revision_of?))),
+        );
+        whole.into_iter().map(|o| o.claim_id).collect()
     } else {
         claim_ids.to_vec()
     };
-    let plans = plans_concerned(&mut *conn, viewer, &taken, workflow.as_slice()).await?;
+    let plans = plans_concerned(&mut *conn, viewer, &taken, named.as_slice()).await?;
     if workflow.is_none() {
         lock_plans(&mut *conn, &plans).await?;
     }
@@ -448,9 +466,21 @@ pub async fn share_claims_with_team(
             hull,
         };
         let reach = reach_of(&mut *conn, viewer, &taken, Some(share)).await?;
+        // The definer takes every revision along or none. So that some stay, it
+        // is handed the others by id, and the answer says which claim each
+        // belongs to, as the definer does for those it finds.
+        let (ids, hull) = if stay.is_empty() {
+            (claim_ids, hull)
+        } else {
+            (&taken[..], false)
+        };
         applied.results =
-            ClaimRepository::share_with_team_conn(&mut *conn, claim_ids, group_id, reason, hull)
-                .await?;
+            ClaimRepository::share_with_team_conn(&mut *conn, ids, group_id, reason, hull).await?;
+        for o in &mut applied.results {
+            o.revision_of = o
+                .revision_of
+                .or_else(|| revision_of.get(&o.claim_id).copied());
+        }
         refold_moved(
             &mut *conn,
             viewer,
@@ -465,9 +495,19 @@ pub async fn share_claims_with_team(
     if !plans.is_empty() {
         let rows =
             WorkflowRepository::share_rows_conn(&mut *conn, &plans, group_id, reason).await?;
-        applied.workflows = reported_rows("share_claims_with_team", rows, workflow.as_slice())?;
+        applied.workflows = reported_rows("share_claims_with_team", rows, named.as_slice())?;
     }
     Ok(applied)
+}
+
+/// The workflow a share names ([`share_claims_with_team`]).
+#[derive(Debug, Clone, Copy)]
+pub struct NamedWorkflow<'a> {
+    /// Any generation of it.
+    pub id: Uuid,
+    /// Versions of its operation atoms that stay: something else uses them, as
+    /// [`plan`] found.
+    pub versions_left: &'a [Uuid],
 }
 
 /// What an act that ran did.
@@ -503,19 +543,23 @@ async fn lock_workflow_share(
     let taken = if claims.len() > MAX_ACT_CLAIMS {
         Vec::new()
     } else {
-        claims_taken(&mut *conn, &claims, group_id).await?
+        claims_taken(&mut *conn, &claims, group_id)
+            .await?
+            .into_iter()
+            .map(|o| o.claim_id)
+            .collect()
     };
     let plans = plans_concerned(&mut *conn, viewer, &taken, &[workflow]).await?;
     lock_plans(&mut *conn, &plans).await
 }
 
 /// `claim_ids` and the saved revisions a share takes along with them, as the
-/// share's definer answers without acting.
+/// share's definer answers without acting. An id it does not find is left out.
 async fn claims_taken(
     conn: &mut sqlx::PgConnection,
     claim_ids: &[Uuid],
     group_id: Uuid,
-) -> Result<Vec<Uuid>, VisibilityActError> {
+) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
     if claim_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -524,7 +568,6 @@ async fn claims_taken(
             .await?
             .into_iter()
             .filter(|o| o.outcome != "not_found")
-            .map(|o| o.claim_id)
             .collect(),
     )
 }
@@ -1236,10 +1279,66 @@ pub struct PlannedWorkflow {
     /// The id the call named.
     pub workflow_id: Uuid,
     /// The plan's level-3 operation atoms that stay private to another group
-    /// than the target, so its readers will not see them: another workflow or
-    /// a document uses them too, or the caller may not share them. The first
-    /// kind can be shared by `claim_ids`.
+    /// than the target, so its readers will not see them, and the versions of
+    /// them that do: another workflow or a document uses them too, or the
+    /// caller may not share them. The first kind can be shared by `claim_ids`.
+    /// A use the caller cannot read does not count and is not reported.
     pub operation_atoms_left: Vec<Uuid>,
+    /// Those of them the act would otherwise take as saved revisions of an atom
+    /// that goes ([`NamedWorkflow::versions_left`]).
+    #[serde(skip)]
+    versions_left: Vec<Uuid>,
+}
+
+impl PlannedWorkflow {
+    fn named(&self) -> NamedWorkflow<'_> {
+        NamedWorkflow {
+            id: self.workflow_id,
+            versions_left: &self.versions_left,
+        }
+    }
+
+    /// Of `outcomes`, what the act takes with `atoms` (operation atoms only
+    /// this workflow uses): a saved revision of one that something else uses
+    /// stays, by the test the atoms themselves passed, and is listed.
+    async fn leave_used_versions(
+        &mut self,
+        conn: &mut sqlx::PgConnection,
+        viewer: &epigraph_db::visibility::Viewer,
+        atoms: &[Uuid],
+        outcomes: &mut Vec<VisibilityActOutcome>,
+    ) -> Result<(), VisibilityActError> {
+        let versions = revisions_of(atoms, outcomes);
+        self.versions_left =
+            WorkflowRepository::atoms_used_elsewhere(conn, viewer, self.workflow_id, &versions)
+                .await?;
+        outcomes.retain(|o| !self.versions_left.contains(&o.claim_id));
+        self.operation_atoms_left.extend(&self.versions_left);
+        self.operation_atoms_left.sort_unstable();
+        self.operation_atoms_left.dedup();
+        Ok(())
+    }
+}
+
+/// The saved revisions in `outcomes` that belong to one of `atoms`, over any
+/// number of steps: the definer names for each the claim it was reached from,
+/// which may be a revision itself.
+fn revisions_of(atoms: &[Uuid], outcomes: &[VisibilityActOutcome]) -> Vec<Uuid> {
+    let mut found: HashSet<Uuid> = atoms.iter().copied().collect();
+    let mut out = Vec::new();
+    loop {
+        let more: Vec<Uuid> = outcomes
+            .iter()
+            .filter(|o| o.revision_of.is_some_and(|of| found.contains(&of)))
+            .map(|o| o.claim_id)
+            .filter(|id| !found.contains(id))
+            .collect();
+        if more.is_empty() {
+            return out;
+        }
+        found.extend(&more);
+        out.extend(more);
+    }
 }
 
 /// A claim the act would take, and how the walk reached it.
@@ -1669,7 +1768,8 @@ pub async fn plan(
     act: WideningAct,
     target: &ActTarget,
 ) -> Result<VisibilityPlan, VisibilityActError> {
-    let mut workflow = None;
+    let mut workflow: Option<PlannedWorkflow> = None;
+    let mut atoms_taken = Vec::new();
     let plan_ids: Vec<Uuid>;
     let selection = match target {
         ActTarget::Ids(_) | ActTarget::Workflow(_) => {
@@ -1695,6 +1795,7 @@ pub async fn plan(
                         for atom in found.own_atoms {
                             if may.get(&atom).is_some_and(|o| accepted(&o.outcome)) {
                                 take.push(atom);
+                                atoms_taken.push(atom);
                             } else {
                                 left.push(atom);
                             }
@@ -1705,6 +1806,7 @@ pub async fn plan(
                     workflow = Some(PlannedWorkflow {
                         workflow_id: *id,
                         operation_atoms_left: left,
+                        versions_left: Vec::new(),
                     });
                     plan_ids = take;
                     &plan_ids
@@ -1712,13 +1814,18 @@ pub async fn plan(
                 ActTarget::Ids(ids) => ids,
                 ActTarget::Selection(_) => unreachable!("matched above"),
             };
-            let outcomes = act.preview(&mut *conn, ids).await?;
+            let mut outcomes = act.preview(&mut *conn, ids).await?;
             if let Some(o) = outcomes.iter().find(|o| o.outcome == "not_found") {
                 return Err(DbError::NotFound {
                     entity: "claim".to_string(),
                     id: o.claim_id,
                 }
                 .into());
+            }
+            if let Some(named) = &mut workflow {
+                named
+                    .leave_used_versions(&mut *conn, viewer, &atoms_taken, &mut outcomes)
+                    .await?;
             }
             let (claims, boundaries): (Vec<_>, Vec<_>) =
                 outcomes.iter().partition(|o| accepted(&o.outcome));
@@ -1970,7 +2077,7 @@ pub async fn act(
                     viewer,
                     act,
                     &planned.named_ids(),
-                    workflow,
+                    planned.workflow.as_ref().map(PlannedWorkflow::named),
                     &movers,
                     reason,
                 )
@@ -2052,7 +2159,8 @@ pub async fn act(
             })
             .into());
     }
-    let applied = apply(&mut *conn, viewer, act, &named, workflow, reason).await?;
+    let of = planned.workflow.as_ref().map(PlannedWorkflow::named);
+    let applied = apply(&mut *conn, viewer, act, &named, of, reason).await?;
     done(conn, viewer, act, Some(planned), applied).await
 }
 
@@ -2083,7 +2191,7 @@ async fn trial(
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
-    workflow: Option<Uuid>,
+    workflow: Option<NamedWorkflow<'_>>,
     movers: &[Uuid],
     reason: &str,
 ) -> Result<(PlanEffects, Vec<AuthorOutcome>), VisibilityActError> {
@@ -2210,7 +2318,7 @@ async fn trial_body(
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
-    workflow: Option<Uuid>,
+    workflow: Option<NamedWorkflow<'_>>,
     movers: &[Uuid],
     reason: &str,
     limit: i64,
@@ -2237,7 +2345,7 @@ async fn apply(
     viewer: &epigraph_db::visibility::Viewer,
     act: WideningAct,
     ids: &[Uuid],
-    workflow: Option<Uuid>,
+    workflow: Option<NamedWorkflow<'_>>,
     reason: &str,
 ) -> Result<Applied, VisibilityActError> {
     ClaimRepository::clear_author_outcomes_conn(&mut *conn).await?;
@@ -2309,6 +2417,27 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part:?} is missing: {text}");
         }
+    }
+
+    /// A revision of a revision of an atom is a version of it; a step's is not.
+    #[test]
+    fn versions_of_an_atom_are_found_over_any_number_of_steps() {
+        let id = |n: u128| Uuid::from_u128(n);
+        let row = |n: u128, of: Option<u128>| VisibilityActOutcome {
+            claim_id: id(n),
+            outcome: "share".to_string(),
+            revision_of: of.map(Uuid::from_u128),
+        };
+        let rows = [
+            row(1, Some(2)),
+            row(2, Some(3)),
+            row(3, None),
+            row(4, Some(5)),
+            row(5, None),
+        ];
+        let mut found = revisions_of(&[id(3)], &rows);
+        found.sort_unstable();
+        assert_eq!(found, vec![id(1), id(2)]);
     }
 
     /// A deadlock during the refold, which reports text, asks for a retry as

@@ -652,8 +652,10 @@ A hierarchical plan is a `workflows` row, its `executes` edges and the claims th
 * **Operation atoms (level 3)** go along with `workflow_id` when only this workflow uses them, and
   come back with the undo. An atom is one claim for every plan and document with that text, so one
   that another workflow executes, a claim outside the plan decomposes to or a paper links stays, and
-  so does one the caller may not share. Neither holds the workflow back;
-  `plan.workflow.operation_atoms_left` lists them (`claim_ids` shares the first kind). A teammate's
+  so does one the caller may not share. Each other version of an atom is judged the same way.
+  Neither holds the workflow back; `plan.workflow.operation_atoms_left` lists them (`claim_ids`
+  shares the first kind). A use counts when the caller can read the link it is made over. Any other
+  use is not mentioned, and the atom goes with the workflow as if it were not there. A teammate's
   generation that repeats an atom the team cannot read gets an atom of the team's own. Atoms count
   towards the 500 claims of one call. A share by ids takes the atoms it names.
 * **The undo** is the answer's `undo`: `narrow_claims {to: "private", claim_ids, workflow_ids}`,

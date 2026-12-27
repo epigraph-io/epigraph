@@ -28,7 +28,8 @@
 //! * a generation or a plan claim the caller cannot read stays, is named
 //!   nowhere, and the answer says only that something was left out;
 //! * the operation atoms only the workflow uses go and come back with it; one
-//!   that is used elsewhere, or that may not move, stays and is listed;
+//!   that is used elsewhere, or that may not move, stays and is listed, and so
+//!   does a version of one;
 //! * its run records and outcome reports go and come back with it;
 //! * the share locks the row before any claim, as a plan edit does;
 //! * a step added while the share runs ends in the group the plan ends in, and
@@ -1450,6 +1451,138 @@ async fn a_share_locks_the_workflows_it_concerns_in_one_id_order(pool: PgPool) {
     let done = sharing.await.expect("then it goes on");
     assert_eq!(outcome_of(&done, high), "shared", "{done}");
     assert_eq!(outcome_of(&done, low), "refused_plan_behind", "{done}");
+}
+
+/// Evolve the operation atom `atom` as alice. The new version.
+async fn evolve_atom(pool: &PgPool, c: &Cast, atom: Uuid, text: &str) -> Uuid {
+    tools::evolve_step::evolve_step(
+        &c.s.server,
+        &viewer(pool, c.alice).await,
+        EvolveStepParams {
+            parent_id: atom.to_string(),
+            canonical_name: None,
+            step_index: None,
+            step_lineage_id: String::new(),
+            content: text.to_string(),
+            edge_type: "supersedes".to_string(),
+            rationale: Some("refined".to_string()),
+            level: Some(3),
+        },
+        Some(&token(c.alice)),
+    )
+    .await
+    .expect("evolve the atom");
+    sqlx::query_scalar("SELECT id FROM claims WHERE content = $1")
+        .bind(text)
+        .fetch_one(pool)
+        .await
+        .expect("the new version")
+}
+
+/// `workflow` executes `claim`, by a link nobody signed.
+async fn executes(pool: &PgPool, workflow: Uuid, claim: Uuid) {
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'workflow', $2, 'claim', 'executes')",
+    )
+    .bind(workflow)
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("executes");
+}
+
+/// A version of an atom is judged as the atom is: one that another workflow
+/// executes stays and is listed, a version only this workflow has goes along,
+/// and a use the caller cannot read is not told of.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_version_of_an_atom_that_is_used_elsewhere_stays_and_is_listed(pool: PgPool) {
+    let c = cast(&pool, "wfv").await;
+    let dave = fixture::seed_human_operator(&pool, "wfv-dave").await;
+    // `used`: by a workflow of alice's own, by one she cannot read, and by one
+    // of her own that uses the OLD version, while the shared one runs the new.
+    for case in ["mine", "hidden", "old"] {
+        let name = format!("wfv-{case}");
+        let wf = ingest(&pool, &c.s, c.alice, c.home, &name, 0).await;
+        let (who, group) = if case == "hidden" {
+            dave
+        } else {
+            (c.alice, c.home)
+        };
+        let other = ingest(&pool, &c.s, who, group, &format!("{name}-other"), 0).await;
+        let atoms = plan_claims(&pool, &[wf], true).await;
+        assert_eq!(atoms.len(), 2, "PRECONDITION: {atoms:?}");
+        let next = evolve_atom(&pool, &c, atoms[0], &format!("{name}: the next version")).await;
+        let last = evolve_atom(&pool, &c, next, &format!("{name}: the one after")).await;
+        let free = evolve_atom(&pool, &c, atoms[1], &format!("{name}: nobody else's")).await;
+        let used = if case == "old" { atoms[0] } else { last };
+        executes(&pool, other, used).await;
+        if case == "old" {
+            executes(&pool, wf, last).await;
+        }
+        let of_the_atom = [atoms[0], next, last, atoms[1], free];
+        let (left, go): (Vec<Uuid>, Vec<Uuid>) = of_the_atom
+            .into_iter()
+            .partition(|id| case != "hidden" && *id == used);
+
+        let dry = share_workflow(&pool, &c.s, c.alice, wf, c.team, true)
+            .await
+            .expect("dry run");
+        let audited = audits(&pool, "claim.shared_with_team").await.len();
+        let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+            .await
+            .expect("share");
+        for said in [&dry, &done] {
+            assert_eq!(
+                uuids(&said["plan"]["workflow"]["operation_atoms_left"]),
+                left.iter().copied().collect(),
+                "{case}: {said}"
+            );
+            let planned = said["plan"]["claims"].to_string();
+            for id in &go {
+                assert!(planned.contains(&id.to_string()), "{case} {id}: {said}");
+            }
+            for id in &left {
+                assert!(!planned.contains(&id.to_string()), "{case} {id}: {said}");
+            }
+            if case == "hidden" {
+                let said = said.to_string();
+                assert!(!said.contains(&other.to_string()), "{said}");
+                assert!(!said.contains(&group.to_string()), "{said}");
+            }
+        }
+        assert_eq!(pairs(&pool, &[], &go).await, only(c.team), "{case}");
+        if !left.is_empty() {
+            assert_eq!(pairs(&pool, &[], &left).await, only(c.home), "{case}");
+        }
+        assert_eq!(outcome_of(&done, wf), "shared", "{case}: {done}");
+        // One act, one audit row, and each revision with the claim it is of.
+        assert_eq!(
+            audits(&pool, "claim.shared_with_team").await.len(),
+            audited + 1,
+            "{case}"
+        );
+        let of = done["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .find(|r| r["claim_id"] == free.to_string())
+            .expect("the free version");
+        assert_eq!(of["revision_of"], atoms[1].to_string(), "{case}: {done}");
+
+        assert_eq!(done["undo"], dry["plan"]["effects"]["undo"], "{case}");
+        let back = take_back(
+            &pool,
+            &c.s,
+            c.alice,
+            strings(&done["undo"]["claim_ids"]),
+            strings(&done["undo"]["workflow_ids"]),
+        )
+        .await
+        .expect("undo");
+        assert_eq!(outcome_of(&back, wf), "returned", "{case}: {back}");
+        assert_eq!(pairs(&pool, &[wf], &of_the_atom).await, only(c.home));
+    }
 }
 
 /// The rows' links are compared with the list the share made, whenever the

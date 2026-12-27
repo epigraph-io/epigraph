@@ -281,7 +281,8 @@ pub struct WorkflowPlanToShare {
     /// Level-3 operation atoms that are, and that nothing but this lineage's
     /// plan uses: they go with it.
     pub own_atoms: Vec<Uuid>,
-    /// Those another workflow, a claim outside the plan or a paper uses too.
+    /// Those another workflow, a claim outside the plan or a paper uses too,
+    /// as far as the caller reads ([`WorkflowRepository::atoms_used_elsewhere`]).
     /// They stay: an atom is one row for every plan and document with its text.
     pub atoms_used_elsewhere: Vec<Uuid>,
 }
@@ -317,24 +318,13 @@ impl WorkflowRepository {
         Ok(q.fetch_all(&mut *conn).await?)
     }
 
-    /// What sharing the lineage of `workflow_id` into `group_id` has to move:
-    /// the plan's claims (`epigraph_workflow_plan_claims`, the definers' own
-    /// definition) that the caller reads and the target does not own, public
-    /// ones aside. `None` when the caller cannot read the workflow.
-    ///
-    /// An atom is used by the workflows that execute it, the claims that
-    /// decompose to it and the papers that link it, over an edge in force that
-    /// the session reads. Where such an edge comes from is not itself
-    /// filtered: a source the caller cannot read still keeps the atom.
-    ///
-    /// # Errors
-    /// Returns `DbError` if a query fails.
-    pub async fn plan_to_share(
+    /// The generations of `workflow_id`'s lineage the caller reads, in id
+    /// order; empty when it cannot read the workflow.
+    async fn lineage_read(
         conn: &mut PgConnection,
         viewer: &Viewer,
         workflow_id: Uuid,
-        group_id: Uuid,
-    ) -> Result<Option<WorkflowPlanToShare>, DbError> {
+    ) -> Result<Vec<Uuid>, DbError> {
         let sql = viewer.splice(
             "SELECT w.id FROM workflows w \
               WHERE w.canonical_name = ( \
@@ -348,46 +338,121 @@ impl WorkflowRepository {
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        let lineage: Vec<Uuid> = q.fetch_all(&mut *conn).await?;
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
+    /// What sharing the lineage of `workflow_id` into `group_id` has to move:
+    /// the plan's claims (`epigraph_workflow_plan_claims`, the definers' own
+    /// definition) that the caller reads and the target does not own, public
+    /// ones aside. `None` when the caller cannot read the workflow. Which atoms
+    /// stay is [`Self::atoms_used_elsewhere`]'s answer.
+    ///
+    /// # Errors
+    /// Returns `DbError` if a query fails.
+    pub async fn plan_to_share(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        workflow_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<Option<WorkflowPlanToShare>, DbError> {
+        let lineage = Self::lineage_read(&mut *conn, viewer, workflow_id).await?;
         if lineage.is_empty() {
             return Ok(None);
         }
         let sql = viewer.splice(
-            "WITH plan AS MATERIALIZED ( \
-                 SELECT p.claim_id, bool_and(p.is_operation) AS op \
-                   FROM public.epigraph_workflow_plan_claims($1) p GROUP BY p.claim_id) \
-             SELECT c.id, p.op, p.op AND EXISTS ( \
-                    SELECT 1 FROM edges e \
-                     WHERE e.target_id = c.id AND e.target_type = 'claim' \
-                       AND (e.valid_to IS NULL OR e.valid_to > now()) \
-                       AND (e.source_type = 'paper' \
-                            OR (e.source_type = 'workflow' AND e.relationship = 'executes' \
-                                AND e.source_id <> ALL($1)) \
-                            OR (e.source_type = 'claim' AND e.relationship = 'decomposes_to' \
-                                AND NOT EXISTS (SELECT 1 FROM plan q \
-                                                 WHERE q.claim_id = e.source_id)))) \
-               FROM plan p \
+            "SELECT c.id, p.op \
+               FROM (SELECT x.claim_id, bool_and(x.is_operation) AS op \
+                       FROM public.epigraph_workflow_plan_claims($1) x \
+                      GROUP BY x.claim_id) p \
                JOIN claims c ON c.id = p.claim_id \
               WHERE c.visibility = 'group' AND c.owner_group_id IS DISTINCT FROM $2 \
                     /* {VISIBILITY:c} */ \
               ORDER BY c.id",
             3,
         );
-        let mut q = sqlx::query_as::<_, (Uuid, bool, bool)>(&sql)
+        let mut q = sqlx::query_as::<_, (Uuid, bool)>(&sql)
             .bind(&lineage)
             .bind(group_id);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        let mut plan = WorkflowPlanToShare::default();
-        for (id, operation, elsewhere) in q.fetch_all(&mut *conn).await? {
-            match (operation, elsewhere) {
-                (false, _) => plan.claims.push(id),
-                (true, false) => plan.own_atoms.push(id),
-                (true, true) => plan.atoms_used_elsewhere.push(id),
-            }
+        let (atoms, claims): (Vec<_>, Vec<_>) = q
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .partition(|(_, operation)| *operation);
+        let ids = |rows: Vec<(Uuid, bool)>| rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let atoms = ids(atoms);
+        let atoms_used_elsewhere = Self::used_outside(&mut *conn, viewer, &lineage, &atoms).await?;
+        Ok(Some(WorkflowPlanToShare {
+            claims: ids(claims),
+            own_atoms: atoms
+                .into_iter()
+                .filter(|a| !atoms_used_elsewhere.contains(a))
+                .collect(),
+            atoms_used_elsewhere,
+        }))
+    }
+
+    /// Those of `atoms` (operation atoms of the lineage of `workflow_id`, and
+    /// versions of them) that something other than that lineage's plan uses,
+    /// in id order: another workflow that executes one, a claim outside the
+    /// plan that decomposes to it, or a paper that links it.
+    ///
+    /// Only a use over an edge in force that the CALLER reads counts. A use the
+    /// caller cannot read keeps nothing back and is not mentioned: an answer
+    /// that listed the atom as used would tell of it.
+    ///
+    /// # Errors
+    /// Returns `DbError` if a query fails.
+    pub async fn atoms_used_elsewhere(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        workflow_id: Uuid,
+        atoms: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        if atoms.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(Some(plan))
+        let lineage = Self::lineage_read(&mut *conn, viewer, workflow_id).await?;
+        Self::used_outside(conn, viewer, &lineage, atoms).await
+    }
+
+    /// [`Self::atoms_used_elsewhere`], outside the plans of `lineage`.
+    async fn used_outside(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        lineage: &[Uuid],
+        atoms: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        if atoms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = viewer.splice(
+            "WITH plan AS MATERIALIZED ( \
+                 SELECT DISTINCT p.claim_id FROM public.epigraph_workflow_plan_claims($1) p) \
+             SELECT c.id FROM claims c \
+              WHERE c.id = ANY($2) /* {VISIBILITY:c} */ \
+                AND EXISTS ( \
+                    SELECT 1 FROM edges e \
+                     WHERE e.target_id = c.id AND e.target_type = 'claim' \
+                       AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */ \
+                       AND (e.source_type = 'paper' \
+                            OR (e.source_type = 'workflow' AND e.relationship = 'executes' \
+                                AND e.source_id <> ALL($1)) \
+                            OR (e.source_type = 'claim' AND e.relationship = 'decomposes_to' \
+                                AND NOT EXISTS (SELECT 1 FROM plan q \
+                                                 WHERE q.claim_id = e.source_id)))) \
+              ORDER BY c.id",
+            3,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql)
+            .bind(lineage)
+            .bind(atoms);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
     }
 
     /// The rows among `workflow_ids` whose group is not the one that now owns a
