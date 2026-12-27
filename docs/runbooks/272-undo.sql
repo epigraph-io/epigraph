@@ -2,8 +2,8 @@
 -- 272-undo.sql: take migration 272 (the bug-report intake marker) back out,
 -- in ONE transaction, on the migration (superuser) DSN.
 --
--- ORDER: run `501-undo.sql` first. This file re-states 211's body over
--- whatever body is there, 501's lock included.
+-- ORDER: run `513-undo.sql` first. This file re-states 211's body over
+-- whatever body is there, 513's lock included.
 --
 -- READ FIRST. Roll back every script that reads the marker table
 -- (`scripts/theme_lib.py::not_intake_owned`) BEFORE this runs; one left on

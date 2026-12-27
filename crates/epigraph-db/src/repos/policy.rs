@@ -84,7 +84,13 @@ impl PolicyRepository {
         visibility: Option<&str>,
         owner_group_id: Option<Uuid>,
     ) -> Result<Uuid, DbError> {
-        ClaimRepository::lock_content_hash_agent(&mut *conn, content_hash, agent_id).await?;
+        // A private row is no answer to a public create of the text, so it leaves
+        // the text's lock alone (`ClaimRepository::lock_claim_create`).
+        if visibility == Some("group") {
+            ClaimRepository::lock_content_hash_agent(&mut *conn, content_hash, agent_id).await?;
+        } else {
+            ClaimRepository::lock_claim_any_visibility(&mut *conn, content_hash, agent_id).await?;
+        }
         let id = sqlx::query_scalar(
             "INSERT INTO claims (content, content_hash, agent_id, truth_value, labels, properties, \
                                  visibility, owner_group_id) \

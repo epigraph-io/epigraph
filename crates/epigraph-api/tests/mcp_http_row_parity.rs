@@ -509,6 +509,8 @@ enum Read {
     Chain,
     Lineage,
     Cited,
+    /// The BBAs on the frame named `frame` (backlog 5d0f3d49).
+    Bbas,
 }
 
 impl Read {
@@ -573,11 +575,23 @@ impl Read {
                 s.get(token, &format!("/api/v1/claims/{id}/provenance"))
                     .await,
             ),
+            Self::Bbas => {
+                let frame = rows.id("frame");
+                let args = json!({"claim_id": id, "frame_id": frame});
+                let path = format!("/api/v1/claims/{id}/bbas?frame_id={frame}");
+                (
+                    s.tool(token, "list_claim_bbas", args)
+                        .await
+                        .rows("list_claim_bbas"),
+                    s.http(token, Method::GET, &path, None).await.rows(&path),
+                )
+            }
         };
         for body in [&mcp, &http] {
             assert_ne!(body["truncated"], true, "{self:?}: a cut answer: {body}");
         }
         let named = match self {
+            Self::Bbas => [&mcp, &http].map(|b| rows.named(&b["items"], "mass_function_id")),
             Self::Neighborhood => [
                 rows.named(&mcp["edges"], "edge_id"),
                 rows.named(&http["edges"], "id"),
@@ -716,6 +730,28 @@ async fn seed_provenance(rows: &mut Rows<'_>, member: Uuid, other: Uuid) {
     for (name, _, _, group) in evidence {
         rows.set_tenancy("evidence", name, group).await;
     }
+
+    // BBAs take their claim's tenancy, so only the evidence a BBA cites hides
+    // it on the public `goal`.
+    let frame = fixture::seed_frame(rows.pool, &format!("row-parity-{}", Uuid::new_v4())).await;
+    rows.record("frame", frame, None);
+    for (name, claim, cites) in [
+        ("goal-bba", "goal", None),
+        ("goal-bba-evidence", "goal", Some("goal-evidence")),
+        ("goal-bba-private", "goal", Some("goal-evidence-private")),
+        ("goal-bba-others", "goal", Some("goal-evidence-others")),
+        ("private-bba", "basis-private", None),
+    ] {
+        let (agent, _) = fixture::seed_agent_with_group(rows.pool, name).await;
+        let id = fixture::seed_mass_function(rows.pool, rows.id(claim), frame, agent).await;
+        sqlx::query("UPDATE mass_functions SET evidence_id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(cites.map(|e| rows.id(e)))
+            .execute(rows.pool)
+            .await
+            .expect("cite the evidence");
+        rows.record(name, id, None);
+    }
 }
 
 /// `(read, asked claim, the member's rows, the non-member's rows)`.
@@ -789,6 +825,13 @@ const READS: &[(Read, &str, &str, &str)] = &[
         "private-trace private-evidence",
         "",
     ),
+    (
+        Read::Bbas,
+        "goal",
+        "goal-bba goal-bba-evidence goal-bba-private",
+        "goal-bba goal-bba-evidence goal-bba-others",
+    ),
+    (Read::Bbas, "basis-private", "private-bba", ""),
 ];
 
 #[sqlx::test(migrations = "../../migrations")]

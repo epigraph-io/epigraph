@@ -206,6 +206,9 @@ fn openstax_cnxml_equations_tex_mode_reaches_the_plan_verbatim() {
     let doc: DocumentExtraction = serde_json::from_str(json)
         .expect("OpenStax --equations=tex fixture must be a valid DocumentExtraction");
     assert_eq!(doc.source.metadata["equation_mode"], "tex");
+    // The parser's own account of the module's 8 <math> elements.
+    assert_eq!(doc.source.metadata["equations"]["total"], 8);
+    assert_eq!(doc.source.metadata["equations"]["marker"], 1);
 
     let plan = build_ingest_plan(&doc);
     assert_no_collisions(&plan);

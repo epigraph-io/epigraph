@@ -9,21 +9,45 @@
 //!
 //! The rule was written for MCP `store_workflow` (backlog 5e54282f): a goal
 //! whose embedding is at or above [`STORE_WORKFLOW_MATCH_THRESHOLD`] cosine
-//! similar to a live workflow's goal, under ANOTHER canonical name and in
-//! exactly the tenancy the store would use, stores nothing and returns that
+//! similar to a live workflow's goal, with the same dates, numbers, versions
+//! and ids (`goal_tokens.rs`, backlog b8dfc935), under ANOTHER canonical
+//! name and in exactly the tenancy the store would use, stores nothing and returns that
 //! workflow's lineage head. Both transports now ask [`matching_workflow_conn`],
 //! so the same input gets the same answer on either.
+
+use std::collections::HashSet;
 
 use epigraph_core::TenancyDecl;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{DbError, WorkflowRepository};
 use uuid::Uuid;
 
+use crate::goal_tokens::same_distinguishing_tokens;
+
 /// Cosine similarity at or above which a store treats a new goal as a
 /// rewording of an existing hierarchical workflow's goal (backlog 5e54282f).
 /// Well above `find_workflow_hierarchical`'s 0.5 search floor: that one finds
 /// candidates, this one refuses to mint a lineage.
+///
+/// Measured with the production embedding model (backlog b8dfc935): the
+/// vectors alone do not separate rewordings from different plans. Goals that
+/// differ only in a date or a number score as high as true rewordings do, so
+/// no value of this constant tells them apart, and raising it would only lose
+/// rewordings. It stays where it is, and [`matching_workflow_conn`] also
+/// requires the two goals to carry the same distinguishing tokens.
 pub const STORE_WORKFLOW_MATCH_THRESHOLD: f64 = 0.90;
+
+/// Rows in the first page of candidates; each further page is ten times larger.
+const FIRST_PAGE: i64 = 10;
+
+/// The new lineage a store or ingest is about to mint.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkflowGoalQuery<'a> {
+    pub canonical_name: &'a str,
+    pub goal: &'a str,
+    /// The embedding of `goal`.
+    pub qvec: &'a [f32],
+}
 
 /// A lineage head [`matching_workflow_conn`] found for a reworded goal.
 #[derive(Debug, Clone)]
@@ -87,9 +111,10 @@ pub async fn lineage_name_taken_conn(
 
 /// The live (not retired, `truth_value >= 0.3`) hierarchical workflow LINEAGE HEAD whose
 /// goal (or the goal of an earlier generation of its lineage) is the most
-/// similar to `qvec`, when that clears [`STORE_WORKFLOW_MATCH_THRESHOLD`]
-/// under a canonical_name other than `canonical_name`, AND the head has
-/// exactly the tenancy this store would give a new lineage.
+/// similar to `query.qvec`, when that clears [`STORE_WORKFLOW_MATCH_THRESHOLD`]
+/// under a canonical_name other than `query.canonical_name`, AND the goals
+/// carry the same distinguishing tokens, AND the head has exactly the tenancy
+/// this store would give a new lineage.
 ///
 /// Runs on `conn`, a transaction STAMPED from the caller (the principal the
 /// store writes as), with `caller_viewer` that principal's viewer; it writes
@@ -109,6 +134,20 @@ pub async fn lineage_name_taken_conn(
 /// resolved (an unbound author), nothing is matched and the ingest reports
 /// its own refusal.
 ///
+/// # The token rule
+///
+/// Two goals whose dates, numbers, versions or ids differ are different plans
+/// however similar their vectors (`goal_tokens.rs`, which also says why
+/// a token on one side only is a difference). Both goals a match rests on are
+/// held to it: the hit's, whose vector is the similar one, and the lineage
+/// head's, the plan the caller would be sent to.
+///
+/// # A ruled-out candidate hides nothing
+///
+/// A series of dated plans can fill any fixed number of nearest rows, so a
+/// page that is full and still at or above the threshold at its end is
+/// followed by a larger one, until the candidates run out.
+///
 /// # Heads, not generations
 ///
 /// The search covers every generation, and each hit is resolved to the head
@@ -118,7 +157,7 @@ pub async fn lineage_name_taken_conn(
 ///
 /// # An identical goal is not a match
 ///
-/// `None` whenever a row named `canonical_name` itself exists, readable or
+/// `None` whenever a row named `query.canonical_name` itself exists, readable or
 /// not, embedded or not, live or deprecated: an identical goal stays the
 /// ingest's own business (its idempotent `already_ingested` no-op, or its
 /// refusal of a name with rows the caller cannot read), never a match to
@@ -133,8 +172,7 @@ pub async fn matching_workflow_conn(
     caller_viewer: &Viewer,
     caller: Uuid,
     declared: Option<TenancyDecl>,
-    canonical_name: &str,
-    qvec: &[f32],
+    query: WorkflowGoalQuery<'_>,
 ) -> Result<Option<WorkflowGoalMatch>, DbError> {
     let target = match declared {
         Some(d) => d,
@@ -155,63 +193,85 @@ pub async fn matching_workflow_conn(
         return Ok(None);
     };
 
-    if lineage_name_taken_conn(&mut *conn, canonical_name).await? {
+    if lineage_name_taken_conn(&mut *conn, query.canonical_name).await? {
         return Ok(None);
     }
-    let hits = WorkflowRepository::search_hierarchical_by_embedding_scored(
-        &mut *conn,
-        caller_viewer,
-        &epigraph_db::pgvector_literal(qvec),
-        0.3,
-        10,
-        None,
-    )
-    .await?;
+    let qvec = epigraph_db::pgvector_literal(query.qvec);
 
-    let mut seen: Vec<String> = Vec::new();
-    for hit in hits
-        .into_iter()
-        .filter(|h| h.similarity >= STORE_WORKFLOW_MATCH_THRESHOLD)
-    {
-        if seen.contains(&hit.canonical_name) {
-            continue;
+    let mut limit = FIRST_PAGE;
+    let mut rows_seen: HashSet<Uuid> = HashSet::new();
+    let mut lineages_seen: HashSet<String> = HashSet::new();
+    loop {
+        let hits = WorkflowRepository::search_hierarchical_by_embedding_scored(
+            &mut *conn,
+            caller_viewer,
+            &qvec,
+            0.3,
+            limit,
+            None,
+        )
+        .await?;
+        let more = i64::try_from(hits.len()).is_ok_and(|n| n >= limit)
+            && hits
+                .last()
+                .is_some_and(|h| h.similarity >= STORE_WORKFLOW_MATCH_THRESHOLD);
+
+        for hit in hits
+            .into_iter()
+            .filter(|h| h.similarity >= STORE_WORKFLOW_MATCH_THRESHOLD)
+        {
+            // Rules out this row only: another generation of the lineage may
+            // carry the tokens.
+            if !rows_seen.insert(hit.id) || !same_distinguishing_tokens(query.goal, &hit.goal) {
+                continue;
+            }
+            if !lineages_seen.insert(hit.canonical_name.clone()) {
+                continue;
+            }
+            if WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, &hit.canonical_name)
+                .await?
+            {
+                continue;
+            }
+            let Some(head_id) =
+                WorkflowRepository::head_by_canonical(&mut *conn, &hit.canonical_name).await?
+            else {
+                continue;
+            };
+            let Some(head) =
+                WorkflowRepository::row_as_viewer(&mut *conn, caller_viewer, head_id).await?
+            else {
+                continue;
+            };
+            // Live is `retired_at IS NULL` (backlog 99f6dd92); a retired head is
+            // never matched, whatever its belief. The 0.3 belief floor stays.
+            if head.retired_at.is_some() || head.truth_value < 0.3 {
+                continue;
+            }
+            if !same_distinguishing_tokens(query.goal, &head.goal) {
+                continue;
+            }
+            let Some((visibility, owner_group_id)) =
+                WorkflowRepository::tenancy_as_viewer(&mut *conn, caller_viewer, head_id).await?
+            else {
+                continue;
+            };
+            if visibility != target_visibility || owner_group_id != target_owner {
+                continue;
+            }
+            return Ok(Some(WorkflowGoalMatch {
+                id: head.id,
+                canonical_name: head.canonical_name,
+                generation: head.generation,
+                goal: head.goal,
+                similarity: hit.similarity,
+                visibility,
+                owner_group_id,
+            }));
         }
-        seen.push(hit.canonical_name.clone());
-        if WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, &hit.canonical_name).await? {
-            continue;
+        if !more {
+            return Ok(None);
         }
-        let Some(head_id) =
-            WorkflowRepository::head_by_canonical(&mut *conn, &hit.canonical_name).await?
-        else {
-            continue;
-        };
-        let Some(head) =
-            WorkflowRepository::row_as_viewer(&mut *conn, caller_viewer, head_id).await?
-        else {
-            continue;
-        };
-        // Live is `retired_at IS NULL` (backlog 99f6dd92); a retired head is
-        // never matched, whatever its belief. The 0.3 belief floor stays.
-        if head.retired_at.is_some() || head.truth_value < 0.3 {
-            continue;
-        }
-        let Some((visibility, owner_group_id)) =
-            WorkflowRepository::tenancy_as_viewer(&mut *conn, caller_viewer, head_id).await?
-        else {
-            continue;
-        };
-        if visibility != target_visibility || owner_group_id != target_owner {
-            continue;
-        }
-        return Ok(Some(WorkflowGoalMatch {
-            id: head.id,
-            canonical_name: head.canonical_name,
-            generation: head.generation,
-            goal: head.goal,
-            similarity: hit.similarity,
-            visibility,
-            owner_group_id,
-        }));
+        limit = limit.saturating_mul(10);
     }
-    Ok(None)
 }

@@ -28,7 +28,7 @@
 use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "backfill_dedup_identity_edges",
     about = "Write the missing dedup identity edge of each legacy fuzzy_dedup_claims duplicate \

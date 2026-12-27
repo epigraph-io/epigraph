@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use epigraph_crypto::{AgentSigner, SignatureScheme, SignatureVerifier, SignedEntity};
 use epigraph_db::repos::EdgeSigningKey;
-use epigraph_db::ClaimRepository;
+use epigraph_db::{ClaimRepository, TEXT_LOCK_HOLDER};
 use epigraph_ingest::common::ids::{compound_content_hash, content_hash};
 use epigraph_ingest::common::schema::ThesisDerivation;
 use epigraph_ingest::workflow::builder::build_ingest_plan;
@@ -169,33 +169,30 @@ async fn a_workflow_ingest_signs_its_claims_with_the_callers_key(pool: PgPool) {
 }
 
 /// With the LOWEST key of the plan held elsewhere, the ingest waits on it
-/// holding no other pair and before it writes the `workflows` row.
+/// holding no other dedup lock and before it writes the `workflows` row. The
+/// plan is public, so its claims' locks are their texts'.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_workflow_ingest_takes_every_new_pair_first_in_key_order(pool: PgPool) {
-    let ids = ingest(&pool, "calibration-workflow", None).await;
-    let author: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
-        .bind(ids[0])
-        .fetch_one(&pool)
-        .await
-        .expect("the ingest's author");
-
+async fn a_workflow_ingest_takes_every_dedup_lock_first_in_key_order(pool: PgPool) {
     let plan = build_ingest_plan(&extraction("locked-workflow"));
     let mut keys = Vec::new();
     for c in &plan.claims {
-        keys.push((key_of(&pool, &c.content_hash, author).await, c.content_hash));
+        let key = key_of(&pool, &c.content_hash, TEXT_LOCK_HOLDER).await;
+        keys.push((key, c.content_hash));
     }
     keys.sort_unstable();
     let (lowest, hash) = keys[0];
 
     let mut holder = pool.begin().await.expect("holder");
-    ClaimRepository::lock_content_hash_agent(&mut holder, &hash, author)
+    ClaimRepository::lock_content_hash_agent(&mut holder, &hash, TEXT_LOCK_HOLDER)
         .await
-        .expect("hold the lowest pair");
+        .expect("hold the lowest text");
     let writer = pool.clone();
     let task = tokio::spawn(async move { ingest(&writer, "locked-workflow", None).await });
-    let (key, held) = waiter(&pool).await.expect("the ingest waits on a pair");
+    let (key, held) = waiter(&pool)
+        .await
+        .expect("the ingest waits on a dedup lock");
     assert_eq!(key, i64::from(lowest) & 0xffff_ffff, "on the lowest key");
-    assert!(held.is_empty(), "holding no other pair: {held:?}");
+    assert!(held.is_empty(), "holding no other dedup lock: {held:?}");
     let touched: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_locks l WHERE l.granted \
             AND l.relation = 'workflows'::regclass AND l.mode = 'RowExclusiveLock' \
@@ -216,7 +213,7 @@ async fn a_workflow_ingest_takes_every_new_pair_first_in_key_order(pool: PgPool)
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn add_step_locks_its_pair_before_the_plan_and_signs_the_step(pool: PgPool) {
+async fn add_step_takes_its_dedup_locks_before_the_plan_and_signs_the_step(pool: PgPool) {
     let name = "add-step-workflow";
     let ids = ingest(&pool, name, None).await;
     let caller: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
@@ -230,15 +227,16 @@ async fn add_step_locks_its_pair_before_the_plan_and_signs_the_step(pool: PgPool
         .await
         .expect("the workflow");
 
-    for keyed in [true, false] {
+    // The pair, then the text: a step of a public workflow is public.
+    for (keyed, lock) in [(true, caller), (false, TEXT_LOCK_HOLDER)] {
         let (signer, signer_id) = registered_signer(&pool).await;
         let public_key = signer.public_key();
         let text = format!("Added step, keyed {keyed}");
         let hash = compound_content_hash(&content_hash(&text), name);
         let mut holder = pool.begin().await.expect("holder");
-        ClaimRepository::lock_content_hash_agent(&mut holder, &hash, caller)
+        ClaimRepository::lock_content_hash_agent(&mut holder, &hash, lock)
             .await
-            .expect("hold the pair");
+            .expect("hold the lock");
         let writer = pool.clone();
         let task = tokio::spawn(async move {
             let mut tx = writer.begin().await.expect("begin");
@@ -252,7 +250,7 @@ async fn add_step_locks_its_pair_before_the_plan_and_signs_the_step(pool: PgPool
             tx.commit().await.expect("commit");
             r.step_claim_id
         });
-        waiter(&pool).await.expect("add_step waits on its pair");
+        waiter(&pool).await.expect("add_step waits on its lock");
         // Its plan lock is still free: another plan edit gets it at once.
         let mut probe = pool.begin().await.expect("probe");
         tokio::time::timeout(
@@ -260,7 +258,7 @@ async fn add_step_locks_its_pair_before_the_plan_and_signs_the_step(pool: PgPool
             epigraph_db::WorkflowRepository::lock_for_plan_edit(&mut probe, workflow),
         )
         .await
-        .expect("add_step waits on the pair holding the plan lock")
+        .expect("add_step waits holding the plan lock")
         .expect("plan lock");
         probe.rollback().await.expect("rollback");
         holder.commit().await.expect("release");

@@ -292,11 +292,7 @@ impl OpenAiProvider {
                         .unwrap_or_else(|| self.retry.max_delay.as_secs().max(1)),
                 });
             }
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(EmbeddingError::ApiError {
-                message: error_text,
-                status_code: Some(status.as_u16()),
-            });
+            return Err(crate::refusal::refused("openai", response).await);
         };
 
         let embedding_response: EmbeddingResponse = response.json().await?;

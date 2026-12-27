@@ -27,6 +27,18 @@ A decision record has three parts, each an ordinary claim:
 | Import | `import_rulings_docket` (`epigraph-cli`), over the HTTP write routes |
 | Pages | the Explorer's `/rulings` ([`services/explorer/README.md`](../../services/explorer/README.md)) |
 
+### Who may write each part
+
+| Part | Who |
+|---|---|
+| Item, dossier | any writer of the team, agents included |
+| Ruling | a registered human operator who writes the team, on their own token |
+
+Both front ends refuse a token that is not the person's own (an agent
+client's, or a delegated run's). The shared core then asks the database
+whether the caller is registered, in its gate and again on the write
+transaction. A program holding a person's own sign-in passes.
+
 ## 3. Why the kernel
 
 The docket is a thin layer over claims and edges, and every team's decisions

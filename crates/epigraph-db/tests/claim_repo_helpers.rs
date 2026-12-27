@@ -326,6 +326,64 @@ async fn find_by_content_hash_and_agent_returns_some_when_matching(pool: PgPool)
     assert_eq!(found_agent, agent_id);
 }
 
+/// Several rows of one `(content_hash, agent_id)`: the oldest current one is
+/// returned, before an older retired one, and a retired one only when no
+/// current one is left.
+#[sqlx::test(migrations = "../../migrations")]
+async fn find_by_content_hash_and_agent_prefers_the_oldest_current_row(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let agent_id = Uuid::new_v4();
+    insert_test_agent(&pool, agent_id).await;
+    let content = format!("several rows {}", Uuid::new_v4());
+    let hash = ContentHasher::hash(content.as_bytes());
+
+    // Inserted newest first, so neither insertion order nor its reverse is the
+    // answer: 1h and 2h old are current, 3h old is retired, 0h old is current.
+    let mut ids = std::collections::HashMap::new();
+    for hours in [1, 3, 2, 0] {
+        let id = fixture::seed_public_claim(&pool, agent_id, &content).await;
+        sqlx::query(
+            "UPDATE claims SET content_hash = $2, \
+                    created_at = now() - make_interval(hours => $3) WHERE id = $1",
+        )
+        .bind(id)
+        .bind(hash.as_slice())
+        .bind(hours)
+        .execute(&pool)
+        .await
+        .expect("shape the row");
+        ids.insert(hours, id);
+    }
+    let retire = |id: Uuid| {
+        sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+    };
+    retire(ids[&3]).await.expect("retire the oldest");
+
+    let mut conn = pool.acquire().await.expect("acquire conn");
+    // Then retire each answer in turn: the next current one follows, and with
+    // none left the oldest retired one.
+    for (hours, current) in [(2, true), (1, true), (0, true), (3, false)] {
+        let found = ClaimRepository::find_by_content_hash_and_agent(
+            &mut conn,
+            &viewer,
+            hash.as_slice(),
+            agent_id,
+        )
+        .await
+        .expect("find call")
+        .expect("a row");
+        let id: Uuid = found.id.into();
+        assert_eq!(
+            (id, found.is_current),
+            (ids[&hours], current),
+            "{hours}h old"
+        );
+        retire(id).await.expect("retire the answer");
+    }
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // create_strict — pre-107 (no constraint)
 // ────────────────────────────────────────────────────────────────────────────

@@ -170,6 +170,13 @@ const EXEMPT: &[(&str, &str)] = &[
          sibling job exports that variable.",
     ),
     (
+        "scripts/schema_diff.py",
+        "Read-only comparison of two databases' catalogs, each named by its own variable \
+         (SCHEMA_DIFF_TARGET_DSN, SCHEMA_DIFF_REFERENCE_DSN), in a read-only transaction. It \
+         reads no row of a table, so row security has nothing to filter, and any login can run \
+         it. MAINTENANCE_DATABASE_URL names one database and would hand it a writing role.",
+    ),
+    (
         "scripts/lib/tiered_enrichment.py",
         "Single-claim debug lookup by operator-supplied UUID, on a login the operator names \
          with --database-url (required; not read from the environment). Not a corpus \
@@ -181,6 +188,13 @@ const EXEMPT: &[(&str, &str)] = &[
          CI-provisioned disposable database named by DEDUP_TEST_DATABASE_URL, refuses any \
          name not ending in _test, and seeds and removes its own claims as the harness \
          superuser. The screen under test runs on the maintenance login (tests/db_roles.py).",
+    ),
+    (
+        "scripts/tests/test_schema_diff_db.py",
+        "A pytest DB arm, not an operator script: it refuses a DEDUP_TEST_DATABASE_URL that \
+         does not name a test database, creates and drops its own throwaway databases on that \
+         server as the harness superuser, and changes the schema of one of them to see the \
+         script report it.",
     ),
     (
         "scripts/tests/test_audit_claims_content_hash_agent_db.py",

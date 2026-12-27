@@ -191,6 +191,16 @@ pub async fn find_workflow_hierarchical(
     )
     .await;
 
+    // What each `resolved_steps` list may lack, in `get_workflow_plan`'s
+    // counts. A failure fails the call, as the step resolution's does.
+    let mut plan_gaps = if resolve_to_latest {
+        epigraph_ingest_executor::workflow_plan::plan_gaps(&mut read, viewer, &row_ids)
+            .await
+            .map_err(internal_error)?
+    } else {
+        std::collections::HashMap::new()
+    };
+
     let mut workflows: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
     for r in rows {
         let lineage = heads
@@ -235,6 +245,9 @@ pub async fn find_workflow_hierarchical(
             .await
             .map_err(internal_error)?;
             entry["resolved_steps"] = serde_json::to_value(resolved).map_err(internal_error)?;
+            if let Some(gaps) = plan_gaps.remove(&r.id) {
+                entry["plan_gaps"] = serde_json::to_value(gaps).map_err(internal_error)?;
+            }
         }
 
         workflows.push(entry);
@@ -1006,6 +1019,17 @@ pub async fn do_report_hierarchical_outcome_as(
         .begin_as(viewer)
         .await
         .map_err(crate::errors::db_caller_error)?;
+
+    // 0a. The companion's lock, before any row lock below.
+    if let Some(write) = meta.companion {
+        epigraph_service::workflow_outcome::lock_outcome_companion(
+            &mut tx,
+            write.companion.claim.agent_id.as_uuid(),
+            &write.companion.claim.content,
+        )
+        .await
+        .map_err(crate::errors::from_service)?;
+    }
 
     // 0b. A report under a run (migration 425) is held to the generation the
     //     run locked, before anything is written: the run must be the
