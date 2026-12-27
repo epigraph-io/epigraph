@@ -8053,9 +8053,13 @@ the commit that closes it. No block is open.
   security with one bypass-only policy, `tasks_bypass_only`. The application role loses INSERT,
   UPDATE and DELETE (118 section 6's rule for a table without a writer) and keeps SELECT, reading
   zero rows, because `validate_edge_reference` runs as the caller. So an application session can no
-  longer insert or update an edge with a `task` end (23503); existing edges and their readers are
-  unchanged. No row, column or `tenancy_exempt` entry changes. Refuses (55000) over another policy or
-  a tenancy column on the table. A writer needs a new migration that gives the table an owner.
+  longer insert or update an edge with a `task` end (23503). Existing edges stay and keep their
+  readers, but their owner can no longer retract or patch them: count them before the deploy. No
+  row, column or `tenancy_exempt` entry changes. Refuses (55000) over another policy or a tenancy
+  column on the table. A writer needs a new migration that gives the table an owner. **Two
+  corrections to the file's header:** `workflow_id` is a foreign key, to `workflow_executions`; and
+  there is a third reader, `epigraph-api/src/routes/edges.rs::entity_exists`, which asks on the
+  caller's own session whether the task an edge names exists.
   Registered in `state.rs` (`FORCE_PROTECTED_SET`), `docs/runbooks/079-undo.sql` and the
   row-security ratchets. Pinned by `epigraph-db/tests/tasks_maintenance_only_485.rs`. Undo:
   `docs/runbooks/485-undo.sql` (roll the binary back FIRST; it shares no object with another undo).
@@ -8228,6 +8232,13 @@ the commit that closes it. No block is open.
   `epigraph-api/tests/community_membership_scope_test.rs`. **Deploy order:** none against the
   binaries. Undo: `docs/runbooks/508-undo.sql`, before `488-undo.sql`. **Validated on throwaway
   databases only.**
+
+- **506**: `workflow_executions_no_app_delete` (backlog f4d3d65f, a follow-up of 485). The
+  application role loses DELETE on `workflow_executions`, because no code deletes an execution; it
+  keeps SELECT, INSERT and UPDATE. No row, policy or function changes. Pinned by
+  `epigraph-db/tests/tasks_maintenance_only_485.rs` and `app_role_table_lockdown.rs`. Undo:
+  `docs/runbooks/506-undo.sql`, in any order. **Deploy order:** none. **Validated on a throwaway
+  database when written.**
 
 
 
