@@ -732,10 +732,11 @@ pub async fn retire_pending<'e, E: sqlx::PgExecutor<'e>>(
 /// its repair changed, kept beside the applied row it belongs to.
 pub const EVENT_DEDUP_REVERT: &str = "cascade.dedup_revert_record";
 
-/// The event type of the record that a retired claim was a workflow step whose
-/// `executes` edge a replacement took over
+/// The event type of the record that a retired claim was a workflow step with no
+/// mark of its own left on its row or edges
 /// (`claim/mod.rs::record_moved_steps`): the replay of that replacement reads
-/// it to classify the claim as the first run did.
+/// it to classify the claim as the first run did, and a replacement of a later
+/// version reads it to know that version for a step's.
 pub const EVENT_MOVED_STEP: &str = "cascade.moved_step";
 
 /// Keep a dedup repair's revert record, in the transaction of its applied row

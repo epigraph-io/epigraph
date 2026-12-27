@@ -441,6 +441,35 @@ def build_ingest_argv(pr, mirror, endpoint, rev_range, slug, *,
 
 # How much of a failed `ingest_git`'s stderr the log keeps.
 STDERR_LOG_CHARS = 8000
+# How `ingest_git --pr-ingest` begins its error, after its warnings.
+INGEST_ERROR_PREFIX = "pr-ingest failed:"
+
+def stderr_for_log(stderr: str, limit: int = STDERR_LOG_CHARS) -> str:
+    """`stderr` whole when it fits in `limit` characters. Otherwise the error
+    from its first line on, since that line says how many agents are refused and
+    the list follows it, in whole lines up to `limit`, with the number of lines
+    left out on either side. Without an error line, the end of the output."""
+    text = stderr.strip()
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    start = next((i for i, l in enumerate(lines) if l.startswith(INGEST_ERROR_PREFIX)), None)
+    if start is None:
+        return f"[the first {len(text) - limit} characters are not shown]\n{text[-limit:]}"
+    kept, size = [], 0
+    for line in lines[start:]:
+        size += len(line) + 1
+        if size > limit:
+            break
+        kept.append(line)
+    if not kept:  # one line longer than the limit
+        kept = [lines[start][:limit]]
+    later = len(lines) - start - len(kept)
+    if start:
+        kept.insert(0, f"[{start} earlier lines not shown]")
+    if later:
+        kept.append(f"[{later} later lines not shown]")
+    return "\n".join(kept)
 
 def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,
               ingest_git_bin="ingest_git", dry_run=False, author_key_file=None,
@@ -462,10 +491,8 @@ def ingest_pr(pr, mirror, endpoint, slug, *, env=None, github_env=None,
     LOG.info("ingest PR #%s (%s): %s", pr.number, slug, " ".join(argv))
     res = subprocess.run(argv, capture_output=True, text=True, env=env)
     if res.returncode != 0:
-        # The END of stderr: ingest_git prints its warnings first and its error
-        # last, which names each agent an operator has to link.
         LOG.error("ingest PR #%s failed (%s): %s", pr.number, res.returncode,
-                  res.stderr.strip()[-STDERR_LOG_CHARS:])
+                  stderr_for_log(res.stderr))
     return res.returncode
 
 def run_once(cfg: Config, *, dry_run: bool, now: datetime.datetime | None = None) -> tuple[int, int]:

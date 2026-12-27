@@ -45,14 +45,15 @@
 //! `raw_pool_register/uses.rs` records the USE of each of these sites, so a
 //! read traded for a write fails at an unchanged count, and registers in the
 //! same exact form every pool that is not `AppState`'s: a `PgPool` parameter
-//! or struct field, a call that returns a pool, one opened on the spot, and
-//! `src/bin/`.
+//! or struct field, a call that returns a pool or a connection taken from one,
+//! one opened on the spot, and `src/bin/`.
 //!
 //! # What it does not see
 //!
 //! What a function of ANOTHER crate does with the pool it is passed (a repo
 //! built over a clone, the MCP service context `McpWriteHost` builds, whose
-//! register is that crate's).
+//! register is that crate's), or where a connection another crate's function
+//! returns came from.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -169,7 +170,7 @@ const REGISTER: &[(&str, &str, usize, Class, &str)] = &[
     ("routes/papers.rs", "create_paper", 1, ReadsBeforeTheStamp,
         "resolves the caller's home group through a SECURITY DEFINER function, which may mint it; the write is stamped"),
     ("routes/policies.rs", "create_challenge", 2, ReadsBeforeTheStamp,
-        "resolves the registered system agent and its home group, whose viewer then stamps the write: the challenge is the system agent's, not the caller's"),
+        "resolves the registered system agent and its home group, the author and the owner of the challenge; the write is stamped with the caller's viewer"),
     ("routes/policies.rs", "get_challenge", 1, ReadOnly,
         "GET: reads one policy challenge, a public claim, by id"),
     ("routes/submit.rs", "persist_packet", 8, ReadsBeforeTheStamp,

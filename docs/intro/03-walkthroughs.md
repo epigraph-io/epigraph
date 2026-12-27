@@ -106,17 +106,24 @@ service filer" of [`docs/tenancy.md`](../tenancy.md):
    (the run registers its authors). It needs no admin scope.
 
 **The agents the run writes as.** These are the repository's system agent, the
-orchestrator and one agent per git author. Before its first write a live run
-asks the server about each of them (`GET /api/v1/agents/author-naming`). If the
-server would refuse any, the run stops, writes nothing, registers nobody, and
-lists every one of them:
+orchestrator and one agent per git author (a run with `--agent-key per-author`
+has the git authors only). Before its first write a live run asks the server
+about each of them (`GET /api/v1/agents/author-naming`): may this token write
+as the agent, and does it write the group the agent's claims go to by default?
+If the server would refuse any, the run stops, writes nothing, registers
+nobody, and lists every one of them:
 
 ```
 pr-ingest failed: nothing was written: 1 of the 3 agents this run writes as would be refused:
   - git author Ada Example <ada@example.com>: not registered, public_key <64 hex>: linked to no live human operator
 ```
 
-For each agent in the list that a human of yours runs:
+An agent whose packets this token has all stored before does not stop the run,
+so repeating an ingested pull request succeeds and changes nothing, whatever
+has become of its authors since.
+
+For each agent in the list that a human of yours runs, and that is linked to
+nobody:
 
 1. If it is not registered, register its key: `POST /api/v1/agents` with
    `{"public_key": "<64 hex>", "display_name": "<name>"}`. The answer has its
@@ -127,15 +134,35 @@ For each agent in the list that a human of yours runs:
 3. Apply it with `epigraph-operator link --apply` and the same two ids. A link
    is for life: an agent is never moved to another human.
 
-Then repeat the run. An agent answers to the person who runs it, so never link
-an outside contributor's agent to one of your humans. A pull request with a
-commit by such an author is not ingested on an armed server. An agent listed
-as belonging to another human cannot be linked either. The reconciler logs the
-list and tries the pull request again after its backoff.
+Then repeat the run. The other reasons need something else:
 
-Where the binding is not armed, the check admits an author without a link.
-Link the authors there too: an unlinked author's claim goes to that author's
-own group by default, which the token's agent does not write.
+- **Its claims would go to a group this token's agent does not write.** Link
+  the agent if it has no link. If it has one, its default, or its human's, is
+  private or a team the token's agent is not in: point it at the team that owns
+  the history with `epigraph-operator set-default-group`.
+- **Its operator link was retired.** That is permanent, and `epigraph-operator
+  link` leaves the agent retired. For an orchestrator, name another one. For a
+  git author or the system agent the only way is a new author key file, which
+  gives the system agent and every git author a new agent, each to be linked as
+  above. Without that, a pull request with a new commit by the author is not
+  ingested.
+- **Its membership of its own group was revoked.** An operator took its write
+  access away; it stays refused until an operator restores the membership.
+- **It belongs to another human.** It cannot be linked to yours.
+
+An agent answers to the person who runs it, so never link an outside
+contributor's agent to one of your humans. A pull request with a commit by such
+an author is not ingested. The reconciler logs the list and tries the pull
+request again after its backoff.
+
+Link the authors where the binding is not armed too: an unlinked author's claim
+goes to that author's own group, which the token's agent does not write, so the
+run is refused there as well. (A server on a superuser database login, as in
+the quickstart, takes any author while it is unarmed.)
+
+The check covers the authors, not each packet. A packet can still be refused
+later for its signature, for a scope the token lacks, or because a link or a
+membership changed during the run.
 
 ## Three worked entries
 
@@ -289,8 +316,9 @@ re-run finds the same node again instead of making a new one.
 Newest first.
 
 - 2026-12-25 (backlog 95e46610): a live run checks every agent it writes as
-  before its first write and names those the server would refuse; "Before the
-  first live run" has the setup steps.
+  before its first write and names those the server would refuse, for the
+  author or for the group its claims go to; "Before the first live run" has the
+  setup steps and what to do for each reason.
 
 - 2026-12-23: only a claim or PR number listed after a resolving word is
   linked with `RESOLVED_BY` (every mention was before), and all the claims that

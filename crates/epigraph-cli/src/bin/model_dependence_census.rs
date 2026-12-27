@@ -22,6 +22,11 @@
 //!     model_dependence_census --out <findings.jsonl> [--limit N]
 //!         [--attested-only] [--statement-timeout-ms N]
 //!
+//! Each statement is stopped after 5 minutes unless `--statement-timeout-ms`
+//! says otherwise. That does not bound the run: the transaction stays open, and
+//! holds back vacuum, until the last claim is folded. `--limit 0` prints the
+//! number of candidate claims first.
+//!
 //! Run it with the calibration the servers fold under; the summary names the
 //! one it loaded and its profile hash.
 //!
@@ -64,9 +69,10 @@ struct Cli {
     #[arg(long)]
     attested_only: bool,
 
-    /// `SET LOCAL statement_timeout` in the census's transaction, in milliseconds.
-    #[arg(long)]
-    statement_timeout_ms: Option<u64>,
+    /// The time each statement may take, in milliseconds; 0 sets no limit. A
+    /// statement over it ends the run without findings.
+    #[arg(long, default_value_t = 300_000)]
+    statement_timeout_ms: u64,
 }
 
 /// The refusal when MAINTENANCE_DATABASE_URL is unset.
@@ -139,7 +145,7 @@ async fn census(cli: &Cli, file: std::fs::File) -> anyhow::Result<Report> {
         } else {
             ModelSource::default()
         },
-        statement_timeout_ms: cli.statement_timeout_ms,
+        statement_timeout_ms: Some(cli.statement_timeout_ms),
     };
     let mut sink = std::io::BufWriter::new(file);
     let report = run_read_only(conn, viewer, &opts, &mut sink)

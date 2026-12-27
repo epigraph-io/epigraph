@@ -36,9 +36,10 @@
 //! force (`shared_model_only`).
 //!
 //! Neither is a link's marginal effect. A claim's whole change is counted
-//! under one cause, and `shared_model_only` leaves the linking assessments out
-//! of every group, also where they share a model with another one: it is a
-//! lower bound of what shared models alone would change.
+//! under one cause. `shared_model_only` is the effect with the links cut, and
+//! it can be larger or smaller than the candidate's: where the candidate also
+//! groups the assessments against a claim, cutting a link can move the claim
+//! further from its served value.
 //!
 //! # Privacy
 //!
@@ -105,9 +106,9 @@ pub const VARIANTS: [(FamilyRule, AssessmentScope); 4] = [
     (FamilyRule::Model, AssessmentScope::EveryAssessment),
 ];
 
-/// The vendor lines the census knows, each with the names that mean it. A name
-/// counts when a word of the id is it, alone or followed by digits
-/// (`llama3`).
+/// The vendor lines the census knows, each with the names that mean it. A word
+/// of an id is such a name when it is all of the word, or all but a version
+/// (`llama3`, `gpt4o`; not `gpt4all`).
 const VENDOR_LINES: [(&str, &[&str]); 8] = [
     ("claude", &["claude", "opus", "sonnet", "haiku", "fable"]),
     ("gpt", &["gpt", "chatgpt", "codex"]),
@@ -129,22 +130,43 @@ const VENDOR_LINES: [(&str, &[&str]); 8] = [
     ("grok", &["grok"]),
 ];
 
+/// Words that say where a model is served or who made it, and may stand before
+/// its name. A path before the last `/` needs no entry here.
+const ROUTES: [&str; 14] = [
+    "us",
+    "eu",
+    "apac",
+    "global",
+    "anthropic",
+    "openai",
+    "google",
+    "meta",
+    "mistralai",
+    "xai",
+    "bedrock",
+    "vertex",
+    "azure",
+    "ollama",
+];
+
+/// Words that say the model is not known, whatever stands beside them.
+const NOT_A_NAME: [&str; 3] = ["unknown", "default", "none"];
+
 /// The vendor line one word of a model id names.
 fn vendor_of_word(word: &str) -> Option<&'static str> {
-    let name = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    // A version: digits, then at most one letter.
+    let versioned = word
+        .strip_suffix(|c: char| c.is_ascii_alphabetic())
+        .filter(|head| head.ends_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(word);
+    let name = versioned.trim_end_matches(|c: char| c.is_ascii_digit());
     // `o1`, `o3`: a bare `o` names nothing.
     if name == "o" && word.len() > 1 {
         return Some("gpt");
     }
     VENDOR_LINES
         .iter()
-        .find(|(_, names)| {
-            names.iter().any(|n| {
-                *n == name
-                    || (word.starts_with(n)
-                        && word[n.len()..].starts_with(|c: char| c.is_ascii_digit()))
-            })
-        })
+        .find(|(_, names)| names.contains(&name))
         .map(|(line, _)| *line)
 }
 
@@ -196,18 +218,31 @@ fn words(raw: &str) -> Vec<String> {
     words
 }
 
+/// The vendor line of a model id, and the id's words from the model's name on.
+fn named(raw: &str) -> Option<(&'static str, Vec<String>)> {
+    let every = words(raw);
+    if every.iter().any(|w| NOT_A_NAME.contains(&w.as_str())) {
+        return None;
+    }
+    let mut name = words(raw.rsplit('/').next()?);
+    let start = name.iter().position(|w| !ROUTES.contains(&w.as_str()))?;
+    let name = name.split_off(start);
+    let line = vendor_of_word(&name[0])?;
+    let one_line = every
+        .iter()
+        .filter_map(|w| vendor_of_word(w))
+        .all(|l| l == line);
+    one_line.then_some((line, name))
+}
+
 /// The vendor line of a model id: `claude` for `us.anthropic.claude-x`,
-/// `anthropic:claude-x` and `opus`. `None` when no word of the id names a line
-/// the census knows, or when two words name different ones: such a model is
-/// unknown, which the rule reads as dependent.
+/// `anthropic:claude-x` and `opus`. `None` when the id does not START with a
+/// name the census knows, after its route (`not-claude`), when it names two
+/// lines, or when it says `unknown`: such a model is unknown, which the rule
+/// reads as dependent.
 #[must_use]
 pub fn vendor_family(raw: &str) -> Option<&'static str> {
-    let words = words(raw);
-    let lines: BTreeSet<&str> = words.iter().filter_map(|w| vendor_of_word(w)).collect();
-    match lines.len() {
-        1 => lines.into_iter().next(),
-        _ => None,
-    }
+    named(raw).map(|(line, _)| line)
 }
 
 /// The model itself, whatever route, build or spelling the id names it by:
@@ -216,10 +251,8 @@ pub fn vendor_family(raw: &str) -> Option<&'static str> {
 /// [`vendor_family`] is.
 #[must_use]
 pub fn model_id(raw: &str) -> Option<String> {
-    let line = vendor_family(raw)?;
-    let words = words(raw);
-    let start = words.iter().position(|w| vendor_of_word(w).is_some())?;
-    let id = words[start..].join("-");
+    let (line, name) = named(raw)?;
+    let id = name.join("-");
     // `opus-4-6` is `claude-opus-4-6`.
     if line == "claude" && !id.starts_with(line) {
         return Some(format!("{line}-{id}"));
@@ -292,7 +325,9 @@ pub struct Counts {
     pub unknown_model_human: Tally,
     /// Agents whose declared model is not their attested one.
     pub declared_differs_from_attested: Tally,
-    /// Per model as the dry run used it, most assessments first.
+    /// Per model as the dry run used it, most assessments first. Agents declare
+    /// names themselves, and one that starts with a known name is believed
+    /// (`gpt-j-6b` reads as `gpt`): check the families listed here.
     pub models: Vec<ModelTally>,
     /// Those of `models` that name no vendor line the census knows. The dry
     /// run treats them as unknown: read these names before its deltas.
@@ -359,10 +394,10 @@ pub struct VariantReport {
     /// The same claims, each with its whole change under the one [`Cause`]
     /// that applies first.
     pub by_cause: BTreeMap<Cause, Effect>,
-    /// The candidate with neither link in force: an assessment of unknown
-    /// model, and a human whose agents run on several families, are grouped
-    /// with nobody, even where that human's agents do share a model with
-    /// another speaker. So it is a lower bound.
+    /// The effect with both links cut: an unknown model is a family of its own
+    /// for each agent, and so is a human whose agents run on several families,
+    /// even where one of them shares a model with another speaker. It can be
+    /// larger or smaller than `effect`, and it is no bound of it.
     pub shared_model_only: Effect,
     /// Claims with a group the cautious rule cannot reduce, folded as served.
     pub claims_with_undefined_group: u64,
@@ -401,6 +436,8 @@ pub struct Report {
     /// transaction: `true` is the proof that nothing could be written.
     pub transaction_read_only: bool,
     pub transaction_isolation: String,
+    /// The limit on each statement, as the server prints it (`0` = none).
+    pub statement_timeout: String,
     /// The belief profile both folds read, and where it was loaded from.
     pub calibration_source: String,
     pub belief_profile_hash: String,
@@ -652,9 +689,10 @@ async fn census(
             .await
             .map_err(|e| format!("set the statement timeout: {e}"))?;
     }
-    let (read_only, isolation): (String, String) = sqlx::query_as(
+    let (read_only, isolation, statement_timeout): (String, String, String) = sqlx::query_as(
         "SELECT current_setting('transaction_read_only'), \
-                current_setting('transaction_isolation')",
+                current_setting('transaction_isolation'), \
+                current_setting('statement_timeout')",
     )
     .fetch_one(&mut *conn)
     .await
@@ -752,6 +790,7 @@ async fn census(
     Ok(Report {
         transaction_read_only: read_only == "on",
         transaction_isolation: isolation,
+        statement_timeout,
         calibration_source: CalibrationConfig::cached_source().to_string(),
         belief_profile_hash: BeliefProfile::served().profile_hash(),
         counts,
@@ -1080,13 +1119,21 @@ mod tests {
                     "claude-opus-4-6@20260101",
                     "us.anthropic.claude-opus-4-6-20260101-v1:0[1m]",
                     "claude-opus-4-6-latest",
+                    "openrouter/anthropic/claude-opus-4.6",
+                    "bedrock/us.anthropic.claude-opus-4-6-v1:0",
                 ][..],
             ),
             ("claude-haiku-4-5", "claude", &["claude-haiku-4-5"]),
             ("gpt-4-1", "gpt", &["gpt-4.1", "openai/gpt-4.1-2025-04-14"]),
             ("gpt-4", "gpt", &["gpt-4-0613"]),
             ("gpt-4o", "gpt", &["gpt-4o"]),
-            ("o3-mini", "gpt", &["o3-mini"]),
+            ("gpt4o", "gpt", &["gpt4o"]),
+            ("o3-mini", "gpt", &["o3-mini", "openai:o3-mini"]),
+            ("chatgpt-4o", "gpt", &["chatgpt-4o-latest"]),
+            ("qwen3-32b", "qwen", &["Qwen/Qwen3-32B"]),
+            ("deepseek-r1", "deepseek", &["deepseek-ai/DeepSeek-R1"]),
+            ("llama-3-70b", "llama", &["meta-llama/Llama-3-70b"]),
+            ("grok-4", "grok", &["x-ai/grok-4"]),
             ("gemini-2-5-pro", "gemini", &["models/gemini-2.5-pro"]),
             // A version or a size of the model itself is kept.
             ("deepseek-v3", "deepseek", &["deepseek-v3"]),
@@ -1112,6 +1159,14 @@ mod tests {
             "o",
             "7b-local",
             "claudette",
+            // A known name that is not where the model's name starts, that is
+            // only part of a word, or that is disowned.
+            "not-claude",
+            "my-org/not-claude",
+            "gpt4all",
+            "gpt-unknown",
+            "claude-default",
+            "ollama",
             // Two lines: no telling which one it shares its training with.
             "deepseek-r1-distill-llama-70b",
         ] {

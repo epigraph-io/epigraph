@@ -455,7 +455,9 @@ impl DerivationScopeRepository {
     /// commands that move claims between groups, or reverse a restriction, name
     /// them in a manifest file only. A narrowing adds no reader and is left out.
     ///
-    /// `true` for a claim the viewer cannot read. Maintenance connection only:
+    /// Asked of a compound's cache only: an atom's is refolded, not judged, so
+    /// the answer for a claim that is no compound is `true`, as it is for a
+    /// claim the viewer cannot read. Maintenance connection only:
     /// row security hides both audit tables from any other session, which
     /// would be answered from the claim row alone.
     ///
@@ -469,19 +471,25 @@ impl DerivationScopeRepository {
     ) -> Result<bool, DbError> {
         // belief-profile: allow-literal (rounding tolerance for a certain interval)
         let sql = viewer.splice(
-            "SELECT NOT EXISTS (SELECT 1 FROM claims c \
-                 WHERE c.id = $1 \
-                   AND c.belief_folded_at < $2 \
-                   AND COALESCE(c.belief, 0) < 1 - 1e-9 \
-                   AND COALESCE(c.plausibility, 1) > 1e-9 \
-                   AND NOT EXISTS (SELECT 1 FROM security_events e \
-                         WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
-                           AND e.success \
-                           AND (e.details->'claim_ids') @> jsonb_build_array(c.id)) \
-                   AND NOT EXISTS (SELECT 1 FROM privatization_audit a \
-                         WHERE a.entity_id = c.id AND a.kind = 'claim' \
-                           AND a.action IN ('item.reassign', 'item.revert')) \
-                   /* {VISIBILITY:c} */)",
+            &format!(
+                "SELECT NOT EXISTS (SELECT 1 FROM claims c \
+                     WHERE c.id = $1 \
+                       AND (SELECT {is_compound}) \
+                       AND c.belief_folded_at < $2 \
+                       AND COALESCE(c.belief, 0) < 1 - 1e-9 \
+                       AND COALESCE(c.plausibility, 1) > 1e-9 \
+                       AND NOT EXISTS (SELECT 1 FROM security_events e \
+                             WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team') \
+                               AND e.success \
+                               AND (e.details->'claim_ids') @> jsonb_build_array(c.id)) \
+                       AND NOT EXISTS (SELECT 1 FROM privatization_audit a \
+                             WHERE a.entity_id = c.id AND a.kind = 'claim' \
+                               AND a.action IN ('item.reassign', 'item.revert')) \
+                       /* {{VISIBILITY:c}} */)",
+                // Named in code, as in `cache_to_judge`, so the role-blind
+                // belief-read lint sees the role dispatch.
+                is_compound = IS_COMPOUND_DEFINER_CALL,
+            ),
             3,
         );
         let mut q = sqlx::query_scalar(&sql).bind(claim_id).bind(since);

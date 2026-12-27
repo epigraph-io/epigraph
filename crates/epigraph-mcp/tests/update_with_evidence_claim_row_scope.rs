@@ -235,10 +235,11 @@ async fn evidence_write_alone_stores_the_evidence_and_leaves_the_claim_row(pool:
 }
 
 /// The same on a compound claim, one with `decomposes_to` parts: the evidence
-/// and its BBA are stored on the compound, and neither its own row nor a
-/// part's is written. With `claims:write` the compound's row is written.
+/// and its BBA are stored on the compound and its row's belief cache takes the
+/// recombined belief, while its `truth_value` and `labels` are not written, and
+/// nothing of a part is. With `claims:write` its `truth_value` is written too.
 #[sqlx::test(migrations = "../../migrations")]
-async fn evidence_write_alone_leaves_a_compound_claims_row(pool: PgPool) {
+async fn evidence_write_alone_writes_a_compounds_belief_cache_not_its_truth(pool: PgPool) {
     let (owner, group) = fixture::seed_agent_with_group(&pool, "routed-evidence-owner").await;
     let compound = public_claim(&pool, owner, group).await;
     let mut parts = Vec::new();
@@ -262,6 +263,13 @@ async fn evidence_write_alone_leaves_a_compound_claims_row(pool: PgPool) {
     let after = stored(&pool, compound).await;
     assert_eq!(after.evidence, before.evidence + 1, "{served}");
     assert!(after.bbas > before.bbas, "{served}");
+    assert_eq!(served["cache_written"], true, "{served}");
+    assert_eq!(before.pignistic_prob, None, "CALIBRATION: no cache yet");
+    let cached = after.pignistic_prob.expect("the belief cache is written");
+    assert!(
+        cached > before.truth_value,
+        "the cache holds the recombined belief: {cached}, {served}"
+    );
     assert_eq!(after.truth_value, before.truth_value, "{served}");
     assert_eq!(after.labels, before.labels, "{served}");
     assert_eq!(served["truth_written"], false, "{served}");
@@ -281,7 +289,7 @@ async fn evidence_write_alone_leaves_a_compound_claims_row(pool: PgPool) {
     assert_eq!(both["truth_written"], true, "CALIBRATION: {both}");
     assert!(
         written.truth_value > before.truth_value,
-        "CALIBRATION: with claims:write the same compound's row is written: {both}"
+        "CALIBRATION: with claims:write the same compound's truth_value is written: {both}"
     );
     assert!(!names_the_scope(&both), "{both}");
     for (part, was) in parts {

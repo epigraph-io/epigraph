@@ -19,6 +19,9 @@ mod fixture;
 #[path = "../../epigraph-db/tests/support/deadlock_fixture.rs"]
 mod deadlock_fixture;
 
+#[path = "../../epigraph-db/tests/support/attach_lock_fault.rs"]
+mod attach_lock_fault;
+
 mod common;
 use common::*;
 
@@ -314,12 +317,14 @@ fn right_answer(tool: &str, sqlstate: &str, got: &Result<Value, ErrorData>) -> b
                         && d.get("lock_conflict").is_none()
                 })
         }
-        // It had its own words for a deadlock; the code and flag are the same.
+        // It had its own words for a deadlock; the kind, code and flag are the same.
         ("resolve_challenge", "40P01") => {
             e.message == DEADLOCK_RETRY
-                && e.data
-                    .as_ref()
-                    .is_some_and(|d| d["code"] == "lock_conflict" && d["retryable"] == true)
+                && e.data.as_ref().is_some_and(|d| {
+                    d["kind"] == "conflict"
+                        && d["code"] == "lock_conflict"
+                        && d["retryable"] == true
+                })
         }
         _ => is_retry(e),
     }
@@ -363,6 +368,50 @@ async fn every_attach_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool)
             wrong.push(format!("{sqlstate} wrote rows: {before:?} -> {after:?}"));
         }
     }
+    for (tool, args) in &calls {
+        match call(&client, tool, args).await {
+            Ok(out) if *tool == "batch_submit_claims" && out.to_string().contains("\"kind\"") => {
+                wrong.push(format!("CALIBRATION {tool}: {out}"));
+            }
+            Ok(_) => {}
+            Err(e) => wrong.push(format!("CALIBRATION {tool}: {e:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = client.cancel().await;
+}
+
+/// The same answer when the attach loses at its lock step, before the row is
+/// written; nothing is written, and with the lock step back each call succeeds.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_attach_tool_that_loses_at_its_lock_step_is_told_to_retry(pool: PgPool) {
+    let (client, agent, group) = connect(&pool).await;
+    let file = TempFile(
+        std::env::current_dir()
+            .expect("current dir")
+            .join(format!("attach-lock-step-{}.json", Uuid::new_v4())),
+    );
+    let calls = calls(&pool, &client, agent, group, &file).await;
+    let before = rows(&pool).await;
+    let lock_step = attach_lock_fault::LockStep::read(&pool).await;
+    let mut wrong = Vec::new();
+    for (sqlstate, message) in [
+        ("40P01", "deadlock detected"),
+        ("55P03", "canceling statement due to lock timeout"),
+    ] {
+        lock_step.fail(&pool, sqlstate, message).await;
+        for (tool, args) in &calls {
+            let got = call(&client, tool, args).await;
+            if !right_answer(tool, sqlstate, &got) {
+                wrong.push(format!("{sqlstate} {tool}: {got:?}"));
+            }
+        }
+        let after = rows(&pool).await;
+        if after != before {
+            wrong.push(format!("{sqlstate} wrote rows: {before:?} -> {after:?}"));
+        }
+    }
+    lock_step.restore(&pool).await;
     for (tool, args) in &calls {
         match call(&client, tool, args).await {
             Ok(out) if *tool == "batch_submit_claims" && out.to_string().contains("\"kind\"") => {

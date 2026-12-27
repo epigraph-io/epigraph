@@ -7989,8 +7989,8 @@ the commit that closes it. No block is open.
   `epigraph_embedding_job_claim_id(jsonb)`, LEAKPROOF so that it can be an index condition under
   `jobs`' row security (as 335; the runner must be a superuser, LKP03), and the trigger function sets `enable_seqscan = off` for
   itself so that a plan cached while `jobs` was tiny still probes it. KEEP IN STEP with the const, as 375. Pinned by
-  `epigraph-db/tests/claims_embedding_outbox.rs`. **Numbers 476 to 479 are left to other open
-  changes; the gap is deliberate.** **Deploy order:** after 375, none against the binaries; the drain
+  `epigraph-db/tests/claims_embedding_outbox.rs`. **Deploy
+  order:** after 375, none against the binaries; the drain
   must own `claims.embedding`, as for 375. The index build blocks writes to `jobs`, so claim inserts
   too, for one scan of it: on a large `jobs` create that function first, then the index with
   `CREATE INDEX CONCURRENTLY`; an index of that name that is INVALID or has another definition is

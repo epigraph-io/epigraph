@@ -3408,7 +3408,8 @@ async fn stub_api(lookup: wiremock::ResponseTemplate) -> wiremock::MockServer {
     Mock::given(method("GET"))
         .and(path("/api/v1/agents/author-naming"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true
+            "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+            "stored": false
         })))
         .with_priority(10)
         .mount(&server)

@@ -1726,7 +1726,8 @@ mod integration {
 
     /// `POST /api/v1/search/semantic` embeds the query through the configured
     /// service and ranks the stored vectors by pgvector's cosine distance. A
-    /// claim with no vector is not an answer.
+    /// claim with no vector is not an answer, nor is another group's claim,
+    /// however near.
     #[sqlx::test(migrations = "../../migrations")]
     async fn the_route_ranks_stored_vectors_by_the_embedded_query(pool: sqlx::PgPool) {
         const QUERY: &str = "graphite cools quickly";
@@ -1741,6 +1742,12 @@ mod integration {
             viewer_fixture::set_claim_embedding(&pool, claim, &literal).await;
             seeded.push(claim);
         }
+        let (stranger, theirs) =
+            viewer_fixture::seed_agent_with_group(&pool, "semantic-route-stranger").await;
+        let hidden = viewer_fixture::seed_group_claim(&pool, stranger, theirs, QUERY).await;
+        let vector = embedder.generate(QUERY).await.expect("mock embedding");
+        let literal = epigraph_db::pgvector_literal(&vector);
+        viewer_fixture::set_claim_embedding(&pool, hidden, &literal).await;
         let bare = viewer_fixture::seed_public_claim(&pool, agent, "no vector stored").await;
 
         let scoped = viewer_fixture::scoped_pool(&pool).await;
@@ -1767,15 +1774,17 @@ mod integration {
         let answer: serde_json::Value = serde_json::from_str(&text).expect("JSON");
 
         let results = answer["results"].as_array().expect("results");
+        assert_eq!(results.len(), 2, "both readable vectors: {answer}");
         let first = &results[0];
         assert_eq!(first["claim_id"], seeded[1].to_string(), "{answer}");
         assert_eq!(first["statement"], QUERY, "{answer}");
         let near = first["similarity"].as_f64().expect("similarity");
         assert!(near > 0.999, "the query's own text: {answer}");
-        for other in &results[1..] {
-            assert_eq!(other["claim_id"], seeded[0].to_string(), "{answer}");
-            assert!(other["similarity"].as_f64().expect("similarity") < near);
+        let second = &results[1];
+        assert_eq!(second["claim_id"], seeded[0].to_string(), "{answer}");
+        assert!(second["similarity"].as_f64().expect("similarity") < near);
+        for absent in [bare, hidden] {
+            assert!(!text.contains(&absent.to_string()), "{answer}");
         }
-        assert!(!text.contains(&bare.to_string()), "{answer}");
     }
 }

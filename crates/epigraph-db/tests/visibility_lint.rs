@@ -2530,6 +2530,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          the NAMED group. Same reason as `require_bound_author`.",
     ),
     (
+        "claim_visibility.rs",
+        "session_may_own_in",
+        "CHECK of the session itself: `row_security_active`, `epigraph_bypass` and whether the \
+         NAMED group is in the stamp's own `epigraph_writable_groups`. One boolean, no table \
+         read, so a Viewer has nothing to filter.",
+    ),
+    (
         "agent.rs",
         "require_writer_authority",
         "CHECK through migration 122's `epigraph_require_bound_writer`, \
@@ -4549,6 +4556,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          definer itself checks the session's read set against BOTH rows and answers NULL \
          otherwise, which this fn returns as the id it was given, the same answer as for a \
          paper never merged or an unknown id. No row or content.",
+    ),
+    (
+        "paper.rs",
+        "requires_title",
+        "READ of `pg_catalog.pg_attribute` only: whether this database's `papers.title` is NOT \
+         NULL. Names no row of any table, so there is nothing to filter. Called \
+         by the operator's split-paper dry run.",
     ),
     (
         "agent.rs",

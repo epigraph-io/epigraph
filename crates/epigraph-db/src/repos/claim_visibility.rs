@@ -890,6 +890,28 @@ impl ClaimRepository {
         .await?)
     }
 
+    /// Whether row security lets this session insert a claim owned by `group`:
+    /// `claims_tenancy`'s `WITH CHECK` (a group the stamp writes), or a session
+    /// row security does not hold (a server on a superuser DSN, as in the
+    /// quickstart). `None` stands for a group no session writes yet, that of an
+    /// agent not registered yet. The claims trigger is not asked.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` on a read fault.
+    pub async fn session_may_own_in(
+        conn: &mut PgConnection,
+        group: Option<Uuid>,
+    ) -> Result<bool, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT NOT pg_catalog.row_security_active('public.claims') \
+                 OR public.epigraph_bypass() \
+                 OR COALESCE($1 = ANY(public.epigraph_writable_groups()::uuid[]), false)",
+        )
+        .bind(group)
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
     /// Resolve a caller-facing write's [`VisibilityChoice`] for `agent`.
     ///
     /// * `Public`: `('public', home)`, today's answer, byte for byte.

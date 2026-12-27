@@ -562,11 +562,16 @@ async fn search_agents_doc() {}
 
 /// May the caller name this agent as a packet's author (doc stub)
 ///
-/// The author check of `POST /api/v1/submit/packet`, without a packet and
-/// without writing: `{agent_id, verdict, caller_bound}`, where `verdict` is
-/// `admitted`, `unbound` or `other_human`. A public key no agent holds has a
-/// null `agent_id` and is answered as an agent bound to no human. Scope
-/// `claims:write`.
+/// The author and owner-group checks of `POST /api/v1/submit/packet` for a
+/// packet that names no visibility, without a packet and without writing:
+/// `{agent_id, verdict, caller_bound, stored}`. `verdict` is `admitted`, or the
+/// refusal: `no_such_agent`, `unbound`, `retired`, `other_human`,
+/// `author_revoked`, `not_writable` or `no_role_holder`. A public key no agent
+/// holds has a null `agent_id` and is answered as the new agent it would be.
+/// `stored` says whether the caller has already stored a packet under
+/// `idempotency_key`; a repeat of it is answered from its record. The packet's
+/// own checks (its signature where one is required, its content) are not part
+/// of the answer. Scope `claims:write`.
 #[utoipa::path(
     get,
     path = "/api/v1/agents/author-naming",
@@ -574,6 +579,7 @@ async fn search_agents_doc() {}
     params(
         ("agent_id" = Option<uuid::Uuid>, Query, description = "The author's agent id; give this or public_key"),
         ("public_key" = Option<String>, Query, description = "The author's Ed25519 public key (64 hex characters), registered or not"),
+        ("idempotency_key" = Option<String>, Query, description = "A packet's claim.idempotency_key, answered by `stored`"),
     ),
     responses(
         (status = 200, description = "The verdict"),
