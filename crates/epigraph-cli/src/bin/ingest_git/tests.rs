@@ -3388,6 +3388,7 @@ fn pr_ingest_args(repo: &ScratchRepo, endpoint: String, orchestrator_id: Uuid) -
         author_key_file: Some(repo.key_file("author.key", &"a5".repeat(32))),
         orchestrator_key_file: Some(repo.key_file("orchestrator.key", &"5a".repeat(32))),
         commit_claims: Vec::new(),
+        commit_claims_differ: Vec::new(),
     }
 }
 
@@ -3848,4 +3849,12 @@ fn only_addresses_are_taken_out_of_the_text_of_a_run() {
     ] {
         assert_eq!(filter.name(name), None, "{name:?}");
     }
+    assert_eq!(
+        filter.shown("by cy@example.com\u{1b}[2J\r\"x\"\nsecond line"),
+        r#""by (email withheld) [2J \"x\"""#
+    );
+    assert_eq!(
+        filter.shown(&"é".repeat(50)),
+        format!("\"{}...\"", "é".repeat(40))
+    );
 }

@@ -341,30 +341,51 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
 
    A commit keeps one claim, and the credit it has, by one rule. Its packet is
    answered with an existing claim in two cases: this token has a submit record
-   of it (key `git:<sha>`), or a claim has the same author and the same content.
-   A claim that only names the commit in its properties proves nothing, because
-   every writer of its group can edit those. So before its first write a run
-   asks the server which claims name its commits. If a current one names a
-   commit that has neither of the two, the run is refused, writes nothing, and
-   lists the claim with its author. This happens when another principal's token
-   repeats a run and the author was linked, or the author key file changed,
-   since; with a claim stored before the server kept submit records; and with a
-   claim that is not about the commit at all. Read the claim, then:
+   of it (key `git:<sha>`), or a current claim has the same author and the same
+   content. A claim that only names the commit in its properties proves nothing,
+   because every writer of its group can edit those. So before its first write a
+   run asks the server which claims name its commits. A commit that has neither of
+   the two stops the run, which writes nothing, when:
 
-   - if it is the commit's own, run again with
+   - a current claim names it, or a claim that names it was replaced by a current
+     one. This happens when another principal's token repeats a run and the author
+     was linked, or the author key file changed, since; with a claim stored before
+     the server kept submit records; and with a claim that is not about the commit
+     at all;
+   - its own claim, with its author and content, was retracted or replaced. The
+     server refuses a packet for such a claim.
+
+   The refusal says what to do, counts the claims and lists the first ten, each
+   with its author, and with its first line beside the commit's when the text is
+   not the commit's. Read the claim yourself, and never confirm from a script: a
+   confirmation is the only check that the claim is about the commit. Then:
+
+   - if it is the commit's own, or a corrected version of it, run again with
      `--commit-claim <full sha>=<claim id>` (once per commit; the refusal prints
-     the value). The commit keeps that claim. No record is made, so a later run
-     needs the option again;
-   - if it is not, have an admin of its group retract it. A retracted claim
-     stops nothing and cannot be confirmed.
+     the value). When its text is not the commit's, add
+     `--commit-claim-differs <full sha>`. The commit keeps that claim. No record is
+     made, so a later run needs the options again;
+   - if it is not, take the commit's name out of it. The run's own token may do
+     that, as a writer of the group: `PATCH /api/v1/claims/<claim id>` with
+     `{"properties": {"commit_hash": null}}`. An admin of its group can retract the
+     claim instead. Do neither to a claim that is the commit's: the next run
+     would store a second one, or be refused by the server after its first writes;
+   - if only the commit's own claim is listed, and nothing current replaced it,
+     give another current claim the properties `source` = `git-history` and
+     `commit_hash`, and confirm that one.
 
-   A `notice:` line names each such claim, also beside a commit that has its
-   own. A dry run asks no server and shows none of this. The server looks in the
-   groups the token's agent writes: a claim in another group, or one whose
-   properties do not name the commit (they were edited, or it was stored for
-   another commit with the same header), is not found. Two runs of one pull
-   request at the same moment with tokens of different principals can still
-   store a commit twice. A run without `--pr-ingest` does not ask.
+   A retracted claim that is not the commit's own stops nothing. No claim that is
+   not current can be confirmed. A commit that has its own current claim is not
+   stopped by others that name it; a `notice:` line says which they are. The
+   reconciler cannot confirm: a pull request that needs it stays on the retry list
+   until someone runs it by hand. A dry run asks no server and shows none of this.
+   The server looks in the groups the token's agent writes: a claim in another
+   group, or one whose properties do not name the commit (they were edited, or it
+   was stored for another commit with the same header), is not found, and if such a
+   claim is the commit's own and not current, the server refuses the commit after
+   the repository and PR nodes were written. Two runs of one pull request at the
+   same moment with tokens of different principals can still store a commit twice.
+   A run without `--pr-ingest` does not ask.
 
    Every edge is posted with `if_not_exists`. So a re-run with the same inputs
    makes nothing new, with these exceptions:

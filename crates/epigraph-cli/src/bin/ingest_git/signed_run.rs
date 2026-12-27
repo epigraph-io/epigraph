@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use epigraph_api::edge_signer::{self, ApiEdgeSigner};
 use epigraph_api::state::{ApiConfig, AppState};
-use epigraph_db::{AgentRepository, ScopedPool, SessionGucMode};
+use epigraph_db::{
+    AgentRepository, ClaimRepository, ScopedPool, SessionGucMode, SupersedeActor, SupersedeTool,
+};
 use sqlx::PgPool;
 
 use super::*;
@@ -1019,9 +1021,9 @@ use claim_rows::{seed_naming_claim, set_current};
 /// Naming a commit does not make a claim the commit's. A claim that a teammate
 /// wrote and one by an agent once linked to the commit author's human, both with
 /// the commit's very content, and one of the author's own about another matter
-/// stop the run alike, before it writes, in the same words. Retracted they stop
-/// nothing. Beside the commit's own claim they change nothing, also for a token
-/// without a record.
+/// stop the run alike, before it writes, and the refusal says whether the text
+/// is the commit's. Retracted they stop nothing. Beside the commit's own claim
+/// they change nothing, also for a token without a record.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
     let mut fx = seed(&pool).await;
@@ -1050,12 +1052,18 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
     for &(id, by) in &claims {
         set_current(&pool, id, true).await;
         let err = refused_unwritten(&pool, &args).await;
-        let line = format!("{head}={id}: claim {id} by agent {by}");
+        let text = if by == fx.second_author {
+            format!("its text is \"another matter\", the commit's is {same:?}")
+        } else {
+            "it has the commit's text".to_string()
+        };
+        let line = format!("{head}={id}: claim {id} by agent {by}: {text}");
         assert!(err.contains(&line), "{err}");
         assert!(!err.contains(&fx.sha("HEAD~1")), "{err}");
         refusals.insert(
             err.replace(&id.to_string(), "<claim>")
-                .replace(&by.to_string(), "<agent>"),
+                .replace(&by.to_string(), "<agent>")
+                .replace(&text, "<text>"),
         );
         set_current(&pool, id, false).await;
     }
@@ -1103,6 +1111,197 @@ async fn a_claim_that_names_a_commit_is_not_taken_for_its_own(pool: PgPool) {
         .await
         .expect("the repeat completes");
     assert_eq!(credits(&pool).await, before);
+}
+
+/// What the operator does about a claim that is not the commit's, as the
+/// refusal says it: the run's own token takes the name out of the claim, and
+/// the run then stores the commit's claim. Confirming it instead needs a second
+/// option, because its text is not the commit's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_about_another_matter_needs_a_second_word_or_loses_its_name(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (teammate, _) = fixture::seed_human_operator(&pool, "teammate").await;
+    fixture::verb_team_group_add(&pool, fx.team, teammate, "writer").await;
+    let head = fx.sha("HEAD");
+    let text = "by cy@example.com, another matter\nand its second line";
+    let id = seed_naming_claim(&pool, teammate, fx.team, text, &head).await;
+    set_current(&pool, id, true).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let claims = BTreeSet::from([(id, teammate, Some(head.clone()))]);
+    let none = BTreeSet::new();
+    let run = |confirmed: bool, differs: &[&str]| Args {
+        commit_claims_differ: differs.iter().map(|s| (*s).to_string()).collect(),
+        ..confirming(
+            fx.args(endpoint.clone(), token.clone()),
+            if confirmed { &claims } else { &none },
+        )
+    };
+    let line = format!(
+        "{head}={id}: claim {id} by agent {teammate}: its text is \"by (email withheld), another \
+         matter\", the commit's is \"[feat][cli] third change\""
+    );
+    for args in [run(false, &[]), run(true, &[]), run(false, &[&head])] {
+        let err = refused_unwritten(&pool, &args).await;
+        assert!(err.contains(&line), "{err}");
+        // The instruction first: a log may cut the list off.
+        let list = err.find(&line).unwrap();
+        for part in [
+            "--commit-claim <sha>=<claim>",
+            "--commit-claim-differs <sha>",
+            "never confirm from a script",
+            r#"{"properties": {"commit_hash": null}}"#,
+        ] {
+            assert!(err.find(part).is_some_and(|at| at < list), "{part}: {err}");
+        }
+    }
+    // An option for a commit without a question is not passed over.
+    let other = fx.sha("HEAD~1");
+    let err = refused_unwritten(&pool, &run(true, &[&head, &other])).await;
+    assert!(
+        err.contains(&format!("--commit-claim-differs {other} settles nothing")),
+        "{err}"
+    );
+
+    let confirmed = Args {
+        rev_range: Some("HEAD~1..HEAD".into()),
+        pr_number: Some(99),
+        ..run(true, &[&head])
+    };
+    run_pr_ingest(&confirmed).await.expect("confirmed twice");
+    assert_eq!(nodes(&pool, "commit").await, vec![]);
+    let linked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE relationship = 'decomposes_to' AND target_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("count the edges");
+    assert_eq!(linked, 1);
+
+    let answer = build_http_client(Some(&token))
+        .patch(format!("{endpoint}/api/v1/claims/{id}"))
+        .json(&serde_json::json!({"properties": {"commit_hash": null}}))
+        .send()
+        .await
+        .expect("the edit is answered");
+    assert_eq!(answer.status(), 200, "{:?}", answer.text().await);
+    run_pr_ingest(&run(false, &[])).await.expect("the run");
+    assert_eq!(nodes(&pool, "commit").await.len(), 2);
+}
+
+/// The commit's own claim, once it is not current, stops a run that has no
+/// record of it before the first write: the submit would refuse it after the
+/// repository and PR nodes. Its current successor can be confirmed, and so can
+/// another claim when there is no successor. A run with the record repeats.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_commit_whose_own_claim_is_not_current_is_the_operators_to_settle(pool: PgPool) {
+    let mut fx = seed(&pool).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let first = fx.args(endpoint, token);
+    run_pr_ingest(&first).await.expect("the first run");
+    let head = fx.sha("HEAD");
+    let own = nodes(&pool, "commit")
+        .await
+        .into_iter()
+        .find(|n| n.2.as_ref() == Some(&head))
+        .expect("the commit's claim")
+        .0;
+    let replace = |old: Uuid, text: &'static str| {
+        let (pool, by) = (pool.clone(), fx.second_author);
+        async move {
+            ClaimRepository::supersede(
+                &pool,
+                old.into(),
+                text,
+                epigraph_core::TruthValue::new(0.6).unwrap(),
+                "a better text",
+                SupersedeActor::new(by, SupersedeTool::SupersedeClaim),
+            )
+            .await
+            .expect("replace the claim")
+            .0
+        }
+    };
+    // In two steps: the refusal names the one that stands now.
+    let middle = replace(own, "a middle text").await;
+    let successor = replace(middle, "the corrected text").await;
+    run_pr_ingest(&first).await.expect("the record answers");
+
+    use_another_client(&pool, &mut fx).await;
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = || fx.args(endpoint.clone(), token.clone());
+    let author = fx.second_author;
+    let line = format!(
+        "{head}={successor}: claim {successor} by agent {author}, which replaced the commit's own \
+         claim {own}: its text is \"the corrected text\", the commit's is \
+         \"[feat][cli] third change\""
+    );
+    let confirmed = |claim: Uuid, differs: bool| Args {
+        commit_claims_differ: differs.then(|| head.clone()).into_iter().collect(),
+        ..confirming(
+            args(),
+            &BTreeSet::from([(claim, author, Some(head.clone()))]),
+        )
+    };
+    for args in [
+        args(),
+        confirmed(successor, false),
+        confirmed(middle, true),
+        confirmed(own, true),
+    ] {
+        let err = refused_unwritten(&pool, &args).await;
+        assert!(err.contains(&line), "{err}");
+        assert!(!err.contains(&format!("={middle}")), "{err}");
+    }
+    let before = credits(&pool).await.0;
+    run_pr_ingest(&confirmed(successor, true))
+        .await
+        .expect("the successor is taken");
+    let (claims, edges) = credits(&pool).await;
+    assert_eq!(claims, before, "no other claim for a commit");
+    assert!(edges.contains(&successor), "{edges:?}");
+
+    // Retracted, with nothing in its place.
+    set_current(&pool, successor, false).await;
+    let err = refused_unwritten(&pool, &args()).await;
+    let line = format!("  - {head}: its own claim {own} by agent {author} was retracted");
+    assert!(err.contains(&line), "{err}");
+    let filed = seed_naming_claim(&pool, author, fx.team, "filed by hand", &head).await;
+    set_current(&pool, filed, true).await;
+    run_pr_ingest(&confirmed(filed, true))
+        .await
+        .expect("the claim filed for it is taken");
+    assert_eq!(credits(&pool).await.0, before);
+}
+
+/// The run does not write as the author of a commit whose claim the operator
+/// confirmed, so that author may be one the server refuses. While the claim is
+/// not confirmed the refusal is about the author and mentions the claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_confirmed_commit_does_not_need_its_author_to_be_admitted(pool: PgPool) {
+    let fx = seed(&pool).await;
+    let (teammate, _) = fixture::seed_human_operator(&pool, "teammate").await;
+    fixture::verb_team_group_add(&pool, fx.team, teammate, "writer").await;
+    let head = fx.sha("HEAD");
+    let same = "[feat][cli] third change";
+    let id = seed_naming_claim(&pool, teammate, fx.team, same, &head).await;
+    set_current(&pool, id, true).await;
+    sqlx::query("SELECT * FROM public.epigraph_retire_operator_link($1, 'test', true)")
+        .bind(fx.second_author)
+        .execute(&pool)
+        .await
+        .expect("retire the link");
+    let (endpoint, token) = serve(&pool, &fx).await;
+    let args = || fx.args(endpoint.clone(), token.clone());
+    let err = refused_unwritten(&pool, &args()).await;
+    assert!(
+        err.contains(&key_of(SECOND_AUTHOR)) && err.contains("1 claims that name commits"),
+        "{err}"
+    );
+    let claims = BTreeSet::from([(id, teammate, Some(head))]);
+    run_pr_ingest(&confirming(args(), &claims))
+        .await
+        .expect("the confirmed run");
 }
 
 /// A run by linked authors alone stores no address either, and knows its own
@@ -1153,6 +1352,24 @@ async fn a_run_of_linked_authors_stores_no_address_and_knows_its_claims_again(po
     };
     run_pr_ingest(&again).await.expect("the other client's run");
     assert_eq!(credits(&pool).await, before);
+
+    // A claim stored before addresses were taken out has the commit's text: it
+    // can be confirmed without the second option.
+    fx.commit_as(
+        "Second Author",
+        SECOND_AUTHOR,
+        "feat(cli): for cy@example.com",
+    );
+    let head = fx.sha("HEAD");
+    let old = "[feat][cli] for cy@example.com";
+    let id = seed_naming_claim(&pool, fx.second_author, fx.team, old, &head).await;
+    set_current(&pool, id, true).await;
+    let err = refused_unwritten(&pool, &again).await;
+    assert!(err.contains("it has the commit's text"), "{err}");
+    let claims = BTreeSet::from([(id, fx.second_author, Some(head))]);
+    run_pr_ingest(&confirming(again, &claims))
+        .await
+        .expect("the older claim is taken");
 }
 
 /// Every stored part of a commit is filtered, of the contributor's own and of

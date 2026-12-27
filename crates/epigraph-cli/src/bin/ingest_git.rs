@@ -85,6 +85,9 @@ struct Args {
     orchestrator_key_file: Option<PathBuf>,
     /// The claims an operator confirms as those of commits (`--commit-claim`)
     commit_claims: Vec<(String, Uuid)>,
+    /// The commits whose confirmed claim may have another text than the commit
+    /// (`--commit-claim-differs`)
+    commit_claims_differ: Vec<String>,
 }
 
 impl Args {
@@ -96,6 +99,7 @@ impl Args {
         let mut agent_key = "generate".to_string();
         let mut dry_run = false;
         let mut commit_claims = Vec::new();
+        let mut commit_claims_differ = Vec::new();
         let mut since = None;
         let mut limit = None;
         let mut enricher = EnricherMode::Noop;
@@ -275,6 +279,15 @@ impl Args {
                             .ok_or("--commit-claim requires <sha>=<claim UUID>")?,
                     )?);
                 }
+                "--commit-claim-differs" => {
+                    i += 1;
+                    let sha = args
+                        .get(i)
+                        .ok_or("--commit-claim-differs requires a commit sha")?;
+                    commit_claims_differ.push(full_commit_sha(sha).ok_or_else(|| {
+                        format!("--commit-claim-differs must be a full commit sha, got: {sha}")
+                    })?);
+                }
                 "--help" | "-h" => {
                     return Err(USAGE.to_string());
                 }
@@ -319,6 +332,7 @@ impl Args {
             author_key_file,
             orchestrator_key_file,
             commit_claims,
+            commit_claims_differ,
         })
     }
 }
@@ -375,7 +389,10 @@ each author's public key):
                               [default: $EPIGRAPH_ORCHESTRATOR_KEY_FILE]
       --commit-claim <SHA>=<CLAIM>  Take this claim for the commit, after a run
                               was refused because it names the commit; read the
-                              claim first (repeatable)";
+                              claim first, never script this (repeatable)
+      --commit-claim-differs <SHA>  With --commit-claim for the same commit: the
+                              claim is the commit's although its text is not
+                              (repeatable)";
 
 // =============================================================================
 // COMMIT TYPES & PARSING
@@ -1639,13 +1656,34 @@ struct AuthorNaming {
 /// of its group can have it name one.
 #[derive(Debug, Deserialize)]
 struct NamingClaim {
+    #[serde(flatten)]
+    claim: ClaimBrief,
+    is_current: bool,
+    /// The current claim that replaced it, when it is not current.
+    replaced_by: Option<ClaimBrief>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimBrief {
     claim_id: Uuid,
     agent_id: Uuid,
     content_hash: String,
-    is_current: bool,
+    first_line: String,
 }
 
-impl std::fmt::Display for NamingClaim {
+impl NamingClaim {
+    /// The current claim to ask an operator about: this one, or the one that
+    /// replaced it. A retracted claim has none.
+    fn standing(&self) -> Option<&ClaimBrief> {
+        if self.is_current {
+            Some(&self.claim)
+        } else {
+            self.replaced_by.as_ref()
+        }
+    }
+}
+
+impl std::fmt::Display for ClaimBrief {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "claim {} by agent {}", self.claim_id, self.agent_id)
     }
@@ -1776,14 +1814,17 @@ async fn claims_naming(
     Ok(claims)
 }
 
+/// `sha` in lower case, when it is a full commit hash.
+fn full_commit_sha(sha: &str) -> Option<String> {
+    (matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| sha.to_ascii_lowercase())
+}
+
 /// `<commit sha>=<claim id>`, the value of `--commit-claim`.
 fn parse_commit_claim(value: &str) -> Result<(String, Uuid), String> {
     value
         .split_once('=')
-        .and_then(|(sha, id)| Some((sha.to_ascii_lowercase(), Uuid::parse_str(id).ok()?)))
-        .filter(|(sha, _)| {
-            matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
-        })
+        .and_then(|(sha, id)| Some((full_commit_sha(sha)?, Uuid::parse_str(id).ok()?)))
         .ok_or_else(|| {
             format!("--commit-claim must be <full commit sha>=<claim UUID>, got: {value}")
         })
@@ -1901,6 +1942,166 @@ async fn check_run_authors(
         agents.len(),
         refused.join("\n")
     ))
+}
+
+/// How many claims a message to the operator lists. The reconciler's log keeps
+/// 8,000 characters of a refusal, and an entry has up to 500.
+const LISTED_CLAIMS: usize = 10;
+
+/// The first [`LISTED_CLAIMS`] of `lines`, and a line that counts the rest.
+fn shortened(lines: &[String]) -> Vec<String> {
+    let mut shown: Vec<String> = lines.iter().take(LISTED_CLAIMS).cloned().collect();
+    if lines.len() > shown.len() {
+        shown.push(format!(
+            "and {} more of {}",
+            lines.len() - shown.len(),
+            lines.len()
+        ));
+    }
+    shown
+}
+
+/// What a run does with the commits that a claim names. A claim is the commit's
+/// only by the rule of `ClaimRepository::claims_naming_commits` or by the
+/// operator's word.
+struct Settling<'a> {
+    filter: &'a EmailFilter,
+    /// The claims the operator confirms, by commit hash (`--commit-claim`), and
+    /// the commits whose claim may have another text
+    /// (`--commit-claim-differs`). Each is removed once it settles a commit.
+    confirmed: HashMap<String, Uuid>,
+    differs: HashSet<String>,
+    /// The confirmed claims, by the packet they stand for.
+    taken: HashMap<String, Uuid>,
+    /// What the operator has to decide, one entry per claim.
+    unsettled: Vec<String>,
+    /// The other claims that name a commit which has its own.
+    beside: Vec<String>,
+}
+
+impl Settling<'_> {
+    /// `commit` has its own current claim: the others that name it are only
+    /// reported.
+    fn leave(&mut self, commit: &ParsedCommit, others: &[&NamingClaim]) {
+        for claim in others.iter().filter_map(|c| c.standing()) {
+            self.beside.push(format!(
+                "commit {} is also named by {claim}, which is not used",
+                prefix_on_char_boundary(&commit.hash, 12)
+            ));
+        }
+    }
+
+    /// `commit` has neither a record nor a current claim of its own: it takes
+    /// the claim the operator confirmed, or the run is to be refused. `own` are
+    /// its own claims, none of them current.
+    fn settle(&mut self, commit: &ParsedCommit, own: &[&NamingClaim], others: &[&NamingClaim]) {
+        let sha = &commit.hash;
+        // The text this tool writes for the commit: for a linked author, before
+        // addresses were taken out of every text, and for an outside
+        // contributor.
+        let content = commit_content(&self.filter.commit(commit));
+        let texts = [
+            content.clone(),
+            commit_content(commit),
+            outside_content(commit, self.filter),
+        ]
+        .map(|text| hex::encode(ContentHasher::hash(text.as_bytes())));
+        let mut listed = HashSet::new();
+        let mut entries = Vec::new();
+        for (of, named) in own
+            .iter()
+            .map(|c| ("the commit's own claim", c))
+            .chain(others.iter().map(|c| ("claim", c)))
+        {
+            let Some(claim) = named.standing() else {
+                continue;
+            };
+            if !listed.insert(claim.claim_id) {
+                continue;
+            }
+            let same = texts.contains(&claim.content_hash);
+            let confirmed = self.confirmed.get(sha) == Some(&claim.claim_id);
+            if confirmed {
+                self.confirmed.remove(sha);
+                if same || self.differs.remove(sha) {
+                    self.taken.insert(commit_key(sha), claim.claim_id);
+                    return;
+                }
+            }
+            let replaced = if named.is_current {
+                String::new()
+            } else {
+                format!(", which replaced {of} {}", named.claim.claim_id)
+            };
+            let text = if same {
+                "it has the commit's text".to_string()
+            } else {
+                format!(
+                    "its text is {}, the commit's is {}",
+                    self.filter.shown(&claim.first_line),
+                    self.filter.shown(&content)
+                )
+            };
+            let entry = format!("  - {sha}={}: {claim}{replaced}: {text}", claim.claim_id);
+            // What the operator has just confirmed comes first.
+            if confirmed {
+                entries.insert(0, entry);
+            } else {
+                entries.push(entry);
+            }
+        }
+        if entries.is_empty() {
+            for named in own {
+                entries.push(format!(
+                    "  - {sha}: its own {} was retracted, or replaced by a claim this token does \
+                     not write",
+                    named.claim
+                ));
+            }
+        }
+        self.unsettled.append(&mut entries);
+    }
+
+    /// Refuse the run while a commit is unsettled, or an option settles none.
+    /// The instruction comes before the list, which a log may cut off.
+    fn check(&self) -> Result<(), String> {
+        if !self.unsettled.is_empty() {
+            return Err(format!(
+                "nothing was written: {} claims name commits of this run that neither a submit \
+                 record of this token nor a current claim with the commit's author and text \
+                 stands for. Read each claim yourself, never confirm from a script.\n\
+                 If it is the commit's: run again with --commit-claim <sha>=<claim> as listed, \
+                 and with --commit-claim-differs <sha> too when its text is not the commit's.\n\
+                 If it is not: take `commit_hash` out of the properties of the claim, or of the \
+                 one it replaced unless that is the commit's own (this run's token may: PATCH \
+                 /api/v1/claims/<claim> with {{\"properties\": {{\"commit_hash\": null}}}}), or \
+                 have an admin of its group retract it.\n\
+                 If only the commit's own claim is listed, which is not current: give another \
+                 current claim the properties `source` = `git-history` and `commit_hash`, and \
+                 confirm that one.\n\
+                 See \"Re-runs\" in docs/intro/03-walkthroughs.md. The claims:\n{}",
+                self.unsettled.len(),
+                shortened(&self.unsettled).join("\n")
+            ));
+        }
+        let unused = self
+            .confirmed
+            .iter()
+            .map(|(sha, claim)| format!("--commit-claim {sha}={claim}"))
+            .chain(
+                self.differs
+                    .iter()
+                    .map(|sha| format!("--commit-claim-differs {sha}")),
+            )
+            .next();
+        match unused {
+            None => Ok(()),
+            Some(option) => Err(format!(
+                "nothing was written: {option} settles nothing: the commit is not in the range or \
+                 needs no confirmation, the claim does not name it, or its text is the commit's"
+            )),
+        }
+    }
 }
 
 /// Per-author agent state: each unique git author gets their own signer and agent ID
@@ -2279,6 +2480,20 @@ impl EmailFilter {
                 }
             })
             .into_owned()
+    }
+
+    /// The first line of `text` for a message to an operator: without an
+    /// address or a control character, and short.
+    fn shown(&self, text: &str) -> String {
+        let line: String = self
+            .text(text.lines().next().unwrap_or_default())
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        match prefix_on_char_boundary(&line, 80) {
+            all if all.len() == line.len() => format!("{line:?}"),
+            start => format!("{:?}", format!("{start}...")),
+        }
     }
 
     /// `commit` with every text of it that [`build_packet`] stores filtered.
@@ -3371,59 +3586,53 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
     // A commit keeps one claim and one credit when its author was linked, or
     // the token or the key file changed, since it was stored. Its submit is
     // answered with the claim it has when this token has a record of it, or
-    // when a claim has the packet's author and content. Another claim that
-    // names it may be its import under another agent, or not be about it at
-    // all: that is the operator's to say, never this run's.
+    // when a current claim has the packet's author and content. Another claim
+    // that names it may be its import under another agent, or not be about it
+    // at all: that is the operator's to say, never this run's.
     let naming = claims_naming(&client, &args.endpoint, &run_agents[0].0, &commits).await?;
-    let mut confirmed: HashMap<String, Uuid> = args.commit_claims.iter().cloned().collect();
-    let mut taken: HashMap<String, Uuid> = HashMap::new();
-    let mut unsettled = Vec::new();
+    let mut settling = Settling {
+        filter: &filter,
+        confirmed: args.commit_claims.iter().cloned().collect(),
+        differs: args.commit_claims_differ.iter().cloned().collect(),
+        taken: HashMap::new(),
+        unsettled: Vec::new(),
+        beside: Vec::new(),
+    };
     for commit in &commits {
         let Some(claims) = naming.get(&commit.hash) else {
             continue;
         };
-        let (packet, short) = (
-            commit_key(&commit.hash),
-            prefix_on_char_boundary(&commit.hash, 12),
-        );
+        let packet = commit_key(&commit.hash);
         let (author, content) = match author_id_of(commit) {
             Some(id) => (Some(id), commit_content(&filter.commit(commit))),
             None => (system_agent_id, outside_content(commit, &filter)),
         };
         let content_hash = hex::encode(ContentHasher::hash(content.as_bytes()));
-        let is_packets =
-            |c: &NamingClaim| Some(c.agent_id) == author && c.content_hash == content_hash;
-        if claims.iter().any(is_packets) {
+        let (own, others): (Vec<&NamingClaim>, Vec<&NamingClaim>) = claims.iter().partition(|c| {
+            Some(c.claim.agent_id) == author && c.claim.content_hash == content_hash
+        });
+        if own.iter().any(|c| c.is_current) {
             credited.remove(&packet);
-        } else if !claims.iter().any(|c| c.is_current)
-            || run_agents[0]
+            settling.leave(commit, &others);
+        } else if (!own.is_empty() || others.iter().any(|c| c.standing().is_some()))
+            && !run_agents[0]
                 .0
                 .ask(&client, &args.endpoint, Some(&packet))
                 .await?
                 .stored
         {
-            continue;
-        } else {
             credited.remove(&packet);
-            let wanted = confirmed.get(&commit.hash);
-            if let Some(claim) = claims
-                .iter()
-                .find(|c| c.is_current && Some(&c.claim_id) == wanted)
-            {
-                confirmed.remove(&commit.hash);
-                taken.insert(packet, claim.claim_id);
-                continue;
-            }
-        }
-        for claim in claims.iter().filter(|c| c.is_current && !is_packets(c)) {
-            eprintln!("notice: commit {short} is also named by {claim}, which is not used");
-            if !claims.iter().any(is_packets) {
-                unsettled.push(format!("  - {}={}: {claim}", commit.hash, claim.claim_id));
-            }
+            settling.settle(commit, &own, &others);
         }
     }
+    let settling = settling;
     for (agent, _) in &mut run_agents {
-        agent.packets.retain(|packet| !taken.contains_key(packet));
+        agent
+            .packets
+            .retain(|packet| !settling.taken.contains_key(packet));
+    }
+    for line in shortened(&settling.beside) {
+        eprintln!("notice: {line}");
     }
     // Before the check, which may refuse the run: an operator who has just
     // changed the author key file sees here which of its own people to link.
@@ -3439,24 +3648,17 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             hex::encode(author_keys.author(&commit.author_email).public_key()),
         );
     }
-    check_run_authors(&client, &args.endpoint, &run_agents).await?;
-    if !unsettled.is_empty() {
-        return Err(format!(
-            "nothing was written: a claim names each of these commits, and neither a submit \
-             record of this token nor the claim's author and content show that it is the \
-             commit's:\n{}\n\
-             Read the claim. If it is the commit's own, run again with --commit-claim and the \
-             <sha>=<claim> above; if not, retract it first. See \"Re-runs\" in \
-             docs/intro/03-walkthroughs.md.",
-            unsettled.join("\n")
-        ));
+    if let Err(refused) = check_run_authors(&client, &args.endpoint, &run_agents).await {
+        return Err(match settling.unsettled.len() {
+            0 => refused,
+            n => format!(
+                "{refused}\n{n} claims that name commits of this run need a decision too; the \
+                 next run lists them once it may write as every agent."
+            ),
+        });
     }
-    if let Some((sha, claim)) = confirmed.iter().next() {
-        return Err(format!(
-            "nothing was written: --commit-claim {sha}={claim} settles nothing: the commit is \
-             not in the range, needs no confirmation, or is not named by that claim"
-        ));
-    }
+    settling.check()?;
+    let taken = settling.taken;
 
     // 2) Repo root node, attributed to a fixed system agent (NOT the per-PR
     //    orchestrator). Keying on the orchestrator made the repo node's

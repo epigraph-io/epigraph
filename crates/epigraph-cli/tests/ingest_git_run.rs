@@ -704,6 +704,7 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
             .and(query_param("commit_hashes", &head))
             .respond_with(answer(json!({ &head: [{
                 "claim_id": Uuid::new_v4(), "agent_id": by, "is_current": current,
+                "first_line": "one commit", "replaced_by": null,
                 "content_hash": blake3::hash(content.as_bytes()).to_hex().to_string()
             }] })))
             .up_to_n_times(1)
@@ -739,9 +740,9 @@ async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits(
 /// A refused run still names every commit whose author has no linked agent,
 /// before the refusal, which lists only the agents it would write as: after a
 /// change of the key file that is where an operator sees its own people. A
-/// commit whose packet is stored gets no notice, and one that a claim names
-/// gets one about that claim. The
-/// name is left out when it is the author's address.
+/// commit whose packet is stored gets no notice, nor does one that a claim
+/// names, which the refusal counts. The name is left out when it is the
+/// author's address.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
     let api = MockServer::start().await;
@@ -762,7 +763,7 @@ async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
         }))
     };
     let naming = || Mock::given(method("GET")).and(path("/api/v1/agents/author-naming"));
-    let (other, agent) = (Uuid::new_v4(), Uuid::new_v4());
+    let agent = Uuid::new_v4();
     let all = ["HEAD~3", "HEAD~2", "HEAD~1", "HEAD"].map(|rev| repo.rev_parse(rev));
     let mut newest_first = all.to_vec();
     newest_first.reverse();
@@ -772,9 +773,10 @@ async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
             .respond_with(answer(
                 false,
                 json!({ &all[2]: [
-                {"claim_id": other, "agent_id": agent, "content_hash": "00", "is_current": true},
                 {"claim_id": Uuid::new_v4(), "agent_id": agent, "content_hash": "00",
-                 "is_current": false}
+                 "first_line": "x", "is_current": true, "replaced_by": null},
+                {"claim_id": Uuid::new_v4(), "agent_id": agent, "content_hash": "00",
+                 "first_line": "x", "is_current": false, "replaced_by": null}
             ] }),
             ))
             .with_priority(1)
@@ -806,19 +808,15 @@ async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
         "{}",
         r.show()
     );
-    let (named, mut notices): (Vec<&str>, Vec<&str>) = before
-        .lines()
-        .filter(|l| l.starts_with("notice: "))
-        .partition(|l| l.contains("is also named by"));
-    assert_eq!(
-        named,
-        [format!(
-            "notice: commit {} is also named by claim {other} by agent {agent}, which is not used",
-            &all[2][..12]
-        )],
+    assert!(
+        refusal.contains("1 claims that name commits of this run need a decision too"),
         "{}",
         r.show()
     );
+    let mut notices: Vec<&str> = before
+        .lines()
+        .filter(|l| l.starts_with("notice: "))
+        .collect();
     notices.sort_by_key(|l| l.contains("(name withheld)"));
     assert_eq!(notices.len(), 2, "{}", r.show());
     assert!(
@@ -832,4 +830,68 @@ async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
         r.show()
     );
     assert!(!before.contains("example.com"), "{}", r.show());
+}
+
+/// The server takes 100 commits at a time, and a claim that names the 101st
+/// stops the run as one that names the first does. The refusal starts with what
+/// to do, lists a bounded number of the claims and counts all of them, so that
+/// it fits the 8,000 characters the reconciler's log keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_run_is_asked_about_whole_and_refused_in_a_message_that_fits_a_log() {
+    let api = MockServer::start().await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    for n in 0..101 {
+        repo.empty_commit(&format!("feat(x): change {n} {}", "x".repeat(100)));
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(|req: &wiremock::Request| {
+            let named: serde_json::Map<String, serde_json::Value> = req
+                .url
+                .query_pairs()
+                .filter(|(key, _)| key == "commit_hashes")
+                .flat_map(|(_, list)| list.split(',').map(String::from).collect::<Vec<_>>())
+                .map(|sha| {
+                    let claim = json!([{
+                        "claim_id": Uuid::new_v4(), "agent_id": Uuid::new_v4(),
+                        "content_hash": "00", "first_line": "y".repeat(200),
+                        "is_current": true, "replaced_by": null
+                    }]);
+                    (sha, claim)
+                })
+                .collect();
+            if named.len() > 100 {
+                return ResponseTemplate::new(400);
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+                "stored": false, "commit_claims": named
+            }))
+        })
+        .mount(&api)
+        .await;
+    let r = repo.run_pr(
+        "",
+        &["--endpoint", &api.uri(), "--rev-range", "HEAD~101..HEAD"],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    assert!(!r.stderr.contains("notice: "), "{}", r.show());
+    let refusal = r
+        .stderr
+        .split_once("pr-ingest failed: ")
+        .unwrap_or_else(|| panic!("the run is refused: {}", r.show()))
+        .1;
+    assert!(
+        refusal.starts_with("nothing was written: 101 claims name commits of this run"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(refusal.matches("\n  - ").count(), 10, "{}", r.show());
+    assert!(
+        refusal.trim_end().ends_with("\nand 91 more of 101"),
+        "{}",
+        r.show()
+    );
+    assert!(refusal.len() < 7_900, "{}: {}", refusal.len(), r.show());
 }
