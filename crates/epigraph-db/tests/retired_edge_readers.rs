@@ -8,7 +8,7 @@
 
 mod viewer_fixture;
 
-use epigraph_db::{ClaimRepository, EdgeRepository, GraphViewRepository};
+use epigraph_db::{ClaimRepository, EdgeRepository, GraphViewRepository, MatchCandidateRepo};
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -165,5 +165,25 @@ async fn reasoning_edges_skip_a_retired_edge(pool: PgPool) {
             .expect("claim_edges_for_reasoning");
         let got: BTreeSet<Uuid> = rows.iter().map(|r| r.0).collect();
         assert_eq!(got, star.in_force(), "scoped={}", among.is_some());
+    }
+}
+
+/// Retiring a cross-source match closes its edge; the match must then leave
+/// the list `find_cross_source_matches` serves.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cross_source_matches_skip_a_retired_edge(pool: PgPool) {
+    let viewer = public_viewer(&pool).await;
+    for (relationship, outgoing) in [("CORROBORATES", true), ("corroborates", false)] {
+        let star = Star::seed(&pool, relationship, outgoing).await;
+        let mut conn = pool.acquire().await.expect("acquire");
+        let rows =
+            MatchCandidateRepo::corroborates_edges_for_claim_conn(&mut conn, &viewer, star.centre)
+                .await
+                .expect("corroborates_edges_for_claim_conn");
+        let got: BTreeSet<Uuid> = rows
+            .iter()
+            .map(|(_, s, t, _)| if outgoing { *t } else { *s })
+            .collect();
+        assert_eq!(got, star.in_force(), "{relationship}");
     }
 }
