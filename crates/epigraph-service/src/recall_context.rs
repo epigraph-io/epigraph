@@ -2848,3 +2848,25 @@ pub fn assemble_neighbor_paragraphs(
         neighbor_paragraphs_truncated,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use epigraph_engine::rerank::{HttpRerankClient, RerankProviderConfig};
+
+    /// This crate links the real rerank client, not the stub
+    /// `epigraph-engine` compiles without its `rerank` feature. A front end
+    /// must not depend on another one to turn that feature on (backlog
+    /// 2c0d2ea9: the API got it only through the MCP crate).
+    #[test]
+    fn recall_links_the_real_rerank_client() {
+        let client = HttpRerankClient::new(RerankProviderConfig {
+            endpoint: "http://localhost".into(),
+            model: "m".into(),
+            api_key: "k".into(),
+        });
+        assert!(
+            client.is_ok(),
+            "epigraph-service must enable epigraph-engine's `rerank` feature"
+        );
+    }
+}
