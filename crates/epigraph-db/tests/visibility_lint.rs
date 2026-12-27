@@ -3056,8 +3056,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_link_endpoints_shared",
+        "WRITE-PATH LOCK (backlogs 54ae8f50, d24e7189): the shared half of the per-claim advisory \
+         link lock on each named claim, in id order, on the writer's own transaction. Names no \
+         table, reads nothing back and returns nothing.",
+    ),
+    (
+        "edge.rs",
         "lock_link_endpoint_for_repoint",
-        "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the supersession cascade: the \
+        "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the supersession cascade and the \
+         commit of a candidate claim: the \
          exclusive half of the per-claim advisory link lock on the claim it re-points edges onto, \
          on the cascade's own privileged transaction. Names no table, reads nothing back and \
          returns nothing.",
@@ -7306,6 +7314,25 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "challenge.rs",
         "withdraw_as_challenger",
         &["sqlx::query(SELECT).execute"],
+    ),
+    // session: the per-claim link lock on the writer's own transaction, a key and nothing read;
+    // the claims it is taken on are the caller's source, or ids a viewer-spliced read returned.
+    (
+        "candidate_state.rs",
+        "edge_wire_blocked",
+        &["EdgeRepository::lock_link_endpoints_shared"],
+    ),
+    // session: as `edge_wire_blocked` (above).
+    (
+        "candidate_state.rs",
+        "lock_claims_for_commit",
+        &["EdgeRepository::lock_link_endpoint_for_repoint"],
+    ),
+    // session: as `edge_wire_blocked` (above).
+    (
+        "candidate_state.rs",
+        "lock_edges_for_commit",
+        &["EdgeRepository::lock_link_endpoints_shared"],
     ),
     // write: the viewer's spliced probe found the row; `refuse_waiting_claim` asks one boolean
     // about that id, and refuses the write when it is a candidate waiting for review.

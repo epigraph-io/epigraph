@@ -558,6 +558,10 @@ const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
 /// exclusive lock while it waits for the chain's rows, so a transaction that
 /// updated an existing head's row and then links that head deadlocks with it.
 /// A claim the transaction itself inserted is exempt: no cascade can name it.
+///
+/// The commit of a candidate claim holds the same lock EXCLUSIVELY too
+/// (`CandidateStateRepository::lock_claims_for_commit`), so of a link and the
+/// commit of one of its ends the second sees the first, and wires the link.
 async fn lock_link_endpoints(
     conn: &mut sqlx::PgConnection,
     source: (Uuid, &str),
@@ -566,24 +570,42 @@ async fn lock_link_endpoints(
     if source.1 != "claim" || target.1 != "claim" {
         return Ok(());
     }
-    // One order for every writer, two statements: a single SELECT over a set
-    // does not promise the order it locks in.
-    for id in [source.0.min(target.0), source.0.max(target.0)] {
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext($1), hashtext($2::uuid::text))")
+    EdgeRepository::lock_link_endpoints_shared(conn, &[source.0, target.0]).await
+}
+
+impl EdgeRepository {
+    /// The shared half of the per-claim link lock (`lock_link_endpoints`) on
+    /// each of `claims`, in id order, to the end of the transaction. For a
+    /// writer of several links, before the first of them: its later links'
+    /// locks are then already held, so it never waits for one while it holds a
+    /// claim row.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub async fn lock_link_endpoints_shared(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+    ) -> Result<(), DbError> {
+        // One order for every writer, a statement per claim: a single SELECT
+        // over a set does not promise the order it locks in.
+        for id in claims.iter().collect::<std::collections::BTreeSet<_>>() {
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock_shared(hashtext($1), hashtext($2::uuid::text))",
+            )
             .bind(LINK_ENDPOINT_LOCK)
             .bind(id)
             .execute(&mut *conn)
             .await?;
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-impl EdgeRepository {
     /// The exclusive half of the per-claim link lock (`lock_link_endpoints`): a
     /// supersession cascade takes it on the claim it is about to move edges
     /// onto, and holds it to the end of its transaction. Links that name the
     /// claim and are in flight commit first; later ones wait and then see the
-    /// moved edges. One key per cascade.
+    /// moved edges. One key per cascade. The commit of a candidate claim takes
+    /// it too, on each claim it commits, before the claim's state changes.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.
@@ -2025,6 +2047,8 @@ impl EdgeRepository {
     /// that inserts unconditionally (`POST /api/v1/edges` without
     /// `if_not_exists`, which may repeat a committed link): refuses the live
     /// write of a claim link that is waiting for the writer's own review.
+    /// Takes both endpoints' link locks first, as those creates do, so the
+    /// INSERT that follows waits for a commit of either end that is open.
     ///
     /// # Errors
     /// `DbError::Refused` (state, [`DbError::waiting_candidate_id`]) when the
@@ -2035,6 +2059,7 @@ impl EdgeRepository {
         target_id: Uuid,
         relationship: &str,
     ) -> Result<(), DbError> {
+        lock_link_endpoints(conn, (source_id, "claim"), (target_id, "claim")).await?;
         Self::refuse_waiting_link(conn, source_id, target_id, relationship, false).await
     }
 

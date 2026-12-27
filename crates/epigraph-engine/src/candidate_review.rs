@@ -22,6 +22,11 @@
 //! * [`reject_edges`] / [`reject_claims`]: the rows go to `rejected` with the
 //!   reason, and stay; nothing is wired, ever.
 //!
+//! A commit first takes the locks under which a link and its source claim,
+//! committed at the same time, are wired once whichever comes first
+//! ([`CandidateStateRepository::lock_claims_for_commit`],
+//! [`CandidateStateRepository::lock_edges_for_commit`]).
+//!
 //! Every verb is bulk and runs on the caller's connection: in one transaction
 //! the decision and its wiring land together or not at all. Only rows the
 //! viewer may WRITE are decided (the repo spends the write marker); an id that
@@ -92,6 +97,7 @@ pub async fn commit_edges(
     ids: &[Uuid],
     reason: Option<&str>,
 ) -> Result<ReviewOutcome, ReviewError> {
+    CandidateStateRepository::lock_edges_for_commit(&mut *conn, viewer, ids).await?;
     let decided = CandidateStateRepository::decide_edges(
         &mut *conn,
         viewer,
@@ -119,6 +125,7 @@ pub async fn commit_claims(
     ids: &[Uuid],
     reason: Option<&str>,
 ) -> Result<ReviewOutcome, ReviewError> {
+    CandidateStateRepository::lock_claims_for_commit(&mut *conn, viewer, ids).await?;
     let decided = CandidateStateRepository::decide_claims(
         &mut *conn,
         viewer,

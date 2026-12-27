@@ -22,7 +22,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::errors::DbError;
-use crate::repos::claim::KeysetPosition;
+use crate::repos::claim::{ClaimRepository, KeysetPosition};
+use crate::repos::edge::EdgeRepository;
 use crate::visibility::Viewer;
 
 /// A reviewer's decision on a candidate.
@@ -213,6 +214,13 @@ impl CandidateStateRepository {
     /// read. A row the viewer cannot read does not block here; the wire's own
     /// source read finds no interval for an unreadable source.
     ///
+    /// A source that reads as waiting is read again under its link lock
+    /// ([`Self::lock_claims_for_commit`] holds it exclusively), so a commit of
+    /// the source that is open is waited for: it did not see this edge, and the
+    /// answer must then be the committed one. A commit that starts later waits
+    /// for this transaction and wires the edge itself. Any other source takes
+    /// no lock, since only a waiting row's state can still change.
+    ///
     /// # Errors
     /// `DbError::QueryFailed` if the query fails.
     pub async fn edge_wire_blocked(
@@ -224,19 +232,129 @@ impl CandidateStateRepository {
         let sql = viewer.splice(
             "SELECT EXISTS (SELECT 1 FROM edges e \
                              WHERE e.id = $1 AND e.candidate_state <> 'committed' \
-                             /* {EDGE_VISIBILITY:e} */) \
-                 OR EXISTS (SELECT 1 FROM claims c \
-                             WHERE c.id = $2 AND c.candidate_state <> 'committed' \
-                             /* {VISIBILITY:c} */)",
+                             /* {EDGE_VISIBILITY:e} */), \
+                    (SELECT c.candidate_state::text FROM claims c \
+                      WHERE c.id = $2 /* {VISIBILITY:c} */)",
             3,
         );
-        let mut q = sqlx::query_scalar::<_, bool>(&sql)
-            .bind(edge_id)
-            .bind(source_id);
+        let mut locked = false;
+        loop {
+            let mut q = sqlx::query_as::<_, (bool, Option<String>)>(&sql)
+                .bind(edge_id)
+                .bind(source_id);
+            if let Some(g) = viewer.group_bind() {
+                q = q.bind(g);
+            }
+            let (edge_blocked, source) = q.fetch_one(&mut *conn).await?;
+            if edge_blocked {
+                return Ok(true);
+            }
+            match source.as_deref() {
+                Some("candidate") if !locked => {
+                    EdgeRepository::lock_link_endpoints_shared(&mut *conn, &[source_id]).await?;
+                    locked = true;
+                }
+                state => return Ok(state.is_some_and(|s| s != "committed")),
+            }
+        }
+    }
+
+    /// Before the candidate claims among `ids` are committed, take the locks
+    /// that make the commit and any concurrent link to or from them see each
+    /// other, held to the end of the transaction. Only claims this session may
+    /// decide are locked.
+    ///
+    /// 1. The per-claim link lock of each, EXCLUSIVE, in claim id order. A live
+    ///    link holds it shared from before its INSERT, and so do
+    ///    [`Self::lock_edges_for_commit`] and [`Self::edge_wire_blocked`]. So of
+    ///    a claim's commit and a link's the second starts after the first has
+    ///    ended: exactly one of them finds the link with both its rows committed
+    ///    and wires it.
+    /// 2. The claims' rows and the targets their links wire, in one id order,
+    ///    before any edge row (`MassFunctionRepository::lock_claim_for_refold`
+    ///    states the order). The commits of a link's two ends, whose factor
+    ///    needs both, meet on the target's row.
+    ///
+    /// The link locks come first because a link writer holds them while it
+    /// waits for a target's row.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a statement fails.
+    pub async fn lock_claims_for_commit(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        ids: &[Uuid],
+    ) -> Result<(), DbError> {
+        let decides = session_decides_sql("c");
+        let sql = viewer.splice(
+            &format!(
+                "SELECT c.id FROM claims c \
+                  WHERE c.id = ANY($1) AND c.candidate_state = 'candidate' AND {decides} \
+                    /* {{VISIBILITY:c}} */ ORDER BY c.id"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(ids);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_one(&mut *conn).await?)
+        let own = q.fetch_all(&mut *conn).await?;
+        for id in &own {
+            EdgeRepository::lock_link_endpoint_for_repoint(&mut *conn, *id).await?;
+        }
+        // Read after the link locks: a link that was in flight is among them now.
+        let sql = viewer.splice(
+            "SELECT DISTINCT e.target_id FROM edges e \
+              WHERE e.source_id = ANY($1) AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                AND e.candidate_state = 'committed' \
+                AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                /* {EDGE_VISIBILITY:e} */",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(&own);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let mut rows = q.fetch_all(&mut *conn).await?;
+        rows.extend(own);
+        ClaimRepository::current_state_locked(&mut *conn, viewer, &rows).await?;
+        Ok(())
+    }
+
+    /// [`Self::lock_claims_for_commit`] for the candidate edges among `ids`:
+    /// the link lock SHARED on each end that is still waiting (a decided
+    /// claim's state is final, so it needs none), then the target claims' rows,
+    /// each in id order.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a statement fails.
+    pub async fn lock_edges_for_commit(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        ids: &[Uuid],
+    ) -> Result<(), DbError> {
+        let decides = session_decides_sql("e");
+        let sql = viewer.splice(
+            &format!(
+                "SELECT c.id, c.candidate_state = 'candidate', bool_or(c.id = e.target_id) \
+                   FROM edges e \
+                   JOIN claims c ON c.id IN (e.source_id, e.target_id) \
+                  WHERE e.id = ANY($1) AND e.candidate_state = 'candidate' AND {decides} \
+                    /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:c}} */ \
+                  GROUP BY c.id"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, bool, bool)>(&sql).bind(ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let ends = q.fetch_all(&mut *conn).await?;
+        let waiting: Vec<Uuid> = ends.iter().filter(|e| e.1).map(|e| e.0).collect();
+        EdgeRepository::lock_link_endpoints_shared(&mut *conn, &waiting).await?;
+        let targets: Vec<Uuid> = ends.iter().filter(|e| e.2).map(|e| e.0).collect();
+        ClaimRepository::current_state_locked(&mut *conn, viewer, &targets).await?;
+        Ok(())
     }
 
     /// The rows among `claim_ids` and `edge_ids` that are not committed, of
