@@ -250,6 +250,16 @@ async fn join(pool: &PgPool, run: Uuid, claim: Uuid, group: Uuid) {
     }
 }
 
+/// Put every member of `views` into its `near` neighbourhood.
+async fn one_neighborhood(pool: &PgPool, views: &Views) {
+    sqlx::query("UPDATE claim_neighborhood_membership SET neighborhood_id = $1 WHERE run_id = $2")
+        .bind(views.near)
+        .bind(views.run)
+        .execute(pool)
+        .await
+        .expect("move every claim into one neighbourhood");
+}
+
 /// The clustering job counts only edges in force, and the overview promises
 /// the weights the job stored.
 #[sqlx::test(migrations = "../../migrations")]
@@ -345,4 +355,17 @@ async fn cluster_node_rank_skips_a_retired_edge(pool: PgPool) {
         star.in_force(),
         "the budget of 2 goes to the linked claims"
     );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn atomic_expansion_skips_a_retired_edge(pool: PgPool) {
+    let star = Star::seed(&pool, "supports", true).await;
+    let views = two_groups(&pool, &star).await;
+    one_neighborhood(&pool, &views).await;
+    let viewer = public_viewer(&pool).await;
+    let rows = GraphViewRepository::neighborhood_atomic_edges(&pool, &viewer, views.near)
+        .await
+        .expect("neighborhood_atomic_edges");
+    let got: BTreeSet<Uuid> = rows.iter().map(|r| r.target_id).collect();
+    assert_eq!(got, star.in_force());
 }

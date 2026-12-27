@@ -1378,8 +1378,9 @@ impl GraphViewRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// The epistemic edges between the members of an atomic-mode neighborhood
-    /// expansion (`decomposes_to` excluded, positive `forward_strength` only).
+    /// The in-force epistemic edges between the members of an atomic-mode
+    /// neighborhood expansion (`decomposes_to` excluded, positive
+    /// `forward_strength` only).
     ///
     /// The edge carries `{EDGE_VISIBILITY:e}`, so a hidden edge between two
     /// served members is not returned. Both membership joins carry
@@ -1404,6 +1405,7 @@ impl GraphViewRepository {
             LEFT JOIN LATERAL edge_to_factor_type(e.relationship) ft ON true
             WHERE e.relationship <> 'decomposes_to'
               AND ft.forward_strength > 0
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:ms} */ /* {VISIBILITY:mt} */
             "#,
             2,
