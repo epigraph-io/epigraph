@@ -85,6 +85,12 @@ async fn dedup_then_undedup_restores_the_duplicate() {
     .await;
     assert_eq!(status, 200, "{b}");
     assert_eq!(dup_state(&pool, dup).await, (Some(canonical), false));
+    // The job its insert queued, so that the one below is the un-mark's.
+    sqlx::query("DELETE FROM jobs WHERE payload #>> '{EmbeddingGeneration,claim_id}' = $1::text")
+        .bind(dup)
+        .execute(&pool)
+        .await
+        .expect("clear the insert's job");
     let props: serde_json::Value = sqlx::query_scalar(
         "SELECT properties FROM edges WHERE source_id = $1 AND relationship = 'same_as'",
     )
@@ -109,6 +115,16 @@ async fn dedup_then_undedup_restores_the_duplicate() {
     assert_eq!(b["cascade"]["touched"]["edges_retargeted_back"], 1, "{b}");
     assert!(!b.to_string().contains(&e.to_string()), "counts only: {b}");
     assert_eq!(dup_state(&pool, dup).await, (None, true));
+    // Migration 480, in the act's own transaction.
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE state = 'pending' \
+            AND payload #>> '{EmbeddingGeneration,claim_id}' = $1::text",
+    )
+    .bind(dup)
+    .fetch_one(&pool)
+    .await
+    .expect("count embedding jobs");
+    assert_eq!(queued, 1, "the un-marked claim is owed its vector");
     let target: Uuid = sqlx::query_scalar("SELECT target_id FROM edges WHERE id = $1")
         .bind(e)
         .fetch_one(&pool)

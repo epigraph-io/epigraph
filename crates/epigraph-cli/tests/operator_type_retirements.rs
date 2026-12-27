@@ -180,6 +180,19 @@ async fn rec(pool: &PgPool, id: Uuid) -> Rec {
     .expect("record")
 }
 
+/// `(retired_cause, retired_on_behalf_of, retired_provenance)`.
+type Extra = (Option<String>, Option<Uuid>, Option<String>);
+
+async fn extra(pool: &PgPool, id: Uuid) -> Extra {
+    sqlx::query_as(
+        "SELECT retired_cause, retired_on_behalf_of, retired_provenance FROM claims WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("record")
+}
+
 fn kind(k: &str, into: Option<Uuid>, at: Option<DateTime<Utc>>, by: Option<Uuid>) -> Rec {
     (Some(k.to_string()), into, at, by)
 }
@@ -605,7 +618,22 @@ async fn apply_types_each_class_and_the_reversal_clears_it(pool: PgPool) {
     ];
     for (id, want) in &expected {
         assert_eq!(&rec(&pool, *id).await, want, "claim {id}");
+        assert_eq!(
+            extra(&pool, *id).await,
+            (None, None, Some("backfilled".to_string())),
+            "claim {id}: typed afterwards, with no guess at why or for whom"
+        );
     }
+    assert_eq!(extra(&pool, fx.already_typed).await, (None, None, None));
+    // A record typed by a build older than migration 489 says no provenance,
+    // and its manifest still reverses it.
+    let n = sqlx::query("UPDATE claims SET retired_provenance = NULL WHERE id = $1")
+        .bind(fx.id_edge)
+        .execute(&pool)
+        .await
+        .expect("an older run's row")
+        .rows_affected();
+    assert_eq!(n, 1);
     for id in [fx.legacy_no_pointer, fx.replaced_twice, fx.current_legacy] {
         assert_eq!(rec(&pool, id).await, UNTYPED, "{id} must be left alone");
     }
@@ -678,6 +706,7 @@ async fn apply_types_each_class_and_the_reversal_clears_it(pool: PgPool) {
             UNTYPED,
             "the reversal left {id} typed"
         );
+        assert_eq!(extra(&pool, id).await, (None, None, None), "{id}");
     }
     assert_eq!(
         rec(&pool, fx.legacy).await,

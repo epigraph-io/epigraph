@@ -1323,6 +1323,25 @@ async fn migrations_075_and_076_validate_every_tenancy_constraint(pool: PgPool) 
     .await
     .expect("NOT VALID probe");
 
+    // Not tenancy constraints, and NOT VALID on purpose: 489's retirement-record
+    // CHECKs hold for every write from 489 on, every row they find has the three
+    // columns NULL, and validating them would scan `claims` under ACCESS EXCLUSIVE
+    // (489's header). Listed by name, and each must still be there.
+    const DELIBERATELY_NOT_VALID: &[(&str, &str)] = &[
+        ("claims", "claims_retired_cause_by_kind"),
+        ("claims", "claims_retired_on_behalf_of_typed"),
+        ("claims", "claims_retired_provenance_known"),
+    ];
+    for (table, name) in DELIBERATELY_NOT_VALID {
+        assert!(
+            unvalidated.iter().any(|(t, n)| t == table && n == name),
+            "{table}.{name} is listed as deliberately NOT VALID but is not; drop the entry"
+        );
+    }
+    let unvalidated: Vec<_> = unvalidated
+        .into_iter()
+        .filter(|(t, n)| !DELIBERATELY_NOT_VALID.contains(&(t.as_str(), n.as_str())))
+        .collect();
     assert!(
         unvalidated.is_empty(),
         "migrations 075/076 must validate every constraint migrations 062/068/072 \

@@ -189,6 +189,7 @@ async fn supersede_claim_rejects_content_over_64k_and_retires_nothing(pool: PgPo
             content: content.clone(),
             truth_value: 0.7,
             reason: "oversized replacement".into(),
+            cause: None,
         },
         Some(&auth),
     )

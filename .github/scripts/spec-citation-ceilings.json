@@ -1,6 +1,5 @@
 {
   "crates/epigraph-api/src/bin/drain_jobs.rs": 2,
-  "crates/epigraph-api/src/bin/server.rs": 1,
   "crates/epigraph-api/src/errors.rs": 1,
   "crates/epigraph-api/src/routes/assess.rs": 2,
   "crates/epigraph-api/src/routes/belief.rs": 2,

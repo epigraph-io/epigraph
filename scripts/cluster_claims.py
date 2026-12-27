@@ -455,14 +455,51 @@ def assign_batch(conn, reducer, centroids, run_id, batch_size=100000,
 
 # ── Phase 3: Discover ───────────────────────────────────────────────────
 
-def discover_new_clusters(conn, run_id, percentile=95, min_cluster_size=20):
-    """Find claims far from all centroids — candidates for new clusters."""
+def replacing_run(conn, run_id):
+    """The run that replaced `run_id`, or None when it is the newest: a run
+    seeded later, else one assigned after `run_id` was seeded (an interactive
+    refine writes assignments under a run id with no centroids)."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT cluster_run_id::text FROM cluster_centroids "
+                    "ORDER BY created_at DESC LIMIT 1")
+        row = cur.fetchone()
+        if row and row[0] != str(run_id).lower():
+            return row[0]
+        cur.execute("SELECT cluster_run_id::text FROM claim_clusters "
+                    "WHERE cluster_run_id <> %s AND computed_at > "
+                    "  (SELECT max(created_at) FROM cluster_centroids WHERE cluster_run_id = %s) "
+                    "ORDER BY computed_at DESC LIMIT 1", (run_id, run_id))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
+def explain_no_assignment(conn, run_id, just_assigned):
+    """Why `run_id` has no claim_clusters rows. That table keeps one row per
+    claim, so assigning a run takes every claim from the run that holds it:
+    suggested only for the newest run, which nothing has replaced."""
+    if just_assigned:
+        return f"run {run_id} has no assignment: no claim has an embedding"
+    later = replacing_run(conn, run_id)
+    if later:
+        return f"run {run_id} has no assignment: it was replaced by run {later}"
+    return (f"run {run_id} is seeded but not assigned; "
+            f"assign it first: --assign-only --run-id {run_id}")
+
+
+def discover_new_clusters(conn, run_id, percentile=95, min_cluster_size=20,
+                          just_assigned=False):
+    """Find claims far from all centroids — candidates for new clusters.
+    `just_assigned`: the caller has just run assign_batch for `run_id`."""
     with conn.cursor() as cur:
         cur.execute("""
             SELECT percentile_cont(%s / 100.0) WITHIN GROUP (ORDER BY centroid_distance)
             FROM claim_clusters WHERE cluster_run_id = %s
         """, (percentile, run_id))
         threshold = cur.fetchone()[0]
+        if threshold is None:
+            print(f"ERROR: {explain_no_assignment(conn, run_id, just_assigned)}",
+                  file=sys.stderr)
+            sys.exit(1)
 
         cur.execute("""
             SELECT count(*) FROM claim_clusters
@@ -561,7 +598,7 @@ def main():
                          cluster_ids=cluster_ids)
 
     # Phase 3
-    discovery = discover_new_clusters(conn, run_id)
+    discovery = discover_new_clusters(conn, run_id, just_assigned=True)
 
     result = {
         "status": "complete",

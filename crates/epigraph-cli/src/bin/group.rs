@@ -39,8 +39,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use epigraph_crypto::{
-    derive_epoch_key, ecdh_shared_secret, unwrap_group_key, wrap_group_key, DidKey,
-    EncryptedPayload,
+    base_key_fingerprint, derive_epoch_key, ecdh_shared_secret, unwrap_group_key, wrap_group_key,
+    DidKey, EncryptedPayload,
 };
 use epigraph_privacy::{rewrap_for_recipient, GroupRole, PrivacyError, ShareBinding};
 use rand::RngCore;
@@ -255,7 +255,7 @@ fn read_secret(flag: &str, arg: Option<String>, file: Option<PathBuf>) -> Result
 }
 
 fn parse_key32(label: &str, hex_str: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(hex_str.trim()).map_err(|e| format!("{label} is not hex: {e}"))?;
+    let bytes = hex::decode(hex_str.trim()).map_err(|_| format!("{label} is not hex"))?;
     <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| format!("{label} must be 32 bytes, got {}", hex_str.trim().len() / 2))
 }
@@ -271,11 +271,10 @@ fn parse_verifying_key(label: &str, hex_str: &str) -> Result<VerifyingKey, Strin
 
 fn parse_role(value: &str) -> Result<GroupRole, String> {
     GroupRole::from_db_str(value).ok_or_else(|| {
-        format!(
-            "invalid role '{value}'; the stored vocabulary is reader, writer, admin. \
-             A role outside it is refused here rather than at INSERT time, after a \
-             key share has already been produced for it."
-        )
+        "invalid role; the stored vocabulary is reader, writer, admin. \
+         A role outside it is refused here rather than at INSERT time, after a \
+         key share has already been produced for it."
+            .to_string()
     })
 }
 
@@ -449,7 +448,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    match run(epigraph_cli::quiet_args::parse_or_exit()) {
         Ok(output) => {
             println!("{output}");
             ExitCode::SUCCESS
@@ -487,6 +486,7 @@ fn run(cli: Cli) -> Result<String, String> {
                 "did_key": DidKey::from_public_key(&group_public.to_bytes()).as_str(),
                 "group_secret_key": hex::encode(group_signing.to_bytes()),
                 "base_key": hex::encode(keys.base_key),
+                "base_key_fingerprint": base_key_fingerprint(&keys.base_key, keys.epoch),
                 "epoch": keys.epoch,
                 "epoch_key": hex::encode(keys.epoch_key),
             })))
@@ -556,6 +556,7 @@ fn run(cli: Cli) -> Result<String, String> {
 
             Ok(pretty(&serde_json::json!({
                 "base_key": hex::encode(base_key),
+                "base_key_fingerprint": base_key_fingerprint(&base_key, binding.epoch),
                 "epoch": binding.epoch,
                 "epoch_key": hex::encode(derive_epoch_key(&base_key, binding.epoch)),
             })))
@@ -572,6 +573,8 @@ fn run(cli: Cli) -> Result<String, String> {
             Ok(pretty(&serde_json::json!({
                 "new_epoch": rotated.new_epoch,
                 "new_base_key": hex::encode(rotated.new_base_key),
+                "new_base_key_fingerprint":
+                    base_key_fingerprint(&rotated.new_base_key, rotated.new_epoch),
                 "new_epoch_key": hex::encode(rotated.new_epoch_key),
             })))
         }
@@ -641,8 +644,7 @@ fn run(cli: Cli) -> Result<String, String> {
 const WRAPPED_KEY_SHARE_BYTES: usize = 12 + 32 + 16;
 
 fn parse_payload(hex_str: &str) -> Result<EncryptedPayload, String> {
-    let bytes =
-        hex::decode(hex_str.trim()).map_err(|e| format!("wrapped share is not hex: {e}"))?;
+    let bytes = hex::decode(hex_str.trim()).map_err(|_| "wrapped share is not hex".to_string())?;
     if bytes.len() != WRAPPED_KEY_SHARE_BYTES {
         return Err(format!(
             "wrapped share must be {WRAPPED_KEY_SHARE_BYTES} bytes, got {}",

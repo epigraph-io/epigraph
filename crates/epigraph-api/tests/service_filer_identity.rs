@@ -22,6 +22,11 @@
 //!   `GET /api/v1/claims/:id` names that agent and H in `authored_by`;
 //! * `POST /api/v1/evidence` (outside a packet) on that G claim is written:
 //!   the writer membership of G admits it;
+//! * `POST /api/v1/workflows/ingest` stores a G-private workflow for it, and
+//!   `POST /api/v1/workflows/hierarchical/:id/outcome` records its run: each
+//!   step row is on the step it names, the report is the filer's own and
+//!   counts as one by a writer of the workflow's group, and a retry with the
+//!   same `idempotency_key` writes nothing;
 //! * a team the filer is a writer of but H does not write is refused `OPL02`,
 //!   and H's personal group is refused 403 (a personal group is never a team);
 //! * the token exchanges for the `episcience` audience, for the same
@@ -29,7 +34,8 @@
 //! * revoking the allowance unbinds the filer at once (`OPL01`), with the same
 //!   token and the membership still in place; its next evidence write on the
 //!   G claim is refused too, as a missing claim (404), because a verb-made
-//!   team's membership stops counting once the agent has no live human (236).
+//!   team's membership stops counting once the agent has no live human (236),
+//!   and so is its next outcome report on the G workflow, with nothing written.
 //!
 //! PINNED AS OBSERVED, not defended: a team H writes that the filer is NOT a
 //! member of (G2) ADMITS the filer's claim. Migration 206's
@@ -263,6 +269,77 @@ async fn assert_attach_refused(
     );
 }
 
+/// `POST uri` with `bearer` and a JSON `payload`: `(status, body)`.
+async fn post(state: &AppState, bearer: &str, uri: &str, payload: Value) -> (StatusCode, Value) {
+    send(
+        state,
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(Body::from(payload.to_string()))
+            .expect("request"),
+    )
+    .await
+}
+
+/// `POST /api/v1/workflows/hierarchical/:id/outcome` with `bearer`: a
+/// successful run of steps 0 and 1 of `workflow`, reported under `key`.
+async fn report(state: &AppState, bearer: &str, workflow: Uuid, key: &str) -> (StatusCode, Value) {
+    let step = |i: usize| {
+        json!({"step_index": i, "planned": format!("planned {i}"), "actual": "done",
+               "deviated": false})
+    };
+    post(
+        state,
+        bearer,
+        &format!("/api/v1/workflows/hierarchical/{workflow}/outcome"),
+        json!({"success": true, "outcome_details": "the run finished", "quality": 0.9,
+               "idempotency_key": key, "step_executions": [step(0), step(1)]}),
+    )
+    .await
+}
+
+/// What `workflow`'s outcome reports have left behind, read on the harness
+/// (superuser) pool.
+#[derive(Debug, PartialEq)]
+struct Outcomes {
+    use_count: Option<i64>,
+    /// `(reporter_id, reporter_owned, counts_for_promotion)` of each report.
+    reports: Vec<(Uuid, bool, bool)>,
+    /// `(planned text, step_claim_id)` of each step row.
+    steps: Vec<(String, Option<Uuid>)>,
+}
+
+async fn outcomes(pool: &PgPool, workflow: Uuid) -> Outcomes {
+    Outcomes {
+        use_count: sqlx::query_scalar(
+            "SELECT (metadata->>'use_count')::bigint FROM workflows WHERE id = $1",
+        )
+        .bind(workflow)
+        .fetch_one(pool)
+        .await
+        .expect("the counters"),
+        reports: sqlx::query_as(
+            "SELECT reporter_id, reporter_owned, counts_for_promotion \
+               FROM workflow_outcome_reports WHERE workflow_id = $1",
+        )
+        .bind(workflow)
+        .fetch_all(pool)
+        .await
+        .expect("the reports"),
+        steps: sqlx::query_as(
+            "SELECT tool_pattern[1], step_claim_id FROM behavioral_executions \
+              WHERE workflow_id = $1 ORDER BY 1",
+        )
+        .bind(workflow)
+        .fetch_all(pool)
+        .await
+        .expect("the step rows"),
+    }
+}
+
 /// The SQLSTATE of the team verb's refusal to add `agent` to `group` as a
 /// writer, run on the maintenance role; `None` if it added the row.
 async fn verb_add_refusal(pool: &PgPool, group: Uuid, agent: Uuid) -> Option<String> {
@@ -465,6 +542,65 @@ async fn an_allowlisted_service_filer_writes_its_team_over_rest_as_its_own_agent
     assert_eq!(status, StatusCode::CREATED, "evidence on G: {body}");
     assert_eq!(evidence_with_body(&pool, &raw).await, vec![claim]);
 
+    // A workflow of G, stored by the filer, and the outcome of its run.
+    let step = |text: &str| {
+        json!({"compound": text, "rationale": "", "operations": [], "generality": [],
+               "confidence": 0.8})
+    };
+    let (status, body) = post(
+        &state,
+        &bearer,
+        "/api/v1/workflows/ingest",
+        json!({
+            "source": {"canonical_name": "service-filer-run", "goal": "File one run's results",
+                       "generation": 0, "metadata": {}},
+            "thesis_derivation": "TopDown",
+            "phases": [{"title": "Run", "summary": "The filer's run",
+                        "steps": [step("Read the result file"), step("File the result")]}],
+            "relationships": [],
+            "tenancy": {"visibility": "group", "owner_group_id": g},
+        }),
+    )
+    .await;
+    assert!(status.is_success(), "ingest into G: {status} {body}");
+    let workflow: Uuid = serde_json::from_value(body["workflow_id"].clone()).expect("workflow_id");
+    let plan: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT c.id, c.content, c.owner_group_id FROM edges e JOIN claims c ON c.id = e.target_id \
+          WHERE e.source_id = $1 AND e.relationship = 'executes' \
+            AND c.properties->>'level' = '2' AND c.visibility = 'group' \
+          ORDER BY (e.properties->>'plan_index')::int",
+    )
+    .bind(workflow)
+    .fetch_all(&pool)
+    .await
+    .expect("the plan's steps");
+    let texts: Vec<(&str, Uuid)> = plan.iter().map(|(_, t, o)| (t.as_str(), *o)).collect();
+    assert_eq!(
+        texts,
+        [("Read the result file", g), ("File the result", g)],
+        "CALIBRATION: two private steps of G"
+    );
+    let (status, body) = report(&state, &bearer, workflow, "run-1").await;
+    assert_eq!(status, StatusCode::OK, "outcome on G: {body}");
+    assert_eq!(body["unresolved_step_indices"], json!([]), "{body}");
+    assert_eq!(body["idempotent_replay"], json!(false), "{body}");
+    let reported = Outcomes {
+        use_count: Some(1),
+        // The filer writes in G, so the report is the workflow's, not only
+        // the reporter's, and counts.
+        reports: vec![(s, false, true)],
+        steps: vec![
+            ("planned 0".to_string(), Some(plan[0].0)),
+            ("planned 1".to_string(), Some(plan[1].0)),
+        ],
+    };
+    assert_eq!(outcomes(&pool, workflow).await, reported);
+    // A retry of the same report is answered, not recorded again.
+    let (status, body) = report(&state, &bearer, workflow, "run-1").await;
+    assert_eq!(status, StatusCode::OK, "retry: {body}");
+    assert_eq!(body["idempotent_replay"], json!(true), "{body}");
+    assert_eq!(outcomes(&pool, workflow).await, reported, "retry");
+
     // Outside what H writes: refused by the binding, nothing written.
     assert_refused(
         &pool,
@@ -581,4 +717,16 @@ async fn an_allowlisted_service_filer_writes_its_team_over_rest_as_its_own_agent
         "evidence after the revoke",
     )
     .await;
+    // The same for the G workflow: a new report finds no such workflow.
+    let (status, body) = report(&state, &bearer, workflow, "run-2").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "outcome after the revoke: {body}"
+    );
+    assert_eq!(
+        outcomes(&pool, workflow).await,
+        reported,
+        "after the revoke"
+    );
 }

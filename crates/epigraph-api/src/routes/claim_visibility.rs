@@ -223,6 +223,12 @@ pub struct VisibilityActResponse {
     /// Saved revisions the caller reads that the new audience cannot open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<Uuid>,
+    /// The authors of what moved, `{agent_id, outcome, why?, other_agent_id?,
+    /// display_name?}`: `widened`, `merged` or `kept`; on a dry run, what
+    /// would happen to them (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 /// The response of both default-group routes.
@@ -340,6 +346,7 @@ fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActRespons
         next_step,
         undo: report.undo,
         revisions_left_behind: report.revisions_left_behind,
+        authors: report.authors,
     }))
 }
 

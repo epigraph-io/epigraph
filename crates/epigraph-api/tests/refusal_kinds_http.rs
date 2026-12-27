@@ -216,6 +216,7 @@ async fn a_state_refusal_is_409_with_its_reason(pool: PgPool) {
             content: format!("a correction of {old}"),
             truth_value: 0.6,
             reason: "R-55 state refusal".to_string(),
+            cause: None,
         }),
     )
     .await

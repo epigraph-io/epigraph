@@ -32,7 +32,7 @@ use epigraph_cli::hypothesis_fold_census::{
     run_read_only, Options, Report, DEFAULT_PAGE, MAX_PAGE,
 };
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "hypothesis_fold_census",
     about = "Read-only census of hypotheses whose belief is not one fold on their status frame \

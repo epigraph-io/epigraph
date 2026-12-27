@@ -305,6 +305,16 @@ pub(crate) async fn submit_claim_response(
     let written = write_submission(&mut tx, server, viewer, &sub.to_write(), "submit_claim")
         .await
         .map_err(write_submission_error)?;
+    if written.was_created {
+        let recorded = crate::write_identity::write_actor(Some(sub.author.agent_id()), auth);
+        epigraph_db::WriteRecord::claim_created(
+            &mut tx,
+            &recorded,
+            written.claim.id.as_uuid(),
+            &sub.content_hash,
+        )
+        .await;
+    }
     // COMMIT. Everything after this line is post-commit and best-effort.
     tx.commit().await.map_err(internal_error)?;
     finish_submission(server, viewer, sub, written, "submit_claim").await
@@ -1407,10 +1417,8 @@ pub(crate) async fn wire_attached_evidence_in_tx(
     )
     .await
     .map_err(|e| {
-        // Logged as well as returned. The reply is designed text
-        // (`internal_error_text`, which does not log), so without this a
-        // dropped wire here would never reach the server log, and its cause
-        // reaches only the log. #497 added this warn so that one log query
+        // The reply is designed text and the cause reaches only the log.
+        // #497 added this warn so that one log query
         // ("ds auto-wire failed") finds every dropped wire, whichever tool
         // dropped it; `submit_claim`'s path emits the same prefix with the same
         // `claim_id`/`tool` fields. The wording differs because the outcome
@@ -1420,7 +1428,7 @@ pub(crate) async fn wire_attached_evidence_in_tx(
             tool,
             "ds auto-wire failed: {e}. Rolled back; nothing from this submission was stored"
         );
-        crate::errors::internal_error_text(ds_wire_failure_message(&e))
+        crate::errors::internal_error_logged(ds_wire_failure_message(&e), &e)
     })?;
 
     // The claim's Beta-Bernoulli track and its DS-vs-Bayesian divergence row
@@ -2449,11 +2457,11 @@ pub async fn resolve_backlog_item(
         // direction. This direction is a precondition for a future fix, not the
         // fix itself.
         //
-        // TENANCY. 070's trigger owns the edge by its endpoints: world-owned
-        // when both are public (the resolution claim is public), otherwise the
-        // private basis's group. A private basis is readable here only if it is
-        // this agent's own (the viewer check above), so its edge lands in a group
-        // this stamp can write.
+        // TENANCY. The trigger owns the edge by its endpoints: when both are
+        // public, the group that owns the basis (the source end, migration
+        // 482), otherwise the private endpoint's group. So a public basis of a
+        // group this agent does not write for is refused (`LNK01`) and the
+        // whole resolution rolls back.
         // Attested at INSERT by this server's key (R-49/R-50); a dedup hit
         // returns the existing edge unchanged.
         let (row, _was_created) = epigraph_db::EdgeRepository::create_if_not_exists_signed_conn(
@@ -2473,6 +2481,11 @@ pub async fn resolve_backlog_item(
         )
         .await
         .map_err(|e| {
+            // The basis is a public claim of a group this agent does not write
+            // for (`LNK01`): a denial, with the database's coded words.
+            if e.is_source_claim_link_refusal() {
+                return crate::errors::db_caller_error(e);
+            }
             crate::errors::internal_error_logged(
                 format!(
                     "resolve_backlog_item: could not record basis {basis_uuid}. Nothing was \
@@ -2529,6 +2542,16 @@ pub async fn resolve_backlog_item(
             })?
     };
 
+    if written.was_created {
+        let recorded = crate::write_identity::write_actor(Some(caller.agent_id()), auth);
+        epigraph_db::WriteRecord::claim_created(
+            &mut tx,
+            &recorded,
+            resolution_uuid,
+            &sub.content_hash,
+        )
+        .await;
+    }
     tx.commit().await.map_err(internal_error)?;
 
     // After COMMIT, best-effort: the resolution claim's embedding, exactly as
@@ -2754,9 +2777,8 @@ fn evidence_insert_error(e: epigraph_db::DbError, claim_id: Uuid, foreign_claim:
 /// The `data.rule` of [`label_not_writer`].
 pub const LABEL_NOT_WRITER_RULE: &str = "label_requires_claim_group_writer";
 
-/// The named refusal for a label write (`update_labels`, `patch_claim`, an
-/// `apply_label_dedup` unit) onto a claim whose owning group the write's stamp
-/// cannot write (backlog 3e7bfee3).
+/// The named refusal for a label write (`update_labels`, `patch_claim`) onto a
+/// claim whose owning group the write's stamp cannot write (backlog 3e7bfee3).
 ///
 /// Migration 077's `claims_tenancy` `WITH CHECK` refuses the `UPDATE claims`
 /// with `42501` when the claim's `owner_group_id` is not in the stamp's
@@ -2854,7 +2876,7 @@ pub async fn update_labels(
 
 /// What one label write through [`relabel_claim`] left on the claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RelabelOutcome {
+struct RelabelOutcome {
     /// The claim's labels after the write, as the statement returned them.
     pub labels: Vec<String>,
     /// Whether the write went through the audited admin path.
@@ -2865,12 +2887,9 @@ pub(crate) struct RelabelOutcome {
 /// itself, on a transaction the CALLER opened (stamped from `caller` by
 /// `begin_author_stamped_tx`) and commits.
 ///
-/// Shared so a tool that writes several claims in ONE transaction
-/// (`apply_label_dedup`'s write units) takes exactly `update_labels`' path per
-/// claim and adds no ungated label path of its own. A refusal returns before
-/// the write; the caller drops `tx`, which rolls back everything the
-/// transaction wrote, earlier claims included.
-pub(crate) async fn relabel_claim(
+/// A refusal returns before the write; the caller drops `tx`, which rolls back
+/// everything the transaction wrote.
+async fn relabel_claim(
     tx: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
     auth: Option<&epigraph_auth::AuthContext>,
@@ -2995,8 +3014,8 @@ pub async fn patch_claim(
         )
         .await?;
     let admin_path = crate::tools::admin_write::takes_admin_path(grant, viewer, owner_group);
-    let (after_labels, after_props, after_trace) = if admin_path {
-        let w = crate::tools::admin_write::admin_patch(
+    let diff: epigraph_db::PatchClaimDiff = if admin_path {
+        crate::tools::admin_write::admin_patch(
             &mut tx,
             auth,
             id,
@@ -3006,10 +3025,10 @@ pub async fn patch_claim(
             params.properties.as_ref(),
             trace,
         )
-        .await?;
-        (w.labels, w.properties, w.trace_id)
+        .await?
+        .into()
     } else {
-        let diff = ClaimRepository::patch_claim_atomic_conn(
+        ClaimRepository::patch_claim_atomic_conn(
             &mut tx,
             ClaimId::from_uuid(id),
             &PatchClaimInput {
@@ -3020,15 +3039,20 @@ pub async fn patch_claim(
             },
         )
         .await
-        .map_err(|e| label_write_error(e, id, "patch"))?;
-        (diff.after_labels, diff.after_props, diff.after_trace)
+        .map_err(|e| label_write_error(e, id, "patch"))?
     };
+    // The row `PATCH /api/v1/claims/:id` leaves (backlog 49efaec1). Best-effort
+    // here, as every row an MCP write leaves: a refused one keeps the patch.
+    let recorded = crate::write_identity::write_actor(Some(caller.agent_id()), auth);
+    if let Err(e) = epigraph_db::WriteRecord::claim_patched(&mut tx, &recorded, id, &diff).await {
+        tracing::warn!(claim_id = %id, error = %e, "patch_claim: failed to record provenance");
+    }
     tx.commit().await.map_err(internal_error)?;
     success_json(&serde_json::json!({
         "claim_id": id,
-        "after_labels": after_labels,
-        "after_properties": after_props,
-        "after_trace": after_trace,
+        "after_labels": diff.after_labels,
+        "after_properties": diff.after_props,
+        "after_trace": diff.after_trace,
         "admin_path": admin_path,
     }))
 }

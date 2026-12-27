@@ -64,6 +64,14 @@
 //! the same machine in the same run, so a lookup whose cost grows with the
 //! whole run turns the per-PR gate red however fast the runner is.
 //!
+//! # The red-on-regression test
+//!
+//! [`a_deliberately_slow_route_turns_the_gate_red`] takes fewer than 20
+//! samples per arm, so its nearest-rank p95 is the slowest sample and one
+//! stalled request would be a breach. It therefore counts a breach only when
+//! a fresh measurement of the same arm breaches too ([`measure_confirmed`]).
+//! The gate itself judges its first and only measurement.
+//!
 //! The JSON report goes to `ATLAS_LATENCY_REPORT` (a path) when it is set,
 //! and is written BEFORE the gate asserts, so a red run keeps its numbers.
 
@@ -77,6 +85,7 @@ mod served;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -261,6 +270,24 @@ fn verdict(
         .collect()
 }
 
+/// The breaches of `first` that `again`, a fresh measurement of the arms in
+/// breach, repeats. The two are never pooled: a slow route breaches both, one
+/// stalled request only the measurement it fell in. An arm either of them
+/// did not measure stays in breach.
+fn confirmed(
+    first: &[Breach],
+    again: &Samples,
+    budget: impl Fn(Kind, Temp) -> Duration,
+) -> Vec<Breach> {
+    first
+        .iter()
+        .filter_map(|b| match b.p95 {
+            None => Some(b.clone()),
+            Some(_) => verdict(again, &[(b.kind, b.temp)], &budget).pop(),
+        })
+        .collect()
+}
+
 /// Warm claim to leaf over `max_ratio` times the warm leaf, at p95.
 #[derive(Debug, Clone, PartialEq)]
 struct ScalingBreach {
@@ -341,6 +368,45 @@ fn the_verdict_is_p95_against_the_budget() {
     );
     assert_eq!(quantile(&[d(3), d(1), d(2)], 0.5), Some(d(2)));
     assert_eq!(quantile(&[], 0.5), None);
+}
+
+/// One stalled sample is a breach of the measurement it fell in and of no
+/// other; a slow route is a breach of both. No timing: the samples are given.
+#[test]
+fn a_breach_counts_only_when_a_fresh_measurement_repeats_it() {
+    let d = Duration::from_millis;
+    let arm = (Kind::Root, Temp::Process);
+    let slow = KERNEL_COLD + d(80);
+    let of = |xs: &[Duration]| -> Samples { BTreeMap::from([(arm, xs.to_vec())]) };
+    let breach = |p95| Breach {
+        kind: arm.0,
+        temp: arm.1,
+        p95,
+        budget: KERNEL_COLD,
+    };
+    let first = verdict(&of(&[slow]), &[arm], budget);
+    assert_eq!(first, vec![breach(Some(slow))], "one stalled sample of one");
+
+    // Stalled once, then fast: not a breach.
+    assert_eq!(confirmed(&first, &of(&[d(25)]), budget), vec![]);
+    // Slow both times: a breach, with the fresh number.
+    assert_eq!(
+        confirmed(&first, &of(&[slow + d(1)]), budget),
+        vec![breach(Some(slow + d(1)))]
+    );
+    // Not measured again: still a breach.
+    assert_eq!(
+        confirmed(&first, &BTreeMap::new(), budget),
+        vec![breach(None)]
+    );
+    // Never measured at first: a breach whatever came after.
+    let unmeasured = verdict(&BTreeMap::new(), &[arm], budget);
+    assert_eq!(
+        confirmed(&unmeasured, &of(&[d(25)]), budget),
+        vec![breach(None)]
+    );
+    // Only the arms in breach are judged again.
+    assert_eq!(confirmed(&[], &of(&[slow]), budget), vec![]);
 }
 
 #[test]
@@ -772,11 +838,19 @@ async fn seed(pool: &PgPool, scale: Scale) -> Seeded {
 struct Delay {
     suffixes: Arc<BTreeSet<String>>,
     by: Duration,
+    /// `None`: every such request is delayed (a slow route). `Some`: only
+    /// the first, over every clone (one stalled request); true until then.
+    once: Option<Arc<AtomicBool>>,
 }
 
 impl Delay {
-    fn applies_to(&self, path: &str) -> bool {
+    /// Whether to delay this request; spends `once` when it says yes.
+    fn take(&self, path: &str) -> bool {
         self.suffixes.iter().any(|s| path.ends_with(s.as_str()))
+            && self
+                .once
+                .as_ref()
+                .is_none_or(|armed| armed.swap(false, Ordering::SeqCst))
     }
 }
 
@@ -785,7 +859,7 @@ async fn delay_layer(
     req: Request,
     next: Next,
 ) -> Response {
-    if delay.applies_to(req.uri().path()) {
+    if delay.take(req.uri().path()) {
         tokio::time::sleep(delay.by).await;
     }
     next.run(req).await
@@ -839,7 +913,7 @@ async fn delay_proxy(upstream: u16, delay: Delay) -> DelayProxy {
                             Ok(0) | Err(_) => break,
                             Ok(n) => n,
                         };
-                        if request_path(&buf[..n]).is_some_and(|p| delay.applies_to(p)) {
+                        if request_path(&buf[..n]).is_some_and(|p| delay.take(p)) {
                             tokio::time::sleep(delay.by).await;
                         }
                         if up_w.write_all(&buf[..n]).await.is_err() {
@@ -1230,15 +1304,18 @@ struct Measured {
     starts: Vec<Duration>,
 }
 
-/// Measure every type, warm, cold, then on a fresh process. Every answer is
-/// checked; each distinct level body once against the contract.
+/// Measure the arms of `only`: every type, warm, cold, then on a fresh
+/// process. Every answer is checked; each distinct level body once against
+/// the contract.
 async fn measure(
     pool: &PgPool,
     login: &AppLogin,
     s: &Seeded,
     scale: Scale,
     delay: Option<&Delay>,
+    only: &[(Kind, Temp)],
 ) -> Measured {
+    let kinds = |t: Temp| KINDS.into_iter().filter(move |k| only.contains(&(*k, t)));
     let token = common::mint_token_with_agent(&["claims:read"], s.viewer);
     let p = plan(s);
     let mut samples: Samples = BTreeMap::new();
@@ -1253,7 +1330,7 @@ async fn measure(
     };
 
     // Warm: one server, one pooled client, one untimed request per type.
-    {
+    if kinds(Temp::Warm).next().is_some() {
         let srv = serve(pool, delay).await;
         let c = client();
         for kind in KINDS {
@@ -1261,7 +1338,7 @@ async fn measure(
             let h = hit(&c, &srv.base, &ask.path(s.team), &token).await;
             check_answer(ask, &h, s);
         }
-        for kind in KINDS {
+        for kind in kinds(Temp::Warm) {
             let list = &p.asks[&kind];
             for i in 0..scale.warm {
                 let (before, ask) = &list[i % list.len()];
@@ -1279,7 +1356,7 @@ async fn measure(
 
     // Cold: a fresh pool, server and client per sample, on levels the warm
     // pass did not ask for where the map has them.
-    for kind in KINDS {
+    for kind in kinds(Temp::Cold) {
         let list = &p.asks[&kind];
         for i in 0..scale.cold {
             let (before, ask) = &list[(scale.warm + i) % list.len()];
@@ -1303,7 +1380,7 @@ async fn measure(
     // time; each is killed and reaped before the next starts.
     let mut starts = Vec::new();
     let mut pids = BTreeSet::new();
-    for kind in KINDS {
+    for kind in kinds(Temp::Process) {
         let list = &p.asks[&kind];
         for i in 0..scale.process {
             let (before, ask) = &list[(scale.warm + scale.cold + i) % list.len()];
@@ -1364,6 +1441,56 @@ async fn measure(
             .unwrap_or_else(|e| panic!("level {id} fails the contract: {e:?}"));
     }
     Measured { samples, starts }
+}
+
+/// A run judged twice where it had to be.
+struct Confirmed {
+    /// Every breach of the first measurement.
+    first: Vec<Breach>,
+    /// Those that a fresh measurement repeated: the breaches that count.
+    stood: Vec<Breach>,
+}
+
+/// Measure the arms of `only`, then measure those in breach once more, under
+/// the same `delay`, and keep the breaches that repeat ([`confirmed`]). Both
+/// measurements are printed under `label`, so a dropped breach leaves its
+/// number behind.
+async fn measure_confirmed(
+    label: &str,
+    pool: &PgPool,
+    login: &AppLogin,
+    s: &Seeded,
+    scale: Scale,
+    delay: Option<&Delay>,
+    only: &[(Kind, Temp)],
+) -> Confirmed {
+    let samples = measure(pool, login, s, scale, delay, only).await.samples;
+    print_arms(label, &samples);
+    let first = verdict(&samples, only, budget);
+    if first.is_empty() {
+        return Confirmed {
+            first,
+            stood: Vec::new(),
+        };
+    }
+    let arms: Vec<(Kind, Temp)> = first.iter().map(|b| (b.kind, b.temp)).collect();
+    let again = measure(pool, login, s, scale, delay, &arms).await.samples;
+    print_arms(&format!("{label}, measured again"), &again);
+    let stood = confirmed(&first, &again, budget);
+    Confirmed { first, stood }
+}
+
+fn print_arms(label: &str, samples: &Samples) {
+    for ((kind, temp), xs) in samples {
+        eprintln!(
+            "atlas latency [{label}] {} {}: n {} p95 {:?} ms, budget {} ms",
+            kind.name(),
+            temp.name(),
+            xs.len(),
+            quantile(xs, 0.95).map(ms),
+            ms(budget(*kind, *temp))
+        );
+    }
 }
 
 // ---- the report -------------------------------------------------------------------
@@ -1524,7 +1651,7 @@ async fn the_kernel_meets_the_latency_budget(pool: PgPool) {
     );
     let s = seed(&pool, scale).await;
     let login = app_login(&pool).await;
-    let m = measure(&pool, &login, &s, scale, None).await;
+    let m = measure(&pool, &login, &s, scale, None, &all_expected()).await;
     drop(login);
     let samples = m.samples;
     let breaches = verdict(&samples, &all_expected(), budget);
@@ -1552,6 +1679,12 @@ async fn the_kernel_meets_the_latency_budget(pool: PgPool) {
 /// (warm, cold and fresh process) is then in breach, and no type that never
 /// asks for a leaf (root, group, claim to leaf, themes, maps) is. A switch
 /// sample may land on a leaf, so the switch may go red too.
+///
+/// Every arm here has fewer than 20 samples, so one stalled request puts its
+/// p95 over the budget. A breach therefore counts, in the control and in the
+/// treated run alike, only when a fresh measurement repeats it. The stalled
+/// case is injected on purpose: one fresh-process root request held 500 ms
+/// breaches the first measurement and must not turn the run red.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_deliberately_slow_route_turns_the_gate_red(pool: PgPool) {
     // 600 claims: 10 leaves under 2 groups per hierarchy, so every type has
@@ -1566,25 +1699,54 @@ async fn a_deliberately_slow_route_turns_the_gate_red(pool: PgPool) {
     let s = seed(&pool, scale).await;
     let login = app_login(&pool).await;
 
-    let control = measure(&pool, &login, &s, scale, None).await.samples;
-    let green = verdict(&control, &all_expected(), budget);
-    assert!(green.is_empty(), "the control run is red: {green:?}");
-
-    let leaves: BTreeSet<String> = s
-        .levels
-        .iter()
-        .filter(|l| l.kind == Kind::Leaf)
-        .map(|l| format!("/levels/{}", l.id))
-        .collect();
-    let delay = Delay {
-        suffixes: Arc::new(leaves),
-        by: KERNEL_COLD + Duration::from_millis(100),
+    let all = all_expected();
+    let paths_of = |kind: Kind| -> Arc<BTreeSet<String>> {
+        let of_kind = s.levels.iter().filter(|l| l.kind == kind);
+        Arc::new(of_kind.map(|l| format!("/levels/{}", l.id)).collect())
     };
-    let treated = measure(&pool, &login, &s, scale, Some(&delay))
-        .await
-        .samples;
+
+    let control = measure_confirmed("control", &pool, &login, &s, scale, None, &all).await;
+    assert!(
+        control.stood.is_empty(),
+        "the control run is red: {:?}",
+        control.stood
+    );
+
+    // One stalled request: the only timed request of the only arm measured.
+    let root = (Kind::Root, Temp::Process);
+    let armed = Arc::new(AtomicBool::new(true));
+    let stall = Delay {
+        suffixes: paths_of(Kind::Root),
+        by: Duration::from_millis(500),
+        once: Some(armed.clone()),
+    };
+    let stalled =
+        measure_confirmed("stalled", &pool, &login, &s, scale, Some(&stall), &[root]).await;
+    assert!(!armed.load(Ordering::SeqCst), "the stall was not injected");
+    assert_eq!(
+        stalled
+            .first
+            .iter()
+            .map(|b| (b.kind, b.temp))
+            .collect::<Vec<_>>(),
+        [root],
+        "the stall must breach the measurement it falls in, or this proves nothing"
+    );
+    assert!(
+        stalled.stood.is_empty(),
+        "one stalled request turned the run red: {:?}",
+        stalled.stood
+    );
+
+    let delay = Delay {
+        suffixes: paths_of(Kind::Leaf),
+        by: KERNEL_COLD + Duration::from_millis(100),
+        once: None,
+    };
+    let treated = measure_confirmed("treated", &pool, &login, &s, scale, Some(&delay), &all).await;
     drop(login);
-    let red: BTreeSet<(Kind, Temp)> = verdict(&treated, &all_expected(), budget)
+    let red: BTreeSet<(Kind, Temp)> = treated
+        .stood
         .into_iter()
         .map(|b| (b.kind, b.temp))
         .collect();
