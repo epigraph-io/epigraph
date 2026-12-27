@@ -1695,7 +1695,14 @@ impl ActReport {
         if !dry_run {
             return None;
         }
-        Some(if self.would_act {
+        let workflow = self.plan.as_ref().is_some_and(|p| p.workflow.is_some());
+        Some(if self.would_act && workflow {
+            "Nothing was changed: this is a preview. Before sharing with a team, know that it \
+             will be able to read the earlier values of everything shared, not only the \
+             current text. A workflow is always shared with the earlier versions of its steps. \
+             Undoing the share ends that access. To go ahead, make the same call with \
+             dry_run: false."
+        } else if self.would_act {
             "Nothing was changed: this is a preview. Before sharing with a team, know that it \
              will be able to read the earlier values of everything shared, not only the \
              current text. Earlier versions are included by default; hull: false leaves them \
@@ -2483,6 +2490,41 @@ mod tests {
             "the earlier values of everything shared",
             "included by default",
             "hull: false",
+            "Undoing the share ends that access",
+            "dry_run: false",
+        ] {
+            assert!(text.contains(part), "{part:?} is missing: {text}");
+        }
+    }
+
+    /// A workflow's preview offers no `hull: false`, which its share refuses.
+    #[test]
+    fn a_workflow_preview_does_not_offer_to_leave_versions_out() {
+        let preview = ActReport {
+            plan: Some(VisibilityPlan {
+                selection: None,
+                workflow: Some(PlannedWorkflow {
+                    workflow_id: Uuid::nil(),
+                    operation_atoms_left: Vec::new(),
+                    versions_left: Vec::new(),
+                }),
+                claims: Vec::new(),
+                boundaries: Vec::new(),
+                capped: false,
+                effects: None,
+            }),
+            results: Vec::new(),
+            undo: None,
+            revisions_left_behind: Vec::new(),
+            workflows: Vec::new(),
+            authors: Vec::new(),
+            would_act: true,
+        };
+        let text = preview.next_step(true).expect("a dry run");
+        assert!(!text.contains("hull"), "{text}");
+        for part in [
+            "the earlier values of everything shared",
+            "earlier versions of its steps",
             "Undoing the share ends that access",
             "dry_run: false",
         ] {
