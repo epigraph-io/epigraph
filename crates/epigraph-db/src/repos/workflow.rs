@@ -953,6 +953,34 @@ impl WorkflowRepository {
             .map_err(DbError::from)
     }
 
+    /// The `plan_index` of each public, retired `executes` edge of
+    /// `workflow_id` into `step` this session can see, last retired first:
+    /// the ordinals the step had in this plan.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn retired_plan_indices<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        workflow_id: Uuid,
+        step: Uuid,
+    ) -> Result<Vec<i64>, DbError> {
+        let sql = format!(
+            "SELECT {PLAN_INDEX_INT} FROM edges \
+              WHERE source_id = $1 AND source_type = 'workflow' \
+                AND target_id = $2 AND target_type = 'claim' \
+                AND relationship = 'executes' AND valid_to IS NOT NULL \
+                AND visibility::text = 'public' \
+              ORDER BY valid_to DESC, id"
+        );
+        let had: Vec<Option<i64>> = sqlx::query_scalar(&sql)
+            .bind(workflow_id)
+            .bind(step)
+            .fetch_all(executor)
+            .await
+            .map_err(DbError::from)?;
+        Ok(had.into_iter().flatten().collect())
+    }
+
     /// The existing rows an ingest of `(canonical_name, generation)` with
     /// `parent_canonical_name` would touch or link (batch H-b, H3 review):
     ///

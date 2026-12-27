@@ -1708,6 +1708,386 @@ async fn a_second_generation_nests_reused_steps_as_their_team_does(pool: PgPool)
     assert_eq!(c.order(c.team).await, [PAIR[0], CHECK, PAIR[1]]);
 }
 
+/// A second team takes a step it reuses out of its own plan and puts it back at
+/// its place: the step is under its own phase and the plan reads as before. A
+/// place the step's team does not give it is refused, and nothing is written.
+async fn put_back(pool: PgPool, at: u32) {
+    let c = cast(pool).await;
+    c.improve(c.writer, two_phases(&PAIR))
+        .await
+        .expect("PREMISE: two phases");
+    let kept = c.order(c.team).await;
+    assert_eq!(kept, [PAIR[0], PAIR[1], CHECK]);
+    let (team, writer, lead) = second_team(&c, two_phases(&PAIR)).await;
+    let nested = c.nested().await;
+    let step = kept[at as usize].as_str();
+
+    c.delete(lead, step).await.expect("PREMISE: taken out");
+    let rest: Vec<_> = kept.iter().filter(|s| *s != step).cloned().collect();
+    assert_eq!(c.order(team).await, rest, "PREMISE: taken out");
+    for elsewhere in (0..3).filter(|p| *p != at) {
+        c.not_put_back(team, writer, step, elsewhere).await;
+    }
+    c.add_at(Some(writer), step, Some(at))
+        .await
+        .expect("put back at its place");
+    assert_eq!(c.order(team).await, kept, "it is back");
+    assert_eq!(c.order(c.team).await, kept, "the first team's own order");
+    assert_eq!(c.nested().await, nested, "under its own phase");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_team_puts_back_the_first_step(pool: PgPool) {
+    put_back(pool, 0).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_team_puts_back_the_last_step_of_a_phase(pool: PgPool) {
+    put_back(pool, 1).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_team_puts_back_a_step_of_a_later_phase(pool: PgPool) {
+    put_back(pool, 2).await;
+}
+
+/// A second team's plan runs a phase it reuses, but not the first team's step
+/// under it. An `add_step` with that step's text adds it under that phase.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_second_team_adds_a_step_another_team_has_under_a_later_phase(pool: PgPool) {
+    let c = cast(pool).await;
+    c.improve(c.writer, two_phases(&PAIR))
+        .await
+        .expect("PREMISE: two phases");
+    let kept = c.order(c.team).await;
+    let mut plan = two_phases(&PAIR);
+    plan.phases[1].steps = extraction(&["Mine"], 0).phases.remove(0).steps;
+    let (team, writer, _) = second_team(&c, plan).await;
+    assert_eq!(c.order(team).await, [PAIR[0], PAIR[1], "Mine"]);
+    let nested = c.nested().await;
+
+    c.add(Some(writer), CHECK).await.expect("the reused step");
+    assert_eq!(c.order(team).await, [PAIR[0], PAIR[1], "Mine", CHECK]);
+    assert_eq!(c.order(c.team).await, kept, "the first team's own order");
+    assert_eq!(c.nested().await, nested, "under its own phase");
+}
+
+/// A step alone in a phase between two others is put back in its place, beside
+/// a step of the second team's own too. A put-back that would move other steps
+/// is refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_step_is_put_back_only_where_the_whole_plan_keeps_its_order(pool: PgPool) {
+    let c = cast(pool).await;
+    let plan = || with_phases(extraction(&PAIR, 0), &["Check", "Close"]);
+    const CLOSE: &str = "Close, its step";
+    c.improve(c.writer, plan())
+        .await
+        .expect("PREMISE: three phases");
+    let (team, writer, lead) = second_team(&c, plan()).await;
+
+    c.delete(lead, CHECK).await.expect("PREMISE: taken out");
+    c.add_at(Some(writer), CHECK, Some(2))
+        .await
+        .expect("between the other phases");
+    assert_eq!(c.order(team).await, [PAIR[0], PAIR[1], CHECK, CLOSE]);
+    c.delete(lead, CHECK).await.expect("PREMISE: taken out");
+    c.add_at(Some(writer), "Mine", Some(2))
+        .await
+        .expect("PREMISE: a step of its own");
+    c.add_at(Some(writer), CHECK, Some(3))
+        .await
+        .expect("behind its own step");
+    assert_eq!(
+        c.order(team).await,
+        [PAIR[0], PAIR[1], "Mine", CHECK, CLOSE]
+    );
+
+    c.delete(lead, PAIR[0]).await.expect("PREMISE: taken out");
+    assert_eq!(c.order(team).await, [PAIR[1], "Mine", CHECK, CLOSE]);
+    c.not_put_back(team, writer, PAIR[0], 2).await;
+    c.add_at(Some(writer), PAIR[0], Some(0))
+        .await
+        .expect("its own place");
+    assert_eq!(
+        c.order(team).await,
+        [PAIR[0], PAIR[1], "Mine", CHECK, CLOSE]
+    );
+}
+
+const STEPS: [&str; 3] = ["Step a", "Step b", "Step c"];
+
+/// One change of the second team's plan: a step taken out, or put in at a slot
+/// (`None`: where the plan had it).
+enum Edit {
+    Out(String),
+    In(String, Option<usize>),
+}
+
+/// The second team's plan, edited step by step, against the order it must read
+/// in. After each edit every reader gives that order; an edit that cannot keep
+/// it is refused with nothing written, or names the steps it put apart.
+struct Edited<'a> {
+    c: &'a Cast,
+    team: Uuid,
+    writer: Uuid,
+    lead: Uuid,
+    whole: Vec<String>,
+    now: Vec<String>,
+}
+
+impl<'a> Edited<'a> {
+    async fn new(c: &'a Cast, plan: epigraph_ingest::workflow::WorkflowExtraction) -> Self {
+        c.improve(c.writer, plan.clone())
+            .await
+            .expect("PREMISE: the first team's plan");
+        let whole = c.order(c.team).await;
+        let (team, writer, lead) = second_team(c, plan).await;
+        let now = whole.clone();
+        Self {
+            c,
+            team,
+            writer,
+            lead,
+            whole,
+            now,
+        }
+    }
+
+    /// The order as `get_workflow_plan`, `add_step`, the step texts of a search
+    /// and the outcome reports' step index give it.
+    async fn read(&self, what: &str) -> Vec<String> {
+        let order = self.c.order(self.team).await;
+        let pool = &self.c.pool;
+        let newest: Uuid = sqlx::query_scalar(
+            "SELECT id FROM workflows WHERE owner_group_id = $1 ORDER BY generation DESC LIMIT 1",
+        )
+        .bind(self.team)
+        .fetch_one(pool)
+        .await
+        .expect("the newest generation");
+        let mut ids = Vec::new();
+        for step in &order {
+            ids.push(self.c.claim(step).await);
+        }
+        let viewer = Viewer::resolve(pool, self.writer).await.expect("viewer");
+        let mut conn = pool.acquire().await.expect("acquire");
+        let placed = epigraph_ingest_executor::workflow_steps::ordered_steps(&mut conn, newest)
+            .await
+            .expect("ordered_steps");
+        assert_eq!(placed, ids, "{what}: add_step's order");
+        let reported =
+            epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut conn, &viewer, newest)
+                .await
+                .expect("plan_step_claim_ids");
+        assert_eq!(reported, ids, "{what}: what a report indexes");
+        let texts = epigraph_db::WorkflowRepository::step_texts_for_hierarchical(
+            &mut conn,
+            &viewer,
+            &[newest],
+        )
+        .await
+        .expect("step texts")
+        .remove(&newest)
+        .unwrap_or_default();
+        assert_eq!(texts, order, "{what}: the step texts");
+        order
+    }
+
+    /// Whether the plan keeps its order; a slot of `None` always does.
+    async fn edit(&mut self, what: &str, edit: Edit) -> bool {
+        match edit {
+            Edit::Out(step) => {
+                let answer = self.c.delete(self.lead, &step).await;
+                let answer = answer.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                self.now.retain(|s| *s != step);
+                let read = self.read(what).await;
+                let mut apart = Vec::new();
+                for w in self.now.windows(2) {
+                    if !read.windows(2).any(|r| r == w) {
+                        apart.push(json!([
+                            self.c.claim(&w[0]).await,
+                            self.c.claim(&w[1]).await
+                        ]));
+                    }
+                }
+                let gap = body(&answer)["gap_left_open"].clone();
+                let gap = gap.as_array().expect("gap_left_open");
+                for pair in &apart {
+                    assert!(gap.contains(pair), "{what}: {read:?} and {answer:?}");
+                }
+                let kept = read == self.now;
+                self.now = read;
+                kept
+            }
+            Edit::In(step, slot) => {
+                let at = slot.unwrap_or_else(|| {
+                    let home = |s: &String| self.whole.iter().position(|w| w == s);
+                    self.now.iter().filter(|s| home(s) < home(&step)).count()
+                });
+                let rows = self.c.rows().await;
+                let position = u32::try_from(at).ok();
+                let answer = self.c.add_at(Some(self.writer), &step, position).await;
+                if let Err(refused) = &answer {
+                    assert!(slot.is_some(), "{what}: {refused:?}");
+                    assert!(
+                        refused.message.contains("cannot be put back at position"),
+                        "{what}: {refused:?}"
+                    );
+                    assert_eq!(self.c.rows().await, rows, "{what}: nothing written");
+                } else {
+                    self.now.insert(at, step);
+                }
+                assert_eq!(self.read(what).await, self.now, "{what}");
+                answer.is_ok()
+            }
+        }
+    }
+}
+
+fn plans() -> [epigraph_ingest::workflow::WorkflowExtraction; 2] {
+    [
+        with_phases(extraction(&STEPS, 0), &["Check"]),
+        with_phases(extraction(&STEPS[..2], 0), &["Check", "Close"]),
+    ]
+}
+
+/// Steps taken out and put back where they were, in any order: the plan keeps
+/// its order all the way, across its phases too, and no gap is left.
+async fn put_back_in_any_order(pool: PgPool, plan: usize) {
+    let c = cast(pool).await;
+    let mut plan = Edited::new(&c, plans()[plan].clone()).await;
+    let [a, b, m, z] = <[String; 4]>::try_from(plan.whole.clone()).expect("four steps");
+    let mut n = 0;
+    for (one_by_one, then_out) in [
+        (vec![&b, &m, &z], &a),
+        (vec![&z, &m, &b], &m),
+        (vec![&a, &b], &b),
+        (vec![&m, &a, &z, &b], &z),
+    ] {
+        for step in one_by_one {
+            for edit in [Edit::Out(step.clone()), Edit::In(step.clone(), None)] {
+                n += 1;
+                assert!(plan.edit(&format!("edit {n}: {step}"), edit).await);
+            }
+        }
+        n += 1;
+        let what = format!("edit {n}: {then_out} out");
+        assert!(plan.edit(&what, Edit::Out(then_out.clone())).await);
+        n += 1;
+        let what = format!("edit {n}: {then_out} back");
+        assert!(plan.edit(&what, Edit::In(then_out.clone(), None)).await);
+    }
+    // Several out at a time.
+    for (out, back) in [
+        ([&b, &m], [&m, &b]),
+        ([&a, &z], [&a, &z]),
+        ([&m, &z], [&m, &z]),
+        ([&a, &b], [&b, &a]),
+    ] {
+        for step in out {
+            n += 1;
+            assert!(
+                plan.edit(&format!("edit {n}: {step} out"), Edit::Out(step.clone()))
+                    .await
+            );
+        }
+        for step in back {
+            n += 1;
+            let edit = Edit::In(step.clone(), None);
+            assert!(plan.edit(&format!("edit {n}: {step} back"), edit).await);
+        }
+    }
+    assert_eq!(plan.now, plan.whole);
+    assert_eq!(c.order(c.team).await, plan.whole, "the first team's plan");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn steps_of_two_phases_are_put_back_in_any_order(pool: PgPool) {
+    put_back_in_any_order(pool, 0).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn steps_of_three_phases_are_put_back_in_any_order(pool: PgPool) {
+    put_back_in_any_order(pool, 1).await;
+}
+
+/// A long run of edits, steps of the team's own and other slots among them: no
+/// answer hides a changed order.
+async fn no_edit_changes_the_order_unsaid(pool: PgPool, plan: usize) {
+    let c = cast(pool).await;
+    let mut plan = Edited::new(&c, plans()[plan].clone()).await;
+    let steps: Vec<String> = plan
+        .whole
+        .iter()
+        .cloned()
+        .chain(["Mine", "Mine too"].map(String::from))
+        .collect();
+    let mut seed = 0x9e37_79b9_u32;
+    let mut roll = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % below
+    };
+    let (mut kept, mut said) = (0, 0);
+    for n in 0..60 {
+        let step = steps[roll(steps.len())].clone();
+        let edit = if !plan.now.contains(&step) {
+            Edit::In(step.clone(), Some(roll(plan.now.len() + 1)))
+        } else if plan.now.len() > 2 {
+            Edit::Out(step.clone())
+        } else {
+            continue;
+        };
+        let what = format!("edit {n}: {step} in {:?}", plan.now);
+        if plan.edit(&what, edit).await {
+            kept += 1;
+        } else {
+            said += 1;
+        }
+    }
+    println!("{kept} kept the order, {said} said they could not");
+    assert!(kept > said && said > 0, "PREMISE: {kept} kept, {said} said");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_edit_of_a_plan_of_two_phases_changes_its_order_unsaid(pool: PgPool) {
+    no_edit_changes_the_order_unsaid(pool, 0).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_edit_of_a_plan_of_three_phases_changes_its_order_unsaid(pool: PgPool) {
+    no_edit_changes_the_order_unsaid(pool, 1).await;
+}
+
+impl Cast {
+    /// `step` cannot stand at `position` of `team`'s plan: the writer is told,
+    /// and nothing is written.
+    async fn not_put_back(&self, team: Uuid, writer: Uuid, step: &str, position: u32) {
+        let (rows, order) = (self.rows().await, self.order(team).await);
+        let answer = self.add_at(Some(writer), step, Some(position)).await;
+        assert_eq!(self.rows().await, rows, "{step} at {position}: {answer:?}");
+        assert_eq!(self.order(team).await, order, "{step} at {position}");
+        let refused = answer.expect_err("another place");
+        assert!(
+            refused.message.contains("cannot be put back at position"),
+            "{step} at {position}: {refused:?}"
+        );
+    }
+
+    /// Every `(phase, step)` nesting.
+    async fn nested(&self) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT s.content, t.content FROM edges e \
+               JOIN claims s ON s.id = e.source_id JOIN claims t ON t.id = e.target_id \
+              WHERE e.relationship = 'decomposes_to' ORDER BY 1, 2",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .expect("the nesting")
+    }
+}
+
 const PAIR: [&str; 2] = ["The first step", "The second step"];
 
 impl Cast {

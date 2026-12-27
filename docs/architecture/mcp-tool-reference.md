@@ -634,6 +634,8 @@ inserts at the 0-indexed slot i of the `step_follows` chain, and the returned
 - An append to a workflow whose every `executes` edge the workflow-ingest
   stamp can read is public gets one past the largest `plan_index` it can
   read, and nothing moves.
+- A step `delete_step` took out, put back where such a workflow had it, takes
+  its old `plan_index` again.
 - Every other add (an insert; an append to a workflow with a non-public
   `executes` edge, or with no integer `plan_index`) is left unindexed:
   `plan_index` is null and no index changes. Plan order follows the
@@ -718,7 +720,9 @@ session that is no admin of the owner group is refused there too.
 stays whole. Where the step before belongs to another team, and that team's live
 plan, or another team's of the same name, runs both without that order, the link
 is the step's team's to write (migration 523): the removal succeeds without it, and `gap_left_open` lists the
-pair as `[before, after]`. The two are then read by their `plan_index`.
+pair as `[before, after]`. The two are then read by their `plan_index`. It also
+lists any other two steps that stood together and no longer do: an unindexed step
+whose place only the removed one held.
 
 **Over stdio.** Over stdio (no token) this server's own agent is checked against the target workflow: it must read
 the workflow on its own stamp (a workflow it cannot read is refused without

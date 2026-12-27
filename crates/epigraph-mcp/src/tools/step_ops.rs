@@ -18,7 +18,8 @@ pub struct AddStepParams {
     /// 0-indexed insertion slot in the `step_follows` chain. `None` (or
     /// out-of-range) appends. An append to a plan whose every `executes` edge
     /// the workflow-ingest stamp can read is public is indexed one past the
-    /// largest `plan_index` it can read. Every other add (an insert, or an
+    /// largest `plan_index` it can read, and a step put back where such a plan
+    /// had it takes its index again. Every other add (an insert, or an
     /// append to a plan with a non-public `executes` edge or with no integer
     /// `plan_index`) is left unindexed (`plan_index: null` in the response).
     /// The chain readers (find_workflow, find_workflow_hierarchical, the
@@ -65,8 +66,8 @@ pub struct DeleteStepResponse {
     /// retired. The step claim itself is not written (backlog 99f6dd92).
     pub retired_edge_ids: Vec<Uuid>,
     /// The `[before, after]` neighbours of the removed step that were not
-    /// linked, because their order is another team's to state; they are read
-    /// by `plan_index`.
+    /// linked, because their order is another team's to state, and any other
+    /// two steps the removal put apart; they are read by `plan_index`.
     pub gap_left_open: Vec<[Uuid; 2]>,
 }
 

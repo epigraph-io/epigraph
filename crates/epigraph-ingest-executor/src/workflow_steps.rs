@@ -47,7 +47,8 @@ pub struct AddStepResult {
     pub step_claim_id: Uuid,
     pub step_index: u32,
     /// The `plan_index` on the step's `executes` edge, or `None` when it has
-    /// none. Only an append to an all-public plan is indexed (see
+    /// none. Only an append to an all-public plan, and a step put back where
+    /// it was in one, is indexed (see
     /// [`add_step`]'s "plan_index" section); `None` means the edge was written
     /// unindexed, and the frozen plan read reports the plan as mutated in
     /// place.
@@ -81,8 +82,10 @@ pub struct DeleteStepResult {
     /// retired (`valid_to` set). Never empty on success.
     pub retired_edge_ids: Vec<Uuid>,
     /// The `[before, after]` neighbours of a removed step that were NOT linked,
-    /// because the order is `before`'s owner's to state (migration 523). They
-    /// stay in the plan, read by `plan_index`. Empty when the chain is whole.
+    /// because the order is `before`'s owner's to state (migration 523), and
+    /// any two steps the removal put apart in the order the plan now reads in.
+    /// They stay in the plan, read by `plan_index`. Empty when the other steps
+    /// keep their order and their links.
     pub gap_left_open: Vec<[Uuid; 2]>,
 }
 
@@ -297,6 +300,34 @@ async fn ordered_steps_with_follows(
     Ok((order, follows))
 }
 
+/// The phase of this plan that `step` is nested under, the plan's first such.
+async fn phase_of(
+    conn: &mut sqlx::PgConnection,
+    workflow_id: Uuid,
+    step: Uuid,
+) -> Result<Option<Uuid>, StepOpError> {
+    let sql = format!(
+        "SELECT c.id FROM claims c \
+         JOIN edges e ON e.target_id = c.id AND e.source_type = 'workflow' \
+                      AND e.relationship = 'executes' \
+         WHERE e.source_id = $1 \
+           AND {EDGE_IN_FORCE} \
+           AND (c.properties->>'level')::int = 1 \
+           AND EXISTS (SELECT 1 FROM edges n \
+                        WHERE n.source_id = c.id AND n.source_type = 'claim' \
+                          AND n.target_id = $2 AND n.target_type = 'claim' \
+                          AND n.relationship = 'decomposes_to' \
+                          AND n.candidate_state = 'committed' \
+                          AND (n.valid_to IS NULL OR n.valid_to > now())) \
+         ORDER BY {PLAN_ORDER} LIMIT 1"
+    );
+    Ok(sqlx::query_scalar(&sql)
+        .bind(workflow_id)
+        .bind(step)
+        .fetch_optional(&mut *conn)
+        .await?)
+}
+
 /// The `step_follows` pairs that keep `chain` linked once the steps in
 /// `removed` leave it: one `p -> n` for each surviving `p` whose edges reach
 /// exactly one surviving `n` through removed steps only (`p -> r -> n`, or a
@@ -442,7 +473,7 @@ async fn plan_edges(
 ///   reader of that edge something about the private plan (its size, or a
 ///   private step's position), so a plan with any non-public `executes` edge
 ///   gets none.
-/// * An insert would have to move every `executes` edge at or past its index
+/// * An insert of a step the plan never had would have to move every `executes` edge at or past its index
 ///   up by one. On an all-public plan those edges are world-owned (written
 ///   before migration 413) or the plan group's, and the generic edge path
 ///   refuses to rewrite a public plan's `executes` edge (`WEX01`); taking the
@@ -460,6 +491,32 @@ fn plan_placement(append: bool, plan: &PlanEdges) -> Option<u32> {
     plan.max_index
         .and_then(|max| max.checked_add(1))
         .filter(|k| *k <= PLAN_INDEX_MAX)
+}
+
+/// The ordinal in `had`, the ones a step had in this plan, that places it again
+/// at `position` of `chain`: free, above every index before the slot and below
+/// every one after it. `None` on a plan with any non-public `executes` edge, as
+/// for an append.
+///
+/// The slot is then held by `plan_index` as it was before the step was taken
+/// out, also where the chain breaks beside it (a phase boundary has no
+/// `step_follows` link).
+fn restored_placement(
+    had: &[i64],
+    position: usize,
+    chain: &[Uuid],
+    plan: &PlanEdges,
+) -> Option<u32> {
+    if !plan.all_public {
+        return None;
+    }
+    let index = |step: &Uuid| plan.by_target.get(step).copied().flatten();
+    let (before, after) = chain.split_at(position);
+    had.iter().filter_map(|k| u32::try_from(*k).ok()).find(|k| {
+        !plan.by_target.values().any(|live| *live == Some(*k))
+            && before.iter().filter_map(index).all(|b| b < *k)
+            && after.iter().filter_map(index).all(|a| a > *k)
+    })
 }
 
 /// Whether a workflow other than `workflow_id` executes both `prev` and
@@ -645,6 +702,7 @@ async fn write_plan_link(
 ///
 /// An append to a plan whose every live `executes` edge is public writes the
 /// new edge as `{"level": 2, "plan_index": max + 1}`, and nothing else moves.
+/// A step put back where it was takes the index it had (`restored_placement`).
 /// Every other add (an insert, an append to a plan with a non-public
 /// `executes` edge or with no integer `plan_index`) writes the edge WITHOUT
 /// `plan_index`, and [`AddStepResult::plan_index`] is `None`: the frozen plan
@@ -794,7 +852,17 @@ pub async fn add_step_as(
         Some(p) if (p as usize) <= chain.len() => p as usize,
         _ => chain.len(),
     };
-    let plan_index = plan_placement(position == chain.len(), &plan);
+    let plan_index = if position == chain.len() {
+        plan_placement(true, &plan)
+    } else {
+        let had = epigraph_db::WorkflowRepository::retired_plan_indices(
+            &mut *conn,
+            workflow_id,
+            step_claim_id,
+        )
+        .await?;
+        restored_placement(&had, position, &chain, &plan)
+    };
 
     // A step put back after `delete_step` took it out of this plan (its claim
     // id is content-addressed per `canonical_name`, so it is the same row)
@@ -973,6 +1041,14 @@ pub async fn add_step_as(
         )
         .await?;
     }
+    // A step that has a phase of this plan already keeps it.
+    let phase_id = if claim_created {
+        phase_id
+    } else {
+        phase_of(&mut *conn, workflow_id, step_claim_id)
+            .await?
+            .unwrap_or(phase_id)
+    };
     write_plan_link(
         &mut *conn,
         key,
@@ -984,52 +1060,36 @@ pub async fn add_step_as(
     .await
     .map_err(plan_refusal)?;
 
-    if !chain.is_empty() {
-        if position == 0 {
-            write_plan_link(
-                &mut *conn,
-                key,
-                (workflow_id, admin),
-                step_claim_id,
-                chain[0],
-                "step_follows",
-            )
-            .await
-            .map_err(plan_refusal)?;
-        } else if position == chain.len() {
-            write_plan_link(
-                &mut *conn,
-                key,
-                (workflow_id, admin),
-                chain[chain.len() - 1],
-                step_claim_id,
-                "step_follows",
-            )
-            .await
-            .map_err(plan_refusal)?;
-        } else if let Some((prev, next)) = rewire {
-            // `prev -> next` was removed (and verified) above, or kept for
-            // another generation that still executes both.
-            write_plan_link(
-                &mut *conn,
-                key,
-                (workflow_id, admin),
-                prev,
-                step_claim_id,
-                "step_follows",
-            )
-            .await
-            .map_err(plan_refusal)?;
-            write_plan_link(
-                &mut *conn,
-                key,
-                (workflow_id, admin),
-                step_claim_id,
-                next,
-                "step_follows",
-            )
-            .await
-            .map_err(plan_refusal)?;
+    // An order the owner of the earlier step does not have in its live plan
+    // (migration 523) is left out, as `delete_step` leaves its bridge out. The
+    // step can stand at `position` without it (the first of a phase follows the
+    // last of the one before by plan order); the check below decides.
+    let new_links = if chain.is_empty() {
+        vec![]
+    } else if let Some((prev, next)) = rewire {
+        // `prev -> next` was removed (and verified) above, or kept for
+        // another generation that still executes both.
+        vec![(prev, step_claim_id), (step_claim_id, next)]
+    } else if position == 0 {
+        vec![(step_claim_id, chain[0])]
+    } else {
+        vec![(chain[chain.len() - 1], step_claim_id)]
+    };
+    let mut link_left_out = false;
+    for (before, after) in new_links {
+        match write_plan_link(
+            &mut *conn,
+            key,
+            (workflow_id, admin),
+            before,
+            after,
+            "step_follows",
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(e) if e.is_plan_order_refusal() => link_left_out = true,
+            Err(e) => return Err(plan_refusal(e)),
         }
     }
 
@@ -1038,14 +1098,18 @@ pub async fn add_step_as(
     // put it anywhere but `position`, the slot this call would report is not
     // the one the readers show: refuse, and the caller's transaction is
     // rolled back.
-    if !claim_created {
+    if !claim_created || link_left_out {
         let placed = ordered_steps(&mut *conn, workflow_id).await?;
-        if placed.get(position) != Some(&step_claim_id) {
+        // Without one of its links the step must also leave every other one
+        // where it was.
+        let mut whole = chain.clone();
+        whole.insert(position, step_claim_id);
+        if placed.get(position) != Some(&step_claim_id) || (link_left_out && placed != whole) {
             return Err(StepOpError::Invalid(format!(
                 "step {step_claim_id} cannot be put back at position {position} of \
-                 {canonical_name:?}: step_follows edges another generation of this workflow \
-                 shares with it would place it elsewhere; nothing was written. Add it at \
-                 another position, or ingest a new generation"
+                 {canonical_name:?}: the step_follows order it shares with another generation of \
+                 this workflow would place it elsewhere; nothing was written. Add it at another \
+                 position, or ingest a new generation"
             )));
         }
     }
@@ -1178,6 +1242,25 @@ pub async fn delete_step(
                 gap_left_open.push([prev, next]);
             }
             Err(e) => return Err(StepOpError::Repo(e)),
+        }
+    }
+
+    // Where no link held the neighbours together, an unindexed step can have
+    // had its place from the removed one alone. The answer names the pairs that
+    // no longer stand next to each other.
+    let now = ordered_steps(&mut *conn, workflow_id).await?;
+    let kept: Vec<Uuid> = chain
+        .iter()
+        .copied()
+        .filter(|c| !removed.contains(c))
+        .collect();
+    if now != kept {
+        let next: HashMap<Uuid, Uuid> = now.windows(2).map(|w| (w[0], w[1])).collect();
+        for w in kept.windows(2) {
+            let pair = [w[0], w[1]];
+            if next.get(&w[0]) != Some(&w[1]) && !gap_left_open.contains(&pair) {
+                gap_left_open.push(pair);
+            }
         }
     }
 

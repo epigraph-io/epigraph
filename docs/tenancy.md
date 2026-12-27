@@ -2361,7 +2361,10 @@ search for an order is bounded, and a plan too large for it is refused with a
 text that says so. So two teams with live plans of one name do not order or nest
 a claim neither writes for in different ways: a writer of the claim's own team,
 or an admin, does. A step's removal still succeeds there: it leaves out the link
-that would close its gap and lists the pair in `gap_left_open`. Anyone else is
+that would close its gap and lists the pair in `gap_left_open`. Putting the step
+back (`add_step`) keeps its phase and, at its old place, its `plan_index`, and
+leaves such an ordering link out where the plan reads in the order asked for
+without it; where it does not, the call is refused with nothing written. Anyone else is
 refused `LNK01` with nothing written, a whole new generation included. A
 generation that another group owns therefore goes on adding, inserting and
 removing its own steps and phases around the ones it reuses. Whichever kind it
