@@ -1904,6 +1904,12 @@ mod tests {
         ))
     }
 
+    /// What this server names a ciphertext by: as short as a real digest, so that an
+    /// unseal's entry is about as large as its text.
+    fn digest_of(ct_b64: &str) -> &str {
+        &ct_b64[ct_b64.len() - 24..]
+    }
+
     async fn unseal_manifest(
         axum::extract::State(plan): axum::extract::State<Shared>,
         q: Params,
@@ -1924,7 +1930,7 @@ mod tests {
                 };
                 serde_json::json!({
                     "claim_id": id, "epoch": epoch, "pad_to": 256,
-                    "ciphertext_digest": ct_b64,
+                    "ciphertext_digest": digest_of(ct_b64),
                     "content_ct_b64": ct_b64,
                     "labels_ct_b64": null, "properties_ct_b64": null,
                     "versions": [], "evidence": [],
@@ -1971,7 +1977,7 @@ mod tests {
                 panic!("{id} is open already");
             };
             assert_eq!(item["epoch"], *epoch, "the entry names its ciphertext");
-            assert_eq!(item["ciphertext_digest"], *ct_b64);
+            assert_eq!(item["ciphertext_digest"], digest_of(ct_b64));
             let text = item["content"].as_str().unwrap().to_string();
             plan.claims.insert(id, Held::Open(text));
         }
