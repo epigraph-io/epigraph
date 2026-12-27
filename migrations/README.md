@@ -8246,6 +8246,18 @@ the commit that closes it. No block is open.
   which call it. Undo: `docs/runbooks/510-undo.sql`, before 396's, 363's, 240's and 183's.
   **Validated on throwaway databases only.**
 
+- **518**: `neutral_relations_mint_no_factor`. `epigraph_mint_edge_factor(edges)`
+  (417) returns early for a `refines` or `derived_from` edge, as it does for `decomposes_to`: both
+  are neutral, so neither the INSERT trigger nor a candidate's commit mints a factor for one. The
+  match is exact: `DERIVED_FROM` is a different relationship, and it and `derives_from` still mint.
+  `edge_to_factor_type` keeps both rows (graph views read it for weights), and
+  `REGENERATE_EDGE_FACTORS_SQL` and the operator tools' `mints_factor_sql` change with it. No table,
+  policy, grant or row changes; existing factors stay until `factor-audit --class C2` removes them.
+  **Precondition** (`55000`, nothing changed): 417's body, `f081aa665438adec8835ea4e416ce80a`.
+  Pinned by `epigraph-db/tests/neutral_relations_mint_no_factor_518.rs`. Undo:
+  `docs/runbooks/518-undo.sql` (518 before 417). **Deploy order:** none against the binaries.
+  **Validated on a throwaway database when written.**
+
 - **511**: `idx_claims_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
   `claims (created_at, id) WHERE candidate_state = 'candidate'`, which serves the claims arm of the
   review queue's page, as 512 serves the edge arm. Undo: `docs/runbooks/511-undo.sql`.

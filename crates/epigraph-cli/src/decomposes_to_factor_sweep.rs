@@ -62,7 +62,7 @@
 //! # What it does not do
 //!
 //! A `decomposes_to` row minted before 262 may hold the `(type, pair, frame)`
-//! slot a parallel `supports` / `refines` edge on the same pair would have
+//! slot a parallel `supports` / `enables` edge on the same pair would have
 //! used; that edge has no factor of its own, and deleting the row does not
 //! mint one. BP never read a coupling for such an edge before the delete, so
 //! nothing BP reads changes; the manifest counts those edges per row
@@ -74,7 +74,7 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use epigraph_db::repos::factor::bp_readable_factor_sql;
+use epigraph_db::repos::factor::{bp_readable_factor_sql, mints_factor_sql};
 
 /// The manifest header's `kind`.
 pub const MANIFEST_KIND: &str = "epigraph.decomposes_to_factor_sweep.manifest/1";
@@ -140,7 +140,7 @@ pub struct ManifestRow {
     /// `bp_messages` rows that reference the factor (removed with it).
     pub bp_messages: i64,
     /// In-force claim-to-claim edges on the same pair, of a relationship the
-    /// mapping sends to the row's factor type, other than `decomposes_to`,
+    /// mapping sends to the row's factor type and the mint does not skip,
     /// with no factor keyed to them: edges whose slot this row holds, left
     /// factorless after the delete.
     pub parallel_unfactored_edges: i64,
@@ -190,7 +190,7 @@ fn select_sql(lock: &str) -> String {
               CROSS JOIN LATERAL edge_to_factor_type(e.relationship) ft
               WHERE NOT ({pred})
                 AND e.source_type = 'claim' AND e.target_type = 'claim'
-                AND lower(e.relationship) <> 'decomposes_to'
+                AND {mints}
                 AND ft.factor_type = f.factor_type
                 AND {in_force}
                 AND NOT EXISTS (SELECT 1 FROM factors g
@@ -210,6 +210,7 @@ fn select_sql(lock: &str) -> String {
           {lock}",
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE,
         pred = bp_readable_factor_sql(),
+        mints = mints_factor_sql("e"),
     )
 }
 
