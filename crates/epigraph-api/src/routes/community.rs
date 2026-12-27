@@ -538,11 +538,8 @@ pub async fn remove_member(
         // The trigger lets these through, so the whole removal is undone.
         if e.lost_to_concurrent_change() {
             tracing::warn!(%community_id, %perspective_id, "membership removal undone: {e}");
-            ApiError::Conflict {
-                reason: "another change to this community or its stored beliefs was in \
-                         progress and this one gave way; nothing was written; retry"
-                    .to_string(),
-            }
+            // 409 with `code: lock_conflict`, unlike the last admin's refusal.
+            ApiError::from(epigraph_db::lock_conflict_refusal())
         } else {
             ApiError::from(e)
         }

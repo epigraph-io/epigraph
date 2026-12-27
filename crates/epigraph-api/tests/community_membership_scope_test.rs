@@ -942,15 +942,23 @@ async fn a_cleanup_that_lost_a_lock_undoes_the_removal_so_it_can_be_repeated(poo
         let viewer = epigraph_db::Viewer::resolve(&pool, leaver)
             .await
             .expect("viewer");
-        let status = remove_member(
+        let response = remove_member(
             RequireScopeGroupsAdmin(groups_admin(leaver)),
             ViewerExtractor(viewer),
             State(state.clone()),
             Path((community, leaving)),
         )
         .await
-        .into_response()
-        .status();
+        .into_response();
+        let status = response.status();
+        if status == axum::http::StatusCode::CONFLICT {
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+            assert_eq!(body["details"]["code"], "lock_conflict", "{body}");
+            assert_eq!(body["details"]["retryable"], true, "{body}");
+        }
         let members: i64 =
             sqlx::query_scalar("SELECT count(*) FROM community_members WHERE community_id = $1")
                 .bind(community)
