@@ -268,6 +268,55 @@ async fn workflow_step_claims_are_excluded_by_hygiene(pool: PgPool) {
     );
 }
 
+/// A claim that waits for review or was rejected (migration 417) is never a
+/// candidate, at either end of the pair; the committed peer still is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn uncommitted_claims_are_never_candidates(pool: PgPool) {
+    let scoped = viewer_fixture::scoped_pool(&pool).await;
+    let mut session = scoped
+        .maintenance_session(epigraph_db::visibility::SystemReason::SchemaContractTest)
+        .await
+        .expect("maintenance session");
+    let hash = [23u8; 32];
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let agent = insert_agent(&pool).await;
+        ids.push(
+            insert_claim_with_props_and_hash(&pool, agent, serde_json::json!({}), &hash).await,
+        );
+    }
+    let (seed, peer, waiting, rejected) = (ids[0], ids[1], ids[2], ids[3]);
+    // Planted: a committed row does not become a candidate.
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = 'candidate' WHERE id = '{waiting}'; \
+         UPDATE claims SET candidate_state = 'rejected', candidate_decided_by = agent_id, \
+                candidate_decided_at = now(), candidate_reason = 'no' WHERE id = '{rejected}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(&pool)
+    .await
+    .expect("plant the states");
+    let blockers: Vec<Box<dyn Blocker>> = vec![Box::new(ContentHashBlocker)];
+    for (label, seeds, expected) in [
+        ("a committed seed", vec![seed], vec![canonical(seed, peer)]),
+        ("uncommitted seeds", vec![waiting, rejected], vec![]),
+    ] {
+        let pairs = union_block(
+            &pool,
+            &mut session,
+            &blockers,
+            &seeds,
+            SourceFilterConfig::default(),
+            &EligibilityConfig::default(),
+        )
+        .await
+        .expect("union_block");
+        let expected: Vec<CandidatePair> = expected.into_iter().flatten().collect();
+        assert_eq!(pairs, expected, "{label}");
+    }
+}
+
 /// R-12 (backlog c618e4fc): two NON-paper claims (no `paper -asserts->` edge on
 /// either side, no run id, no derivation chain) written by the SAME agent are
 /// same-source and must be dropped by `union_block` under the default config.

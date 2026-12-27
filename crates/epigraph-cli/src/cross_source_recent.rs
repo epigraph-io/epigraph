@@ -102,7 +102,7 @@ pub fn parse_window(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(secs))
 }
 
-/// The `--recent` seed selection: current, never-scanned, embedded,
+/// The `--recent` seed selection: current, committed, never-scanned, embedded,
 /// non-status claims created within `window` that pass the matcher's
 /// `eligibility` gate, oldest first, at most `cap`.
 ///
@@ -128,6 +128,7 @@ pub async fn select_recent_seeds(
     sqlx::query_scalar(
         "SELECT id FROM claims
          WHERE is_current
+           AND candidate_state = 'committed'
            AND last_match_scan_at IS NULL
            AND created_at > now() - make_interval(secs => $1)
            AND embedding IS NOT NULL
@@ -164,12 +165,16 @@ pub async fn select_recent_seeds(
 /// unstamped, it is due as soon as it is embedded. `embedding` is the column
 /// the matcher reads; `embedding_3072` does not make a claim matchable.
 ///
+/// Nor is a claim that waits for review or was rejected (migration 417). Left
+/// unstamped, a waiting one is due as soon as it is committed.
+///
 /// # Errors
 /// The query failing.
 pub async fn select_due_seeds(pool: &PgPool, limit: i64) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "SELECT id FROM claims
          WHERE COALESCE(is_current, true) = true
+           AND candidate_state = 'committed'
            AND (last_match_scan_at IS NULL
                 OR last_match_scan_at < now() - INTERVAL '7 days')
            AND embedding IS NOT NULL

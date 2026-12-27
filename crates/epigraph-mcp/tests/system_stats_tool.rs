@@ -172,6 +172,77 @@ async fn detailed_mode_adds_the_extra_counts_beside_the_same_mode_report(pool: P
     assert_eq!(count(&after, "embeddings"), count(&before, "embeddings"));
 }
 
+/// A claim or link that waits for review, or was rejected (migration 417), is
+/// in no count: the numbers are of what the graph asserts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn what_is_not_committed_is_not_counted(pool: PgPool) {
+    let server = build_test_server(pool.clone());
+    let viewer = viewer_fixture::public_viewer(&pool).await;
+    let agent = seed_agent(&pool).await;
+    let source = seed_claim(&pool, agent, &[]).await;
+    let target = seed_claim(&pool, agent, &[]).await;
+    let stats = || async {
+        let mut body = parse(
+            &system_stats(
+                &server,
+                &viewer,
+                SystemStatsParams {
+                    detailed: Some(true),
+                },
+            )
+            .await
+            .expect("system_stats detailed"),
+        );
+        body.as_object_mut().expect("object").remove("belief_modes");
+        body
+    };
+
+    let before = stats().await;
+    let waiting = seed_claim(&pool, agent, &["workflow"]).await;
+    let rejected = seed_claim(&pool, agent, &["workflow"]).await;
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'relates_to') RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("edge");
+    sqlx::query("UPDATE claims SET embedding = $2::vector WHERE id = ANY($1)")
+        .bind(vec![waiting, rejected])
+        .bind(format!("[{}]", vec!["0.5"; 1536].join(",")))
+        .execute(&pool)
+        .await
+        .expect("embed");
+    let live = stats().await;
+    for key in ["claims", "workflows", "embeddings", "claims_unsigned"] {
+        assert_eq!(count(&live, key), count(&before, key) + 2, "PREMISE: {key}");
+    }
+    for key in ["edges", "edges_unsigned"] {
+        assert_eq!(count(&live, key), count(&before, key) + 1, "PREMISE: {key}");
+    }
+    assert_eq!(
+        count(&live, "cross_source_never_scanned"),
+        count(&before, "cross_source_never_scanned") + 2,
+        "PREMISE"
+    );
+
+    // Planted: a committed row does not become a candidate.
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = 'candidate' WHERE id = '{waiting}'; \
+         UPDATE claims SET candidate_state = 'rejected', candidate_decided_by = agent_id, \
+                candidate_decided_at = now(), candidate_reason = 'no' WHERE id = '{rejected}'; \
+         UPDATE edges SET candidate_state = 'candidate' WHERE id = '{edge}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(&pool)
+    .await
+    .expect("plant the states");
+    assert_eq!(stats().await, before);
+}
+
 /// The sweep status counts what the sweep can take and has not: a claim
 /// of each kind it never takes (unembedded, superseded, structural) leaves the
 /// count alone, and stamping a claim moves it out of the count and sets the

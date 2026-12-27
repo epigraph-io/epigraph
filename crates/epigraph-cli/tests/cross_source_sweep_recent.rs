@@ -24,7 +24,8 @@
 //!   due, while the seed of an answered pair is stamped;
 //! * neither seed selection (`--recent` nor the default sweep's) takes a
 //!   structural claim (`properties.level` 0, 1 or 2), whatever the label
-//!   gate says (backlog 642a3c93);
+//!   gate says (backlog 642a3c93), nor a claim that waits for review or was
+//!   rejected;
 //! * the default sweep neither takes nor stamps a claim with no `embedding`,
 //!   and takes it once it is embedded;
 //! * the never-scanned count `system_stats` reports is the number of claims
@@ -132,6 +133,28 @@ async fn insert_claim(pool: &PgPool, c: Claim<'_>) -> Uuid {
     .await
     .expect("claim");
     id
+}
+
+/// Two fresh claims that are not committed: one waits for review, one was
+/// rejected (migration 417).
+async fn uncommitted_claims(pool: &PgPool, agent: Uuid) -> [Uuid; 2] {
+    let rows = [
+        insert_claim(pool, Claim::fresh(agent)).await,
+        insert_claim(pool, Claim::fresh(agent)).await,
+    ];
+    // Planted: a committed row does not become a candidate.
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = 'candidate' WHERE id = '{}'; \
+         UPDATE claims SET candidate_state = 'rejected', candidate_decided_by = agent_id, \
+                candidate_decided_at = now(), candidate_reason = 'no' WHERE id = '{}'; \
+         RESET session_replication_role;",
+        rows[0], rows[1]
+    ))
+    .execute(pool)
+    .await
+    .expect("plant the states");
+    rows
 }
 
 /// Every pair is judged a contradiction.
@@ -418,8 +441,9 @@ async fn recent_selection_skips_status_scanned_superseded_and_old_claims(pool: P
 /// one. Atoms (level 3) and claims with no level are kept; the rule holds
 /// with the label gate off. The default sweep's selection
 /// (`select_due_seeds`) takes stale-stamped claims too, newest first.
+/// Neither takes a claim that waits for review or was rejected.
 #[sqlx::test(migrations = "../../migrations")]
-async fn seed_selection_skips_structural_claims(pool: PgPool) {
+async fn seed_selection_skips_structural_and_uncommitted_claims(pool: PgPool) {
     let a = insert_agent(&pool).await;
     let mut structural = Vec::new();
     for level in [0, 1, 2] {
@@ -452,6 +476,8 @@ async fn seed_selection_skips_structural_claims(pool: PgPool) {
     )
     .await;
 
+    let uncommitted = uncommitted_claims(&pool, a).await;
+
     for eligibility in [
         served_config().eligibility,
         EligibilityConfig {
@@ -465,7 +491,7 @@ async fn seed_selection_skips_structural_claims(pool: PgPool) {
             seeds,
             vec![atom, plain],
             "--recent keeps the atom and the unlevelled claim, oldest first, and drops \
-             structural {structural:?} (exclude_labels = {:?})",
+             structural {structural:?} and uncommitted {uncommitted:?} (exclude_labels = {:?})",
             eligibility.exclude_labels
         );
     }
@@ -475,7 +501,7 @@ async fn seed_selection_skips_structural_claims(pool: PgPool) {
         due,
         vec![plain, atom],
         "the default sweep keeps the unlevelled claim and the atom, newest first, and \
-         drops structural {structural:?}"
+         drops structural {structural:?} and uncommitted {uncommitted:?}"
     );
 }
 
@@ -508,6 +534,7 @@ async fn the_never_scanned_count_is_what_the_default_sweep_would_take(pool: PgPo
             .await;
         }
     }
+    uncommitted_claims(&pool, a).await;
     let due = select_due_seeds(&pool, 200).await.expect("select due");
     assert_eq!(
         due.len(),

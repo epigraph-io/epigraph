@@ -906,7 +906,7 @@ impl EdgeSignatureRepository {
             SELECT count(*)::bigint,
                    count(*) FILTER (WHERE eg.signature IS NOT NULL)::bigint
               FROM edges eg
-             WHERE true /* {EDGE_VISIBILITY:eg} */
+             WHERE eg.candidate_state = 'committed' /* {EDGE_VISIBILITY:eg} */
             ",
             1,
         );
