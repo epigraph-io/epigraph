@@ -375,6 +375,31 @@ pub fn refuse_corroborated_relationships(
     }
 }
 
+/// Refuse an extraction whose `relationships` name a relation the registry
+/// enforces between other types than claim and claim (backlog 0bd0d926).
+///
+/// Every relationship here becomes a claim -> claim edge, copied verbatim by
+/// the plan builders, and the edge writer refuses such a relation. Every ingest
+/// entry point calls this, beside [`refuse_corroborated_relationships`], BEFORE
+/// any write, so the caller gets the reason and no detached walk is started.
+/// The rule is `epigraph_core::relation_registry::write_refusal`, the edge
+/// writer's own: the exact spelling, enforced relations only.
+///
+/// # Errors
+/// The first entry whose relationship may not join two claims.
+pub fn refuse_wrong_typed_relationships(relationships: &[ClaimRelationship]) -> Result<(), String> {
+    use epigraph_core::relation_registry::write_refusal;
+    match relationships.iter().enumerate().find_map(|(i, r)| {
+        write_refusal(&r.relationship, "claim", "claim").map(|reason| (i, r, reason))
+    }) {
+        Some((i, r, reason)) => Err(format!(
+            "relationships[{i}].relationship {:?}: {reason}",
+            r.relationship
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Whether the thesis was derived top-down or bottom-up.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -442,6 +467,37 @@ mod tests {
         ])
         .expect("no CORROBORATED relationship");
         refuse_corroborated_relationships(&[]).expect("no relationships");
+    }
+
+    #[test]
+    fn a_relationship_the_registry_types_otherwise_is_refused_and_named_by_index() {
+        for name in [
+            "used",
+            "based_on",
+            "tests_hypothesis",
+            "associated_with",
+            "OPERATED_BY",
+            "MANUFACTURED_BY",
+        ] {
+            let err = refuse_wrong_typed_relationships(&[rel("supports"), rel(name), rel("used")])
+                .expect_err(name);
+            assert!(
+                err.starts_with(&format!("relationships[1].relationship {name:?}: ")),
+                "{name}: names the first such entry: {err}"
+            );
+        }
+        // Belief relations, unregistered names, a report-only relation and
+        // another spelling: the edge writer writes them.
+        refuse_wrong_typed_relationships(&[
+            rel("supports"),
+            rel("contradicts"),
+            rel("refines"),
+            rel("generated"),
+            rel("Used"),
+            rel("free text"),
+        ])
+        .expect("no relation enforced between other types");
+        refuse_wrong_typed_relationships(&[]).expect("no relationships");
     }
 
     #[test]

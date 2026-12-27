@@ -54,6 +54,8 @@ async fn a_database_below_354_boots(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 516 undo applies at head");
+    // 503 re-states 476's merge functions, so its undo runs next.
+    undo(&pool, "../../docs/runbooks/503-undo.sql").await;
     // 484 re-states 479's attach trigger, so its undo runs next.
     let undo_484 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/484-undo.sql"),
@@ -465,9 +467,10 @@ async fn a_disabled_368_trigger_is_refused(pool: PgPool) {
 /// behind, not broken, and boots.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_database_with_368_undone_still_boots(pool: PgPool) {
-    // 475 re-states 368's follower, so its undo runs after 484's, 479's and 476's.
-    // 516's narrowing calls 476's functions, so its undo runs before 476's.
+    // 475 re-states 368's follower, so its undo runs after 516's, 503's, 484's,
+    // 479's and 476's.
     undo(&pool, "../../docs/runbooks/516-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/503-undo.sql").await;
     undo(&pool, "../../docs/runbooks/484-undo.sql").await;
     undo(&pool, "../../docs/runbooks/479-undo.sql").await;
     undo(&pool, "../../docs/runbooks/476-undo.sql").await;
@@ -630,10 +633,10 @@ async fn a_database_with_426_undone_still_boots(pool: PgPool) {
     // Then 472's: it re-states an oracle this one restores or drops. Then
     // 470's, whose follow triggers name columns this one drops.
     undo(&pool, "../../docs/runbooks/472-undo.sql").await;
-    // 470's refuses while 475 stands, and 475's while 476 does, whose functions 479 calls;
-    // 479's refuses while 484 does.
-    // 516's narrowing calls 476's functions, so its undo runs before 476's.
+    // 470's refuses while 475 stands, and 475's while 476 does, whose functions 479 and
+    // 516 call and 503 re-states; 479's refuses while 484 does.
     undo(&pool, "../../docs/runbooks/516-undo.sql").await;
+    undo(&pool, "../../docs/runbooks/503-undo.sql").await;
     undo(&pool, "../../docs/runbooks/484-undo.sql").await;
     undo(&pool, "../../docs/runbooks/479-undo.sql").await;
     undo(&pool, "../../docs/runbooks/476-undo.sql").await;

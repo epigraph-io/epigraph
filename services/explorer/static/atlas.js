@@ -2689,11 +2689,13 @@
     let wanted = null;
     let retired = false;
     let here = null;
+    let noPeople = false;
     const draw = (next) => {
       while (box.firstChild) box.removeChild(box.firstChild);
       here = null;
       const groups = VIEWS.sourceGroups(all);
       if (!groups.length) box.appendChild(el('p', 'small muted', 'No sources you can read in this theme.'));
+      if (noPeople) box.appendChild(el('p', 'small muted', 'Some of the people these agents filed for could not be looked up in time.'));
       for (const g of groups) {
         box.appendChild(el('h4', 'small', g.title));
         const ul = el('ul', 'atlas__list');
@@ -2722,6 +2724,7 @@
         const body = await getJSON(url, signal);
         setPanelStatus('');
         all = all.concat(Array.isArray(body.sources) ? body.sources : []);
+        noPeople = noPeople || body.people_unavailable === true;
         pages += 1;
         draw(body.next);
         if (claimId && !wanted) {

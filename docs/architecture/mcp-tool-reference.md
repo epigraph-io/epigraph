@@ -478,11 +478,19 @@ used to be clamped. Re-ingesting the same
 even the goal embedding.
 
 **Step claim ids.** The answer carries `step_claim_ids`, the stored plan's step
-claims in plan order: entry `i` is the claim the outcome tools attach
-`step_index` `i` to. After a re-ingest they are the existing workflow's steps,
-even if the submitted text differs. The list ends before the first step you
-cannot read, as step resolution in the outcome tools does. Two steps with the
-same text are one claim. The field is absent when `matched_existing` is true:
+claims: entry `i` is the claim the outcome tools attach `step_index` `i` to.
+Match entries by claim, not by the order you sent. After a re-ingest they are
+the existing workflow's steps, even if the submitted text differs. In a new
+generation, the order an older one gave to steps they share can reorder them.
+
+The list can be shorter than the plan. It ends at the first step whose position
+cannot be established, as step resolution in the outcome tools does: a step you
+cannot read, or a step after a repeated step or operation text. Two steps with
+the same text are one claim, and so are two operations with the same text, and
+the repeat leaves a gap in the stored order. `get_workflow_plan` lists every
+step you can read, in `chain_order`.
+
+The field is absent when `matched_existing` is true:
 nothing was stored, and the matched workflow's plan is read with
 `get_workflow_plan`.
 
@@ -978,7 +986,10 @@ states the rule for who is shown a PERSON by name in short; the full rule is in
 the text it carried before the 2026-12-05 trim, at the end of this section.
 
 **Matching.** Names are case-, accent- and punctuation-folded (Jean-Pierre =
-jean pierre, O'Brien = OBrien).
+jean pierre, O'Brien = OBrien). An ORCID or ROR id is matched against the
+agent's own record (`agents.orcid`, `agents.ror_id`). The ORCID a document
+gives for an author is kept with that authorship and is not searched: look an
+ingested author up by name.
 
 **`kind` evidence.** `kind` is derived from evidence the reader may see:
 
@@ -1465,6 +1476,12 @@ Use REST endpoint POST /api/v1/claims/:id/dedup for audit-trail provenance.
 **`space`.** The embedding space searched; see `embedding-spaces.md`, "What the
 readers accept today", which also covers `recall`, `list_themes`, `get_theme`
 and `find_workflow`. Omitting it changes nothing.
+
+**`viewer_lens`.** As on [recall](#recall): `true` adds your own fold to each
+hit as `lensed_belief`. A paragraph hit that was decomposed into atoms is a
+compound and has none; the atoms listed under it carry no lens either. This
+response has no `degraded` field, so a lens that could not be computed is an
+absent field too.
 
 **Candidate coverage.** `n_total_candidates` counts the well-matched
 candidates before the cut to `limit`: embedded claims you can read, inside
@@ -1984,6 +2001,20 @@ top_evicted_ids, saturated}`, outside `results`.
   unchanged by the flag. The audit row records the flag and the ids it
   disclosed.
 
+**viewer_lens.** `true` adds `lensed_belief` (`kind: "viewer"`) to each claim
+hit: that claim's belief folded on read from every input you may read, as
+[get_claim](#get_claim) with `viewer_lens` serves it. It can differ from
+`belief_score`, which folds only what every reader of the claim may read, so
+two callers can be served different values for one hit.
+
+- It annotates only. The hits, their order, `belief_score` and the
+  `min_truth` gate are those of the same call without the flag, and nothing
+  is stored.
+- The field is absent on a compound claim, a claim with no input you may
+  read, and a workflow hit: there is nothing to fold.
+- It is refused beside `frame_id` or `perspective_id`.
+- `POST /api/v1/recall` takes the same parameter.
+
 **open_challenge_count.** On a claim hit, how many open challenges it carries
 that you may read, as on [get_claim](#get_claim). Omitted when there is none
 and on workflow hits. It is counted after every filter and is separate from
@@ -1997,7 +2028,9 @@ failure of any other read fails the call.
 - `theme_leg`: the page is the similarity page (`route_used` says so).
 - `succession`: hits were not moved below their `shifted_to` successors.
 - `belief`: `belief_score` and the `min_truth` gate used `truth_value`.
-- `lens`: `lensed_belief` is null on at least one hit it was asked for.
+- `lens`: `lensed_belief` is null or absent on at least one hit whose lens could
+  not be computed. A hit with nothing for `viewer_lens` to fold is not a
+  failure and is not reported.
 - `dispute`: no hit carries a dispute annotation, so `exclude_contested`
   dropped nothing and no hit is grouped as contested.
 - `diversity`: `diversity_radius` was not applied.
@@ -2217,6 +2250,14 @@ treats the plan as one without a digest:
   `chain_order` has no edge that orders the steps of two phases, and falls back
   to creation order there, which means nothing for steps written together. Count
   steps in `chain_order` when you report.
+
+**When its writer has left the team.** A generation belongs to its owner group,
+not to the member who wrote it. After that member's membership ends, the
+generation reads the same to the group (plan, digest and authors), and
+`start_workflow_run` still locks it, by id or as the live head, so it goes on
+serving as the fallback when a newer generation is withdrawn. If a generation
+should stop working because of who wrote it, an admin of the owner group
+retires it with `deprecate_workflow`.
 
 ## set_workflow_portability
 
@@ -2486,8 +2527,11 @@ read route for `claim`, `agent`, `evidence`, `edge`, `paper`, `run` (an
 experiment) and `analysis`. A `trace` address is an identifier only: no route
 reads one by id, so it is 404. `?v=<content_hash>` pins a claim's address to
 one content: it keeps resolving after the claim is superseded, and its answer
-then names the successor in a `Link` header (`rel="successor-version"`); a pin
-that does not match is 404, like an unknown id. A request for `text/html` goes
+then names the successor in a `Link` header (`rel="successor-version"`) to a
+caller who may read it. The successor is read from the claim's typed retirement
+record, so a claim superseded without one is answered with no `Link`. Sealing a
+claim replaces its content hash, so a pin taken before is 404 while the claim
+is sealed. A pin that does not match is 404, like an unknown id. A request for `text/html` goes
 to the record's Explorer page where the server is configured with one
 (`EPIGRAPH_EXPLORER_BASE_URL`); one that accepts neither JSON nor that page,
 JSON-LD included, is 406.
@@ -2624,27 +2668,33 @@ truth_value and its cached belief, plausibility and pignistic_prob;
 belief_cascade.targets names only those the cascade found a BBA or cache to
 repair. Use mark_duplicate to mark a duplicate WITHOUT creating a new claim.
 
-**`cause`** says why in one word: `correction` (the default: the old claim was
-wrong), `update` (it was right, and what it describes changed) or
-`restatement` (the same, reworded). Any other value is refused with nothing
-written. It is recorded only: the act, its edges, its cascade and every belief
-are the same whichever is given. The HTTP twin,
+**`cause`** says why in one word: `correction` (the old claim was wrong),
+`update` (it was right, and what it describes changed) or `restatement` (the
+same, reworded). Any other value is refused with nothing written. It is
+optional and has no default: a call without it is recorded as naming no cause,
+never as a correction. It is recorded only: the act, its edges, its cascade and
+every belief are the same whichever is given, or none. The HTTP twin,
 `POST /api/v1/claims/{id}/supersede`, takes the same optional field.
 
 **What it records.** On the old claim: `retired_kind = 'revision'`,
-`retired_into` = the new claim, `retired_by`, `retired_at`, `retired_cause`,
-and, stamped by the database, `retired_provenance = 'live'` and
+`retired_into` = the new claim, `retired_by`, `retired_at`, `retired_cause`
+(NULL when no cause was given), and, stamped by the database, `retired_provenance = 'live'` and
 `retired_on_behalf_of` = the operator the caller acts for by a live operator
 link, if any. On the `supersedes` edge, new claim -> old claim: `reason` as
-written, and the cause as `kind`. An edge is answered only to a reader of both
+written, and the cause, when given, as `kind`. An edge is answered only to a reader of both
 its ends, so neither the reason nor the new claim's id reaches a reader of the
 old claim alone.
 
 **Reading it back.** `get_claim` on the old claim returns `is_current = false`
 and a `retirement` object: `kind`, `retired_at`, `retired_into` only when the
 caller may read that claim, and, when recorded, `cause` and `provenance`
-(`live`, or `backfilled` for a record typed after the act). It does not answer
-who retired the claim or for whom.
+(`live`, or `backfilled` for a record typed after the act). When the act named
+no cause, `cause` is absent and `cause_not_given` is `true`; this holds for
+every revision recorded `live`, so also for one by `evolve_step` or the
+operator's `custodial-supersede`, which take a written reason and no `cause`.
+When both are absent the cause is unknown: the claim was retired before causes
+were recorded, its record was typed afterwards, or its kind is not `revision`.
+`get_claim` does not answer who retired the claim or for whom.
 
 **A borrow this server's agent cannot use.** A `claims:admin` caller that does
 not write the claim's group acts as this server's agent. When the database

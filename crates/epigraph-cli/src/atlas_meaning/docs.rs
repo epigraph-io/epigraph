@@ -44,7 +44,7 @@ pub const CHILD_R_MAX: f64 = 0.35;
 pub const NODE_RING: f64 = 0.8;
 
 /// Shown for a claim whose text is empty.
-const EMPTY_LABEL: &str = "(no text)";
+const EMPTY_LABEL: &str = epigraph_db::repos::seal_map_rows::ATLAS_NO_TEXT;
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0

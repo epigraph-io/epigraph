@@ -949,6 +949,10 @@ async fn the_361_undo_restores_256s_writer_scope(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("516's undo applies first of all (516 re-states 455's narrowing)");
+    sqlx::raw_sql(&repo_text("docs/runbooks/503-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("503's undo applies next (503 re-states 476's merge functions)");
     sqlx::raw_sql(&repo_text("docs/runbooks/484-undo.sql"))
         .execute(&pool)
         .await

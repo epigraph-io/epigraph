@@ -2602,3 +2602,52 @@ async fn a_refused_theme_read_does_not_say_why(pool: PgPool) {
         assert_eq!(got.status, StatusCode::NOT_FOUND, "{}", got.text());
     }
 }
+
+/// Only the map's latest run is read: a theme an older run drew and the latest
+/// does not is refused as a theme the map never drew is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_theme_only_an_older_run_draws_is_refused(pool: PgPool) {
+    let w = World::seed(&pool).await;
+    let r = router(&pool).await;
+    for what in ["claims", "sources"] {
+        let got = get(&r, &theme_path(AtlasMap::Public, w.theme, what), w.m).await;
+        assert_eq!(got.status, StatusCode::OK, "CALIBRATION: {}", got.text());
+    }
+    let theme = seed_theme(&pool).await;
+    let claim = fixture::seed_public_claim(&pool, w.m, "drawn by the latest run").await;
+    set_theme(&pool, claim, theme).await;
+    build_run(&pool, AtlasMap::Public, |run| {
+        let c = Ctx {
+            map: AtlasMap::Public,
+            theme,
+            run,
+        };
+        let (rm, lm, rl, ll) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let node = || vec![claim_node(claim, "drawn by the latest run", 0.0)];
+        vec![
+            root(&c, AtlasHierarchy::Meaning, rm, "meaning", lm, 1, rl),
+            leaf(&c, AtlasHierarchy::Meaning, lm, rm, ll, node(), vec![]),
+            root(&c, AtlasHierarchy::Links, rl, "links", ll, 1, rm),
+            leaf(&c, AtlasHierarchy::Links, ll, rl, lm, node(), vec![]),
+        ]
+    })
+    .await;
+    for what in ["claims", "sources"] {
+        let got = get(&r, &theme_path(AtlasMap::Public, theme, what), w.m).await;
+        assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+        let never = Uuid::new_v4();
+        let absent = get(&r, &theme_path(AtlasMap::Public, never, what), w.m).await;
+        assert_eq!(absent.status, StatusCode::NOT_FOUND, "{}", absent.text());
+        let old = get(&r, &theme_path(AtlasMap::Public, w.theme, what), w.m).await;
+        assert_eq!(old.status, StatusCode::NOT_FOUND, "{}", old.text());
+        assert_eq!(
+            old.text().replace(&w.theme.to_string(), &never.to_string()),
+            absent.text()
+        );
+    }
+}

@@ -16,6 +16,10 @@
 //! the second fails on the `secret` column, and the third fails on the
 //! missing runbook.
 
+#[path = "support/migration_lock.rs"]
+mod migration_lock;
+use migration_lock::release_migration_lock;
+
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -54,6 +58,7 @@ fn up_to(max: i64) -> sqlx::migrate::Migrator {
 async fn migrate(pool: &PgPool, migrator: &sqlx::migrate::Migrator) -> Result<(), String> {
     let mut conn = pool.acquire().await.expect("acquire");
     let out = migrator.run(&mut *conn).await.map_err(|e| e.to_string());
+    release_migration_lock(&mut conn).await;
     sqlx::query("RESET ALL")
         .execute(&mut *conn)
         .await

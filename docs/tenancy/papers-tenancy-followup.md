@@ -319,20 +319,47 @@ publicize or share had taken out of that group. Its answer lists each one; `dry_
 * The merged row stays in its group under a retired key, so the group's next private ingest makes
   a fresh node. `find_agent` leaves the merged row out; `get_agent` and `GET /api/v1/agents/:id`
   answer its id with the node it was merged into, for a caller who may read both, and as an
-  unknown id for anyone else who cannot read the merged row.
-* `epigraph_revert_agent_merge(merge id, reason)`, maintenance only, puts every recorded row back.
+  unknown id for anyone else who cannot read the merged row. `get_neighborhood` and `traverse`
+  start at that node in the same case (`resolved_from` is the id asked for).
+* An authorship of a claim or a document that both nodes had is closed on the merged side, unless
+  the two differ in what they say (`replaces_author`, a pending countersignature). Every other
+  relation, such as an affiliation, is kept beside the one it resembles, since the two may differ
+  in their dates (migration 503). An edge between the two nodes is retired. The merge's record
+  lists what it closed, and the revert restores that.
+* The reason of a merge and of a revert is a code (`epigraph_author_merge_reasons`, migration
+  503), so the merge's record and the events `author.merged` and `author.merge_reverted` hold no
+  free text about a person. A merge made by an act is `same_orcid`; a person may give that code
+  only where an ingest recorded the same ORCID on both records. Merges of papers (406) and the
+  acts themselves still take a text, which the act's own events (`author.widened`) hold.
+* `epigraph_revert_agent_merge(merge id, code)`, maintenance only, puts every recorded row back.
   Edges written to the surviving node after the merge stay with it. If the group has ingested the
   same author again since, the newer node keeps the identity and the reverted one returns without
   it (`identity_not_restored`). An ingest record that changed since the merge gets back only what
-  the merge replaced in it, without its old signature, and is listed in `records_left`. Merges
-  can be reverted in any order.
+  the merge replaced in it, without its old signature, and is listed in `records_left`.
+* Merges into one node can be reverted in any order (a merge into a node that was itself merged on
+  is reverted after the later one, `AGM04`). Two merged records may both have been credited on one
+  work, and then only one edge is in force on the survivor. When the revert takes that edge away
+  while a record merged later is still there, it reopens one edge which that later merge had
+  closed, so the survivor keeps one credit, and lists it in `reopened_for_survivor` (edge, merge,
+  record, and the edge it stands in for). A retracted authorship is not given back. One rare limit:
+  if the readers of two closed edges have come to differ, the revert prefers the one with the same
+  readers as the edge it takes away; when that is the later one, reverting its merge too leaves the
+  survivor without the credit, though the earlier record is still merged. Reverting that merge as
+  well restores everything.
+* A link to a person (371) follows the same rule. The link of a record merged later moves to the
+  survivor when the revert takes the survivor's away (`links_for_survivor`), and goes back with
+  that record's own revert. After a chain of merges each revert hands the link one step back
+  (`merge_links_renewed` names the merge records that follow the new link).
+* Reverting a merge that a share made does not undo the share: the claim and the document stay the
+  team's, so the record's edges to them keep the team as co-owner, and a reader then needs both
+  groups.
 * The reverted pair is kept distinct, and so is every other node of the group that is the same
   author, by the merge's ORCID or by a key of a node the reverted one had absorbed: no later act
   merges them, directly or through a third node. One that was merged into the same survivor before
   the revert stays merged and is listed (`newer_still_merged`). A re-ingest of a document that
   already lists an author with that ORCID keeps that author.
 * A person merges two nodes by naming both, also a kept-distinct pair:
-  `epigraph-operator merge-authors --canonical <id> --duplicate <id> --reason <text>`, a dry run
+  `epigraph-operator merge-authors --canonical <id> --duplicate <id> --reason <code>`, a dry run
   unless `--apply` is given. It is refused if an edge would become readable to someone new.
   Reverting it marks the pair again.
 

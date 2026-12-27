@@ -7,7 +7,7 @@ migrated from empty, pinned by
 `crates/epigraph-db/tests/authority_snapshot.rs`); section headings name the
 snapshot rows each summarises by their first field. History and reasoning are
 in `docs/tenancy.md`. Written against the snapshot at `4ea9de5ea`
-(migrations through 389; the counts re-measured through 471).
+(migrations through 389; the counts re-measured through 504).
 
 ## 1. Database roles (`role |`, `member |`)
 
@@ -19,7 +19,7 @@ privileged role's reach comes from policy ARMS (section 3), not an attribute.
 |---|---|
 | the migrating login (`<migrator>`) | Provisioned by the deployment, not by a migration. Owns most tables and the invoker helpers. |
 | `epigraph_app` | The application DSN (`epigraph-api`, `epigraph-mcp`). Meets every policy, including the elevation arms (section 6). |
-| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 397 of the 403 SECURITY DEFINER functions. |
+| `epigraph_maintenance` | The maintenance DSN (`epigraph-operator`, migrations' privileged verbs). Owns 398 of the 404 SECURITY DEFINER functions. |
 | `epigraph_seed` | Test and seeding harnesses only. An explicit member (a superuser alone does not count, migration 216) may insert an undeclared row, which the require-tenancy triggers then stamp into the seed group instead of refusing; `epigraph_session_is_seed()` is the check. |
 | `epigraph_identity_attestor` | The host's agent-identity registrar (161). Its one privilege is EXECUTE on `epigraph_register_agent_identity`. |
 | `epigraph_bba_guard_owner` | Owns only `epigraph_mf_guard_grant`, `epigraph_mf_guard_consume` and `epigraph_mf_purge_granted` (251), so no maintenance login can forge the retracted-BBA purge ledger. |
@@ -61,13 +61,13 @@ three through three invoker helpers that return whatever is set:
 Every tenancy policy starts with these two arms; for example `claims_tenancy` reads
 `epigraph_bypass() OR epigraph_definer_bypass() OR visibility = 'public' OR owner_group_id = ANY
 (epigraph_session_groups())`, and its WITH CHECK replaces the last two terms with
-`epigraph_writable_groups()`. The exceptions: the per-table elevation arms (section 6); 13 policies
+`epigraph_writable_groups()`. The exceptions: the per-table elevation arms (section 6); 14 policies
 that admit a maintenance SESSION only, not even a definer an application session calls (registry
 writes: `role_assignments_maintenance_insert`, `role_assignments_maintenance_update`,
-`platform_roles_maintenance_insert`, `privatization_audit_append`, ...; one read, of one event
-type: `security_events_seal_themes_read`, 445); the world-readable catalogues (`agents_identity`,
-`platform_roles_read`); and the caller-only `submit_idempotency_records_read`,
-`submit_idempotency_records_insert`, `workflow_runs_read` and `workflow_runs_insert`.
+`platform_roles_maintenance_insert`, `privatization_audit_append`, ...; two reads of named event
+types: `security_events_seal_themes_read`, 445, and `security_events_widening_repair_read`, 514);
+the world-readable catalogues (`agents_identity`, `platform_roles_read`); and the caller-only
+`submit_idempotency_records_read`, `submit_idempotency_records_insert`, `workflow_runs_read`, `workflow_runs_insert`.
 `epigraph_lockdown_privileged()` and `epigraph_session_is_privileged_writer()` widen the same idea
 to a superuser or a `BYPASSRLS` login for the triggers that must also recognise one.
 
@@ -146,10 +146,10 @@ read by a custodian or auditor through `epigraph_platform_audit`.
 (set by the maintenance-only `epigraph_set_admin_scope_enforcement`): unarmed,
 `epigraph_is_instance_admin` of the stamped principal; armed, only
 `epigraph_is_elevated()` (129). `security_events_read` admits an admin to
-every row but a seal's touched-theme record (445); `privatization_plans_read`,
-`privatization_plan_items_read` and `privatization_audit_read` admit an admin
-only of the plan's target group (`epigraph_is_group_admin`), waived for an
-audit row with no entity.
+every row but a seal's touched-theme record (445) and the claims a widening
+act's repair names (514); `privatization_plans_read`, `privatization_plan_items_read` and
+`privatization_audit_read` admit an admin only of the plan's target group
+(`epigraph_is_group_admin`), waived for an audit row with no entity.
 
 **Elevation (125-132).** `epigraph_is_elevated()` is true only when
 `epigraph.elevation_id` names a live `elevation_sessions` row of this principal
