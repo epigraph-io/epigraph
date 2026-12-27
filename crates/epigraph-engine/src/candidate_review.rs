@@ -9,7 +9,8 @@
 //! graph, because only they also wire it (the database does not enforce
 //! that: a writer that sets `candidate_state = 'committed'` with a plain
 //! UPDATE gets the factor and the recompute from 417's triggers but no
-//! edge-slot BBA, until a factor backfill rewire wires it):
+//! edge-slot BBA. No factor backfill adds one to such a link; asserting the
+//! link again does):
 //!
 //! * [`commit_edges`]: the edges' state goes to `committed` (stamped with who
 //!   and when by the database), their factors are minted by 417's commit
@@ -25,7 +26,10 @@
 //! A commit first takes the locks under which a link and its source claim,
 //! committed at the same time, are wired once whichever comes first
 //! ([`CandidateStateRepository::lock_claims_for_commit`],
-//! [`CandidateStateRepository::lock_edges_for_commit`]).
+//! [`CandidateStateRepository::lock_edges_for_commit`]). A writer that takes no
+//! link lock before its INSERT (the document ingest's walks) is outside that:
+//! its link gets the BBA, but no factor when the claim is committed while the
+//! writer's transaction is open.
 //!
 //! Every verb is bulk and runs on the caller's connection: in one transaction
 //! the decision and its wiring land together or not at all. Only rows the
@@ -33,7 +37,8 @@
 //! is not a candidate the viewer can write is left alone and not reported.
 //! [`commit_claims`] wires only the out-edges the reviewer can READ: an
 //! out-edge in a group the reviewer cannot see is committed with its claim
-//! (it gets its factor) but is not wired until a factor backfill rewire.
+//! (it gets its factor) but is not wired, and no factor backfill wires it
+//! later; asserting the link again does.
 
 use std::collections::BTreeSet;
 

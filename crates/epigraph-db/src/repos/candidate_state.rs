@@ -269,7 +269,8 @@ impl CandidateStateRepository {
     ///    [`Self::lock_edges_for_commit`] and [`Self::edge_wire_blocked`]. So of
     ///    a claim's commit and a link's the second starts after the first has
     ///    ended: exactly one of them finds the link with both its rows committed
-    ///    and wires it.
+    ///    and wires it. (The document ingest's walks take no link lock before
+    ///    their INSERT, so this does not hold for a link they write.)
     /// 2. The claims' rows and the targets their links wire, in one id order,
     ///    before any edge row (`MassFunctionRepository::lock_claim_for_refold`
     ///    states the order). The commits of a link's two ends, whose factor
@@ -324,7 +325,14 @@ impl CandidateStateRepository {
     /// [`Self::lock_claims_for_commit`] for the candidate edges among `ids`:
     /// the link lock SHARED on each end that is still waiting (a decided
     /// claim's state is final, so it needs none), then the target claims' rows,
-    /// each in id order.
+    /// each in id order, before any edge row.
+    ///
+    /// A supersession cascade that moves one of these links locks the edge row
+    /// first and claim rows after it, and shares no lock with this commit that
+    /// would order the two: they can deadlock. The database ends one of them.
+    /// The commit then writes nothing and is answered as a lock conflict to
+    /// retry; the cascade is recorded as failed and can be replayed
+    /// (`replay_deferred_cascades`).
     ///
     /// # Errors
     /// `DbError::QueryFailed` if a statement fails.
