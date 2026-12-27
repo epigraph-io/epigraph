@@ -3,7 +3,8 @@
 //!
 //! | Route | Upstream |
 //! |---|---|
-//! | `timeline?theme_id=&from=&to=&after=&limit=` | `GET /claims?theme_id=&created_after=&created_before=&sort_by=created_at&sort_order=asc&is_current=true&include_links=true` (backlog ea26d7aa) |
+//! | `timeline?theme_id=&from=&to=&after=&limit=` | `GET /claims?theme_id=&created_after=&created_before=&sort_by=created_at&sort_order=asc&is_current=true&include_links=true&links_across_pages=true` (backlog ea26d7aa) |
+//! | the same with `map=` | `GET /atlas/maps/:map/themes/:theme_id/claims?created_after=&created_before=` |
 //!
 //! The rules of `bff::atlas` hold: [`SignedIn`] and the viewer's own bearer,
 //! `private, no-store` with no ETag, colour from `truth_value` alone (never
@@ -12,9 +13,14 @@
 //!
 //! - `theme_id` is required: a lane is a theme. `from` and `to` are an RFC
 //!   3339 instant or a `YYYY-MM-DD` day (its UTC midnight), `from` before `to`.
-//! - A link is kept only when both its ends are claims of the page (a
-//!   second-line drop rule; the API already promises it) and its
-//!   relationship is a plain lower-case name.
+//! - `map` is a key of the page's map list ([`KernelMap::key`]): the read is
+//!   then of what that map draws in the theme. A key of another shape is a
+//!   400 before any upstream call, never a read without the map. A map's
+//!   theme carries no label here: the page has the map's own.
+//! - A link is kept only when both its ends are claims of the page, or, when
+//!   the API says its links cross pages, when one end is (the other is on an
+//!   earlier page), and its relationship is a plain lower-case name. A
+//!   second-line drop rule; the API already promises it.
 //! - An API without the theme filter or the links (it refused `theme_id`, or
 //!   answered without `links`) is a 503 with [`TIMELINE_UNSUPPORTED`], never
 //!   an unfiltered page drawn as the theme's.
@@ -38,6 +44,7 @@ use crate::bff::atlas::{
 use crate::error::AppError;
 use crate::links::Links;
 use crate::state::AppState;
+use crate::upstream::atlas_maps::KernelMap;
 use crate::upstream::atlas_timeline::{ClaimsPage, PageClaim, TimelineQuery, CLAIMS_PAGE_RANGE};
 use crate::upstream::UpstreamError;
 
@@ -48,12 +55,41 @@ pub const TIMELINE_DEFAULT: u32 = 100;
 pub const TIMELINE_UNSUPPORTED: &str = "This EpiGraph API cannot list a theme's claims by \
      date yet. The map and claim pages still work.";
 
+/// Shown when the API predates the reads of one map's theme.
+pub const MAP_VIEWS_UNSUPPORTED: &str = "This EpiGraph API cannot list what a map draws in a \
+     theme yet. The map and claim pages still work.";
+/// What a 404 of a map's theme names.
+pub const MAP_THEME_WHAT: &str = "theme on this map";
+
+/// The `map` parameter: a map key, or `None` when absent or blank.
+pub(crate) fn parse_map(raw: Option<&str>) -> Result<Option<KernelMap>, AppError> {
+    present(raw)
+        .map(|k| KernelMap::from_key(k).ok_or_else(|| bad("map")))
+        .transpose()
+}
+
+/// An error of a map's theme read. The API names its own not-found
+/// (`atlas_map_theme`); a 404 without that name is an API without the route.
+pub(crate) fn map_view_err(e: UpstreamError, after: bool) -> AppError {
+    match e {
+        UpstreamError::Rejected { status: 400, .. } if after => {
+            AppError::BadRequest(STALE_LINK.into())
+        }
+        UpstreamError::NotFound { message } if message.starts_with("atlas_map_theme ") => {
+            AppError::NotFound(MAP_THEME_WHAT.into())
+        }
+        UpstreamError::NotFound { .. } => AppError::Degraded(MAP_VIEWS_UNSUPPORTED.into()),
+        other => atlas_err(other),
+    }
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new().route("/bff/atlas/timeline", get(timeline))
 }
 
 #[derive(Deserialize, Default)]
 struct TimelineParams {
+    map: Option<String>,
     theme_id: Option<String>,
     from: Option<String>,
     to: Option<String>,
@@ -81,14 +117,17 @@ struct LinkOut {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct TimelineBody {
-    /// The theme asked for, labelled from the viewer's own directory.
+    /// The theme asked for, labelled from the viewer's own directory (no
+    /// label with a map).
     theme: ThemeRef,
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
     /// Oldest first.
     claims: Vec<ClaimOut>,
-    /// Links whose two ends are both in `claims`.
+    /// Links whose two ends are both in `claims`, and with
+    /// `links_across_pages` those to a claim of an earlier page.
     links: Vec<LinkOut>,
+    links_across_pages: bool,
     /// More links exist among these claims than are listed.
     links_truncated: bool,
     /// Pass back as `after` for the next (later) page; `null` on the last.
@@ -135,8 +174,8 @@ fn claim_out(c: &PageClaim, links: &Links) -> ClaimOut {
     }
 }
 
-/// The page's claims (each once, at most [`ATLAS_ITEM_CAP`]) and the links
-/// among them (at most [`ATLAS_ITEM_CAP`], `true` when any was cut).
+/// The page's claims (each once, at most [`ATLAS_ITEM_CAP`]) and their links
+/// (at most [`ATLAS_ITEM_CAP`], `true` when any was cut).
 fn shape(page: &ClaimsPage, links: &Links) -> (Vec<ClaimOut>, Vec<LinkOut>, bool) {
     let mut seen = HashSet::new();
     let claims: Vec<ClaimOut> = page
@@ -147,13 +186,17 @@ fn shape(page: &ClaimsPage, links: &Links) -> (Vec<ClaimOut>, Vec<LinkOut>, bool
         .map(|c| claim_out(c, links))
         .collect();
     let on_page: HashSet<Uuid> = claims.iter().map(|c| c.id).collect();
+    let across = page.links_across_pages == Some(true);
     let mut kept: Vec<LinkOut> = page
         .links
         .as_deref()
         .unwrap_or_default()
         .iter()
         .filter(|l| l.source_id != l.target_id)
-        .filter(|l| on_page.contains(&l.source_id) && on_page.contains(&l.target_id))
+        .filter(|l| {
+            let ends = [l.source_id, l.target_id].map(|id| on_page.contains(&id));
+            ends == [true, true] || (across && ends != [false, false])
+        })
         .filter_map(|l| {
             Some(LinkOut {
                 id: l.id,
@@ -173,6 +216,7 @@ async fn timeline(
     user: SignedIn,
     Query(p): Query<TimelineParams>,
 ) -> Result<Response, AppError> {
+    let map = parse_map(p.map.as_deref())?;
     let theme_id =
         parse_uuid_param(p.theme_id.as_deref(), "theme_id")?.ok_or_else(|| bad("theme_id"))?;
     let from = parse_instant(p.from.as_deref(), "from")?;
@@ -195,8 +239,14 @@ async fn timeline(
         after,
         limit,
     };
-    let (res, dir) = tokio::join!(api.claims_timeline(&q), theme_directory(&state, &user));
+    let (res, dir) = match map {
+        Some(m) => (api.atlas_map_theme_claims(m, &q).await, Ok(None)),
+        None => tokio::join!(api.claims_timeline(&q), async {
+            theme_directory(&state, &user).await.map(Some)
+        }),
+    };
     let page = res.map_err(|e| match e {
+        e if map.is_some() => map_view_err(e, after.is_some()),
         UpstreamError::Rejected { status: 400, .. } if after.is_some() => {
             AppError::BadRequest(STALE_LINK.into())
         }
@@ -214,14 +264,17 @@ async fn timeline(
     let dir = dir?;
     let (claims, links, links_truncated) = shape(&page, &state.links);
     finish(&TimelineBody {
-        theme: theme_ref(&dir, Some(theme_id)).unwrap_or(ThemeRef {
-            id: theme_id,
-            label: None,
-        }),
+        theme: dir
+            .and_then(|d| theme_ref(&d, Some(theme_id)))
+            .unwrap_or(ThemeRef {
+                id: theme_id,
+                label: None,
+            }),
         from,
         to,
         claims,
         links,
+        links_across_pages: page.links_across_pages == Some(true),
         links_truncated,
         next: page
             .next_cursor

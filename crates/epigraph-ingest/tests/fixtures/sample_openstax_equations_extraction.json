@@ -20,7 +20,13 @@
       "extraction_stage": "structure_recovery_only",
       "book_slug": "sample-physics",
       "license": "http://creativecommons.org/licenses/by/4.0/",
-      "equation_mode": "tex"
+      "equation_mode": "tex",
+      "equations": {
+        "total": 8,
+        "tex": 7,
+        "marker": 1,
+        "left_out": {}
+      }
     }
   },
   "thesis": "Sample Physics",

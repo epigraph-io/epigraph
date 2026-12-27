@@ -130,7 +130,7 @@ impl ExchangeRefusal {
 }
 
 /// A token minted by [`JwtConfig::exchange_token`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExchangedToken {
     /// The signed extension-audience token.
     pub token: String,
@@ -139,6 +139,16 @@ pub struct ExchangedToken {
     /// The subject token's validated claims: the caller checks liveness on
     /// them (revocation of its `jti`, its client's status) before answering.
     pub subject: EpiGraphClaims,
+}
+
+impl std::fmt::Debug for ExchangedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangedToken")
+            .field("token", &"<redacted>")
+            .field("claims", &self.claims)
+            .field("subject", &self.subject)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Fail-closed production secret gate. Returns `Err(reason)` if the secret is
@@ -1083,6 +1093,36 @@ pub fn check_scopes(auth: &AuthContext, required: &[&str]) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_leaves_out_an_exchanged_token() {
+        let claims = EpiGraphClaims {
+            sub: Uuid::nil(),
+            iss: "iss".into(),
+            aud: "aud-1".into(),
+            exp: 0,
+            iat: 0,
+            nbf: 0,
+            jti: Uuid::nil(),
+            scopes: vec![],
+            client_type: "agent".into(),
+            owner_id: None,
+            agent_id: None,
+            fam: None,
+            elv: None,
+            dlg: None,
+        };
+        let shown = format!(
+            "{:?}",
+            ExchangedToken {
+                token: "marker-value".into(),
+                claims: claims.clone(),
+                subject: claims,
+            }
+        );
+        assert!(shown.contains("aud-1"), "{shown}");
+        assert!(!shown.contains("marker-value"), "{shown}");
+    }
 
     /// `platform:admin` reaches a token ONLY with an elevation claim: a token
     /// minted without `elv` loses it whatever scopes it was asked for (so no

@@ -1,9 +1,10 @@
 //! Abbreviated claim ids (backlog `30d8b667`) and external ids (backlog
 //! `16f30831`, K9).
 //!
-//! * `resolve_claim_id_prefix`: the claims (or, with `kind`, the edges or
-//!   papers) an 8-or-more hex prefix (the `30d8b667` form prose and backlog
-//!   items cite) names, every match when it is ambiguous.
+//! * `resolve_claim_id_prefix`: the claims (or, with `kind`, the edges,
+//!   papers, evidence, runs or analyses) an 8-or-more hex prefix (the
+//!   `30d8b667` form prose and backlog items cite) names, every match when it
+//!   is ambiguous.
 //! * `resolve_external_id`: the records whose `properties.external` declares
 //!   an external id (migration 423).
 //! * `lint_claim_id_citations`: the claim ids a claim's text cites, each
@@ -44,8 +45,8 @@ fn success_json(value: &impl Serialize) -> Result<CallToolResult, McpError> {
 }
 
 /// `resolve_claim_id_prefix`: any kind's prefix since backlog `16f30831`
-/// (`kind`: claim, the default, edge or paper), on the core its HTTP twin
-/// `GET /api/v1/resolve/prefix` runs.
+/// (`kind`: claim, the default, edge, paper, evidence, run or analysis), on
+/// the core its HTTP twin `GET /api/v1/resolve/prefix` runs.
 pub async fn resolve_claim_id_prefix(
     server: &EpiGraphMcpFull,
     viewer: &epigraph_db::visibility::Viewer,

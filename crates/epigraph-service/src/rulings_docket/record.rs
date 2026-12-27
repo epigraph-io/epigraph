@@ -619,10 +619,14 @@ pub async fn require_dossier_target(
     ))
 }
 
-/// The read-only gate, on `read` (stamped with `viewer`): the item, for
-/// `write` ([`require_docket_item`] for a ruling, [`require_dossier_target`]
-/// for a dossier), then the team. Returns the D-V3 grant when the caller
-/// writes the team through its live human.
+/// The read-only gate, on `read` (stamped with `viewer`): for a ruling, that
+/// the caller is a registered human operator ([`require_human_operator`]);
+/// then the item, for `write` ([`require_docket_item`] for a ruling,
+/// [`require_dossier_target`] for a dossier); then the team. Returns the D-V3
+/// grant when the caller writes the team through its live human.
+///
+/// A front end refuses a token that is not the person's own before it calls
+/// this ([`not_the_operator`]): the database reads the principal only.
 ///
 /// The item is read through the viewer first (404). The named group's row is
 /// read on the same stamped connection, where row security shows only a
@@ -633,7 +637,8 @@ pub async fn require_dossier_target(
 /// migration 346).
 ///
 /// # Errors
-/// As [`require_docket_item`] or [`require_dossier_target`];
+/// As [`require_human_operator`] (a ruling only), then
+/// [`require_docket_item`] or [`require_dossier_target`];
 /// [`DocketError::Invalid`] on `group_id` for a visible personal group;
 /// [`DocketError::Forbidden`] when the caller does not write the team.
 pub async fn gate(
@@ -645,7 +650,10 @@ pub async fn gate(
     write: DocketWrite,
 ) -> Result<Option<epigraph_db::TeamWriteGrant>, DocketError> {
     match write {
-        DocketWrite::Ruling => require_docket_item(&mut *read, viewer, item_id).await?,
+        DocketWrite::Ruling => {
+            require_human_operator(&mut *read, caller, RULING_ACT).await?;
+            require_docket_item(&mut *read, viewer, item_id).await?;
+        }
         DocketWrite::Dossier => require_dossier_target(&mut *read, viewer, item_id).await?,
     }
     team_gate(read, caller, group_id).await
@@ -1037,9 +1045,9 @@ async fn link_legacy(
 /// nothing must be committed.
 ///
 /// # Errors
-/// As [`require_docket_item`] (re-decided on `tx`); [`DocketError::Invalid`]
-/// on `legacy_claim_ids` for one out of bounds ([`validate_legacy_claim_ids`])
-/// or one the caller cannot read; [`DocketError::Conflict`] for a matched
+/// As [`require_human_operator`] and [`require_docket_item`] (both re-decided
+/// on `tx`); [`DocketError::Invalid`] on `legacy_claim_ids` for one out of
+/// bounds ([`validate_legacy_claim_ids`]) or one the caller cannot read; [`DocketError::Conflict`] for a matched
 /// record that is not this item's current ruling;
 /// [`DocketError::WriteRefused`] for a write the database refused.
 pub async fn record_ruling_on(
@@ -1052,6 +1060,7 @@ pub async fn record_ruling_on(
     ruled_at: &str,
 ) -> Result<RecordRulingResponse, DocketError> {
     // Re-decided on the write transaction: the gate's read scope is gone.
+    require_human_operator(&mut *tx, caller, RULING_ACT).await?;
     require_docket_item(&mut *tx, viewer, item_id).await?;
     validate_legacy_claim_ids(item_id, &request.legacy_claim_ids)?;
     require_readable_legacy(&mut *tx, viewer, &request.legacy_claim_ids).await?;
@@ -1323,6 +1332,9 @@ pub async fn require_readable_evidence(
     }
     Ok(())
 }
+
+/// The act a refused ruling names, whichever front end it came through.
+pub const RULING_ACT: &str = "a docket ruling";
 
 /// Refuse unless `caller` is a registered human operator
 /// (`public.epigraph_is_human_operator`, migration 122: a live registry row

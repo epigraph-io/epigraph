@@ -175,6 +175,7 @@ async fn supersede_via_mcp(
             content: format!("a correction of {old}"),
             truth_value: 0.6,
             reason: "retired-edges mcp".to_string(),
+            cause: None,
         },
         Some(&human(author)),
     )

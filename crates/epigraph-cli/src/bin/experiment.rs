@@ -98,7 +98,7 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         scope: Vec<String>,
         /// Expected value for effect size calculation
-        #[arg(long)]
+        #[arg(long, value_parser = epigraph_cli::float_args::finite)]
         expected_value: Option<f64>,
     },
 }
@@ -374,6 +374,10 @@ async fn analyze(
     let experiment = epigraph_db::ExperimentRepository::get(&mut *tx, result.experiment_id)
         .await?
         .ok_or(format!("Experiment {} not found", result.experiment_id))?;
+    let hypothesis_id = experiment.hypothesis_id.ok_or(format!(
+        "Experiment {} has no hypothesis, so an analysis of its result has nothing to conclude on",
+        experiment.id
+    ))?;
     let scope_limitations: Vec<serde_json::Value> = scope_strs
         .iter()
         .map(|s| serde_json::json!({ "type": s }))
@@ -383,7 +387,7 @@ async fn analyze(
         viewer,
         None,
         &hypothesis_loop::AnalysisRequest {
-            hypothesis_id: experiment.hypothesis_id,
+            hypothesis_id,
             experiment_id: experiment.id,
             result_id,
             author: agent_id,
@@ -396,7 +400,7 @@ async fn analyze(
     tx.commit().await?;
 
     println!("Analysis created: {analysis_id}");
-    println!("Hypothesis: {}", experiment.hypothesis_id);
+    println!("Hypothesis: {hypothesis_id}");
     println!("Direction: {}", direction.as_str());
     println!("Evidence strength: {:.4}", mass.evidence_strength);
     println!("Precision ratio: {:.4}", mass.precision_ratio);

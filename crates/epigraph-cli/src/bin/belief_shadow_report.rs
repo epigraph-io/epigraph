@@ -85,10 +85,10 @@ struct Cli {
     #[arg(long, default_value_t = 100)]
     rank_threshold: usize,
     /// The conflict set's threshold on K.
-    #[arg(long, default_value_t = 0.3)]
+    #[arg(long, default_value_t = 0.3, value_parser = epigraph_cli::float_args::non_negative)]
     conflict_min_k: f64,
     /// The sheaf cohomology's consistency threshold.
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(long, default_value_t = 0.05, value_parser = epigraph_cli::float_args::non_negative)]
     sheaf_threshold: f64,
     /// Compute the owner-rule recompute stage of each atom's drift
     /// decomposition (several reads per atom).

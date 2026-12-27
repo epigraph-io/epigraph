@@ -155,11 +155,6 @@ pub struct EpiGraphMcpFull {
     /// constructor and unless `main` reads it: with none, both refuse (they
     /// cannot name a page or a record).
     pub(crate) public_base_url: Option<String>,
-    /// The label-dedup tools' profile root, stdio pin and `max_claims` cap,
-    /// read once at startup ([`Self::with_label_dedup_config`]). The default
-    /// has no root and no pin, so stdio `profile_path` is refused until `main`
-    /// sets one.
-    pub(crate) label_dedup: Arc<crate::tools::label_dedup::LabelDedupConfig>,
     /// What a textless BBA write aimed at a compound does
     /// (`EPIGRAPH_COMPOUND_WRITE_GUARD`, `epigraph_engine::compound_write_guard`):
     /// `submit_ds_evidence` reads it. Every constructor takes the mode this
@@ -1095,8 +1090,7 @@ impl EpiGraphMcpFull {
     ///
     /// Not the dispatch gate: [`Self::refuse_if_read_only`] refuses every
     /// write tool in `call_tool`. This guards a tool function a test or
-    /// another module calls directly, past dispatch (`tools::matching`,
-    /// `tools::label_dedup`).
+    /// another module calls directly, past dispatch (`tools::matching`).
     pub(crate) fn reject_if_read_only(&self) -> Result<(), McpError> {
         if self.read_only {
             Err(crate::errors::denied(
@@ -1168,7 +1162,6 @@ impl EpiGraphMcpFull {
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
             public_base_url: None,
-            label_dedup: Arc::new(crate::tools::label_dedup::LabelDedupConfig::default()),
             compound_write_guard: epigraph_engine::belief_modes::current().compound_write_guard(),
             contradict_compound_guard: epigraph_engine::belief_modes::current()
                 .contradict_compound_guard(),
@@ -1261,17 +1254,6 @@ impl EpiGraphMcpFull {
         self
     }
 
-    /// Set the label-dedup tools' profile root, stdio pin and `max_claims`
-    /// cap (`main` passes `LabelDedupConfig::from_env()`).
-    #[must_use]
-    pub fn with_label_dedup_config(
-        mut self,
-        config: crate::tools::label_dedup::LabelDedupConfig,
-    ) -> Self {
-        self.label_dedup = Arc::new(config);
-        self
-    }
-
     /// Declare that this server's `pool` is a PRIVILEGED (BYPASSRLS)
     /// maintenance pool, so a write path that would otherwise stamp a
     /// connection may run a plain transaction on it instead. `reason` is
@@ -1337,7 +1319,6 @@ impl EpiGraphMcpFull {
             run_tokens: epigraph_db::RunTokens::Off,
             admin_scope_arming: Arc::new(epigraph_db::AdminScopeArmingCache::default()),
             public_base_url: None,
-            label_dedup: Arc::new(crate::tools::label_dedup::LabelDedupConfig::default()),
             compound_write_guard: epigraph_engine::belief_modes::current().compound_write_guard(),
             contradict_compound_guard: epigraph_engine::belief_modes::current()
                 .contradict_compound_guard(),
@@ -1429,7 +1410,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Screen claims for compound content by id: an estimate of how many logically independent assertions each makes. Returns {claims: [{claim_id, content (first 300 characters), content_truncated, is_current, sentences, clause_joins (a semicolon, or a comma followed by and / but / yet / so / while / whereas / although / though / which, but not the and closing a comma list), quantities (distinct numbers; a dash range is one, numbers glued to a word such as CO2 and bare years are none), conjunct_count = max(sentences + clause_joins, ceil(quantities / 2)), is_compound (conjunct_count >= 2), decomposes_to_children, decomposes_to_parents, labelled_compound_atom}], not_found}. A heuristic for warning and discovery (long narrative claims are legitimate); only the opt-in compound-contradiction guard (see link_epistemic) refuses on it. 1 to 200 ids; an id you cannot read is in not_found, exactly like one that names nothing, and a hidden edge or neighbour is in no count."
+        description = "Screen claims for compound content by id: an estimate of how many logically independent assertions each makes. Returns {claims: [{claim_id, content (first 300 characters), content_truncated, is_current, sentences, clause_joins (a semicolon, or a comma followed by and / but / yet / so / while / whereas / although / though / which, but not the and closing a comma list), quantities (distinct numbers; a dash range is one, numbers glued to a word such as CO2 and bare years are none), conjunct_count = sentences + clause_joins, or ceil(quantities / 2) if larger, unless the numbers form one list of values (one assertion); a heading that only names a section counts none, is_compound (conjunct_count >= 2), decomposes_to_children, decomposes_to_parents, labelled_compound_atom}], not_found}. A heuristic for warning and discovery (long narrative claims are legitimate); only the opt-in compound-contradiction guard (see link_epistemic) refuses on it. 1 to 200 ids; an id you cannot read is in not_found, exactly like one that names nothing, and a hidden edge or neighbour is in no count."
     )]
     async fn screen_claim_atomicity(
         &self,
@@ -1559,7 +1540,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Resolve an abbreviated id (the 8-hex form prose cites, e.g. 30d8b667; 8 to 32 hex digits, hyphens and case ignored) to the records whose ids start with it: claims, or edges or papers with kind. Returns {prefix, matches: [{id, content (first 300 characters), content_truncated, is_current}], ambiguous, truncated}, in id order. Only records you may read match: a prefix naming only hidden ones returns no match, exactly like one naming nothing."
+        description = "Resolve an abbreviated id (the 8-hex form prose cites, e.g. 30d8b667; 8 to 32 hex digits, hyphens and case ignored) to the records whose ids start with it: claims, or with kind edges, papers, evidence, runs or analyses. Returns {prefix, matches: [{id, content (first 300 characters), content_truncated, is_current}], ambiguous, truncated}, in id order. Only records you may read match: a prefix naming only hidden ones returns no match, exactly like one naming nothing."
     )]
     async fn resolve_claim_id_prefix(
         &self,
@@ -1637,7 +1618,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Mark a claim as a duplicate of a CURRENT canonical claim WITHOUT creating a new claim: the duplicate gets supersedes and is_current=false plus a same_as identity edge to the canonical (properties.dedup records this tool, the rule and your reason); the canonical's row is untouched. A duplicate that is already retired (superseded, retracted or deprecated) is refused, nothing written. A mark can be undone: unmark_duplicate (or HTTP POST /api/v1/claims/:id/undedup) on a server holding the maintenance connection; request servers refuse it, and there an operator runs the `unmark_duplicate` CLI on the maintenance DSN. Undoing a mark therefore takes an operator: mark only what you are sure of. For two claims that should BOTH stay current use link_epistemic (SAME_MEANING_AS or corroborates); for an index family use plan_label_dedup / apply_label_dedup. WHO MAY: claims:write and WRITE access to the groups that own the duplicate and the canonical (authorship is not enough), or claims:admin (acting with this server's agent's authority only while the token's client record still grants claims:admin; else ADM02, nothing written). An unreadable claim is not found; a readable duplicate you may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\". The cascade is reported as cascade.status=\"deferred\" (the replay timer applies it): the duplicate's edges move to the canonical, except the edges that record the duplicate itself, which stay on it: an agent's authorship of it, a supersede act edge, retracted edges, lineage (supersedes, in any case) edges, the same_as identity edge, the document ingest's own edges, and a non-public duplicate's executes edges; an edge the canonical already has is retracted instead of moved, and edge-keyed mass functions move with their edges. Use POST /api/v1/claims/:id/dedup for audit-trail provenance. Details: docs/architecture/mcp-tool-reference.md#mark_duplicate"
+        description = "Mark a claim as a duplicate of a CURRENT canonical claim WITHOUT creating a new claim: the duplicate gets supersedes and is_current=false plus a same_as identity edge to the canonical (properties.dedup records this tool, the rule and your reason); the canonical's row is untouched. A duplicate that is already retired (superseded, retracted or deprecated) is refused, nothing written. A mark can be undone: unmark_duplicate (or HTTP POST /api/v1/claims/:id/undedup) on a server holding the maintenance connection; request servers refuse it, and there an operator runs the `unmark_duplicate` CLI on the maintenance DSN. Undoing a mark therefore takes an operator: mark only what you are sure of. For two claims that should BOTH stay current use link_epistemic (SAME_MEANING_AS or corroborates). WHO MAY: claims:write and WRITE access to the groups that own the duplicate and the canonical (authorship is not enough), or claims:admin (acting with this server's agent's authority only while the token's client record still grants claims:admin; else ADM02, nothing written). An unreadable claim is not found; a readable duplicate you may not retire is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\". The cascade is reported as cascade.status=\"deferred\" (the replay timer applies it): the duplicate's edges move to the canonical, except the edges that record the duplicate itself, which stay on it: an agent's authorship of it, a supersede act edge, retracted edges, lineage (supersedes, in any case) edges, the same_as identity edge, the document ingest's own edges, and a non-public duplicate's executes edges; an edge the canonical already has is retracted instead of moved, and edge-keyed mass functions move with their edges. Use POST /api/v1/claims/:id/dedup for audit-trail provenance. Details: docs/architecture/mcp-tool-reference.md#mark_duplicate"
     )]
     async fn mark_duplicate(
         &self,
@@ -1676,71 +1657,6 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Plan a label-family dedup pass over an operational INDEX family (label dedup is index bookkeeping, never a merge of knowledge claims: mark those one by one with mark_duplicate). READ-ONLY. The family and its rules come from a dedup profile (schema label-dedup-profile/v2, every family declared family_kind 'index') pinned by profile_hash, and every family it names must be on this server's index-family allowlist (EPIGRAPH_LABEL_DEDUP_INDEX_FAMILIES; empty refuses all, FAMILY_NOT_ALLOWED / FAMILY_NOT_INDEX before any family read): on stdio a profile_path under this server's profile root (EPIGRAPH_MCP_PROFILE_ROOT), and profile_hash must equal the server's pin (EPIGRAPH_MCP_PROFILE_PIN) when one is set; over HTTP inline profile_json; or profile_claim_id, a claim (read as you) whose content is the profile's exact bytes, over HTTP or, under a pin, on stdio. profile_source reports which. Reads every CURRENT family claim YOU can read (rows you cannot read are invisible), in id order, up to max_claims (default and server cap 5000; a larger request is clamped and reported), each with the duplicates its own owner already marked onto it (their fields, such as a later deadline, count where the claim's own do; another owner's are ignored and listed in coverage.foreign_duplicates_ignored). Returns plan_hash, coverage (members, truncated, snapshot_at), hygiene, clusters (survivor, losers, carried ids), review_pairs, vetoed_chains, past_due, lifecycle, signal sections, the write units apply would run (label writes, and per cluster the losers it marks duplicates of the survivor), write_check (per write target, whether your identity may write it) and unit_check (per unit, whether it is predicted to apply: every member owned, ONE owner across the cluster, else review, and per mark whether your own write authority admits the dedup act). plan_hash covers profile_hash, run_tag, as_of, sections and the units (marks included) only."
-    )]
-    async fn plan_label_dedup(
-        &self,
-        Parameters(params): Parameters<crate::types::PlanLabelDedupParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::plan_label_dedup(self, viewer, params, auth).await
-    }
-
-    #[tool(
-        description = "Apply a label-family dedup plan you reviewed. Takes the plan_label_dedup arguments plus plan_hash. Re-plans from live state first and writes nothing when the family read was truncated (refused TRUNCATED) or the fresh plan_hash differs (refused PLAN_DRIFT, with the fresh plan to review). Otherwise runs each unit in ONE transaction as your write identity: a cluster MARKS every loser a duplicate of its survivor through mark_duplicate's act (the loser becomes non-current, keeps its labels and evidence, and gains a same_as identity edge whose properties.dedup records this tool, the matching tier, run_tag and plan_hash; the cascade runs on the administrative connection or is deferred), then writes the survivor's labels; a hygiene, close-out or lifecycle unit writes labels through the update_labels path. A cluster of more than one owner is never marked, whatever your grant: it fails CROSS_OWNER_MEMBER and is listed in review. Every member and every write target must be yours (CROSS_OWNER_MEMBER / TARGET_NOT_OWNED); over HTTP claims:admin passes ownership, but a mark still needs your own write authority, as mark_duplicate's: you must write the duplicate and the group that owns the (still current) canonical (MARK_REFUSED otherwise). A refused unit writes nothing and later units continue. Returns status applied | nothing_to_do | refused, per-unit results, counts, review, applied_marks and applied_units (every label each committed write actually changed): pass both to revert_label_dedup to undo the apply. Its un-marks need the administrative (maintenance) connection, which request-serving servers do not hold, so no tool reverts a whole apply with marks and undoing a mark takes an operator: the operator un-marks the apply's marks with the `unmark_duplicate` CLI (--applied-marks <this response>) on the maintenance DSN, and revert_label_dedup with applied_units alone reverses the label writes."
-    )]
-    async fn apply_label_dedup(
-        &self,
-        Parameters(params): Parameters<crate::types::ApplyLabelDedupParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::apply_label_dedup(self, viewer, params, auth).await
-    }
-
-    #[tool(
-        description = "Classify up to 100 would-be claims against a label family before filing them. READ-ONLY. Same profile arguments as plan_label_dedup. Each candidate gets verdict new (file it), match (an auto-merge rule matched a live member: matched_id, tier), review (similar, a human decides), or match_only (matched only a closed signal, with include_closed_signals). Reads only claims you can read; a family read that hit max_claims is refused (TRUNCATED) rather than answered new."
-    )]
-    async fn probe_label_dedup(
-        &self,
-        Parameters(params): Parameters<crate::types::ProbeLabelDedupParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::probe_label_dedup(self, viewer, params, auth).await
-    }
-
-    #[tool(
-        description = "Undo one apply_label_dedup from its own response: pass its applied_units and applied_marks verbatim. With marks, it runs only on a server holding the administrative (maintenance) connection; request-serving servers refuse it (a label-only revert runs anywhere). There undoing the marks takes an operator: the `unmark_duplicate` CLI (--applied-marks <the apply response>) on the maintenance DSN un-marks them, and this tool with applied_units alone (no applied_marks) reverses the label writes. Nothing is written until every un-mark is proved admissible: the server's administrative connection (ADMIN_CONNECTION_REQUIRED), and per un-mark unmark_duplicate's own gate with the claim still carrying the mark the apply made (same canonical and identity_edge; a canonical itself marked must be un-marked earlier in the same call), else UNMARK_REFUSED naming each. Then reverses the label writes (newest first, each through the update_labels path), then un-marks each duplicate (newest first, through unmark_duplicate). Every step takes the gates its single-claim tool takes. Returns status reverted | partial and every step with its outcome."
-    )]
-    async fn revert_label_dedup(
-        &self,
-        Parameters(params): Parameters<crate::types::RevertLabelDedupParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::revert_label_dedup(self, viewer, params, auth).await
-    }
-
-    #[tool(
-        description = "List up to 100 canonical claims by id, each with every claim marked a duplicate of it (followed down a chain of marks): the label-dedup index view. READ-ONLY. A marked duplicate leaves the index family yet keeps its own fields, so read a cluster's latest deadline or extra ids here. Only claims you can read are returned; an unreadable canonical is listed in missing. Each duplicate carries its agent_id. Like the plan, a duplicate whose author has another owner than the canonical's is left out and listed in foreign_duplicates_ignored (same_owner_only, default true; false returns every duplicate). max_claims caps the duplicates read (default and server cap 5000; truncated when hit)."
-    )]
-    async fn label_dedup_index_view(
-        &self,
-        Parameters(params): Parameters<crate::types::LabelDedupIndexViewParams>,
-        extensions: rmcp::model::Extensions,
-    ) -> Result<CallToolResult, McpError> {
-        let auth = extensions.get::<epigraph_auth::AuthContext>();
-        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
-        crate::tools::label_dedup::label_dedup_index_view(self, viewer, params, auth).await
-    }
-
-    #[tool(
         description = "Atomically add and/or remove labels on an existing claim. Idempotent. WHO MAY, on every transport and whatever the labels: the calling agent (your own OAuth agent over HTTP, where a caller with no authenticated principal cannot write; this server's own agent on stdio) must hold writer or admin membership in the group that OWNS the claim, or the operator-team label grant there, or (HTTP) claims:admin. Authorship alone is not write authority, and being the author's operator or delegate grants nothing; anyone else is refused with data.error=\"not_owner\", data.rule=\"not_claim_writer\" and nothing written. When claims:admin is what admits you (HTTP) and the claim is owned by a group you cannot write, the write goes through the AUDITED ADMIN PATH: it records you (the admin) as principal, never the claim's author, and a security_events audit row (claims.admin_write) names you, your token, the claim and the before/after state; it requires a live claims:admin grant on your token's own client record, and is refused with nothing written otherwise. On an --allow-unauthenticated-http listener the injected context carries claims:admin but no client record, so a claim owned by a group this server cannot write is refused there (ADM02) with nothing written. The response's admin_path field says which path ran."
     )]
     async fn update_labels(
@@ -1762,7 +1678,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Make team or private claims PUBLIC (readable by every authenticated agent). PREVIEWS by default: only dry_run: false changes anything. Only a registered PERSON, signed in as themselves, who is a live ADMIN of each claim's owning group may do this; every agent is refused, whatever memberships it holds. Refused too: a claim that is sealed (encrypted) or carries sealed evidence, versions or edges, and a proposal nobody has accepted. All or nothing: if any claim is refused or not found, nothing changes and the error lists each one. The claims' unpinned evidence and reasoning traces become public with them, and edges between claims that are now public become public too. An edge someone declared group-only, and evidence an operator hid, stay as they were. Requires a reason, recorded with your identity in a claim.publicized audit event. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} publishes a root and what it decomposes_to and supports (by default): every claim reached that you may publish goes with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. Returns {results: [{claim_id, outcome: publicized | already_public}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind}, and for a selection or a dry run {dry_run, plan}."
+        description = "Make team or private claims PUBLIC (readable by every authenticated agent). PREVIEWS by default: only dry_run: false changes anything. Only a registered PERSON, signed in as themselves, who is a live ADMIN of each claim's owning group may do this; every agent is refused, whatever memberships it holds. Refused too: a claim that is sealed (encrypted) or carries sealed evidence, versions or edges, and a proposal nobody has accepted. All or nothing: if any claim is refused or not found, nothing changes and the error lists each one. The claims' unpinned evidence and reasoning traces become public with them, and edges between claims that are now public become public too. So do the names of their authors, as recorded by the ingest (`authors` lists them; Details: docs/architecture/mcp-tool-reference.md#publicize_claims). An edge someone declared group-only, and evidence an operator hid, stay as they were. Requires a reason, recorded with your identity in a claim.publicized audit event. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} publishes a root and what it decomposes_to and supports (by default): every claim reached that you may publish goes with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. Returns {results: [{claim_id, outcome: publicized | already_public}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind}, and for a selection or a dry run {dry_run, plan}."
     )]
     async fn publicize_claims(
         &self,
@@ -1775,7 +1691,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Move PRIVATE claims (owned by your home group: your personal group, or your operator's) into a team you write, so the team's members can read them, with their saved revisions (hull: false: without). PREVIEWS by default: only dry_run: false changes anything. Visibility stays group-only; publicize_claims publishes. Only a registered PERSON, signed in as themselves, with their own live writer or admin membership of the home group (whoever wrote each claim) and of the team; every agent is refused. Refused too: public and team claims, sealed ones (or with sealed evidence, versions or edges), rejected proposals, and a share that would take the claim from someone who reads your home group but not the team. All or nothing, and audited (claim.shared_with_team, with your reason). Evidence and traces move with the claims. WARNING: the team will be able to read the EARLIER VALUES of everything shared (what each edit replaced), not only the current text. Earlier versions are included by default; hull: false leaves them out, and the shared claims' own old values are still readable then. Undoing the share ends that access. Tell the person this before you send dry_run: false. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} shares a root and what it decomposes_to and supports (by default): every claim reached that you may share moves with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. Returns {results: [{claim_id, outcome: shared, revision_of}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind}, and for a selection or a dry run {dry_run, plan}."
+        description = "Move PRIVATE claims (owned by your home group: your personal group, or your operator's) into a team you write, so the team's members can read them, with their saved revisions (hull: false: without). PREVIEWS by default: only dry_run: false changes anything. Visibility stays group-only; publicize_claims publishes. Only a registered PERSON, signed in as themselves, with their own live writer or admin membership of the home group (whoever wrote each claim) and of the team; every agent is refused. Refused too: public and team claims, sealed ones (or with sealed evidence, versions or edges), rejected proposals, and a share that would take the claim from someone who reads your home group but not the team. All or nothing, and audited (claim.shared_with_team, with your reason). Evidence and traces move with the claims. So do their authors' names, as recorded by the ingest (`authors` lists them; Details: docs/architecture/mcp-tool-reference.md#publicize_claims). WARNING: the team will be able to read the EARLIER VALUES of everything shared (what each edit replaced), not only the current text. Earlier versions are included by default; hull: false leaves them out, and the shared claims' own old values are still readable then. Undoing the share ends that access. Tell the person this before you send dry_run: false. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} shares a root and what it decomposes_to and supports (by default): every claim reached that you may share moves with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. Returns {results: [{claim_id, outcome: shared, revision_of}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind}, and for a selection or a dry run {dry_run, plan}."
     )]
     async fn share_claims_with_team(
         &self,
@@ -2124,7 +2040,7 @@ impl EpiGraphMcpFull {
                        earliest wins ties). MOVED: a request-serving MCP server holds no maintenance connection, so the call is refused with nothing written (JSON-RPC -32600, data.status=moved, not retryable) and names the operator CLI that runs it on the maintenance DSN: sweep_semantic_duplicates. DRY RUN BY DEFAULT. Exact restatements are \
                        collapsed via mark_duplicate when dry_run=false; clusters that merely \
                        resemble each other are returned as merge_candidates for \
-                       consolidate_claims so no wording is discarded. Resumable: pass each next_cursor back as after until it is null. The sweep sees every tenant's claims, so it can pair a duplicate that spans two groups. Requires scope claims:admin over HTTP (it reads and writes across every tenant)."
+                       consolidate_claims so no wording is discarded. Resumable: pass each next_cursor back as after until it is null. The sweep sees every tenant's claims, so it also finds a duplicate that spans two groups: that cluster is held, listed in held_cross_group and not collapsed. Requires scope claims:admin over HTTP (it reads and writes across every tenant)."
     )]
     async fn sweep_semantic_duplicates(
         &self,
@@ -2452,7 +2368,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Search for existing workflows by goal using semantic search. Searches BOTH workflow stores — flat `workflow`-labelled claims and hierarchical `workflows` rows (what `store_workflow` / `ingest_workflow` write) — and returns one list ranked by similarity. Hierarchical workflows whose steps cannot be resolved are withheld rather than returned with an empty `steps` array. For a hierarchical result, `steps` is the frozen plan text recorded at ingest, not the current step versions: `has_evolved_steps` is true when a step has since been evolved (evolve_step), `evolved_steps` lists each such step with its current head (`head_claim_id`, `head_content`: the newest head with is_current=true, the one evolve_step acts on; `is_current` is false when every head of that step is retired; `pending_resolution` when concurrent heads exist), and `latest_generation` is the newest generation of the same canonical_name (a newer generation exists when it exceeds `generation`). Use find_workflow_hierarchical with resolve_to_latest=true for the full per-step head view. A hierarchical result also lists `references`: the in-force workflow references you can read (invokes, depends_on, related_to, alternative_of), each with its `direction` (outgoing, incoming, or mutual for the symmetric two), the other workflow's id, canonical_name, generation and goal, and for a step claim's invokes `via_step_claim_id`. A flat result may carry `promotable` with `promotion_basis: \"self_reported\"`: advisory only, computed from outcome reports callers submitted themselves, with no independent review. Every result carries `portability`: the marker its owning team set with set_workflow_portability (\"portable\" or \"host:<name>\"), null when unmarked; unmarked workflows and flat claims are host-bound. The optional `portability` filter (\"portable\", \"host:<name>\" or \"host-bound\") returns only workflows that pass it, so an agent harness outside the host asks for \"portable\"."
+        description = "Search for existing workflows by goal using semantic search. Searches BOTH workflow stores — flat `workflow`-labelled claims and hierarchical `workflows` rows (what `store_workflow` / `ingest_workflow` write) — and returns one list ranked by similarity. Hierarchical workflows whose steps cannot be resolved are withheld rather than returned with an empty `steps` array. For a hierarchical result, `steps` is the frozen plan text recorded at ingest, not the current step versions: `has_evolved_steps` is true when a step has since been evolved (evolve_step), `evolved_steps` lists each such step with its current head (`head_claim_id`, `head_content`: the newest head with is_current=true, the one evolve_step acts on; `is_current` is false when every head of that step is retired; `pending_resolution` when concurrent heads exist), and `latest_generation` is the newest generation of the same canonical_name (a newer generation exists when it exceeds `generation`). Use find_workflow_hierarchical with resolve_to_latest=true for the full per-step head view. `plan_gaps` on a hierarchical result counts what `steps` may lack for you, as get_workflow_plan counts it: `hidden_count` (plan items you cannot read), `plan_index_gaps` (indices missing from the plan, at any level) and `retracted_edges` (removed items, whose indices are gaps too). All zero does not prove `steps` complete. A hierarchical result also lists `references`: the in-force workflow references you can read (invokes, depends_on, related_to, alternative_of), each with its `direction` (outgoing, incoming, or mutual for the symmetric two), the other workflow's id, canonical_name, generation and goal, and for a step claim's invokes `via_step_claim_id`. A flat result may carry `promotable` with `promotion_basis: \"self_reported\"`: advisory only, computed from outcome reports callers submitted themselves, with no independent review. Every result carries `portability`: the marker its owning team set with set_workflow_portability (\"portable\" or \"host:<name>\"), null when unmarked; unmarked workflows and flat claims are host-bound. The optional `portability` filter (\"portable\", \"host:<name>\" or \"host-bound\") returns only workflows that pass it, so an agent harness outside the host asks for \"portable\"."
     )]
     async fn find_workflow(
         &self,
@@ -2550,7 +2466,7 @@ impl EpiGraphMcpFull {
     // variants independently of its workflow root.
 
     #[tool(
-        description = "Ingest a hierarchical WorkflowExtraction: persists thesis -> phases -> steps -> operation atoms as claims, with `executes` edges from the root to every planned claim (plan order). All-or-nothing: an error or refusal writes nothing. Re-ingesting an existing canonical_name+generation writes nothing. Thesis, phase and step claims are scoped to this canonical_name (atoms are shared by text); never reuse the thesis as a phase summary. The caller (OAuth agent over HTTP; this server's agent on stdio) is recorded as submitter and authors each claim it creates (one AUTHORED edge). The submitter is provenance and grants nothing: only a live owner-group writer, or over HTTP the audited claims:admin path, may later add steps or a generation. A new generation links to its parent: the parent_canonical_name row at generation - 1 when it exists, otherwise the highest existing generation of this canonical_name below it, unless parent_canonical_name names another lineage (then no parent). Naming a parent at generation 0 is refused. A generation above 0 with no steps is refused, and so is an extraction with no thesis and no phases. Generation 0 with a thesis and no steps is accepted (the store_workflow scaffold). TENANCY: a NEW workflow is PRIVATE to its owner group by default (your default team, else your home group); a new generation keeps its lineage's visibility. Pass tenancy={visibility: group|public, owner_group_id: G} to choose; the caller itself must be a live writer or admin of G. public alone publishes a new workflow, and is refused on a new generation of a group-private lineage. Reusing a claim private to a group you do not write is refused; reused claims are listed in reused_items when tenancy is given. embed=false (default true) embeds nothing. Authors resolve by name; source.authors[].agent_id or .orcid is refused. Details: docs/architecture/mcp-tool-reference.md#ingest_workflow"
+        description = "Ingest a hierarchical WorkflowExtraction: persists thesis -> phases -> steps -> operation atoms as claims, with `executes` edges from the root to every planned claim (plan order). All-or-nothing: an error or refusal writes nothing. Re-ingesting an existing canonical_name+generation writes nothing. Returns workflow_id and step_claim_ids, the stored plan's step claims in plan order: entry i is step_index i in the outcome tools; after a re-ingest these are the existing steps. The list ends before the first step you cannot read. Thesis, phase and step claims are scoped to this canonical_name (atoms are shared by text); never reuse the thesis as a phase summary. The caller (OAuth agent over HTTP; this server's agent on stdio) is recorded as submitter and authors each claim it creates (one AUTHORED edge). The submitter is provenance and grants nothing: only a live owner-group writer, or over HTTP the audited claims:admin path, may later add steps or a generation. A new generation links to its parent: the parent_canonical_name row at generation - 1 when it exists, otherwise the highest existing generation of this canonical_name below it, unless parent_canonical_name names another lineage (then no parent). Naming a parent at generation 0 is refused. A generation above 0 with no steps is refused, and so is an extraction with no thesis and no phases. Generation 0 with a thesis and no steps is accepted (the store_workflow scaffold). TENANCY: a NEW workflow is PRIVATE to its owner group by default (your default team, else your home group); a new generation keeps its lineage's visibility. Pass tenancy={visibility: group|public, owner_group_id: G} to choose; the caller itself must be a live writer or admin of G. public alone publishes a new workflow, and is refused on a new generation of a group-private lineage. Reusing a claim private to a group you do not write is refused; reused claims are listed in reused_items when tenancy is given. embed=false (default true) embeds nothing. Authors resolve by name; source.authors[].agent_id or .orcid is refused. Details: docs/architecture/mcp-tool-reference.md#ingest_workflow"
     )]
     async fn ingest_workflow(
         &self,
@@ -2576,7 +2492,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Search hierarchical workflows by free-text over goal and canonical_name (ILIKE). Returns `workflows`-table rows only (canonical_name, generation, parent_id); find_workflow also searches flat workflow claims. With resolve_to_latest=true the true lineage head (highest generation of each matched canonical_name) is always present and flagged `is_lineage_head`, even when its goal no longer matches the query or it is deprecated (`lineage_head_deprecated`). A keyword search, not an enumeration: use list_workflows to walk every workflow you can read. Each row lists `references`: the in-force workflow references you can read (invokes, depends_on, related_to, alternative_of), with `direction` (outgoing, incoming, or mutual), the other workflow, and for a step claim's invokes `via_step_claim_id`. Each row carries `portability` (set_workflow_portability's marker, null when unmarked: host-bound); the optional `portability` filter returns only rows that pass it, and with resolve_to_latest a head that fails it is left out while the rows kept still say whether they are the head."
+        description = "Search hierarchical workflows by free-text over goal and canonical_name (ILIKE). Returns `workflows`-table rows only (canonical_name, generation, parent_id); find_workflow also searches flat workflow claims. With resolve_to_latest=true the true lineage head (highest generation of each matched canonical_name) is always present and flagged `is_lineage_head`, even when its goal no longer matches the query or it is deprecated (`lineage_head_deprecated`). Each row then lists `resolved_steps`, the steps you can read, and `plan_gaps`: `hidden_count`, `plan_index_gaps` and `retracted_edges` as get_workflow_plan counts them, for what that list may lack (all zero does not prove it complete). A keyword search, not an enumeration: use list_workflows to walk every workflow you can read. Each row lists `references`: the in-force workflow references you can read (invokes, depends_on, related_to, alternative_of), with `direction` (outgoing, incoming, or mutual), the other workflow, and for a step claim's invokes `via_step_claim_id`. Each row carries `portability` (set_workflow_portability's marker, null when unmarked: host-bound); the optional `portability` filter returns only rows that pass it, and with resolve_to_latest a head that fails it is left out while the rows kept still say whether they are the head."
     )]
     async fn find_workflow_hierarchical(
         &self,
@@ -2742,7 +2658,7 @@ impl EpiGraphMcpFull {
     // ── Events (2 tools) ──
 
     #[tool(
-        description = "Query the event log by type, actor and group; since pages a resumable cursor. An event naming a claim you cannot read is left out, and a tool.invoked event (one per MCP tool call) is returned only to the agent that made the call."
+        description = "Query the event log by type, actor and group: the newest events by default, or with after a resumable feed that serves each event exactly once. An event naming a claim you cannot read is left out, and a tool.invoked event (one per MCP tool call) is returned only to the agent that made the call."
     )]
     async fn list_events(
         &self,
@@ -2755,7 +2671,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Manually publish an event to the graph event log for audit and traceability. Over an authenticated (HTTP) connection the event's actor is the calling agent: actor_id may be omitted (it defaults to you) and any other agent's id is refused with nothing written."
+        description = "Manually publish an event to the graph event log for audit and traceability. Over an authenticated (HTTP) connection the event's actor is the calling agent: actor_id may be omitted (it defaults to you) and any other agent's id is refused with nothing written. An event_type the server records itself (claim.created, agent.registered, edge.added and the like) is refused (EVT01) with nothing written."
     )]
     async fn publish_event(
         &self,
@@ -2772,7 +2688,7 @@ impl EpiGraphMcpFull {
     // ── Batch / Stats (2 tools) ──
 
     #[tool(
-        description = "Submit multiple claims in a single batch (max 100). Each entry takes the submit_claim fields: content, evidence_data and evidence_type are required; methodology (default inductive_generalization), confidence (default 0.5), source_url, reasoning, labels and novelty_threshold are optional. Entries are submitted one at a time, exactly as submit_claim, each on its own transaction; a refused entry writes nothing and the other entries still land. The response has submitted and errors (counts), error_details ({index, error, kind, code} per refused entry) and results, one per entry in input order: {index, status: 'ok', ...} carrying that entry's full submit_claim response (with its deduplicated block when it repeats an earlier entry or an existing claim; a repeat writes a CORROBORATED edge, not AUTHORED), or {index, status: 'error', error, kind, code}. kind is one of forbidden, not_found, conflict, invalid, unavailable, internal; code is the refusal code or null. When every entry is refused the result is also marked isError, with the same body; replaying a batch that landed does this, each entry carrying refusal: 'duplicate_evidence' and the existing claim_id. If the calling agent's personal-group membership was revoked (or, over HTTP, it has no live writable membership), every entry is refused; restoring it is an operator action. Details: docs/architecture/mcp-tool-reference.md#batch_submit_claims"
+        description = "Submit multiple claims in a single batch (max 100). Each entry takes the submit_claim fields: content, evidence_data and evidence_type are required; methodology (default inductive_generalization), confidence (default 0.5), source_url, reasoning, labels and novelty_threshold are optional. Entries are submitted one at a time, exactly as submit_claim, each on its own transaction; a refused entry writes nothing and the other entries still land. The response has submitted and errors (counts), error_details ({index, error, kind, code} per refused entry) and results, one per entry in input order: {index, status: 'ok', ...} carrying that entry's full submit_claim response (with its deduplicated block when it repeats an earlier entry or an existing claim; a repeat writes a CORROBORATED edge, not AUTHORED), or {index, status: 'error', error, kind, code}. kind is one of forbidden, not_found, conflict, invalid, unavailable, internal; code is the refusal code or null; code 'lock_conflict' with retryable: true means nothing of that entry was written and it can be sent again. When every entry is refused the result is also marked isError, with the same body; replaying a batch that landed does this, each entry carrying refusal: 'duplicate_evidence' and the existing claim_id. If the calling agent's personal-group membership was revoked (or, over HTTP, it has no live writable membership), every entry is refused; restoring it is an operator action. Details: docs/architecture/mcp-tool-reference.md#batch_submit_claims"
     )]
     async fn batch_submit_claims(
         &self,
@@ -2785,7 +2701,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Get aggregate system statistics — claim, evidence, edge, agent, and frame counts. Set detailed=true for breakdowns, including edges_signed / edges_unsigned (readable edges with and without a signature; edges_signed includes signatures made before the edge attestation scheme, so it bounds verifiable edges from above) and claims_signed / claims_unsigned (readable claims with and without a signature; claims_signed counts any stored signature, server attestation or agent signature, by presence and not verification)."
+        description = "Get aggregate system statistics — claim, evidence, edge, agent, and frame counts. Set detailed=true for breakdowns, including edges_signed / edges_unsigned (readable edges with and without a signature; edges_signed includes signatures made before the edge attestation scheme, so it bounds verifiable edges from above) and claims_signed / claims_unsigned (readable claims with and without a signature; claims_signed counts any stored signature, server attestation or agent signature, by presence and not verification). It also reports the cross-source sweep: cross_source_last_scan_at is when the sweep last marked a claim you can read as scanned (null if never; a sweep that marked none does not move it), and cross_source_never_scanned counts the readable claims it can take (current, embedded, not a document or workflow thesis, section/phase or paragraph/step) but has never scanned."
     )]
     async fn system_stats(
         &self,
@@ -2872,7 +2788,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Submit Dempster-Shafer evidence (mass function / BBA) for a claim within a frame, optionally under a perspective_id. The belief is recomputed by the same combine recompute_beliefs uses (a Dempster fold over the claim's BBAs that reports the fold's aggregate conflict as mass_on_conflict), and the claim's cached belief changes only when this frame is its cache-owner frame; evidence on any other frame is stored and counted in bba_count, the response's belief is that frame's own combination, and warnings says so. On a compound claim EPIGRAPH_COMPOUND_WRITE_GUARD applies: warn (default) stores the BBA without folding it and lists the visible atoms in deprecated_compound_target; refuse answers invalid_params (data.error = compound_target, data.visible_atoms) with nothing written. File on the atoms instead. Frame assignment, BBA and belief commit together; every refusal (a claim you cannot read is not found; a group-private claim whose group the calling agent cannot write) writes nothing. Resubmitting for the same claim, frame and perspective_id REPLACES your earlier BBA: write_outcome is inserted, unchanged (deduplicated=true, not combined again) or replaced. combination_method and gamma are DEPRECATED and do not change the belief (a non-Dempster method or any gamma adds a warning). An evidence_type with no calibrated weight is combined at 0.5 and returned in unknown_keys: a warning, never a refusal. On a PUBLIC claim you cannot write, the BBA is your group's and public, the claim's truth_value and labels are not written, and a missing binary_truth assignment can be created only at hypothesis_index 0. Requires scope evidence:write over HTTP. Details: docs/architecture/mcp-tool-reference.md#submit_ds_evidence"
+        description = "Submit Dempster-Shafer evidence (mass function / BBA) for a claim within a frame, optionally under a perspective_id. The belief is recomputed by the same combine recompute_beliefs uses (a Dempster fold over the claim's BBAs that reports the fold's aggregate conflict as mass_on_conflict), and the claim's cached belief changes only when this frame is its cache-owner frame; evidence on any other frame is stored and counted in bba_count, the response's belief is that frame's own combination, and warnings says so. On a compound claim EPIGRAPH_COMPOUND_WRITE_GUARD applies: warn (default) stores the BBA without folding it and lists the visible atoms in deprecated_compound_target; refuse answers invalid_params (data.error = compound_target, data.visible_atoms) with nothing written. File on the atoms instead. Frame assignment, BBA and belief commit together; every refusal (a claim you cannot read is not found; a group-private claim whose group the calling agent cannot write) writes nothing. Resubmitting for the same claim, frame and perspective_id REPLACES your earlier BBA: write_outcome is inserted, unchanged (deduplicated=true, not combined again) or replaced (replaced_bba is then the overwritten BBA as it was stored, when you may read it). list_claim_bbas shows which perspective_ids are taken. combination_method and gamma are DEPRECATED and do not change the belief (a non-Dempster method or any gamma adds a warning). An evidence_type with no calibrated weight is combined at 0.5 and returned in unknown_keys: a warning, never a refusal. On a PUBLIC claim you cannot write, the BBA is your group's and public, the claim's truth_value and labels are not written, and a missing binary_truth assignment can be created only at hypothesis_index 0. Requires scope evidence:write over HTTP. Details: docs/architecture/mcp-tool-reference.md#submit_ds_evidence"
     )]
     async fn submit_ds_evidence(
         &self,
@@ -2947,6 +2863,19 @@ impl EpiGraphMcpFull {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::ds::compare_methods(self, viewer, params).await
+    }
+
+    #[tool(
+        description = "List the BBAs (mass functions) stored for ONE claim on ONE frame, one row per BBA: mass_function_id, source_agent_id, perspective_id, slot_kind, slot_id, masses (as stored, after any reliability discount), combination_method, source_strength, evidence_type, locality_tag, evidence_id, created_at. Read it before submit_ds_evidence: a BBA is keyed on (claim, frame, source agent, perspective_id), so a submission under a perspective_id that one of your agent's rows already holds REPLACES that row. A null perspective_id is a key like any other; a row with a slot_kind (an edge, evidence, assessment or analysis BBA) never holds a submission's key. If you do not know which source_agent_id is yours, treat every listed perspective_id as taken. The list holds the BBAs you may read, whose every source you can read too: cached combinations are not listed, nor are retracted BBAs, which keep their key (submitting there is refused with RT07). So a key that is not listed is not guaranteed free: check write_outcome after submitting. For a hypothesis promoted to research, evidence named on hypothesis_assessment is stored on research_validity: list that frame. Rows come oldest first, (created_at, id), the order of compare_methods' fold_order; page with after = next_cursor until it is null (limit 1 to 100, default 100). No BBA on the frame is an empty list. Read-only."
+    )]
+    async fn list_claim_bbas(
+        &self,
+        Parameters(params): Parameters<ListClaimBbasParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::ds::list_claim_bbas(self, viewer, params).await
     }
 
     #[tool(
@@ -3092,7 +3021,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "List match_candidates rows, sorted by score desc. Filter by status (pending|promoted|rejected|stale) or get all. Use this to triage what the matcher has surfaced."
+        description = "List match_candidates rows, sorted by score desc. Filter by status (pending|promoted|rejected|stale) or get all. `verifier_declined: true` means the verifier was last asked about the pair and gave no verdict. Use this to triage what the matcher has surfaced."
     )]
     async fn list_match_candidates(
         &self,
@@ -3105,7 +3034,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Decide a match candidate: 'promote' marks the row promoted and writes the edge its verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts, and refused for distinct (no truthful edge exists; reject it instead). 'promote' is also refused, with data.code STRUCTURAL_ENDPOINT, when either claim is a structural node (a thesis, section or paragraph, properties.level 0-2), which is never a cross-source match. 'reject' marks it rejected. To undo a promotion use retire_match_candidate (claims:admin). Honours read-only mode."
+        description = "Decide a match candidate: 'promote' marks the row promoted and writes the edge its verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts, and refused for distinct (no truthful edge exists; reject it instead). 'promote' is also refused, with data.code STRUCTURAL_ENDPOINT, when either claim is a structural node (a thesis, section or paragraph, properties.level 0-2), which is never a cross-source match, and with data.code VERIFIER_DECLINED when the verifier declined the pair when it was last asked (verifier_declined: true). 'reject' marks it rejected. To undo a promotion use retire_match_candidate (claims:admin). Honours read-only mode."
     )]
     async fn decide_match_candidate(
         &self,
@@ -3625,6 +3554,7 @@ impl ServerHandler for EpiGraphMcpFull {
             crate::errors::embedded_parameters_hint(&tool.input_schema, request.arguments.as_ref())
         });
 
+        let tool_name = request.name.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let mut result = tools::viewer::with_admitted_delegation(
             admitted_delegation,
@@ -3670,7 +3600,11 @@ impl ServerHandler for EpiGraphMcpFull {
         // for an error built elsewhere (rmcp's argument refusal, a tool's own
         // `data` body). A federated answer returned above and is not touched:
         // a downstream's refusal reaches the caller unchanged.
-        answer.map_err(crate::errors::with_kind)
+        // Before that, an attach that lost a lock conflict is told to send the
+        // call again (`errors::ATTACH_TOOLS`).
+        answer.map_err(|e| {
+            crate::errors::with_kind(crate::errors::lock_conflict_answer(&tool_name, e))
+        })
     }
 
     async fn list_tools(

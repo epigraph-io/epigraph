@@ -39,7 +39,7 @@ use epigraph_db::ClaimThemeRepository;
 use serde_json::json;
 use uuid::Uuid;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "recompute_theme_centroids",
     about = "Recompute theme centroids and counts over every member claim (dry run unless \

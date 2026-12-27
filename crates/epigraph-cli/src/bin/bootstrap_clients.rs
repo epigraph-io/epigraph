@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use epigraph_cli::bootstrap::{bootstrap_canonical_clients, ClientOutcome};
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "bootstrap_clients",
     about = "Idempotently provision the canonical epigraph-admin, epigraph-ro, and epigraph-wo OAuth clients."
