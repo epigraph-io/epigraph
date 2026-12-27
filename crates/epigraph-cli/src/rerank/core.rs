@@ -1017,27 +1017,17 @@ fn why_no_answer(e: &LlmError) -> DiscardReason {
 
 /// Log that a call about `pairs` got no answer, and return why.
 ///
-/// The line gives the kind of failure, the length of its message and the claim
-/// ids. The message itself is left out: it may hold the model's reply, which may
-/// quote the claims.
+/// The line gives the error, which shows the kind of failure and the length of
+/// its message but not the message (`LlmError`), and the claim ids.
 fn report_no_answer(asked: &str, pairs: &[CandidatePair], e: &LlmError) -> DiscardReason {
-    let kind = match e {
-        LlmError::NotAvailable(_) => "no provider",
-        LlmError::RequestFailed { .. } => "request failed",
-        LlmError::MalformedResponse { .. } => "malformed response",
-        LlmError::RateLimited { .. } => "rate limited",
-        LlmError::MissingApiKey { .. } => "no API key",
-        LlmError::Refusal { .. } => "refusal",
-    };
     let reason = why_no_answer(e);
     let ids: Vec<String> = pairs
         .iter()
         .map(|p| format!("{}/{}", p.source_id, p.target_id))
         .collect();
     eprintln!(
-        "  ERROR asking the model {asked}: {} ({kind}, message of {} bytes not shown); pairs: {}",
+        "  ERROR asking the model {asked}: {} ({e}); pairs: {}",
         reason.as_str(),
-        e.to_string().len(),
         ids.join(" ")
     );
     reason

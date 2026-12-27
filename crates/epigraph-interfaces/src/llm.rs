@@ -33,19 +33,32 @@ use std::sync::{Arc, OnceLock, RwLock};
 use thiserror::Error;
 
 /// Errors returned by [`LlmProvider`] implementations.
-#[derive(Error, Debug)]
+///
+/// `Display` and `Debug` never show the `message` of a request that was made
+/// ([`RequestFailed`](Self::RequestFailed),
+/// [`MalformedResponse`](Self::MalformedResponse), [`Refusal`](Self::Refusal)):
+/// a provider's or model's answer can repeat the prompt, and callers print,
+/// store and log these errors. Both name the kind of failure, the HTTP status
+/// when `message` starts with one (`HTTP 503 ...`), and the message's length. A
+/// provider that has something safe to tell the operator logs it itself.
+///
+/// [`NotAvailable`](Self::NotAvailable) and
+/// [`MissingApiKey`](Self::MissingApiKey) are shown in full. They are for what
+/// is decided before a prompt is sent, and must not hold any of it.
+#[derive(Error)]
 pub enum LlmError {
     /// No active provider is registered (typical when callers forgot to
     /// install built-ins or extensions, or when env credentials are absent).
     #[error("no active LLM provider: {0}")]
     NotAvailable(String),
 
-    /// The provider was reachable but the request failed.
-    #[error("LLM API request failed: {message}")]
+    /// The provider was reachable but the request failed. A `message` that
+    /// starts with `HTTP <status>` has that status shown.
+    #[error("LLM API request failed: {}", Unshown(message))]
     RequestFailed { message: String },
 
     /// The provider returned a response that did not parse as expected JSON.
-    #[error("LLM returned malformed JSON: {message}")]
+    #[error("LLM returned malformed JSON: {}", Unshown(message))]
     MalformedResponse { message: String },
 
     /// The provider rate-limited the request.
@@ -62,8 +75,76 @@ pub enum LlmError {
     /// parsing, so callers should treat it as terminal for that prompt:
     /// retrying the same prompt spends budget and gets the same answer.
     /// `message` says what stopped the request (e.g. a stop reason).
-    #[error("LLM refused the request: {message}")]
+    #[error("LLM refused the request: {}", Unshown(message))]
     Refusal { message: String },
+}
+
+impl std::fmt::Debug for LlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, message) = match self {
+            Self::NotAvailable(why) => return f.debug_tuple("NotAvailable").field(why).finish(),
+            Self::RateLimited { retry_after_secs } => {
+                return f
+                    .debug_struct("RateLimited")
+                    .field("retry_after_secs", retry_after_secs)
+                    .finish()
+            }
+            Self::MissingApiKey { provider } => {
+                return f
+                    .debug_struct("MissingApiKey")
+                    .field("provider", provider)
+                    .finish()
+            }
+            Self::RequestFailed { message } => ("RequestFailed", message),
+            Self::MalformedResponse { message } => ("MalformedResponse", message),
+            Self::Refusal { message } => ("Refusal", message),
+        };
+        f.debug_struct(name)
+            .field("message", &format_args!("<{}>", Unshown(message)))
+            .finish()
+    }
+}
+
+/// What is shown in place of an [`LlmError`] message: the HTTP status it starts
+/// with, if any, and its length.
+struct Unshown<'a>(&'a str);
+
+impl std::fmt::Display for Unshown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(status) = http_status(self.0) {
+            write!(f, "HTTP {status}{}: ", reason_phrase(status))?;
+        }
+        write!(f, "message of {} bytes not shown", self.0.len())
+    }
+}
+
+/// The status a message of the form `HTTP <three digits>` starts with.
+fn http_status(message: &str) -> Option<u16> {
+    let rest = message.strip_prefix("HTTP ")?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let status = rest[..digits].parse().ok()?;
+    (digits == 3 && (100..600).contains(&status)).then_some(status)
+}
+
+/// The standard reason of the statuses an operator meets, with a leading space:
+/// scripts that watch a run match `HTTP 401 Unauthorized`. It is looked up, as
+/// the words after the status in a message can be the provider's own.
+const fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        400 => " Bad Request",
+        401 => " Unauthorized",
+        403 => " Forbidden",
+        404 => " Not Found",
+        408 => " Request Timeout",
+        413 => " Payload Too Large",
+        500 => " Internal Server Error",
+        502 => " Bad Gateway",
+        503 => " Service Unavailable",
+        504 => " Gateway Timeout",
+        _ => "",
+    }
 }
 
 /// Pluggable language-model backend.
@@ -289,7 +370,8 @@ mod tests {
 
     /// A refusal reaches a caller holding `Arc<dyn LlmProvider>` as
     /// `Refusal`, with the provider's reason, and not as one of the
-    /// retryable or transport variants, so the caller can stop retrying.
+    /// retryable or transport variants, so the caller can stop retrying. What
+    /// it prints names the refusal and leaves the reason out.
     #[tokio::test]
     async fn refusal_reaches_dyn_caller_as_refusal_with_reason() {
         let p: Arc<dyn LlmProvider> = Arc::new(RefusingProvider);
@@ -300,9 +382,69 @@ mod tests {
         }
         let shown = err.to_string();
         assert!(
-            shown.contains("refused") && shown.contains("stopped on prompt"),
-            "Display must name the refusal and keep the reason: {shown}"
+            shown.contains("refused") && !shown.contains("stopped on prompt"),
+            "Display must name the refusal and not the reason: {shown}"
         );
+    }
+
+    /// No kind of failed request shows its message, whatever the provider put
+    /// in it, in `Display` or `Debug`: the status and the length are shown.
+    #[test]
+    fn a_failed_request_shows_its_kind_status_and_length_only() {
+        type Build = fn(String) -> LlmError;
+        let kinds: [(&str, &str, Build); 3] = [
+            ("LLM API request failed: ", "RequestFailed", |message| {
+                LlmError::RequestFailed { message }
+            }),
+            (
+                "LLM returned malformed JSON: ",
+                "MalformedResponse",
+                |message| LlmError::MalformedResponse { message },
+            ),
+            ("LLM refused the request: ", "Refusal", |message| {
+                LlmError::Refusal { message }
+            }),
+        ];
+        for (message, wanted) in [
+            ("quokka", "message of 6 bytes not shown"),
+            ("", "message of 0 bytes not shown"),
+            (
+                "HTTP 401 quokka",
+                "HTTP 401 Unauthorized: message of 15 bytes not shown",
+            ),
+            ("HTTP 529", "HTTP 529: message of 8 bytes not shown"),
+            // Not a status, so nothing of it is shown.
+            ("HTTP 4012 quokka", "message of 16 bytes not shown"),
+            ("HTTP 777: quokka", "message of 16 bytes not shown"),
+            ("HTTP \u{e9}quokka", "message of 13 bytes not shown"),
+        ] {
+            for (prefix, name, build) in kinds {
+                let err = build(message.to_string());
+                assert_eq!(err.to_string(), format!("{prefix}{wanted}"));
+                assert_eq!(
+                    format!("{err:?}"),
+                    format!("{name} {{ message: <{wanted}> }}")
+                );
+            }
+        }
+    }
+
+    /// What is decided before a prompt is sent keeps its words: they say what
+    /// to configure.
+    #[test]
+    fn a_missing_provider_or_key_keeps_its_words() {
+        for (err, wanted) in [
+            (LlmError::NotAvailable("set X".into()), "set X"),
+            (
+                LlmError::MissingApiKey {
+                    provider: "acme".into(),
+                },
+                "acme",
+            ),
+        ] {
+            assert!(err.to_string().contains(wanted), "{err}");
+            assert!(format!("{err:?}").contains(wanted), "{err:?}");
+        }
     }
 
     /// Test provider that does NOT override `complete_json_schema` and whose

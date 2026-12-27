@@ -1403,6 +1403,45 @@ mod tests {
         assert!(p.contains("    atom 2: z"));
     }
 
+    /// A provider whose error repeats the prompt.
+    struct EchoingError;
+
+    #[async_trait::async_trait]
+    impl epigraph_interfaces::LlmProvider for EchoingError {
+        fn name(&self) -> &str {
+            "echoing"
+        }
+        fn model_name(&self) -> &str {
+            "echoing"
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        async fn complete_json(
+            &self,
+            prompt: &str,
+        ) -> Result<Value, epigraph_interfaces::LlmError> {
+            Err(epigraph_interfaces::LlmError::RequestFailed {
+                message: format!("HTTP 503: {prompt}"),
+            })
+        }
+    }
+
+    /// The manifest is a file: the reason it keeps of a failed call says why
+    /// and holds none of the claims' text.
+    #[tokio::test]
+    async fn a_failed_call_is_kept_without_the_prompt() {
+        let items = [item(
+            "a quokka is a bird",
+            &["quokkas lay eggs", "quokkas fly"],
+        )];
+        let plan = plan_retarget(&items, &EchoingError, 5).await;
+        assert_eq!(plan[0].verdict, verdict::LLM_ERROR);
+        let reason = plan[0].reason.as_deref().unwrap();
+        assert!(reason.contains("HTTP 503"), "{reason}");
+        assert!(!reason.contains("quokka"), "{reason}");
+    }
+
     #[tokio::test]
     async fn plan_maps_indices_to_atom_ids_and_labels_every_edge() {
         let items = vec![
