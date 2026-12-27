@@ -17,6 +17,15 @@
 //! it holds the row's lock, or ask [`refuse_sealed_edit_conn`] while they hold
 //! that lock. An edit that waited for a seal is refused by it; a seal that
 //! waited for an edit covers what the edit wrote.
+//!
+//! # An act that links a sealed claim
+//!
+//! A duplicate mark and a retraction change neither of the three columns, so
+//! they are admitted. Each records its caller's reason, free text about the
+//! claim, beside it in plaintext: when either claim is sealed the act stands,
+//! the record says that a reason was given and withheld
+//! ([`REASON_WITHHELD_KEY`]), and the answer says so
+//! ([`REASON_WITHHELD_NOTICE`]). [`either_sealed_conn`] decides it.
 
 use super::*;
 
@@ -90,6 +99,45 @@ pub async fn refuse_sealed_edit_conn(
              place{advice}"
         ),
     })
+}
+
+/// The key an act's record carries in place of `reason` when a reason was given
+/// and not kept; its value is [`CLAIM_SEALED`].
+pub const REASON_WITHHELD_KEY: &str = "reason_withheld";
+
+/// What the act's answer says when the reason was not kept.
+pub const REASON_WITHHELD_NOTICE: &str =
+    "the reason was not kept, because the claim or the one it is linked to is sealed";
+
+/// Whether either of the two claims an act links is sealed, by either mark
+/// ([`not_sealed_sql`]).
+///
+/// Call it inside the act's transaction, after the act has locked the claim it
+/// retires. It takes the key-share lock first, on the rows this session may
+/// lock and in its own statement: that waits for a seal in flight, which holds
+/// them `FOR UPDATE`, and the read that follows sees what it committed.
+///
+/// # Errors
+/// `DbError::QueryFailed` when a statement fails.
+pub async fn either_sealed_conn(
+    conn: &mut sqlx::PgConnection,
+    claims: [Uuid; 2],
+) -> Result<bool, DbError> {
+    sqlx::query(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. Locks the two claims the caller's own act links; no row is returned to a caller.
+        SELECT 1 FROM claims WHERE id = ANY($1) ORDER BY id FOR KEY SHARE"#,
+    )
+    .bind(claims.as_slice())
+    .execute(&mut *conn)
+    .await?;
+    let open = not_sealed_sql("c");
+    Ok(sqlx::query_scalar(&format!(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. Decides what the caller's own act records; not a disclosure to a caller.
+        SELECT EXISTS (SELECT 1 FROM claims c WHERE c.id = ANY($1) AND NOT {open})"#
+    ))
+    .bind(claims.as_slice())
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 #[cfg(test)]

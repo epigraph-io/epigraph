@@ -6,11 +6,16 @@
 //! The same caller makes the same call on an open claim, so no refusal here is
 //! about authority.
 //!
+//! `mark_duplicate`, `retract_claim` and `consolidate_claims` in mode identity
+//! stand on a sealed claim; the text of their reason is then kept in no table,
+//! and the answer says so.
+//!
 //! # Verified to fail
 //!
 //! With `not_sealed_sql` answering `(true)` and `refuse_sealed_edit_conn`
-//! answering `Ok(())` (`epigraph-db/src/repos/claim/sealed.rs`), every test
-//! here fails on its first refusal.
+//! answering `Ok(())` (`epigraph-db/src/repos/claim/sealed.rs`), each
+//! test of a refusal fails at its first refusal. With `either_sealed_conn`
+//! answering `Ok(false)` the reason tests fail.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -25,7 +30,8 @@ use epigraph_db::repos::privatization::{
 use epigraph_db::Viewer;
 use epigraph_mcp::errors::McpError;
 use epigraph_mcp::types::{
-    EvaluateWorkflowPromotionParams, PatchClaimParams, ResolveBacklogItemParams, UpdateLabelsParams,
+    ConsolidateClaimsParams, EvaluateWorkflowPromotionParams, MarkDuplicateParams,
+    PatchClaimParams, ResolveBacklogItemParams, RetractClaimParams, UpdateLabelsParams,
 };
 use epigraph_mcp::{tools, EpiGraphMcpFull};
 use rmcp::model::{CallToolResult, ErrorCode};
@@ -345,4 +351,163 @@ async fn a_promotion_verdict_is_not_written_on_a_sealed_variant(pool: PgPool) {
     assert_refused(&pool, sealed, out, "refresh_workflow_promotion").await;
     let out = refresh(open).await.expect("CONTROL: an open variant");
     assert_eq!(common::first_text(&out)["refreshed"], json!(true));
+}
+
+/// Every table of the schema with a row that carries [`WORD`]: "nowhere in
+/// plaintext" is asked of all of them, not of the places a writer is known to
+/// use.
+async fn tables_with_word(pool: &PgPool) -> Vec<String> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("list the tables");
+    assert!(tables.len() > 50, "PREMISE: {tables:?}");
+    let mut found = Vec::new();
+    for table in tables {
+        let hit: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT 1 FROM public.\"{table}\" t \
+                             WHERE to_jsonb(t)::text LIKE '%' || $1 || '%')"
+        ))
+        .bind(WORD)
+        .fetch_one(pool)
+        .await
+        .expect("search a table");
+        if hit {
+            found.push(table);
+        }
+    }
+    found
+}
+
+/// Each tool that records a reason beside a link between two claims, called as
+/// `auth` (`None`: the stdio server's own agent), with the retired claim
+/// sealed, then the other one, then neither.
+async fn drive_reasons(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    viewer: &Viewer,
+    auth: Option<&AuthContext>,
+    (agent, group): (Uuid, Uuid),
+) {
+    for sealed in [Some(0), Some(1), None] {
+        for tool in ["mark_duplicate", "retract_claim", "consolidate_claims"] {
+            let what = format!("{tool}, sealed {sealed:?}, token {}", auth.is_some());
+            let a = fixture::seed_group_claim(pool, agent, group, &format!("{what} a")).await;
+            let b = fixture::seed_group_claim(pool, agent, group, &format!("{what} b")).await;
+            if let Some(which) = sealed {
+                seal(pool, [a, b][which], group).await;
+            }
+            let (retired, into, reason) = (a.to_string(), b.to_string(), WORD.to_string());
+            let out = match tool {
+                "mark_duplicate" => {
+                    let params = MarkDuplicateParams {
+                        claim_id: retired,
+                        canonical_id: into,
+                        reason: Some(reason),
+                    };
+                    tools::supersede::mark_duplicate(server, viewer, params, auth).await
+                }
+                "retract_claim" => {
+                    let params = RetractClaimParams {
+                        claim_id: retired,
+                        retracted_by: into,
+                        reason,
+                    };
+                    tools::supersede::retract_claim(server, viewer, params, auth).await
+                }
+                _ => {
+                    let params: ConsolidateClaimsParams = serde_json::from_value(json!({
+                        "source_claim_ids": [retired, into],
+                        "mode": "identity",
+                        "survivor_claim_id": into,
+                        "reason": reason,
+                    }))
+                    .expect("params");
+                    tools::consolidate::consolidate_claims(server, viewer, params, auth).await
+                }
+            }
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let answer = common::first_text(&out);
+            let said = if tool == "consolidate_claims" {
+                &answer["marked"][0]
+            } else {
+                &answer
+            };
+            let current: bool = sqlx::query_scalar("SELECT is_current FROM claims WHERE id = $1")
+                .bind(a)
+                .fetch_one(pool)
+                .await
+                .expect("the claim");
+            assert!(!current, "{what}: the act stands");
+            let edge: Value = sqlx::query_scalar(
+                "SELECT COALESCE(properties -> 'dedup', properties -> 'retraction') FROM edges \
+                  WHERE source_id = $1 AND target_id = $2",
+            )
+            .bind(a)
+            .bind(b)
+            .fetch_one(pool)
+            .await
+            .expect("the act's edge");
+            if sealed.is_some() {
+                assert_eq!(
+                    said["reason_withheld"],
+                    epigraph_db::REASON_WITHHELD_NOTICE,
+                    "{what}: {answer}"
+                );
+                assert!(!answer.to_string().contains(WORD), "{what}: {answer}");
+                assert_eq!(edge["reason_withheld"], "claim_sealed", "{what}: {edge}");
+                assert_eq!(tables_with_word(pool).await, Vec::<String>::new(), "{what}");
+            } else {
+                assert!(said.get("reason_withheld").is_none(), "CONTROL: {answer}");
+                assert_eq!(edge["reason"], WORD, "CONTROL {what}: {edge}");
+            }
+        }
+    }
+    assert_eq!(
+        tables_with_word(pool).await,
+        vec!["edges".to_string()],
+        "CONTROL: the search finds a kept reason"
+    );
+}
+
+/// `agent` administers `group`: a retraction needs an admin of the owner.
+async fn administer(pool: &PgPool, agent: Uuid, group: Uuid) {
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(group)
+    .bind(agent)
+    .execute(pool)
+    .await
+    .expect("admin of the group");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reason_about_a_sealed_claim_is_not_kept(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed-reason").await;
+    administer(&pool, agent, group).await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    let auth = token(agent, Uuid::new_v4(), &["claims:read", "claims:write"]);
+    drive_reasons(&pool, &server, &viewer, Some(&auth), (agent, group)).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_stdio_reason_about_a_sealed_claim_is_not_kept(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let agent = server.server_agent_id().await.expect("server agent");
+    let group: Uuid = sqlx::query_scalar(
+        "SELECT m.group_id FROM group_memberships m JOIN groups g ON g.id = m.group_id \
+          WHERE m.agent_id = $1 AND m.revoked_at IS NULL AND g.kind = 'personal'",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await
+    .expect("the server agent's own group");
+    administer(&pool, agent, group).await;
+    let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
+    drive_reasons(&pool, &server, &viewer, None, (agent, group)).await;
 }

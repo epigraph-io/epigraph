@@ -3189,7 +3189,7 @@ pub struct MarkDuplicateParams {
     pub claim_id: String,
     #[schemars(description = "UUID of the canonical claim")]
     pub canonical_id: String,
-    #[schemars(description = "Reason for marking duplicate")]
+    #[schemars(description = "Reason for marking duplicate; not kept when either claim is sealed")]
     pub reason: Option<String>,
 }
 
@@ -3202,7 +3202,8 @@ pub struct RetractClaimParams {
     )]
     pub retracted_by: String,
     #[schemars(
-        description = "Why the claim is retracted (required; recorded on the retracted_by edge)"
+        description = "Why the claim is retracted (required; recorded on the retracted_by edge, \
+                       not kept when either claim is sealed)"
     )]
     pub reason: String,
 }

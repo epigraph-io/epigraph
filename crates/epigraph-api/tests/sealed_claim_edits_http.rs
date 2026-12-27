@@ -6,11 +6,16 @@
 //! with `details.code` `claim_sealed` and write nothing. The same caller makes
 //! the same call on an open claim, so no refusal here is about authority.
 //!
+//! `POST /api/v1/claims/:id/dedup` and `/retract` stand on a sealed claim; the
+//! text of their reason is then kept in no table and no log line, and the
+//! answer says so.
+//!
 //! # Verified to fail
 //!
 //! With `not_sealed_sql` answering `(true)` and `refuse_sealed_edit_conn`
-//! answering `Ok(())` (`epigraph-db/src/repos/claim/sealed.rs`), every test
-//! here fails on its first refusal.
+//! answering `Ok(())` (`epigraph-db/src/repos/claim/sealed.rs`), each
+//! test of a refusal fails at its first refusal. With `either_sealed_conn`
+//! answering `Ok(false)` the reason test fails.
 
 mod viewer_fixture;
 
@@ -19,7 +24,7 @@ use axum::http::Request;
 use axum::routing::{patch, post};
 use epigraph_api::middleware::bearer::AuthContext;
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::{claims, workflows};
+use epigraph_api::routes::{claims, versioning, workflows};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::repos::privatization::{
     seal_content_sentinel, PrivatizationRepository, SealCommitItem,
@@ -59,6 +64,11 @@ async fn app(pool: &PgPool) -> axum::Router {
             patch(claims::patch_claim).put(claims::update_claim),
         )
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
+        .route("/api/v1/claims/:id/dedup", post(versioning::mark_duplicate))
+        .route(
+            "/api/v1/claims/:id/retract",
+            post(versioning::retract_claim),
+        )
         .route(
             "/api/v1/workflows/:id/outcome",
             post(workflows::report_outcome),
@@ -359,4 +369,145 @@ async fn an_outcome_does_not_count_on_a_sealed_workflow_claim(pool: PgPool) {
     let (status, answer) = send(&app, &auth, "POST", &uri, &report).await;
     assert_eq!(status, 200, "CONTROL: {answer}");
     assert_eq!(row(&pool, workflow).await.2["use_count"], 1);
+}
+
+/// Every table of the schema with a row that carries [`WORD`]: "nowhere in
+/// plaintext" is asked of all of them, not of the places a writer is known to
+/// use.
+async fn tables_with_word(pool: &PgPool) -> Vec<String> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("list the tables");
+    assert!(tables.len() > 50, "PREMISE: {tables:?}");
+    let mut found = Vec::new();
+    for table in tables {
+        let hit: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT 1 FROM public.\"{table}\" t \
+                             WHERE to_jsonb(t)::text LIKE '%' || $1 || '%')"
+        ))
+        .bind(WORD)
+        .fetch_one(pool)
+        .await
+        .expect("search a table");
+        if hit {
+            found.push(table);
+        }
+    }
+    found
+}
+
+/// Everything logged on this thread while `f` runs, at every level.
+async fn logged<F: std::future::Future>(f: F) -> (F::Output, String) {
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("sink").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let out = f.await;
+    drop(guard);
+    let text = String::from_utf8_lossy(&sink.0.lock().expect("sink")).into_owned();
+    (out, text)
+}
+
+/// A duplicate mark and a retraction, with the retired claim sealed and then
+/// with the other one: 200, `reason_withheld` in the answer, the text in no
+/// table and no log line, and the ledger row says that a reason was withheld.
+/// Between open claims the reason is kept and the answer says nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reason_about_a_sealed_claim_is_not_kept(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-reason").await;
+    // A retraction needs an admin of the owning group.
+    sqlx::query(
+        "UPDATE group_memberships SET role = 'admin' WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(group)
+    .bind(agent)
+    .execute(&pool)
+    .await
+    .expect("admin of the group");
+    oauth_client(&pool, agent, &["claims:write"]).await;
+    let auth = token(agent, agent, &["claims:read", "claims:write"]);
+    // Open claims last: from then on the word is on record.
+    for sealed in [Some(0), Some(1), None] {
+        for (suffix, into_key) in [("dedup", "canonical_id"), ("retract", "retracted_by")] {
+            let what = format!("{suffix}, sealed {sealed:?}");
+            let a = seed_group_claim(&pool, agent, group, &format!("{what} a")).await;
+            let b = seed_group_claim(&pool, agent, group, &format!("{what} b")).await;
+            if let Some(which) = sealed {
+                seal(&pool, [a, b][which], group).await;
+            }
+            let uri = format!("/api/v1/claims/{a}/{suffix}");
+            let body = json!({ into_key: b, "reason": WORD });
+            let ((status, answer), log) = logged(send(&app, &auth, "POST", &uri, &body)).await;
+            assert_eq!(status, 200, "{what}: {answer}");
+            let current: bool = sqlx::query_scalar("SELECT is_current FROM claims WHERE id = $1")
+                .bind(a)
+                .fetch_one(&pool)
+                .await
+                .expect("the claim");
+            assert!(!current, "{what}: the act stands");
+            assert!(
+                log.contains(&a.to_string()),
+                "PREMISE {what}: logged: {log}"
+            );
+            assert!(!log.contains(WORD), "{what}: the log carries it: {log}");
+            let ledger: Vec<Value> = sqlx::query_scalar(
+                "SELECT patch_payload FROM provenance_log \
+                  WHERE record_id = $1 AND action = 'mark_duplicate'",
+            )
+            .bind(a)
+            .fetch_all(&pool)
+            .await
+            .expect("the ledger");
+            assert_eq!(ledger.len(), usize::from(suffix == "dedup"), "{what}");
+            if sealed.is_some() {
+                assert_eq!(
+                    answer["reason_withheld"],
+                    epigraph_db::REASON_WITHHELD_NOTICE,
+                    "{what}: {answer}"
+                );
+                assert_eq!(
+                    tables_with_word(&pool).await,
+                    Vec::<String>::new(),
+                    "{what}"
+                );
+                for payload in &ledger {
+                    assert_eq!(
+                        payload["reason_withheld"], "claim_sealed",
+                        "{what}: {payload}"
+                    );
+                    assert!(payload.get("reason").is_none(), "{what}: {payload}");
+                }
+            } else {
+                assert!(answer.get("reason_withheld").is_none(), "CONTROL: {answer}");
+                for payload in &ledger {
+                    assert_eq!(payload["reason"], WORD, "CONTROL {what}: {payload}");
+                }
+            }
+        }
+    }
+    assert_eq!(
+        tables_with_word(&pool).await,
+        vec!["edges".to_string(), "provenance_log".to_string()],
+        "CONTROL: the search finds a kept reason"
+    );
 }

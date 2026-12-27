@@ -359,8 +359,9 @@ impl ClaimRepository {
     }
 
     /// [`Self::mark_duplicate_act_conn`] with the caller's
-    /// [`DuplicateProvenance`]. Returns the id of the `same_as` identity edge
-    /// the act wrote.
+    /// [`DuplicateProvenance`]. Returns the `same_as` identity edge the act
+    /// wrote, and whether the reason was withheld: with either claim sealed the
+    /// act stands and the edge records that a reason was given, not its text.
     ///
     /// The identity edge is attested at INSERT by `key` (backlog `dae795f8`):
     /// the request transport's own key (the MCP server's, the API's), never
@@ -375,13 +376,12 @@ impl ClaimRepository {
         dup: ClaimId,
         canonical: ClaimId,
         provenance: &DuplicateProvenance,
-    ) -> Result<Uuid, DbError> {
+    ) -> Result<MarkedDuplicate, DbError> {
         use sqlx::Acquire;
         let dup_uuid: Uuid = dup.into();
         let canon_uuid: Uuid = canonical.into();
         let mut tx = conn.begin().await?;
-        let identity_edge =
-            mark_duplicate_act(&mut tx, key, dup_uuid, canon_uuid, provenance).await?;
+        let marked = mark_duplicate_act(&mut tx, key, dup_uuid, canon_uuid, provenance).await?;
         let foreign_private_canonical: bool = sqlx::query_scalar(
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
             SELECT NOT public.epigraph_session_is_privileged_writer()
@@ -469,7 +469,7 @@ impl ClaimRepository {
             });
         }
         tx.commit().await?;
-        Ok(identity_edge)
+        Ok(marked)
     }
 
     /// Lock every claim a batch of dedup acts is about to mark, and the
@@ -1385,7 +1385,8 @@ async fn legacy_mark_refusal(
 /// The checks, the one `claims` UPDATE and the identity edge of a dedup's act.
 /// The callers ([`ClaimRepository::mark_duplicate_act_attributed_conn`],
 /// [`ClaimRepository::mark_duplicate_with_repair_attributed_conn`]) own the
-/// transaction. Returns the identity edge's id. The edge is attested at
+/// transaction. Returns the identity edge and whether the reason was withheld
+/// ([`either_sealed_conn`]). The edge is attested at
 /// INSERT by `key` when one is given (backlog `dae795f8`).
 async fn mark_duplicate_act(
     conn: &mut sqlx::PgConnection,
@@ -1393,7 +1394,7 @@ async fn mark_duplicate_act(
     dup_uuid: Uuid,
     canon_uuid: Uuid,
     provenance: &DuplicateProvenance,
-) -> Result<Uuid, DbError> {
+) -> Result<MarkedDuplicate, DbError> {
     use sqlx::Acquire;
     if dup_uuid == canon_uuid {
         // Input: a claim cannot be its own duplicate.
@@ -1492,6 +1493,17 @@ async fn mark_duplicate_act(
         .bind(provenance.marked_by)
         .execute(&mut *conn)
         .await?;
+    // The caller's words about a sealed claim are not kept. Asked here, where
+    // the transaction holds the duplicate's row, and the canonical's key share
+    // through `supersedes`' foreign key: a seal of either that was in flight
+    // has committed.
+    let mut provenance = provenance.clone();
+    let reason_withheld = provenance.reason.is_some()
+        && either_sealed_conn(&mut *conn, [dup_uuid, canon_uuid]).await?;
+    if reason_withheld {
+        provenance.reason = None;
+        provenance.reason_withheld = Some(CLAIM_SEALED.to_string());
+    }
     // The identity, as a traversable and attributed graph fact: one `same_as`
     // edge duplicate -> canonical carrying who marked it, how and when.
     // `supersedes` stays the pointer readers already follow; the edge is what
@@ -1506,7 +1518,7 @@ async fn mark_duplicate_act(
     // endpoints), so it lands on the caller's stamped transaction with the act.
     // The repair's resource and collision clauses all exclude edges whose
     // other end is the canonical, so the edge stays on the duplicate.
-    let provenance_json = serde_json::to_value(provenance).map_err(|e| DbError::InvalidData {
+    let provenance_json = serde_json::to_value(&provenance).map_err(|e| DbError::InvalidData {
         reason: format!("mark_duplicate: provenance does not serialize: {e}"),
     })?;
     // The properties are built by the database on this transaction, exactly
@@ -1545,7 +1557,10 @@ async fn mark_duplicate_act(
     .await?;
     declare_dedup_identity(&mut sp, false).await?;
     sp.commit().await?;
-    Ok(edge)
+    Ok(MarkedDuplicate {
+        identity_edge: edge,
+        reason_withheld,
+    })
 }
 
 /// Declare [`DEDUP_IDENTITY_SETTING`] on `conn`'s transaction (`on`) or clear

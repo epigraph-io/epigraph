@@ -3609,6 +3609,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "either_sealed_conn",
+        "WRITE path: one boolean about the TWO claims a duplicate mark or a retraction links, on \
+         the act's own transaction after it locked the claim it retires: is either sealed. It \
+         decides whether the act's record keeps the caller's reason. Read under the caller's row \
+         security; it projects no row content.",
+    ),
+    (
+        "claim.rs",
         "migrate_superseded_edges_conn",
         "WRITE, privileged only (refuses otherwise). Re-points the retired claim's edges onto the \
          replacement on the maintenance connection; its read verifies the committed act.",

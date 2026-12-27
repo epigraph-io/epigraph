@@ -22,7 +22,10 @@ mod search;
 mod supersede_cause;
 
 pub use retire::{SupersedeActor, SupersedeTool};
-pub use sealed::{claim_sealed_code, not_sealed_sql, refuse_sealed_edit_conn, CLAIM_SEALED};
+pub use sealed::{
+    claim_sealed_code, either_sealed_conn, not_sealed_sql, refuse_sealed_edit_conn, CLAIM_SEALED,
+    REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+};
 pub use search::{EmbeddingPage, HybridCandidates};
 pub use supersede_cause::SupersedeCause;
 
@@ -1454,6 +1457,20 @@ pub struct DuplicateProvenance {
     /// The caller's free-text reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// [`CLAIM_SEALED`] when a reason was given and not kept, because one of
+    /// the two claims is sealed. The act sets it, not the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_withheld: Option<String>,
+}
+
+/// What the duplicate mark's act wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkedDuplicate {
+    /// The `same_as` identity edge.
+    pub identity_edge: Uuid,
+    /// A reason was given and not kept, because one of the two claims is
+    /// sealed ([`REASON_WITHHELD_NOTICE`]).
+    pub reason_withheld: bool,
 }
 
 impl DuplicateProvenance {
@@ -1474,6 +1491,7 @@ impl DuplicateProvenance {
             plan_hash: None,
             marked_by: None,
             reason: None,
+            reason_withheld: None,
         }
     }
 

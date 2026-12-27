@@ -1,6 +1,8 @@
 //! A sealed claim is not edited in place: every repository writer of a claim's
 //! labels or properties refuses one with `claim_sealed` and writes nothing,
-//! and an edit that waited for a seal of the same claim is refused by it.
+//! and an edit that waited for a seal of the same claim is refused by it. A
+//! duplicate mark and a retraction stand when either of their claims is
+//! sealed, and keep no text of their reason.
 //!
 //! The claims here are sealed by the seal itself
 //! (`PrivatizationRepository::seal_claims_conn`), so the row carries the
@@ -10,7 +12,8 @@
 //!
 //! With `not_sealed_sql` answering `(true)` and `refuse_sealed_edit_conn`
 //! answering `Ok(())`, every test here fails on its first refusal, the race
-//! included.
+//! included. With `either_sealed_conn` answering `Ok(false)` both reason tests
+//! fail; without its row lock the race test fails for the retracting claim.
 
 use std::time::{Duration, Instant};
 
@@ -19,8 +22,8 @@ use epigraph_db::repos::privatization::{
     seal_content_sentinel, PrivatizationRepository, SealCommitItem,
 };
 use epigraph_db::{
-    AdminClaimAction, AdminToken, ClaimRepository, DbError, HypothesisRepository, PatchClaimInput,
-    RefusalKind, Viewer,
+    AdminClaimAction, AdminToken, ClaimRepository, DbError, DuplicateProvenance,
+    HypothesisRepository, PatchClaimInput, RefusalKind, Viewer,
 };
 use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
@@ -368,6 +371,34 @@ async fn run(
     }
 }
 
+/// Until backend `pid`, which runs `racing`, waits for a lock.
+async fn until_blocked<T>(
+    pool: &PgPool,
+    pid: i32,
+    racing: &tokio::task::JoinHandle<T>,
+    what: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                            WHERE pid = $1 AND wait_event_type = 'Lock')",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .expect("poll pg_stat_activity");
+        if waiting {
+            return;
+        }
+        assert!(
+            !racing.is_finished() && Instant::now() < deadline,
+            "{what} never waited for the seal"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// An edit that waited for a seal of the same claim is refused once the seal
 /// commits, by every writer: what decides is read from the locked row, so an
 /// edit cannot miss a seal it queued behind. The admin's audited path
@@ -405,25 +436,7 @@ async fn an_edit_that_waited_for_a_seal_is_refused(pool: PgPool) {
             }
         });
         let pid = pid_rx.await.expect("pid");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                                WHERE pid = $1 AND wait_event_type = 'Lock')",
-            )
-            .bind(pid)
-            .fetch_one(&pool)
-            .await
-            .expect("poll pg_stat_activity");
-            if waiting {
-                break;
-            }
-            assert!(
-                !racing.is_finished() && Instant::now() < deadline,
-                "{edit:?} never waited for the seal"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        until_blocked(&pool, pid, &racing, &format!("{edit:?}")).await;
         sealing.commit().await.expect("commit the seal");
 
         assert_sealed(racing.await.expect("join"), claim, &format!("{edit:?}"));
@@ -436,4 +449,202 @@ async fn an_edit_that_waited_for_a_seal_is_refused(pool: PgPool) {
     .await
     .expect("count");
     assert_eq!(audited, 0, "a refused admin edit leaves no audit row");
+}
+
+/// Every table of the schema with a row that carries [`WORD`]: "nowhere in
+/// plaintext" is asked of all of them, not of the places a writer is known to
+/// use.
+async fn tables_with_word(pool: &PgPool) -> Vec<String> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("list the tables");
+    assert!(tables.len() > 50, "PREMISE: {tables:?}");
+    let mut found = Vec::new();
+    for table in tables {
+        let hit: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT 1 FROM public.\"{table}\" t \
+                             WHERE to_jsonb(t)::text LIKE '%' || $1 || '%')"
+        ))
+        .bind(WORD)
+        .fetch_one(pool)
+        .await
+        .expect("search a table");
+        if hit {
+            found.push(table);
+        }
+    }
+    found
+}
+
+/// The two acts that link a claim to another and record a reason.
+#[derive(Debug, Clone, Copy)]
+enum Act {
+    Mark,
+    Retract,
+}
+
+/// `retired` marked a duplicate of `into`, or retracted by it, for `reason`:
+/// the edge the act wrote and whether it withheld the reason.
+async fn link(
+    act: Act,
+    conn: &mut PgConnection,
+    agent: Uuid,
+    retired: Uuid,
+    into: Uuid,
+    reason: &str,
+) -> Result<(Uuid, bool), DbError> {
+    // Who retires the claim is the session's principal.
+    sqlx::query("SELECT set_config('epigraph.principal_id', $1, false)")
+        .bind(agent.to_string())
+        .execute(&mut *conn)
+        .await?;
+    let (retired, into) = (ClaimId::from_uuid(retired), ClaimId::from_uuid(into));
+    match act {
+        Act::Mark => {
+            let provenance =
+                DuplicateProvenance::new("test", DuplicateProvenance::RULE_CALLER_ASSERTED)
+                    .reason(Some(reason));
+            ClaimRepository::mark_duplicate_act_attributed_conn(
+                conn,
+                None,
+                retired,
+                into,
+                &provenance,
+            )
+            .await
+            .map(|m| (m.identity_edge, m.reason_withheld))
+        }
+        Act::Retract => {
+            ClaimRepository::retract_act_conn(conn, None, retired, into, "test", reason)
+                .await
+                .map(|r| (r.edge_id, r.reason_withheld))
+        }
+    }
+}
+
+/// The act's record on its edge, and whether `retired` is still current.
+async fn link_record(pool: &PgPool, act: Act, edge: Uuid, retired: Uuid) -> (Value, bool) {
+    let key = match act {
+        Act::Mark => "dedup",
+        Act::Retract => "retraction",
+    };
+    sqlx::query_as(
+        "SELECT e.properties -> $2, c.is_current FROM edges e, claims c \
+          WHERE e.id = $1 AND c.id = $3",
+    )
+    .bind(edge)
+    .bind(key)
+    .bind(retired)
+    .fetch_one(pool)
+    .await
+    .expect("the act's edge")
+}
+
+async fn assert_withheld(pool: &PgPool, act: Act, out: (Uuid, bool), retired: Uuid, what: &str) {
+    assert!(out.1, "{what}: the act must say the reason was withheld");
+    let (record, current) = link_record(pool, act, out.0, retired).await;
+    assert!(!current, "{what}: the act stands");
+    assert_eq!(
+        record["reason_withheld"], "claim_sealed",
+        "{what}: {record}"
+    );
+    assert!(record.get("reason").is_none(), "{what}: {record}");
+    assert_eq!(tables_with_word(pool).await, Vec::<String>::new(), "{what}");
+}
+
+/// With either claim sealed the act stands, its edge records that a reason was
+/// given and withheld, and no table holds its text. An act without a reason
+/// withholds none, and between open claims the reason is kept.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reason_about_a_sealed_claim_is_withheld(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "withheld").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    for act in [Act::Mark, Act::Retract] {
+        for (seal_retired, seal_into) in [(true, false), (false, true), (true, true)] {
+            let what = format!("{act:?}, sealed: retired {seal_retired}, into {seal_into}");
+            let a = fixture::seed_group_claim(&pool, agent, group, &format!("{what} a")).await;
+            let b = fixture::seed_group_claim(&pool, agent, group, &format!("{what} b")).await;
+            for claim in [(a, seal_retired), (b, seal_into)] {
+                if claim.1 {
+                    seal(&mut conn, claim.0, group).await;
+                }
+            }
+            let out = link(act, &mut conn, agent, a, b, WORD).await.expect(&what);
+            assert_withheld(&pool, act, out, a, &what).await;
+
+            // The same pair of states with no reason given.
+            let c = fixture::seed_group_claim(&pool, agent, group, &format!("{what} c")).await;
+            let d = fixture::seed_group_claim(&pool, agent, group, &format!("{what} d")).await;
+            seal(&mut conn, c, group).await;
+            let (edge, withheld) = link(act, &mut conn, agent, c, d, "").await.expect(&what);
+            let (record, _) = link_record(&pool, act, edge, c).await;
+            assert!(!withheld, "{what}: no reason was given");
+            assert!(record.get("reason_withheld").is_none(), "{what}: {record}");
+        }
+    }
+    for act in [Act::Mark, Act::Retract] {
+        let a = fixture::seed_group_claim(&pool, agent, group, &format!("open {act:?} a")).await;
+        let b = fixture::seed_group_claim(&pool, agent, group, &format!("open {act:?} b")).await;
+        let (edge, withheld) = link(act, &mut conn, agent, a, b, WORD)
+            .await
+            .expect("open claims");
+        let (record, _) = link_record(&pool, act, edge, a).await;
+        assert!(!withheld, "CONTROL {act:?}");
+        assert_eq!(record["reason"], WORD, "CONTROL {act:?}: {record}");
+        assert!(record.get("reason_withheld").is_none(), "CONTROL: {record}");
+    }
+    assert_eq!(
+        tables_with_word(&pool).await,
+        vec!["edges".to_string()],
+        "CONTROL: the search finds a kept reason"
+    );
+}
+
+/// An act that waited for a seal of either of its claims withholds the reason:
+/// the seal is asked for under the row locks, whichever claim it seals.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_act_that_waited_for_a_seal_withholds_its_reason(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "act race").await;
+    for act in [Act::Mark, Act::Retract] {
+        for seal_retired in [true, false] {
+            let what = format!("{act:?}, sealing the retired claim: {seal_retired}");
+            let a = fixture::seed_group_claim(&pool, agent, group, &format!("{what} a")).await;
+            let b = fixture::seed_group_claim(&pool, agent, group, &format!("{what} b")).await;
+            let mut sealing = pool.begin().await.expect("begin the seal");
+            // The commit's own lock order: `FOR UPDATE`, then the seal's writes.
+            let target = if seal_retired { a } else { b };
+            sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+                .bind(target)
+                .execute(&mut *sealing)
+                .await
+                .expect("the commit's lock");
+            seal(&mut sealing, target, group).await;
+
+            let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<i32>();
+            let racing = tokio::spawn({
+                let pool = pool.clone();
+                async move {
+                    let mut tx = pool.begin().await.expect("begin");
+                    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                        .fetch_one(&mut *tx)
+                        .await
+                        .expect("pid");
+                    pid_tx.send(pid).expect("send pid");
+                    let out = link(act, &mut tx, agent, a, b, WORD)
+                        .await
+                        .expect("the act");
+                    tx.commit().await.expect("commit");
+                    out
+                }
+            });
+            let pid = pid_rx.await.expect("pid");
+            until_blocked(&pool, pid, &racing, &what).await;
+            sealing.commit().await.expect("commit the seal");
+            assert_withheld(&pool, act, racing.await.expect("join"), a, &what).await;
+        }
+    }
 }
