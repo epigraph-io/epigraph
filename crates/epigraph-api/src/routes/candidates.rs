@@ -217,9 +217,8 @@ async fn decide(
     let mut tx = state.write_as(viewer, "decide_candidates").await?;
     let report = request.apply(&mut tx, viewer).await.map_err(|e| match e {
         ReviewError::Db(e) => ApiError::from(e),
-        ReviewError::Wire(message) | ReviewError::Refold(message) => {
-            ApiError::InternalError { message }
-        }
+        ReviewError::Wire { edge, cause } => ApiError::LinkNotWired { link: edge, cause },
+        ReviewError::Refold(message) => ApiError::InternalError { message },
     })?;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the decision: {e}"),

@@ -796,6 +796,10 @@ async fn a_decision_that_loses_while_wiring_is_told_to_retry(pool: PgPool) {
         if sqlstate == "XX000" {
             assert_eq!(status, 500, "{got}");
             assert!(!got.to_string().contains(message), "{got}");
+            // The caller learns which link to leave out.
+            assert_eq!(got["details"]["link_id"], json!(link), "{got}");
+            let said = got["message"].as_str().unwrap_or_default();
+            assert!(said.contains(&link.to_string()), "{got}");
         } else {
             assert!(
                 is_retry(status, &got, LOCK_CONFLICT_RETRY),
