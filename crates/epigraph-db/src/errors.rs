@@ -510,7 +510,7 @@ impl From<sqlx::Error> for DbError {
 // What a caller is told of [`DbError::is_deadlock`] and by
 // [`lock_conflict_refusal`]. Defined with the code both answers carry, in the
 // crate that also builds without a database.
-pub use epigraph_core::lock_conflict::{DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
+pub use epigraph_core::lock_conflict::{BULK_CLAIMS_RETRY, DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
 
 /// The refusal that says [`LOCK_CONFLICT_RETRY`]: the state refusal the
 /// publish and share acts answer a lost lock conflict with.
@@ -519,6 +519,18 @@ pub fn lock_conflict_refusal() -> DbError {
     DbError::Refused {
         kind: RefusalKind::State,
         message: LOCK_CONFLICT_RETRY.to_string(),
+    }
+}
+
+/// The refusal that says [`BULK_CLAIMS_RETRY`]: a run of many new claims that
+/// waited too long for its share of the lock table. A lock conflict like
+/// [`lock_conflict_refusal`], in words of its own
+/// ([`DbError::is_lock_conflict_refusal`] is `true` for both).
+#[must_use]
+pub fn bulk_claims_refusal() -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::State,
+        message: BULK_CLAIMS_RETRY.to_string(),
     }
 }
 
@@ -552,6 +564,35 @@ pub fn is_lock_conflict(e: &sqlx::Error) -> bool {
     e.as_database_error()
         .and_then(sqlx::error::DatabaseError::code)
         .is_some_and(|c| matches!(c.as_ref(), "40P01" | "55P03"))
+}
+
+/// Whether PostgreSQL ended a statement because it waited too long: `55P03` (a
+/// session's `lock_timeout`), or `57014` when it was the `statement_timeout`. A
+/// statement an operator cancelled has `57014` too and is not one: only its
+/// text tells the two apart.
+///
+/// Only for a statement that does nothing long but wait for a lock: another
+/// one's `57014` says that it was slow, and sending it again would not help.
+#[must_use]
+pub fn is_lock_wait_timeout(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .is_some_and(|db| match db.code().as_deref() {
+            Some("55P03") => true,
+            Some("57014") => !db.message().contains("user request"),
+            _ => false,
+        })
+}
+
+/// `e`, from a statement that only waits for a lock, as the refusal its caller
+/// can retry ([`lock_conflict_refusal`]) when the wait took too long
+/// ([`is_lock_wait_timeout`]); a deadlock and any other error keep their own.
+#[must_use]
+pub fn lock_wait_error(e: sqlx::Error) -> DbError {
+    if is_lock_wait_timeout(&e) {
+        lock_conflict_refusal()
+    } else {
+        DbError::from(e)
+    }
 }
 
 impl DbError {
@@ -615,6 +656,17 @@ impl DbError {
     #[must_use]
     pub fn is_lock_conflict(&self) -> bool {
         matches!(self, Self::QueryFailed { source } if is_lock_conflict(source))
+    }
+
+    /// `true` for the refusal of a write that waited too long for a lock
+    /// ([`lock_conflict_refusal`], [`bulk_claims_refusal`]). A front end that
+    /// adds its own words to an error, or answers it as a fault, sends this one
+    /// as it is: a client knows it by its whole text
+    /// ([`epigraph_core::lock_conflict::is_answer`]).
+    #[must_use]
+    pub fn is_lock_conflict_refusal(&self) -> bool {
+        matches!(self, Self::Refused { message, .. }
+            if epigraph_core::lock_conflict::is_answer(message))
     }
 
     /// `true` when the statement gave way to a concurrent transaction: a lock

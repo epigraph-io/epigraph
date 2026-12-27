@@ -209,6 +209,37 @@ pub fn deadlock_retry() -> McpError {
     }
 }
 
+/// The text of the refusal of an ingest when as many run as may.
+pub const TOO_MANY_WALKS: &str =
+    "as many documents are being ingested as this server runs at once; nothing was written, send \
+     the same call again later";
+
+/// The text of the refusal of an ingest while another of the same author's runs.
+pub const AUTHOR_WALK_RUNNING: &str =
+    "a document you sent is still being ingested, and this server runs one at a time for each \
+     author; nothing was written, send the same call again later";
+
+/// The answer to an ingest that may not start now, HTTP's 503: the kind is
+/// `unavailable`, with `"retryable": true` beside it. Its code is not
+/// `lock_conflict`: a client that knows that one sends the call again within
+/// seconds, and an ingest takes longer.
+#[must_use]
+pub fn walk_refused(refused: epigraph_service::ingest_walks::WalkRefused) -> McpError {
+    use epigraph_service::ingest_walks::WalkRefused;
+    McpError {
+        code: ErrorCode::INTERNAL_ERROR,
+        message: Cow::from(match refused {
+            WalkRefused::AuthorBusy => AUTHOR_WALK_RUNNING,
+            WalkRefused::Full => TOO_MANY_WALKS,
+        }),
+        data: Some(serde_json::json!({
+            "kind": McpErrorKind::Unavailable.as_str(),
+            "code": null,
+            "retryable": true,
+        })),
+    }
+}
+
 /// `e` with its kind in `data` (backlog 63e7fa8d): the dispatcher's last step
 /// for every kernel tool error, so an error built outside this module's
 /// helpers (rmcp's own constructors, a tool's designed `data` body) still
@@ -363,6 +394,11 @@ use epigraph_service::errors::{
 pub fn internal_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
     if let Some(text) = designed_refusal(&e) {
         log_designed_refusal(&e, &text);
+        // Not a fault, whichever helper the tool answers its errors with: the
+        // same call can be sent again.
+        if epigraph_core::lock_conflict::is_answer(&text) {
+            return refused(epigraph_db::errors::RefusalKind::State, text);
+        }
         return mcp_error(ErrorCode::INTERNAL_ERROR, designed_refusal_kind(&e), text);
     }
     tracing::error!(target: "mcp.internal_error", detail = %e, "internal error");
@@ -908,6 +944,12 @@ pub fn executor_caller_error(
                 || db.is_plan_shape_refusal() =>
         {
             db_caller_error(db)
+        }
+        // A wait for a lock that took too long: retryable, in its own words.
+        epigraph_ingest_executor::IngestExecutorError::Repository(db)
+            if db.is_lock_conflict_refusal() =>
+        {
+            internal_error(db)
         }
         epigraph_ingest_executor::IngestExecutorError::Repository(db)
             if db.is_pair_link_refusal() =>
@@ -1486,6 +1528,17 @@ mod tests {
             preflight.code,
             ErrorCode::INTERNAL_ERROR,
             "#498's system-agent preflight refusal keeps its classification"
+        );
+
+        let busy = executor_caller_error(
+            "workflow ingest",
+            X::Repository(epigraph_db::bulk_claims_refusal()),
+        );
+        assert_eq!(busy.message, epigraph_db::BULK_CLAIMS_RETRY);
+        let data = busy.data.expect("marked");
+        assert_eq!(
+            (&data["code"], &data["retryable"]),
+            (&"lock_conflict".into(), &true.into())
         );
     }
     /// A driver or upstream error handed to `internal_error` stays on the

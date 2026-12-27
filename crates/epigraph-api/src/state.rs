@@ -632,21 +632,8 @@ fn bp_runs_semaphore(limit: usize) -> Arc<tokio::sync::Semaphore> {
     ))
 }
 
-/// How many document walks may run at once over a request pool of
-/// `pool_size` connections ([`AppState::ingest_walks`]): a quarter of it, and
-/// at least one, so 2 of the default 10.
-///
-/// A walk keeps one connection for its whole transaction, which for a large
-/// document is minutes, and the same pool answers every other request. A
-/// quarter leaves at least half of a default pool free even while each running
-/// walk briefly takes a second connection (its preflight reads, an embedding
-/// store). It follows the pool's size, so there is no second setting to keep
-/// in step with `EPIGRAPH_DB_MAX_CONNECTIONS`.
 #[cfg(feature = "db")]
-#[must_use]
-pub fn ingest_walk_limit(pool_size: u32) -> usize {
-    (pool_size / 4).max(1) as usize
-}
+pub use epigraph_service::ingest_walks::ingest_walk_limit;
 
 /// [`AppState::ingest_walks`] for `pool`.
 #[cfg(feature = "db")]
@@ -3442,16 +3429,6 @@ impl Default for ApiConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A quarter of the pool, so the walks never hold most of it, and never
-    /// zero, which would refuse every ingest.
-    #[cfg(feature = "db")]
-    #[test]
-    fn the_walk_limit_is_a_quarter_of_the_pool_and_at_least_one() {
-        for (pool, walks) in [(1, 1), (3, 1), (5, 1), (10, 2), (40, 10)] {
-            assert_eq!(ingest_walk_limit(pool), walks, "a pool of {pool}");
-        }
-    }
 
     #[test]
     fn test_default_config() {

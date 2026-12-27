@@ -1078,7 +1078,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE through migration 207's principal-bound app-callable definer \
          `epigraph_submit_bug_report` on the reporter's STAMPED connection: the definer takes the \
          author from the stamped session and the owner group from the instance's settings row, \
-         never from an argument, and answers only the new row's id and timestamp. Nothing is \
+         never from an argument, and answers only the new row's id and timestamp. Before it, the \
+         stamped principal's own id is read to take that author's claim lock. Nothing is \
          read back to the caller; the viewer is spent on the stamp.",
     ),
     (
@@ -1571,7 +1572,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          no row for a viewer to filter. Its callers follow it with their own find: \
          create_or_get_signed and POST /claims' if_not_exists=false branch with \
          find_by_content_hash_and_agent, which takes the caller's viewer; create_conn_serialized \
-         and consolidate_act_conn with their existing VISIBILITY-EXEMPT write-path probes.",
+         and consolidate_act_conn with their existing VISIBILITY-EXEMPT write-path probes; or, \
+         for the writers that have no find, with their INSERT.",
     ),
     (
         "claim.rs",
@@ -1579,6 +1581,18 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "NO ROW READ. lock_content_hash_agent for a create that dedups on (content_hash, \
          agent_id) and may write a public row: the pair, and the text alone (the lock the \
          creates that dedup on the text take), in lock-key order. It reads no table.",
+    ),
+    (
+        "claim.rs",
+        "lock_claim_author",
+        "NO ROW READ. The agent level of lock_content_hash_agent alone, a transaction-scoped \
+         advisory lock, for a writer that locks rows before it knows its text. It reads no table.",
+    ),
+    (
+        "claim.rs",
+        "lock_claim_any_visibility",
+        "NO ROW READ. lock_claim_create for a row whose visibility is not known yet: both \
+         advisory locks. It reads no table.",
     ),
     (
         "claim.rs",
@@ -1590,20 +1604,78 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
-        "lock_new_content_hash_agents",
-        "WRITE path, discloses nothing. As lock_content_hash_agents, skipping a pair whose \
-         content_hash has a row this session can see and a create of the same declaration may \
-         resolve to (a public one, for a public create): that probe is create_conn's own unlocked \
-         VISIBILITY-EXEMPT dedup find, run on the caller's (ingest's) stamped transaction, and \
-         it decides only which locks to take; the function returns a lock count, never a row.",
+        "lock_new_claims",
+        "WRITE path, discloses nothing. As lock_content_hash_agents, skipping a claim whose id, \
+         or (for one with no id) whose content_hash, has a row this session can see (and, for \
+         a content_hash, a create of the same declaration may resolve to: a public one, for a \
+         public create): those probes are create_with_id_if_absent's ON CONFLICT (id) decision \
+         and create_conn's own unlocked VISIBILITY-EXEMPT dedup find, run on the writer's \
+         transaction. They decide only which locks to take; the function returns a lock count, \
+         never a row.",
     ),
     (
         "claim.rs",
         "lock_pairs_in_key_order",
-        "WRITE path, discloses nothing. The one statement behind lock_content_hash_agents and \
-         lock_new_content_hash_agents: the advisory locks in key order, and (for the latter) \
-         create_conn's VISIBILITY-EXEMPT content-hash probe on the caller's transaction, which \
-         decides only which locks to take. Returns a lock count, never a row.",
+        "WRITE path, discloses nothing. The body of lock_content_hash_agents and \
+         lock_new_claims: the agent and pair advisory locks in key order, a transaction-local \
+         note of the agents locked whole, and (for the latter) the id or content-hash probe of \
+         the create that follows, on the caller's transaction, which decides only which locks to \
+         take. Returns a lock count, never a row.",
+    ),
+    (
+        "claim.rs",
+        "agents_past_the_pair_limit",
+        "NO ROW READ. Decides which agents lock_pairs_in_key_order locks as a whole, from the \
+         lock-table settings and this session's own entries in pg_locks, and takes the bulk slots \
+         of the locks that are left. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "try_bulk_slots",
+        "NO ROW READ. Tries advisory locks (the bulk slots) for agents_past_the_pair_limit, all \
+         or none. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "wait_for_bulk_slots",
+        "NO ROW READ. Waits for advisory locks (the bulk slots) for agents_past_the_pair_limit, \
+         picking them by who holds them in pg_locks. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "refuse_agent_lock_upgrade",
+        "NO ROW READ. Looks in pg_locks for a shared agent lock this session already holds, \
+         before lock_pairs_in_key_order asks for it exclusively. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "share_agents_or_give_up",
+        "NO ROW READ. Takes the agents' shared advisory locks under a short lock_timeout, for \
+         lock_content_hash_agent and lock_pairs_in_key_order. It reads no table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "set_lock_timeout",
+        "NO ROW READ. Sets the transaction-local lock_timeout for share_agents_or_give_up.",
+    ),
+    (
+        "claim.rs",
+        "set_statement_timeout",
+        "NO ROW READ. Sets the transaction-local statement_timeout back after \
+         lock_keys_or_give_up and wait_for_bulk_slots.",
+    ),
+    (
+        "claim.rs",
+        "lock_keys_or_give_up",
+        "NO ROW READ. Takes the pair and text advisory locks by their keys under a short \
+         statement_timeout, for lock_content_hash_agent and lock_pairs_in_key_order. It reads no \
+         table of this schema.",
+    ),
+    (
+        "claim.rs",
+        "lock_keys",
+        "NO ROW READ. Waits for the pair and text advisory locks by their keys, for \
+         lock_keys_or_give_up and lock_pairs_in_key_order. It reads no table of this schema.",
     ),
     (
         "claim.rs",

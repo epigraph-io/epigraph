@@ -732,15 +732,16 @@ async fn a_text_is_locked_when_its_only_row_does_not_count(pool: PgPool) {
         ("lock: own", 0),
         ("lock: live", 0),
     ] {
-        let pair = (ContentHasher::hash(text.as_bytes()).to_vec(), w.writer.0);
+        let new = (
+            None,
+            ContentHasher::hash(text.as_bytes()).to_vec(),
+            w.writer.0,
+        );
         let mut tx = w.app.begin_as(&viewer).await.expect("begin");
-        let taken = ClaimRepository::lock_new_content_hash_agents(
-            &mut tx,
-            &[pair],
-            TenancyDecl::public(w.writer.1),
-        )
-        .await
-        .expect("lock");
+        let taken =
+            ClaimRepository::lock_new_claims(&mut tx, &[new], TenancyDecl::public(w.writer.1))
+                .await
+                .expect("lock");
         assert_eq!(taken, locks, "{text}");
     }
 }

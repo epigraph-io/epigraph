@@ -120,9 +120,13 @@ fn with_note(e: ApiError, note: &str) -> ApiError {
         ApiError::Forbidden { reason } => ApiError::Forbidden {
             reason: format!("{reason}. {note}"),
         },
-        ApiError::Conflict { reason } => ApiError::Conflict {
-            reason: format!("{reason}. {note}"),
-        },
+        // A lost lock conflict says itself that nothing was written, and a
+        // client knows it by its whole text.
+        ApiError::Conflict { reason } if !epigraph_core::lock_conflict::is_answer(&reason) => {
+            ApiError::Conflict {
+                reason: format!("{reason}. {note}"),
+            }
+        }
         other => other,
     }
 }
@@ -288,6 +292,17 @@ mod tests {
             matches!(&invalid, ApiError::BadRequest { message }
                 if message == "bad axis. Nothing was written."),
             "{invalid:?}"
+        );
+        let busy = with_note(
+            from_service(epigraph_service::errors::internal_error(
+                epigraph_db::bulk_claims_refusal(),
+            )),
+            "Nothing was written.",
+        );
+        assert!(
+            matches!(&busy, ApiError::Conflict { reason }
+                if reason == epigraph_db::BULK_CLAIMS_RETRY),
+            "{busy:?}"
         );
         let denied = from_service(ServiceError::Write(DbError::Refused {
             kind: epigraph_db::RefusalKind::Authority,

@@ -24,9 +24,8 @@ use epigraph_mcp::types::{IngestDocumentInlineParams, IngestDocumentParams};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// One compound atom per ingest: the queued walks run detached and
-/// concurrently with the later calls, and two walks writing the same text for
-/// the same author would race on its dedup key.
+/// One compound atom per ingest, so that no ingest finds its text already
+/// stored by the one before it.
 const COMPOUND: [&str; 4] = [
     "The pump failed, but the backup took over.",
     "The valve stuck, and the operator reset it.",
@@ -89,23 +88,32 @@ async fn inline(
     wait: Option<bool>,
 ) -> serde_json::Value {
     let viewer = fixture::public_viewer(pool).await;
-    let r = ingest_document_inline(
-        server,
-        &viewer,
-        IngestDocumentInlineParams {
-            wait,
-            extraction: extraction(doi, atom),
-            visibility: Some("public".to_string()),
-            group_id: None,
-            workflow_id: None,
-            refuse_other_scope_copy: None,
-        },
-        None,
-    )
-    .await
-    .map_err(|e| e.message.to_string())
-    .expect("ingest accepted");
-    body(&r)
+    // One walk at a time for each author: a call that meets the detached walk
+    // of the call before it is refused with nothing written, and sent again.
+    for _ in 0..300 {
+        let sent = ingest_document_inline(
+            server,
+            &viewer,
+            IngestDocumentInlineParams {
+                wait,
+                extraction: extraction(doi, atom),
+                visibility: Some("public".to_string()),
+                group_id: None,
+                workflow_id: None,
+                refuse_other_scope_copy: None,
+            },
+            None,
+        )
+        .await;
+        match sent {
+            Ok(r) => return body(&r),
+            Err(e) if e.message.contains("is still being ingested") => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("ingest accepted: {}", e.message),
+        }
+    }
+    panic!("{doi}: the walk before it did not end in 30 seconds");
 }
 
 fn assert_warns(what: &str, b: &serde_json::Value) {

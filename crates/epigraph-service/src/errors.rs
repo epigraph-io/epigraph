@@ -92,6 +92,17 @@ pub enum ServiceError {
     Fault(Fault),
 }
 
+impl ServiceError {
+    /// Whether this is the refusal of a write that waited too long for a lock
+    /// ([`epigraph_db::DbError::is_lock_conflict_refusal`]): nothing was
+    /// written, and the same call can be sent again.
+    #[must_use]
+    pub fn is_lock_conflict_refusal(&self) -> bool {
+        matches!(self, Self::Repository(e) | Self::Write(e) | Self::Fault(Fault::Db(e))
+            if e.is_lock_conflict_refusal())
+    }
+}
+
 /// The typed cause of a [`ServiceError::Fault`].
 #[derive(Debug, thiserror::Error)]
 pub enum Fault {

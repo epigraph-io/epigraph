@@ -573,3 +573,33 @@ async fn attach(pool: &PgPool, role: &str, agent: Uuid) {
     })
     .await;
 }
+
+/// A report filed while a large ingest of the same agent holds its claim lock is
+/// answered as a conflict to retry, and nothing is filed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_report_behind_a_large_ingest_answers_a_retryable_conflict(pool: PgPool) {
+    let w = world(&pool, true).await;
+    let server = app_role_server(&pool).await;
+    let pairs: Vec<(Vec<u8>, Uuid)> = (0..=epigraph_db::ClaimRepository::MAX_PAIR_LOCKS_PER_AGENT)
+        .map(|i| {
+            let hash = epigraph_crypto::ContentHasher::hash(format!("bulk {i}").as_bytes());
+            (hash.to_vec(), w.reporter)
+        })
+        .collect();
+    let mut bulk = pool.begin().await.expect("begin");
+    epigraph_db::ClaimRepository::lock_content_hash_agents(&mut bulk, &pairs)
+        .await
+        .expect("hold the agent's lock");
+    let refused = submit(&pool, &server, w.reporter, params("behind an ingest"))
+        .await
+        .expect_err("refused");
+    let data = refused.data.expect("marked");
+    assert_eq!(
+        (&data["kind"], &data["code"], &data["retryable"]),
+        (&"conflict".into(), &"lock_conflict".into(), &true.into()),
+        "{data}"
+    );
+    bulk.rollback().await.expect("release");
+    let mine = list(&pool, &server, w.reporter).await.expect("list");
+    assert!(!mine.to_string().contains("behind an ingest"), "{mine}");
+}

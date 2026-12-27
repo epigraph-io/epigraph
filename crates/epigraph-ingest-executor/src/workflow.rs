@@ -1240,6 +1240,126 @@ async fn execute_plan(
         }
     };
 
+    // ── 2b. Ensure author agents ─────────────────────────────────────────
+    // Before the claims' locks (2c), as the document walk does: an ingest of
+    // one kind that held them while it waited here for an author the other
+    // kind was creating would close a cycle.
+    let mut author_agent_map: HashMap<usize, Uuid> = HashMap::new();
+    // Migration 148: a workflow never names a system identity as its author.
+    // The legacy public-constant key is refused before the lookup (never
+    // adopted, never re-minted after a rotation); an author that resolves to a
+    // REGISTERED system agent under any other key is skipped after it. A
+    // skipped author has no `author_agent_map` entry, so its
+    // `author_placeholder` plan edges are skipped below.
+    let registered_system_agents = if extraction.source.authors.is_empty() {
+        Vec::new()
+    } else {
+        epigraph_db::SystemAgentRepository::registered_agent_ids(&mut *conn)
+            .await
+            .map_err(|e| {
+                IngestExecutorError::AgentCreation(format!("system-agent registry read: {e}"))
+            })?
+    };
+    // A group plan's authors are its group's own nodes, except on a claim the
+    // group already credits to the public one; a public plan's are the public
+    // nodes under the name's key, as before. `decl`, not the caller's
+    // declaration: an undeclared new workflow is private too.
+    if decl.visibility_bind().is_none() {
+        return Err(IngestExecutorError::AgentCreation(
+            "the plan's tenancy did not resolve to an owner group".to_string(),
+        ));
+    }
+    let author_group = decl.audience_group();
+    let mut group_authors: Vec<GroupAuthor<'_>> = Vec::new();
+    let mut new_public_authors: Vec<(usize, &str, [u8; 32])> = Vec::new();
+    for (idx, author) in extraction.source.authors.iter().enumerate() {
+        if author.name.is_empty() {
+            continue;
+        }
+        let (_did, pub_key_bytes) =
+            epigraph_crypto::did_key::did_key_for_author(None, &author.name);
+        if epigraph_db::is_reserved_author_key(&pub_key_bytes) {
+            tracing::warn!(
+                target: "ingest.authors",
+                author_index = idx,
+                "skipping an author whose name derives a system agent's legacy key: a document \
+                 cannot name a system identity as its author (migration 148)"
+            );
+            continue;
+        }
+        let existing = AgentRepository::get_by_public_key(&mut *conn, &pub_key_bytes)
+            .await
+            .map_err(|e| IngestExecutorError::AgentCreation(format!("author lookup: {e}")))?;
+        if let Some(existing) = &existing {
+            if registered_system_agents.contains(&Uuid::from(existing.id)) {
+                tracing::warn!(
+                    target: "ingest.authors",
+                    author_index = idx,
+                    "skipping an author that resolves to a registered system agent: a document \
+                     cannot name a system identity as its author (migration 148)"
+                );
+                continue;
+            }
+        }
+        if author_group.is_some() {
+            group_authors.push(GroupAuthor {
+                idx,
+                name: &author.name,
+                public: existing,
+            });
+            continue;
+        }
+        match existing {
+            Some(existing) => {
+                author_agent_map.insert(idx, existing.id.into());
+            }
+            None => new_public_authors.push((idx, &author.name, pub_key_bytes)),
+        }
+    }
+    if !new_public_authors.is_empty() {
+        // Every ingest takes this lock before it creates an author's node, all
+        // at once and in one order, and looks again under it.
+        let locks: Vec<String> = new_public_authors
+            .iter()
+            .map(|(_, name, _)| {
+                IngestAuthorRepository::name_lock(None, &author_name_identity(name))
+            })
+            .collect();
+        IngestAuthorRepository::lock_identities_conn(&mut *conn, &locks).await?;
+    }
+    for (idx, name, pub_key_bytes) in new_public_authors {
+        let author_agent = epigraph_core::Agent::new(pub_key_bytes, Some(name.to_string()));
+        // The name-derived key's private half is computable from the name: the
+        // node is an identifier, never a signer (backlog bfc2eff8). A node
+        // another writer committed since the lookup above is taken as it is.
+        let (node, _created) =
+            AgentRepository::create_or_get_declaring_conn(&mut *conn, &author_agent, true)
+                .await
+                .map_err(|e| IngestExecutorError::AgentCreation(format!("author create: {e}")))?;
+        author_agent_map.insert(idx, node.id.into());
+    }
+    let mut kept_authors: HashMap<(usize, Uuid), Uuid> = HashMap::new();
+    if let Some(group) = author_group {
+        // A group plan always has a caller: the caller-less entry point
+        // declares public, and a group it would inherit is refused above.
+        let caller = caller.ok_or(IngestExecutorError::CallerUnidentified)?;
+        let nodes = group_author_nodes(&mut *conn, caller, group, plan, &group_authors).await?;
+        author_agent_map.extend(nodes.own);
+        kept_authors = nodes.kept;
+    }
+
+    // ── 2c. The new claims' dedup locks ─────────────────────────────────
+    // All at once, in key order, after the authors and before the workflow row
+    // and every claim row (`ClaimRepository::lock_content_hash_agent`,
+    // "Deadlocks"), so two walks do not both insert one claim under a fresh id
+    // (step 5).
+    let new_claims: Vec<(Option<Uuid>, Vec<u8>, Uuid)> = plan
+        .claims
+        .iter()
+        .map(|planned| (Some(planned.id), planned.content_hash.to_vec(), author_id))
+        .collect();
+    ClaimRepository::lock_new_claims(&mut *conn, &new_claims, decl).await?;
+
     // ── 3. Insert workflow row (idempotent) ──────────────────────────────
     // The parent is resolved in ONE place, shared with the authority check
     // (`WorkflowRepository::ingest_anchors`): the named parent at
@@ -1330,94 +1450,6 @@ async fn execute_plan(
         false
     };
 
-    // ── 4. Ensure author agents ──────────────────────────────────────────
-    let mut author_agent_map: HashMap<usize, Uuid> = HashMap::new();
-    // Migration 148: a workflow never names a system identity as its author.
-    // The legacy public-constant key is refused before the lookup (never
-    // adopted, never re-minted after a rotation); an author that resolves to a
-    // REGISTERED system agent under any other key is skipped after it. A
-    // skipped author has no `author_agent_map` entry, so its
-    // `author_placeholder` plan edges are skipped below.
-    let registered_system_agents = if extraction.source.authors.is_empty() {
-        Vec::new()
-    } else {
-        epigraph_db::SystemAgentRepository::registered_agent_ids(&mut *conn)
-            .await
-            .map_err(|e| {
-                IngestExecutorError::AgentCreation(format!("system-agent registry read: {e}"))
-            })?
-    };
-    // A group plan's authors are its group's own nodes, except on a claim the
-    // group already credits to the public one; a public plan's are the public
-    // nodes under the name's key, as before. `decl`, not the caller's
-    // declaration: an undeclared new workflow is private too.
-    if decl.visibility_bind().is_none() {
-        return Err(IngestExecutorError::AgentCreation(
-            "the plan's tenancy did not resolve to an owner group".to_string(),
-        ));
-    }
-    let author_group = decl.audience_group();
-    let mut group_authors: Vec<GroupAuthor<'_>> = Vec::new();
-    for (idx, author) in extraction.source.authors.iter().enumerate() {
-        if author.name.is_empty() {
-            continue;
-        }
-        let (_did, pub_key_bytes) =
-            epigraph_crypto::did_key::did_key_for_author(None, &author.name);
-        if epigraph_db::is_reserved_author_key(&pub_key_bytes) {
-            tracing::warn!(
-                target: "ingest.authors",
-                author_index = idx,
-                "skipping an author whose name derives a system agent's legacy key: a document \
-                 cannot name a system identity as its author (migration 148)"
-            );
-            continue;
-        }
-        let existing = AgentRepository::get_by_public_key(&mut *conn, &pub_key_bytes)
-            .await
-            .map_err(|e| IngestExecutorError::AgentCreation(format!("author lookup: {e}")))?;
-        if let Some(existing) = &existing {
-            if registered_system_agents.contains(&Uuid::from(existing.id)) {
-                tracing::warn!(
-                    target: "ingest.authors",
-                    author_index = idx,
-                    "skipping an author that resolves to a registered system agent: a document \
-                     cannot name a system identity as its author (migration 148)"
-                );
-                continue;
-            }
-        }
-        if author_group.is_some() {
-            group_authors.push(GroupAuthor {
-                idx,
-                name: &author.name,
-                public: existing,
-            });
-            continue;
-        }
-        let agent_uuid: Uuid = if let Some(existing) = existing {
-            existing.id.into()
-        } else {
-            let author_agent = epigraph_core::Agent::new(pub_key_bytes, Some(author.name.clone()));
-            // The name-derived key's private half is computable from the name:
-            // the node is an identifier, never a signer (backlog bfc2eff8).
-            let created = AgentRepository::create_seed_derived_conn(&mut *conn, &author_agent)
-                .await
-                .map_err(|e| IngestExecutorError::AgentCreation(format!("author create: {e}")))?;
-            created.id.into()
-        };
-        author_agent_map.insert(idx, agent_uuid);
-    }
-    let mut kept_authors: HashMap<(usize, Uuid), Uuid> = HashMap::new();
-    if let Some(group) = author_group {
-        // A group plan always has a caller: the caller-less entry point
-        // declares public, and a group it would inherit is refused above.
-        let caller = caller.ok_or(IngestExecutorError::CallerUnidentified)?;
-        let nodes = group_author_nodes(&mut *conn, caller, group, plan, &group_authors).await?;
-        author_agent_map.extend(nodes.own);
-        kept_authors = nodes.kept;
-    }
-
     // ── 5. Walk planned claims: dedup-by-id ─────────────────────────────
     let mut claims_ingested = 0_usize;
     let mut claims_skipped_dedup = 0_usize;
@@ -1430,15 +1462,8 @@ async fn execute_plan(
     // `id_map` holds the id each planned claim is STORED under, which is the
     // planned one unless this session cannot read the row that has it
     // (`create_with_id_or_readable_twin_conn`); everything below links the
-    // stored id. The dedup locks come first, in key order, so two walks do not
-    // both insert such a claim.
+    // stored id. Its dedup lock is held since step 2c.
     let mut reused_ids: Vec<Uuid> = Vec::new();
-    let pairs: Vec<(Vec<u8>, Uuid)> = plan
-        .claims
-        .iter()
-        .map(|planned| (planned.content_hash.to_vec(), author_id))
-        .collect();
-    ClaimRepository::lock_new_content_hash_agents(&mut *conn, &pairs, decl).await?;
 
     for planned in &plan.claims {
         // A claim the plan names twice is stored once.
@@ -1469,7 +1494,7 @@ async fn execute_plan(
             truth,
             &labels,
             decl,
-            None,
+            key.map(|k| k.attest_claim(&planned.content_hash)),
         )
         .await?;
 

@@ -116,6 +116,21 @@ pub async fn ingest_document_inline(
     .await
 }
 
+/// The author's permit for one document walk
+/// ([`EpiGraphMcpFull::ingest_walks`]), or the refusal at once
+/// ([`crate::errors::walk_refused`]).
+async fn walk_permit(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    auth: Option<&epigraph_auth::AuthContext>,
+) -> Result<epigraph_service::ingest_walks::WalkPermit, McpError> {
+    let author = server.write_identity(auth, viewer).await?.agent_id();
+    server.ingest_walks.try_start(author).map_err(|refused| {
+        tracing::warn!(%author, ?refused, "document ingest refused");
+        crate::errors::walk_refused(refused)
+    })
+}
+
 /// The two full-document ingest tools' answer: the request the service crate
 /// prepares, then its walk waited for (the DEFAULT, backlog 81d8afe0) or
 /// detached (an explicit `wait: false`).
@@ -135,8 +150,11 @@ async fn ingest_answer(
     let (prepared, viewer) = prepare_ingest(server, viewer, tool, extraction, options, auth)
         .await
         .map_err(from_service)?;
+    // After every refusal the preflight makes, so this one never hides one. A
+    // queued walk keeps its permit until it ends.
+    let permit = walk_permit(server, &viewer, auth).await?;
     if !prepared.waits() {
-        return success_json(&prepared.queue(server, viewer, auth, ()));
+        return success_json(&prepared.queue(server, viewer, auth, permit));
     }
     let answer = crate::errors::with_correlation_id("ingest_document", async {
         prepared
@@ -145,15 +163,23 @@ async fn ingest_answer(
             .map_err(from_service)
     })
     .await
-    .map_err(|e| McpError {
-        code: e.code,
-        message: std::borrow::Cow::from(format!(
-            "{}. {}",
-            e.message,
-            prepared.nothing_written_note()
-        )),
-        data: e.data,
+    .map_err(|e| {
+        // It says itself that nothing was written, and a client knows it by its
+        // whole text.
+        if epigraph_core::lock_conflict::is_answer(&e.message) {
+            return e;
+        }
+        McpError {
+            code: e.code,
+            message: std::borrow::Cow::from(format!(
+                "{}. {}",
+                e.message,
+                prepared.nothing_written_note()
+            )),
+            data: e.data,
+        }
     })?;
+    drop(permit);
     success_json(&answer)
 }
 
@@ -227,6 +253,7 @@ pub async fn ingest_document_spine(
     params: IngestDocumentSpineParams,
     auth: Option<&epigraph_auth::AuthContext>,
 ) -> Result<CallToolResult, McpError> {
+    let _permit = walk_permit(server, viewer, auth).await?;
     let answer = crate::errors::with_correlation_id("ingest_document_spine", async {
         ingest_document_spine_request(server, viewer, params, auth)
             .await

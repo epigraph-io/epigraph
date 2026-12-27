@@ -25,6 +25,7 @@
 //! answers it as the caller's error rather than a server fault.
 
 use crate::errors::DbError;
+use crate::repos::claim::ClaimRepository;
 use chrono::{DateTime, Utc};
 use epigraph_crypto::ContentHasher;
 use uuid::Uuid;
@@ -185,7 +186,15 @@ pub struct BugReportRepository;
 impl BugReportRepository {
     /// File `report` as the principal `conn` is stamped with.
     ///
+    /// Takes the report's claim lock before the call, as the Rust claim writers
+    /// do: a report filed while a large ingest of the same author runs, or while
+    /// another writer has the lock of the same text, is refused after
+    /// [`ClaimRepository::AGENT_LOCK_WAIT`]. The definer takes the same lock
+    /// itself (migration 527), which is then no wait.
+    ///
     /// # Errors
+    /// The retryable lock-conflict refusal
+    /// ([`DbError::is_lock_conflict_refusal`]) after that wait;
     /// [`DbError::Refused`] for every `BUGnn:` refusal (not configured, empty
     /// or oversized input, unbound or system caller, rate limit); the claims
     /// trigger's own refusals (OPL01, OPL02, ROL01) as their named variants;
@@ -194,8 +203,15 @@ impl BugReportRepository {
         conn: &mut sqlx::PgConnection,
         report: &BugReportInput,
     ) -> Result<BugReportReceipt, DbError> {
+        let author: Option<Uuid> = sqlx::query_scalar("SELECT public.epigraph_principal_id()")
+            .fetch_one(&mut *conn)
+            .await?;
         let content = report.content();
         let content_hash = ContentHasher::hash(content.as_bytes());
+        // Without one the definer refuses the call (BUG01).
+        if let Some(author) = author {
+            ClaimRepository::lock_content_hash_agent(&mut *conn, &content_hash, author).await?;
+        }
         let evidence_hash = ContentHasher::hash(report.evidence_text().as_bytes());
         let (claim_id, submitted_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
             "SELECT claim_id, submitted_at FROM public.epigraph_submit_bug_report( \

@@ -60,16 +60,24 @@ before their find, so concurrent first creates serialize rather than both
 inserting. The other find-then-insert writers of the pair take the same lock
 before their find: the legacy content-hash creates (`ClaimRepository::create`,
 `create_conn`, `create_with_tx`) and `consolidate_act_conn`'s existing-merge
-probe. Writers that do not take it:
-the unconditional INSERTs, which have no find (`create_strict`, supersede,
-`evolve_step`, `batch_create`, hypothesis creation, raw-SQL fixtures); the
-deterministic-id paths (`create_with_id_if_absent` and the ingest-executor's
-workflow `add_step`, which dedup only on their primary key through
-`ON CONFLICT (id)` and not on the pair at all, so a random-id `create_or_get`
-of the same pair by the same agent, earlier or concurrent, still leaves a
-second row); and the policy-challenge route, whose find is scoped to the
-`policy:challenge` label and which serializes its own callers under a separate
-lock. A row from one of those is not deduplicated by the lock.
+probe. So does every other Rust writer that INSERTs a claim (backlog 5ff7a0c9),
+before its INSERT: the unconditional ones (`create_strict`, supersede,
+`evolve_step`, `batch_create`), the deterministic-id ones
+(`create_with_id_if_absent`, which the document and workflow ingests and
+hypothesis creation use, and the ingest-executor's workflow `add_step`) and the
+policy-challenge route. A find made under the lock therefore sees their rows,
+also while they run. A public legacy create resolves to any agent's public row
+of the text, so it takes the text's lock (the same lock with a nil id in the
+agent's place) and a create by id does as it does; a writer of a row that may be
+public takes the pair's and the text's. Those writers still have no find of the
+pair themselves:
+one that writes a pair which already has a row leaves a second row. From 527 the
+bug-report intake's database function takes the pair's lock too, on the same
+keys, and has no find either. Raw-SQL fixtures take none. A bulk writer with
+more than 1,024 new pairs takes one lock on the agent with the most of them
+instead of one per pair (`lock_content_hash_agent`, "Two levels"). A text's lock
+has no such stand-in: a public ingest holds one per new claim. Every bulk writer
+first takes its share of the lock table ("Bulk slots" there).
 
 **Do not re-add the full constraint.** A bare `ADD CONSTRAINT` fails on the
 duplicates (most are supersession history, which a full UNIQUE would force us
@@ -8418,6 +8426,18 @@ the commit that closes it. No block is open.
   review. The claims arm's index is 525's: an index file holds one statement (below). Undo:
   `docs/runbooks/526-undo.sql`. **Deploy order:** after 417; no binary depends on it. **Validated on
   a throwaway database when written.**
+
+- **527**: `bug_report_dedup_lock` (backlog 5ff7a0c9, in part). `epigraph_submit_bug_report` (272's
+  body) takes the claim dedup lock of its `(content_hash, author)` pair, on the keys of
+  `ClaimRepository::lock_content_hash_agent` (the author's in shared mode, then the pair's), once
+  the input is checked and before the per-reporter lock; so a create of the same text by the same
+  agent that runs beside a report waits for it. The row is private, so it takes no lock on the text
+  alone. The lock is all it adds: the signature, the answer (a repeated report is filed again),
+  every check, the owner, the grants and the `search_path` are unchanged. A change of the Rust helper's keys re-states
+  this function. Refuses (55000) over any body but 272's. Pinned by
+  `epigraph-db/tests/bug_report_takes_the_dedup_lock.rs`, which compares the locks both sides take.
+  Undo: `docs/runbooks/527-undo.sql` (md5-guarded, idempotent), BEFORE `272-undo.sql`. **Deploy
+  order:** after 272; none against the binaries. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

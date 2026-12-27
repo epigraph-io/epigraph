@@ -334,10 +334,10 @@ struct DbSite {
 const DB_REGISTER: &[DbSite] = &[
     // The bug-report intake's evidence -> claim edge (migration 211, backlog
     // 2d60f619): a database function, so no transport key. Its live
-    // definition is 272's (which adds the intake marker, backlog e690866c,
-    // and leaves the edge INSERT as 211 wrote it).
+    // definition is 527's (272 adds the intake marker, backlog e690866c, and
+    // 527 the claim's dedup lock; both leave the edge INSERT as 211 wrote it).
     DbSite {
-        migration: "272_bug_report_intake_marker.sql",
+        migration: "527_bug_report_dedup_lock.sql",
         function: "epigraph_submit_bug_report",
         count: 1,
         status: Unsigned(NO_KEY_DB_FUNCTION),

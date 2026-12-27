@@ -350,7 +350,9 @@ impl IngestAuthorRepository {
     /// after it: another ingest may have committed the node meanwhile.
     ///
     /// # Errors
-    /// `DbError::QueryFailed` if the statement fails.
+    /// [`crate::errors::lock_conflict_refusal`] when another ingest kept one of
+    /// them for the session's whole `statement_timeout`; `DbError::QueryFailed`
+    /// if the statement fails.
     pub async fn lock_identities_conn(
         conn: &mut sqlx::PgConnection,
         identities: &[String],
@@ -362,7 +364,8 @@ impl IngestAuthorRepository {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
                 .bind(format!("epigraph:ingest-author:{identity}"))
                 .execute(&mut *conn)
-                .await?;
+                .await
+                .map_err(crate::errors::lock_wait_error)?;
         }
         Ok(())
     }
