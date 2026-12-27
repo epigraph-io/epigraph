@@ -8214,6 +8214,16 @@ the commit that closes it. No block is open.
   and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/499-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
+- **508**: `membership_cleanup_conflict_undoes_removal` (backlog 8d720490, part 3). Re-states 488's
+  `epigraph_community_member_clear_folds()` with one arm more: a deadlock, a serialization failure
+  or an unavailable lock (40P01, 40001, 55P03) in the cleanup is raised again, so the whole removal
+  is undone and can be repeated, as a cancelled statement (57014) already is. Any other error stays
+  a WARNING and the membership ends. What the cleanup deletes, the trigger, the owner and the ACL
+  are 488's. Refuses (55000, nothing changed) unless the live body is 488's. No row is changed.
+  Pinned by `epigraph-db/tests/membership_cleanup_conflict_508.rs` and
+  `epigraph-api/tests/community_membership_scope_test.rs`. **Deploy order:** none against the
+  binaries. Undo: `docs/runbooks/508-undo.sql`, before `488-undo.sql`. **Validated on throwaway
+  databases only.**
 
 
 
