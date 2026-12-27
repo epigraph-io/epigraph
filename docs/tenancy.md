@@ -2880,6 +2880,7 @@ a future change to any of these tables can be checked against it.
 | `evidence.embedding_3072` | → `NULL` | **not restored** — see the gap below |
 | `evidence_embeddings` (per-space vectors, migration 449) | rows **DELETED** | **no** |
 | `evidence.properties` | → `'{}'`; ciphertext to `evidence_encryption.encrypted_properties` | yes |
+| `provenance_log.patch_payload`, `.content_hash` of the rows about the claim and its sealed evidence that the claim's owner group holds | → a placeholder derived from the row's id; ciphertext inside `claim_encryption.encrypted_properties` | yes; who acted, when and the kind of act never change (migration 519) |
 | `triples`, `entity_mentions`, `experiment_entity_mentions`, `reasoning_traces`, `challenges`, `experiment_triples` | rows **DELETED** | **no** — re-extraction is a separate, explicit operation |
 | `harvester_fragments.content_text`, `.context_window` (before migration 354 only) | blanked, including a fragment cited by claims outside the plan | **no, and not recoverable** — the fragment text *is* the source. Since 354 the table is dropped and the seal has no such step. |
 

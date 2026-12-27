@@ -2274,6 +2274,28 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          authority for knowing WHICH claims are sealed is §6.6's, checked in the route.",
     ),
     (
+        "seal_ledger.rs",
+        "ledger_rows_conn",
+        "READ of the `provenance_log` rows a seal covers: those about the claims named and about \
+         their evidence that the claim's owner group holds. Reached only through \
+         `seal_manifest_items_conn`, whose entry gives the authority: the admin of a seal plan \
+         encrypts every such row, so a viewer's predicate must not narrow the set.",
+    ),
+    (
+        "seal_ledger.rs",
+        "seal_ledger_rows_conn",
+        "WRITE: puts the rows `ledger_rows_conn` serves in their sealed form. Called only by \
+         `seal_claims_conn`, bounded to the claims it sealed, in its maintenance transaction; \
+         migration 519's trigger admits the change only for a sealed record.",
+    ),
+    (
+        "seal_ledger.rs",
+        "restore_ledger_rows_conn",
+        "WRITE: puts back the rows an unseal carries, bounded to the claims it restored, and \
+         refuses when a sealed row of those claims is left. Called only by `unseal_claims_conn` in \
+         its maintenance transaction. It returns nothing a viewer could be shown.",
+    ),
+    (
         "privatization.rs",
         "unseal_claims_conn",
         "WRITE, and the widest one in this module: it writes CLIENT-SUPPLIED plaintext into \

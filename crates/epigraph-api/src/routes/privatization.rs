@@ -757,7 +757,8 @@ pub struct SealManifestEntry {
     pub content: String,
     /// `claims.labels`.
     pub labels: Vec<String>,
-    /// `claims.properties`.
+    /// `claims.properties`, carrying the claim's provenance-ledger rows
+    /// (`epigraph_db::repos::seal_ledger`). Encrypt it whole.
     pub properties: serde_json::Value,
     /// Every `claim_versions` row.
     pub versions: Vec<ManifestVersion>,
@@ -930,7 +931,7 @@ pub struct UnsealCommitEntry {
     pub content_hash_b64: String,
     /// The restored `claims.labels`.
     pub labels: Vec<String>,
-    /// The restored `claims.properties`.
+    /// The decrypted properties, whole as the seal manifest served them.
     pub properties: serde_json::Value,
     /// The restored `claim_versions` rows.
     pub versions: Vec<UnsealCommitVersionEntry>,
