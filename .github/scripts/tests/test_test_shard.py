@@ -987,15 +987,69 @@ class Workflow(unittest.TestCase):
             self.assertEqual(job.get("if"), self.LIGHT_IF, name)
         self.assertEqual(self.jobs["plan"]["outputs"]["mode"], "${{ steps.plan.outputs.mode }}")
 
-    def test_msrv_is_skipped_on_light_heads_unless_labelled(self):
+    def msrv_jobs(self):
         import yaml
 
         with open(os.path.join(os.path.dirname(WORKFLOW), "msrv.yml")) as fh:
-            msrv = yaml.safe_load(fh)
-        cond = msrv["jobs"]["msrv"]["if"]
-        self.assertIn("!startsWith(github.head_ref, 'fix/triage-')", cond)
-        self.assertIn("'ci:full'", cond)
+            return yaml.safe_load(fh)["jobs"]
+
+    def test_msrv_is_skipped_on_light_heads_unless_labelled(self):
+        jobs = self.msrv_jobs()
+        self.assertEqual(set(jobs), {"check", "msrv"})
+        for name, job in jobs.items():
+            self.assertIn("!startsWith(github.head_ref, 'fix/triage-')", job["if"], name)
+            self.assertIn("'ci:full'", job["if"], name)
         self.assertEqual(ts.LIGHT_BRANCHES, ("fix/triage-*",))
+
+    def test_msrv_legs_leave_no_package_out(self):
+        import tomllib
+
+        check = self.msrv_jobs()["check"]
+        self.assertIs(check["strategy"]["fail-fast"], False)
+        legs = {leg["leg"]: leg["args"].split() for leg in check["strategy"]["matrix"]["include"]}
+        self.assertEqual(set(legs), {"db-mcp", "rest", "api-features", "cli-features"})
+        # `rest` is the workspace without exactly the packages `db-mcp` names.
+        named = legs["db-mcp"]
+        self.assertEqual(set(named[0::2]), {"-p"})
+        packages = named[1::2]
+        excluded = [word for package in packages for word in ("--exclude", package)]
+        self.assertEqual(legs["rest"], ["--workspace", *excluded])
+        self.assertEqual(legs["api-features"], ["-p", "epigraph-api", "--features", "genai,tls"])
+        self.assertEqual(legs["cli-features"], ["-p", "epigraph-cli", "--features", "genai"])
+        # cargo leaves out, without a word, a target whose required-features are
+        # off. A named package has only its own default features to rely on, so
+        # it must have no such target; one that gains some moves to `rest`.
+        crates = os.path.join(HERE, "..", "..", "..", "crates")
+        for package in packages:
+            with open(os.path.join(crates, package, "Cargo.toml"), "rb") as fh:
+                manifest = tomllib.load(fh)
+            self.assertEqual(manifest["package"]["name"], package)
+            for kind in ("bin", "test", "example", "bench"):
+                for target in manifest.get(kind, []):
+                    self.assertNotIn("required-features", target, f"{package}: {target.get('name')}")
+        [run] = [s["run"] for s in check["steps"] if "$ARGS" in s.get("run", "")]
+        self.assertIn('cargo "+$MSRV" check $ARGS --all-targets --locked', run)
+
+    def test_msrv_summary_is_red_unless_every_leg_succeeded(self):
+        import subprocess
+
+        jobs = self.msrv_jobs()
+        summary = jobs["msrv"]
+        self.assertEqual(summary["name"], "Build on the declared rust-version")
+        self.assertEqual(summary["needs"], "check")
+        # Without a status function a failed leg would skip this job, and a
+        # skipped check reads as a pass.
+        self.assertIn("!cancelled()", summary["if"])
+        self.assertNotIn("continue-on-error", jobs["check"])
+        [step] = summary["steps"]
+        self.assertEqual(step["env"], {"RESULT": "${{ needs.check.result }}"})
+        for result in ("success", "failure", "cancelled", "skipped", ""):
+            code = subprocess.run(
+                ["bash", "-e", "-c", step["run"]],
+                env={**os.environ, "RESULT": result},
+                capture_output=True,
+            ).returncode
+            self.assertEqual(code == 0, result == "success", result)
 
     def test_plan_outputs_are_the_ones_the_jobs_read(self):
         outputs = set(self.jobs["plan"]["outputs"])

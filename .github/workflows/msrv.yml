@@ -47,8 +47,18 @@ concurrency:
 # there). dtolnay/rust-toolchain picks the channel from the ref name, which
 # pinning by SHA defeats, so the toolchain is passed explicitly.
 jobs:
-  msrv:
-    name: Build on the declared rust-version
+  # The checks run as parallel legs, each on its own runner. In sequence they
+  # took 45 to 60 minutes, and a run whose first two checks had passed was cut
+  # off at the 60-minute limit during the third.
+  #
+  # Nearly all of the time is type-checking the workspace's own test targets, so
+  # the workspace check itself is split too: `db-mcp` names two packages and
+  # `rest` is the whole workspace without the same two. A new package lands in
+  # `rest` by itself. The two halves together build every unit (same features,
+  # same profile) that one `--workspace --all-targets` check builds.
+  # tests/test_test_shard.py holds the legs to that.
+  check:
+    name: MSRV check (${{ matrix.leg }})
     # Not on the burndown's fix/triage-* pull requests (operator ruling
     # 2026-11-27, "light CI on fix PRs"; ci.yml LIGHT PLAN): they reach main
     # only through a staging PR, which runs this check when it touches a
@@ -56,6 +66,21 @@ jobs:
     if: ${{ !startsWith(github.head_ref, 'fix/triage-') || contains(github.event.pull_request.labels.*.name, 'ci:full') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      # Each leg reports its own errors, whatever the others do.
+      fail-fast: false
+      matrix:
+        # The feature sets are the ones ci.yml's lint-features job checks; none
+        # is on by default.
+        include:
+          - leg: db-mcp
+            args: -p epigraph-db -p epigraph-mcp
+          - leg: rest
+            args: --workspace --exclude epigraph-db --exclude epigraph-mcp
+          - leg: api-features
+            args: -p epigraph-api --features genai,tls
+          - leg: cli-features
+            args: -p epigraph-cli --features genai
     env:
       # The sqlx macros read the checked-in .sqlx cache; no database here.
       SQLX_OFFLINE: "true"
@@ -68,14 +93,32 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
-      - name: Check the workspace on the floor
+        with:
+          key: ${{ matrix.leg }}
+      - name: Check on the floor
         # `+<version>` so a rust-toolchain file, should one be added, cannot
-        # silently substitute another toolchain. The feature sets are the ones
-        # ci.yml's lint-features job checks; none is on by default.
+        # silently substitute another toolchain. ARGS is unquoted on purpose:
+        # it is the leg's list of words above.
         env:
           MSRV: ${{ steps.msrv.outputs.version }}
+          ARGS: ${{ matrix.args }}
         run: |
           cargo "+$MSRV" --version
-          cargo "+$MSRV" check --workspace --all-targets --locked
-          cargo "+$MSRV" check -p epigraph-api --features genai,tls --all-targets --locked
-          cargo "+$MSRV" check -p epigraph-cli --features genai --all-targets --locked
+          cargo "+$MSRV" check $ARGS --all-targets --locked
+
+  # One result for all legs, under the name the check had as a single job. A leg
+  # that failed, was cut off or never ran makes it red. `!cancelled()`, not
+  # `always()`: see ci.yml's `test` job.
+  msrv:
+    name: Build on the declared rust-version
+    needs: check
+    if: ${{ !cancelled() && (!startsWith(github.head_ref, 'fix/triage-') || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every leg succeeded
+        env:
+          RESULT: ${{ needs.check.result }}
+        run: |
+          echo "legs: $RESULT"
+          [ "$RESULT" = success ]
