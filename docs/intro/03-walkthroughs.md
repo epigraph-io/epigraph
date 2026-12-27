@@ -358,8 +358,9 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    - its own claim, with its author and content, was retracted or replaced. The
      server refuses a packet for such a claim;
    - a current claim that names it, or the current one that replaced such a claim,
-     waits for review or was rejected in review, whether it is the commit's own or not. The server refuses a packet whose
-     text waits, and a text that a reviewer rejected is not stored again by a run.
+     waits for review or was rejected in review, whether it is the commit's own or
+     not. The server refuses a packet whose text waits, and a text that a reviewer
+     rejected is not stored again by a run.
 
    The refusal says what to do, counts the claims and lists the first ten, each
    with its author, and with its first line beside the commit's when the text is
@@ -404,7 +405,8 @@ properties include `source`, `commit_hash`, `commit_type`, `scope` and `files_ch
    claim is the commit's own and not current, or waits for review, the server
    refuses the commit after the repository and PR nodes were written, with a message
    that names the commit. The PR node is not checked beforehand: when another client
-   repeats a run whose PR claim is no longer current, the server refuses that node.
+   repeats a run whose PR claim is no longer current or waits for review, the server
+   refuses that node.
    Two runs of one pull request at the
    same moment with tokens of different principals can still store a commit twice.
    A run without `--pr-ingest` does not ask.
