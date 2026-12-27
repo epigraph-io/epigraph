@@ -480,8 +480,9 @@ INGEST_NOTICE_PREFIX = "notice:"
 # author wrote, email addresses included.
 NOT_LOGGED = "(not logged)"
 UNLOGGED_OPTIONS = ("--pr-title", "--pr-body")
-# Loose on purpose, since a log needs no text with an `@` in it.
-_ADDRESS = re.compile(r"[^\s<>()\[\]\"',;]+(?:@|%40|&#64;|&commat;)[^\s<>()\[\]\"',;]+", re.IGNORECASE)
+# Loose on purpose, since a log needs no text with an `@` in it. What precedes
+# the `@` is bounded, or the search takes the square of the length of a long word.
+_ADDRESS = re.compile(r"[^\s<>()\[\]\"',;]{1,256}(?:@|%40|&#64;|&commat;)[^\s<>()\[\]\"',;]+", re.IGNORECASE)
 
 def argv_for_log(argv: list[str]) -> str:
     """The command line without the PR's title and body."""
