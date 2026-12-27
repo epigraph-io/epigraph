@@ -160,8 +160,8 @@ pub async fn select_recent_seeds(
                SELECT id FROM claims
                WHERE is_current
                  AND last_match_scan_at IS NULL
-                 AND GREATEST(created_at, candidate_decided_at)
-                     > now() - make_interval(secs => $1)
+                 AND (created_at > now() - make_interval(secs => $1)
+                      OR candidate_decided_at > now() - make_interval(secs => $1))
                UNION
                SELECT id FROM claims
                WHERE id = ANY($6)
