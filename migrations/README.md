@@ -8222,26 +8222,6 @@ the commit that closes it. No block is open.
   and `epigraph-api/tests/events_after_cursor.rs`. Undo: `docs/runbooks/499-undo.sql` (roll the
   binary back first). **Deploy order:** before the binary that serves `after`; without it only
   `after` requests fail. **Validated on a throwaway database when written.**
-- **508**: `membership_cleanup_conflict_undoes_removal` (backlog 8d720490, part 3). Re-states 488's
-  `epigraph_community_member_clear_folds()` with one arm more: a deadlock, a serialization failure
-  or an unavailable lock (40P01, 40001, 55P03) in the cleanup is raised again, so the whole removal
-  is undone and can be repeated, as a cancelled statement (57014) already is. Any other error stays
-  a WARNING and the membership ends. What the cleanup deletes, the trigger, the owner and the ACL
-  are 488's. Refuses (55000, nothing changed) unless the live body is 488's. No row is changed.
-  Pinned by `epigraph-db/tests/membership_cleanup_conflict_508.rs` and
-  `epigraph-api/tests/community_membership_scope_test.rs`. **Deploy order:** none against the
-  binaries. Undo: `docs/runbooks/508-undo.sql`, before `488-undo.sql`. **Validated on throwaway
-  databases only.**
-
-- **506**: `workflow_executions_no_app_delete` (backlog f4d3d65f, a follow-up of 485). The
-  application role loses DELETE on `workflow_executions`, because no code deletes an execution; it
-  keeps SELECT, INSERT and UPDATE. No row, policy or function changes. Pinned by
-  `epigraph-db/tests/tasks_maintenance_only_485.rs` and `app_role_table_lockdown.rs`. Undo:
-  `docs/runbooks/506-undo.sql`, in any order. **Deploy order:** none. **Validated on a throwaway
-  database when written.**
-
-
-
 - **500**: `relation_registry_agent_links` (backlog 0bd0d926, partial). The SQL mirror of the Rust
   relation registry (416) gains `OPERATED_BY` and `MANUFACTURED_BY` (agent -> agent, belief-neutral,
   no PROV-O term, structural verbs, enforced on write), and `associated_with` and `tests_hypothesis`
@@ -8272,6 +8252,7 @@ the commit that closes it. No block is open.
   `epigraph-cli/tests/operator_merge_authors.rs`. Undo: `docs/runbooks/503-undo.sql`, before
   476's, which refuses (55000) while 503 is in place. **Deploy order:** after 476, none against
   the binaries. **Validated on throwaway databases only.**
+
 - **504**: `groups_reseal_overdue_count`. NEW definer `epigraph_groups_reseal_overdue()`: how many
   groups of the instance have a `reseal_required_at` more than seven days old, the number the
   `epigraph_groups_reseal_required` gauge shows. It counts every group and returns that one number:
@@ -8284,6 +8265,34 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/504-undo.sql` (idempotent), in any order. **Validated on a throwaway database
   when written.**
 
+- **506**: `workflow_executions_no_app_delete` (backlog f4d3d65f, a follow-up of 485). The
+  application role loses DELETE on `workflow_executions`, because no code deletes an execution; it
+  keeps SELECT, INSERT and UPDATE. No row, policy or function changes. Pinned by
+  `epigraph-db/tests/tasks_maintenance_only_485.rs` and `app_role_table_lockdown.rs`. Undo:
+  `docs/runbooks/506-undo.sql`, in any order. **Deploy order:** none. **Validated on a throwaway
+  database when written.**
+
+- **507**: `restatement_log_quiet_failure` (backlog 8c1cd095, a follow-up of 486). Re-states 486's
+  `epigraph_edges_record_public_restatement()`: a record that fails is reported with a WARNING, so
+  the statement's text stays out of the server log at the default `log_min_error_statement`, and
+  `client_min_messages = error` on the function keeps it from the client. Which links are recorded,
+  the triggers, the table, the owner and the grants do not change; each recorded row still takes one
+  subtransaction, and the header says why. Refuses (55000) over a body that is neither 486's nor its
+  own; where 486 was undone it changes nothing. Pinned by
+  `epigraph-db/tests/public_restatement_log_486.rs`. Undo: `docs/runbooks/507-undo.sql`, before or
+  after 486's. **Deploy order:** after 486, in the same run or later; none against the binaries.
+  **Validated on throwaway databases only.**
+
+- **508**: `membership_cleanup_conflict_undoes_removal` (backlog 8d720490, part 3). Re-states 488's
+  `epigraph_community_member_clear_folds()` with one arm more: a deadlock, a serialization failure
+  or an unavailable lock (40P01, 40001, 55P03) in the cleanup is raised again, so the whole removal
+  is undone and can be repeated, as a cancelled statement (57014) already is. Any other error stays
+  a WARNING and the membership ends. What the cleanup deletes, the trigger, the owner and the ACL
+  are 488's. Refuses (55000, nothing changed) unless the live body is 488's. No row is changed.
+  Pinned by `epigraph-db/tests/membership_cleanup_conflict_508.rs` and
+  `epigraph-api/tests/community_membership_scope_test.rs`. **Deploy order:** none against the
+  binaries. Undo: `docs/runbooks/508-undo.sql`, before `488-undo.sql`. **Validated on throwaway
+  databases only.**
 
 ## `-- no-transaction` migrations
 

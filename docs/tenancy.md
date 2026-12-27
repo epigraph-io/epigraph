@@ -2821,7 +2821,8 @@ follow-up plan is previewed. If the rescan **cannot complete**, the plan is stil
 **The restatement log.** Since migration 486 a `decomposes_to` or `derived_from`
 link written between two claims of which exactly one is public also leaves a row
 in `public_restatement_log`: ids, owners, which end is the group's, and who wrote
-it. It refuses nothing, and no route or tool reads it. It exists to measure which
+it (`writer_agent`, `db_role` and `application_name`, a free text the client
+sets). It refuses nothing, and no route or tool reads it. It exists to measure which
 writers make such links. Read it on the maintenance DSN:
 
 ```sql
@@ -2839,7 +2840,11 @@ SELECT l.relationship, l.private_end, l.operation, l.db_role, l.writer_agent,
 ```
 
 A `derived_from` whose `private_end` is `source` is a group's claim that cites a
-public one as its origin. Nothing prunes the table: a maintenance login may read
+public one as its origin. `recorded_at` is the start of the writing transaction,
+so `GROUP BY recorded_at, writer_agent` shows how many rows one transaction
+recorded; each took a subtransaction (migration 507's header). A record that
+fails leaves a server-log WARNING, `public_restatement_log: one row was not
+recorded`, and no row. Nothing prunes the table: a maintenance login may read
 and add rows, and only the table's owner may delete them.
 
 A `seal` plan that costs an author access to their own claims needs
