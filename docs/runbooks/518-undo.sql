@@ -8,8 +8,9 @@
 -- WHAT IT LEAVES:
 --   * every such edge written while 518 was applied stays without a factor
 --     (the mint runs on INSERT and on a candidate's commit only).
---   * the factors `factor-audit --class C2 --apply` deleted. Those come back
---     only through `factor-audit-reverse` on that run's manifest.
+--   * the factors `factor-audit --class D2 --apply` re-keyed, and those
+--     `--class C2 --apply` deleted. Those come back only through
+--     `factor-audit-reverse` on each run's manifest.
 --   * 518's `_sqlx_migrations` row; delete it as well if 518 is to be
 --     re-applied by `epigraph-migrate`:
 --       DELETE FROM _sqlx_migrations WHERE version = 518;

@@ -18,8 +18,11 @@
 --   * `edge_to_factor_type` keeps both rows: graph views, clustering and the
 --     atlas flow read it for edge weights.
 --   * Factors minted before 518 are NOT deleted, and BP reads them until they
---     are. `epigraph-operator factor-audit --class C2` lists them (dry run by
---     default) and deletes them with a manifest that reverses the run:
+--     are. `epigraph-operator factor-audit --class D2`, then `--class C2`
+--     (each a dry run by default, each with a manifest that reverses it):
+--     D2 passes a factor that holds the slot of a parallel belief-carrying
+--     edge to that edge, C2 deletes the others. One that another class
+--     describes (C1, C3, D, E) stays until that class is run.
 --     `docs/runbooks/factor-audit.md`.
 --   * `REGENERATE_EDGE_FACTORS_SQL` (repos/claim, the dedup and supersede
 --     cascades) skips the two in the same change.

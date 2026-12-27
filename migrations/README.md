@@ -8221,7 +8221,7 @@ the commit that closes it. No block is open.
   match is exact: `DERIVED_FROM` is a different relationship, and it and `derives_from` still mint.
   `edge_to_factor_type` keeps both rows (graph views read it for weights), and
   `REGENERATE_EDGE_FACTORS_SQL` and the operator tools' `mints_factor_sql` change with it. No table,
-  policy, grant or row changes; existing factors stay until `factor-audit --class C2` removes them.
+  policy, grant or row changes; existing factors stay until `factor-audit --class D2`, then `--class C2`, re-keys or removes them.
   **Precondition** (`55000`, nothing changed): 417's body, `f081aa665438adec8835ea4e416ce80a`.
   Pinned by `epigraph-db/tests/neutral_relations_mint_no_factor_518.rs`. Undo:
   `docs/runbooks/518-undo.sql` (518 before 417). **Deploy order:** none against the binaries.
