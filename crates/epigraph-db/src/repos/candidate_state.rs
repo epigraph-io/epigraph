@@ -596,7 +596,7 @@ impl CandidateStateRepository {
     ///
     /// Each arm carries the keyset, the order and the limit itself, and names
     /// the state as a literal, so a partial index `(created_at, id) WHERE
-    /// candidate_state = 'candidate'` serves it (migration 511 on `claims`, 512
+    /// candidate_state = 'candidate'` serves it (migration 525 on `claims`, 526
     /// on `edges`).
     ///
     /// # Errors

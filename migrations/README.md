@@ -8314,19 +8314,6 @@ the commit that closes it. No block is open.
   binaries. Undo: `docs/runbooks/508-undo.sql`, before `488-undo.sql`. **Validated on throwaway
   databases only.**
 
-- **511**: `idx_claims_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
-  `claims (created_at, id) WHERE candidate_state = 'candidate'`, which serves the claims arm of the
-  review queue's page, as 512 serves the edge arm. Undo: `docs/runbooks/511-undo.sql`.
-  **Deploy order:** after 417; no binary depends on it. **Validated on a throwaway database when
-  written.**
-
-- **512**: `idx_edges_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
-  `edges (created_at, id) WHERE candidate_state = 'candidate'`, which serves the edge arm of the
-  review queue's page (`CandidateStateRepository::list_queue`). It holds only the edges waiting for
-  review. The claims arm's index is 511's: an index file holds one statement (below). Undo:
-  `docs/runbooks/512-undo.sql`. **Deploy order:** after 417; no binary depends on it. **Validated on
-  a throwaway database when written.**
-
 - **514**: `widening_repair_record_maintenance_only` (backlog wave M1222-245). The maintenance
   replay of a publicize, a share or a privatization plan's revert keeps the ids of the claims
   downstream in two unattributed `security_events` rows: `cascade.widening_continued`, and
@@ -8339,6 +8326,19 @@ the commit that closes it. No block is open.
   `docs/runbooks/514-undo.sql`. **Deploy order:** before, or with, the binary. Policy DDL under
   `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a
   throwaway database when written.**
+
+- **525**: `idx_claims_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
+  `claims (created_at, id) WHERE candidate_state = 'candidate'`, which serves the claims arm of the
+  review queue's page, as 526 serves the edge arm. Undo: `docs/runbooks/525-undo.sql`.
+  **Deploy order:** after 417; no binary depends on it. **Validated on a throwaway database when
+  written.**
+
+- **526**: `idx_edges_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
+  `edges (created_at, id) WHERE candidate_state = 'candidate'`, which serves the edge arm of the
+  review queue's page (`CandidateStateRepository::list_queue`). It holds only the edges waiting for
+  review. The claims arm's index is 525's: an index file holds one statement (below). Undo:
+  `docs/runbooks/526-undo.sql`. **Deploy order:** after 417; no binary depends on it. **Validated on
+  a throwaway database when written.**
 
 ## `-- no-transaction` migrations
 

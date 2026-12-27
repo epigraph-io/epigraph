@@ -91,11 +91,11 @@ const INDEX_MIGRATIONS: &[(&str, &str)] = &[
     ("358_shifted_to_edge_type.sql", "edges_shifted_to_pair_uniq"),
     // Backlog d24e7189: the review queue's claim pages, then its edge pages.
     (
-        "511_idx_claims_candidate_queue.sql",
+        "525_idx_claims_candidate_queue.sql",
         "idx_claims_candidate_queue",
     ),
     (
-        "512_idx_edges_candidate_queue.sql",
+        "526_idx_edges_candidate_queue.sql",
         "idx_edges_candidate_queue",
     ),
 ];
