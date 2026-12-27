@@ -583,6 +583,27 @@ async fn a_link_refuses_its_operator_and_marks_a_legacy_parent(pool: PgPool) {
     b.done(&pool).await;
 }
 
+/// Whether `role`'s session comes to wait on a lock of this kind, within 4 s.
+async fn waits_on(pool: &PgPool, role: &str, wait_event: &str) -> bool {
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE usename = $1 AND wait_event_type = 'Lock' \
+                               AND wait_event = $2)",
+        )
+        .bind(role)
+        .bind(wait_event)
+        .fetch_one(pool)
+        .await
+        .expect("activity");
+        if waiting {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
 /// The listed rows are locked before they are read: a record of a person that
 /// another transaction is writing when the run starts is seen, not missed.
 #[sqlx::test(migrations = "../../migrations")]
@@ -607,21 +628,7 @@ async fn a_change_in_progress_is_waited_for_and_seen(pool: PgPool) {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn epigraph-operator");
-    let mut waiting = false;
-    for _ in 0..200 {
-        waiting = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                             WHERE usename = $1 AND wait_event_type = 'Lock')",
-        )
-        .bind(&b.role)
-        .fetch_one(&pool)
-        .await
-        .expect("activity");
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let waiting = waits_on(&pool, &b.role, "transactionid").await;
     tx.commit().await.expect("commit");
     let out = child.wait_with_output().expect("wait");
     let said = String::from_utf8_lossy(&out.stdout);
@@ -629,6 +636,64 @@ async fn a_change_in_progress_is_waited_for_and_seen(pool: PgPool) {
     assert_eq!(out.status.code(), Some(3), "{said}");
     assert!(said.contains("it has an ORCID"), "{said}");
     assert_eq!(types(&pool, &[id]).await, ["human"]);
+    b.done(&pool).await;
+}
+
+/// The reversal waits for a role attachment in progress and then sees it. An
+/// attachment takes two advisory locks, so each is also held alone here: the
+/// reversal waits on both.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reversal_waits_for_an_attachment_in_progress(pool: PgPool) {
+    let b = Bench::new(&pool, "epigraph_maintenance").await;
+    let id = agent(&pool, "about to be attached", None).await;
+    let plan = b.plan(&[id], "software_agent");
+    let (r, manifest) = b.apply(&[id], "software_agent", "1", &plan);
+    r.expect(0, &["APPLIED"]);
+    let undo = |extra: &[&str]| {
+        b.command(&["--reverse", "--manifest", &manifest])
+            .args(extra)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn epigraph-operator")
+    };
+
+    for lock in ["epigraph.operator_links", "epigraph.role_agents"] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(lock)
+            .execute(&mut *tx)
+            .await
+            .expect("hold one lock");
+        let child = undo(&[]);
+        let waited = waits_on(&pool, &b.role, "advisory").await;
+        tx.commit().await.expect("commit");
+        let out = child.wait_with_output().expect("wait");
+        assert!(waited, "the reversal does not wait on {lock}");
+        assert_eq!(out.status.code(), Some(0), "a dry run once {lock} is free");
+    }
+
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "INSERT INTO role_agents (role, agent_id, reason) \
+         SELECT key, $1, 'test' FROM platform_roles ORDER BY key LIMIT 1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .expect("attach");
+    let child = undo(&["--apply"]);
+    let waited = waits_on(&pool, &b.role, "advisory").await;
+    tx.commit().await.expect("commit");
+    let out = child.wait_with_output().expect("wait");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        waited,
+        "the reversal does not wait for the attachment: {said}"
+    );
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(said.contains("attached to a role since the run"), "{said}");
+    assert_eq!(types(&pool, &[id]).await, ["software_agent"]);
     b.done(&pool).await;
 }
 
