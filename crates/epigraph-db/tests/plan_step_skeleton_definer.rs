@@ -172,7 +172,8 @@ async fn the_skeleton_masks_every_claim_the_caller_did_not_name(pool: PgPool) {
     );
 }
 
-/// A withdrawn `step_follows` is no successor (migration 523): the plan-order
+/// A withdrawn `step_follows`, or one that is not committed, is no successor
+/// (migration 523): the plan-order
 /// readers walk the ones in force, and an outcome report orders a plan as they do.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_withdrawn_order_link_is_no_successor(pool: PgPool) {
@@ -215,18 +216,23 @@ async fn a_withdrawn_order_link_is_no_successor(pool: PgPool) {
     let viewer = epigraph_db::Viewer::resolve(&pool, agent)
         .await
         .expect("viewer");
-    for (valid_to, successors, order) in [
-        ("NULL", vec![1], [b, a]),
-        ("now() + interval '1 hour'", vec![1], [b, a]),
-        ("now() - interval '1 minute'", vec![], [a, b]),
+    // An uncommitted link beside the withdrawn one, in the last case.
+    let uncommitted = "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                          relationship, candidate_state) \
+                       SELECT source_id, source_type, target_id, target_type, relationship, \
+                              'candidate' FROM edges WHERE id = $1";
+    let valid_to = |at: &str| format!("UPDATE edges SET valid_to = {at} WHERE id = $1");
+    for (change, successors, order) in [
+        (valid_to("NULL"), vec![1], [b, a]),
+        (valid_to("now() + interval '1 hour'"), vec![1], [b, a]),
+        (valid_to("now() - interval '1 minute'"), vec![], [a, b]),
+        (uncommitted.to_string(), vec![], [a, b]),
     ] {
-        sqlx::query(&format!(
-            "UPDATE edges SET valid_to = {valid_to} WHERE id = $1"
-        ))
-        .bind(edge)
-        .execute(&pool)
-        .await
-        .expect("valid_to");
+        sqlx::query(&change)
+            .bind(edge)
+            .execute(&pool)
+            .await
+            .expect(&change);
         let got: Vec<i32> = sqlx::query_scalar(
             "SELECT successors FROM public.epigraph_plan_step_skeleton($1, $2) \
               WHERE claim_id = $3",
@@ -237,13 +243,13 @@ async fn a_withdrawn_order_link_is_no_successor(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .expect("skeleton");
-        assert_eq!(got, successors, "valid_to {valid_to}");
+        assert_eq!(got, successors, "{change}");
         let mut conn = pool.acquire().await.expect("acquire");
         let steps =
             epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut conn, &viewer, workflow)
                 .await
                 .expect("plan_step_claim_ids");
-        assert_eq!(steps, order, "valid_to {valid_to}: what a report indexes");
+        assert_eq!(steps, order, "{change}: what a report indexes");
     }
 }
 

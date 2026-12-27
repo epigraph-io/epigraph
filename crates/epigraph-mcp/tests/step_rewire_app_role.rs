@@ -537,19 +537,44 @@ async fn delete_step_retires_the_membership_and_leaves_a_world_owned_claim(pool:
 /// the row stays as it was.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_withdrawn_prev_to_next_is_not_in_the_way_of_the_insert(pool: PgPool) {
-    let wf = legacy_workflow(&pool).await;
-    let (s0, s1, s2) = (wf.steps[0].0, wf.steps[1].0, wf.steps[2].0);
-    let retracted = sqlx::query(
+    insert_past(
+        pool,
         "UPDATE edges SET valid_to = now() - interval '1 hour' \
           WHERE source_id = $1 AND target_id = $2 AND relationship = 'step_follows'",
+        "valid_to < now()",
     )
-    .bind(s0)
-    .bind(s1)
-    .execute(&pool)
-    .await
-    .expect("retract s0 -> s1 (privileged)")
-    .rows_affected();
-    assert_eq!(retracted, 1, "fixture shape");
+    .await;
+}
+
+/// Nor is one that is not committed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_uncommitted_prev_to_next_is_not_in_the_way_of_the_insert(pool: PgPool) {
+    insert_past(
+        pool,
+        "WITH gone AS (DELETE FROM edges WHERE source_id = $1 AND target_id = $2 \
+                          AND relationship = 'step_follows' RETURNING 1) \
+         INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            candidate_state) \
+         SELECT $1, 'claim', $2, 'claim', 'step_follows', 'candidate' FROM gone",
+        "candidate_state = 'candidate'",
+    )
+    .await;
+}
+
+/// `change` makes the legacy chain's one `s0 -> s1` link ($1, $2) a row that
+/// orders nothing (`left` selects it): the insert between them goes through and
+/// leaves that row.
+async fn insert_past(pool: PgPool, change: &str, left: &str) {
+    let wf = legacy_workflow(&pool).await;
+    let (s0, s1, s2) = (wf.steps[0].0, wf.steps[1].0, wf.steps[2].0);
+    let changed = sqlx::query(change)
+        .bind(s0)
+        .bind(s1)
+        .execute(&pool)
+        .await
+        .expect("change s0 -> s1 (privileged)")
+        .rows_affected();
+    assert_eq!(changed, 1, "fixture shape");
     let workflow_id: Uuid =
         sqlx::query_scalar("SELECT id FROM workflows WHERE canonical_name = $1")
             .bind(&wf.name)
@@ -587,16 +612,16 @@ async fn a_withdrawn_prev_to_next_is_not_in_the_way_of_the_insert(pool: PgPool) 
     let after = order().await;
     assert_eq!(after.len(), 4, "{after:?}");
     assert_eq!([after[0], after[2], after[3]], [s0, s1, s2], "{after:?}");
-    let withdrawn: i64 = sqlx::query_scalar(
+    let kept: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
-            AND relationship = 'step_follows' AND valid_to < now()",
-    )
+            AND relationship = 'step_follows' AND {left}"
+    ))
     .bind(s0)
     .bind(s1)
     .fetch_one(&pool)
     .await
     .expect("count");
-    assert_eq!(withdrawn, 1, "the withdrawn row is left");
+    assert_eq!(kept, 1, "the row is left");
 }
 
 /// Operator default W12-OD2, revised when workflow writes moved to the
