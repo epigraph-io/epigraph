@@ -49,7 +49,8 @@ pub(super) const EDGE_POTENTIAL_SQL: &str = r"CASE WHEN m.ft = 'mutual_exclusion
                     END";
 
 /// Whether the edge aliased `l`, already known to be an in-force
-/// claim-to-claim edge of a mapped relationship other than `decomposes_to`,
+/// claim-to-claim edge of a mapped relationship the mint does not skip
+/// (`epigraph_db::repos::factor::mints_factor_sql`),
 /// couples its claims `ls` and `lt`: the rest of the mint's conditions
 /// (`REGENERATE_EDGE_FACTORS_SQL`, epigraph-db). An edge that fails it can
 /// hold no factor.
@@ -62,8 +63,8 @@ pub(super) const COUPLES_SQL: &str = r"NOT (l.relationship = 'same_as' AND l.pro
 /// aliased `e`, is re-keyed to; NULL when there is none.
 ///
 /// A candidate is an edge the mint would mint for (in force, claim to claim,
-/// committed with committed, current endpoints, neither a decomposition nor a
-/// dedup identity edge) on the factor's pair, either way round, whose
+/// committed with committed, current endpoints, not of a relationship the mint
+/// skips, not a dedup identity edge) on the factor's pair, either way round, whose
 /// relationship maps to the factor's type. Of several, in order: one with the
 /// same readers as `e` (BP serves a factor only to a viewer who can read its
 /// source edge, `FactorRepository::load_bp_scope`), one of the same
@@ -80,7 +81,7 @@ pub(super) fn target_edge_sql() -> String {
                 OR (l.source_id = f.variable_ids[2] AND l.target_id = f.variable_ids[1]) )
              AND lft.factor_type = f.factor_type
              AND {in_force}
-             AND lower(l.relationship) <> 'decomposes_to'
+             AND {mints}
              AND {COUPLES_SQL}
            ORDER BY
              (CASE WHEN e.visibility::text = 'public' OR l.visibility::text = 'public'
@@ -98,6 +99,7 @@ pub(super) fn target_edge_sql() -> String {
              l.created_at, l.id
            LIMIT 1)",
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE.replace("e.", "l."),
+        mints = epigraph_db::repos::factor::mints_factor_sql("l"),
     )
 }
 
@@ -115,7 +117,7 @@ pub(super) async fn uncoupled_edges(conn: &mut PgConnection) -> anyhow::Result<B
            JOIN claims lt ON lt.id = l.target_id
           CROSS JOIN LATERAL edge_to_factor_type(l.relationship) ft
           WHERE l.source_type = 'claim' AND l.target_type = 'claim'
-            AND lower(l.relationship) <> 'decomposes_to'
+            AND {mints}
             AND ft.factor_type IS NOT NULL
             AND {in_force}
             AND {COUPLES_SQL}
@@ -124,6 +126,7 @@ pub(super) async fn uncoupled_edges(conn: &mut PgConnection) -> anyhow::Result<B
                                AND k.variable_ids = ARRAY[LEAST(l.source_id, l.target_id),
                                                           GREATEST(l.source_id, l.target_id)])",
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE.replace("e.", "l."),
+        mints = epigraph_db::repos::factor::mints_factor_sql("l"),
     ))
     .fetch_all(&mut *conn)
     .await

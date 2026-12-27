@@ -11922,7 +11922,8 @@ async fn canonical_chain(
 /// with the trigger's). Like the trigger since 262 it mints no factor for a
 /// `decomposes_to` edge (atom-level belief SPEC §6.2, D3: a decomposition is
 /// not a BP coupling), so a mark or a supersession that moves a decomposition
-/// does not put one back. Like the mint since 417 it mints none for an edge
+/// does not put one back; like the mint since 518 it mints none for a
+/// `refines` or `derived_from` edge. Like the mint since 417 it mints none for an edge
 /// that is not committed or whose endpoint is not (backlog d24e7189): a
 /// candidate couples nothing until it is committed. A dedup identity edge is skipped (the act writes it after retiring
 /// the duplicate, so it never had one). One factor per `(factor_type, pair)`,
@@ -11981,6 +11982,9 @@ const REGENERATE_EDGE_FACTORS_SQL: &str = r#"-- VISIBILITY-EXEMPT: WRITE path, o
                 AND NOT (e.relationship = 'same_as' AND e.properties ? 'dedup')
                 -- 262's trigger skip: no factor for a decomposition.
                 AND lower(e.relationship) <> 'decomposes_to'
+                -- 518's: none for a neutral relationship either
+                -- (`repos::factor::mints_factor_sql` states both).
+                AND e.relationship NOT IN ('refines', 'derived_from')
                 AND COALESCE(s.is_current, true) AND COALESCE(t.is_current, true)
                 -- 417's trigger skip: no factor for a candidate or rejected
                 -- edge or endpoint (backlog d24e7189).

@@ -270,7 +270,7 @@ async fn seed(pool: &PgPool) -> Fx {
     let e_c2 = edge(pool, k[1], k[2], "corroborates", "{}").await;
     let e_c3 = edge(pool, k[2], k[3], "enables", "{}").await;
     let e_d = edge(pool, k[3], k[4], "supports", "{}").await;
-    let e_b = edge(pool, k[4], k[5], "refines", "{}").await;
+    let e_b = edge(pool, k[4], k[5], "specializes", "{}").await;
     let mut regen = Vec::new();
     for e in [e_c1, e_c2, e_c3] {
         regen.push((e, factor_of(pool, e).await.1));
@@ -824,7 +824,7 @@ async fn factor_audit_rekeys_a_stranded_factor_and_class_d_never_deletes_it(pool
     }
     // Two directional relationships on one pair: one slot, keyed on the first.
     let old = edge(&pool, k[0], k[1], "supports", "{}").await;
-    let live = edge(&pool, k[1], k[0], "refines", "{}").await;
+    let live = edge(&pool, k[1], k[0], "specializes", "{}").await;
     let (stranded, _) = factor_of(&pool, old).await;
     // A framed factor, stranded the same way.
     let old_framed = edge(&pool, k[2], k[3], "corroborates", "{}").await;
@@ -911,7 +911,8 @@ async fn factor_audit_rekeys_a_stranded_factor_and_class_d_never_deletes_it(pool
                 .contains("CLASS\tD2_edge_retracted_pair_live\t2\tre-key")
             && r.stdout
                 .contains("MEASURED-AS\tD2_edge_retracted_pair_live\tD_edge_retracted\t2\t")
-            && r.stdout.contains("REKEY\tsupports -> refines\t1\t1 with")
+            && r.stdout
+                .contains("REKEY\tsupports -> specializes\t1\t1 with")
             && line_with(
                 &r.stdout,
                 "WITH-FRAME\tD2_edge_retracted_pair_live\t1\t",
@@ -931,7 +932,7 @@ async fn factor_audit_rekeys_a_stranded_factor_and_class_d_never_deletes_it(pool
         "the review names the target"
     );
     retract(&pool, live).await;
-    let next = edge(&pool, k[0], k[1], "refines", "{}").await;
+    let next = edge(&pool, k[0], k[1], "specializes", "{}").await;
     let refused = dir.join("refused.jsonl");
     let r = audit(&dsn, operator, "D2", &refused, Some(&dry));
     assert!(
@@ -959,12 +960,12 @@ async fn factor_audit_rekeys_a_stranded_factor_and_class_d_never_deletes_it(pool
     assert_eq!(
         potential,
         serde_json::json!({
-            "forward_strength": 0.6, "reverse_strength": 0.2, "source_var": k[0].to_string(),
+            "forward_strength": 0.55, "reverse_strength": 0.15, "source_var": k[0].to_string(),
         }),
         "the in-force edge's own potential"
     );
     assert_eq!(row["properties"]["edge_source_id"], k[0].to_string());
-    assert_eq!(row["properties"]["relationship"], "refines");
+    assert_eq!(row["properties"]["relationship"], "specializes");
     let (key, potential, row) = factor_row(&pool, framed).await;
     assert_eq!(key, live_framed.to_string());
     assert_eq!(potential, serde_json::json!({"strength": 0.42}));
@@ -1778,6 +1779,112 @@ async fn factor_audit_refuses_one_stranded_edge_in_place_of_another(pool: PgPool
         r.show()
     );
     assert_eq!(factors(&pool).await, before, "nothing is written");
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}
+
+/// Migration 518: a `refines` or `derived_from` edge mints no factor, and the
+/// ones minted before it are class C2. A dry run lists them and writes
+/// nothing; the apply deletes them and mints none back; the edge that lost its
+/// slot to one is named (`FREED-SLOT-EDGES`); the reversal restores each row.
+/// A `DERIVED_FROM` factor is a different relationship's and stays `OK`, and a
+/// retracted `refines` edge's factor is still re-keyed to the pair's live edge
+/// (D2), not deleted.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_c2_takes_the_factors_of_neutral_relationships(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let (author, _) = fixture::seed_agent_with_group(&pool, "author").await;
+    let mut k = Vec::new();
+    for i in 0..10 {
+        k.push(fixture::seed_public_claim(&pool, author, &format!("neutral claim {i}")).await);
+    }
+    // A factor as the mint wrote it before 518.
+    let old_mint = |e: Uuid, rel: &'static str, fwd: f64, rev: f64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO factors (factor_type, variable_ids, potential, description, properties) \
+                 SELECT 'directional_support', \
+                        ARRAY[LEAST(e.source_id, e.target_id), GREATEST(e.source_id, e.target_id)], \
+                        jsonb_build_object('forward_strength', $3::float8, 'reverse_strength', \
+                                           $4::float8, 'source_var', e.source_id::text), \
+                        format('Auto-generated from %s edge %s', $2::text, e.id), \
+                        jsonb_build_object('source_edge_id', e.id, 'relationship', $2::text, \
+                                           'edge_source_id', e.source_id, 'edge_target_id', e.target_id) \
+                   FROM edges e WHERE e.id = $1 RETURNING id",
+            )
+            .bind(e)
+            .bind(rel)
+            .bind(fwd)
+            .bind(rev)
+            .fetch_one(&pool)
+            .await
+            .expect("a factor minted before 518")
+        }
+    };
+    let e_ref = edge(&pool, k[0], k[1], "refines", "{}").await;
+    let f_ref = old_mint(e_ref, "refines", 0.6, 0.2).await;
+    // Loses its slot to the `refines` factor, as it did before 518.
+    let parallel = edge(&pool, k[0], k[1], "supports", "{}").await;
+    let e_der = edge(&pool, k[2], k[3], "derived_from", "{}").await;
+    let f_der = old_mint(e_der, "derived_from", 0.5, 0.15).await;
+    let e_upper = edge(&pool, k[4], k[5], "DERIVED_FROM", "{}").await;
+    let (f_upper, _) = factor_of(&pool, e_upper).await;
+    let e_sup = edge(&pool, k[6], k[7], "supports", "{}").await;
+    let (f_sup, _) = factor_of(&pool, e_sup).await;
+    let e_gone = edge(&pool, k[8], k[9], "refines", "{}").await;
+    let f_gone = old_mint(e_gone, "refines", 0.6, 0.2).await;
+    let e_live = edge(&pool, k[8], k[9], "supports", "{}").await;
+    retract(&pool, e_gone).await;
+    let before = factors(&pool).await;
+
+    let dir = scratch_dir();
+    let dry = dir.join("c2.jsonl");
+    let r = audit(&dsn, operator, "C2", &dry, None);
+    assert!(
+        r.code == 0
+            && r.stdout.contains("SELECTED-FACTORS\t2\n")
+            && r.stdout.contains("FREED-SLOT-EDGES\t1\t"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(factors(&pool).await, before, "a dry run writes nothing");
+    assert_eq!(
+        manifest_line(&dry, f_ref)["freed_slot_edge_ids"],
+        serde_json::json!([parallel.to_string()]),
+        "the review names the edge the delete leaves without a factor"
+    );
+    manifest_line(&dry, f_der);
+
+    let applied = dir.join("c2-apply.jsonl");
+    let r = audit(&dsn, operator, "C2", &applied, Some(&dry));
+    assert!(
+        r.code == 0 && r.stdout.contains("deleted: 2"),
+        "{}",
+        r.show()
+    );
+    let mut left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM factors")
+        .fetch_all(&pool)
+        .await
+        .expect("factors");
+    left.sort();
+    let mut want = vec![f_upper, f_sup, f_gone];
+    want.sort();
+    assert_eq!(left, want, "both are deleted and none is minted back");
+
+    let rev = reverse(&dsn, operator, &applied, true);
+    assert_eq!(rev.code, 0, "{}", rev.show());
+    assert_eq!(factors(&pool).await, before, "the reversal is exact");
+
+    let d2 = dir.join("d2.jsonl");
+    let r = audit(&dsn, operator, "D2", &d2, None);
+    assert!(
+        r.code == 0 && r.stdout.contains("SELECTED-FACTORS\t1\n"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(manifest_line(&d2, f_gone)["rekey_to"], e_live.to_string());
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
 }

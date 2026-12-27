@@ -28,7 +28,7 @@
 //! | `A2_unparseable_source_edge` | has a `source_edge_id` that is not a uuid |
 //! | `B_dangling_edge` | names an edge that does not exist |
 //! | `C1_pair_mismatch` | is not exactly its edge's sorted claim pair (or the edge is not claim-to-claim) |
-//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads |
+//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads, or would be `OK` but names a `refines` or `derived_from` edge (which mints none since migration 518) |
 //! | `C3_potential_mismatch` | has a potential other than today's mapping (with the cross-source matcher's score override) |
 //! | `D2_edge_retracted_pair_live` | would be C3 or D, names an edge no longer in force, and another in-force edge maps to the same type on the same pair |
 //! | `D_edge_retracted` | names an edge that is no longer in force |
@@ -80,7 +80,7 @@
 //!   the general K3 mint ([`epigraph_db::ClaimRepository::regenerate_superseded_edge_factors_conn`],
 //!   the body of the edge INSERT trigger over the listed edges), one edge at a
 //!   time in the trigger's order (`created_at`, then id). An edge whose slot
-//!   `(type, pair, frame)` another factor holds, whose relationship maps to no
+//!   `(type, pair, frame)` another factor holds, whose relationship mints no
 //!   factor any more, or with a non-current endpoint, mints nothing; the run
 //!   reports it (`REGENERATED-NONE`).
 //! * D2: keep the row and re-key it, in place, to the slot's in-force edge
@@ -181,7 +181,7 @@
 
 use super::factor_rekey::{self, ReaderChange, Rekey};
 use anyhow::{anyhow, bail, Context};
-use epigraph_db::repos::factor::bp_readable_factor_sql;
+use epigraph_db::repos::factor::{bp_readable_factor_sql, mints_factor_sql};
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -367,6 +367,7 @@ fn classify_sql(restrict: bool) -> String {
                            OR lower(j.relationship) = 'decomposes_to' THEN 'C2_type_mismatch'
                          WHEN j.potential <> j.map_pot THEN 'C3_potential_mismatch'
                          WHEN NOT j.edge_in_force THEN 'D_edge_retracted'
+                         WHEN NOT {mints} THEN 'C2_type_mismatch'
                          ELSE 'OK' END AS base_cls,
                     lower(COALESCE(j.properties->>'relationship', '')) = 'decomposes_to'
                       OR lower(COALESCE(j.relationship, '')) = 'decomposes_to' AS kit_x,
@@ -400,6 +401,7 @@ fn classify_sql(restrict: bool) -> String {
         potential = factor_rekey::EDGE_POTENTIAL_SQL,
         mapping = factor_rekey::EDGE_MAPPING_SQL,
         target = factor_rekey::target_edge_sql(),
+        mints = mints_factor_sql("j"),
     )
 }
 
@@ -607,7 +609,7 @@ async fn fetch_selected(
            LEFT JOIN claims lt ON lt.id = l.target_id
           CROSS JOIN LATERAL edge_to_factor_type(l.relationship) ft
           WHERE l.source_type = 'claim' AND l.target_type = 'claim'
-            AND lower(l.relationship) <> 'decomposes_to'
+            AND {mints}
             AND ft.factor_type = s.factor_type
             AND {in_force}
             AND NOT (l.id = ANY($2))
@@ -615,6 +617,7 @@ async fn fetch_selected(
           ORDER BY s.id, l.id",
         couples = factor_rekey::COUPLES_SQL,
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE.replace("e.", "l."),
+        mints = mints_factor_sql("l"),
     ))
     .bind(&ids)
     .bind(&coupled_after)

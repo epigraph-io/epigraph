@@ -63,6 +63,13 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
    edge still holds, which `UNCOUPLED-EDGES` does not. Neither number shows a
    slot held by a `decomposes_to` row.
 
+   After migration 518, class C2 also takes the factors of `refines` and
+   `derived_from` edges, which mint none any more. Regeneration mints nothing
+   for them (`REGENERATED-NONE`). Such a factor can hold the slot of a parallel
+   edge that does carry belief: the review names those edges
+   (`freed_slot_edge_ids`), and no verb mints for them, so decide what happens
+   to them before the apply.
+
 Resume the writers only after the last check, and after deciding whether to
 undo. Keep the review and the apply manifest of every run.
 
