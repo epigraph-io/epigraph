@@ -86,7 +86,7 @@ use epigraph_core::ClaimId;
 use epigraph_db::{ClaimRepository, EdgeRepository};
 
 /// Allowed relationship strings — mirror of
-/// `epigraph_api::routes::edges::HIERARCHICAL_RELATIONSHIPS`. Kept as a local
+/// `HIERARCHICAL_RELATIONSHIPS` in `epigraph-api`'s `routes/edges.rs`. Kept as a local
 /// constant so the MCP crate does not take a code dep on the API crate.
 pub const HIERARCHICAL_RELATIONSHIPS: &[&str] =
     &["decomposes_to", "section_follows", "continues_argument"];

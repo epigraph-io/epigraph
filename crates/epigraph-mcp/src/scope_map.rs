@@ -14,6 +14,9 @@
 //! tool?** Add its row to `crates/epigraph-service/src/catalog.rs`, and its
 //! HTTP twin's scope to `tests/support/scope_twins.rs`: `tests/scope_parity.rs`
 //! fails when a tool has no row there or asks for another scope than its twin.
+//! Then write the checked-in tool list again
+//! (`tests/checked_in_tool_list.rs` says how); so must any change to a tool's
+//! description or parameters.
 
 pub use epigraph_service::catalog::{required_scope, CLAIMS_ADMIN, SCOPE_MAP};
 

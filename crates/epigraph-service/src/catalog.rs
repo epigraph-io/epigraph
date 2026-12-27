@@ -12,14 +12,18 @@
 //! `tools::elevation::{ManifestCaller, PROPOSE_ADMIN_ACT, listed}` and its
 //! `catalog_for`), so no MCP caller changes.
 //!
-//! # What stays in the MCP crate
+//! # The tool list
 //!
-//! The tool LIST. The kernel tools are the MCP server's static tool router
-//! (its `#[tool]` methods), which cannot move. [`catalog_for`] therefore
-//! takes the tools as input instead of reading them itself, and it is generic
-//! over the tool type, so this crate needs no MCP SDK. The coverage tests
-//! that make [`SCOPE_MAP`] total over the registered tools (and free of stale
-//! rows) stay beside the router, in the MCP crate's `scope_map` module.
+//! The kernel tools are the MCP server's static tool router (its `#[tool]`
+//! methods), which cannot move. [`mcp_tools`] is a checked-in copy of what
+//! that router lists (`catalog/mcp_tools.json`), so the REST route serves the
+//! list without linking the MCP crate (backlog 2c0d2ea9). The copy cannot go
+//! stale unseen: `epigraph-mcp/tests/checked_in_tool_list.rs` compares it with
+//! the router and names the command that writes it again. [`catalog_for`]
+//! takes the tools as input and is generic over the tool type, so this crate
+//! needs no MCP SDK. The coverage tests that make [`SCOPE_MAP`] total over the
+//! registered tools (and free of stale rows) stay beside the router, in the
+//! MCP crate's `scope_map` module.
 //!
 //! # Room for a per-operation scope declaration
 //!
@@ -28,7 +32,31 @@
 //! declaration can answer here and [`SCOPE_MAP`] can shrink to the
 //! undeclared rest, with no caller changing.
 
+use std::sync::LazyLock;
+
 use epigraph_auth::AuthContext;
+
+/// The MCP server's kernel tools (`name`, `description`, `inputSchema`, ...),
+/// in name order, from the checked-in list. Unfiltered: pass it through
+/// [`catalog_for`] before a caller sees it.
+///
+/// # Panics
+/// On first use if the checked-in file is not a JSON array. It is compiled in,
+/// and this module's tests parse it.
+#[must_use]
+pub fn mcp_tools() -> &'static [serde_json::Value] {
+    static TOOLS: LazyLock<Vec<serde_json::Value>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../catalog/mcp_tools.json"))
+            .expect("catalog/mcp_tools.json is a JSON array")
+    });
+    &TOOLS
+}
+
+/// The name of one [`mcp_tools`] entry.
+#[must_use]
+pub fn mcp_tool_name(tool: &serde_json::Value) -> &str {
+    tool["name"].as_str().unwrap_or_default()
+}
 
 /// The admin tier of this map, named once (`epigraph_core::canonical_scopes`).
 /// It gates the `claims:admin` rows of [`SCOPE_MAP`] at dispatch, and inside
@@ -54,7 +82,8 @@ pub fn required_scope(tool_name: &str) -> Option<&'static str> {
 /// coverage test (in the MCP crate's `scope_map` module, beside the tool
 /// router) will fail until you do. Then add its row, with its HTTP twin's
 /// scope, to `crates/epigraph-mcp/tests/support/scope_twins.rs`:
-/// `scope_parity` fails until the two agree.
+/// `scope_parity` fails until the two agree. Last, write the checked-in tool
+/// list again (`epigraph-mcp/tests/checked_in_tool_list.rs` says how).
 pub const SCOPE_MAP: &[(&str, &str)] = &[
     // ─── claims:read ───────────────────────────────────────────────────
     ("check_already_ingested", "claims:read"),
@@ -374,8 +403,8 @@ pub fn listed(tool: &str, caller: &ManifestCaller<'_>) -> bool {
 /// fail-closed side of "listed only to role holders". The MCP manifest is
 /// where a holder sees them.
 ///
-/// The caller supplies `tools` (the MCP server's static router today): see
-/// the module doc for why the list itself is not read here.
+/// The caller supplies `tools`: [`mcp_tools`] for the REST route, the router
+/// itself inside the MCP crate.
 #[must_use]
 pub fn catalog_for<T>(
     tools: impl IntoIterator<Item = T>,
@@ -419,8 +448,18 @@ mod tests {
         }
     }
 
-    /// The tools a caller is listed, from a synthetic tool list (the real one
-    /// is the MCP router, which this crate cannot see).
+    /// The checked-in list parses, and names exactly the operations of
+    /// [`SCOPE_MAP`], in name order. Whether it equals the MCP router is
+    /// checked in the MCP crate, which has the router.
+    #[test]
+    fn the_checked_in_list_names_every_mapped_operation_once() {
+        let names: Vec<&str> = mcp_tools().iter().map(mcp_tool_name).collect();
+        let mut mapped: Vec<&str> = SCOPE_MAP.iter().map(|(name, _)| *name).collect();
+        mapped.sort_unstable();
+        assert_eq!(names, mapped);
+    }
+
+    /// The tools a caller is listed, from a synthetic tool list.
     fn listed_names(auth: &AuthContext) -> Vec<&'static str> {
         let tools = [
             "get_claim",
