@@ -1433,6 +1433,7 @@ impl WorkflowRepository {
                         COALESCE(( \
                             SELECT COUNT(*) FROM edges e \
                             WHERE (e.source_id = c.id OR e.target_id = c.id) \
+                              AND (e.valid_to IS NULL OR e.valid_to > now()) \
                               /* {EDGE_VISIBILITY:e} */ \
                         ), 0) AS edge_count \
                  FROM claims c, query_vec q \
@@ -1493,6 +1494,7 @@ impl WorkflowRepository {
                         COALESCE(( \
                             SELECT COUNT(*) FROM edges e \
                             WHERE (e.source_id = c.id OR e.target_id = c.id) \
+                              AND (e.valid_to IS NULL OR e.valid_to > now()) \
                               /* {EDGE_VISIBILITY:e} */ \
                         ), 0) AS edge_count \
                  FROM claims c \

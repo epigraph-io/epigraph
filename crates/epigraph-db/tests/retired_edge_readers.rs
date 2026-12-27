@@ -13,7 +13,7 @@ use epigraph_db::{
     AgentProfileRepository, AlternativeSetRepository, AnalysisRepository, ClaimRepository,
     EdgeRepository, EvidenceRepository, ExperimentRepository, FactorRepository, GqlColumn,
     GqlCondition, GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphViewRepository,
-    HypothesisRepository, MatchCandidateRepo,
+    HypothesisRepository, MatchCandidateRepo, WorkflowRepository,
 };
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -575,6 +575,36 @@ async fn rag_edge_count_skips_a_retired_edge(pool: PgPool) {
             .find(|h| h.claim_id == star.centre)
             .expect("the centre is a hit");
         assert_eq!(hit.edge_count, 2, "outgoing={outgoing}");
+    }
+}
+
+/// The same count ranks workflows, on the semantic path and on the text one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn workflow_edge_count_skips_a_retired_edge(pool: PgPool) {
+    let probe = vec![0.2_f32; 1536];
+    let literal = format!("[{}]", vec!["0.2"; 1536].join(","));
+    let viewer = public_viewer(&pool).await;
+    for outgoing in [true, false] {
+        let star = Star::seed(&pool, "supports", outgoing).await;
+        viewer_fixture::set_claim_embedding(&pool, star.centre, &literal).await;
+        sqlx::query("UPDATE claims SET labels = ARRAY['workflow'] WHERE id = $1")
+            .bind(star.centre)
+            .execute(&pool)
+            .await
+            .expect("label the workflow");
+        let semantic = WorkflowRepository::find_by_embedding(&pool, &viewer, &probe, 0.0, 10)
+            .await
+            .expect("find_by_embedding");
+        let text = WorkflowRepository::find_by_text(&pool, &viewer, "centre", 0.0, 10)
+            .await
+            .expect("find_by_text");
+        for (path, hits) in [("embedding", semantic), ("text", text)] {
+            let hit = hits
+                .iter()
+                .find(|h| h.claim_id == star.centre)
+                .expect("the centre is a hit");
+            assert_eq!(hit.edge_count, 2, "{path}, outgoing={outgoing}");
+        }
     }
 }
 
