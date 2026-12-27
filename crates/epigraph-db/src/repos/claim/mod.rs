@@ -7812,16 +7812,18 @@ impl ClaimRepository {
     /// 7. A workflow's plan lock (`WorkflowRepository::lock_for_plan_edit`).
     /// 8. Claim rows, in id order, and what is written about them.
     ///
-    /// A merge of two authors takes 1, the two rows of 3, and then the edges of
-    /// the record it closes: whoever holds one of those edges never waits for a
-    /// lock of 1, so the merge ends.
+    /// A merge of two public authors takes 1, the two rows of 3, and then the
+    /// edges of the record it closes. An ingest that holds one of those edges
+    /// holds the author's lock of 1 too, so the merge waits for it before it has
+    /// any row.
     ///
     /// The acts that change who reads a claim (publicize, share, take back) start
     /// at the other end, because the claims tell them the rest: claim rows,
-    /// their edges, the document's row, its authors. One of them and an ingest
-    /// of the same document can therefore wait for each other. PostgreSQL then
-    /// ends one of the two (`40P01`), which has written nothing: the caller sends
-    /// it again, and a queued ingest runs again by itself.
+    /// their edges, the document's row, its authors. One of them can therefore
+    /// wait for an ingest of the same document, or for a merge of one of its
+    /// authors, that waits for it. PostgreSQL then ends one of the two (`40P01`),
+    /// which has written nothing: the caller sends it again, and a queued ingest
+    /// runs again by itself.
     ///
     /// # Two levels: the pair, or the whole agent
     ///
