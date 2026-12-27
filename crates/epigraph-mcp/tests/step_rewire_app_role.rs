@@ -531,13 +531,12 @@ async fn delete_step_retires_the_membership_and_leaves_a_world_owned_claim(pool:
     );
 }
 
-/// Migration 120: the rewire's refusal probe counts a RETRACTED `prev -> next`
-/// too, because `ordered_steps` follows retracted `step_follows` rows (`LIMIT
-/// 1`, no `valid_to` filter). A legacy chain whose only `s0 -> s1` link is
-/// retracted (and world-owned, so no session may delete it) still refuses a
-/// mid-chain insert, with nothing written and the order unchanged.
+/// A withdrawn `prev -> next` orders nothing, so it is not in the way of a
+/// mid-chain insert either: a legacy chain whose only `s0 -> s1` link is
+/// withdrawn (and world-owned, so no session may delete it) takes the step, and
+/// the row stays as it was.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_retracted_prev_to_next_alone_also_refuses_the_rewire(pool: PgPool) {
+async fn a_withdrawn_prev_to_next_is_not_in_the_way_of_the_insert(pool: PgPool) {
     let wf = legacy_workflow(&pool).await;
     let (s0, s1, s2) = (wf.steps[0].0, wf.steps[1].0, wf.steps[2].0);
     let retracted = sqlx::query(
@@ -566,13 +565,13 @@ async fn a_retracted_prev_to_next_alone_also_refuses_the_rewire(pool: PgPool) {
     assert_eq!(
         order().await,
         vec![s0, s1, s2],
-        "calibration: the walk follows the retracted link"
+        "calibration: the plan's own order, without that link"
     );
     let before = step_count(&pool, &wf.name).await;
     let server = app_role_server(&pool).await;
     submitted_by(&pool, &wf, &server).await;
 
-    let r = epigraph_mcp::tools::step_ops::add_step(
+    epigraph_mcp::tools::step_ops::add_step(
         &server,
         &stdio_viewer(&server).await,
         AddStepParams {
@@ -582,22 +581,22 @@ async fn a_retracted_prev_to_next_alone_also_refuses_the_rewire(pool: PgPool) {
         },
         None,
     )
-    .await;
-    let e = r.expect_err("a retracted prev -> next the session cannot remove is refused");
-    assert!(e.message.contains("step_follows"), "{e:?}");
-    let all_out: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM edges WHERE source_id = $1 AND relationship = 'step_follows'",
+    .await
+    .expect("the insert");
+    assert_eq!(step_count(&pool, &wf.name).await, before + 1);
+    let after = order().await;
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert_eq!([after[0], after[2], after[3]], [s0, s1, s2], "{after:?}");
+    let withdrawn: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 \
+            AND relationship = 'step_follows' AND valid_to < now()",
     )
     .bind(s0)
+    .bind(s1)
     .fetch_one(&pool)
     .await
     .expect("count");
-    assert_eq!(
-        all_out, 1,
-        "exactly one step_follows out of s0, retracted or not"
-    );
-    assert_eq!(step_count(&pool, &wf.name).await, before, "nothing written");
-    assert_eq!(order().await, vec![s0, s1, s2], "the order is unchanged");
+    assert_eq!(withdrawn, 1, "the withdrawn row is left");
 }
 
 /// Operator default W12-OD2, revised when workflow writes moved to the
