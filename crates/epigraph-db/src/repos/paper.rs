@@ -229,8 +229,10 @@ impl PaperRepository {
     ///
     /// # Errors
     /// `DbError::InvalidData` for an undeclared (`Inherited`) `decl`: a paper
-    /// has no parent to inherit from. `DbError::QueryFailed` if the statement
-    /// fails, including a row-security refusal (42501) for an owner group the
+    /// has no parent to inherit from. [`crate::errors::lock_conflict_refusal`]
+    /// if another transaction kept the row for the session's whole
+    /// `statement_timeout`. `DbError::QueryFailed` if the statement fails,
+    /// including a row-security refusal (42501) for an owner group the
     /// session does not write. `DbError::InvalidData` if the insert collided
     /// on every id it tried with a row its re-runs still cannot find.
     #[instrument(skip(conn))]
@@ -324,7 +326,10 @@ impl PaperRepository {
                     .bind(id)
                     .bind(properties)
                     .fetch_optional(&mut *conn)
-                    .await?;
+                    .await
+                    // One row by its key: the statement takes long only when it
+                    // waits for another writer of that row.
+                    .map_err(crate::errors::lock_wait_error)?;
                 if let Some((id, title)) = row {
                     return Ok(StoredPaper { id, title });
                 }

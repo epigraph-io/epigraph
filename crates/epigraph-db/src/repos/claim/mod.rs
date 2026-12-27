@@ -2376,7 +2376,8 @@ enum AgentWait {
     /// can retry: every writer but an ingest. One that asks for an agent's lock
     /// exclusively waits for that one as an ingest does.
     GiveUp,
-    /// Until the holder commits: an ingest.
+    /// Until the holder commits, or the session's `statement_timeout`, then the
+    /// same refusal: an ingest.
     Wait,
 }
 
@@ -7702,7 +7703,11 @@ impl ClaimRepository {
     /// writer that is no ingest and names so many pairs that it takes an
     /// agent's lock exclusively: it waits for that one as an ingest does.
     ///
-    /// An ingest waits for these locks until they are free.
+    /// An ingest waits for its slots at most [`Self::BULK_SLOT_WAIT`] (as does
+    /// any other writer with enough pairs to need them), and for the other locks
+    /// (its authors', its agents', its pairs and texts) and its paper's row as
+    /// long as the session's `statement_timeout` lets one statement run. It is
+    /// then refused in the same way, so a queued ingest runs again.
     ///
     /// Two writers of one pair therefore always meet: on the pair, or on the
     /// agent, whatever limit each of them had. The order is the agents' locks in
@@ -7902,18 +7907,7 @@ impl ClaimRepository {
         .bind(agents)
         .execute(&mut *conn)
         .await
-        .map_err(|e| {
-            // A deadlock keeps its own error.
-            let timed_out = e
-                .as_database_error()
-                .and_then(sqlx::error::DatabaseError::code)
-                .is_some_and(|code| code == "55P03");
-            if timed_out {
-                crate::errors::lock_conflict_refusal()
-            } else {
-                DbError::from(e)
-            }
-        })?;
+        .map_err(crate::errors::lock_wait_error)?;
         if shortened {
             Self::set_lock_timeout(&mut *conn, before).await?;
         }
@@ -8024,14 +8018,16 @@ impl ClaimRepository {
     /// Skips what those creates answer without a lock: an entry with an id
     /// when that id is stored, one without when its `content_hash` has a row
     /// this session can see and such a create may resolve to. An ingest
-    /// therefore pre-locks exactly its new claims. It waits for them as long as
-    /// it takes, and for its bulk slots at most [`Self::BULK_SLOT_WAIT`].
+    /// therefore pre-locks exactly its new claims. It waits for them until the
+    /// session's `statement_timeout`, and for its bulk slots at most
+    /// [`Self::BULK_SLOT_WAIT`].
     ///
     /// # Errors
     /// [`crate::errors::bulk_claims_refusal`] when too few bulk slots come free
-    /// in time; `DbError::InvalidData` if the transaction already wrote a claim
-    /// of an agent it must now lock as a whole; `DbError::QueryFailed` if a
-    /// statement fails.
+    /// in time; [`crate::errors::lock_conflict_refusal`] when another writer
+    /// kept one of the claims' locks too long; `DbError::InvalidData` if the
+    /// transaction already wrote a claim of an agent it must now lock as a
+    /// whole; `DbError::QueryFailed` if a statement fails.
     pub async fn lock_new_claims(
         conn: &mut sqlx::PgConnection,
         claims: &[(Option<Uuid>, Vec<u8>, Uuid)],
@@ -8179,21 +8175,13 @@ impl ClaimRepository {
         .execute(&mut *conn)
         .await
         .map_err(|e| {
-            let timed_out = e
-                .as_database_error()
-                .and_then(sqlx::error::DatabaseError::code)
-                .is_some_and(|code| matches!(code.as_ref(), "57014" | "55P03"));
-            if timed_out {
+            if crate::errors::is_lock_wait_timeout(&e) {
                 crate::errors::bulk_claims_refusal()
             } else {
                 DbError::from(e)
             }
         })?;
-        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-            .bind(before)
-            .execute(&mut *conn)
-            .await?;
-        Ok(())
+        Self::set_statement_timeout(&mut *conn, &before).await
     }
 
     /// Refuse a transaction that holds the lock of one of `agents` in SHARE mode
@@ -8304,7 +8292,8 @@ impl ClaimRepository {
             .bind([whole.as_slice(), by_pair.as_slice()].concat())
             .bind(&whole)
             .execute(&mut *conn)
-            .await?;
+            .await
+            .map_err(crate::errors::lock_wait_error)?;
         }
         if !whole.is_empty() {
             sqlx::query(

@@ -23,7 +23,7 @@
 //!   meanwhile;
 //! * how long a writer waits for its agent's lock, and for its pairs and texts:
 //!   a single one gives up after `AGENT_LOCK_WAIT` and can retry, an ingest
-//!   waits until they are free;
+//!   waits until they are free or the session's `statement_timeout` is over;
 //! * public creates of one text by two agents wait for each other, and which
 //!   of several rows holding the text a create resolves to;
 //! * a public pre-lock takes the texts' locks, which have no lock above them.
@@ -1543,6 +1543,116 @@ async fn a_writer_of_several_pairs_waits_once_for_all(pool: PgPool) {
             second.rollback().await.expect("roll back");
         }
     }
+}
+
+/// An ingest that waits until the session's `statement_timeout` for another
+/// one's text, author or paper row gets the refusal that says to retry. The same
+/// wait cancelled from outside does not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_past_its_statement_timeout_is_refused_to_be_retried(pool: PgPool) {
+    use epigraph_core::TenancyDecl;
+    use epigraph_db::{IngestAuthorRepository, PaperRepository};
+    #[derive(Clone, Copy, Debug)]
+    enum On {
+        Text,
+        Agent,
+        Author,
+        Paper,
+    }
+    async fn take(
+        conn: &mut PgConnection,
+        on: On,
+        agent: Uuid,
+        group: Uuid,
+        n: usize,
+    ) -> Result<(), epigraph_db::DbError> {
+        let public = TenancyDecl::public(group);
+        match on {
+            On::Text => {
+                let claims = new_claims(&[pair("the same text", agent)]);
+                ClaimRepository::lock_new_claims(conn, &claims, public).await?;
+            }
+            On::Agent => {
+                let claims = new_claims(&pairs_of(&contents("agent", n), agent));
+                ClaimRepository::lock_new_claims(conn, &claims, INHERITED).await?;
+            }
+            On::Author => {
+                let names = [IngestAuthorRepository::name_lock(None, "The Same Author")];
+                IngestAuthorRepository::lock_identities_conn(conn, &names).await?;
+            }
+            On::Paper => {
+                PaperRepository::get_or_create_stored(
+                    conn,
+                    "10.1000/the-same-paper",
+                    Some("A title"),
+                    None,
+                    public,
+                    None,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "times out").await;
+    for on in [On::Text, On::Agent, On::Author, On::Paper] {
+        let mut holder = pool.begin().await.expect("begin");
+        take(&mut holder, on, agent, group, LIMIT + 1)
+            .await
+            .expect("free");
+        for cancelled in [false, true] {
+            let mut conn = pool.acquire().await.expect("conn");
+            let pid = backend_pid(&mut conn).await;
+            let own = if cancelled { "1min" } else { "700ms" };
+            let task = tokio::spawn(async move {
+                let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+                sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                    .bind(own)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("the session's setting");
+                take(&mut tx, on, agent, group, 2).await
+            });
+            if cancelled {
+                wait_until_blocked(&pool, pid).await;
+                let sent: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+                    .bind(pid)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("cancel");
+                assert!(sent);
+            }
+            let error = tokio::time::timeout(Duration::from_secs(20), task)
+                .await
+                .expect("it ends")
+                .expect("join")
+                .expect_err("the other one still holds it");
+            assert_eq!(
+                error.is_lock_conflict_refusal(),
+                !cancelled,
+                "{on:?}, cancelled={cancelled}: {error}"
+            );
+        }
+        holder.rollback().await.expect("roll back");
+    }
+}
+
+/// Poll until `pid` waits for any lock; panic after 10 s.
+async fn wait_until_blocked(pool: &PgPool, pid: i32) {
+    for _ in 0..200 {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted)",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .expect("pg_locks");
+        if waits {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("backend {pid} never waited");
 }
 
 /// A public ingest locks its texts, however many: no agent's lock, so neither
