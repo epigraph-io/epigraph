@@ -1585,6 +1585,45 @@ async fn a_version_of_an_atom_that_is_used_elsewhere_stays_and_is_listed(pool: P
     }
 }
 
+/// A share that only completes the rows answers with an undo that works as it
+/// is given: it names the plan's claims, which went to the team before.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_undo_of_a_share_of_rows_alone_names_the_plan(pool: PgPool) {
+    let c = cast(&pool, "wfu").await;
+    let wf = ingest(&pool, &c.s, c.alice, c.home, "wfu-rows-alone", 0).await;
+    let plan = plan_claims(&pool, &[wf], false).await;
+    let atoms = plan_claims(&pool, &[wf], true).await;
+    {
+        let v = viewer(&pool, c.alice).await;
+        let mut conn = c.s.scoped.acquire_as(&v).await.expect("conn");
+        share_claims_only(&mut conn, &[&plan[..], &atoms[..]].concat(), c.team).await;
+    }
+    let dry = share_workflow(&pool, &c.s, c.alice, wf, c.team, true)
+        .await
+        .expect("dry run");
+    let done = share_workflow(&pool, &c.s, c.alice, wf, c.team, false)
+        .await
+        .expect("share");
+    assert_eq!(done["results"], serde_json::json!([]), "PRECONDITION");
+    assert_eq!(done["undo"], dry["plan"]["effects"]["undo"]);
+    assert_eq!(
+        uuids(&done["undo"]["claim_ids"]),
+        plan.iter().copied().collect(),
+        "the plan, and not the atoms: {done}"
+    );
+    let back = take_back(
+        &pool,
+        &c.s,
+        c.alice,
+        strings(&done["undo"]["claim_ids"]),
+        strings(&done["undo"]["workflow_ids"]),
+    )
+    .await
+    .expect("the undo as given");
+    assert_eq!(outcome_of(&back, wf), "returned", "{back}");
+    assert_eq!(pairs(&pool, &[wf], &plan).await, only(c.home));
+}
+
 /// The rows' links are compared with the list the share made, whenever the
 /// transaction that wrote one began. A link the sharer cannot read is not in
 /// the list, which the sharer can read, and counts by its time.

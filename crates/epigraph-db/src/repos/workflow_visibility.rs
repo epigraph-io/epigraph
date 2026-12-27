@@ -455,6 +455,36 @@ impl WorkflowRepository {
         Ok(q.fetch_all(&mut *conn).await?)
     }
 
+    /// The plan claims of `workflow_ids` (operation atoms aside) that are
+    /// private to the group that owns the workflow's row now, among those the
+    /// caller reads, in id order. A moved row goes home only once these are, so
+    /// the undo of the act that moved it names them all, the ones that were
+    /// with the team before the act included.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn plan_claims_beside_rows(
+        conn: &mut PgConnection,
+        viewer: &Viewer,
+        workflow_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = viewer.splice(
+            "SELECT DISTINCT c.id \
+               FROM public.epigraph_workflow_plan_claims($1) p \
+               JOIN workflows w ON w.id = p.workflow_id /* {VISIBILITY:w} */ \
+               JOIN claims c ON c.id = p.claim_id /* {VISIBILITY:c} */ \
+              WHERE NOT p.is_operation AND c.visibility = 'group' \
+                AND c.owner_group_id = w.owner_group_id \
+              ORDER BY c.id",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(workflow_ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_all(&mut *conn).await?)
+    }
+
     /// The rows among `workflow_ids` whose group is not the one that now owns a
     /// plan claim of theirs among `claim_ids`, as outcomes that say the rows
     /// stayed (`refused_needs_own_sign_in`). Only rows and claims the caller

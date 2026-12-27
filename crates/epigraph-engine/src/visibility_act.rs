@@ -1682,23 +1682,45 @@ pub struct Undo {
     /// `narrow_claims`' `to`.
     pub to: String,
     /// `narrow_claims`' `claim_ids`: every moved claim, saved revisions
-    /// included.
+    /// included; and, when workflow rows moved, the claims of their plans that
+    /// were with the team already, since a row goes home only with its plan.
     pub claim_ids: Vec<Uuid>,
     /// `narrow_claims`' `workflow_ids`: every workflow row that moved.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub workflow_ids: Vec<Uuid>,
 }
 
-fn undo_of(act: WideningAct, moved: &[Uuid], workflows: &[WorkflowRowOutcome]) -> Undo {
+fn undo_of(act: WideningAct, claim_ids: &[Uuid], workflows: &[WorkflowRowOutcome]) -> Undo {
     Undo {
         to: act.inverse().as_str().to_string(),
-        claim_ids: moved.to_vec(),
+        claim_ids: claim_ids.to_vec(),
         workflow_ids: workflows
             .iter()
             .filter(|w| w.moved())
             .map(|w| w.workflow_id)
             .collect(),
     }
+}
+
+/// `moved`, and what else the undo of an act has to name: the plan claims of
+/// the workflow rows that moved ([`Undo::claim_ids`]).
+async fn undo_claims(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    moved: &[Uuid],
+    workflows: &[WorkflowRowOutcome],
+) -> Result<Vec<Uuid>, VisibilityActError> {
+    let rows: Vec<Uuid> = workflows
+        .iter()
+        .filter(|w| w.moved())
+        .map(|w| w.workflow_id)
+        .collect();
+    let mut ids = moved.to_vec();
+    if !rows.is_empty() {
+        let beside = WorkflowRepository::plan_claims_beside_rows(&mut *conn, viewer, &rows).await?;
+        ids.extend(beside.into_iter().filter(|id| !moved.contains(id)));
+    }
+    Ok(ids)
 }
 
 /// The report of an act that ran.
@@ -1724,7 +1746,8 @@ async fn done(
     } else {
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, &moved, true).await?
     };
-    let undo = undo_of(act, &moved, &workflows);
+    let undo_ids = undo_claims(&mut *conn, viewer, &moved, &workflows).await?;
+    let undo = undo_of(act, &undo_ids, &workflows);
     let undo = (!undo.claim_ids.is_empty() || !undo.workflow_ids.is_empty()).then_some(undo);
     Ok(ActReport {
         plan,
@@ -2223,11 +2246,12 @@ async fn trial(
         revisions_left_behind,
         workflows,
         authors,
+        undo_ids,
     } = ran?;
 
     let mut out = PlanEffects {
         revisions_left_behind,
-        undo: undo_of(act, movers, &workflows),
+        undo: undo_of(act, &undo_ids, &workflows),
         unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&workflows),
         workflows,
         truncated: edges_before.len() > MAX_EFFECT_ROWS || evidence_before.len() > MAX_EFFECT_ROWS,
@@ -2308,6 +2332,7 @@ struct Trial {
     revisions_left_behind: Vec<Uuid>,
     workflows: Vec<WorkflowRowOutcome>,
     authors: Vec<AuthorOutcome>,
+    undo_ids: Vec<Uuid>,
 }
 
 /// [`trial`]'s act on `ids` and its reads of `movers` after, inside the
@@ -2330,12 +2355,14 @@ async fn trial_body(
         EvidenceRepository::tenancy_for_claims(&mut *conn, viewer, movers, limit).await?;
     let revisions_left_behind =
         ClaimRepository::revisions_apart_conn(&mut *conn, viewer, movers, true).await?;
+    let undo_ids = undo_claims(&mut *conn, viewer, movers, &applied.workflows).await?;
     Ok(Trial {
         edges,
         evidence,
         revisions_left_behind,
         workflows: applied.workflows,
         authors: applied.authors,
+        undo_ids,
     })
 }
 
