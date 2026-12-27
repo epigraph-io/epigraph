@@ -530,8 +530,8 @@ async fn dangling_edge(pool: &PgPool, registry: (Uuid, &str)) -> Uuid {
 }
 
 /// Section 4 skips (and counts) an edge whose other endpoint no longer
-/// exists instead of aborting: an UPDATE of `edges` fires
-/// `edges_validate_refs` on every row it writes, so one dangling row would
+/// exists instead of aborting: `edges_validate_refs` checks both ends of an
+/// edge whose audience changes, so one dangling row would
 /// fail the migration and the api's boot with it. The re-meet of every other
 /// stale edge in the same run still lands.
 ///

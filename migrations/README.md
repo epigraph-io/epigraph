@@ -8327,6 +8327,19 @@ the commit that closes it. No block is open.
   `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a
   throwaway database when written.**
 
+- **530**: `edge_update_checks_changed_ends` (backlog 75d6dd3c, a part of it). Re-states 001's
+  `trigger_validate_edge_refs()`, the function of `edges_validate_refs`: an UPDATE of an edge looks
+  up an end only when its id or type changes, and both ends when it changes the edge's audience
+  (`visibility`, `owner_group_id`, `co_owner_group_id`). So an edge with an end the session does not
+  read, or whose row is gone, can be ended and edited. The audience arm stays because
+  `epigraph_node_tenancy` counts a missing end as public: without it an edge whose private end was
+  deleted would lose that end's group when its audience is next computed. An INSERT checks both ends
+  as before, `ON CONFLICT DO UPDATE` included. Still SECURITY INVOKER, on 271's path; the trigger
+  does not change. Refuses (55000) over a body that is neither 001's nor its own. Pinned by
+  `epigraph-db/tests/edge_update_checks_changed_ends_530.rs`. Undo: `docs/runbooks/530-undo.sql`,
+  before `271-undo.sql` when both run. **Deploy order:** none against the binaries. No row is read or
+  changed and `edges` is not locked. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
