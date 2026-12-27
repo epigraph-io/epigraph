@@ -10,9 +10,10 @@ mod viewer_fixture;
 
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    AlternativeSetRepository, ClaimRepository, EdgeRepository, EvidenceRepository,
-    ExperimentRepository, FactorRepository, GqlColumn, GqlCondition, GqlDirection, GqlNodeTable,
-    GqlOp, GqlValue, GqlWalk, GraphViewRepository, HypothesisRepository, MatchCandidateRepo,
+    AgentProfileRepository, AlternativeSetRepository, ClaimRepository, EdgeRepository,
+    EvidenceRepository, ExperimentRepository, FactorRepository, GqlColumn, GqlCondition,
+    GqlDirection, GqlNodeTable, GqlOp, GqlValue, GqlWalk, GraphViewRepository,
+    HypothesisRepository, MatchCandidateRepo,
 };
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -987,4 +988,31 @@ async fn compound_neighbors_skip_a_retired_decomposition(pool: PgPool) {
         }
         set_valid_to(&pool, id, LIVE).await;
     }
+}
+
+/// The evidence mix on an agent's epistemic profile.
+#[sqlx::test(migrations = "../../migrations")]
+async fn agent_evidence_mix_skips_a_retired_link(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let viewer = public_viewer(&pool).await;
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let claim = seed_public_claim(&pool, agent, name).await;
+        let evidence = viewer_fixture::seed_evidence(&pool, claim, "observation").await;
+        typed_edge(
+            &pool,
+            (evidence, "evidence"),
+            (claim, "claim"),
+            "supports",
+            offset,
+        )
+        .await;
+    }
+    let rows = AgentProfileRepository::get_agent_evidence_distribution(&pool, &viewer, agent)
+        .await
+        .expect("get_agent_evidence_distribution");
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| (r.evidence_type.as_deref(), r.count))
+        .collect();
+    assert_eq!(got, [(Some("observation"), 2)]);
 }

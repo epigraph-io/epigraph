@@ -68,7 +68,8 @@ impl AgentProfileRepository {
         Ok(rows)
     }
 
-    /// Get evidence type distribution for an agent's claims
+    /// Get evidence type distribution for an agent's claims, over the evidence
+    /// links in force.
     #[instrument(skip(executor, viewer))]
     pub async fn get_agent_evidence_distribution<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
@@ -84,6 +85,7 @@ impl AgentProfileRepository {
                         AND e.relationship IN ('supports', 'SUPPORTS', 'uses_evidence')
             JOIN claims c ON e.target_id = c.id
             WHERE c.agent_id = $1
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {VISIBILITY:ev} */ /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */
             GROUP BY ev.evidence_type
             ORDER BY count DESC
