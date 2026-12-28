@@ -1238,17 +1238,7 @@ async fn a_later_decision_about_an_end_ends_an_older_plans_hold(pool: PgPool) {
                 }
                 "shared" => share_back(&pool, home, team.target_group, h.target).await,
                 "reassigned" => {
-                    let (plan, _) = fx::create_plan(&pool, &team, &[h.target]).await;
-                    sqlx::query(
-                        "UPDATE privatization_plans SET on_conflict = 'reassign' WHERE id = $1",
-                    )
-                    .bind(plan)
-                    .execute(&pool)
-                    .await
-                    .expect("let the plan move another group's claim");
-                    fx::run_plan(&pool, &team, &scoped, plan, "applying").await;
-                    let now = fx::tenancy(&pool, h.target).await;
-                    assert_eq!(now.1, team.target_group, "CALIBRATION");
+                    hold_from_a_plan(&pool, &scoped, &team, h.target).await;
                     fx::publicize(&pool, &team, h.target).await;
                     plans.push(hold(&pool, &scoped, home, h.target).await);
                 }
@@ -1387,6 +1377,187 @@ async fn a_link_published_under_a_plan_comes_back_in_any_order(pool: PgPool) {
         let public = ("public".to_string(), team.target_group);
         assert_eq!(pair, public, "{case:?}");
     }
+}
+
+/// [`hold`] for a claim another group already keeps private, which `world`'s
+/// admin also administers.
+async fn hold_from_a_plan(
+    pool: &PgPool,
+    scoped: &std::sync::Arc<epigraph_db::ScopedPool>,
+    world: &fx::World,
+    claim: Uuid,
+) -> Uuid {
+    let (plan, _) = fx::create_plan(pool, world, &[claim]).await;
+    sqlx::query("UPDATE privatization_plans SET on_conflict = 'reassign' WHERE id = $1")
+        .bind(plan)
+        .execute(pool)
+        .await
+        .expect("let the plan move another group's claim");
+    fx::run_plan(pool, world, scoped, plan, "applying").await;
+    let now = fx::tenancy(pool, claim).await;
+    assert_eq!(
+        now,
+        ("group".to_string(), world.target_group),
+        "CALIBRATION"
+    );
+    plan
+}
+
+/// Two plans, one after the other, hold the source, and the target's team takes
+/// the target back and publishes it again. That gives the link only when the
+/// target's team is the one that owns the source once both plans are undone;
+/// the group the first plan moved the source to has no say in it. In every
+/// order of the reverts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publish_counts_only_for_the_team_that_gets_the_source_back(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let owner = fx::World::seed(&pool).await;
+    let first = fx::World::seed(&pool).await;
+    let second = team_beside(&pool, &first).await;
+    let third = fx::World::seed(&pool).await;
+    let mut found = Vec::new();
+    let mut wanted = Vec::new();
+    for own_target in [false, true] {
+        for back_before_second in [false, true] {
+            for third_at in 0..3 {
+                let case = (own_target, back_before_second, third_at);
+                let teller = if own_target { &owner } else { &first };
+                let source = published_claim(&pool, &owner, &format!("source {case:?}")).await;
+                let target = published_claim(&pool, teller, &format!("target {case:?}")).await;
+                let edge = link(&pool, source, target).await;
+                assert_eq!(link_pair(&pool, edge).await.0, "public", "CALIBRATION");
+
+                let one = hold(&pool, &scoped, &first, source).await;
+                if back_before_second {
+                    take_back(&pool, teller, target).await;
+                }
+                let two = hold_from_a_plan(&pool, &scoped, &second, source).await;
+                if !back_before_second {
+                    take_back(&pool, teller, target).await;
+                }
+                fx::publicize(&pool, teller, target).await;
+                let three = hold(&pool, &scoped, &third, target).await;
+
+                let mut reverts = vec![(&second, two), (&first, one)];
+                reverts.insert(third_at, (&third, three));
+                for (world, plan) in reverts {
+                    fx::run_plan(&pool, world, &scoped, plan, "reverting").await;
+                }
+                for (end, team) in [(source, &owner), (target, teller)] {
+                    let now = fx::tenancy(&pool, end).await;
+                    let back = ("public".to_string(), team.target_group);
+                    assert_eq!(now, back, "CALIBRATION: {case:?}");
+                }
+                found.push((case, link_pair(&pool, edge).await.0));
+                let end = if own_target { "public" } else { "group" };
+                wanted.push((case, end.to_string()));
+            }
+        }
+    }
+    assert_eq!(found, wanted);
+}
+
+/// The first plan's group publishes the source it holds, so the source is that
+/// group's from then on, and a second plan takes it from there. Now a publish of
+/// the target gives the link when it is that group's, and not when it is the
+/// first owner's. In every order of the reverts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_group_that_published_the_source_is_the_team_whose_publish_counts(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let owner = fx::World::seed(&pool).await;
+    let first = fx::World::seed(&pool).await;
+    let second = team_beside(&pool, &first).await;
+    let third = fx::World::seed(&pool).await;
+    let mut found = Vec::new();
+    let mut wanted = Vec::new();
+    for new_owners_target in [false, true] {
+        for third_at in 0..3 {
+            let case = (new_owners_target, third_at);
+            let teller = if new_owners_target { &first } else { &owner };
+            let source = published_claim(&pool, &owner, &format!("source {case:?}")).await;
+            let target = published_claim(&pool, teller, &format!("target {case:?}")).await;
+            let edge = link(&pool, source, target).await;
+
+            let one = hold(&pool, &scoped, &first, source).await;
+            fx::publicize(&pool, &first, source).await;
+            let two = hold(&pool, &scoped, &second, source).await;
+            take_back(&pool, teller, target).await;
+            fx::publicize(&pool, teller, target).await;
+            let three = hold(&pool, &scoped, &third, target).await;
+
+            let mut reverts = vec![(&second, two), (&first, one)];
+            reverts.insert(third_at, (&third, three));
+            for (world, plan) in reverts {
+                fx::run_plan(&pool, world, &scoped, plan, "reverting").await;
+            }
+            for (end, team) in [(source, &first), (target, teller)] {
+                let now = fx::tenancy(&pool, end).await;
+                let back = ("public".to_string(), team.target_group);
+                assert_eq!(now, back, "CALIBRATION: {case:?}");
+            }
+            found.push((case, link_pair(&pool, edge).await.0));
+            let end = if new_owners_target { "public" } else { "group" };
+            wanted.push((case, end.to_string()));
+        }
+    }
+    assert_eq!(found, wanted);
+}
+
+/// The same for a target that plans hold: a plan of the link's own team that
+/// takes the target does not turn the publish of the target's team into its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_plan_on_the_target_does_not_take_over_its_teams_publish(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let owner = fx::World::seed(&pool).await;
+    let beside = team_beside(&pool, &owner).await;
+    let other = fx::World::seed(&pool).await;
+    let holder = fx::World::seed(&pool).await;
+    let source = published_claim(&pool, &owner, "source").await;
+    let target = published_claim(&pool, &other, "target").await;
+    let edge = link(&pool, source, target).await;
+
+    let on_source = hold(&pool, &scoped, &holder, source).await;
+    take_back(&pool, &other, target).await;
+    fx::publicize(&pool, &other, target).await;
+    let one = hold(&pool, &scoped, &owner, target).await;
+    let two = hold_from_a_plan(&pool, &scoped, &beside, target).await;
+    fx::run_plan(&pool, &holder, &scoped, on_source, "reverting").await;
+    let again = hold(&pool, &scoped, &holder, source).await;
+    for (world, plan) in [(&beside, two), (&owner, one), (&holder, again)] {
+        fx::run_plan(&pool, world, &scoped, plan, "reverting").await;
+    }
+    for end in [source, target] {
+        assert_eq!(fx::tenancy(&pool, end).await.0, "public", "CALIBRATION");
+    }
+    assert_eq!(link_pair(&pool, edge).await.0, "group");
+}
+
+/// A plan holds a target that its team had taken back before: the source's
+/// publish in that time states no link, so a later plan does not give one,
+/// also when the target's team publishes the target in the end.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publish_beside_an_end_its_team_took_back_gives_no_link(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let owner = fx::World::seed(&pool).await;
+    let other = fx::World::seed(&pool).await;
+    let holder = fx::World::seed(&pool).await;
+    let source = published_claim(&pool, &owner, "source").await;
+    let target = published_claim(&pool, &other, "target").await;
+    let edge = link(&pool, source, target).await;
+
+    let beside = team_beside(&pool, &other).await;
+    take_back(&pool, &other, target).await;
+    let on_target = hold_from_a_plan(&pool, &scoped, &beside, target).await;
+    take_back(&pool, &owner, source).await;
+    fx::publicize(&pool, &owner, source).await;
+    let on_source = hold(&pool, &scoped, &holder, source).await;
+    fx::run_plan(&pool, &beside, &scoped, on_target, "reverting").await;
+    fx::publicize(&pool, &other, target).await;
+    fx::run_plan(&pool, &holder, &scoped, on_source, "reverting").await;
+    for end in [source, target] {
+        assert_eq!(fx::tenancy(&pool, end).await.0, "public", "CALIBRATION");
+    }
+    assert_eq!(link_pair(&pool, edge).await.0, "group");
 }
 
 /// A publish that is still open when a plan takes the other end: the apply waits

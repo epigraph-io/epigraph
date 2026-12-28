@@ -681,7 +681,8 @@ fn act_after(act: &str, record: &str) -> String {
 ///   is the second case.
 /// * Or the other end was published since the plan's move, by the team that owns
 ///   the link: the team of its source, so for a published target only when that
-///   is the same team. Such a publish makes the link public when nothing holds
+///   is the same team (`target_owner` and `link_owner`, each as it is once no plan
+///   holds that end). Such a publish makes the link public when nothing holds
 ///   its other end (`edges_tenancy_source_link_hold`, migration 546), and here
 ///   only the plan did. The link must be one the plan's apply found, as any
 ///   record of it says: one stated since was not there to be published.
@@ -4727,6 +4728,12 @@ impl PrivatizationRepository {
     /// is still private because of the move. This plan then records the link as
     /// well, so whichever of the two is reverted last gives it back.
     ///
+    /// A plan may have taken an end from another plan. The team whose publish counts
+    /// is the one the end returns to when every plan that holds it is undone
+    /// (`returns_to`): the owner before the first move since the last act on it.
+    /// An end that returns to a group's own is not asked about: it was private
+    /// without a plan, so no publish of the other end stated the link.
+    ///
     /// (`n.v = 'group'` answers for an end that an operator's own SQL made public:
     /// that leaves no record, where a publish is a later act and a revert ends the
     /// move.)
@@ -4780,8 +4787,12 @@ impl PrivatizationRepository {
         if private.is_empty() {
             return Ok(links);
         }
-        let (acts, owed) = (acts_cte("ends"), owed("n.g", "m.before_owner"));
+        let (acts, owed) = (
+            acts_cte("ends"),
+            owed("COALESCE(o.returns_to, n.g)", "m.returns_to"),
+        );
         let decided_since = act_after("k.any", "newest");
+        let decided_before = act_after("k.any", "a");
         let sql = format!(
             r#"
             WITH link AS MATERIALIZED (
@@ -4793,20 +4804,28 @@ impl PrivatizationRepository {
                 SELECT target_type, target_id FROM link
             ), {acts}, moved AS MATERIALIZED (
                 SELECT h.kind, h.id AS end_id, newest.plan_id, newest.id, newest.created_at,
-                       newest.before_owner_group_id AS before_owner
+                       first.before_owner_group_id AS returns_to
                   FROM ends h
                   LEFT JOIN acts k ON k.id = h.id::text
                  CROSS JOIN LATERAL (
-                       SELECT a.plan_id, a.id, a.created_at, a.before_owner_group_id
+                       SELECT a.plan_id, a.id, a.created_at
                          FROM public.privatization_audit a
                         WHERE a.entity_id = h.id AND a.kind = h.kind
                           AND {UNREVERTED_MOVE}
                         ORDER BY a.id DESC
                         LIMIT 1) newest
+                 CROSS JOIN LATERAL (
+                       SELECT a.before_visibility, a.before_owner_group_id
+                         FROM public.privatization_audit a
+                        WHERE a.entity_id = h.id AND a.kind = h.kind
+                          AND {UNREVERTED_MOVE} AND NOT {decided_before}
+                        ORDER BY a.id
+                        LIMIT 1) first
                   JOIN public.privatization_plans p ON p.id = newest.plan_id
                  CROSS JOIN LATERAL public.epigraph_node_tenancy(h.id, h.kind) n
                  WHERE newest.plan_id <> $2
                    AND n.v = 'group' AND n.g = p.target_group_id
+                   AND first.before_visibility = 'public'
                    AND NOT {decided_since}
             )
             SELECT DISTINCT l.id
@@ -4821,6 +4840,7 @@ impl PrivatizationRepository {
                 ON a.entity_id = l.id AND a.kind = 'edge' AND a.plan_id = m.plan_id
                AND a.action IN ('edge.apply', 'edge.found')
              CROSS JOIN LATERAL public.epigraph_node_tenancy(l.target_id, l.target_type) n
+              LEFT JOIN moved o ON (o.kind, o.end_id) = (l.target_type, l.target_id)
               LEFT JOIN acts s ON s.id = l.source_id::text
               LEFT JOIN acts t ON t.id = l.target_id::text
              WHERE {owed}
