@@ -575,6 +575,21 @@ impl ClusterRunRepository {
         Ok(())
     }
 
+    /// The session's `temp_file_limit`, as the server spells it: `-1` is no
+    /// limit. Only a superuser sets it, for the login the session was opened
+    /// with (`ALTER ROLE ... SET`); a role the login is a member of passes no
+    /// setting on.
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn temp_file_limit<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+    ) -> Result<String, sqlx::Error> {
+        sqlx::query_scalar("SELECT current_setting('temp_file_limit')")
+            .fetch_one(executor)
+            .await
+    }
+
     /// Every CURRENT claim with its cached `pignistic_prob` and one frame: the
     /// node set of the nightly Louvain run. `DISTINCT ON (c.id)` over
     /// `LEFT JOIN claim_frames` keeps one row per claim, the lowest frame id,
