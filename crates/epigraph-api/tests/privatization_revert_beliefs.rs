@@ -123,17 +123,34 @@ async fn wire(
     source: Uuid,
     target: Uuid,
 ) -> Uuid {
-    let edge: Uuid = sqlx::query_scalar(
+    let edge = refutes(conn, source, target).await;
+    derive(conn, pool, agent, edge, source, target).await;
+    edge
+}
+
+/// [`wire`] when only the BBA is on `conn`: an act on `source` waits for a link
+/// that is being written, not for the BBA of one that is stored.
+async fn wire_stored_link(
+    conn: &mut PgConnection,
+    pool: &PgPool,
+    agent: Uuid,
+    source: Uuid,
+    target: Uuid,
+) {
+    let edge = refutes(&mut *pool.acquire().await.expect("acquire"), source, target).await;
+    derive(conn, pool, agent, edge, source, target).await;
+}
+
+async fn refutes(conn: &mut PgConnection, source: Uuid, target: Uuid) -> Uuid {
+    sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
          VALUES ($1, 'claim', $2, 'claim', 'refutes') RETURNING id",
     )
     .bind(source)
     .bind(target)
-    .fetch_one(&mut *conn)
+    .fetch_one(conn)
     .await
-    .expect("refutes");
-    derive(conn, pool, agent, edge, source, target).await;
-    edge
+    .expect("refutes")
 }
 
 /// Write the BBA `edge` gives `target` from what `source` holds now.
@@ -904,7 +921,7 @@ async fn the_replay_follows_a_revert_up(pool: PgPool) {
             refold(&pool, x).await;
         }
         let mut open = pool.begin().await.expect("begin");
-        wire(&mut open, &pool, agent, x, late).await;
+        wire_stored_link(&mut open, &pool, agent, x, late).await;
         revert(&pool, &world, &scoped, plan, &[x, other], 1).await;
         open.commit().await.expect("commit the wire");
 
@@ -1252,7 +1269,7 @@ async fn no_application_session_reads_the_claims_a_repair_names(pool: PgPool) {
         drop(conn);
         refold(&pool, z).await;
         let mut open = pool.begin().await.expect("begin");
-        wire(&mut open, &pool, agent, x, y).await;
+        wire_stored_link(&mut open, &pool, agent, x, y).await;
         if by_revert {
             revert(&pool, &world, &scoped, plan, &[x], 50).await;
         } else {

@@ -2067,6 +2067,54 @@ async fn paused(pool: &PgPool, way: Way) -> Paused {
     }
 }
 
+/// An edge of the node that comes while a merge of the node is under way: the merge
+/// has the node, so the edge waits for it (544), is stored where the node then is,
+/// and the act does not name it.
+async fn an_edge_written_during_a_merge_waits_for_it(pool: PgPool, way: Way, affiliation: bool) {
+    let w = paused(&pool, way).await;
+    let (p, a, claim, team) = (pool.clone(), w.a, w.d.claim, w.team);
+    let running = tokio::spawn(async move { act(&p, a, &[claim], team).await });
+    waiting(&pool).await;
+    let (p, node, org, world) = (pool.clone(), w.d.node, w.org, w.world);
+    let late = tokio::spawn(async move {
+        let n = (node, "agent");
+        if affiliation {
+            let by = json!({"prov": "affiliation"});
+            edge(&p, n, (org, "agent"), "AFFILIATED_WITH", by).await
+        } else {
+            edge(&p, n, (world, "claim"), "AUTHORED", json!({})).await
+        }
+    });
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while sessions_waiting(&pool).await < 2 {
+        assert!(!late.is_finished(), "the edge did not wait for the merge");
+        assert!(std::time::Instant::now() < by, "nobody waits");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    w.gate.commit().await.expect("go on");
+    let report = running.await.expect("the act goes through");
+    let late = late.await.expect("the edge");
+    assert_eq!(outcome(&report, w.d.node).0, "merged");
+    assert!(!opened(&report).contains(&late), "{report}");
+    let owner: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM edges WHERE id = $1")
+        .bind(late)
+        .fetch_one(&pool)
+        .await
+        .expect("the edge");
+    let scope = scope_of(&pool, w.d.node).await;
+    assert_eq!(owner, scope.unwrap_or(Uuid::nil()), "where the node is");
+}
+
+async fn sessions_waiting(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(DISTINCT l.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+          WHERE NOT l.granted AND a.datname = current_database()",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("pg_locks")
+}
+
 /// Edges written and committed between the act's reading of its nodes' edges and
 /// the node's move: the act asks to be retried and has changed nothing; the
 /// retry holds the affiliation and names the authorship it opens.
@@ -2099,8 +2147,7 @@ async fn an_edge_written_meanwhile_is_not_opened_unseen(pool: PgPool, way: Way, 
     assert_eq!(scope_of(&pool, w.d.node).await, Some(w.ga));
 
     let report = act(&pool, w.a, &[w.d.claim], team).await;
-    let want = if way.merge { "merged" } else { "widened" };
-    assert_eq!(outcome(&report, w.d.node).0, want);
+    assert_eq!(outcome(&report, w.d.node).0, "widened");
     let seen = reads(&pool, &newcomers, "edges", &[late]).await;
     assert_eq!(seen, i64::from(!affiliation), "{report}");
     assert_eq!(opened(&report).contains(&late), !affiliation, "{report}");
@@ -2188,12 +2235,20 @@ macro_rules! meanwhile {
         #[sqlx::test(migrations = "../../migrations")]
         async fn $edge(pool: PgPool) {
             let way = Way { share: $share, merge: $merge };
-            an_edge_written_meanwhile_is_not_opened_unseen(pool, way, true).await;
+            if way.merge {
+                an_edge_written_during_a_merge_waits_for_it(pool, way, true).await;
+            } else {
+                an_edge_written_meanwhile_is_not_opened_unseen(pool, way, true).await;
+            }
         }
         #[sqlx::test(migrations = "../../migrations")]
         async fn $edge2(pool: PgPool) {
             let way = Way { share: $share, merge: $merge };
-            an_edge_written_meanwhile_is_not_opened_unseen(pool, way, false).await;
+            if way.merge {
+                an_edge_written_during_a_merge_waits_for_it(pool, way, false).await;
+            } else {
+                an_edge_written_meanwhile_is_not_opened_unseen(pool, way, false).await;
+            }
         }
         #[sqlx::test(migrations = "../../migrations")]
         async fn $after(pool: PgPool) {
