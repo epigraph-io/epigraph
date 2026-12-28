@@ -6297,21 +6297,46 @@ migrations those scans. It does not replace the stop.
 
 ### Stricter start-up checks (no migration): check the JWT secret first
 
-The API, and every MCP server given `EPIGRAPH_JWT_SECRET`, refuses to start with
-a secret that is blank, has fewer than 5 different bytes, or repeats one unit
-shorter than 16 bytes. A server that runs today on such a secret stops at its
-next restart. A secret from `openssl rand` passes. This prints `ok` or
-`refused` for the secret in its environment, and never the secret:
+The API, and every MCP server that listens (`--listen`) with an
+`EPIGRAPH_JWT_SECRET`, refuses to start with a secret that is blank, has fewer
+than 5 different bytes, repeats one unit shorter than 16 bytes, is not valid
+Unicode, or is the committed development literal with blanks or quotes around
+it. A server that runs today on such a secret stops at its next restart. A
+secret from `openssl rand -hex 32` passes. An MCP server on stdio does not check
+the secret.
+
+Before the restart, ask the NEW `server` binary about the keys of each running
+process that holds the secret: the API, the listening MCP servers and the
+extensions. `server --check-jwt-keys` applies the start's own check to
+`EPIGRAPH_JWT_SIGNING_KEY` and `EPIGRAPH_JWT_SECRET`, opens no database and no
+port, and prints `ok` (exit status 0) or the reason (exit status 1), never a key.
+Run this as root, with the process id and the full path of the new binary:
 
 ```bash
-python3 -c 'import os; s = os.environb.get(b"EPIGRAPH_JWT_SECRET", b""); print("refused" if len(s) < 32 or len(set(s)) < 5 or any(s[p:] == s[:-p] for p in range(1, 16)) else "ok")'
+python3 -I -c 'import os, sys; e = dict(v.split(b"=", 1) for v in open("/proc/" + sys.argv[1] + "/environ", "rb").read().split(b"\0") if b"=" in v); os.chdir("/"); os.execve(sys.argv[2], [sys.argv[2], "--check-jwt-keys"], {k: v for k, v in e.items() if k in (b"EPIGRAPH_JWT_SECRET", b"EPIGRAPH_JWT_SIGNING_KEY")})' <pid> <path to the new server binary>
 ```
+
+The keys go from the running process to the check without being typed: they are
+not in the shell's history, on a command line or on the screen. Do not set the
+variable by hand for this.
+
+- `EPIGRAPH_JWT_SECRET is empty` means that the process has neither key in its
+  environment. That is right for an MCP server or an extension that verifies with
+  a JWKS alone. A key given by `--jwt-secret`, or in a `.env` file beside the
+  process, is not in its environment, so the check does not see it.
+- The check ignores `EPIGRAPH_ALLOW_INSECURE_SECRET`.
+- It answers for the environment the process was started with, not for an
+  environment file edited since.
 
 Replacing the secret ends every HS256 token it signed; restart the API and every
 verifier together.
 
 A variable the start-up checks read whose value is not valid Unicode refuses the
-start and is named; it used to count as unset.
+start and is named; it used to count as unset. Besides the keys and the settings
+those checks parse, that holds for `EPIGRAPH_ASSERTION_V1`,
+`EPIGRAPH_OAUTH_REDIRECT_ORIGINS` and `EPIGRAPH_REQUIRE_SIGNATURES` (API), and
+for `RERANK_ENDPOINT` and the belief-mode flags (API and MCP; the flags also in
+`drain_jobs` and the CLI wave bins).
 
 ### An analysis recorded between 472 and its binary
 

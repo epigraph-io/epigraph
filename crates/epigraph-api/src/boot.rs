@@ -416,6 +416,25 @@ pub fn check_env_gates_from(
     })
 }
 
+/// The JWT key gate on its own, as the server binary's `--check-jwt-keys` runs
+/// it before a restart: [`check_env_gates`]'s reading of `signing_key`
+/// (`EPIGRAPH_JWT_SIGNING_KEY`) and `secret` (`EPIGRAPH_JWT_SECRET`), without
+/// the development opt-out.
+///
+/// # Errors
+/// Why the server would refuse them. No reason echoes a key.
+pub fn check_jwt_keys(
+    signing_key: Option<OsString>,
+    secret: Option<OsString>,
+) -> Result<(), String> {
+    let read = |var, raw| crate::unicode_value(var, raw).map_err(|var| crate::not_unicode(&var));
+    epigraph_auth::check_kernel_jwt_keys(
+        read(epigraph_auth::JWT_SIGNING_KEY_VAR, signing_key)?.as_deref(),
+        read("EPIGRAPH_JWT_SECRET", secret)?.as_deref(),
+        false,
+    )
+}
+
 /// The PUBLIC JWK Set of the kernel's Ed25519 `signing_key` (the value of
 /// `EPIGRAPH_JWT_SIGNING_KEY`), as one line of JSON: the document an API
 /// started with that key serves at `/.well-known/jwks.json`. What the server
