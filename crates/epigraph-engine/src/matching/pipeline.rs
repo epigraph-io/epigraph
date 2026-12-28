@@ -61,7 +61,7 @@ const FAILURES_BEFORE_CONTROL: usize = 3;
 
 pub use epigraph_db::repos::match_candidate::FAILED_RUNS_BEFORE_PARKING;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RunReport {
     pub run_id: Uuid,
     /// Distinct pairs the blockers retrieved, before any filter (recall

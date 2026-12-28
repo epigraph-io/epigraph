@@ -360,6 +360,34 @@ mod tests {
         assert!(fresh.waited() < Duration::from_secs(5), "{fresh:?}");
     }
 
+    /// On the paused clock of the runtime, which only a real sleep moves.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_takes_the_time_it_says() {
+        let start = tokio::time::Instant::now();
+        let budget = RateLimitBudget::new(Duration::from_secs(1_000));
+        assert!(budget.wait(300).await);
+        let slept = start.elapsed();
+        assert!(slept >= Duration::from_secs(300), "{slept:?}");
+        assert!(slept.abs_diff(budget.waited()) < Duration::from_millis(10));
+        assert!(!budget.wait(900).await);
+        assert_eq!(start.elapsed(), slept);
+    }
+
+    /// The client of the batch programs waits, and no longer than it may.
+    #[tokio::test(start_paused = true)]
+    async fn the_created_client_is_a_patient_one() {
+        for (until, answered) in [(None, true), (Some(Utc::now()), false)] {
+            let llm = Arc::new(Limited {
+                limited: 1,
+                login_refused: false,
+                calls: AtomicUsize::new(0),
+            });
+            epigraph_interfaces::register_llm_provider(llm);
+            let client = create_patient_llm_client("limited", until).unwrap();
+            assert_eq!(client.complete_json("p").await.is_ok(), answered);
+        }
+    }
+
     /// Whichever ends first counts, the budget or the time it is given.
     #[tokio::test]
     async fn no_wait_lasts_beyond_the_time_given() {

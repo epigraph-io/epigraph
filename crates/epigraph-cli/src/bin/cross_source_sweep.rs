@@ -180,17 +180,24 @@ fn report_of(
     }
 }
 
+/// The verifier the command line asks for, and the budget it waits within.
+fn verifier_of(args: &Args, pool: &sqlx::PgPool) -> (Box<dyn VerifierClient>, RateLimitBudget) {
+    let rate_limit = RateLimitBudget::new(Duration::from_secs(args.rate_limit_wait_mins * 60));
+    let verifier: Box<dyn VerifierClient> = if args.count_only {
+        Box::new(CountOnlyVerifier)
+    } else {
+        Box::new(RerankBridgesClient::new(pool.clone()).with_rate_limit(rate_limit.clone()))
+    };
+    (verifier, rate_limit)
+}
+
 /// How the run ends, its report being printed. A failure goes before something
 /// to report, and that before a rate limit, which the next run takes care of.
-fn exit_of(
-    attention: &[&str],
-    rate_limited: bool,
-    failure: Option<NoUsableVerdict>,
-) -> anyhow::Result<ExitCode> {
+fn exit_of(report: &RunReport, failure: Option<NoUsableVerdict>) -> anyhow::Result<ExitCode> {
     match failure {
         Some(none) => Err(none.into()),
-        None if !attention.is_empty() => Ok(ExitCode::from(NEEDS_ATTENTION)),
-        None if rate_limited => Ok(ExitCode::from(RATE_LIMITED)),
+        None if !report.attention().is_empty() => Ok(ExitCode::from(NEEDS_ATTENTION)),
+        None if report.rate_limited => Ok(ExitCode::from(RATE_LIMITED)),
         None => Ok(ExitCode::SUCCESS),
     }
 }
@@ -253,12 +260,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     };
 
     let seed_count = seeds.len();
-    let rate_limit = RateLimitBudget::new(Duration::from_secs(args.rate_limit_wait_mins * 60));
-    let verifier: Box<dyn VerifierClient> = if args.count_only {
-        Box::new(CountOnlyVerifier)
-    } else {
-        Box::new(RerankBridgesClient::new(pool.clone()).with_rate_limit(rate_limit.clone()))
-    };
+    let (verifier, rate_limit) = verifier_of(&args, &pool);
     // Only the OpenAI provider: it is the model `claims.embedding` was
     // written with, and a probe embedded in any other space would retrieve
     // noise. `embedding_service()` returns None without a key, never a mock.
@@ -423,7 +425,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             "window_secs":   args.recent.then_some(args.window.as_secs()),
         })
     );
-    exit_of(&attention, report.rate_limited, failure)
+    exit_of(&report, failure)
 }
 
 #[cfg(test)]
@@ -448,23 +450,30 @@ mod tests {
         assert!(help.contains("[default: 100]"), "{help}");
     }
 
+    /// The exit status, which has no equality, of a run with this report.
+    fn code(rate_limited: bool, model_stopped: bool) -> String {
+        let report = RunReport {
+            rate_limited,
+            control_answered: model_stopped.then_some(false),
+            ..RunReport::default()
+        };
+        format!("{:?}", exit_of(&report, None).unwrap())
+    }
+
     /// A run that ended normally exits 3 when it has something to report, and 0
     /// when not. A failed one is an error, which exits 1.
     #[test]
     fn a_run_that_needs_attention_exits_three() {
-        // `ExitCode` has no equality.
-        let code = |attention: &[&str]| format!("{:?}", exit_of(attention, false, None).unwrap());
-        assert_eq!(code(&[]), format!("{:?}", ExitCode::from(0)));
-        assert_eq!(code(&["pairs_parked"]), format!("{:?}", ExitCode::from(3)));
+        assert_eq!(code(false, false), format!("{:?}", ExitCode::from(0)));
+        assert_eq!(code(false, true), format!("{:?}", ExitCode::from(3)));
     }
 
     /// A run that a rate limit ended exits 4, unless there is something to
     /// report, which the next run would not take care of.
     #[test]
     fn a_rate_limited_run_exits_four_unless_it_needs_attention() {
-        let code = |attention: &[&str]| format!("{:?}", exit_of(attention, true, None).unwrap());
-        assert_eq!(code(&[]), format!("{:?}", ExitCode::from(4)));
-        assert_eq!(code(&["pairs_parked"]), format!("{:?}", ExitCode::from(3)));
+        assert_eq!(code(true, false), format!("{:?}", ExitCode::from(4)));
+        assert_eq!(code(true, true), format!("{:?}", ExitCode::from(3)));
     }
 
     #[test]
@@ -476,6 +485,21 @@ mod tests {
         assert_eq!(wait(&[]).unwrap(), 20);
         assert_eq!(wait(&["--rate-limit-wait-mins", "0"]).unwrap(), 0);
         assert!(wait(&["--rate-limit-wait-mins", "1441"]).is_err());
+    }
+
+    /// The option is minutes, and the budget it sets is the verifier's own.
+    #[sqlx::test(migrations = false)]
+    async fn the_verifier_waits_as_long_as_the_command_line_says(pool: sqlx::PgPool) {
+        // The wait below then takes no time.
+        tokio::time::pause();
+        let of = |argv: &[&str]| {
+            let args = Args::try_parse_from([&["cross_source_sweep"], argv].concat()).unwrap();
+            verifier_of(&args, &pool)
+        };
+        assert_eq!(of(&[]).1.total(), Duration::from_secs(1_200));
+        let (verifier, budget) = of(&["--rate-limit-wait-mins", "2"]);
+        assert!(budget.wait(120).await && !verifier.rate_limited());
+        assert!(!budget.wait(1).await && verifier.rate_limited());
     }
 
     /// Only a run without a usable verdict has a report beside its error.

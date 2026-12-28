@@ -114,6 +114,8 @@ struct Recorder {
     reword_on_first_call: Option<(PgPool, (Uuid, Uuid))>,
     /// Answer the first this many calls with a rate limit instead.
     rate_limited_calls: usize,
+    /// Answer every call but each this many-th, if set, with a rate limit instead.
+    answers_every: Option<usize>,
     /// Answer every call after this many, if set, with a rate limit instead.
     rate_limited_after: Option<usize>,
     /// The wait those rate limits state, 0 for none.
@@ -151,7 +153,10 @@ impl LlmProvider for Recorder {
         if let (true, Some((pool, claims))) = (call == 1, &self.reword_on_first_call) {
             reword(pool, *claims).await;
         }
-        if call <= self.rate_limited_calls || self.rate_limited_after.is_some_and(|n| call > n) {
+        if call <= self.rate_limited_calls
+            || self.rate_limited_after.is_some_and(|n| call > n)
+            || self.answers_every.is_some_and(|n| call % n != 0)
+        {
             return Err(LlmError::RateLimited {
                 retry_after_secs: self.stated_secs,
             });
@@ -741,6 +746,25 @@ async fn a_sweep_waits_out_several_rate_limits_in_a_row(pool: PgPool) {
             assert!(waits[0] >= 22, "{waits:?}");
         }
     }
+}
+
+/// An answered batch ends the row of rate limits: the next one is waited for as
+/// the first is, and not twice as long as the last.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_rate_limit_after_an_answer_starts_with_a_short_wait(pool: PgPool) {
+    let seeds = matched_claims(&pool, &["first", "second", "third"]).await;
+    let model = Recorder {
+        fault: Some(Fault::Works),
+        answers_every: Some(2),
+        ..Recorder::default()
+    }
+    .start();
+    let (outcome, due) = sweep_in_batches(&pool, &model, &seeds, 1).await;
+    assert_eq!((outcome.expect("sweep").verdicts_given, due), (3, 0));
+    // 30 s, a quarter more or less. The second in a row is at least 45 s.
+    let waits = model.waits();
+    assert_eq!(waits.len(), 3, "{waits:?}");
+    assert!(waits.iter().all(|w| (22..=37).contains(w)), "{waits:?}");
 }
 
 /// A rate limit that outlasts the waiting time ends the asking and fails

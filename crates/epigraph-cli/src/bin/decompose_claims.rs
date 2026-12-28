@@ -2371,6 +2371,50 @@ mod tests {
         assert_eq!(token, "edge-scoped");
     }
 
+    /// Answers after one rate limit that states 11 minutes.
+    #[derive(Default)]
+    struct LimitedOnce(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl epigraph_cli::enrichment::llm_client::LlmProvider for LimitedOnce {
+        fn name(&self) -> &str {
+            "limited-once"
+        }
+        fn model_name(&self) -> &str {
+            "limited-once"
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        async fn complete_json(
+            &self,
+            _: &str,
+        ) -> Result<serde_json::Value, epigraph_cli::enrichment::llm_client::LlmError> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Err(
+                    epigraph_cli::enrichment::llm_client::LlmError::RateLimited {
+                        retry_after_secs: 11 * 60,
+                    },
+                );
+            }
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    /// The run waits, unless its token would be gone after the wait: 11 minutes
+    /// are more than one of 15 minutes leaves.
+    #[tokio::test(start_paused = true)]
+    async fn the_model_client_waits_as_long_as_the_token_allows() {
+        let handed = super::ApiToken::fixed("of unknown age".into());
+        let minted =
+            super::ApiToken::renewed("minted".into(), || Box::pin(async { Err("unused".into()) }));
+        for (token, answered) in [(None, true), (Some(&minted), true), (Some(&handed), false)] {
+            epigraph_interfaces::register_llm_provider(std::sync::Arc::new(LimitedOnce::default()));
+            let llm = resolve_llm_client("limited-once", None, token).unwrap();
+            assert_eq!(llm.complete_json("p").await.is_ok(), answered, "{token:?}");
+        }
+    }
+
     /// A minted token that ends is minted again, with the same credentials and
     /// scope; `POST /api/v1/claims` then carries the new one.
     #[tokio::test]
