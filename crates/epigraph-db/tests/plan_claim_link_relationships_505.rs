@@ -165,6 +165,12 @@ async fn its_undo_refuses_a_later_body_and_follows_482s(pool: PgPool) {
 
     // 482's undo drops the function whoever last stated it; nothing is left to
     // restore, and 505's undo does not bring it back.
+    run(&pool, &runbook("../../docs/runbooks/545-undo.sql"))
+        .await
+        .expect("545's undo, before 482's: it edits a body of 482");
+    run(&pool, &runbook("../../docs/runbooks/544-undo.sql"))
+        .await
+        .expect("544's undo, before 482's: it re-states a body of 482");
     run(&pool, &runbook("../../docs/runbooks/482-undo.sql"))
         .await
         .expect("482's undo");

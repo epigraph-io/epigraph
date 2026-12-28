@@ -2035,9 +2035,11 @@ async fn a_publicize_in_place_sees_a_late_edge_to_another_group(pool: PgPool) {
     assert_eq!(reads(&pool, &[w.ga, gh], "edges", &[late]).await, 1);
 }
 
-/// The other order: an edge whose insert read the node in its old group and
-/// commits once the act has. It keeps that group, and nobody new reads it.
-async fn an_edge_committed_after_the_act_keeps_its_group(pool: PgPool, way: Way) {
+/// The other order: an edge whose insert read the node in its old group and that is
+/// not committed when the act comes to the node. The act waits for it (544), so it
+/// ends as one that came first: held or named, or a retry is asked for, and nobody
+/// new reads one the act did not name.
+async fn an_edge_not_committed_yet_is_waited_for(pool: PgPool, way: Way) {
     let w = paused(&pool, way).await;
     w.gate.commit().await.expect("no pause here");
     let mut slow = pool.begin().await.expect("tx");
@@ -2052,13 +2054,28 @@ async fn an_edge_committed_after_the_act_keeps_its_group(pool: PgPool, way: Way)
     .fetch_all(&mut *slow)
     .await
     .expect("late edges");
-    let report = act(&pool, w.a, &[w.d.claim], w.team).await;
+    let (p, a, claim, team) = (pool.clone(), w.a, w.d.claim, w.team);
+    let running = tokio::spawn(async move { act(&p, a, &[claim], team).await });
+    waiting(&pool).await;
+    slow.commit().await.expect("commit while the act waits");
+    let newcomers: Vec<Uuid> = team.into_iter().collect();
+    let report = match running.await {
+        Ok(report) => report,
+        Err(e) => {
+            let why = e.into_panic().downcast_ref::<String>().cloned();
+            let why = why.unwrap_or_default();
+            assert!(why.contains("AGM12") && why.contains("40001"), "{why}");
+            assert_eq!(reads(&pool, &newcomers, "edges", &late).await, 0);
+            act(&pool, w.a, &[w.d.claim], team).await
+        }
+    };
     let want = if way.merge { "merged" } else { "widened" };
     assert_eq!(outcome(&report, w.d.node).0, want);
-    slow.commit().await.expect("commit after the act");
-    let newcomers: Vec<Uuid> = w.team.into_iter().collect();
-    assert_eq!(reads(&pool, &newcomers, "edges", &late).await, 0);
-    assert_eq!(reads(&pool, &[w.ga], "edges", &late).await, 2);
+    let named = opened(&report);
+    for id in &late {
+        let seen = reads(&pool, &newcomers, "edges", &[*id]).await;
+        assert_eq!(seen == 1, named.contains(id), "{report}");
+    }
     assert!(w.at == w.d.node || way.merge);
 }
 
@@ -2077,19 +2094,19 @@ macro_rules! meanwhile {
         #[sqlx::test(migrations = "../../migrations")]
         async fn $after(pool: PgPool) {
             let way = Way { share: $share, merge: $merge };
-            an_edge_committed_after_the_act_keeps_its_group(pool, way).await;
+            an_edge_not_committed_yet_is_waited_for(pool, way).await;
         }
     )*};
 }
 meanwhile! {
     a_share_in_place_sees_a_late_affiliation a_share_in_place_sees_a_late_authorship
-        a_share_in_place_leaves_an_edge_committed_after_it: true, false;
+        a_share_in_place_waits_for_an_edge_not_committed_yet: true, false;
     a_share_by_merge_sees_a_late_affiliation a_share_by_merge_sees_a_late_authorship
-        a_share_by_merge_leaves_an_edge_committed_after_it: true, true;
+        a_share_by_merge_waits_for_an_edge_not_committed_yet: true, true;
     a_publicize_in_place_sees_a_late_affiliation a_publicize_in_place_sees_a_late_authorship
-        a_publicize_in_place_leaves_an_edge_committed_after_it: false, false;
+        a_publicize_in_place_waits_for_an_edge_not_committed_yet: false, false;
     a_publicize_by_merge_sees_a_late_affiliation a_publicize_by_merge_sees_a_late_authorship
-        a_publicize_by_merge_leaves_an_edge_committed_after_it: false, true;
+        a_publicize_by_merge_waits_for_an_edge_not_committed_yet: false, true;
 }
 
 /// `agent` takes its own claims back to its group on the application role, in a

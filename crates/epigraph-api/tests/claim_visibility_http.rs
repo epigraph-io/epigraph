@@ -1089,10 +1089,12 @@ async fn only_a_registered_persons_own_token_takes_back_an_act(pool: PgPool) {
     }
 }
 
-/// An act PostgreSQL aborts to break a deadlock with another change is a 409
-/// that says to retry, not a 500; nothing moved, and the retry goes through.
+/// An act gives way to another change that takes its claims in the opposite
+/// order, and one whose claim stays in use is a 409 that says to retry, not a
+/// 500: nothing moved, and the retry goes through. Mutation: leave the sentence
+/// out of `lock_conflict::is_answer`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
+async fn a_narrowing_of_a_claim_in_use_answers_409_retry(pool: PgPool) {
     deadlock::slow_check(&pool).await;
     let (addr, _stop) = spawn_app(&pool).await;
     let t = team(&pool, "http-deadlock").await;
@@ -1109,14 +1111,22 @@ async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
             json!({"claim_ids": [a, b], "to": "private", "reason": "test"}),
         )
     };
-    let (status, body) = deadlock::as_victim(&pool, [a, b], narrow()).await;
+    let mut other = pool.begin().await.expect("begin");
+    sqlx::query("SELECT id FROM claims WHERE id = $1 FOR KEY SHARE")
+        .bind(b)
+        .execute(&mut *other)
+        .await
+        .expect("what a link to it holds");
+    let (status, body) = narrow().await;
     assert_eq!(status, 409, "{body}");
     assert!(body.to_string().contains("retry"), "{body}");
     assert_eq!(body["details"]["code"], "lock_conflict", "{body}");
     assert_eq!(body["details"]["retryable"], true, "{body}");
     assert_eq!(tenancy(&pool, a).await, ("group".to_string(), t));
-    let (status, body) = narrow().await;
+    other.rollback().await.expect("rollback");
+    let (status, body) = deadlock::in_a_circle(&pool, [a, b], narrow()).await;
     assert_eq!(status, 200, "{body}");
+    assert_eq!(tenancy(&pool, a).await, ("group".to_string(), home));
     assert_eq!(tenancy(&pool, b).await, ("group".to_string(), home));
 }
 

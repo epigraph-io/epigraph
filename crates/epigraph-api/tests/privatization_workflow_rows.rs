@@ -864,7 +864,7 @@ async fn evolve_step(
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_apply_batch_and_an_evolve_of_its_plan_wait_for_each_other(pool: PgPool) {
     const PLANS: &str = "FROM public.workflows w";
-    const CLAIMS: &str = "ORDER BY c.id FOR NO KEY UPDATE OF c";
+    const CLAIMS: &str = "epigraph_lock_claims_for_audience_change";
     let world = fx::World::seed(&pool).await;
     let scoped = fx::scoped(&pool).await;
     for batch_first in [true, false] {
