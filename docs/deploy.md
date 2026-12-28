@@ -2041,7 +2041,8 @@ events naming that group's readable claims.
   until the transaction counter catches up with it, and from then on it skips
   events silently. After a `pg_dump` is restored into a different cluster, also
   repair the rows as the header of `migrations/499_events_written_xact.sql`
-  says.
+  says, in the order the header of `docs/runbooks/499-undo.sql` gives: 538 is
+  undone first and applied again last, with every binary stopped.
 
 The older `(since, after_id)` cursor is not commit-ordered: an event that
 commits after a later-started one can land behind a cursor that has already
@@ -6602,7 +6603,7 @@ undo, not damage.
 | `523-undo.sql` | 523 (restores 505's `epigraph_add_plan_claim_link` and 364's `epigraph_plan_step_skeleton`) | `505-undo.sql`, `482-undo.sql`, `364-undo.sql` | No binary needs rolling back. Refuses over any other body. Links written while 523 stood stay. |
 | `530-undo.sql` | 530 (restores 001's `trigger_validate_edge_refs`) | `271-undo.sql` | First undo any later migration that hides rows which edges name: those edges cannot be ended while 001's body stands. Refuses over any other body. |
 | `537-undo.sql` | 537 (drops the policy, returns the `activities` grants) | `530-undo.sql` | Roll the binary back first: it refuses to serve where the table is not FORCEd. Every application session then reads every source artifact again. Refuses over a later policy on either table. |
-| `538-undo.sql` | 538 (drops the policies and functions, takes both tables out of row security, restores the table-wide UPDATE on `workflow_executions`) | — | Roll the binaries back FIRST: one built with 538 calls its functions and refuses to serve without FORCE. Refuses over a policy that is not 538's. Changes no row. |
+| `538-undo.sql` | 538 (drops the policies and functions, takes both tables out of row security, restores the table-wide UPDATE on `workflow_executions`) | `125-undo.sql`, `250-undo.sql`, `450-undo.sql`, `499-undo.sql`, `530-undo.sql` (each is refused while 538 is applied) | Roll the binaries back FIRST: one built with 538 calls its functions and refuses to serve without FORCE. Refuses over a policy that is not 538's. Changes no row. |
 | `edge-relationship-casefold-undo.sql` | the case-fold data runbook | — | Does not undo 175, and does not need to. |
 
 Chains to keep in order:

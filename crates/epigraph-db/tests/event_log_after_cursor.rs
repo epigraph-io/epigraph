@@ -13,11 +13,17 @@ use uuid::Uuid;
 
 const UP: &str = include_str!("../../../migrations/499_events_written_xact.sql");
 const UNDO: &str = include_str!("../../../docs/runbooks/499-undo.sql");
+/// `list_after` reads its bounds from 538's definer, which reads the column:
+/// 538 goes before 499's undo and comes back after 499.
+const UP_538: &str = include_str!("../../../migrations/538_event_log_row_security.sql");
+const UNDO_538: &str = include_str!("../../../docs/runbooks/538-undo.sql");
 
 async fn apply_448(pool: &PgPool) {
-    let mut tx = pool.begin().await.expect("begin");
-    sqlx::raw_sql(UP).execute(&mut *tx).await.expect("499");
-    tx.commit().await.expect("commit 499");
+    for (name, file) in [("499", UP), ("538", UP_538)] {
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::raw_sql(file).execute(&mut *tx).await.expect(name);
+        tx.commit().await.expect("commit");
+    }
 }
 
 async fn event(pool: &PgPool, actor: Uuid, n: i32) -> Uuid {
@@ -84,6 +90,7 @@ async fn relfilenode(pool: &PgPool) -> i64 {
 /// migration adds.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
+    pool.execute(UNDO_538).await.expect("538-undo");
     pool.execute(UNDO).await.expect("499-undo");
     let (agent, _g) = fixture::seed_agent_with_group(&pool, "evlog-upgrade").await;
     // Ids fall as `graph_version` rises, so id order cannot pass for it.
@@ -111,6 +118,7 @@ async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
     let viewer = Viewer::resolve(&pool, agent).await.expect("resolve");
     assert_eq!(log(&pool, &viewer, 7).await, expected);
 
+    pool.execute(UNDO_538).await.expect("538-undo");
     for _ in 0..2 {
         pool.execute(UNDO).await.expect("499-undo");
     }
@@ -125,7 +133,7 @@ async fn the_rows_before_448_page_first_and_in_insertion_order(pool: PgPool) {
     .expect("count");
     assert_eq!(left, 0, "the undo left the column or its index");
 
-    // The logical-restore repair: undo, then 499 again. One block, same order.
+    // The logical-restore repair of 499-undo's header. One block, same order.
     apply_448(&pool).await;
     assert_eq!(log(&pool, &viewer, 7).await, expected);
 }
