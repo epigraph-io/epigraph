@@ -1841,15 +1841,18 @@ impl RunAgent {
     }
 }
 
-/// Ask the server about each of `agents`, in order.
+/// Ask the server about each of `agents`, in order. `labels`: whether the run's
+/// packets carry labels.
 async fn ask_all(
     client: &reqwest::Client,
     endpoint: &str,
     agents: Vec<RunAgent>,
+    labels: bool,
 ) -> Result<Vec<(RunAgent, AuthorNaming)>, String> {
     let mut asked = Vec::with_capacity(agents.len());
     for agent in agents {
-        let answer = agent.ask(client, endpoint, None).await?;
+        let labels = labels.then_some(("labels", "true"));
+        let answer = agent.ask_with(client, endpoint, labels).await?;
         asked.push((agent, answer));
     }
     Ok(asked)
@@ -3635,6 +3638,7 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
         &client,
         &args.endpoint,
         commit_authors(&author_keys, &commits, |c| filter.shown_name(c).to_string()),
+        true,
     )
     .await?
     {
@@ -3669,7 +3673,7 @@ async fn run_pr_ingest(args: &Args) -> Result<(), String> {
             packets: vec![pr_key(&meta)],
         },
     ];
-    let mut run_agents = ask_all(&client, &args.endpoint, run_agents).await?;
+    let mut run_agents = ask_all(&client, &args.endpoint, run_agents, true).await?;
     let system_agent_id = run_agents[0].1.agent_id;
     run_agents.extend(authors);
 
@@ -3976,7 +3980,7 @@ async fn main() {
         let client = build_http_client(args.token.as_deref());
         let check = async {
             let authors = commit_authors(&author_keys, &commits, name_and_address);
-            let asked = ask_all(&client, &args.endpoint, authors).await?;
+            let asked = ask_all(&client, &args.endpoint, authors, false).await?;
             check_run_authors(&client, &args.endpoint, &asked).await
         };
         if let Err(e) = check.await {

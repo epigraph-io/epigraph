@@ -9,7 +9,8 @@
 --   psql -v ON_ERROR_STOP=1 -1 -f migrations/530_edge_update_checks_changed_ends.sql
 --
 -- ORDER: first undo any later migration that hides rows which edges name,
--- because edges of those rows cannot be ended while this body stands. Before
+-- because edges of those rows cannot be ended while this body stands. 538 is one
+-- (`events`): refused (55000) until `538-undo.sql` has run. Before
 -- `271-undo.sql` when both run: that file unpins 001's body only, and leaves
 -- 530's on its path. After it, this file pins the path again; that is safe.
 --
@@ -30,6 +31,11 @@ BEGIN
         RAISE EXCEPTION '530-undo: trigger_validate_edge_refs() (prosrc md5 %) is neither 001''s body '
                         'nor 530''s: another migration re-stated it. Undo that migration first; nothing was changed', v_body
               USING ERRCODE = '55000';
+    END IF;
+    IF pg_catalog.to_regprocedure('public.epigraph_event_subjects_readable(jsonb, uuid[])')
+       IS NOT NULL THEN
+        RAISE EXCEPTION '530-undo: migration 538 is applied; run 538-undo.sql first; nothing was '
+                        'changed' USING ERRCODE = '55000';
     END IF;
 END $do$;
 

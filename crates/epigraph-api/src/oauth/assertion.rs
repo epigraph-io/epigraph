@@ -85,9 +85,11 @@ impl AssertionV1Policy {
     /// [`Self::parse`] of the process environment.
     ///
     /// # Errors
-    /// As [`Self::parse`].
+    /// As [`Self::parse`]; and a value that is not Unicode.
     pub fn from_env() -> Result<Self, String> {
-        Self::parse(std::env::var(ASSERTION_V1_ENV).ok().as_deref())
+        let raw = crate::unicode_value(ASSERTION_V1_ENV, std::env::var_os(ASSERTION_V1_ENV))
+            .map_err(|var| crate::not_unicode(&var))?;
+        Self::parse(raw.as_deref())
     }
 
     /// `"accept"` / `"refuse"`.

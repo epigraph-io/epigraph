@@ -5,12 +5,17 @@
 //! proves `main` consults the predicate before any connection: the DSN points
 //! at a port nothing listens on, and the refusal must still be the D9 text.
 
+use std::ffi::OsStr;
 use std::process::Command;
 
 const D9: &str = "MAINTENANCE_DATABASE_URL is set; a request-serving process never holds the \
                   maintenance DSN (operator decision D9)";
 
 fn mcp(args: &[&str], maintenance: Option<&str>) -> (Option<i32>, String, String) {
+    mcp_os(args, maintenance.map(OsStr::new))
+}
+
+fn mcp_os(args: &[&str], maintenance: Option<&OsStr>) -> (Option<i32>, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_epigraph-mcp-full"));
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -60,6 +65,18 @@ fn stdio_and_listen_both_refuse_to_start_holding_the_maintenance_dsn() {
             "{transport}: the refusal echoed the DSN: {stderr}"
         );
     }
+}
+
+/// A DSN that is not Unicode is still set, and still refused without its text.
+#[cfg(unix)]
+#[test]
+fn a_maintenance_dsn_that_is_not_unicode_is_refused_too() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dsn = OsStr::from_bytes(b"postgres://maint:secret@127.0.0.1:1/\xff");
+    let (code, _, stderr) = mcp_os(&[], Some(dsn));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(D9), "not the D9 refusal: {stderr}");
+    assert!(!stderr.contains("secret@"), "echoed the DSN: {stderr}");
 }
 
 /// The control: without the variable (or exported empty) the binary gets past

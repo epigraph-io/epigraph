@@ -220,29 +220,29 @@ impl FixtureLlmClient {
     /// Load a fixture from a JSON file.
     ///
     /// # Errors
-    /// Returns `LlmError::NotAvailable` if the file cannot be read, and
-    /// `LlmError::MalformedResponse` if it is not a JSON object.
+    /// Returns `LlmError::NotAvailable` if the file cannot be read or is not a
+    /// JSON object.
     pub fn from_path(path: &std::path::Path) -> Result<Self, LlmError> {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             LlmError::NotAvailable(format!("fixture file {} unreadable: {e}", path.display()))
         })?;
-        let value: serde_json::Value =
-            serde_json::from_str(&raw).map_err(|e| LlmError::MalformedResponse {
-                message: format!("fixture file {} is not valid JSON: {e}", path.display()),
-            })?;
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            LlmError::NotAvailable(format!(
+                "fixture file {} is not valid JSON: {e}",
+                path.display()
+            ))
+        })?;
         Self::from_json(&value)
     }
 
     /// Build a fixture from an already-parsed JSON object.
     ///
     /// # Errors
-    /// Returns `LlmError::MalformedResponse` if `value` is not a JSON object.
+    /// Returns `LlmError::NotAvailable` if `value` is not a JSON object.
     pub fn from_json(value: &serde_json::Value) -> Result<Self, LlmError> {
-        let obj = value
-            .as_object()
-            .ok_or_else(|| LlmError::MalformedResponse {
-                message: "fixture must be a JSON object keyed by claim text".to_string(),
-            })?;
+        let obj = value.as_object().ok_or_else(|| {
+            LlmError::NotAvailable("fixture must be a JSON object keyed by claim text".to_string())
+        })?;
         Ok(Self {
             by_claim_text: obj
                 .iter()
@@ -446,9 +446,7 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client, LlmError> {
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
         .build()
-        .map_err(|e| LlmError::RequestFailed {
-            message: format!("could not build the HTTP client: {e}"),
-        })
+        .map_err(|e| LlmError::NotAvailable(format!("could not build the HTTP client: {e}")))
 }
 
 /// The model a request names when neither the caller nor `ENRICHMENT_MODEL`
@@ -467,7 +465,7 @@ impl AnthropicClient {
     ///
     /// # Errors
     /// Returns `LlmError::MissingApiKey` if the API key is empty, and
-    /// `LlmError::RequestFailed` if the HTTP client cannot be built.
+    /// `LlmError::NotAvailable` if the HTTP client cannot be built.
     pub fn new(api_key: String, model: Option<String>) -> Result<Self, LlmError> {
         if api_key.is_empty() {
             return Err(LlmError::MissingApiKey {
@@ -489,7 +487,7 @@ impl AnthropicClient {
     ///
     /// # Errors
     /// Returns `LlmError::MissingApiKey` if the token is empty, and
-    /// `LlmError::RequestFailed` if the HTTP client cannot be built.
+    /// `LlmError::NotAvailable` if the HTTP client cannot be built.
     pub fn with_oauth(token: String, model: Option<String>) -> Result<Self, LlmError> {
         if token.is_empty() {
             return Err(LlmError::MissingApiKey {
@@ -594,6 +592,31 @@ impl LlmProvider for AnthropicClient {
     }
 
     async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+        let answer = self.ask(prompt).await;
+        // The error itself prints no message (`LlmError`). Every message built
+        // in `ask` describes the answer and quotes none of it, so the detail
+        // an operator needs (request id, stop reason) is logged here.
+        if let Err(
+            LlmError::RequestFailed { message }
+            | LlmError::MalformedResponse { message }
+            | LlmError::Refusal { message },
+        ) = &answer
+        {
+            tracing::warn!(
+                target: "llm",
+                provider = self.name(),
+                model = %self.model,
+                detail = %message,
+                "the model call gave no usable answer"
+            );
+        }
+        answer
+    }
+}
+
+impl AnthropicClient {
+    /// [`LlmProvider::complete_json`] without its log line.
+    async fn ask(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
         let body = &self.build_request_body(prompt);
 
         let response = match &self.auth {
@@ -845,13 +868,11 @@ pub fn create_llm_client(provider: &str) -> Result<Arc<dyn LlmProvider>, LlmErro
 
     epigraph_interfaces::llm_provider_by_name(provider).ok_or_else(|| {
         let known = epigraph_interfaces::registered_llm_providers();
-        LlmError::RequestFailed {
-            message: format!(
-                "Unknown LLM provider: {provider}. Use 'epigraph' (auto), \
-                 or one of: {}.",
-                known.join(", ")
-            ),
-        }
+        LlmError::NotAvailable(format!(
+            "Unknown LLM provider: {provider}. Use 'epigraph' (auto), \
+             or one of: {}.",
+            known.join(", ")
+        ))
     })
 }
 
@@ -1226,9 +1247,11 @@ mod tests {
         }
 
         /// The API answers with the prompt it was sent: as an error body, as
-        /// answer text that is not JSON, and as a stop reason. The error names
-        /// what an operator needs and holds none of the prompt.
+        /// answer text that is not JSON, and as a stop reason. The client logs
+        /// what an operator needs, the error prints less, and neither holds any
+        /// of the prompt.
         #[tokio::test]
+        #[tracing_test::traced_test]
         async fn an_echoed_prompt_is_in_no_error() {
             const PROMPT: &str = "quokka prompt 5d1e";
             let text = |s: &str| serde_json::json!([{"type": "text", "text": s}]);
@@ -1266,9 +1289,15 @@ mod tests {
                 let err = client.complete_json(PROMPT).await.unwrap_err();
                 let said = format!("{err}\n{err:?}");
                 assert!(!said.contains("quokka"), "{said}");
-                for part in wanted {
-                    assert!(said.contains(part), "{part}: {said}");
-                }
+                assert_eq!(said.contains("HTTP 400"), status == 400, "{said}");
+                logs_assert(|lines| {
+                    let ours = |l: &&&str| l.contains("the model call gave no usable answer");
+                    let last = lines.iter().rfind(ours).ok_or("no line")?;
+                    if last.contains("quokka") || wanted.iter().any(|w| !last.contains(w)) {
+                        return Err(format!("{wanted:?}: {last}"));
+                    }
+                    Ok(())
+                });
             }
         }
 

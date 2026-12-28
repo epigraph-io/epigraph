@@ -7,6 +7,7 @@
 //! frame, the label).
 
 use epigraph_db::repos::cluster_run::{ClusterRunRepository, LouvainClaimNode, NewGraphCluster};
+use epigraph_db::DbError;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -38,7 +39,7 @@ pub struct RunSummary {
 
 type ClaimRow = LouvainClaimNode;
 
-pub async fn run_clustering(pool: &PgPool, cfg: &RunConfig) -> Result<RunSummary, sqlx::Error> {
+pub async fn run_clustering(pool: &PgPool, cfg: &RunConfig) -> Result<RunSummary, DbError> {
     // Schema reality (verified against migrations/001_initial_schema.sql, 2026-04-27):
     //   - `claims` has NO `frame_id` column; frame association is via the `claim_frames`
     //     join table (PK: claim_id, frame_id). A claim can belong to multiple frames; for
@@ -116,7 +117,7 @@ async fn write_clusters(
     claims: &[ClaimRow],
     assignments: &[u32],
     run_id: Uuid,
-) -> Result<usize, sqlx::Error> {
+) -> Result<usize, DbError> {
     // Build per-community aggregates: members, mean_betp, dominant_frame_id.
     use std::collections::HashMap;
     let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -190,7 +191,7 @@ async fn write_degraded_by_frame(
     pool: &PgPool,
     claims: &[ClaimRow],
     run_id: Uuid,
-) -> Result<usize, sqlx::Error> {
+) -> Result<usize, DbError> {
     use std::collections::HashMap;
     let mut by_frame: HashMap<Uuid, Vec<usize>> = HashMap::new();
     let mut orphans: Vec<usize> = Vec::new();

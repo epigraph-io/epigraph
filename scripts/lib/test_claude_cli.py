@@ -76,11 +76,12 @@ class ClaudeCliArgvTest(unittest.TestCase):
         self.assertEqual(self._argv()[7:],
                          ["--tools", "", "--strict-mcp-config", "--safe-mode"])
 
-    def _answer(self, envelope):
+    def _answer(self, envelope, exit_code=0):
         """Make the stub print `envelope` as its JSON output."""
         with open(self.stub, "w") as f:
             f.write("#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n"
-                    f"print({json.dumps(envelope)!r})\n")
+                    f"print({json.dumps(envelope)!r})\n"
+                    f"sys.exit({exit_code})\n")
 
     def test_a_null_result_is_no_answer(self):
         for envelope in ({"is_error": False, "result": None}, {"is_error": False}):
@@ -96,6 +97,37 @@ class ClaudeCliArgvTest(unittest.TestCase):
                 asyncio.run(claude_cli.claude_cli_call("hi"))
             with self.assertRaises(RuntimeError):
                 claude_cli.claude_cli_text("hi")
+
+    def _errors(self, prompt="hi"):
+        """The messages both calls raise, the synchronous one first."""
+        messages = []
+        for call in (claude_cli.claude_cli_text,
+                     lambda p: asyncio.run(claude_cli.claude_cli_call(p))):
+            with self.assertRaises(RuntimeError) as caught:
+                call(prompt)
+            messages.append(str(caught.exception))
+        return messages
+
+    def test_a_failed_call_names_its_kind_and_not_the_text(self):
+        self._answer({"is_error": True, "subtype": "error_during_execution",
+                      "api_error_status": 529, "result": "about PRIVATE-MARKER text"}, 1)
+        for message in self._errors():
+            self.assertNotIn("PRIVATE-MARKER", message)
+            for part in ("exit 1", "error_during_execution", "status 529", "25 characters"):
+                self.assertIn(part, message)
+
+    def test_a_failed_call_shows_no_field_that_is_not_plain(self):
+        self._answer({"is_error": True, "subtype": "about PRIVATE-MARKER",
+                      "api_error_status": "PRIVATE-MARKER", "result": {"a": "PRIVATE-MARKER"}})
+        for message in self._errors():
+            self.assertNotIn("PRIVATE-MARKER", message)
+
+    def test_a_non_zero_exit_does_not_show_the_answer(self):
+        self._answer({"is_error": False, "result": "PRIVATE-MARKER"}, 3)
+        with self.assertRaises(RuntimeError) as caught:
+            claude_cli.claude_cli_text("hi")
+        self.assertEqual(str(caught.exception),
+                         "claude CLI exit 3: 14 characters of text not shown")
 
 
 if __name__ == "__main__":

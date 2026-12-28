@@ -930,11 +930,13 @@ async fn invalidate_and_rewire(
             && auto_wire_edge_if_epistemic_with(
                 &mut sp,
                 viewer,
-                // Past the wake-up gate when retracted rows of OTHER keys remain
-                // on the edge: the gate counts any row as "wired". With none
-                // left this is `false`, as before.
+                // Past the wake-up gate: this edge held a BBA until it was
+                // deleted above (or by the caller), and is given it again. The
+                // gate would count a retracted row of another key, or a repeat
+                // of this link that holds a BBA too, as "wired", and it would
+                // ask for a pair's lock while this walk holds claim rows.
                 /* was_created */
-                kept > 0 || rows == EdgeRows::Emptied,
+                true,
                 *edge_id,
                 source_id,
                 "claim",

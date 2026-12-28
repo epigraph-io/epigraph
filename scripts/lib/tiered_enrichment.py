@@ -184,7 +184,7 @@ def _parse_enrichment(raw_json: str, tier: int) -> EnrichmentResult:
     start = raw_json.find("{")
     end = raw_json.rfind("}") + 1
     if start < 0 or end <= start:
-        raise ValueError(f"No JSON object found in response: {raw_json[:200]}")
+        raise ValueError(f"No JSON object found in a response of {len(raw_json)} characters")
 
     data = json.loads(raw_json[start:end])
     return EnrichmentResult(

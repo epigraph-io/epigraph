@@ -3071,6 +3071,15 @@ plaintext is one `pg_dump` away.
   later seal leaves that row as it is, readable to the admin who made the edit
   and to instance admins (where admin scopes are armed, only while elevated). The
   seal preview says so in `side_effects.stays_plaintext`.
+- **The cross-source matcher's words go from its candidates, not from its links.**
+  A seal clears the verifier's rationale, and what its notes hold that is made
+  from the text, from every `match_candidates` row of the claims it seals, and
+  migration 542's trigger stores none while a claim of the pair is sealed. That
+  the verifier declined or failed on the pair stays noted, and a promotion is
+  refused for it as before. A sealed claim is not offered to the matcher or to a
+  rerank run. An unseal does not bring the words back.
+  A link the matcher wrote before the seal keeps its properties, as every link of
+  the claim does; the preview says so.
 - **Belief inputs and edge properties are not sealed.** The numbers, evidence type
   and locality tag of a sealed claim's BBAs, the reason a BBA was retracted for,
   and the properties of its edges stay readable, and an edge added while the claim
@@ -3132,8 +3141,13 @@ group; no more than one page is ever in that state.
   and before they send it (`PrivatizationRepository::seal_holds_text_conn`), and skip a
   claim that an applied seal plan may still seal for the first time as well. A claim
   left open that way has no vector until it is sealed and then unsealed for good, or a
-  backfill reaches it. `embed_backfill` and `epigraph-cli reembed` are operator runs
-  over every open claim: run them before or after a re-seal, not during one.
+  backfill reaches it. `embed_backfill`, `epigraph-cli reembed` and the MCP tool
+  `backfill_embeddings` hold the same claims (`due_to_be_sealed_sql`). For evidence,
+  `reembed` asks about the claim it belongs to, by the jobs' own rule
+  (`seal_holds_text_sql`): an evidence row left open under a sealed claim is held as
+  well, counted in the report, and not sent whatever is named. They read each text, or each batch,
+  just before they send it, report the claims they held and when each hold ends, and
+  send one only if the operator names it (`--send-held`, `send_held`).
 - **A claim that changed hands is not opened.** The refusal covers a page with a
   claim the plan's target group no longer owns, or whose ciphertext is under
   another group's key, and names those claims. The unseal-commit says whether it is
@@ -3219,7 +3233,8 @@ the two do not amount to:
 
 - **Other kinds of evidence are not embedded.** A testimony, an observation or a
   document that had a vector from an operator's re-embedding run
-  (`epigraph-cli reembed`) gets it back from the next such run.
+  (`epigraph-cli reembed`) gets it back from the next such run, unless a seal
+  holds its claim's text.
 
 - **The handlers are registered CONDITIONALLY.**
   `crates/epigraph-api/src/jobs_drain.rs::build_job_runner` does register a

@@ -540,6 +540,32 @@ pub fn gzip_len(bytes: &[u8]) -> usize {
     enc.finish().expect("gzip into a Vec").len()
 }
 
+/// `text` as a node label: whitespace collapsed, cut to [`MAX_LABEL_CHARS`]
+/// characters with an ellipsis. `None` when no text is left.
+#[must_use]
+pub fn clip_label(text: &str) -> Option<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    if flat.chars().count() <= MAX_LABEL_CHARS {
+        return Some(flat);
+    }
+    let mut out: String = flat.chars().take(MAX_LABEL_CHARS - 1).collect();
+    out.push('…');
+    Some(out)
+}
+
+/// The label of the agent node `id`, given the name the agent is shown under
+/// (`None` when it is shown under none). The builder of a stored leaf and the
+/// route that serves it both label agents with it.
+#[must_use]
+pub fn agent_label(id: Uuid, shown_as: Option<&str>) -> String {
+    shown_as
+        .and_then(clip_label)
+        .unwrap_or_else(|| format!("Agent {}", &id.simple().to_string()[..8]))
+}
+
 /// Whether `s` is a relationship name the contract accepts: an ASCII letter,
 /// then letters, digits or `_`, at most [`MAX_RELATIONSHIP_CHARS`] long.
 /// Either casing passes: builders serve names lower-cased, and the pattern

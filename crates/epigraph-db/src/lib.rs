@@ -149,11 +149,11 @@ pub use repos::{
     ActivityRepository, AdminClaimAction, AdminClaimWrite, AdminToken, AgentKeyRepository,
     AgentKeyRow, AgentPublicProfile, AgentRepository, AlternativePairRow, AlternativeSetRepository,
     AnalysisRecord, AnalysisRepository, AssertionNonceRepository, AttestedKeyRow, AuthorOperator,
-    BehavioralExecutionRepository, BehavioralExecutionRow, BeliefBoundedClaimHit, BeliefSort,
-    BetaTrackInput, ChallengeRepository, ChallengeRow, ClaimBeliefColumns, ClaimDispute,
-    ClaimEmbeddingHit, ClaimEncryptionRepository, ClaimEncryptionRow, ClaimListFilter,
-    ClaimNeighbor, ClaimNeighborBetpRow, ClaimRepository, ClaimSortField, ClaimSortOrder,
-    ClaimSummary, ClaimThemeRepository, ClaimThemeRow, ClaimVectorRepository,
+    BackfillText, BehavioralExecutionRepository, BehavioralExecutionRow, BeliefBoundedClaimHit,
+    BeliefSort, BetaTrackInput, ChallengeRepository, ChallengeRow, ClaimBeliefColumns,
+    ClaimDispute, ClaimEmbeddingHit, ClaimEncryptionRepository, ClaimEncryptionRow,
+    ClaimListFilter, ClaimNeighbor, ClaimNeighborBetpRow, ClaimRepository, ClaimSortField,
+    ClaimSortOrder, ClaimSummary, ClaimThemeRepository, ClaimThemeRow, ClaimVectorRepository,
     ClaimVersionRepository, ClaimVersionRow, CommunityRepository, ConsolidateEdgeMigration,
     ConsolidateMode, ConsolidateResult, ContextRepository, Control, ControlVerb, CorpusCounts,
     CorpusStatsRepository, CounterfactualRepository, CounterfactualRow, CreatedWindow,
@@ -170,15 +170,15 @@ pub use repos::{
     FigureClaimSearchResult, FlatPage, FlatRanking, FlatWorkflowClaim, FrameClaimBeliefHit,
     FrameRepository, GapChallengeRow, GoalMatchCandidate, GraphExpansionHit, GraphViewRepository,
     GroundedNeighbor, GroupKeyEpochRepository, GroupMembershipRepository, GroupRepository,
-    GroupRow, HierarchicalOutcomeCounters, HierarchicalOutcomeRecord, HierarchicalOutcomeResult,
-    HierarchicalWorkflowRow, HybridCandidates, HybridHit, HybridPage, IncidentEdgeTenancy,
-    IndexCounts, InstanceAdminRepository, InstanceAdminRow, KeyEpochRow, LabelQuery,
-    LearningEventRepository, LearningEventRow, LevelAndSourceType, LineageHead, LineageRepository,
-    MarkedDuplicate, MarkedDuplicateRow, MarkedDuplicates, MassFunctionRepository,
-    MatchCandidateRepo, MatchCandidateRow, MembershipRow, MentionRow, MethodCapability,
-    MethodEvidenceStrength, MethodFailureModes, MethodForCapability, MethodRecord,
-    MethodRepository, MethodSearchResult, MethodSourcePaper, MethodUsageExample, MissingClaim,
-    MovedBba, NearestClaimHit, NeighbourhoodThemeCoverage, NewAnalysis,
+    GroupRow, HeldClaim, HierarchicalOutcomeCounters, HierarchicalOutcomeRecord,
+    HierarchicalOutcomeResult, HierarchicalWorkflowRow, HybridCandidates, HybridHit, HybridPage,
+    IncidentEdgeTenancy, IndexCounts, InstanceAdminRepository, InstanceAdminRow, KeyEpochRow,
+    LabelQuery, LearningEventRepository, LearningEventRow, LevelAndSourceType, LineageHead,
+    LineageRepository, MarkedDuplicate, MarkedDuplicateRow, MarkedDuplicates,
+    MassFunctionRepository, MatchCandidateRepo, MatchCandidateRow, MembershipRow, MentionRow,
+    MethodCapability, MethodEvidenceStrength, MethodFailureModes, MethodForCapability,
+    MethodRecord, MethodRepository, MethodSearchResult, MethodSourcePaper, MethodUsageExample,
+    MissingClaim, MovedBba, NearestClaimHit, NeighbourhoodThemeCoverage, NewAnalysis,
     NewHierarchicalOutcomeReport, NewRecallEvent, NonceConsumption, OAuthClientRepository,
     OAuthClientRow, OperatorLink, OperatorLinkOutcome, OwnRecallFilter, PaperRepository, PaperRow,
     PatchClaimDiff, PatchClaimInput, PerspectiveRepository, ProfileVisibility,
@@ -239,13 +239,13 @@ pub use repos::{AuthorNaming, AuthorNamingFacts};
 pub use repos::{
     CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, PendingEnrollment, VerifiedPasskey,
 };
+pub use repos::{
+    ChainFault, CreatedRun, NewRun, RevisedRun, RunChain, RunFields, RunRecording, RunRepository,
+    RunRevision, RunRow, RUN_KINDS,
+};
 pub use repos::{ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND};
 pub use repos::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use repos::{CountersignDecision, CountersignRepository, CountersignedRow};
-pub use repos::{
-    CreatedRun, NewRun, RevisedRun, RunFields, RunRecording, RunRepository, RunRevision, RunRow,
-    RUN_KINDS,
-};
 pub use repos::{
     DelegationLive, RunTokens, SignerAgentType, KEY_KIND_SEED_DERIVED, RUN_TOKENS_ENV,
 };

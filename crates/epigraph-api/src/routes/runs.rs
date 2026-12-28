@@ -29,7 +29,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use epigraph_db::{
-    CreatedRun, DbError, EdgeRepository, NewRun, RevisedRun, RunFields, RunRecording,
+    CreatedRun, DbError, EdgeRepository, NewRun, RevisedRun, RunChain, RunFields, RunRecording,
     RunRepository, RunRevision, RunRow, RUN_KINDS,
 };
 use serde::{Deserialize, Deserializer};
@@ -317,6 +317,24 @@ fn revision_json(r: &RunRevision, parent_withheld: bool) -> Value {
     })
 }
 
+/// The chain of the revisions this caller reads, whatever page was asked for.
+///
+/// `status`: `broken` (`faults` says where and how), `incomplete` (`unseen`
+/// lists revisions the run counts and the caller sees no record of: missing,
+/// or withheld) or `unbroken`.
+fn chain_json(c: &RunChain) -> Value {
+    json!({
+        "status": c.status(),
+        "revision": c.revision,
+        "faults": c.faults.iter()
+            .map(|(revision, fault)| json!({"revision": revision, "fault": fault.as_str()}))
+            .collect::<Vec<_>>(),
+        "unseen": c.unseen.iter()
+            .map(|(from, to)| json!({"from": from, "to": to}))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// The run's own pair, for a run without a hypothesis: what the caller named,
 /// else the parent's. Never a guess at the caller's own group.
 fn own_pair(req: &CreateRunRequest, parent: Option<&RunRow>) -> Result<(Uuid, String), ApiError> {
@@ -587,6 +605,14 @@ pub async fn revise_run(
 /// `revision` is the run's current one. A revision recorded while the run was
 /// private stays with its group when the run is published, so a caller may be
 /// answered fewer.
+///
+/// `chain` checks the links between the records ([`chain_json`]). A broken
+/// chain is still a `200` with every record: the caller is told what is wrong
+/// and keeps what there is. `unbroken` means that the numbers and the links fit
+/// together: without signatures it does not show that the records were not all
+/// rewritten, and removed LAST records, any number of them or all, leave a whole
+/// chain when the run was set back with them. Keep a run's `revision_hash`
+/// elsewhere to notice either. Nor does it cover the records' own checks (`content_matches`, `signature_valid`, `matches_run`).
 pub async fn list_run_revisions(
     ViewerExtractor(viewer): ViewerExtractor,
     State(state): State<AppState>,
@@ -597,7 +623,8 @@ pub async fn list_run_revisions(
     let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let mut read = crate::routes::open_scoped_read(&state, &viewer, "list_run_revisions").await?;
     let run = RunRepository::get(&mut *read, &viewer, id).await?;
-    let revisions = RunRepository::revisions_conn(&mut read, &viewer, id, after, limit).await?;
+    let (revisions, chain) =
+        RunRepository::revisions_conn(&mut read, &viewer, id, after, limit).await?;
     crate::routes::finish_scoped_read(read, "list_run_revisions").await?;
     let run = run.ok_or_else(|| no_such_run(id))?;
     Ok(Json(json!({
@@ -607,6 +634,7 @@ pub async fn list_run_revisions(
             .iter()
             .map(|r| revision_json(r, run.parent_withheld))
             .collect::<Vec<_>>(),
+        "chain": chain.as_ref().map(chain_json),
         "limit": limit,
     })))
 }

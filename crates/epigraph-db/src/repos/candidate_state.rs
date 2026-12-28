@@ -269,9 +269,14 @@ impl CandidateStateRepository {
     ///    [`Self::lock_edges_for_commit`] and [`Self::edge_wire_blocked`]. So of
     ///    a claim's commit and a link's the second starts after the first has
     ///    ended: exactly one of them finds the link with both its rows committed
-    ///    and wires it. (The document ingest's walks take no link lock before
-    ///    their INSERT, so this does not hold for a link they write.)
-    /// 2. The claims' rows and the targets their links wire, in one id order,
+    ///    and wires it. A document ingest's walk holds it shared on the claims
+    ///    it found waiting, before its first link, and so does the cascade that
+    ///    moves a superseded claim's links, on the waiting claims at their other
+    ///    ends.
+    /// 2. The pairs of their symmetric links
+    ///    ([`EdgeRepository::lock_symmetric_pairs_conn`]), under which a wire
+    ///    asks whether another copy of the link is counted already.
+    /// 3. The claims' rows and the targets their links wire, in one id order,
     ///    before any edge row (`MassFunctionRepository::lock_claim_for_refold`
     ///    states the order). The commits of a link's two ends, whose factor
     ///    needs both, meet on the target's row.
@@ -305,27 +310,41 @@ impl CandidateStateRepository {
         }
         // Read after the link locks: a link that was in flight is among them now.
         let sql = viewer.splice(
-            "SELECT DISTINCT e.target_id FROM edges e \
+            "SELECT e.source_id, e.target_id, e.relationship::text FROM edges e \
               WHERE e.source_id = ANY($1) AND e.source_type = 'claim' AND e.target_type = 'claim' \
                 AND e.candidate_state = 'committed' \
                 AND (e.valid_to IS NULL OR e.valid_to > now()) \
                 /* {EDGE_VISIBILITY:e} */",
             2,
         );
-        let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(&own);
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, String)>(&sql).bind(&own);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        let mut rows = q.fetch_all(&mut *conn).await?;
+        let links = q.fetch_all(&mut *conn).await?;
+        Self::lock_pairs_of(&mut *conn, &links).await?;
+        let mut rows: Vec<Uuid> = links.iter().map(|(_, target, _)| *target).collect();
         rows.extend(own);
         ClaimRepository::current_state_locked(&mut *conn, viewer, &rows).await?;
         Ok(())
     }
 
+    async fn lock_pairs_of(
+        conn: &mut PgConnection,
+        links: &[(Uuid, Uuid, String)],
+    ) -> Result<(), DbError> {
+        let links: Vec<(Uuid, Uuid, &str)> = links
+            .iter()
+            .map(|(source, target, relationship)| (*source, *target, relationship.as_str()))
+            .collect();
+        EdgeRepository::lock_symmetric_pairs_conn(conn, &links).await
+    }
+
     /// [`Self::lock_claims_for_commit`] for the candidate edges among `ids`:
     /// the link lock SHARED on each end that is still waiting (a decided
-    /// claim's state is final, so it needs none), then the target claims' rows,
-    /// each in id order, before any edge row.
+    /// claim's state is final, so it needs none), then the pairs of the
+    /// symmetric ones ([`EdgeRepository::lock_symmetric_pairs_conn`]), then the
+    /// target claims' rows, each in one order, before any edge row.
     ///
     /// The cascades that move links from one claim to another (supersession, the
     /// repair after a duplicate is marked, consolidation) lock the edge row
@@ -363,6 +382,21 @@ impl CandidateStateRepository {
         let ends = q.fetch_all(&mut *conn).await?;
         let waiting: Vec<Uuid> = ends.iter().filter(|e| e.1).map(|e| e.0).collect();
         EdgeRepository::lock_link_endpoints_shared(&mut *conn, &waiting).await?;
+        let sql = viewer.splice(
+            &format!(
+                "SELECT e.source_id, e.target_id, e.relationship::text FROM edges e \
+                  WHERE e.id = ANY($1) AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                    AND e.candidate_state = 'candidate' AND {decides} \
+                    /* {{EDGE_VISIBILITY:e}} */"
+            ),
+            2,
+        );
+        let mut q = sqlx::query_as::<_, (Uuid, Uuid, String)>(&sql).bind(ids);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        let links = q.fetch_all(&mut *conn).await?;
+        Self::lock_pairs_of(&mut *conn, &links).await?;
         let targets: Vec<Uuid> = ends.iter().filter(|e| e.2).map(|e| e.0).collect();
         ClaimRepository::current_state_locked(&mut *conn, viewer, &targets).await?;
         Ok(())

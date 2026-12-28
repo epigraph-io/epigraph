@@ -800,11 +800,10 @@ async fn provenance_is_attached_only_by_an_owner_group_writer_for_authors_it_spe
 }
 
 /// Backlog bfc2eff8: the organization node the provenance route creates for an
-/// author's affiliation is stored `key_kind = 'seed-derived'`. Its key is
-/// `keypair_from_name("org:{name}")`, the Ed25519 key of BLAKE3 of the org
-/// name, which anyone can compute, so the packet-signature verifier's key
-/// source (`public_key_if_signer`) must return nothing for it. Before 230 the
-/// row took the default `ed25519`. Created on the APPLICATION role, so 077's
+/// author's affiliation is stored `key_kind = 'seed-derived'`. Its key is a
+/// hash of the org name, which anyone can compute, so the packet-signature
+/// verifier's key source (`public_key_if_signer`) must return nothing for it.
+/// Before 230 the row took the default `ed25519`. Created on the APPLICATION role, so 077's
 /// `agents_provision` policy is exercised as in production. CALIBRATION: the
 /// route succeeds and writes the affiliation edge, so the node under test is
 /// the one it created.
@@ -840,17 +839,13 @@ async fn a_provenance_organization_node_is_seed_derived(pool: PgPool) {
     assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(got["organization_agents"][0]["created"], true, "{got}");
 
-    let org_key = epigraph_crypto::did_key::keypair_from_name(&format!(
-        "org:{}",
-        epigraph_crypto::did_key::normalize_author_name(org)
-    ))
-    .public_key();
+    let org_key = epigraph_crypto::did_key::group_organization_key(org);
     let (org_id, kind): (Uuid, String) =
         sqlx::query_as("SELECT id, key_kind::text FROM agents WHERE public_key = $1")
             .bind(org_key.as_slice())
             .fetch_one(&pool)
             .await
-            .expect("the route created the org node under its derived key");
+            .expect("the route created the org node under its name's key");
     assert_eq!(
         got["organization_agents"][0]["agent_id"],
         org_id.to_string()

@@ -103,6 +103,27 @@ pub fn env_flag_enabled(raw: Option<&str>) -> bool {
     )
 }
 
+/// `raw`, the value of the environment variable `var`, as a string: `None`
+/// when unset.
+///
+/// # Errors
+/// `var`, when the value is not valid Unicode. Read as unset, a key, a DSN or
+/// a gate would be dropped in silence; [`not_unicode`] is the reason to give.
+pub(crate) fn unicode_value(
+    var: &str,
+    raw: Option<std::ffi::OsString>,
+) -> Result<Option<String>, String> {
+    raw.map(std::ffi::OsString::into_string)
+        .transpose()
+        .map_err(|_| var.to_string())
+}
+
+/// Why a set `var` that is not Unicode is refused. It names the variable and
+/// never shows the value.
+pub(crate) fn not_unicode(var: &str) -> String {
+    format!("{var} is set, but its value is not valid Unicode; refusing to read it as unset")
+}
+
 /// Build the test router.
 ///
 /// # Why this goes through `ScopedPool` and not `PgPoolOptions`

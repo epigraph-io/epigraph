@@ -106,7 +106,7 @@ const INLINE_CHECK_SCOPES: &[(&str, usize)] = &[
 /// calls in 7 files.
 const INLINE_HAS_SCOPE: &[(&str, usize)] = &[
     ("agent_keys.rs", 1),
-    ("agents.rs", 3),
+    ("agents.rs", 2),
     ("bba_retract.rs", 2),
     // 2 -> 0, key removed (ownership P1): `patch_claim` and `update_labels`
     // decide the audited admin path from the owner-group grant

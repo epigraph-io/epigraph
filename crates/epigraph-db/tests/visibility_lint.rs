@@ -105,7 +105,8 @@ use std::path::{Path, PathBuf};
 ///
 /// Three categories, all reviewed:
 ///
-/// * **Corpus-wide maintenance enumerators** — `find_claims_needing_embeddings`,
+/// * **Corpus-wide maintenance enumerators** — `find_claims_needing_embeddings`
+///   and what it holds back (`claims_held_for_sealing`),
 ///   its per-space form `find_claims_missing`, `list_claim_ids`, `claim_theme`'s `assign_unthemed_batch`. A `Scoped`
 ///   viewer here is not safer, it is WRONG: the enumerator would silently skip
 ///   every other tenant's rows, leaving them unembedded or their beliefs stale
@@ -125,6 +126,7 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     // author record, which `IngestAuthorRepository::publicly_recorded_conn`
     // splices; only the link the definer wrote is returned.
     ("agent.rs", "link_conn"),
+    ("claim.rs", "claims_held_for_sealing"),
     ("claim.rs", "find_claims_needing_embeddings"),
     // Its per-space form (backlog a05fa2ba): same population, same reason.
     ("claim_embedding.rs", "find_claims_missing"),
@@ -152,6 +154,12 @@ const EXPECTED_EXEMPTIONS: &[(&str, &str)] = &[
     ("external_identity.rs", "import_claim_conn"),
     ("external_identity.rs", "import_edge_conn"),
     ("external_identity.rs", "import_paper_conn"),
+    // A dedup probe inside a WRITE path, as `EdgeRepository::create_if_not_exists`'s:
+    // whether the link about to get a belief entry repeats one that holds it. A
+    // viewer-filtered answer would let one fact count twice. The one id it
+    // returns is of an edge no narrower than the caller's own, and the
+    // session's row security applies.
+    ("link_repeat.rs", "counted_repeat_locked_conn"),
     ("mass_function.rs", "list_claim_ids"),
     ("semantic_link.rs", "retract"),
     ("triple.rs", "index_counts"),
@@ -874,6 +882,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          no count and nothing of any claim.",
     ),
     (
+        "claim_theme.rs",
+        "split_parts_without_newer_run",
+        "READ of `claim_themes`, `graph_cluster_runs` and `graph_neighborhoods` (no tenancy \
+         columns): the ids, parent ids and creation times of the themes a split made that no \
+         newer Louvain run has grouped. `claims` is only asked whether a theme holds any claim \
+         the run would place, on the nightly's maintenance connection. No label, no count and \
+         nothing of any claim.",
+    ),
+    (
         "job.rs",
         "insert_unless_pending_of_type",
         "INSERT into `jobs` unless one of its type is pending. `jobs` has no visibility or \
@@ -1132,8 +1149,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          an executor because a lost creation race runs the statement a second time. The row \
          security decides: the INSERT is admitted only for an owner group the session \
          writes, and the scope's conflicting row is always one the writer reads (public, or \
-         its own group's). The id and title it returns are the writer's own row's; it reads \
-         nothing else.",
+         its own group's), whose missing fields it fills only for a writer of the row's \
+         owner group (migration 543) and which it otherwise locks and returns as it is. The \
+         id and title it returns are that row's; it reads nothing else.",
     ),
     (
         "paper.rs",
@@ -1656,9 +1674,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "draw_bulk_slots_for_links",
+        "NO ROW READ. From the lock-table settings and this session's own entries in pg_locks, \
+         takes the bulk slots of a document ingest's link locks, or refuses. It reads no table \
+         of this schema.",
+    ),
+    (
+        "claim.rs",
         "try_bulk_slots",
-        "NO ROW READ. Tries advisory locks (the bulk slots) for agents_past_the_pair_limit, all \
-         or none. It reads no table of this schema.",
+        "NO ROW READ. Tries advisory locks (the bulk slots) for agents_past_the_pair_limit and \
+         draw_bulk_slots_for_links, all or none. It reads no table of this schema.",
     ),
     (
         "claim.rs",
@@ -2710,6 +2735,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "require_submit_scopes",
+        "CHECK through migration 370's `epigraph_require_session_agent_scope` SECURITY DEFINER \
+         function: returns nothing, raises the row doors' own refusal for the stamped principal \
+         in the NAMED group. Reads no corpus row, so a Viewer has nothing to filter.",
+    ),
+    (
+        "agent.rs",
         "author_naming",
         "CHECK through migration 122's `epigraph_operator_binding_armed` / `_enforced` and \
          149's `epigraph_human_of` SECURITY DEFINER functions: the binding facts of the NAMED \
@@ -3247,6 +3279,35 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_link_fact",
+        "WRITE-PATH LOCK, private to the create-or-get claim links: the exclusive advisory lock \
+         on one link's own key (its ends and its relationship), on the writer's own transaction, \
+         before the INSERT of a link the probe did not find. Names no table, reads nothing back \
+         and returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_symmetric_link",
+        "WRITE-PATH LOCK, private to the create-or-gets of a symmetric claim link: both ends' \
+         link locks, and `lock_link_fact` when the pair has no such link in force that the \
+         session's own row security shows it. Returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_link_facts",
+        "WRITE-PATH LOCK: `lock_link_fact` on each link a batch writer names, in one order for \
+         every writer, on the writer's own transaction. Names no table, reads nothing back and \
+         returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_missing_link_facts",
+        "WRITE-PATH LOCK: `lock_link_fact` on those links a document ingest names that no row \
+         states yet, by the probe of the create that follows, on the ingest's own transaction. \
+         The probe decides only which locks are taken; nothing is returned.",
+    ),
+    (
+        "edge.rs",
         "lock_link_endpoint_for_repoint",
         "WRITE-PATH LOCK (backlog 54ae8f50), crate-private to the supersession cascade and the \
          commit of a candidate claim: the \
@@ -3620,6 +3681,37 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "insert_seed_derived_conn",
+        "WRITE. The INSERT of `create_seed_derived_conn`, with the `properties` of the row; the \
+         same policy decides it.",
+    ),
+    (
+        "agent.rs",
+        "public_identifier_conn",
+        "UNTENANTED. The id of the public `agents` row the server stored under, or for, a key \
+         nobody can prove: `agents` has no visibility column, and the read asks unscoped rows only. No name \
+         leaves it.",
+    ),
+    (
+        "agent.rs",
+        "create_public_identifier_conn",
+        "WRITE. `create_seed_derived_conn` in a savepoint, again under a fresh key when the first \
+         one is held. Reads nothing.",
+    ),
+    (
+        "agent.rs",
+        "find_or_create_public_organization_conn",
+        "WRITE, with the find around it: an organization's public node by \
+         `public_organization_conn`, or `create_public_identifier_conn` under the name lock.",
+    ),
+    (
+        "agent.rs",
+        "public_organization_conn",
+        "UNTENANTED. An organization's public `agents` row by its keys, unscoped rows only (as \
+         `public_identifier_conn`). The name is compared, never returned.",
+    ),
+    (
+        "agent.rs",
         "create_or_get_declaring_conn",
         "WRITE, with the find-by-key around it: the existing `agents` row holding the key, or \
          the INSERT of `create_conn` / `create_seed_derived_conn` in a savepoint. `agents` is \
@@ -3970,7 +4062,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "upsert_conn",
         "WRITE. The matcher's upsert of one `match_candidates` row, a table with no tenancy \
          columns to filter on, on the caller's transaction so the candidate commits with its \
-         edge. It returns only that row's id, verdict and whether it was already decided.",
+         edge. It returns only that row's id, verdict, rationale and whether it was already \
+         decided, to the caller that wrote them.",
+    ),
+    (
+        "match_candidate.rs",
+        "clear_words_of_sealed_conn",
+        "WRITE: clears the verifier's words from the candidates of the claims a seal covers, and \
+         returns a count. Called only by `seal_claims_conn`, bounded to the claims it sealed, in \
+         its maintenance transaction.",
     ),
     (
         "match_candidate.rs",
@@ -4496,6 +4596,17 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "ingest_author.rs",
+        "public_name_node_conn",
+        "READ with a Viewer of its own: `Viewer::public_only()`, whoever asks, so every caller \
+         gets one answer. It returns an id; the stored name is compared and never returned.",
+    ),
+    (
+        "ingest_author.rs",
+        "create_public_name_node_conn",
+        "WRITE. `create_public_identifier_conn` under the key `public_name_node_conn` looks for.",
+    ),
+    (
+        "ingest_author.rs",
         "registered_name_conn",
         "UNTENANTED. The name an agent was registered under, from its `agent.registered` event \
          (backlog def105f5): it names no claim and no edge, so 538's policy shows it to every \
@@ -4687,7 +4798,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE. One `louvain_bridge` run: a `graph_cluster_runs` row (untenanted), its \
          `graph_clusters` rows and one `claim_cluster_membership` row per paragraph the SAME \
          transaction read through `bridge_edges` / `bridge_paragraphs`, which spend the \
-         caller's viewer. Nothing is read here. A membership row inherits its paragraph's \
+         caller's viewer. The one read is `sealed_among_locked_conn`'s, of the ids passed in, after \
+         which the rows of sealed paragraphs are deleted again. A membership row inherits its paragraph's \
          tenancy (migration 070), so `claim_cluster_membership_tenancy`'s WITH CHECK refuses \
          (42501) a paragraph the stamp may not write, and the route answers 403.",
     ),
@@ -4698,6 +4810,40 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          untenanted `graph_cluster_runs`, then the `graph_clusters` / `claim_cluster_membership` \
          rows of runs that no longer exist. Returns nothing; the membership DELETE is \
          owner-scoped by row security (migration 115) and the rest goes by the FK cascade.",
+    ),
+    (
+        "cluster_run.rs",
+        "sealed_among_locked_conn",
+        "LOCK of the `claims` rows a clustering run is about to place, by id and projecting \
+         nothing, then a READ of `claim_encryption` that projects back ids the caller passed in. \
+         Private to the crate; called by the two membership writers of the nightly run on the \
+         maintenance pool, and by `insert_bridge_run` on the caller's stamped transaction. A \
+         viewer-filtered answer would let the run place a sealed claim it was not told about.",
+    ),
+    (
+        "cluster_run.rs",
+        "unplace_sealed_conn",
+        "WRITE. DELETE of the `claim_cluster_membership` rows a clustering run has just inserted \
+         for claims that `sealed_among_locked_conn` finds sealed, by run and claim id. Private; \
+         returns nothing. An unspent viewer would leave a sealed claim placed.",
+    ),
+    (
+        "link_repeat.rs",
+        "lock_symmetric_pairs_conn",
+        "LOCK. Takes the transaction-scoped pair locks of the symmetric links the caller names by \
+         their ends; reads no table and returns nothing.",
+    ),
+    (
+        "link_repeat.rs",
+        "lock_pairs",
+        "LOCK. The body of lock_symmetric_pairs_conn: the transaction-scoped advisory locks of \
+         the keys it is given, in their order. Private; reads no table and returns nothing.",
+    ),
+    (
+        "candidate_state.rs",
+        "lock_pairs_of",
+        "LOCK. Hands the links a commit has already read to lock_symmetric_pairs_conn. Private; \
+         reads no table and returns nothing.",
     ),
     // Atlas W2 (migration 210): the nightly's writes of a team or public map.
     (
@@ -4849,8 +4995,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "set_source_digest_if_null",
         "WRITE of one `papers.source_digest` (migration 377) on the document ingest's own \
          author-stamped transaction, for the paper row that transaction just got or created in \
-         its declared scope: an UPDATE guarded on `source_digest IS NULL` (row security admits \
-         only a row the session reads; 377's trigger refuses moving a set value), then a \
+         its declared scope: an UPDATE guarded on `source_digest IS NULL` and on the session \
+         writing the row's owner group (migration 543's policy; 377's trigger refuses moving \
+         a set value), then a \
          read-back of that one row's digest, which the caller compares with the one it \
          computed. A digest, never claim content.",
     ),
@@ -5923,10 +6070,9 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          leaking. SCOPE: \
          conversion shard 6 widened the executor only. The SQL, its single bind and the \
          projected row shape are unchanged and were not re-derived here. REACH IS WIDER THAN \
-         MOTIVATION: other production call sites -- the `method_search`, `experiment` and \
-         `protocol_gen` binaries in `epigraph-cli`, and \
-         `epigraph-api/src/routes/experiment_loop.rs` -- still pass `&PgPool`, which satisfies \
-         `E: PgExecutor<'e>`, and none was edited.",
+         MOTIVATION: the `method_search`, `experiment` and `protocol_gen` binaries in \
+         `epigraph-cli` read on a connection stamped with the agent they run as, and \
+         `epigraph-api/src/routes/experiment_loop.rs` reads through it too.",
     ),
     (
         "method.rs",
@@ -7693,13 +7839,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "candidate_state.rs",
         "lock_claims_for_commit",
-        &["EdgeRepository::lock_link_endpoint_for_repoint"],
+        &[
+            "EdgeRepository::lock_link_endpoint_for_repoint",
+            "Self::lock_pairs_of",
+        ],
     ),
     // session: as `edge_wire_blocked` (above).
     (
         "candidate_state.rs",
         "lock_edges_for_commit",
-        &["EdgeRepository::lock_link_endpoints_shared"],
+        &[
+            "EdgeRepository::lock_link_endpoints_shared",
+            "Self::lock_pairs_of",
+        ],
     ),
     // write: the viewer's spliced probe found the row; `refuse_waiting_claim` asks one boolean
     // about that id, and refuses the write when it is a candidate waiting for review.
@@ -7728,6 +7880,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
     (
+        "claim.rs",
+        "claims_held_for_sealing",
+        &["sqlx::query_as(dynamic).fetch_all"],
+    ),
+    // exempt: a corpus-wide maintenance enumerator in EXPECTED_EXEMPTIONS.
+    (
         "claim_embedding.rs",
         "find_claims_missing",
         &["sqlx::query_as(dynamic).fetch_all"],
@@ -7739,14 +7897,23 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "graph_expand_seeds_since_conn",
         &["EdgeRepository::db_now"],
     ),
+    // session: as `edge_wire_blocked` (above): on the head its caller's spliced read admitted
+    // and on the waiting claims its own spliced read returned.
+    (
+        "claim.rs",
+        "lock_links_moved_onto",
+        &[
+            "EdgeRepository::lock_link_endpoint_for_repoint",
+            "EdgeRepository::lock_link_endpoints_shared",
+        ],
+    ),
     // privileged: refuses unless the session is the privileged maintenance session, then
     // re-points the superseded claim's edges to the head of the chain the spliced read admitted;
-    // the two locks are advisory or `FOR KEY SHARE`, on that head, and read nothing back.
+    // the lock is `FOR KEY SHARE`, on that head, and reads nothing back.
     (
         "claim.rs",
         "migrate_superseded_edges_to_head_conn",
         &[
-            "EdgeRepository::lock_link_endpoint_for_repoint",
             "lock_repoint_destination",
             "migrate_superseded_edges",
             "require_privileged_session",
@@ -8113,6 +8280,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "external_identity.rs",
         "record_reassertion",
         &["EdgeRepository::create_signed_conn"],
+    ),
+    // exempt: the dedup probe of a belief entry's write, in EXPECTED_EXEMPTIONS; the target's
+    // lock spends the viewer.
+    (
+        "link_repeat.rs",
+        "counted_repeat_locked_conn",
+        &[
+            "lock_pairs",
+            "sqlx::query_as(dynamic).fetch_optional",
+            "sqlx::query_scalar(dynamic).fetch_optional",
+        ],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.
     (

@@ -17,8 +17,8 @@ use epigraph_crypto::AgentSigner;
 use epigraph_db::repos::EdgeSigningKey;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    CreatedRun, NewRun, RevisedRun, RunFields, RunRecording, RunRepository, RunRevision,
-    ScopedPool, SessionGucMode, WriteCredential,
+    ChainFault, CreatedRun, NewRun, RevisedRun, RunChain, RunFields, RunRecording, RunRepository,
+    RunRevision, ScopedPool, SessionGucMode, WriteCredential,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -204,8 +204,18 @@ async fn revise(
 }
 
 async fn revisions(w: &World, viewer: &Viewer, id: Uuid) -> Vec<RunRevision> {
+    page(w, viewer, id, 0, 100).await.0
+}
+
+async fn page(
+    w: &World,
+    viewer: &Viewer,
+    id: Uuid,
+    after: i32,
+    limit: i64,
+) -> (Vec<RunRevision>, Option<RunChain>) {
     let mut read = w.scoped.read_as(viewer).await.expect("stamped read");
-    let out = RunRepository::revisions_conn(&mut read, viewer, id, 0, 100)
+    let out = RunRepository::revisions_conn(&mut read, viewer, id, after, limit)
         .await
         .expect("revisions");
     read.commit().await.expect("close read");
@@ -361,6 +371,116 @@ async fn a_record_that_was_altered_does_not_verify(pool: PgPool) {
         found.push((r.signature.is_some(), r.signature_valid, r.content_matches));
     }
     assert_eq!(found, vec![(false, false, true), (true, false, true)]);
+}
+
+/// What the owner of the tables does to a run's records past every trigger
+/// shows in the chain, on every page, and hides no record. The last case is
+/// the documented limit: a last record removed with the run set back.
+///
+/// Mutation: `check_chain` without any one of its four checks, or called with
+/// the page's records, fails a case.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_changed_chain_is_told_and_no_record_is_hidden(pool: PgPool) {
+    use ChainFault::{NotTheRunsHash, PastTheRun, PreviousHash};
+    const LOG: &str = "record_type = 'experiment' AND record_id = '{id}' \
+                       AND patch_payload ->> 'revision'";
+    /// Name, SQL, the answer's status, faults and unseen, records left.
+    type Case = (
+        &'static str,
+        String,
+        &'static str,
+        Vec<(i32, ChainFault)>,
+        Vec<(i32, i32)>,
+        usize,
+    );
+    let w = world(&pool).await;
+    let set_back = "UPDATE experiments SET revision = 2, revision_hash = \
+                    (SELECT content_hash FROM provenance_log WHERE";
+    let cases: [Case; 7] = [
+        ("untouched", String::new(), "unbroken", vec![], vec![], 3),
+        (
+            "a middle record removed",
+            format!("DELETE FROM provenance_log WHERE {LOG} = '2';"),
+            "incomplete",
+            vec![],
+            vec![(2, 2)],
+            2,
+        ),
+        (
+            "the last record removed",
+            format!("DELETE FROM provenance_log WHERE {LOG} = '3';"),
+            "incomplete",
+            vec![],
+            vec![(3, 3)],
+            2,
+        ),
+        (
+            "a previous hash changed",
+            format!(
+                "UPDATE provenance_log SET patch_payload = \
+                 jsonb_set(patch_payload, '{{previous_hash}}', '\"00\"') WHERE {LOG} = '3';"
+            ),
+            "broken",
+            vec![(3, PreviousHash)],
+            vec![],
+            3,
+        ),
+        (
+            "a record's hash changed",
+            format!(
+                "UPDATE provenance_log SET content_hash = decode(repeat('ab', 32), 'hex') \
+                 WHERE {LOG} = '2';"
+            ),
+            "broken",
+            vec![(3, PreviousHash)],
+            vec![],
+            3,
+        ),
+        (
+            "the run's revision lowered",
+            "UPDATE experiments SET revision = 2 WHERE id = '{id}';".to_owned(),
+            "broken",
+            vec![(2, NotTheRunsHash), (3, PastTheRun)],
+            vec![],
+            3,
+        ),
+        (
+            "the last record removed and the run set back",
+            format!(
+                "DELETE FROM provenance_log WHERE {LOG} = '3'; \
+                 {set_back} {LOG} = '2') WHERE id = '{{id}}';"
+            ),
+            "unbroken",
+            vec![],
+            vec![],
+            2,
+        ),
+    ];
+    for (name, sql, status, faults, unseen, left) in cases {
+        let id = created(&w, &on(w.private_hypothesis), &RunFields::default()).await;
+        for n in 1..=2 {
+            revise(&w, &w.member, id, n, conditions(json!({"n": n})))
+                .await
+                .expect("revise");
+        }
+        sqlx::raw_sql(&format!(
+            "SET session_replication_role = replica; {} \
+             SET session_replication_role = origin;",
+            sql.replace("{id}", &id.to_string())
+        ))
+        .execute(&pool)
+        .await
+        .expect(name);
+
+        let (records, chain) = page(&w, &w.member, id, 0, 100).await;
+        assert_eq!(records.len(), left, "{name}");
+        let chain = chain.expect(name);
+        assert_eq!(chain.status(), status, "{name}: {chain:?}");
+        assert_eq!((&chain.faults, &chain.unseen), (&faults, &unseen), "{name}");
+        let (one, same) = page(&w, &w.member, id, 1, 1).await;
+        assert_eq!((one.len(), same), (1, Some(chain)), "{name}: a page");
+        assert_eq!(page(&w, &w.stranger, id, 0, 100).await.1, None, "{name}");
+    }
 }
 
 /// The database keeps the row and its records together: no revised column
@@ -556,6 +676,14 @@ async fn the_records_of_a_run_follow_it_and_private_ones_stay_private(pool: PgPo
     let seen = |v: &[RunRevision]| v.iter().map(|r| r.revision).collect::<Vec<_>>();
     assert_eq!(seen(&revisions(&w, &w.stranger, id).await), vec![2]);
     assert_eq!(seen(&revisions(&w, &w.member, id).await), vec![1, 2]);
+    let chain = page(&w, &w.stranger, id, 0, 100).await.1.expect("chain");
+    assert_eq!(
+        (chain.status(), chain.unseen),
+        ("incomplete", vec![(1, 1)]),
+        "a withheld record is not a broken chain"
+    );
+    let chain = page(&w, &w.member, id, 0, 100).await.1.expect("chain");
+    assert_eq!(chain.status(), "unbroken");
 
     set_claim_visibility(&pool, w.private_hypothesis, "group").await;
     assert_eq!(seen(&revisions(&w, &w.stranger, id).await), vec![0_i32; 0]);

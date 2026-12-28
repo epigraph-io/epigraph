@@ -104,6 +104,10 @@ const ROLE_MARKERS: &[&str] = &[
     // cache owner rule's own role test, decided on the whole graph with
     // definer rights (backlog bbece56a).
     "IS_COMPOUND_DEFINER_CALL",
+    // The neighbourhood pass's member rule, which splices both role
+    // predicates; `the_member_rule_of_a_neighbourhood_dispatches_on_role`
+    // holds it to that.
+    "neighborhood_member_sql",
 ];
 
 /// The claim row fields a field read names.
@@ -818,6 +822,17 @@ fn d5_status() -> (usize, usize) {
 // ---------------------------------------------------------------------------
 // The ratchet
 // ---------------------------------------------------------------------------
+
+/// `neighborhood_member_sql` counts as a role marker, so it must carry both
+/// role predicates itself.
+#[test]
+fn the_member_rule_of_a_neighbourhood_dispatches_on_role() {
+    use epigraph_db::repos::claim_role::{is_compound_sql, is_procedural_sql};
+    let rule = epigraph_db::repos::cluster_neighborhood::neighborhood_member_sql("c");
+    for role in [is_compound_sql("c"), is_procedural_sql("c")] {
+        assert!(rule.contains(&format!("AND NOT {role}")), "{rule}");
+    }
+}
 
 /// The live tree passes: every role-blind reader is registered, every entry
 /// still measures, and no Writer entry reads.

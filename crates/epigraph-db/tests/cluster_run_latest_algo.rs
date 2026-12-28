@@ -237,3 +237,61 @@ async fn a_retention_sweep_keeps_the_clusters_of_a_run_just_written(pool: PgPool
     .expect("run row");
     assert_eq!(run, (1, true, "louvain".to_string()));
 }
+
+/// Each retention sweep keeps the newest runs of its own `algo`: bridge runs
+/// newer than the Louvain runs do not use up the Louvain sweep's count, and
+/// the Louvain sweep retires none of them.
+///
+/// Verified to fail: without the sweep's `algo` filter, the first sweep keeps
+/// the two bridge runs and retires every Louvain run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn each_sweep_counts_and_retires_only_its_own_runs(pool: PgPool) {
+    let (agent, _) = viewer_fixture::seed_agent_with_group(&pool, "sweep-algo").await;
+    let claim = viewer_fixture::seed_public_claim(&pool, agent, "swept").await;
+    let mut runs = Vec::new();
+    for (algo, minutes) in [
+        ("louvain", -50),
+        ("louvain", -40),
+        ("louvain", -30),
+        ("louvain_bridge", -60),
+        ("louvain_bridge", -20),
+        ("louvain_bridge", -10),
+    ] {
+        let run = seed_run(&pool, algo, minutes).await;
+        seed_membership(&pool, run, claim).await;
+        runs.push(run);
+    }
+    // The runs that still have a run row, a cluster and a membership row.
+    let kept = || async {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT r.run_id FROM graph_cluster_runs r \
+               JOIN graph_clusters c ON c.run_id = r.run_id \
+               JOIN claim_cluster_membership m ON m.cluster_id = c.id \
+              ORDER BY r.completed_at",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("kept runs");
+        ids
+    };
+
+    ClusterRunRepository::gc_louvain_runs(&pool, 2)
+        .await
+        .expect("louvain sweep");
+    assert_eq!(
+        kept().await,
+        [runs[3], runs[1], runs[2], runs[4], runs[5]],
+        "the oldest Louvain run goes; every bridge run stays"
+    );
+
+    let mut conn = pool.acquire().await.expect("conn");
+    ClusterRunRepository::gc_bridge_runs(&mut conn, 1)
+        .await
+        .expect("bridge sweep");
+    drop(conn);
+    assert_eq!(
+        kept().await,
+        [runs[1], runs[2], runs[5]],
+        "the older bridge runs go; both Louvain runs stay"
+    );
+}

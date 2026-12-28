@@ -2024,3 +2024,70 @@ async fn upper_case_folded_relationship_is_stored_lower_case(pool: PgPool) {
         err.message
     );
 }
+
+/// A claim pair can hold one link twice. Asserting it again when the copy found
+/// has no belief entry and the other copy has one wires nothing: the fact is
+/// counted already, and the reason says so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repeat_of_a_wired_link_is_not_woken(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = build_scoped_test_server(pool.clone(), fixture::scoped_pool(&pool).await);
+    let source = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+    let target = seed_claim(&pool, "stated twice", 0.5).await;
+    let ask = || LinkEpistemicParams {
+        source_claim_id: source.to_string(),
+        target_claim_id: target.to_string(),
+        relationship: "supports".to_string(),
+        properties: None,
+    };
+    let first = do_link_epistemic(&server, &viewer, ask(), None)
+        .await
+        .expect("the first link");
+    assert!(parse_response(&first).belief_wired, "PREMISE: wired");
+    let before = read_betp(&pool, target).await;
+
+    // Which copy the dedup finds is not specified, so ask it, then leave the
+    // entry on the other one.
+    let copy: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("store the link again");
+    let again = do_link_epistemic(&server, &viewer, ask(), None)
+        .await
+        .expect("asserted again");
+    let found: Uuid = parse_response(&again).edge_id.parse().expect("an edge id");
+    let other = if found == copy {
+        parse_response(&first).edge_id.parse().expect("an edge id")
+    } else {
+        copy
+    };
+    sqlx::query("UPDATE mass_functions SET slot_id = $1 WHERE slot_kind = 'edge' AND slot_id = $2")
+        .bind(other)
+        .bind(found)
+        .execute(&pool)
+        .await
+        .expect("the copy the call does not find holds the entry");
+
+    let again = do_link_epistemic(&server, &viewer, ask(), None)
+        .await
+        .expect("asserted again");
+    let resp = parse_response(&again);
+    assert_eq!(resp.edge_id, found.to_string(), "PREMISE: the same copy");
+    assert!(!resp.belief_wired, "the fact is counted on the other copy");
+    let text = &again.content[0].as_text().expect("text").text;
+    assert!(text.contains("already_wired"), "{text}");
+    assert_eq!(read_betp(&pool, target).await, before);
+    let entries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mass_functions WHERE claim_id = $1 AND slot_kind = 'edge'",
+    )
+    .bind(target)
+    .fetch_one(&pool)
+    .await
+    .expect("count entries");
+    assert_eq!(entries, 1);
+}
