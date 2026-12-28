@@ -8563,7 +8563,8 @@ the commit that closes it. No block is open.
   rows that decide a link's tenancy (`epigraph_lock_edge_ends`): the claims among them, and the claims of
   evidence ends, in id order, then the others, all `FOR KEY SHARE`. The BEFORE UPDATE trigger
   `zz_waits_for_links` on the twelve tables a link's end can be in takes the row `FOR UPDATE` when its owner
-  or visibility changes; a session with no `lock_timeout` waits 5 s and then fails (55P03). So of a link and
+  or visibility changes; a session with no `lock_timeout` waits 5 s and then fails (55P03). An author's
+  record is waited for by 475's guard first, without that limit, as before. So of a link and
   a change of its end that run at once, the second sees the first. `FOR SHARE` was measured and rejected
   (two writers that link one claim and then write it deadlock), and so was an advisory lock per end (an
   entry of the lock table for each). The lock adds about 0.3 ms to a link (2.6 ms without it) and no lock

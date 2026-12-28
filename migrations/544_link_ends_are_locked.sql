@@ -35,9 +35,10 @@
 -- next writes the same row would be waited for while it waits. The acts on claims
 -- therefore take the strong lock before anything else; 545 and the binaries see to
 -- that.
--- A document's ingest can hold a paper or an author for minutes. A session with no
--- `lock_timeout` of its own therefore waits 5 s here and then fails (55P03, which the
--- callers report as a conflict to retry).
+-- A document's ingest can hold a paper for minutes. A session with no `lock_timeout`
+-- of its own therefore waits 5 s here and then fails (55P03, which the callers report
+-- as a conflict to retry). An author's record is waited for earlier, by 475's guard,
+-- for as long as the session lets it, as before.
 --
 -- LOCK ORDER. A writer's advisory locks (link ends, then the link or its pair), then
 -- this lock, then the claim rows it writes. Two transactions of several links can
