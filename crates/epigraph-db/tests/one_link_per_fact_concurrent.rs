@@ -323,6 +323,7 @@ async fn a_symmetric_links_create_and_its_reverses_entry_share_a_lock(pool: PgPo
         EdgeRepository::lock_link_facts(&mut one, &[(a, b, stored)])
             .await
             .expect("the create's lock");
+        assert_eq!(link_locks(&mut one).await, 1, "{stored}: the create's");
         EdgeRepository::lock_symmetric_pairs_conn(&mut one, &[(b, a, again)])
             .await
             .expect("the entry's lock, held already");
