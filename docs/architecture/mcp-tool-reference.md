@@ -82,10 +82,14 @@ incomplete for it, or from any claim the document's relationships lead to from
 there: those relationships stay in `edges_missing_factor` until a re-ingest
 completes the claim. An atom's write refused because its mass function was
 retracted (RT07) is listed too, but holds nothing back. A batch that loses a lock conflict
-is repeated a few times first. A factor is taken once: when a re-ingest adds to
+is repeated a few times first; when the conflict outlasts that, the wiring ends
+there and `belief_wiring_stopped` says `lock_conflict` (`error` for any other
+cause). A conflict in the walk itself is not repeated: the call fails with
+`lock_conflict: true`, nothing of the document is stored, and it can be sent
+again. A factor is taken once: when a re-ingest adds to
 a belief that a stored factor was taken from, `edges_outdated_factor` counts
-that factor, and only that ingest can count it. Both fields are left out when
-there is nothing to report.
+that factor, and only that ingest can count it. The three fields are left out
+when there is nothing to report.
 
 **Which claim an atom resolves to.** A public ingest resolves an atom only to
 an existing PUBLIC claim with the same text: a current one before a retired

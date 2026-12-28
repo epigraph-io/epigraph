@@ -740,8 +740,17 @@ async fn a_lock_conflict_that_does_not_end_stops_the_wiring(pool: PgPool) {
     assert_eq!(attempts(&pool).await, 5);
     assert_eq!(response["claims_missing_bba"], 0, "{response}");
     assert_eq!(response["edges_missing_factor"], 2, "{response}");
+    assert_eq!(
+        response["belief_wiring_stopped"], "lock_conflict",
+        "{response}"
+    );
     let [_, b, c, _] = ids_of(&pool, "endless").await;
     assert_eq!(factor_mass(&pool, b, c).await, None);
+
+    allow_belief_rows(&pool).await;
+    let again = ingest(&server, &viewer, &doc).await;
+    assert_eq!(again["edges_missing_factor"], 0, "{again}");
+    assert!(again.get("belief_wiring_stopped").is_none(), "{again}");
 }
 
 /// `document(tag)` as another paper: its atoms are the same claims.

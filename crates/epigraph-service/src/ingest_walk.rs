@@ -1388,6 +1388,16 @@ async fn gives_way(cause: &str, repeats: &mut u32) -> bool {
     true
 }
 
+/// What the caller is told of the `cause` that stopped the DS half. A fixed
+/// word: the cause itself may quote what the database was given.
+fn stop_reason(cause: &str) -> &'static str {
+    if epigraph_db::names_lock_conflict(cause) {
+        "lock_conflict"
+    } else {
+        "error"
+    }
+}
+
 /// How many of `edges` had their factor before this ingest (`states`: `None`)
 /// from a belief it has since added to: their source was given a mass or a
 /// factor here, or such an edge leads to it. A factor is taken once, so each
@@ -1924,6 +1934,7 @@ async fn ingest_document_walk_reporting<H: IngestHost>(
         atom_bbas_backfilled: walk.atom_bbas_backfilled,
         edges_missing_factor: walk.edges_missing_factor,
         belief_write_failures: walk.belief_write_failures,
+        belief_wiring_stopped: walk.belief_wiring_stopped,
         edges_outdated_factor: walk.edges_outdated_factor,
         converged_atoms_retired: walk.converged_atoms_retired,
         converged_claims_unlabelled: walk.converged_unlabelled,
@@ -2055,6 +2066,8 @@ struct DocumentWalk {
     edges_missing_factor: Option<usize>,
     /// See `IngestDocumentResponse::belief_write_failures`.
     belief_write_failures: Vec<BeliefWriteFailure>,
+    /// See `IngestDocumentResponse::belief_wiring_stopped`.
+    belief_wiring_stopped: Option<&'static str>,
     /// See `IngestDocumentResponse::edges_outdated_factor`.
     edges_outdated_factor: usize,
     /// Atoms it converged on that are retired claims ([`count_retired`]).
@@ -3128,6 +3141,7 @@ async fn walk_document(
     // done or has stopped. `edges_missing_factor`: the same, of the edges that
     // need a factor (`factors_missing`).
     let mut belief_write_failures = Vec::new();
+    let mut belief_wiring_stopped = None;
     let mut edges_outdated_factor = 0;
     let (claims_ds_wired, ds_frame_id, claims_missing_bba, edges_missing_factor) =
         if levels == IngestLevels::Spine {
@@ -3163,6 +3177,7 @@ async fn walk_document(
             let missing_bbas = queued_bbas.saturating_sub(half.atoms.unwrap_or(0));
             let missing_factors = factors_missing(&ends, &run.states, &structural);
             if let Some(e) = &half.stopped {
+                belief_wiring_stopped = Some(stop_reason(e));
                 tracing::warn!(
                     paper_id = %paper_id,
                     missing_bbas,
@@ -3208,6 +3223,7 @@ async fn walk_document(
         atom_bbas_backfilled,
         edges_missing_factor,
         belief_write_failures,
+        belief_wiring_stopped,
         edges_outdated_factor,
         converged_atoms_retired,
         source_digest_mismatch,
@@ -4305,10 +4321,18 @@ pub struct IngestDocumentResponse {
     /// ingest. Each is counted in `claims_missing_bba` or
     /// `edges_missing_factor`; so are the relationships that were not tried
     /// because a failure leaves the belief of their source incomplete. A
-    /// re-ingest tries all of them again. The cause is in the server log.
-    /// Absent when nothing failed.
+    /// re-ingest tries all of them again; only the write of a mass function
+    /// that a person retracted (RT07) fails each time, and stays listed. The
+    /// cause is in the server log. Absent when nothing failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub belief_write_failures: Vec<BeliefWriteFailure>,
+    /// Why the belief wiring stopped before it reached every atom and
+    /// relationship: `lock_conflict` (another writer held the same claims
+    /// through every repeat) or `error` (the cause is in the server log). What
+    /// it had stored stays; `claims_missing_bba` and `edges_missing_factor`
+    /// count the rest, which a re-ingest wires. Absent when it ran to the end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief_wiring_stopped: Option<&'static str>,
     /// Relationships of the document that had their factor before this ingest,
     /// taken from a belief that this ingest then added to (it gave their
     /// source, or a claim that leads to it, a mass or a factor an earlier
@@ -4487,6 +4511,19 @@ mod tests {
             relationships: Vec::new(),
             source_text: None,
             labels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_caller_is_told_a_fixed_word_for_why_the_wiring_stopped() {
+        for (cause, told) in [
+            (
+                "recompute: error returned from database: canceling statement due to lock timeout",
+                "lock_conflict",
+            ),
+            ("error returned from database: some text", "error"),
+        ] {
+            assert_eq!(stop_reason(cause), told, "{cause}");
         }
     }
 
