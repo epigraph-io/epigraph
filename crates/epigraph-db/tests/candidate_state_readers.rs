@@ -143,6 +143,7 @@ const REGISTER: &[(&str, Class, &str, &str)] = &[
     ("crates/epigraph-cli/src/operator/withdraw_claims.rs", Maintenance, "act reverse", "operator act: withdraws the claims an operator names"),
     ("crates/epigraph-cli/src/operator/workflow_edges.rs", Maintenance, "read_candidates", "operator act: adds the edges a stored plan owes"),
     ("crates/epigraph-cli/src/recompute_betp.rs", Maintenance, "lock_cache resync_scoped_rows select_wave_cohort", "operator recompute of stored beliefs, each from its own evidence"),
+    ("crates/epigraph-cli/src/reembed.rs", Write, "update_embedding_3072", "locks the claim of the evidence row it writes; no column is read"),
     ("crates/epigraph-cli/src/rerank/core.rs", Filtered, "create_edge find_candidates_from_table find_candidates_global read_claims", "bridge::candidates::public_current, added by format!, tests the state"),
     ("crates/epigraph-cli/src/shadow_report.rs", Maintenance, "next_page read_bases", "operator comparison of two belief rules"),
     ("crates/epigraph-cli/src/truth_mirror.rs", Maintenance, "read_states restore_into", "operator mirror of a claim's own belief into its truth value"),

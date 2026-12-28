@@ -3051,8 +3051,10 @@ group; no more than one page is ever in that state.
   claim that an applied seal plan may still seal for the first time as well. A claim
   left open that way has no vector until it is sealed and then unsealed for good, or a
   backfill reaches it. `embed_backfill`, `epigraph-cli reembed` and the MCP tool
-  `backfill_embeddings` hold the same claims (`due_to_be_sealed_sql`; for evidence,
-  `reembed` asks about the claim it belongs to). They read each text, or each batch,
+  `backfill_embeddings` hold the same claims (`due_to_be_sealed_sql`). For evidence,
+  `reembed` asks about the claim it belongs to, by the jobs' own rule
+  (`seal_holds_text_sql`): an evidence row left open under a sealed claim is held as
+  well, counted in the report, and not sent whatever is named. They read each text, or each batch,
   just before they send it, report the claims they held and when each hold ends, and
   send one only if the operator names it (`--send-held`, `send_held`).
 - **A claim that changed hands is not opened.** The refusal covers a page with a

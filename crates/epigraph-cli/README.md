@@ -82,7 +82,7 @@ row names no `[[bin]]`, or when a row's class is not one of the five below.
 | `bridge_sweep` | experiment | Bridges many disconnected components, with a combined spine-destination report. |
 | `calibrate_matcher` | experiment | SciFact-driven calibration harness for the cross-source matcher thresholds. |
 | `contamination_split` | experiment | Post-sweep contamination split of a cross-source run's pairs. |
-| `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. Needs `OPENAI_API_KEY`. Holds a claim that is due to be sealed, and its evidence, as `embed_backfill` does. |
+| `reembed` | experiment | Batch re-embedding at 3072 dimensions for side-by-side large-model experiments. Needs `OPENAI_API_KEY`. Holds a claim that is due to be sealed, and its evidence, as `embed_backfill` does; the evidence of a sealed claim is held always. |
 | `hypothesis` | experiment | Hypothesis lifecycle: create, status, promote. Runs as the agent named by `--agent-id` (or `EPIGRAPH_AGENT_ID`) on `DATABASE_URL`, and reads and writes only what that agent may. |
 | `experiment` | experiment | Experiment lifecycle: create, design, search methods, start, submit results. Runs as the agent named by `--agent-id`, like `hypothesis`; `design --llm` and `search-methods` run `protocol_gen` and `method_search` as the same agent. |
 | `method_search` | experiment | List the methods of a hypothesis's experiments that lack evidence and print unverified leads recalled by an LLM. Runs no search and stores nothing. Runs as the agent named by `--agent-id`, like `hypothesis`. |

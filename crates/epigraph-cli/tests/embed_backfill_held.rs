@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use epigraph_cli::embed_backfill::backfill_claims;
-use epigraph_cli::reembed::{run, ReembedConfig, ReembedSummary, ReembedTarget};
+use epigraph_cli::reembed::{run, texts_to_send, ReembedConfig, ReembedSummary, ReembedTarget};
 use epigraph_db::repos::privatization::{
     PrivatizationRepository, PLAN_TTL_HOURS, RESEAL_OPEN_ACTION,
 };
@@ -445,4 +445,73 @@ async fn reembed_holds_a_claim_and_its_evidence(pool: PgPool) {
     assert_eq!(code, Some(0), "{stderr}");
     assert!(!stdout.contains("held"), "{stdout}");
     assert!(has(&pool, "claims", "embedding_3072", w.planned).await);
+}
+
+/// An evidence row left open under a sealed claim is held as well: counted, its
+/// text neither sent nor printed, whatever is named. So is one whose claim is
+/// sealed, or comes to be planned for a seal, after its batch was selected.
+///
+/// Mutation: the rule dropped from the selection -> the sealed claim's row is
+/// sent; dropped from the last read -> the late seals are missed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn reembed_holds_the_evidence_of_a_sealed_claim(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "reembed-sealed").await;
+    let mut claims = Vec::new();
+    let mut rows = Vec::new();
+    for text in ["sealed", "late", "planned", "free"] {
+        let claim = fixture::seed_group_claim(&pool, agent, group, text).await;
+        let row: Uuid = sqlx::query_scalar(
+            "INSERT INTO evidence (claim_id, evidence_type, content_hash, raw_content) \
+             VALUES ($1, 'document', sha256($2::bytea), $2) RETURNING id",
+        )
+        .bind(claim)
+        .bind(format!("{text} quokka"))
+        .fetch_one(&pool)
+        .await
+        .expect("seed evidence");
+        claims.push(claim);
+        rows.push(row);
+    }
+    seal(&pool, group, claims[0]).await;
+
+    let config = ReembedConfig {
+        target: ReembedTarget::Evidence,
+        batch_size: 10,
+        embedding_provider: Arc::new(Recording::new(3072)),
+        checkpoint_path: None,
+        send_held: vec![claims[0], claims[1]],
+    };
+    let texts = || async {
+        let read = texts_to_send(&pool, &config, &rows).await.expect("texts");
+        let mut texts: Vec<String> = read.into_iter().map(|(_, text)| text).collect();
+        texts.sort();
+        texts
+    };
+    assert_eq!(
+        texts().await,
+        ["free quokka", "late quokka", "planned quokka"]
+    );
+    seal(&pool, group, claims[1]).await;
+    fixture::seed_seal_plan(&pool, agent, group, &[claims[2]], 0).await;
+    assert_eq!(texts().await, ["free quokka"], "asked again before sending");
+
+    let args = ["--target", "evidence", "--allow-mock", "--send-held"];
+    let named = [claims[0].to_string(), claims[1].to_string()];
+    let args: Vec<&str> = args.into_iter().chain(named.iter().map(|c| &**c)).collect();
+    let (code, stdout, stderr) = run_bin(env!("CARGO_BIN_EXE_reembed"), &pool, &args).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("reembed: 3 rows held: text not sent (2 of them under a sealed claim)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("reembed: 1 claims held"), "{stdout}");
+    assert!(!format!("{stdout}{stderr}").contains("quokka"));
+    for (row, sent) in rows.iter().zip([false, false, false, true]) {
+        assert_eq!(has(&pool, "evidence", "embedding_3072", *row).await, sent);
+    }
+
+    let (sent, summary) = reembed(&pool, ReembedTarget::Evidence, claims.clone()).await;
+    assert_eq!(sent, ["planned quokka"], "only the claim not sealed yet");
+    assert_eq!((summary.held_rows, summary.held_under_sealed_claim), (2, 2));
+    assert!(summary.held.is_empty());
 }

@@ -1265,6 +1265,25 @@ pub fn due_to_be_sealed_until_sql(claim: &str) -> String {
     )
 }
 
+/// SQL: is the claim `claim` (an id expression, as for [`due_to_be_sealed_sql`])
+/// sealed? Never NULL.
+#[must_use]
+pub fn claim_sealed_sql(claim: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = {claim})")
+}
+
+/// SQL: does a seal keep the text of the claim `claim`, and of its evidence, from
+/// the embedding provider? The claim is sealed ([`claim_sealed_sql`]), or due to
+/// be ([`due_to_be_sealed_sql`]). Never NULL.
+#[must_use]
+pub fn seal_holds_text_sql(claim: &str) -> String {
+    format!(
+        "({} OR {})",
+        claim_sealed_sql(claim),
+        due_to_be_sealed_sql(claim)
+    )
+}
+
 /// The `evidence.content_hash` a sealed row carries: SHA-256 of an id-derived
 /// token, computed per row by the seal UPDATE (backlog 12b68201).
 ///
@@ -6620,7 +6639,7 @@ impl PrivatizationRepository {
     /// Whether a seal keeps the text of `claim_id` from the embedding provider:
     /// the claim is sealed, or it is open and due to be sealed. The drain's
     /// embedding jobs ask it when they read a text and again before they send it.
-    /// "Due to be sealed" is [`due_to_be_sealed_sql`].
+    /// The rule is [`seal_holds_text_sql`].
     ///
     /// # Errors
     ///
@@ -6629,15 +6648,11 @@ impl PrivatizationRepository {
         conn: &mut PgConnection,
         claim_id: Uuid,
     ) -> Result<bool, DbError> {
-        sqlx::query_scalar::<_, bool>(&format!(
-            "SELECT EXISTS (SELECT 1 FROM public.claim_encryption ce WHERE ce.claim_id = $1) \
-                 OR {}",
-            due_to_be_sealed_sql("$1")
-        ))
-        .bind(claim_id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|source| DbError::QueryFailed { source })
+        sqlx::query_scalar::<_, bool>(&format!("SELECT {}", seal_holds_text_sql("$1")))
+            .bind(claim_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|source| DbError::QueryFailed { source })
     }
 
     /// Those of `evidence_ids` whose kind is embedded

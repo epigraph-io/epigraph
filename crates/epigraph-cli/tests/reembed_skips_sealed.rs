@@ -17,9 +17,9 @@
 //!
 //! A claim is sealed iff `claim_encryption` holds its id; an evidence row is
 //! sealed iff `evidence_encryption` holds ITS OWN id. The fixture therefore
-//! seeds an unsealed evidence row under a SEALED claim and asserts it is still
-//! re-embedded: the two predicates are not the same set, and an exclusion keyed
-//! on the parent claim would skip rows whose plaintext is real.
+//! seeds a sealed evidence row under an unsealed claim, and an unsealed one under
+//! a SEALED claim. Neither is sent: the second is held for its claim, by the
+//! rule of the API's evidence job.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,8 +38,10 @@ const EPOCH: i32 = 0;
 struct Corpus {
     plain_claim: Uuid,
     sealed_claim: Uuid,
-    /// An unsealed evidence row hanging off the SEALED claim.
+    /// An unsealed evidence row of the unsealed claim.
     plain_evidence: Uuid,
+    /// An unsealed evidence row hanging off the SEALED claim.
+    evidence_of_sealed: Uuid,
     sealed_evidence: Uuid,
 }
 
@@ -114,12 +116,13 @@ async fn seed(pool: &PgPool) -> Corpus {
     )
     .await;
 
-    // Deliberately hung off the claim that is sealed next: this row is NOT sealed
-    // and its text is real, so it must still be re-embedded. Written before the
-    // seal, because a sealed claim's group adds no plaintext evidence to it
-    // (migration 477).
     let plain_evidence =
-        seed_evidence(pool, sealed_claim, "reembed-seal-test evidence plaintext").await;
+        seed_evidence(pool, plain_claim, "reembed-seal-test evidence plaintext").await;
+    // Hung off the claim that is sealed next: this row is NOT sealed and its text
+    // is real. Written before the seal, because a sealed claim's group adds no
+    // plaintext evidence to it (migration 477).
+    let evidence_of_sealed =
+        seed_evidence(pool, sealed_claim, "reembed-seal-test evidence left open").await;
 
     // The sentinel the seal actually writes, so the `length(content) > 0` guard
     // is exercised against the real shape rather than against a string this
@@ -164,6 +167,7 @@ async fn seed(pool: &PgPool) -> Corpus {
         plain_claim,
         sealed_claim,
         plain_evidence,
+        evidence_of_sealed,
         sealed_evidence,
     }
 }
@@ -210,7 +214,7 @@ async fn a_reembed_run_writes_no_vector_onto_a_sealed_row(pool: PgPool) {
     );
     assert!(
         has_vector(&pool, "evidence", corpus.plain_evidence).await,
-        "an unsealed evidence row must still be re-embedded, even under a sealed claim"
+        "an unsealed evidence row of an unsealed claim must still be re-embedded"
     );
 
     assert!(
@@ -220,6 +224,10 @@ async fn a_reembed_run_writes_no_vector_onto_a_sealed_row(pool: PgPool) {
     assert!(
         !has_vector(&pool, "evidence", corpus.sealed_evidence).await,
         "a sealed evidence row must not be given a vector derived from its seal sentinel"
+    );
+    assert!(
+        !has_vector(&pool, "evidence", corpus.evidence_of_sealed).await,
+        "an evidence row under a sealed claim is held"
     );
 }
 
@@ -273,6 +281,40 @@ impl EmbeddingService for SealingProvider {
     async fn health_check(&self) -> Result<(), EmbeddingError> {
         self.inner.health_check().await
     }
+}
+
+/// An evidence row whose CLAIM is sealed while the provider answers is not given
+/// the vector either.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_of_a_claim_sealed_mid_batch_is_not_written(pool: PgPool) {
+    let corpus = seed(&pool).await;
+    let group: Uuid = sqlx::query_scalar("SELECT owner_group_id FROM claims WHERE id = $1")
+        .bind(corpus.plain_claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim's group");
+    let provider = Arc::new(SealingProvider {
+        inner: MockProvider::new(EmbeddingConfig::openai(3072)),
+        pool: pool.clone(),
+        victim: corpus.plain_claim,
+        group,
+        fired: AtomicBool::new(false),
+    });
+    let summary = run(
+        &pool,
+        ReembedConfig {
+            target: ReembedTarget::Evidence,
+            batch_size: 10,
+            embedding_provider: provider.clone(),
+            checkpoint_path: None,
+            send_held: Vec::new(),
+        },
+    )
+    .await
+    .expect("reembed run");
+    assert!(provider.fired.load(Ordering::SeqCst), "calibration");
+    assert_eq!((summary.rows_written, summary.rows_skipped), (0, 1));
+    assert!(!has_vector(&pool, "evidence", corpus.plain_evidence).await);
 }
 
 /// A claim sealed AFTER `fetch_batch` selected it must neither get a vector
