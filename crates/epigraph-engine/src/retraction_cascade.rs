@@ -2133,13 +2133,21 @@ pub(crate) async fn replay_widening(
     // to fold. (A moved claim not refolded here has the rows the act wrote.)
     let mut concerned = done.settled;
     concerned.extend((reach.roots.iter().chain(&reach.fed)).filter(|id| !moved.contains(id)));
+    let mut stored: Vec<(Uuid, Vec<crate::scoped_belief::ScopeKey>)> = Vec::new();
     for claim_id in concerned {
-        let keys: Vec<crate::scoped_belief::ScopeKey> =
-            ScopedBeliefRepository::list_for_claim(&mut *conn, viewer, claim_id)
-                .await?
-                .into_iter()
-                .map(|r| (r.frame_id, r.scope_type, r.scope_id))
-                .collect();
+        let keys = ScopedBeliefRepository::list_for_claim(&mut *conn, viewer, claim_id)
+            .await?
+            .into_iter()
+            .map(|r| (r.frame_id, r.scope_type, r.scope_id))
+            .collect();
+        stored.push((claim_id, keys));
+    }
+    crate::scoped_belief::lock_community_scopes(
+        &mut *conn,
+        stored.iter().flat_map(|(_, keys)| keys),
+    )
+    .await?;
+    for (claim_id, keys) in stored {
         ScopedBeliefRepository::delete_folds_of_claim(&mut *conn, claim_id).await?;
         DivergenceRepository::delete_for_claim(&mut *conn, claim_id).await?;
         crate::scoped_belief::refresh_scoped_beliefs(&mut *conn, viewer, claim_id, &keys)

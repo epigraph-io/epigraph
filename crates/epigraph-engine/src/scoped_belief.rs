@@ -181,6 +181,33 @@ pub async fn global_fold(
 /// scope_id)`.
 pub type ScopeKey = (Uuid, String, Option<Uuid>);
 
+/// Hold off every change of membership of the communities among `keys` until
+/// the caller's transaction ends ([`CommunityRepository::lock_members`]), so a
+/// `community` row it writes counts no member that has left by the time it is
+/// read.
+///
+/// A removal deletes the stored rows that count its member once it holds the
+/// membership. So a caller that deletes the rows of `keys` before
+/// [`refresh_scoped_beliefs`] writes them afresh calls this first, once for
+/// all its claims, with the claims locked: the order the REST route takes too.
+///
+/// # Errors
+/// A failed lock, a deadlock or a `lock_timeout` included.
+pub async fn lock_community_scopes<'k>(
+    conn: &mut sqlx::PgConnection,
+    keys: impl IntoIterator<Item = &'k ScopeKey>,
+) -> Result<(), epigraph_db::DbError> {
+    let communities: std::collections::BTreeSet<Uuid> = keys
+        .into_iter()
+        .filter(|(_, scope_type, _)| scope_type == "community")
+        .filter_map(|(_, _, scope_id)| *scope_id)
+        .collect();
+    let communities: Vec<Uuid> = communities.into_iter().collect();
+    CommunityRepository::lock_members(&mut *conn, &communities)
+        .await
+        .map(|_| ())
+}
+
 /// What [`refresh_scoped_beliefs`] did with a claim's keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopedRefresh {
@@ -205,7 +232,7 @@ pub struct ScopedRefresh {
 /// `global` keys take [`global_fold`], `perspective` keys [`fold_scope_rows`]
 /// over the perspective's BBAs, and `community` keys [`fold_scope_rows`] over
 /// the BBAs of the community's member perspectives, as the REST route folds
-/// them, with the members read on `conn`. A community with a mass override on
+/// them, with the members read and locked on `conn`. A community with a mass override on
 /// the key's frame, or one the caller does not read, is NOT rewritten and is
 /// counted as skipped: the REST route stores the override itself there, the
 /// community's own frame-wide masses rather than a fold of the claim's
@@ -364,9 +391,13 @@ async fn refresh_one(
             }
             let (ds_frame, h_idx) =
                 frame_and_hypothesis(&mut *conn, viewer, claim_id, frame_id).await?;
-            let members = CommunityRepository::member_perspective_ids(&mut *conn, community_id)
+            // Locked, so that none of them leaves between this read and the
+            // caller's commit ([`lock_community_scopes`]).
+            let members = CommunityRepository::lock_members(&mut *conn, &[community_id])
                 .await
-                .map_err(|e| format!("member_perspective_ids: {e}"))?;
+                .map_err(|e| format!("lock_members: {e}"))?
+                .remove(&community_id)
+                .unwrap_or_default();
             let rows = MassFunctionRepository::get_for_claim_frame_perspectives(
                 &mut *conn, viewer, claim_id, frame_id, &members,
             )

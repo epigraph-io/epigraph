@@ -4970,6 +4970,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          reaches a response. `submit_evidence` folds each community's belief from these ids, \
          and reads the BBAs themselves through its viewer.",
     ),
+    (
+        "community.rs",
+        "lock_members",
+        "The member perspectives of the communities named, locked for the caller's transaction: \
+         the two statements `lock_communities_of_perspective` (above) runs, over `groups` and \
+         `community_members`, ids only, none returned to a client. `epigraph_engine::\
+         scoped_belief` folds a stored community belief from them, after \
+         `CommunityRepository::get_by_id` has gated the community on the caller's viewer, and \
+         reads the BBAs through that viewer.",
+    ),
 ];
 
 /// A connection-taking repo fn must spend a viewer, or say in writing why it
@@ -5710,17 +5720,6 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          live admin evicts, never the last admin) runs under the roster lock inside the definer, \
          and `community_members` carries no RLS and no tenancy columns to filter. Pinned as \
          `epigraph_app` by `community_membership_integrity.rs`.",
-    ),
-    (
-        "community.rs",
-        "member_perspective_ids",
-        "ONE statement, `SELECT perspective_id FROM community_members WHERE community_id = $1`. \
-         `community_members` carries no RLS and no tenancy columns to filter (see `remove_member` \
-         above), and the ids returned are keys only: the one claim-data read they feed, \
-         `MassFunctionRepository::get_for_claim_frame_perspectives`, takes the viewer and \
-         splices it. Generic so a widening act (`epigraph_engine::scoped_belief`, backlog \
-         4d8df0cf) reads the members on its own stamped transaction, after \
-         `CommunityRepository::get_by_id` has gated the community on the caller's viewer.",
     ),
     (
         "recall_event.rs",

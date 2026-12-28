@@ -80,7 +80,9 @@
 //! savepoint as the REST route writes them), so a scoped read right after the
 //! act finds a value (backlog 4d8df0cf). A key with nothing admissible left
 //! gets no row. A community row is the fold of its member perspectives'
-//! admissible BBAs, the members read on the act's own transaction. A
+//! admissible BBAs, the members read on the act's own transaction and locked
+//! before the act deletes the old rows, so a member that leaves meanwhile waits
+//! for the act and then clears what counted it (migration 488). A
 //! `perspective` or `community` row is written only when its scope is at
 //! least as widely readable as the claim after the act (public, or owned by
 //! a non-public claim's new owner group): the row takes the claim's tenancy,
@@ -303,7 +305,10 @@
 //!    takes. Every plan edit, and an ingest that adds a generation, takes them
 //!    before its claims too;
 //! 3. the claims, in id order (for a share, 479's one statement);
-//! 4. their edges.
+//! 4. their edges;
+//! 5. the membership of the communities the claims have a stored belief for,
+//!    in id order ([`scoped_belief::lock_community_scopes`]), before those rows
+//!    are deleted. Every widening act takes 3 to 5 in this order.
 //!
 //! A narrowing takes 2, then its claims. What a share finds only later (a
 //! workflow that came to hold one of its claims, a claim that joined a plan) is
@@ -423,8 +428,8 @@ pub async fn publicize_claims(
     claim_ids: &[Uuid],
     reason: &str,
 ) -> Result<Vec<VisibilityActOutcome>, VisibilityActError> {
-    let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
     let reach = reach_of(&mut *conn, viewer, claim_ids, None).await?;
+    let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
     let outcomes = ClaimRepository::publicize_conn(&mut *conn, claim_ids, reason).await?;
     refold_moved(
         &mut *conn,
@@ -493,13 +498,13 @@ pub async fn share_claims_with_team(
     }
     let mut applied = Applied::default();
     if !claim_ids.is_empty() {
-        let scoped = scoped_keys(&mut *conn, viewer, &taken).await?;
         let share = ShareToLock {
             claim_ids,
             group_id,
             hull,
         };
         let reach = reach_of(&mut *conn, viewer, &taken, Some(share)).await?;
+        let scoped = scoped_keys(&mut *conn, viewer, &taken).await?;
         // The definer takes every revision along or none. So that some stay, it
         // is handed the others by id, and the answer says which claim each
         // belongs to, as the definer does for those it finds.
@@ -820,7 +825,9 @@ pub struct NarrowReport {
 
 /// The `ds_combined_beliefs` keys of each of `claim_ids` the caller reads,
 /// before the act deletes them (migration 215), so that [`refold_moved`]
-/// writes the same keys afresh for the new audience.
+/// writes the same keys afresh for the new audience. The membership of the
+/// communities among them is locked ([`scoped_belief::lock_community_scopes`]).
+/// Call it with the claims locked and before the act's definer.
 async fn scoped_keys(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -841,6 +848,7 @@ async fn scoped_keys(
         rows.dedup();
         keys.insert(claim_id, rows);
     }
+    scoped_belief::lock_community_scopes(&mut *conn, keys.values().flatten()).await?;
     Ok(keys)
 }
 
@@ -880,8 +888,8 @@ pub async fn before_plan_revert(
     viewer: &epigraph_db::visibility::Viewer,
     claim_ids: &[Uuid],
 ) -> Result<PlanRevertReach, VisibilityActError> {
-    let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
     let reach = reach_of(&mut *conn, viewer, claim_ids, None).await?;
+    let scoped = scoped_keys(&mut *conn, viewer, claim_ids).await?;
     Ok(PlanRevertReach { scoped, reach })
 }
 

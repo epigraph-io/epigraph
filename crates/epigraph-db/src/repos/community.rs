@@ -585,8 +585,36 @@ impl CommunityRepository {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        let mut communities = Self::lock_members(&mut *conn, &ids).await?;
+        communities.retain(|_, members| members.contains(&perspective_id));
+        Ok(communities.into_iter().collect())
+    }
+
+    /// The member perspectives of each of `communities`, their membership
+    /// LOCKED until the caller's transaction ends, with the locks and in the
+    /// order of [`Self::lock_communities_of_perspective`]. A community with no
+    /// member is absent.
+    ///
+    /// A caller that will delete or write stored community beliefs of several
+    /// claims calls it once for all their communities, after it has locked the
+    /// claims and before it touches any such row: a removal takes the
+    /// membership first and the stored rows after it.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if a query fails (a `lock_timeout`
+    /// included).
+    #[instrument(skip(conn))]
+    pub async fn lock_members(
+        conn: &mut sqlx::PgConnection,
+        communities: &[Uuid],
+    ) -> Result<std::collections::BTreeMap<Uuid, Vec<Uuid>>, DbError> {
+        let mut members: std::collections::BTreeMap<Uuid, Vec<Uuid>> =
+            std::collections::BTreeMap::new();
+        if communities.is_empty() {
+            return Ok(members);
+        }
         sqlx::query("SELECT g.id FROM groups g WHERE g.id = ANY($1) ORDER BY g.id FOR KEY SHARE")
-            .bind(&ids)
+            .bind(communities)
             .execute(&mut *conn)
             .await?;
         let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
@@ -594,40 +622,13 @@ impl CommunityRepository {
               WHERE community_id = ANY($1) \
               ORDER BY community_id, perspective_id FOR SHARE",
         )
-        .bind(&ids)
+        .bind(communities)
         .fetch_all(&mut *conn)
         .await?;
-        let mut communities: std::collections::BTreeMap<Uuid, Vec<Uuid>> =
-            std::collections::BTreeMap::new();
         for (community, member) in rows {
-            communities.entry(community).or_default().push(member);
+            members.entry(community).or_default().push(member);
         }
-        communities.retain(|_, members| members.contains(&perspective_id));
-        Ok(communities.into_iter().collect())
-    }
-
-    /// Get all member perspective IDs for a community, on any executor: a
-    /// widening act (`epigraph_engine::visibility_act`) reads them on its own
-    /// stamped transaction.
-    ///
-    /// # Errors
-    /// Returns `DbError::QueryFailed` if the database query fails.
-    #[instrument(skip(executor))]
-    pub async fn member_perspective_ids<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
-        community_id: Uuid,
-    ) -> Result<Vec<Uuid>, DbError> {
-        let rows: Vec<(Uuid,)> = sqlx::query_as(
-            r#"
-            SELECT perspective_id FROM community_members
-            WHERE community_id = $1
-            "#,
-        )
-        .bind(community_id)
-        .fetch_all(executor)
-        .await?;
-
-        Ok(rows.into_iter().map(|(id,)| id).collect())
+        Ok(members)
     }
 }
 
