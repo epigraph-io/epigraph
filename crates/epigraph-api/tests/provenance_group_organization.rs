@@ -493,3 +493,69 @@ async fn a_public_organization_is_the_node_stored_for_that_name(pool: PgPool) {
         );
     }
 }
+
+/// An organization whose own key a row of somebody else's holds is one node all
+/// the same: every later claim, and requests at one time, name the node made
+/// for it first.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_organization_whose_key_is_held_is_one_node(pool: PgPool) {
+    let state = app_role_state(&pool).await;
+    let (human, own) = viewer_fixture::seed_human_operator(&pool, "org-one-human").await;
+    operated_author(&pool, human, "Idony Farrant").await;
+    let hold = |org_name: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO agents (public_key, display_name, key_kind, labels) \
+                 VALUES ($1, $2, 'ed25519', ARRAY['organization']) RETURNING id",
+            )
+            .bind(did_key::group_organization_key(&org_name).as_slice())
+            .bind(format!("holder of {org_name}"))
+            .fetch_one(&pool)
+            .await
+            .expect("a holder")
+        }
+    };
+
+    let org_name = format!("{ORG} in turn");
+    let held = hold(org_name.clone()).await;
+    let mut nodes = Vec::new();
+    for _ in 0..4 {
+        let claim = public_claim_owned_by(&pool, human, own).await;
+        nodes.push(affiliate(&state, human, claim, "Idony Farrant", &org_name).await);
+    }
+    let first = nodes[0].0;
+    assert_ne!(first, held);
+    assert_eq!(
+        nodes,
+        [
+            (first, true),
+            (first, false),
+            (first, false),
+            (first, false)
+        ]
+    );
+    // Another organization is not that node, whatever holds its key.
+    let other = format!("{ORG} other");
+    hold(other.clone()).await;
+    let claim = public_claim_owned_by(&pool, human, own).await;
+    let (node, created) = affiliate(&state, human, claim, "Idony Farrant", &other).await;
+    assert!(created && node != first);
+
+    for round in 0..5 {
+        let org_name = format!("{ORG} at once {round}");
+        hold(org_name.clone()).await;
+        let mut claims = Vec::new();
+        for _ in 0..3 {
+            claims.push(public_claim_owned_by(&pool, human, own).await);
+        }
+        let (a, b, c) = tokio::join!(
+            affiliate(&state, human, claims[0], "Idony Farrant", &org_name),
+            affiliate(&state, human, claims[1], "Idony Farrant", &org_name),
+            affiliate(&state, human, claims[2], "Idony Farrant", &org_name),
+        );
+        assert_eq!([b.0, c.0], [a.0, a.0], "round {round}");
+        let created = [a.1, b.1, c.1].into_iter().filter(|c| *c).count();
+        assert_eq!(created, 1, "round {round}");
+    }
+}

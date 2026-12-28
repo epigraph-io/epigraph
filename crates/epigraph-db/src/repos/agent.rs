@@ -353,6 +353,22 @@ pub struct AgentPublicProfile {
 /// with `key_kind: "seed-derived"`).
 pub const KEY_KIND_SEED_DERIVED: &str = "seed-derived";
 
+/// The `agents.properties` field that records, for a public identifier stored
+/// while another row held its key, which key it stands for (lower-case hex).
+///
+/// Only [`AgentRepository::create_public_identifier_conn`] writes it, with the
+/// row. No route, tool or import stores a caller's `properties` on an agent,
+/// and `tests/agent_name_disclosure_lint.rs` reviews every statement that
+/// writes the column, so the field is the server's own word.
+pub const STANDS_FOR_KEY: &str = "stands_for_key";
+
+/// The `properties` of the node that stands for `key`.
+fn stands_for(key: &[u8; 32]) -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert(STANDS_FOR_KEY.to_string(), hex::encode(key).into());
+    properties.into()
+}
+
 /// `agents.display_name` is `varchar(255)`.
 const DISPLAY_NAME_MAX_CHARS: usize = 255;
 
@@ -720,6 +736,16 @@ impl AgentRepository {
         conn: &mut sqlx::PgConnection,
         agent: &Agent,
     ) -> Result<Agent, DbError> {
+        Self::insert_seed_derived_conn(conn, agent, serde_json::json!({})).await
+    }
+
+    /// The INSERT of [`Self::create_seed_derived_conn`], with the row's
+    /// `properties`.
+    async fn insert_seed_derived_conn(
+        conn: &mut sqlx::PgConnection,
+        agent: &Agent,
+        properties: serde_json::Value,
+    ) -> Result<Agent, DbError> {
         type Row = (
             Uuid,
             Vec<u8>,
@@ -732,8 +758,8 @@ impl AgentRepository {
         let id: Uuid = agent.id.into();
         let row: Row = sqlx::query_as(
             "INSERT INTO agents (id, public_key, display_name, created_at, updated_at, labels, \
-                                 orcid, ror_id, key_kind) \
-             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8) \
+                                 orcid, ror_id, key_kind, properties) \
+             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9) \
              RETURNING id, public_key, display_name, created_at, labels, orcid, ror_id",
         )
         .bind(id)
@@ -744,6 +770,7 @@ impl AgentRepository {
         .bind(agent.orcid.as_deref())
         .bind(agent.ror_id.as_deref())
         .bind(KEY_KIND_SEED_DERIVED)
+        .bind(properties)
         .fetch_one(&mut *conn)
         .await
         .map_err(|err| {
@@ -775,7 +802,8 @@ impl AgentRepository {
     /// key is known for (`did_key::group_author_key` of a name,
     /// `did_key::group_organization_key`). Such a key is never proven, so
     /// `POST /api/v1/agents` stores no `seed-derived` row under it and a row of
-    /// another kind is not the server's.
+    /// another kind is not the server's. When another row holds the key, the
+    /// node is the one that records it as its [`STANDS_FOR_KEY`].
     ///
     /// # Errors
     /// `DbError::QueryFailed` if the read fails.
@@ -783,11 +811,23 @@ impl AgentRepository {
         conn: &mut sqlx::PgConnection,
         key: &[u8; 32],
     ) -> Result<Option<Uuid>, DbError> {
-        Ok(sqlx::query_scalar(
+        let held: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM agents \
               WHERE public_key = $1 AND scope_group_id IS NULL AND key_kind = $2",
         )
         .bind(key.as_slice())
+        .bind(KEY_KIND_SEED_DERIVED)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if held.is_some() {
+            return Ok(held);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM agents \
+              WHERE properties @> $1 AND scope_group_id IS NULL AND key_kind = $2 \
+              ORDER BY created_at, id LIMIT 1",
+        )
+        .bind(stands_for(key))
         .bind(KEY_KIND_SEED_DERIVED)
         .fetch_optional(&mut *conn)
         .await?)
@@ -795,7 +835,12 @@ impl AgentRepository {
 
     /// Store `agent` as a public identifier ([`Self::create_seed_derived_conn`])
     /// under its key or, when another row holds that key, under the public half
-    /// of a fresh keypair whose secret is dropped here.
+    /// of a fresh keypair whose secret is dropped here, with the key it stands
+    /// for recorded ([`STANDS_FOR_KEY`]). [`Self::public_identifier_conn`] finds
+    /// it either way.
+    ///
+    /// Two calls at once for one held key would store two nodes: call it under
+    /// the name's lock, after looking again.
     ///
     /// # Errors
     /// As [`Self::create_seed_derived_conn`].
@@ -813,8 +858,9 @@ impl AgentRepository {
             Err(DbError::DuplicateKey { .. }) => sp.rollback().await?,
             Err(e) => return Err(e),
         }
+        let properties = stands_for(&agent.public_key);
         agent.public_key = epigraph_crypto::AgentSigner::generate().public_key();
-        Ok(Self::create_seed_derived_conn(conn, &agent)
+        Ok(Self::insert_seed_derived_conn(conn, &agent, properties)
             .await?
             .id
             .into())

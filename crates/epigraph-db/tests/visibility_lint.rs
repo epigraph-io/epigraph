@@ -3610,9 +3610,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "agent.rs",
+        "insert_seed_derived_conn",
+        "WRITE. The INSERT of `create_seed_derived_conn`, with the `properties` of the row; the \
+         same policy decides it.",
+    ),
+    (
+        "agent.rs",
         "public_identifier_conn",
-        "UNTENANTED. The id of the public `agents` row the server stored under a key nobody can \
-         prove: `agents` has no visibility column, and the read asks unscoped rows only. No name \
+        "UNTENANTED. The id of the public `agents` row the server stored under, or for, a key \
+         nobody can prove: `agents` has no visibility column, and the read asks unscoped rows only. No name \
          leaves it.",
     ),
     (

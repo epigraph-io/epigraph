@@ -150,7 +150,11 @@ async fn update_agent_self_returns_200() {
     // Token: agent_id claim == target agent
     let token = token_as_agent(agent_id, &["agents:write"]);
 
-    let body = serde_json::json!({"display_name": "updated name"});
+    // `properties` are the server's record: a caller's are not stored.
+    let body = serde_json::json!({
+        "display_name": "updated name",
+        "properties": {epigraph_db::repos::agent::STANDS_FOR_KEY: "00", "own": 1},
+    });
     let resp = reqwest::Client::new()
         .put(format!("http://{addr}/api/v1/agents/{agent_id}"))
         .bearer_auth(&token)
@@ -165,6 +169,16 @@ async fn update_agent_self_returns_200() {
         "expected 200, got {} — {}",
         resp.status(),
         resp.text().await.unwrap_or_default()
+    );
+    let stored: (Option<String>, serde_json::Value) =
+        sqlx::query_as("SELECT display_name, properties FROM agents WHERE id = $1")
+            .bind(agent_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored,
+        (Some("updated name".to_string()), serde_json::json!({}))
     );
 }
 

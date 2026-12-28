@@ -1305,6 +1305,67 @@ async fn a_public_workflow_credits_no_agent_it_did_not_make(pool: PgPool) {
     }
 }
 
+/// One name is one public node, however many workflows name it and in turn or at
+/// one time, also when agents somebody else made hold the name's keys.
+#[sqlx::test(migrations = "../../migrations")]
+async fn public_workflows_of_one_name_agree_on_one_node(pool: PgPool) {
+    use epigraph_crypto::did_key::{did_key_for_author, group_author_key};
+    let server = app_role_server(&pool).await;
+    let who = fixture::seed_agent_with_group(&pool, "wf-open-one").await;
+    for (n, (own, derived)) in [(false, false), (true, false), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let named = |what: &str| (what.to_string(), format!("Corin {what} Vale{n}"));
+        let mut names = vec![named("Turn")];
+        names.extend((0..5).map(|round| named(&format!("Once{round}"))));
+        let mut held = Vec::new();
+        for (_, name) in &names {
+            for (key, taken) in [
+                (group_author_key(None, name), own),
+                (did_key_for_author(None, name).1, derived),
+            ] {
+                if !taken {
+                    continue;
+                }
+                let id: Uuid = sqlx::query_scalar(
+                    "INSERT INTO agents (public_key, display_name, key_kind) \
+                     VALUES ($1, $2, 'ed25519') RETURNING id",
+                )
+                .bind(key.as_slice())
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .expect("a holder");
+                held.push(id);
+            }
+        }
+        for (what, name) in &names {
+            let plan = |k: usize| format!("wf-one-{n}-{what}-{k}");
+            let mut nodes = Vec::new();
+            if what == "Turn" {
+                for k in 0..4 {
+                    nodes.extend(open_plan(&pool, &server, who, &plan(k), &[name]).await);
+                }
+            } else {
+                let plans = [plan(0), plan(1), plan(2)];
+                let author = [name.as_str()];
+                let (a, b, c) = tokio::join!(
+                    open_plan(&pool, &server, who, &plans[0], &author),
+                    open_plan(&pool, &server, who, &plans[1], &author),
+                    open_plan(&pool, &server, who, &plans[2], &author),
+                );
+                nodes.extend([a, b, c].concat());
+            }
+            assert!(nodes.len() >= 3, "{name}: {nodes:?}");
+            nodes.sort_unstable();
+            nodes.dedup();
+            let node = only(&nodes);
+            assert!(!held.contains(&node), "{name}");
+        }
+    }
+}
+
 /// The public node an earlier workflow made under the derived key stays the
 /// author, also after a rename. Each part of what shows that a workflow made it
 /// is needed, and what is private counts for nobody, not even a member of its

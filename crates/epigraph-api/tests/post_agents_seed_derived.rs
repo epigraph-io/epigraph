@@ -374,3 +374,33 @@ async fn a_key_derived_from_the_agents_own_name_is_no_signers(pool: PgPool) {
     answers.dedup();
     assert_eq!(answers.len(), 1, "one answer for all: {answers:?}");
 }
+
+/// `POST /api/v1/agents` stores none of a caller's `properties`, on a new agent
+/// or a found one: the server reads its own record there.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_callers_properties_are_not_stored(pool: PgPool) {
+    use epigraph_crypto::did_key::group_author_key;
+    let auth = caller(&pool).await;
+    let name = "Maud Ellery";
+    let properties = serde_json::json!({
+        epigraph_db::repos::agent::STANDS_FOR_KEY: hex::encode(group_author_key(None, name)),
+        "own": 1,
+    });
+    let signer = serde_json::json!({
+        "public_key": hex::encode(epigraph_crypto::AgentSigner::generate().public_key()),
+        "display_name": name,
+    });
+    let seeded = declared("author:maud_ellery", name);
+    for mut body in [signer.clone(), signer, seeded.clone(), seeded] {
+        body["properties"] = properties.clone();
+        let (status, answer) = post(&pool, &auth, body).await;
+        assert!(status.is_success(), "{status} {answer}");
+    }
+    let stored: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT properties FROM agents WHERE display_name = $1")
+            .bind(name)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, [serde_json::json!({}), serde_json::json!({})]);
+}
