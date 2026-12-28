@@ -8587,15 +8587,19 @@ the commit that closes it. No block is open.
 
 - **546**: `links_follow_both_ends` (follow-up audit rows 71 and 221). `epigraph_propagate_tenancy`
   (491's body) also meets the pair of an `analysis`, `experiment` and `experiment_result` end, and
-  re-meets the links of every analysis that concludes on a changed claim; it still only narrows. A new
+  re-meets the links of every analysis that concludes on a changed claim, of every experiment whose
+  hypothesis it is and of their results; it still only narrows. A new
   BEFORE UPDATE trigger on `edges`, `edges_tenancy_source_link_hold` (definer body
   `epigraph_edges_source_link_hold`), lets a publish make a claim or workflow link public only when the
   person who publishes, or the person who stated the link, writes for the group of its source;
-  otherwise the link keeps its pair and the publish goes through. A session with no principal is not
-  asked. Refuses (55000) over a propagation body but 491's. Pinned by
+  otherwise the link keeps its pair and the publish goes through. An agent also writes for the teams
+  its live human operator writes (392), and while 370's scopes are armed an agent needs a live
+  `edge_write` scope in the group. A session with no principal is not asked; a plan's revert asks
+  for itself (`give_back_boundary_meet_conn`: the links its apply recorded as public, `edge.apply`,
+  and those its target group or their writer would own). Refuses (55000) over a propagation body but 491's. Pinned by
   `epigraph-db/tests/links_follow_both_ends_546.rs`. Undo: `docs/runbooks/546-undo.sql` (md5-guarded,
-  idempotent), BEFORE `491-undo.sql`, `482-undo.sql`, `472-undo.sql` (which refuses until then) and
-  `426-undo.sql`. **Deploy order:** after 472, 482 and 491; none against the binaries. No row is changed. **Validated on throwaway databases only.**
+  idempotent), BEFORE `491-undo.sql`, `482-undo.sql`, `472-undo.sql` and `426-undo.sql` (which refuse
+  until then). **Deploy order:** after 472, 482 and 491; none against the binaries. No row is changed. **Validated on throwaway databases only.**
 
 - **547**: `revert_order_and_sealed_refusal` (follow-up audit rows 66 and 73). A BEFORE INSERT trigger
   on `security_events` numbers the event of a publish, share or take back (`details.audit_order`) from

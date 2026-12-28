@@ -421,7 +421,11 @@ Then, for the `publicize` claims:
    A claim or workflow link whose source belongs to a group that neither the publisher nor the
    person who stated the link writes for keeps its pair and is not counted (migration 546, trigger
    `edges_tenancy_source_link_hold`): a public link speaks for the group of its source, so that
-   group states it. The claim itself is published.
+   group states it. The claim itself is published. An agent whose live human operator writes a
+   team writes for it here too; while agent scopes are armed (migration 370), an agent writes for
+   a group only with a live `edge_write` scope there. A privatization plan's revert makes such a link public when the
+   plan's apply recorded it as public (`edge.apply` in `privatization_audit`), or when the group
+   that would own it is the plan's target group or the personal group of whoever stated it.
 9. Insert one `security_events` row, `event_type = 'claim.publicized'`, with `agent_id` set to
    the principal and details `{claim_ids, owner_group_ids, reason, edges_widened,
    evidence_kept_private, migration, session_user}`.

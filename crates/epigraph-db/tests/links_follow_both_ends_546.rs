@@ -2,7 +2,8 @@
 //!
 //! * The links of a moved claim are met with the pair of an analysis,
 //!   experiment or result at their other end, and so are the links of an
-//!   analysis that concludes on the moved claim.
+//!   analysis that concludes on the moved claim, of an experiment whose
+//!   hypothesis it is, and of that experiment's results.
 //! * A publish makes a link from a claim or a workflow public when the person
 //!   who publishes, or the person who stated the link, writes for the group of
 //!   its source. Otherwise the link keeps its private tuple.
@@ -274,6 +275,301 @@ async fn a_link_the_source_team_stated_is_published_with_its_target(pool: PgPool
     assert_eq!(tuple(&pool, edge).await, public_of(t.first));
 }
 
+/// An agent states a link for the teams its live human operator writes, as it
+/// may insert one there (392). Not for a team the operator only reads, nor once
+/// its link to the operator is retired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_states_a_link_for_its_operators_team(pool: PgPool) {
+    let t = teams(&pool).await;
+    // `(operator, may the link be published)`; the agent holds no row in the
+    // operator's personal group, so its links carry its own.
+    for (operator, retired, public) in [
+        (t.first_writer, false, true),
+        (t.first_reader, false, false),
+        (t.first_writer, true, false),
+    ] {
+        let (agent, own) = agent_of(&pool, operator).await;
+        fixture::verb_team_group_add(&pool, t.second, agent, "writer").await;
+        let draft = t.draft(&pool, &format!("546 draft {agent}")).await;
+        let edge = stated_by(&pool, agent, (t.source, "claim"), (draft, "claim")).await;
+        let writer: Option<Uuid> =
+            sqlx::query_scalar("SELECT writer_group_id FROM edges WHERE id = $1")
+                .bind(edge)
+                .fetch_one(&pool)
+                .await
+                .expect("the link's writer");
+        assert_eq!(writer, Some(own), "PREMISE");
+        if retired {
+            sqlx::query("UPDATE operator_links SET retired = true WHERE agent_id = $1")
+                .bind(agent)
+                .execute(&pool)
+                .await
+                .expect("retire the link to the operator");
+        }
+        publish(&pool, t.second_admin, draft).await;
+        let want = if public {
+            public_of(t.first)
+        } else {
+            private_to(t.second)
+        };
+        assert_eq!(tuple(&pool, edge).await, want, "retired: {retired}");
+    }
+}
+
+/// The operator's writes carry its agent under 392's conditions, each of them:
+/// a live registered person, an agent that is not one, an active team, and
+/// READ COMMITTED.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operators_team_carries_its_agent_under_392s_conditions(pool: PgPool) {
+    let t = teams(&pool).await;
+    // The registration is not given back, so its case is the last.
+    for case in [
+        "all", "agent", "personal", "snapshot", "inactive", "operator",
+    ] {
+        let (agent, own) = agent_of(&pool, t.first_writer).await;
+        let (mut owner, mut source) = (t.first, t.source);
+        if case == "personal" {
+            owner = sqlx::query_scalar(
+                "SELECT id FROM groups WHERE kind = 'personal' AND created_by_agent_id = $1",
+            )
+            .bind(t.first_writer)
+            .fetch_one(&pool)
+            .await
+            .expect("the operator's own group");
+            source = public_claim_of(&pool, t.first_writer, owner, "546 the operator's").await;
+        }
+        let draft = t.draft(&pool, &format!("546 draft {case}")).await;
+        let edge = seeded_edge(&pool, (source, "claim"), (draft, "claim"), "supports").await;
+        record_writer(&pool, edge, own).await;
+        let change = match case {
+            "operator" => Some((
+                "UPDATE human_operators SET revoked_at = now(), revoked_by = 'test', \
+                        revoked_reason = '546 test' WHERE agent_id = $1",
+                t.first_writer,
+            )),
+            "inactive" => Some((
+                "UPDATE groups SET status = 'suspended' WHERE id = $1",
+                t.first,
+            )),
+            _ => None,
+        };
+        if let Some((sql, id)) = change {
+            let done = sqlx::query(sql).bind(id).execute(&pool).await;
+            assert_eq!(done.expect("end the condition").rows_affected(), 1);
+        }
+        if case == "agent" {
+            fixture::make_human_operator(&pool, agent).await;
+        }
+        let mut tx = pool.begin().await.expect("begin");
+        if case == "snapshot" {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *tx)
+                .await
+                .expect("the level");
+        }
+        widen_in(&mut tx, t.second_admin, edge, owner).await;
+        tx.commit().await.expect("commit");
+        let want = if case == "all" {
+            public_of(owner)
+        } else {
+            private_to(t.second)
+        };
+        assert_eq!(tuple(&pool, edge).await, want, "{case}");
+        sqlx::query("UPDATE groups SET status = 'active' WHERE id = $1")
+            .bind(t.first)
+            .execute(&pool)
+            .await
+            .expect("the team is active again");
+    }
+}
+
+async fn arm_agent_scopes(pool: &PgPool, armed: bool) {
+    sqlx::query(
+        "UPDATE agent_scope_arming SET armed = $1, changed_at = now(), \
+                changed_by = session_user, reason = '546 test'",
+    )
+    .bind(armed)
+    .execute(pool)
+    .await
+    .expect("move the switch");
+}
+
+/// Declare a scope whose window opens and closes these seconds from now.
+async fn declare_scope(
+    pool: &PgPool,
+    agent: Uuid,
+    group: Uuid,
+    class: &str,
+    from: f64,
+    to: Option<f64>,
+) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT public.epigraph_agent_scope_grant($1, $2, $3, '546 test', \
+                now() + make_interval(secs => $4), now() + make_interval(secs => $5), NULL)",
+    )
+    .bind(agent)
+    .bind(group)
+    .bind(class)
+    .bind(from)
+    .bind(to)
+    .fetch_one(pool)
+    .await
+    .expect("declare a scope")
+}
+
+async fn record_writer(pool: &PgPool, edge: Uuid, group: Uuid) {
+    sqlx::query("UPDATE edges SET writer_group_id = $2 WHERE id = $1")
+        .bind(edge)
+        .bind(group)
+        .execute(pool)
+        .await
+        .expect("record the writer");
+}
+
+/// An agent of `operator`, and its personal group.
+async fn agent_of(pool: &PgPool, operator: Uuid) -> (Uuid, Uuid) {
+    let (agent, own) =
+        fixture::seed_agent_with_group(pool, &format!("546-op-{}", Uuid::new_v4())).await;
+    sqlx::query(
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) \
+         SELECT $1, $2, g.id FROM groups g \
+          WHERE g.kind = 'personal' AND g.created_by_agent_id = $2 LIMIT 1",
+    )
+    .bind(agent)
+    .bind(operator)
+    .execute(pool)
+    .await
+    .expect("link the agent to its operator");
+    (agent, own)
+}
+
+/// While agent scopes are armed, an agent writes for a team only with a live
+/// `edge_write` scope there: as the one who stated the link and as the one who
+/// publishes, through its operator and through a membership of its own.
+/// Disarmed, no scope is asked.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_needs_its_declared_scope_while_scopes_are_armed(pool: PgPool) {
+    let t = teams(&pool).await;
+    for armed in [false, true] {
+        arm_agent_scopes(&pool, armed).await;
+        for own_membership in [false, true] {
+            for publishes in [false, true] {
+                for scope in [
+                    "none", "live", "expired", "revoked", "future", "class", "group",
+                ] {
+                    // Through the operator: the first team's claim. By a
+                    // membership of its own: a claim of the agent's own group,
+                    // which its operator is no member of.
+                    let (agent, own) = agent_of(&pool, t.first_writer).await;
+                    let (owner, source) = if own_membership {
+                        let claim = public_claim_of(&pool, agent, own, "546 its claim").await;
+                        (own, claim)
+                    } else {
+                        (t.first, t.source)
+                    };
+                    let (group, class, from, to) = match scope {
+                        "expired" => (owner, "edge_write", -30.0, Some(-10.0)),
+                        "future" => (owner, "edge_write", 3600.0, None),
+                        "class" => (owner, "evidence_write", 0.0, None),
+                        "group" => (t.second, "edge_write", 0.0, None),
+                        _ => (owner, "edge_write", 0.0, Some(3600.0)),
+                    };
+                    if scope != "none" {
+                        let id = declare_scope(&pool, agent, group, class, from, to).await;
+                        if scope == "revoked" {
+                            sqlx::query("SELECT public.epigraph_agent_scope_revoke($1, 'test')")
+                                .bind(id)
+                                .execute(&pool)
+                                .await
+                                .expect("revoke the scope");
+                        }
+                    }
+                    let draft = t.draft(&pool, &format!("546 draft {agent}")).await;
+                    let edge =
+                        seeded_edge(&pool, (source, "claim"), (draft, "claim"), "supports").await;
+                    let actor = if publishes {
+                        agent
+                    } else {
+                        record_writer(&pool, edge, own).await;
+                        t.second_admin
+                    };
+                    widen_as(&pool, actor, edge, owner).await;
+                    let want = if !armed || scope == "live" {
+                        public_of(owner)
+                    } else {
+                        private_to(t.second)
+                    };
+                    assert_eq!(
+                        tuple(&pool, edge).await,
+                        want,
+                        "armed {armed}, own membership {own_membership}, publishes {publishes}, \
+                         scope {scope}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A scope is read under READ COMMITTED only (370): under an older snapshot a
+/// revoked one would still look live.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_declared_scope_is_read_under_read_committed(pool: PgPool) {
+    let t = teams(&pool).await;
+    let (agent, own) = agent_of(&pool, t.first_writer).await;
+    let its_claim = public_claim_of(&pool, agent, own, "546 its claim").await;
+    declare_scope(&pool, agent, own, "edge_write", 0.0, None).await;
+    arm_agent_scopes(&pool, true).await;
+    for (actor, source, owner, want) in [
+        (agent, its_claim, own, private_to(t.second)),
+        (t.first_writer, t.source, t.first, public_of(t.first)),
+    ] {
+        let draft = t.draft(&pool, &format!("546 draft {actor}")).await;
+        let edge = seeded_edge(&pool, (source, "claim"), (draft, "claim"), "supports").await;
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await
+            .expect("the level");
+        widen_in(&mut tx, actor, edge, owner).await;
+        tx.commit().await.expect("commit");
+        assert_eq!(tuple(&pool, edge).await, want);
+    }
+}
+
+/// A person is never asked for an agent's scope: not one who stated the link,
+/// nor one who publishes, and neither is a catalogued role node.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_person_is_not_held_by_agent_scopes(pool: PgPool) {
+    let t = teams(&pool).await;
+    arm_agent_scopes(&pool, true).await;
+    let draft = t.draft(&pool, "546 a draft").await;
+    let stated = stated_by(&pool, t.first_writer, (t.source, "claim"), (draft, "claim")).await;
+    assert_eq!(tuple(&pool, stated).await, private_to(t.second), "PREMISE");
+    assert_eq!(publish(&pool, t.second_admin, draft).await, 1);
+    assert_eq!(tuple(&pool, stated).await, public_of(t.first));
+
+    fixture::verb_team_group_add(&pool, t.first, t.second_admin, "writer").await;
+    let other = t.draft(&pool, "546 another draft").await;
+    let unrecorded = seeded_edge(&pool, (t.source, "claim"), (other, "claim"), "supports").await;
+    assert_eq!(publish(&pool, t.second_admin, other).await, 1);
+    assert_eq!(tuple(&pool, unrecorded).await, public_of(t.first));
+
+    let node: Uuid = sqlx::query_scalar(
+        "SELECT role_node_id FROM platform_roles WHERE role_node_id IS NOT NULL \
+          ORDER BY key LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("a role node");
+    let (_, group) = fixture::seed_agent_with_group(&pool, "546-node").await;
+    fixture::seed_membership(&pool, node, group, "writer").await;
+    let third = t.draft(&pool, "546 a third draft").await;
+    let edge = seeded_edge(&pool, (t.source, "claim"), (third, "claim"), "supports").await;
+    widen_as(&pool, node, edge, group).await;
+    assert_eq!(tuple(&pool, edge).await, public_of(group));
+}
+
 /// The person who publishes writes for the source's team as well: the link
 /// becomes public although its writer is not recorded.
 #[sqlx::test(migrations = "../../migrations")]
@@ -363,9 +659,14 @@ async fn a_held_link_keeps_the_rest_of_the_update(pool: PgPool) {
 /// the declaration as well when there is one.
 async fn widen_as(pool: &PgPool, agent: Uuid, edge: Uuid, owner: Uuid) {
     let mut tx = pool.begin().await.expect("begin");
+    widen_in(&mut tx, agent, edge, owner).await;
+    tx.commit().await.expect("commit");
+}
+
+async fn widen_in(conn: &mut PgConnection, agent: Uuid, edge: Uuid, owner: Uuid) {
     sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
         .bind(agent.to_string())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .expect("stamp");
     sqlx::query(
@@ -375,10 +676,9 @@ async fn widen_as(pool: &PgPool, agent: Uuid, edge: Uuid, owner: Uuid) {
     )
     .bind(edge)
     .bind(owner)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .expect("the update");
-    tx.commit().await.expect("commit");
 }
 
 /// A link to a workflow is asked like one to a claim.
@@ -453,6 +753,89 @@ async fn taking_a_declaration_back_is_not_asked(pool: PgPool) {
 // ===========================================================================
 // 2. An analysis, an experiment and a result at the end of a link
 // ===========================================================================
+
+/// Which of `edges` an outsider reads on the application role.
+async fn read_by_an_outsider(pool: &PgPool, edges: &[Uuid]) -> Vec<Uuid> {
+    let (outsider, _) =
+        fixture::seed_agent_with_group(pool, &format!("546-out-{}", Uuid::new_v4())).await;
+    let viewer = Viewer::resolve(pool, outsider).await.expect("viewer");
+    let edges = edges.to_vec();
+    fixture::as_role(pool, "epigraph_app", |mut conn| async move {
+        stamp(&mut conn, Some(&viewer), outsider).await;
+        let seen = sqlx::query_scalar("SELECT id FROM edges WHERE id = ANY($1) ORDER BY id")
+            .bind(&edges)
+            .fetch_all(&mut *conn)
+            .await
+            .expect("read the links");
+        stamp(&mut conn, None, outsider).await;
+        (conn, seen)
+    })
+    .await
+}
+
+/// The hypothesis moves, and its experiment and result with it: so do their
+/// links to anything else, either way round, and an outsider reads none of them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_links_of_an_experiment_and_its_results_follow_the_hypothesis(pool: PgPool) {
+    let (author, group) = fixture::seed_agent_with_group(&pool, "546-author").await;
+    fixture::grant_app_privileges(&pool, "epigraph_app").await;
+    let hypothesis = public_claim_of(&pool, author, group, "546 hypothesis").await;
+    let other = public_claim_of(&pool, author, group, "546 other").await;
+    let (x, r) = experiment(&pool, author, hypothesis).await;
+    let (x2, r2) = experiment(&pool, author, other).await;
+    let a = analysis(&pool, author, &[other]).await;
+    let mut links = Vec::new();
+    for (s, t) in [
+        ((x, "experiment"), (other, "claim")),
+        ((other, "claim"), (x, "experiment")),
+        ((r, "experiment_result"), (x, "experiment")),
+        ((r, "experiment_result"), (other, "claim")),
+        ((a, "analysis"), (r, "experiment_result")),
+    ] {
+        links.push(seeded_edge(&pool, s, t, "supports").await);
+    }
+    links.sort();
+    let untouched = [
+        seeded_edge(&pool, (x2, "experiment"), (other, "claim"), "supports").await,
+        seeded_edge(
+            &pool,
+            (r2, "experiment_result"),
+            (x2, "experiment"),
+            "supports",
+        )
+        .await,
+    ];
+    assert_eq!(read_by_an_outsider(&pool, &links).await, links, "PREMISE");
+
+    set_visibility(&pool, hypothesis, "group").await;
+    assert!(read_by_an_outsider(&pool, &links).await.is_empty());
+    for e in links {
+        assert_eq!(tuple(&pool, e).await, private_to(group));
+    }
+    assert_eq!(read_by_an_outsider(&pool, &untouched).await.len(), 2);
+}
+
+/// An experiment on `hypothesis`, and one result of it.
+async fn experiment(pool: &PgPool, agent: Uuid, hypothesis: Uuid) -> (Uuid, Uuid) {
+    let x: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'p') RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(agent)
+    .fetch_one(pool)
+    .await
+    .expect("seed the experiment");
+    let r = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(x)
+    .fetch_one(pool)
+    .await
+    .expect("seed the result");
+    (x, r)
+}
 
 async fn analysis(pool: &PgPool, agent: Uuid, claims: &[Uuid]) -> Uuid {
     sqlx::query_scalar(
@@ -538,23 +921,7 @@ async fn a_link_of_an_experiment_or_result_is_met_with_its_pair(pool: PgPool) {
     let (_, third) = fixture::seed_agent_with_group(&pool, "546-third").await;
     let hypothesis = fixture::seed_group_claim(&pool, author, group, "546 hypothesis").await;
     let sample = public_claim_of(&pool, author, group, "546 sample").await;
-    let x: Uuid = sqlx::query_scalar(
-        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
-         VALUES ($1, $2, 'p') RETURNING id",
-    )
-    .bind(hypothesis)
-    .bind(author)
-    .fetch_one(&pool)
-    .await
-    .expect("seed the experiment");
-    let r: Uuid = sqlx::query_scalar(
-        "INSERT INTO experiment_results (experiment_id, data_source) \
-         VALUES ($1, 'manual') RETURNING id",
-    )
-    .bind(x)
-    .fetch_one(&pool)
-    .await
-    .expect("seed the result");
+    let (x, r) = experiment(&pool, author, hypothesis).await;
     let links = [
         seeded_edge(&pool, (x, "experiment"), (sample, "claim"), "supports").await,
         seeded_edge(&pool, (sample, "claim"), (x, "experiment"), "supports").await,
@@ -707,6 +1074,22 @@ async fn migration_546_and_its_undo_refuse_a_foreign_body(pool: PgPool) {
     drop(conn.detach());
     assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e}");
     assert_eq!(catalog(&pool).await, at, "nothing changed");
+}
+
+/// 546's trigger asks by 482's rule, so 482's undo refuses while it stands.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_482_undo_waits_for_the_546_undo(pool: PgPool) {
+    let undo_482 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/482-undo.sql"),
+    )
+    .expect("the 482 undo runbook");
+    let mut conn = pool.acquire().await.expect("acquire").detach();
+    let e = sqlx::raw_sql(&undo_482)
+        .execute(&mut conn)
+        .await
+        .expect_err("546 stands");
+    assert_eq!(sqlstate(&e).as_deref(), Some("55000"), "{e:?}");
+    assert!(e.to_string().contains("Run 546-undo.sql first"), "{e}");
 }
 
 /// 546's propagation reads the columns 472's undo drops, so that undo refuses

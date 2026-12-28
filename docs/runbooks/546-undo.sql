@@ -8,7 +8,8 @@
 -- a link 546 narrowed or kept private stays so.
 --
 -- ORDER: before `491-undo.sql`, `482-undo.sql`, `472-undo.sql` and
--- `426-undo.sql` (546's propagation reads the columns the last two drop). No order against
+-- `426-undo.sql` (546's propagation reads the columns the last two drop), and
+-- before `356-undo.sql` (546's trigger reads its tables). No order against
 -- `547-undo.sql`, `545-undo.sql`, `544-undo.sql`, `542-undo.sql` or
 -- `541-undo.sql`: none of them shares a function or a trigger with 546.
 --
@@ -26,7 +27,7 @@ DECLARE v_got text;
 BEGIN
     SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_propagate_tenancy()');
-    IF v_got IS NULL OR NOT (v_got = ANY (ARRAY['06e94c8c014d849425bb7e1a7056ae4b', 'a1d8a5816a421a3fcebd213220fb4826'])) THEN
+    IF v_got IS NULL OR NOT (v_got = ANY (ARRAY['38c484d5c3b01d407264787b872bf4cb', 'a1d8a5816a421a3fcebd213220fb4826'])) THEN
         RAISE EXCEPTION '546-undo: epigraph_propagate_tenancy (prosrc md5 %) is neither '
                         '546''s body nor 491''s: a later migration re-stated it. Undo that migration first; '
                         'nothing was changed', COALESCE(v_got, '(absent)')
@@ -39,7 +40,7 @@ DECLARE v_got text;
 BEGIN
     SELECT md5(p.prosrc) INTO v_got FROM pg_catalog.pg_proc p
      WHERE p.oid = to_regprocedure('public.epigraph_edges_source_link_hold()');
-    IF v_got IS NOT NULL AND v_got <> '7ac2d58d30031ffe008d25c4c633ac58' THEN
+    IF v_got IS NOT NULL AND v_got <> '780f42a69553a647234d0c91e3813d57' THEN
         RAISE EXCEPTION '546-undo: epigraph_edges_source_link_hold (prosrc md5 %) is not '
                         '546''s body: a later migration re-stated it. Undo that migration first; '
                         'nothing was changed', v_got

@@ -9,17 +9,18 @@
 -- visibility changed. It now reads the pair of an `analysis` end (472), of an
 -- `experiment` end and of an `experiment_result` end (426), as the write-time
 -- stamp does (`epigraph_node_tenancy`). It also re-meets the links of every
--- analysis that concludes on a changed claim: the analysis follows the claim,
--- so its link to another conclusion or to its evidence follows the analysis.
+-- analysis that concludes on a changed claim, of every experiment whose
+-- hypothesis the claim is, and of those experiments' results: each follows the
+-- claim, so its links to anything else follow it.
 --
 -- The statement still only narrows (`m.v = 'group'`, 120), and a declared link
--- keeps 284's rule. The analysis row has its new pair by then: 472's follow is a
--- row trigger on `claims`, and this is a statement trigger. Locks: the analyses
--- are locked by that follow, before any link, as before.
+-- keeps 284's rule. Those rows have their new pair by then: 472's and 426's
+-- follows are row triggers, and this is a statement trigger. Locks: the rows
+-- are locked by those follows, before any link, as before.
 --
 -- A move back to public is a publish's or a revert's work, not this trigger's;
--- a revert re-meets the links of those analyses too
--- (`PrivatizationRepository::recompute_boundary_meet_conn`).
+-- a revert re-meets the links of the same rows
+-- (`PrivatizationRepository::give_back_boundary_meet_conn`).
 --
 -- ===================================================================
 -- 2. A PUBLISH AND THE GROUP THAT STATES THE LINK
@@ -35,8 +36,18 @@
 --
 -- It speaks only where an UPDATE sets `visibility` from 'group' to 'public' on a
 -- link with no declaration, in a session with a principal. A session without one
--- (a plan's job, an operator's repair) is not asked. A link with no recorded
--- writer stays private unless the person who publishes writes for the source.
+-- (an operator's repair) is not asked. A privatization plan's job has none
+-- either and asks for itself: its revert makes such a link public when that plan
+-- found it public, or when the group that would own it is the plan's own target
+-- group or the personal group of whoever stated it
+-- (`PrivatizationRepository::give_back_boundary_meet_conn`). "Writes for" is a
+-- live writer or admin membership, or, for an agent, its live human operator's
+-- in a team (392's rule, which `LNK01` accepts too). While 370's agent scopes are
+-- armed, an agent writes for a group, by either way, only with a live declared
+-- `edge_write` scope there, the class `edges_agent_scope_door` charges every
+-- link an agent writes; a registered human and a catalogued role node are not
+-- asked, as in 370. A link with no recorded writer stays private unless the
+-- person who publishes writes for the source.
 --
 -- NAMED to run after `edges_tenancy` and after any `edges_tenancy_no_*` trigger:
 -- those decide or refuse what an update stores, this one then holds it.
@@ -52,7 +63,7 @@
 -- 491's (md5 of prosrc), else 55000 and nothing is changed.
 --
 -- Undo: `docs/runbooks/546-undo.sql`, before `491-undo.sql`, `482-undo.sql`,
--- `472-undo.sql` and `426-undo.sql`.
+-- `472-undo.sql`, `426-undo.sql` and `356-undo.sql`.
 
 SET LOCAL lock_timeout = '3s';
 
@@ -199,8 +210,9 @@ BEGIN
     -- `scope_group_id`); an unscoped agent joins nothing and stays public.
     -- 546: so is an `analysis`, `experiment` or `experiment_result` endpoint
     -- (472's and 426's columns), and the edges of an analysis that concludes
-    -- on a changed claim are met too: the claim's row triggers have already
-    -- given that analysis its new pair.
+    -- on a changed claim, of an experiment whose hypothesis it is, and of that
+    -- experiment's results are met too: the row triggers have already given
+    -- each of them its new pair.
     -- 284: a DECLARED edge (260's record) only narrows: `mm` is the meet, and
     -- `epigraph_edge_declared_meet` gives a declared edge the meet intersected
     -- with its declaration (the privatization re-meet's rule) and a derived
@@ -245,7 +257,33 @@ BEGIN
                        x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
                   FROM changed ch
                   JOIN public.analyses an ON an.concluded_claim_ids @> ARRAY[ch.id]
-                  JOIN public.edges x ON x.target_id = an.id AND x.target_type = 'analysis') e2
+                  JOIN public.edges x ON x.target_id = an.id AND x.target_type = 'analysis'
+                UNION
+                SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
+                  FROM changed ch
+                  JOIN public.experiments ex ON ex.hypothesis_id = ch.id
+                  JOIN public.edges x ON x.source_id = ex.id AND x.source_type = 'experiment'
+                UNION
+                SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
+                  FROM changed ch
+                  JOIN public.experiments ex ON ex.hypothesis_id = ch.id
+                  JOIN public.edges x ON x.target_id = ex.id AND x.target_type = 'experiment'
+                UNION
+                SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
+                  FROM changed ch
+                  JOIN public.experiments ex ON ex.hypothesis_id = ch.id
+                  JOIN public.experiment_results er ON er.experiment_id = ex.id
+                  JOIN public.edges x ON x.source_id = er.id AND x.source_type = 'experiment_result'
+                UNION
+                SELECT x.id, x.source_id, x.source_type, x.target_id, x.target_type,
+                       x.declared_owner_group_id AS dg, x.declared_co_owner_group_id AS dco
+                  FROM changed ch
+                  JOIN public.experiments ex ON ex.hypothesis_id = ch.id
+                  JOIN public.experiment_results er ON er.experiment_id = ex.id
+                  JOIN public.edges x ON x.target_id = er.id AND x.target_type = 'experiment_result') e2
           LEFT JOIN public.claims   sc ON e2.source_type = 'claim'    AND sc.id = e2.source_id
           LEFT JOIN public.evidence se ON e2.source_type = 'evidence' AND se.id = e2.source_id
           LEFT JOIN public.workflows sw ON e2.source_type = 'workflow' AND sw.id = e2.source_id
@@ -315,24 +353,47 @@ LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_actor uuid := public.epigraph_principal_id();
 BEGIN
-    -- A maintenance act (a plan's revert, a repair) names no principal: it puts
-    -- back what was there.
+    -- A maintenance act names no principal and answers for itself.
     IF v_actor IS NULL
        OR NEW.owner_group_id = '00000000-0000-0000-0000-000000000000'::uuid THEN
         RETURN NEW;
     END IF;
-    -- The actor writes for the group that would own the public link.
-    IF EXISTS (SELECT 1 FROM public.epigraph_live_memberships_unbound(v_actor) m
-                WHERE m.group_id = NEW.owner_group_id AND m.role IN ('writer', 'admin')) THEN
-        RETURN NEW;
-    END IF;
-    -- Or whoever stated the link does (`writer_group_id` is a personal group:
-    -- the person's own).
-    IF EXISTS (SELECT 1 FROM public.groups g
-                CROSS JOIN LATERAL public.epigraph_live_memberships_unbound(
-                                       g.created_by_agent_id) m
-                WHERE g.id = NEW.writer_group_id AND g.kind = 'personal'
-                  AND m.group_id = NEW.owner_group_id AND m.role IN ('writer', 'admin')) THEN
+    -- The actor, or whoever stated the link (`writer_group_id` is a personal
+    -- group: the person's own), writes for the group that would own it: by a
+    -- live membership, or as an agent whose live human operator writes that team
+    -- (392's conditions; its own function answers for the session alone). While
+    -- 370's switch is armed an agent also needs its declared scope there, however
+    -- it reaches the group (370's conditions; its own function raises).
+    IF EXISTS (
+        SELECT 1
+          FROM (SELECT v_actor AS id
+                UNION
+                SELECT g.created_by_agent_id FROM public.groups g
+                 WHERE g.id = NEW.writer_group_id AND g.kind = 'personal') p
+         WHERE (NOT COALESCE((SELECT a.armed FROM public.agent_scope_arming a
+                               WHERE a.singleton), false)
+                OR public.epigraph_is_human_operator(p.id)
+                OR EXISTS (SELECT 1 FROM public.platform_roles r WHERE r.role_node_id = p.id)
+                OR (pg_catalog.current_setting('transaction_isolation') = 'read committed'
+                    AND EXISTS (SELECT 1 FROM public.agent_scopes s
+                                 WHERE s.agent_id = p.id AND s.group_id = NEW.owner_group_id
+                                   AND s.action_class = 'edge_write'
+                                   AND s.revoked_at IS NULL
+                                   AND s.valid_from <= pg_catalog.clock_timestamp()
+                                   AND (s.valid_to IS NULL
+                                        OR pg_catalog.clock_timestamp() < s.valid_to))))
+           AND (EXISTS (SELECT 1 FROM public.epigraph_live_memberships_unbound(p.id) m
+                         WHERE m.group_id = NEW.owner_group_id AND m.role IN ('writer', 'admin'))
+            OR EXISTS (SELECT 1 FROM public.operator_links l
+                         JOIN public.groups t ON t.id = NEW.owner_group_id
+                        WHERE l.agent_id = p.id AND NOT l.retired
+                          AND l.operator_id IS DISTINCT FROM l.agent_id
+                          AND t.kind IN ('team', 'community') AND t.status = 'active'
+                          AND pg_catalog.current_setting('transaction_isolation')
+                              = 'read committed'
+                          AND public.epigraph_is_human_operator(l.operator_id)
+                          AND NOT public.epigraph_is_human_operator(l.agent_id)
+                          AND public.epigraph_operator_writes_group(l.operator_id, t.id)))) THEN
         RETURN NEW;
     END IF;
     NEW.visibility        := OLD.visibility;
