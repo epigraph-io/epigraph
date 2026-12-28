@@ -161,7 +161,7 @@ async fn frames(pool: &PgPool) -> (Uuid, Uuid) {
             "INSERT INTO frames (name, hypotheses) VALUES ($1, ARRAY['h0','h1']::text[]) \
              RETURNING id",
         )
-        .bind(format!("gco frame {i}"))
+        .bind(format!("gco frame {i} {}", Uuid::new_v4()))
         .fetch_one(pool)
         .await
         .expect("seed frame");
@@ -435,6 +435,40 @@ async fn the_frame_marker_drops_a_private_frame_row_of_a_public_claim(pool: PgPo
         let page = overview(&pool, &c.outsider, r, None, None).await;
         let got = page.clusters.iter().find(|x| x.cluster_id == only);
         assert_eq!(got.expect("a public member").dominant_frame_id, want);
+    }
+}
+
+/// A page that holds a small share of the members finds their frames another
+/// way, under the same two rules: the `claim_frames` row and the frame itself
+/// must be readable. The first cluster has two members, the 17 others one each,
+/// so a page of one cluster holds 2 of 19 members.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_small_page_names_only_a_frame_the_viewer_can_read(pool: PgPool) {
+    let c = cast(&pool).await;
+    for (table, column) in [("claim_frames", "frame_id"), ("frames", "id")] {
+        let (f1, _) = frames(&pool).await;
+        let r = run(&pool).await;
+        let first = cluster(&pool, r).await;
+        for _ in 0..2 {
+            let id = c.claim(&pool, Who::Public, None).await;
+            in_frame(&pool, id, f1).await;
+            join(&pool, r, first, id).await;
+        }
+        for _ in 0..17 {
+            let other = cluster(&pool, r).await;
+            let id = c.claim(&pool, Who::Public, None).await;
+            join(&pool, r, other, id).await;
+        }
+        for (who, want) in [(Who::Mine, Some(f1)), (Who::Theirs, None)] {
+            c.force(&pool, table, column, f1, who).await;
+            let page = overview(&pool, &c.outsider, r, None, Some(1)).await;
+            let got: Vec<_> = page
+                .clusters
+                .iter()
+                .map(|x| (x.cluster_id, x.size, x.dominant_frame_id))
+                .collect();
+            assert_eq!(got, vec![(first, 2, want)], "{table}");
+        }
     }
 }
 
@@ -804,6 +838,9 @@ async fn the_page_equals_aggregating_everything_first(pool: PgPool) {
     ];
     let mut ties = 0;
     let mut stale = 0;
+    // Pages at and above the share of the members where the statement changes
+    // how it finds their frames.
+    let (mut narrow, mut wide) = (0, 0);
     // What the job stored; a size too small; a size that reverses the order.
     for stored in [
         "(SELECT COUNT(*) FROM claim_cluster_membership m WHERE m.cluster_id = k.id AND m.run_id = k.run_id)",
@@ -839,6 +876,12 @@ async fn the_page_equals_aggregating_everything_first(pool: PgPool) {
                     if n < every.len() {
                         let (page, rest) = every.split_at(n);
                         ties += usize::from(page[n - 1].size == rest[0].size);
+                        let members = |k: &[ClusterSummaryRow]| k.iter().map(|k| k.size).sum::<i32>();
+                        if members(page) * 8 > members(&every) {
+                            wide += 1;
+                        } else {
+                            narrow += 1;
+                        }
                         stale += usize::from(page.iter().any(|k| {
                             stored[&k.cluster_id] < k.size
                                 || rest
@@ -878,6 +921,10 @@ async fn the_page_equals_aggregating_everything_first(pool: PgPool) {
             }
         }
     }
+    assert!(
+        narrow > 2 && wide > 10,
+        "CALIBRATION: pages of both kinds; {narrow} narrow, {wide} wide"
+    );
     assert!(ties > 10, "CALIBRATION: sizes tie at the cut; {ties}");
     assert!(
         stale > 10,

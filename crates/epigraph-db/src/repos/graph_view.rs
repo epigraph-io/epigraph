@@ -477,13 +477,15 @@ impl GraphViewRepository {
     /// `degraded` is the run's flag; it only picks the frameless label.
     ///
     /// With a `limit`, counting the readable members chooses the page, and only
-    /// the page's members are then read for `mean_betp` and
-    /// `dominant_frame_id`; without one, a single pass aggregates everything.
-    /// Both give the same rows. The stored `graph_clusters.size` does not
-    /// preselect candidates: `total` needs the count over every readable
-    /// member anyway, and a stored size below the readable one would drop a
-    /// cluster that belongs on the page. The LEFT JOIN from a one-row relation
-    /// keeps `total` when `min_size` selects nothing.
+    /// the page's members are then given a frame: by one probe each while they
+    /// are at most an eighth of the run's readable members, by one pass over
+    /// `claim_frames` when they are more (a probe costs several times a pass's
+    /// share). Without a `limit`, a single pass aggregates everything. All give
+    /// the same rows. The stored `graph_clusters.size` does not preselect
+    /// candidates: `total` needs the count over every readable member anyway,
+    /// and a stored size below the readable one would drop a cluster that
+    /// belongs on the page. The LEFT JOIN from a one-row relation keeps `total`
+    /// when `min_size` selects nothing.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -498,12 +500,16 @@ impl GraphViewRepository {
     ) -> Result<ClusterOverviewPage, DbError> {
         let sql = if limit.is_some() {
             viewer.splice(
-                "WITH sizes AS MATERIALIZED (
-                    SELECT m.cluster_id, COUNT(*)::int4 AS size
+                "WITH members AS MATERIALIZED (
+                    SELECT m.cluster_id, m.claim_id, c.pignistic_prob
                     FROM claim_cluster_membership m
                     JOIN claims c ON c.id = m.claim_id
                     WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
-                    GROUP BY m.cluster_id
+                ),
+                sizes AS MATERIALIZED (
+                    SELECT cluster_id, COUNT(*)::int4 AS size
+                    FROM members
+                    GROUP BY cluster_id
                 ),
                 page AS MATERIALIZED (
                     SELECT cluster_id, size,
@@ -515,23 +521,47 @@ impl GraphViewRepository {
                         LIMIT $4::int8
                     ) top
                 ),
+                gate AS MATERIALIZED (
+                    -- Does the page hold more than an eighth of the members?
+                    SELECT COALESCE((SELECT SUM(size) FROM page), 0) * 8
+                             > (SELECT COUNT(*) FROM members) AS wide
+                ),
+                readable_frames AS MATERIALIZED (
+                    SELECT fr.id FROM frames fr WHERE true /* {VISIBILITY:fr} */
+                ),
                 by_frame AS (
+                    -- A narrow page: one index probe per member for its frame.
                     SELECT p.cluster_id, p.size, p.pos, f.frame_id,
                            COUNT(*) AS members,
-                           SUM(c.pignistic_prob) AS betp_sum,
-                           COUNT(c.pignistic_prob) AS betp_count
+                           SUM(m.pignistic_prob) AS betp_sum,
+                           COUNT(m.pignistic_prob) AS betp_count
                     FROM page p
-                    JOIN claim_cluster_membership m ON m.cluster_id = p.cluster_id
-                    JOIN claims c ON c.id = m.claim_id
+                    JOIN members m ON m.cluster_id = p.cluster_id
                     LEFT JOIN LATERAL (
                         SELECT cf.frame_id
                         FROM claim_frames cf
-                        JOIN frames fr ON fr.id = cf.frame_id
-                        WHERE cf.claim_id = c.id /* {VISIBILITY:cf} */ /* {VISIBILITY:fr} */
+                        WHERE cf.claim_id = m.claim_id
+                          AND cf.frame_id IN (SELECT id FROM readable_frames)
+                          /* {VISIBILITY:cf} */
                         ORDER BY cf.frame_id
                         LIMIT 1
                     ) f ON true
-                    WHERE m.run_id = $1 /* {VISIBILITY:m} */ /* {VISIBILITY:c} */
+                    WHERE NOT (SELECT wide FROM gate)
+                    GROUP BY p.cluster_id, p.size, p.pos, f.frame_id
+                    UNION ALL
+                    -- A wide page: every claim's frame in one pass, then a join.
+                    SELECT p.cluster_id, p.size, p.pos, f.frame_id,
+                           COUNT(*), SUM(m.pignistic_prob), COUNT(m.pignistic_prob)
+                    FROM page p
+                    JOIN members m ON m.cluster_id = p.cluster_id
+                    LEFT JOIN (
+                        SELECT DISTINCT ON (cf.claim_id) cf.claim_id, cf.frame_id
+                        FROM claim_frames cf
+                        WHERE cf.frame_id IN (SELECT id FROM readable_frames)
+                          /* {VISIBILITY:cf} */
+                        ORDER BY cf.claim_id, cf.frame_id
+                    ) f ON f.claim_id = m.claim_id
+                    WHERE (SELECT wide FROM gate)
                     GROUP BY p.cluster_id, p.size, p.pos, f.frame_id
                 ),
                 agg AS (
