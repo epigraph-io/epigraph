@@ -1971,8 +1971,8 @@ async fn handle_elevate_grant(
     if person != agent_id {
         tracing::error!(
             target: "elevation",
-            ticket = %ticket,
-            session = %session,
+            ticket = %epigraph_crypto::log_tag(ticket),
+            session = %epigraph_crypto::log_tag(session),
             "elevate grant: the session's person is not the client's principal; refused"
         );
         return Err(elevate_error("invalid_grant", INVALID));
@@ -2012,8 +2012,8 @@ async fn handle_elevate_grant(
         })?;
     tracing::info!(
         target: "elevation",
-        ticket = %ticket,
-        session = %session,
+        ticket = %epigraph_crypto::log_tag(ticket),
+        session = %epigraph_crypto::log_tag(session),
         client = %client.id,
         expires_in = secs,
         "elevated access token issued"

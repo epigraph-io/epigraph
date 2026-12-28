@@ -358,13 +358,26 @@ async fn events_naming(pool: &PgPool, name: &str) -> i64 {
 }
 
 async fn public_node(pool: &PgPool, name: &str) -> Option<Uuid> {
-    epigraph_db::AgentRepository::get_by_public_key(
-        pool,
-        &epigraph_crypto::did_key::did_key_for_author(None, name).1,
-    )
-    .await
-    .expect("read")
-    .map(|a| Uuid::from(a.id))
+    sqlx::query_scalar("SELECT id FROM agents WHERE scope_group_id IS NULL AND display_name = $1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .expect("public node")
+}
+
+/// Store `node` under the key derived from `name`, where a public workflow's
+/// author was stored before the name had a key of its own.
+async fn store_under_the_derived_key(pool: &PgPool, node: Uuid, name: &str) {
+    sqlx::query("UPDATE agents SET public_key = $2 WHERE id = $1")
+        .bind(node)
+        .bind(
+            epigraph_crypto::did_key::did_key_for_author(None, name)
+                .1
+                .as_slice(),
+        )
+        .execute(pool)
+        .await
+        .expect("the older key");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -373,8 +386,8 @@ async fn a_private_workflows_author_is_invisible_to_a_stranger(pool: PgPool) {
     let (member, group) = fixture::seed_agent_with_group(&pool, "wf-author-member").await;
     let (stranger, _) = fixture::seed_agent_with_group(&pool, "wf-author-stranger").await;
 
-    // The control: a PUBLIC plan's author is the public node under the name's
-    // key, announced, and asserted by public edges, as before.
+    // The control: a PUBLIC plan's author is the public node of the name,
+    // announced, and asserted by public edges, as before.
     let open_name = "Orlaith Openfield-Planner";
     let open = only(
         &ingest_workflow_as(
@@ -555,6 +568,7 @@ async fn a_new_generation_keeps_the_public_author_its_claims_credit(pool: PgPool
         )
         .await,
     );
+    store_under_the_derived_key(&pool, public, name).await;
     let private = |generation, name: &str| {
         workflow(
             "wf-author-legacy",
@@ -1184,4 +1198,283 @@ async fn a_shared_public_operation_does_not_give_a_private_plan_its_author(pool:
         on_group_claims, 0,
         "the public author has none of its claims"
     );
+}
+
+/// One public plan by `authors`, as `agent`; the agents that assert it.
+async fn open_plan(
+    pool: &PgPool,
+    server: &EpiGraphMcpFull,
+    (agent, group): (Uuid, Uuid),
+    canonical: &str,
+    authors: &[&str],
+) -> Vec<Uuid> {
+    ingest_workflow_as(
+        pool,
+        server,
+        agent,
+        workflow(canonical, 0, authors, &format!("{canonical} step")),
+        tenancy("public", group),
+    )
+    .await
+}
+
+/// Public workflow authors whose names differ in any letter are different
+/// nodes; one name is one node, across plans and within one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn public_workflow_authors_of_different_names_are_different_nodes(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = fixture::seed_agent_with_group(&pool, "wf-open-names").await;
+    let names = [
+        "\u{738b}\u{5c0f}\u{660e}",
+        "\u{5f20}\u{4f1f}",
+        "Eva M\u{fc}ller",
+        "Eva M\u{f6}ller",
+        "Eva Mller",
+    ];
+    let mut nodes = Vec::new();
+    for (n, name) in names.into_iter().enumerate() {
+        let node = only(&open_plan(&pool, &server, who, &format!("wf-open-a{n}"), &[name]).await);
+        let again = open_plan(&pool, &server, who, &format!("wf-open-b{n}"), &[name, name]).await;
+        assert_eq!(again, [node], "{name}");
+        assert_eq!(public_node(&pool, name).await, Some(node), "{name}");
+        nodes.push(node);
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    assert_eq!(nodes.len(), names.len());
+    let together = open_plan(&pool, &server, who, "wf-open-all", &names).await;
+    assert_eq!(together, nodes);
+}
+
+/// An agent somebody else made is not the author because it holds one of the
+/// name's keys, whatever its name and kind say.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_workflow_credits_no_agent_it_did_not_make(pool: PgPool) {
+    use epigraph_crypto::did_key::{did_key_for_author, group_author_key};
+    let server = app_role_server(&pool).await;
+    let who = fixture::seed_agent_with_group(&pool, "wf-open-held").await;
+    for (n, (derived, own)) in [
+        (Some("ed25519"), None),
+        (Some("seed-derived"), None),
+        (None, Some("ed25519")),
+        (Some("ed25519"), Some("ed25519")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("Held Name{n}");
+        let mut held = Vec::new();
+        for (key, kind) in [
+            (did_key_for_author(None, &name).1, derived),
+            (group_author_key(None, &name), own),
+        ] {
+            let Some(kind) = kind else { continue };
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO agents (public_key, display_name, key_kind) \
+                 VALUES ($1, $2, $3) RETURNING id",
+            )
+            .bind(key.as_slice())
+            .bind(&name)
+            .bind(kind)
+            .fetch_one(&pool)
+            .await
+            .expect("a holder");
+            held.push(id);
+        }
+        let author = only(
+            &open_plan(
+                &pool,
+                &server,
+                who,
+                &format!("wf-open-held-{n}"),
+                &[&name, &name.to_uppercase()],
+            )
+            .await,
+        );
+        assert!(!held.contains(&author), "{name}");
+        for id in held {
+            assert_eq!(credited(&pool, id).await, [""; 0], "{name}");
+        }
+        let shown: (String, String) =
+            sqlx::query_as("SELECT display_name, key_kind::text FROM agents WHERE id = $1")
+                .bind(author)
+                .fetch_one(&pool)
+                .await
+                .expect("the author");
+        assert_eq!(shown, (name, "seed-derived".to_string()));
+    }
+}
+
+/// One name is one public node, however many workflows name it and in turn or at
+/// one time, also when agents somebody else made hold the name's keys.
+#[sqlx::test(migrations = "../../migrations")]
+async fn public_workflows_of_one_name_agree_on_one_node(pool: PgPool) {
+    use epigraph_crypto::did_key::{did_key_for_author, group_author_key};
+    let server = app_role_server(&pool).await;
+    let who = fixture::seed_agent_with_group(&pool, "wf-open-one").await;
+    for (n, (own, derived)) in [(false, false), (true, false), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let named = |what: &str| (what.to_string(), format!("Corin {what} Vale{n}"));
+        let mut names = vec![named("Turn")];
+        names.extend((0..5).map(|round| named(&format!("Once{round}"))));
+        let mut held = Vec::new();
+        for (_, name) in &names {
+            for (key, taken) in [
+                (group_author_key(None, name), own),
+                (did_key_for_author(None, name).1, derived),
+            ] {
+                if !taken {
+                    continue;
+                }
+                let id: Uuid = sqlx::query_scalar(
+                    "INSERT INTO agents (public_key, display_name, key_kind) \
+                     VALUES ($1, $2, 'ed25519') RETURNING id",
+                )
+                .bind(key.as_slice())
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .expect("a holder");
+                held.push(id);
+            }
+        }
+        for (what, name) in &names {
+            let plan = |k: usize| format!("wf-one-{n}-{what}-{k}");
+            let mut nodes = Vec::new();
+            if what == "Turn" {
+                for k in 0..4 {
+                    nodes.extend(open_plan(&pool, &server, who, &plan(k), &[name]).await);
+                }
+            } else {
+                let plans = [plan(0), plan(1), plan(2)];
+                let author = [name.as_str()];
+                let (a, b, c) = tokio::join!(
+                    open_plan(&pool, &server, who, &plans[0], &author),
+                    open_plan(&pool, &server, who, &plans[1], &author),
+                    open_plan(&pool, &server, who, &plans[2], &author),
+                );
+                nodes.extend([a, b, c].concat());
+            }
+            assert!(nodes.len() >= 3, "{name}: {nodes:?}");
+            nodes.sort_unstable();
+            nodes.dedup();
+            let node = only(&nodes);
+            assert!(!held.contains(&node), "{name}");
+        }
+    }
+}
+
+/// The public node an earlier workflow made under the derived key stays the
+/// author, also after a rename. Each part of what shows that a workflow made it
+/// is needed, and what is private counts for nobody, not even a member of its
+/// group, as the caller is here.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_earlier_workflows_public_author_is_kept_by_its_marks(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = fixture::seed_agent_with_group(&pool, "wf-open-marks").await;
+    let run = |sql: &'static str, node: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::raw_sql(&format!(
+                "SET session_replication_role = replica; {}; RESET session_replication_role;",
+                sql.replace("$1", &format!("'{node}'"))
+                    .replace("$2", &who.1.to_string())
+            ))
+            .execute(&pool)
+            .await
+            .expect("change the marks");
+        }
+    };
+    for (n, (what, sql, kept)) in [
+        ("as it was made", "SELECT 1", true),
+        (
+            "renamed since",
+            "UPDATE agents SET display_name = 'Quite Another' WHERE id = $1",
+            true,
+        ),
+        (
+            "of another name",
+            "UPDATE agents SET display_name = 'Quite Another' WHERE id = $1; \
+             UPDATE events SET payload = '{\"display_name\": \"Quite Another\"}' \
+              WHERE actor_id = $1",
+            false,
+        ),
+        (
+            "registered at another time",
+            "UPDATE events SET created_at = created_at + interval '1 microsecond' \
+              WHERE actor_id = $1",
+            false,
+        ),
+        (
+            "never credited",
+            "DELETE FROM edges WHERE source_id = $1 AND relationship = 'asserts'",
+            false,
+        ),
+        (
+            "credited by an edge no plan writes",
+            "UPDATE edges SET properties = '{}' WHERE source_id = $1",
+            false,
+        ),
+        (
+            "credited in private only",
+            "UPDATE edges SET visibility = 'group', owner_group_id = '$2' WHERE source_id = $1",
+            false,
+        ),
+        (
+            "of a workflow whose link to its claims is private",
+            "UPDATE edges SET visibility = 'group', owner_group_id = '$2' \
+              WHERE relationship = 'executes' AND target_id IN \
+               (SELECT target_id FROM edges WHERE source_id = $1)",
+            false,
+        ),
+        (
+            "of a workflow that is private now",
+            "UPDATE workflows SET visibility = 'group', owner_group_id = '$2' WHERE id IN \
+               (SELECT x.source_id FROM edges x JOIN edges e ON e.target_id = x.target_id \
+                 WHERE e.source_id = $1 AND x.relationship = 'executes')",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("Marked Name{n}");
+        let plan = |which: &str| format!("wf-open-marks-{which}-{n}");
+        let node = only(&open_plan(&pool, &server, who, &plan("old"), &[&name]).await);
+        store_under_the_derived_key(&pool, node, &name).await;
+        run(sql, node).await;
+        let next = only(&open_plan(&pool, &server, who, &plan("new"), &[&name]).await);
+        assert_eq!(next == node, kept, "{what}");
+        let later = only(&open_plan(&pool, &server, who, &plan("later"), &[&name]).await);
+        assert_eq!(later, next, "{what}: one node from then on");
+    }
+}
+
+/// A public document's author is the public workflow author of that name; a
+/// private document's is not.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_workflow_credits_a_public_documents_author(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = fixture::seed_agent_with_group(&pool, "wf-open-doc").await;
+    for (n, (choice, shared)) in [
+        (VisibilityChoice::Public, true),
+        (VisibilityChoice::Private, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("Documented Name{n}");
+        let doc = extraction(
+            &format!("10.9999/wf-open-doc-{n}"),
+            &format!("Open Author Paper {n}"),
+            &[&name],
+            &format!("Open author atom {n}"),
+        );
+        let author = ingest_as(&pool, &server, who.0, &doc, choice).await;
+        let credited =
+            only(&open_plan(&pool, &server, who, &format!("wf-open-doc-{n}"), &[&name]).await);
+        assert_eq!(credited == author, shared, "{name}");
+    }
 }

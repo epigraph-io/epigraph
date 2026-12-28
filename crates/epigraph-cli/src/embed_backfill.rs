@@ -18,8 +18,8 @@ use uuid::Uuid;
 use anyhow::{bail, Context};
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{
-    ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository, RegisteredSpace,
-    WorkflowRepository,
+    BackfillText, ClaimRepository, ClaimVectorRepository, EmbeddingSpaceRepository, HeldClaim,
+    RegisteredSpace, WorkflowRepository,
 };
 use epigraph_embeddings::{
     EmbeddingError, EmbeddingService, LocalSpace, LoopbackProvider, LoopbackSettings,
@@ -35,19 +35,28 @@ use epigraph_embeddings::{
 /// was edited, retired or embedded while the provider answered: its vector is
 /// not stored ([`ClaimRepository::store_backfilled_embedding`]), and one still
 /// owed is selected by the next run.
+///
+/// Neither is a claim that a seal came to hold since the selection sent, unless
+/// it is named in `send_held`.
 pub async fn backfill_claims(
     pool: &PgPool,
     viewer: &Viewer,
     provider: &dyn EmbeddingService,
     rows: Vec<(Uuid, String)>,
+    send_held: &[Uuid],
 ) -> (usize, usize) {
     let mut written = 0usize;
     let mut failed = 0usize;
 
     for (claim_id, _) in rows {
-        let content = match ClaimRepository::claim_text_to_backfill(pool, viewer, claim_id).await {
-            Ok(Some(content)) => content,
-            Ok(None) => {
+        let text = ClaimRepository::claim_text_to_backfill(pool, viewer, claim_id, send_held).await;
+        let content = match text {
+            Ok(BackfillText::Send(content)) => content,
+            Ok(BackfillText::Held) => {
+                eprintln!("{claim_id}: not sent: due to be sealed");
+                continue;
+            }
+            Ok(BackfillText::NotOwed) => {
                 eprintln!("{claim_id}: not sent: no longer owed an embedding");
                 continue;
             }
@@ -82,6 +91,26 @@ pub async fn backfill_claims(
         }
     }
     (written, failed)
+}
+
+/// Report the claims `tool` did not send because a seal is planned for them:
+/// their number on stdout, each claim on stderr with the time its hold ends.
+/// Nothing is printed when there is none.
+pub fn report_held(tool: &str, held: &[HeldClaim]) {
+    if held.is_empty() {
+        return;
+    }
+    println!(
+        "{tool}: {} claims held: due to be sealed, text not sent (listed on stderr; \
+         --send-held <CLAIM_ID> sends one all the same)",
+        held.len()
+    );
+    for (claim, until) in held {
+        match until {
+            Some(t) => eprintln!("{claim}: held until {}", t.to_rfc3339()),
+            None => eprintln!("{claim}: held with no end date: opened for a re-seal"),
+        }
+    }
 }
 
 /// Outcome of one run of the workflows leg.

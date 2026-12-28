@@ -61,11 +61,21 @@ async fn submit(
     author: Uuid,
     key: Option<&str>,
 ) -> (StatusCode, Value) {
+    submit_labelled(state, caller, author, key, &[]).await
+}
+
+async fn submit_labelled(
+    state: &AppState,
+    caller: Uuid,
+    author: Uuid,
+    key: Option<&str>,
+    labels: &[&str],
+) -> (StatusCode, Value) {
     let raw = format!("evidence {}", Uuid::new_v4());
     let hash = ContentHasher::to_hex(&ContentHasher::hash(raw.as_bytes()));
     let packet = json!({
         "claim": {"content": format!("claim {}", Uuid::new_v4()), "initial_truth": 0.6,
-                  "agent_id": author, "idempotency_key": key},
+                  "agent_id": author, "idempotency_key": key, "labels": labels},
         "evidence": [{"content_hash": hash, "raw_content": raw, "signature": null,
             "evidence_type": {"type": "observation", "observed_at": chrono::Utc::now().to_rfc3339(),
                               "method": "test", "location": null}}],
@@ -113,6 +123,43 @@ async fn linked(pool: &PgPool, label: &str, human: Uuid) -> Uuid {
         .execute(pool)
         .await
         .expect("link");
+    id
+}
+
+/// An agent whose only client is allowlisted for `human` (migration 149): bound
+/// to them as a linked agent is, but with an HTTP token of its own.
+async fn client_of(pool: &PgPool, label: &str, human: Uuid) -> Uuid {
+    let id = agent(pool, label).await;
+    let client: Uuid = sqlx::query_scalar(
+        "INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, client_type, \
+                                    allowed_scopes, granted_scopes, status, agent_id, \
+                                    legal_entity_name, legal_contact_email) \
+         VALUES ($1, $2, 'naming host', 'service', ARRAY['claims:write'], \
+                 ARRAY['claims:write'], 'active', $3, 'Fixture Org', \
+                 'fixture@example.invalid') RETURNING id",
+    )
+    .bind(format!("epigraph_naming_{id}"))
+    .bind(blake3::hash(id.as_bytes()).as_bytes().as_slice())
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("the service client");
+    viewer_fixture::as_role(pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query("SELECT * FROM public.epigraph_allow_author_binding_client($1, $2, 'test')")
+            .bind(client)
+            .bind(human)
+            .execute(&mut *conn)
+            .await
+            .expect("allow the client");
+        (conn, ())
+    })
+    .await;
+    // Once the binding is armed it writes only where its human writes too.
+    let mut conn = pool.acquire().await.expect("acquire");
+    let home = epigraph_db::AgentRepository::ensure_personal_group(&mut conn, id)
+        .await
+        .expect("its own group");
+    viewer_fixture::seed_membership(pool, human, home, "writer").await;
     id
 }
 
@@ -696,4 +743,139 @@ async fn the_check_needs_the_submit_scope_and_one_author(pool: PgPool) {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
     }
     verdict(&state, caller, &one).await;
+}
+
+/// An agent attached to a role is admitted only while its human holds that
+/// role. Only the writer's own check sees this: the agent writes the group and
+/// belongs to the caller's human throughout.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_agent_of_a_role_is_admitted_while_its_human_holds_the_role(pool: PgPool) {
+    let (human, _) = viewer_fixture::seed_human_operator(&pool, "human").await;
+    let x = client_of(&pool, "x", human).await;
+    let role = "role:author-naming-test";
+    let node = agent(&pool, role).await;
+    sqlx::query("UPDATE agents SET agent_type = 'role' WHERE id = $1")
+        .bind(node)
+        .execute(&pool)
+        .await
+        .expect("role node");
+    sqlx::query(
+        "INSERT INTO platform_roles (key, elevates, reads_audit, role_node_id, description) \
+         VALUES ($1, false, false, $2, 'test role')",
+    )
+    .bind(role)
+    .bind(node)
+    .execute(&pool)
+    .await
+    .expect("platform role");
+    viewer_fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+        sqlx::query(
+            "SELECT public.epigraph_attach_agent_to_role($1, $2, now() - interval '5 seconds', \
+                                                         NULL, 'test attach')",
+        )
+        .bind(role)
+        .bind(x)
+        .execute(&mut *conn)
+        .await
+        .expect("attach");
+        (conn, ())
+    })
+    .await;
+    arm(&pool).await;
+    let state = app_role_state(&pool).await;
+    let query = format!("agent_id={x}");
+
+    assert_eq!(
+        verdict(&state, x, &query).await["verdict"],
+        "no_role_holder"
+    );
+    let (status, body) = submit(&state, x, x, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("ROL01"), "{body}");
+
+    viewer_fixture::grant_role_now(&pool, role, human).await;
+    assert_eq!(verdict(&state, x, &query).await["verdict"], "admitted");
+    let (status, body) = submit(&state, x, x, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// With the agent scopes armed, an agent is admitted exactly when its declared
+/// scopes admit every row the submit then writes, whether or not the operator
+/// binding is armed too, and a scope in another group does not count. Labels
+/// need their own scope, which only a packet with labels is asked for.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_verdict_agrees_with_the_submit_on_every_set_of_agent_scopes(pool: PgPool) {
+    const NEEDED: [&str; 4] = ["claim_write", "evidence_write", "edge_write", "label_write"];
+    let (human, elsewhere) = viewer_fixture::seed_human_operator(&pool, "human").await;
+    let state = app_role_state(&pool).await;
+    let mut writers = Vec::new();
+    for set in 0..16_usize {
+        let x = client_of(&pool, &format!("scoped {set}"), human).await;
+        let (status, body) = submit(&state, x, x, None).await;
+        assert_eq!(status, StatusCode::CREATED, "CALIBRATION, unarmed: {body}");
+        let home: Uuid =
+            sqlx::query_scalar("SELECT DISTINCT owner_group_id FROM claims WHERE agent_id = $1")
+                .bind(x)
+                .fetch_one(&pool)
+                .await
+                .expect("the group its claims go to");
+        assert_ne!(home, elsewhere, "CALIBRATION");
+        for (bit, class) in NEEDED.into_iter().enumerate() {
+            let group = if set & (1 << bit) == 0 {
+                elsewhere
+            } else {
+                home
+            };
+            viewer_fixture::as_role(&pool, "epigraph_maintenance", |mut conn| async move {
+                sqlx::query(
+                    "SELECT public.epigraph_agent_scope_grant($1, $2, $3, 'test', NULL, NULL, NULL)",
+                )
+                .bind(x)
+                .bind(group)
+                .bind(class)
+                .execute(&mut *conn)
+                .await
+                .expect("declare the scope");
+                (conn, ())
+            })
+            .await;
+        }
+        writers.push((set, x));
+    }
+    sqlx::query(
+        "UPDATE public.agent_scope_arming \
+            SET armed = true, changed_at = now(), changed_by = session_user, reason = 'test'",
+    )
+    .execute(&pool)
+    .await
+    .expect("arm the agent scopes");
+    for bound in [false, true] {
+        if bound {
+            arm(&pool).await;
+        }
+        for (set, x) in &writers {
+            for (query, labels, needed) in [
+                ("", &[][..], 7),
+                ("&labels=false", &[], 7),
+                ("&labels=true", &["scope-test"], 15),
+            ] {
+                let case = format!("{set:04b}{query}, bound={bound}");
+                let admitted = set & needed == needed;
+                let answer = verdict(&state, *x, &format!("agent_id={x}{query}")).await;
+                let expected = if admitted { "admitted" } else { "not_writable" };
+                assert_eq!(answer["verdict"], expected, "{case}");
+                let (status, body) = submit_labelled(&state, *x, *x, None, labels).await;
+                assert_eq!(
+                    status == StatusCode::CREATED,
+                    admitted,
+                    "{case}: {status} {body}"
+                );
+            }
+        }
+        // A person needs no declared scope.
+        let answer = verdict(&state, human, &format!("agent_id={human}")).await;
+        assert_eq!(answer["verdict"], "admitted", "bound={bound}");
+        let (status, body) = submit(&state, human, human, None).await;
+        assert_eq!(status, StatusCode::CREATED, "bound={bound}: {body}");
+    }
 }

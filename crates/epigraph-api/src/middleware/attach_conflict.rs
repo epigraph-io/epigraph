@@ -20,7 +20,8 @@
 //! committed it wires belief (edge factors, a BBA per atom) best-effort. A
 //! lock conflict lost there is never this refusal: the document is stored and
 //! the request succeeds, with the atoms left without a BBA counted in
-//! `claims_missing_bba` (an edge left without its factor is not counted).
+//! `claims_missing_bba` and the edges left without a factor in
+//! `edges_missing_factor`.
 //! `/ingest/document/spine` has no such step.
 //!
 //! An `/edges` or workflow write is not on the list: its belief wiring is

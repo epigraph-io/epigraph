@@ -56,7 +56,7 @@ const ADMIN_ONLY: &[&str] = &[
 /// 61 -> 59: `get_structural_features`'s two
 /// `check_scopes(&auth, &["claims:admin"])` went with the deleted
 /// structural-features route (backlog a9ef44ac).
-const HIGH_WATER: usize = 59;
+const HIGH_WATER: usize = 58;
 
 /// The gate module: the chokepoint itself spells the scopes.
 const GATE: &str = "epigraph-auth/src/lib.rs";

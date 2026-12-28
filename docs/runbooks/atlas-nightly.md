@@ -241,6 +241,16 @@ At the top level:
   what became of it: `enqueued` (with `job_id`), `already_pending`, or
   `failed` (with `error`; the exit status is 1). See "After a theme-cap
   split".
+- `themes.rebuild` (every night, dry runs included, whether or not that night
+  split anything): present while a theme split has no clustering run newer than
+  it that also stored the neighbourhoods of its themes, however the split was
+  made. A run whose neighbourhood pass failed (the job logs "neighborhood pass
+  failed") does not count. `status` `needed`, `since` (the oldest such
+  split), the `touched_theme_ids` of all of them and the steps
+  (`rebuild_next`). It goes away once such a run
+  exists, so it says nothing about the last two steps, the labels and the
+  layout. It does not change the exit status; a failed read does
+  (`themes.rebuild_error`).
 - `themes.seal_emptied` (backlog 288801f8): the themes with no centroid, which
   take no claims. A privatization seal leaves one when it seals a theme's last
   embedded member. `--apply` re-seeds those that hold an embedded member again
@@ -362,7 +372,8 @@ member that is a leaf in the decomposition tree has none, which is correct).
 When the NIGHTLY made the split (`--theme-cap-split`), it reports that the
 rebuild is needed, with the ids and the steps (`themes.split.rebuild` in its
 summary), and all four steps are the operator's: a clustering run reads the
-whole graph, so it starts on demand. To have the night enqueue the first step
+whole graph, so it starts on demand. The nights after it repeat the report
+(`themes.rebuild`) until that run exists. To have the night enqueue the first step
 itself, pass `--enqueue-cluster-graph`; `epigraph-jobs-drain.timer` then runs
 the job. Its row allows one attempt: a run that fails is not retried (one
 whose process was killed is still re-delivered by the queue, a bounded number

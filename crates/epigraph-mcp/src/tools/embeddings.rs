@@ -10,6 +10,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+use epigraph_db::BackfillText;
+
 use crate::errors::{internal_error, invalid_params, McpError};
 use crate::server::EpiGraphMcpFull;
 
@@ -106,6 +108,9 @@ pub struct BackfillEmbeddingsParams {
     /// When true, only count how many claims need embeddings and write nothing
     /// (safe to run with no OpenAI key). Default false.
     pub dry_run: Option<bool>,
+    /// Claim UUIDs whose text to send to the provider although they are due to
+    /// be sealed. They are taken first. A sealed claim is never sent.
+    pub send_held: Option<Vec<String>>,
 }
 
 /// `backfill_embeddings` — generate and store the missing `claims.embedding`
@@ -123,8 +128,15 @@ pub struct BackfillEmbeddingsParams {
 /// Selection reuses `ClaimRepository::find_claims_needing_embeddings`, which
 /// excludes host-provenance telemetry and `is_current = false` rows per the
 /// invariant. A failure on one claim is reported, not fatal, as in the CLI.
-/// Every selected claim counts in `embedded` or `failed`, see below; the CLI
-/// counts a claim that is no longer owed a vector in neither.
+/// Every selected claim counts in `embedded` or `failed`, see below, except one
+/// that a seal came to hold since the selection; the CLI counts a claim that is
+/// no longer owed a vector in neither.
+///
+/// # A claim that is due to be sealed is held
+///
+/// Its text is not sent, and it does not use up `limit`. `held` counts these
+/// claims and `held_claims` names the first 20, each with `until`, the time the
+/// hold ends by itself, or null. `send_held` names claims to send all the same.
 ///
 /// # On the maintenance session's connection
 ///
@@ -170,18 +182,29 @@ pub async fn backfill_embeddings(
     let (conn, viewer) = session.split();
     let limit = params.limit.unwrap_or(200).clamp(1, 2000);
     let dry_run = params.dry_run.unwrap_or(false);
+    let send_held = params
+        .send_held
+        .unwrap_or_default()
+        .iter()
+        .map(|id| crate::errors::parse_uuid(id))
+        .collect::<Result<Vec<_>, _>>()?;
 
-    let rows =
-        epigraph_db::ClaimRepository::find_claims_needing_embeddings(&mut *conn, viewer, limit)
-            .await
-            .map_err(internal_error)?;
+    let rows = epigraph_db::ClaimRepository::find_claims_needing_embeddings(
+        &mut *conn, viewer, &send_held, limit,
+    )
+    .await
+    .map_err(internal_error)?;
     let candidates = rows.len();
 
     if dry_run || candidates == 0 {
+        let mut held = held_claims(&mut *conn, viewer).await?;
+        held.retain(|(claim, _)| !send_held.contains(claim));
         let body = serde_json::json!({
             "candidates": candidates,
             "embedded": 0,
             "failed": 0,
+            "held": held.len(),
+            "held_claims": held_sample(&held),
             "dry_run": dry_run,
         });
         return Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -204,12 +227,14 @@ pub async fn backfill_embeddings(
     let mut errors: Vec<String> = Vec::new();
     for (claim_id, _) in rows {
         let content = match epigraph_db::ClaimRepository::claim_text_to_backfill(
-            &mut *conn, viewer, claim_id,
+            &mut *conn, viewer, claim_id, &send_held,
         )
         .await
         {
-            Ok(Some(content)) => content,
-            Ok(None) => {
+            Ok(BackfillText::Send(content)) => content,
+            // Reported with the other held claims below.
+            Ok(BackfillText::Held) => continue,
+            Ok(BackfillText::NotOwed) => {
                 failed += 1;
                 push_capped(
                     &mut errors,
@@ -256,16 +281,37 @@ pub async fn backfill_embeddings(
         }
     }
 
+    let held = held_claims(&mut *conn, viewer).await?;
     let body = serde_json::json!({
         "candidates": candidates,
         "embedded": embedded,
         "failed": failed,
+        "held": held.len(),
+        "held_claims": held_sample(&held),
         "dry_run": false,
         "errors": errors,
     });
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&body).map_err(internal_error)?,
     )]))
+}
+
+/// The claims owed an embedding that are due to be sealed.
+async fn held_claims(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+) -> Result<Vec<epigraph_db::HeldClaim>, McpError> {
+    epigraph_db::ClaimRepository::claims_held_for_sealing(conn, viewer)
+        .await
+        .map_err(internal_error)
+}
+
+/// The first 20 held claims, those with no end date (`until` null) first.
+fn held_sample(held: &[epigraph_db::HeldClaim]) -> Vec<serde_json::Value> {
+    held.iter()
+        .take(20)
+        .map(|(claim, until)| serde_json::json!({ "claim_id": claim, "until": until }))
+        .collect()
 }
 
 /// Append to a bounded error sample so a large failing batch does not return a

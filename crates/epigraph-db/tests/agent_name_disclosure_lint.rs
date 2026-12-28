@@ -32,6 +32,11 @@
 //! A statement assembled across functions (a helper returning a fragment) is
 //! seen in the function holding the `FROM agents`. `#[cfg(test)] mod` blocks
 //! are not scanned.
+//!
+//! The same scan lists the statements that WRITE `agents.properties`
+//! ([`PROPERTIES_WRITERS`]), here and in the migrations: the server reads a
+//! record of its own there (`epigraph_db::repos::agent::STANDS_FOR_KEY`), so no
+//! statement may store a caller's JSON.
 
 mod lint_text;
 mod source_files;
@@ -148,7 +153,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "epigraph-db/src/repos/ingest_author.rs",
         "key_holder_conn",
-        "an internal check of the document ingest's author matching: the stored name is compared \
+        "an internal check of the ingests' author matching: the stored name is compared \
          with the document's own spelling and never returned to a caller; the ingest reports an \
          agent id and the document's spelling only",
     ),
@@ -225,6 +230,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "epigraph-db/src/repos/agent.rs",
+        "public_organization_conn",
+        "a lookup by the name the caller itself gave: the column is only compared with it, and an \
+         id is returned",
+    ),
+    (
+        "epigraph-db/src/repos/agent.rs",
         "get_by_public_key",
         "whole-`Agent` row fetcher keyed on a public key: `create_agent`'s find-hit applies the \
          disclosure; the provenance, conventions, edge-signer and operator bind callers use the \
@@ -261,7 +272,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "epigraph-db/src/repos/agent.rs",
-        "create_seed_derived_conn",
+        "insert_seed_derived_conn",
         "a plain INSERT of a seed-derived node (ingest authors, operator bind, provenance \
          seeds): it returns only the row it CREATED from the caller's own input; a key that \
          exists is a DuplicateKey error, never another agent's stored identity",
@@ -695,6 +706,122 @@ fn every_identity_read_of_an_agent_is_gated_or_reviewed() {
             "the reason for {file}::{name} is too short to be a review"
         );
     }
+}
+
+/// The functions whose SQL writes `agents.properties`. Each stores an object
+/// with fields of its own naming, never one a caller sent.
+const PROPERTIES_WRITERS: &[(&str, &str)] = &[
+    ("epigraph-db/src/repos/agent.rs", "insert_seed_derived_conn"),
+    ("epigraph-db/src/repos/agent.rs", "set_llm_properties"),
+];
+
+/// The writes of `agents` in `sql` (as [`sql_of`] folds it) that name
+/// `properties`, each up to the end of its statement.
+fn properties_writes(sql: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for verb in ["insert into ", "update ", "merge into "] {
+        for (at, _) in sql.match_indices(verb) {
+            let rest = &sql[at + verb.len()..];
+            let table = rest.strip_prefix("only ").unwrap_or(rest);
+            let table = table.strip_prefix("public.").unwrap_or(table);
+            let after = table.strip_prefix("agents");
+            if !after.is_some_and(|r| r.starts_with([' ', '('])) {
+                continue;
+            }
+            let statement = &rest[..rest.find(';').unwrap_or(rest.len())];
+            if has_word(statement, "properties") {
+                out.push(statement);
+            }
+        }
+    }
+    out
+}
+
+/// The field names of `json`'s one-level `jsonb_build_object('a', x, …)`.
+fn built_fields(statement: &str) -> Vec<&str> {
+    let mut fields: Vec<&str> = Vec::new();
+    for (at, call) in statement.match_indices("jsonb_build_object(") {
+        let args = balanced(statement, at + call.len() - 1, b'(', b')');
+        let args = &args[1..args.len() - 1];
+        fields.extend(
+            args.split(',')
+                .step_by(2)
+                .map(|f| f.trim().trim_matches('\'')),
+        );
+    }
+    fields
+}
+
+/// No route, tool, import or database function stores a caller's JSON in
+/// `agents.properties`: the writers in Rust are [`PROPERTIES_WRITERS`], and the
+/// SQL functions of the migrations build the object from three fixed fields.
+#[test]
+fn only_reviewed_statements_write_an_agents_properties() {
+    let mut writers: Vec<(String, String)> = Vec::new();
+    for (file, src) in sources() {
+        for (name, body) in fns(&src) {
+            if !properties_writes(&sql_of(&body)).is_empty() {
+                writers.push((file.clone(), name));
+            }
+        }
+    }
+    writers.sort();
+    writers.dedup();
+    let want: Vec<(String, String)> = PROPERTIES_WRITERS
+        .iter()
+        .map(|(f, n)| ((*f).to_string(), (*n).to_string()))
+        .collect();
+    assert_eq!(writers, want, "the functions that write agents.properties");
+
+    let mut seen = 0;
+    for file in std::fs::read_dir(workspace().join("migrations")).expect("migrations/") {
+        let path = file.expect("a migration").path();
+        if path.extension().is_none_or(|e| e != "sql") {
+            continue;
+        }
+        let sql: Vec<String> = std::fs::read_to_string(&path)
+            .expect("read a migration")
+            .lines()
+            .map(|l| l.split("--").next().unwrap_or("").to_lowercase())
+            .collect();
+        let sql = sql.join(" ");
+        let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        for statement in properties_writes(&sql) {
+            seen += 1;
+            let fields = built_fields(statement);
+            assert!(
+                !fields.is_empty()
+                    && fields
+                        .iter()
+                        .all(|f| ["llm_model", "llm_prompt_hash", "source"].contains(f)),
+                "{}: writes agents.properties from {fields:?}: {statement}",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        seen >= 2,
+        "the scan found {seen} writes: it is not matching"
+    );
+}
+
+#[test]
+fn the_properties_scan_sees_each_shape_of_write() {
+    let one = |sql: &str| properties_writes(sql).len();
+    assert_eq!(
+        one("insert into agents (id, properties) values ($1, $2)"),
+        1
+    );
+    assert_eq!(
+        one("update public.agents a set properties = $1 where true"),
+        1
+    );
+    assert_eq!(one("update only agents set properties = $1"), 1);
+    assert_eq!(one("update agents set labels = $1; select properties"), 0);
+    assert_eq!(one("update agents_archive set properties = $1"), 0);
+    assert_eq!(one("select properties from agents"), 0);
+    let built = "properties = p || jsonb_build_object('llm_model', f(p_model), 'theirs', p_x)";
+    assert_eq!(built_fields(built), ["llm_model", "theirs"]);
 }
 
 #[test]

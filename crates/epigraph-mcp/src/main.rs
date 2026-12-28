@@ -735,17 +735,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // environment, no override flag. The refusal goes to stderr: on stdio,
     // stdout is the JSON-RPC stream.
     if let Err(refusal) = epigraph_db::request_unit_maintenance_dsn_check(
-        std::env::var(epigraph_db::MAINTENANCE_DATABASE_URL)
-            .ok()
+        // Lossy, so a value that is not UTF-8 counts as set.
+        std::env::var_os(epigraph_db::MAINTENANCE_DATABASE_URL)
+            .map(|v| v.to_string_lossy().into_owned())
             .as_deref(),
     ) {
         eprintln!("ERROR: {refusal}");
         std::process::exit(1);
     }
 
+    // A setting whose default is the weaker one, or sends text elsewhere, must
+    // be readable when it is set.
+    if let Err(reason) = epigraph_engine::belief_modes::check_unicode()
+        .and_then(|()| epigraph_engine::rerank::check_endpoint_env())
+    {
+        eprintln!("ERROR: {reason}");
+        std::process::exit(1);
+    }
+
     // Backlog 1646c653: the write opt-in is gone; say so on every transport,
-    // before every gate except the maintenance-DSN check above (and before the
-    // DB connect).
+    // before every other gate (and before the DB connect).
     if let Err(reason) = refuse_removed_unauthenticated_writes(cli.allow_unauthenticated_writes) {
         eprintln!("ERROR: {reason}");
         std::process::exit(1);

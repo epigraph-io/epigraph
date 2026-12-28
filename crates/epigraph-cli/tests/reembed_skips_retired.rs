@@ -88,6 +88,7 @@ async fn reembed_never_writes_a_vector_onto_a_retired_claim(pool: PgPool) {
             batch_size: 10,
             embedding_provider: provider.clone(),
             checkpoint_path: None,
+            send_held: Vec::new(),
         },
     )
     .await
@@ -225,6 +226,7 @@ async fn a_claim_retired_mid_batch_is_skipped_not_fatal(pool: PgPool) {
             batch_size: 10,
             embedding_provider: provider.clone(),
             checkpoint_path: None,
+            send_held: Vec::new(),
         },
     )
     .await

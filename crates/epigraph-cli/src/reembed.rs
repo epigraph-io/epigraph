@@ -29,6 +29,14 @@
 //! between the fetch and the write keeps its NULL, so a later run embeds what
 //! it says now.
 //!
+//! A ROW WHOSE CLAIM A SEAL HOLDS IS HELD, by the rule of the API's embedding
+//! jobs ([`seal_holds_text_sql`]): not sent, and counted at the end of the run
+//! ([`ReembedSummary::held_rows`]). That is every row of a claim that is due to
+//! be sealed, unless the claim is named in [`ReembedConfig::send_held`], and an
+//! evidence row left open under a sealed claim, always. The rule is applied when
+//! a batch is selected and again when its texts are read, just before they are
+//! sent ([`texts_to_send`]).
+//!
 //! THE PLAN OF A WORKFLOW THAT OPTED OUT OF EMBEDDING IS NEVER SELECTED either
 //! (`workflows.embed_opt_out`, migration 382): see the same predicate.
 
@@ -38,6 +46,10 @@ use std::sync::Arc;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use epigraph_db::repos::privatization::{
+    claim_sealed_sql, due_to_be_sealed_sql, due_to_be_sealed_until_sql, seal_holds_text_sql,
+};
+use epigraph_db::HeldClaim;
 use epigraph_embeddings::{EmbeddingError, EmbeddingService};
 
 /// Config for a single reembed run.
@@ -46,6 +58,9 @@ pub struct ReembedConfig {
     pub batch_size: usize,
     pub embedding_provider: Arc<dyn EmbeddingService>,
     pub checkpoint_path: Option<PathBuf>,
+    /// Claims whose text is sent although they are due to be sealed. For
+    /// evidence, the claims it belongs to.
+    pub send_held: Vec<Uuid>,
 }
 
 /// Which table to reembed.
@@ -102,6 +117,36 @@ impl ReembedTarget {
         }
     }
 
+    /// The id of the claim a row of this table is, or belongs to.
+    fn claim_id(self) -> &'static str {
+        match self {
+            Self::Claims => "claims.id",
+            Self::Evidence => "evidence.claim_id",
+        }
+    }
+
+    /// The predicate of a row whose text may be sent: no seal holds its claim's
+    /// text ([`seal_holds_text_sql`]), or the claim is only due to be sealed and
+    /// is one of `named` (a bind of `uuid[]`).
+    fn sendable_predicate(self, named: &str) -> String {
+        let claim = self.claim_id();
+        format!(
+            "(NOT {} OR ({claim} = ANY({named}) AND NOT {}))",
+            seal_holds_text_sql(claim),
+            claim_sealed_sql(claim)
+        )
+    }
+
+    /// The predicate of a row that is owed a vector, held or not.
+    fn owed_predicate(self) -> String {
+        format!(
+            "embedding_3072 IS NULL AND {} AND length({}) > 0 AND NOT {}",
+            self.eligible_predicate(),
+            self.content_column(),
+            self.sealed_predicate()
+        )
+    }
+
     /// The `EXISTS` sub-query identifying a SEALED row of this table.
     ///
     /// # Why this predicate is not optional
@@ -120,9 +165,9 @@ impl ReembedTarget {
     /// KEYED PER TABLE, which is the part that is easy to get wrong. A claim is
     /// sealed iff `claim_encryption` holds its id; an evidence row is sealed iff
     /// `evidence_encryption` holds ITS OWN id (`evidence_encryption.evidence_id`
-    /// is the primary key, migration 060). Keying the evidence case on the
-    /// parent claim instead would skip evidence rows that are NOT sealed and
-    /// whose plaintext is real — a different set, and the wrong one to exclude.
+    /// is the primary key, migration 060). An evidence row left open under a
+    /// sealed claim is not in this set: it is held
+    /// ([`Self::sendable_predicate`]), and counted.
     fn sealed_predicate(self) -> &'static str {
         match self {
             Self::Claims => {
@@ -143,6 +188,14 @@ pub struct ReembedSummary {
     /// while they were.
     pub rows_skipped: usize,
     pub batches: usize,
+    /// The claims that still have a row owed a vector and are due to be
+    /// sealed, each with the time that hold ends by itself (`None`: it has no
+    /// end date).
+    pub held: Vec<HeldClaim>,
+    /// Rows still owed a vector whose claim's text a seal holds.
+    pub held_rows: usize,
+    /// Those of `held_rows` whose claim is sealed: evidence rows only.
+    pub held_under_sealed_claim: usize,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -174,13 +227,17 @@ pub async fn run(pool: &PgPool, config: ReembedConfig) -> Result<ReembedSummary,
     let mut batches = 0_usize;
 
     loop {
-        let rows = fetch_batch(pool, config.target, last_id, config.batch_size).await?;
-        if rows.is_empty() {
-            break;
-        }
+        let ids = fetch_batch(pool, &config, last_id).await?;
+        let Some(&last) = ids.last() else { break };
+        let rows = texts_to_send(pool, &config, &ids).await?;
 
         let texts: Vec<&str> = rows.iter().map(|(_, c)| c.as_str()).collect();
-        let embeddings = config.embedding_provider.batch_generate(&texts).await?;
+        let embeddings = if texts.is_empty() {
+            Vec::new()
+        } else {
+            batches += 1;
+            config.embedding_provider.batch_generate(&texts).await?
+        };
         if embeddings.len() != rows.len() {
             return Err(ReembedError::Provider(format!(
                 "provider returned {} embeddings for {} inputs",
@@ -199,58 +256,120 @@ pub async fn run(pool: &PgPool, config: ReembedConfig) -> Result<ReembedSummary,
         }
 
         // Advance checkpoint to last id of this batch.
-        if let Some(last) = rows.last() {
-            last_id = Some(last.0);
-            write_checkpoint(config.checkpoint_path.as_ref(), last.0)?;
-        }
-        batches += 1;
+        last_id = Some(last);
+        write_checkpoint(config.checkpoint_path.as_ref(), last)?;
 
-        if rows.len() < config.batch_size {
+        if ids.len() < config.batch_size {
             // Last partial batch; next loop would return zero anyway.
             break;
         }
     }
 
+    let (held_rows, held_under_sealed_claim) = held_row_counts(pool, config.target).await?;
     Ok(ReembedSummary {
         rows_written,
         rows_skipped,
         batches,
+        held: held_claims(pool, config.target).await?,
+        held_rows,
+        held_under_sealed_claim,
     })
 }
 
-/// Fetch a batch of eligible, unsealed rows whose `embedding_3072` is NULL,
-/// ordered by id.
-async fn fetch_batch(
+/// How many rows of `target` are owed a vector and held, and how many of those
+/// because their claim is sealed.
+async fn held_row_counts(
     pool: &PgPool,
     target: ReembedTarget,
-    last_id: Option<Uuid>,
-    batch_size: usize,
-) -> Result<Vec<(Uuid, String)>, ReembedError> {
-    let table = target.table();
-    let content_col = target.content_column();
-    let sealed = target.sealed_predicate();
-    let eligible = target.eligible_predicate();
-
+) -> Result<(usize, usize), ReembedError> {
+    let claim = target.claim_id();
     let sql = format!(
-        "SELECT id, {content_col} AS content \
+        "SELECT count(*), count(*) FILTER (WHERE {sealed}) FROM {table} \
+          WHERE {owed} AND {held}",
+        sealed = claim_sealed_sql(claim),
+        table = target.table(),
+        owed = target.owed_predicate(),
+        held = seal_holds_text_sql(claim),
+    );
+    let (all, sealed): (i64, i64) = sqlx::query_as(&sql).fetch_one(pool).await?;
+    let count = |n| usize::try_from(n).unwrap_or(0);
+    Ok((count(all), count(sealed)))
+}
+
+/// The claims that are due to be sealed, not sealed yet, and have a row of
+/// `target` that is owed a vector: those an operator can name.
+async fn held_claims(pool: &PgPool, target: ReembedTarget) -> Result<Vec<HeldClaim>, ReembedError> {
+    let claim = target.claim_id();
+    let sql = format!(
+        "SELECT DISTINCT {claim}, {until} AS until FROM {table} \
+          WHERE {owed} AND {held} AND NOT {sealed} \
+          ORDER BY until NULLS FIRST, {claim}",
+        until = due_to_be_sealed_until_sql(claim),
+        table = target.table(),
+        owed = target.owed_predicate(),
+        held = due_to_be_sealed_sql(claim),
+        sealed = claim_sealed_sql(claim),
+    );
+    Ok(sqlx::query_as(&sql).fetch_all(pool).await?)
+}
+
+/// The ids of the next batch of rows owed a vector whose text may be sent
+/// ([`ReembedTarget::sendable_predicate`]), in order.
+async fn fetch_batch(
+    pool: &PgPool,
+    config: &ReembedConfig,
+    last_id: Option<Uuid>,
+) -> Result<Vec<Uuid>, ReembedError> {
+    let target = config.target;
+    let sql = format!(
+        "SELECT id \
          FROM {table} \
-         WHERE embedding_3072 IS NULL \
-           AND {eligible} \
+         WHERE {owed} \
            AND ($1::uuid IS NULL OR id > $1) \
-           AND {content_col} IS NOT NULL \
-           AND length({content_col}) > 0 \
-           AND NOT {sealed} \
+           AND {sendable} \
          ORDER BY id \
-         LIMIT $2"
+         LIMIT $2",
+        table = target.table(),
+        owed = target.owed_predicate(),
+        sendable = target.sendable_predicate("$3"),
     );
 
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(&sql)
+    let ids = sqlx::query_scalar(&sql)
         .bind(last_id)
-        .bind(i64::try_from(batch_size).unwrap_or(i64::MAX))
+        .bind(i64::try_from(config.batch_size).unwrap_or(i64::MAX))
+        .bind(&config.send_held)
         .fetch_all(pool)
         .await?;
 
-    Ok(rows)
+    Ok(ids)
+}
+
+/// The rows of `ids` that are still owed a vector and may still be sent, with
+/// the text each says now. Asked just before the provider is: a seal that came
+/// to hold a row since the batch was selected keeps its text here.
+///
+/// # Errors
+/// Returns an error if the database fails.
+pub async fn texts_to_send(
+    pool: &PgPool,
+    config: &ReembedConfig,
+    ids: &[Uuid],
+) -> Result<Vec<(Uuid, String)>, ReembedError> {
+    let target = config.target;
+    let sql = format!(
+        "SELECT id, {content_col} FROM {table} \
+          WHERE id = ANY($1) AND {owed} AND {sendable} \
+          ORDER BY id",
+        content_col = target.content_column(),
+        table = target.table(),
+        owed = target.owed_predicate(),
+        sendable = target.sendable_predicate("$2"),
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(ids)
+        .bind(&config.send_held)
+        .fetch_all(pool)
+        .await?)
 }
 
 /// UPDATE one row's `embedding_3072` column, if the row is still eligible and
@@ -279,6 +398,10 @@ async fn fetch_batch(
 /// `ClaimRepository::store_embedding_if_unsealed` does. Pinned by
 /// `epigraph-cli/tests/reembed_concurrent_seal.rs`.
 ///
+/// An evidence row is not written either once its CLAIM is sealed, as the API's
+/// evidence job does not. The claim is locked before the row, for the same
+/// reason and in the order that job takes them.
+///
 /// Returns whether a row was written.
 async fn update_embedding_3072(
     pool: &PgPool,
@@ -291,9 +414,19 @@ async fn update_embedding_3072(
     let content_col = target.content_column();
     let eligible = target.eligible_predicate();
     let sealed = target.sealed_predicate();
+    let claim_sealed = claim_sealed_sql(target.claim_id());
     let mut tx = pool.begin().await?;
 
-    // The lock, as its own statement (see above).
+    // The locks, each as its own statement (see above).
+    if target == ReembedTarget::Evidence {
+        sqlx::query(
+            "SELECT 1 FROM claims WHERE id = (SELECT claim_id FROM evidence WHERE id = $1) \
+             FOR SHARE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    }
     sqlx::query(&format!("SELECT 1 FROM {table} WHERE id = $1 FOR UPDATE"))
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -301,7 +434,8 @@ async fn update_embedding_3072(
 
     let sql = format!(
         "UPDATE {table} SET embedding_3072 = $1::vector \
-          WHERE id = $2 AND {content_col} = $3 AND {eligible} AND NOT {sealed}"
+          WHERE id = $2 AND {content_col} = $3 AND {eligible} AND NOT {sealed} \
+            AND NOT {claim_sealed}"
     );
     let done = sqlx::query(&sql)
         .bind(pgvec)

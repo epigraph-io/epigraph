@@ -71,8 +71,9 @@ fn declared(decl: epigraph_core::TenancyDecl) -> Result<(&'static str, Uuid), Db
 pub struct StoredPaper {
     pub id: Uuid,
     /// The title the row holds AFTER the call. A hit fills only a NULL title,
-    /// so this can differ from the title the caller passed (backlog 288801f8),
-    /// and it is the one a response should report.
+    /// and only for a writer of the row's owner group, so this can differ from
+    /// the title the caller passed, or be absent (backlog 288801f8), and it is
+    /// the one a response should report.
     pub title: Option<String>,
 }
 
@@ -85,8 +86,9 @@ pub struct PlannedPaper {
     /// for a group's row. Pass it to [`PaperRepository::get_or_create_stored`]
     /// so the walk inserts the row under the id its caller was told.
     pub id: Uuid,
-    /// The stored title, else (no row, or a NULL title) the caller's, which
-    /// is what the fill-only upsert leaves.
+    /// The stored title, else (no row, or a NULL title the caller may fill)
+    /// the caller's, which is what the fill-only upsert leaves. `None` for a
+    /// NULL title on a row of a group the caller does not write.
     pub title: Option<String>,
     /// Whether that scope already has a row under some spelling of the key.
     pub exists: bool,
@@ -99,6 +101,9 @@ pub enum SourceDigestSet {
     Set,
     /// The row already held the one given.
     Unchanged,
+    /// The row has none and keeps none: it belongs to a group the session does
+    /// not write (migration 543).
+    NotWritable,
     /// The row already held another digest, which it keeps (set once).
     Mismatch {
         /// The digest the row holds.
@@ -192,6 +197,18 @@ pub fn in_scope_predicate(vis: usize, owner: usize) -> String {
     format!("visibility = ${vis}::text AND (${vis}::text = 'public' OR owner_group_id = ${owner}::uuid)")
 }
 
+/// Whether the session may change the `papers` row `alias`: `papers_update`'s
+/// `WITH CHECK` (migration 543) without its definer arm, which no statement of
+/// this repository runs under. Keep the two in step: a row this admits and the
+/// policy does not would refuse the whole statement (42501), where a reader of
+/// a shared public paper is to get the row as it is.
+fn session_may_change_sql(alias: &str) -> String {
+    format!(
+        "((SELECT public.epigraph_bypass()) \
+          OR {alias}.owner_group_id = ANY ((SELECT public.epigraph_writable_groups())::uuid[]))"
+    )
+}
+
 pub struct PaperRepository;
 
 impl PaperRepository {
@@ -261,6 +278,13 @@ impl PaperRepository {
     /// its `title` and `journal`; a provided value is written only where the
     /// stored one is NULL.
     ///
+    /// **And only for a writer of the row's owner group** (migration 543). A
+    /// public row is shared by every public writer of the document, but its
+    /// fields are its owner's: any other writer gets the row as it stands. That
+    /// arm locks the row as the UPDATE would, because an ingest reads the
+    /// document's authors under this lock and a merge or a correction of the
+    /// paper waits for it.
+    ///
     /// # A concurrent creator
     ///
     /// The insert is `ON CONFLICT DO NOTHING` with no conflict target, so a
@@ -283,7 +307,8 @@ impl PaperRepository {
     /// including a row-security refusal (42501) for an owner group the
     /// session does not write. `DbError::InvalidData` if the insert collided
     /// on every id it tried with a row its re-runs still cannot find.
-    #[instrument(skip(conn))]
+    // The document's own text stays out of the span: the row may be private.
+    #[instrument(skip(conn, doi, title, journal))]
     pub async fn get_or_create_stored(
         conn: &mut sqlx::PgConnection,
         doi: &str,
@@ -338,8 +363,13 @@ impl PaperRepository {
                     title = COALESCE(p.title, $3::text),
                     journal = COALESCE(p.journal, $4::text)
                 FROM found
-                WHERE p.id = found.id
+                WHERE p.id = found.id AND {may_change}
                 RETURNING p.id, p.title
+            ),
+            kept AS (
+                SELECT p.id, p.title FROM papers p, found
+                WHERE p.id = found.id AND NOT {may_change}
+                FOR NO KEY UPDATE OF p
             ),
             inserted AS (
                 INSERT INTO papers (id, doi, title, journal, visibility, owner_group_id, properties)
@@ -351,9 +381,12 @@ impl PaperRepository {
             )
             SELECT id, title FROM updated
             UNION ALL
+            SELECT id, title FROM kept
+            UNION ALL
             SELECT id, title FROM inserted
             "#,
             first = document_key_first_in_sql("id", 1, &in_scope_predicate(5, 6)),
+            may_change = session_may_change_sql("p"),
         );
         // Each id is tried twice: the second run is the race loser's (see
         // above). A public insert whose derived id is held by a row its scope
@@ -391,10 +424,9 @@ impl PaperRepository {
         }
         // Generic on purpose: which row holds the id is not the caller's to learn.
         Err(DbError::InvalidData {
-            reason: format!(
-                "papers: could not insert or find the row of document key {canonical:?} \
-                 in the declared scope"
-            ),
+            reason: "papers: could not insert or find the row of this document key in the \
+                     declared scope"
+                .to_string(),
         })
     }
 
@@ -460,20 +492,22 @@ impl PaperRepository {
         decl: epigraph_core::TenancyDecl,
     ) -> Result<PlannedPaper, DbError> {
         let (visibility, owner) = declared(decl)?;
-        let found: Option<(Uuid, Option<String>)> = sqlx::query_as(&document_key_first_in_sql(
-            "id, title",
-            1,
-            &in_scope_predicate(2, 3),
-        ))
-        .bind(document_key_spellings(doi))
-        .bind(visibility)
-        .bind(owner)
-        .fetch_optional(executor)
-        .await?;
+        // `m` is the alias `document_key_first_in_sql` gives the row.
+        let found: Option<(Uuid, Option<String>, bool)> =
+            sqlx::query_as(&document_key_first_in_sql(
+                &format!("id, title, {}", session_may_change_sql("m")),
+                1,
+                &in_scope_predicate(2, 3),
+            ))
+            .bind(document_key_spellings(doi))
+            .bind(visibility)
+            .bind(owner)
+            .fetch_optional(executor)
+            .await?;
         Ok(match found {
-            Some((id, stored)) => PlannedPaper {
+            Some((id, stored, may_fill)) => PlannedPaper {
                 id,
-                title: stored.or_else(|| title.map(str::to_string)),
+                title: stored.or_else(|| title.filter(|_| may_fill).map(str::to_string)),
                 exists: true,
             },
             None => PlannedPaper {
@@ -908,7 +942,11 @@ impl PaperRepository {
     /// The UPDATE is guarded on `source_digest IS NULL`, so it never moves a
     /// stored digest: a row that already holds one answers
     /// [`SourceDigestSet::Unchanged`] (the same value) or
-    /// [`SourceDigestSet::Mismatch`] (another value, which is kept). The
+    /// [`SourceDigestSet::Mismatch`] (another value, which is kept). It is
+    /// guarded on write authority too: a row without a digest that belongs to a
+    /// group the session does not write answers
+    /// [`SourceDigestSet::NotWritable`], so a second team's ingest of a shared
+    /// public paper goes on. The
     /// database's own set-once trigger (`PSD01`) is the backstop for every
     /// other writer; should this statement meet it, it is answered as the
     /// state refusal it is.
@@ -937,11 +975,12 @@ impl PaperRepository {
                     .to_string(),
             });
         }
-        let written: Option<Uuid> = sqlx::query_scalar(
-            "UPDATE papers SET source_digest = $2 \
-              WHERE id = $1 AND source_digest IS NULL \
-             RETURNING id",
-        )
+        let written: Option<Uuid> = sqlx::query_scalar(&format!(
+            "UPDATE papers p SET source_digest = $2 \
+              WHERE p.id = $1 AND p.source_digest IS NULL AND {} \
+             RETURNING p.id",
+            session_may_change_sql("p"),
+        ))
         .bind(paper_id)
         .bind(digest)
         .fetch_optional(&mut *conn)
@@ -950,9 +989,16 @@ impl PaperRepository {
         if written.is_some() {
             return Ok(SourceDigestSet::Set);
         }
-        match Self::source_digest(&mut *conn, paper_id).await? {
-            Some(stored) if stored == digest => Ok(SourceDigestSet::Unchanged),
-            Some(stored) => Ok(SourceDigestSet::Mismatch { stored }),
+        // Not `source_digest`: a row without a digest is not an absent row.
+        let row: Option<Option<String>> =
+            sqlx::query_scalar("SELECT source_digest FROM papers WHERE id = $1")
+                .bind(paper_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        match row {
+            Some(Some(stored)) if stored == digest => Ok(SourceDigestSet::Unchanged),
+            Some(Some(stored)) => Ok(SourceDigestSet::Mismatch { stored }),
+            Some(None) => Ok(SourceDigestSet::NotWritable),
             None => Err(DbError::InvalidData {
                 reason: format!("papers: no row {paper_id} to record a source digest on"),
             }),

@@ -11,7 +11,9 @@
 //!
 //! In the same directories, an `#[instrument]` function skips every argument
 //! (`skip(..)` or `skip_all`) whose name ends like a secret or is in
-//! [`SPAN_CREDENTIALS`], and every connection-options argument.
+//! [`SPAN_CREDENTIALS`], and every connection-options argument. A `tracing`
+//! macro shows the id of a passkey or elevation ceremony ([`CEREMONY_IDS`]) only
+//! as its `epigraph_crypto::log_tag`.
 //!
 //! A field or argument whose name ends like a secret and is not one is
 //! registered in [`NOT_SECRET`] with the reason; an entry that no longer
@@ -23,7 +25,8 @@
 //! - by TYPE: a field whose type does not spell `String`, `str` or `u8` (a type
 //!   alias, a generic `T`, `OsString`, `HeaderValue`, `Bytes`, a JSON value, a
 //!   nested struct);
-//! - other printers: a hand-written `Debug`, a `tracing` macro's field, an
+//! - other printers: a hand-written `Debug`, a `tracing` macro's field (except
+//!   a ceremony id, see [`CEREMONY_IDS`]; not one inside the message text), an
 //!   `#[instrument(fields(..))]` expression, or an argument that holds a
 //!   credential under another name (`id`);
 //! - test directories.
@@ -66,8 +69,46 @@ const SPAN_CREDENTIALS: &[(&str, &str)] = &[
     ("enrollment", "Uuid"),
     ("act", "Uuid"),
     ("admin_act", "Uuid"),
+    ("session", "Uuid"),
+    ("elv", "Uuid"),
     ("code", ""),
     ("challenge", ""),
+];
+
+/// A `tracing` field, or the last part of the value it shows, that names the
+/// id of a passkey or elevation ceremony. A log line shows such an id only
+/// through `epigraph_crypto::log_tag`.
+const CEREMONY_IDS: &[&str] = &[
+    "ticket",
+    "ticket_id",
+    "session",
+    "session_id",
+    "elv",
+    "elevation",
+    "elevation_id",
+    "elevation_claim",
+    "act",
+    "act_id",
+    "admin_act",
+    "enrollment",
+    "enrollment_id",
+    "anchored_by",
+];
+
+/// The macros of `tracing` that take fields.
+const TRACING_MACROS: &[&str] = &[
+    "trace",
+    "debug",
+    "info",
+    "warn",
+    "error",
+    "event",
+    "span",
+    "trace_span",
+    "debug_span",
+    "info_span",
+    "warn_span",
+    "error_span",
 ];
 
 /// (file, type or function, field, variant or argument, why it is not a
@@ -396,6 +437,50 @@ fn scan_spans(src: &str) -> (Vec<(String, String)>, usize) {
     (hits, seen)
 }
 
+/// Every field of a `tracing` macro in `src` that shows a ceremony id as it
+/// is, how many macros were read, and how many fields use `log_tag`. A bare
+/// `id` counts in a file that uses `log_tag`: there it is a ceremony's.
+fn scan_log_lines(src: &str) -> (Vec<String>, usize, usize) {
+    let s = blank_non_code(src);
+    let ceremony_file = words(&s).iter().any(|w| w == "log_tag");
+    // The words of a field's name, or of its value.
+    let is_id = |w: &[String]| {
+        w.last().is_some_and(|w| CEREMONY_IDS.contains(&w.as_str()))
+            || (ceremony_file && w == ["id"])
+    };
+    let (mut hits, mut seen, mut tagged) = (Vec::new(), 0, 0);
+    for bang in (0..s.len()).filter(|i| s[*i] == '!') {
+        let name = s[..bang]
+            .iter()
+            .rposition(|c| !(c.is_alphanumeric() || *c == '_'))
+            .map_or(0, |i| i + 1);
+        let name: String = s[name..bang].iter().collect();
+        let Some(open) = (bang + 1..s.len()).find(|i| !s[*i].is_whitespace()) else {
+            continue;
+        };
+        if !TRACING_MACROS.contains(&name.as_str()) || !matches!(s[open], '(' | '[' | '{') {
+            continue;
+        }
+        seen += 1;
+        for part in split_commas(&s[open + 1..after_close(&s, open) - 1]) {
+            let all = words(part);
+            if all.iter().any(|w| w == "log_tag") {
+                tagged += 1;
+                continue;
+            }
+            // `name = value`, or a value alone (`%session`), which names itself.
+            let (name, value) = match part.iter().position(|c| *c == '=') {
+                Some(eq) => (words(&part[..eq]), words(&part[eq + 1..])),
+                None => (Vec::new(), all),
+            };
+            if is_id(&name) || is_id(&value) {
+                hits.push(part.iter().collect::<String>().trim().to_string());
+            }
+        }
+    }
+    (hits, seen, tagged)
+}
+
 /// Every `.rs` file under `dir`, recursively.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -411,9 +496,8 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn no_debug_derive_or_span_shows_a_secret() {
-    let root = Path::new(ROOT);
+/// Every `.rs` file of every crate's and service's src, in order.
+fn source_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for group in ["crates", "services"] {
         let members = std::fs::read_dir(root.join(group))
@@ -424,7 +508,71 @@ fn no_debug_derive_or_span_shows_a_secret() {
         }
     }
     files.sort();
+    files
+}
 
+#[test]
+fn no_log_line_shows_a_ceremony_id() {
+    let root = Path::new(ROOT);
+    let (mut found, mut macros, mut tags) = (Vec::new(), 0, 0);
+    for f in source_files(root) {
+        let src = std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        let (hits, seen, tagged) = scan_log_lines(&src);
+        macros += seen;
+        tags += tagged;
+        let rel = f.strip_prefix(root).unwrap().display();
+        found.extend(hits.into_iter().map(|h| format!("{rel}: {h}")));
+    }
+    // Calibration: the walk and the parser saw the tree.
+    assert!(macros > 500, "only {macros} tracing macros were read");
+    assert!(tags > 30, "only {tags} tagged ids were read");
+    assert!(
+        found.is_empty(),
+        "{} log field(s) show a ticket, session, act or enrollment id; log \
+         `epigraph_crypto::log_tag(id)` instead:\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
+#[test]
+fn the_log_line_scan_reads_each_shape_of_field() {
+    let hits = |src: &str| scan_log_lines(src).0;
+    assert_eq!(
+        hits(
+            r#"tracing::info!(target: "elevation", ticket = %t, x = ?c.session_id, "opened, act");
+               warn! { %session, "x" }
+               tracing::info_span!("s", act = tracing::field::display(a));
+               debug!(anchored_by = ?a.map(|x| x), n = f(1, 2));"#
+        ),
+        [
+            "ticket = %t",
+            "x = ?c.session_id",
+            "%session",
+            "act = tracing::field::display(a)",
+            "anchored_by = ?a.map(|x| x)"
+        ]
+    );
+    // A bare `id` counts only where the file handles ceremony ids.
+    assert_eq!(hits("info!(id = %id);"), Vec::<String>::new());
+    assert_eq!(
+        hits("info!(ticket = %log_tag(id), c = %client.id); info!(id = %x); info!(x = %id);"),
+        ["id = %x", "x = %id"]
+    );
+    assert_eq!(
+        hits(
+            r#"info!(session = %epigraph_crypto::log_tag(session), replaced = session.is_some());
+               println!("{}", session); // info!(ticket = %ticket)
+               info!("ticket = {n}"); if a != session {}"#
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn no_debug_derive_or_span_shows_a_secret() {
+    let root = Path::new(ROOT);
+    let files = source_files(root);
     let (mut found, mut types, mut spans) = (Vec::new(), 0, 0);
     for f in &files {
         let src = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));

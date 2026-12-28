@@ -332,6 +332,99 @@ impl IngestAuthorRepository {
         AgentRepository::create_group_author_conn(conn, group, &key, name).await
     }
 
+    /// The public node a public workflow credits for an author known by name
+    /// only, if there is one: the node stored under the name's own key
+    /// ([`group_author_key`]) or, from before that key was used here, the
+    /// holder of the key derived from the name.
+    ///
+    /// Holding a key does not make a node this author's. The name's own key is
+    /// a hash with no private half, so nobody can prove it and only the server
+    /// stores a row under it as `seed-derived`. The derived key is one key for
+    /// several names, and anyone can compute its private half: its holder
+    /// counts only when it has this name, or was registered under it, and an
+    /// ingest made it, by the document ingest's public record or marks
+    /// ([`Self::created_by_ingest_conn`]) or by a workflow's.
+    ///
+    /// Only public rows are asked, whatever the caller may read, so every
+    /// caller gets one answer.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if a read fails.
+    pub async fn public_name_node_conn(
+        conn: &mut sqlx::PgConnection,
+        name: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        if let Some(id) =
+            AgentRepository::public_identifier_conn(conn, &group_author_key(None, name)).await?
+        {
+            return Ok(Some(id));
+        }
+        let Some((id, stored)) =
+            Self::key_holder_conn(conn, None, &did_key_for_author(None, name).1).await?
+        else {
+            return Ok(None);
+        };
+        let identity = author_name_identity(name);
+        let is_name =
+            |stored: Option<&str>| stored.map(author_name_identity).as_ref() == Some(&identity);
+        if !is_name(stored.as_deref())
+            && !is_name(Self::registered_name_conn(conn, id).await?.as_deref())
+        {
+            return Ok(None);
+        }
+        let public = Viewer::public_only();
+        let made = Self::publicly_recorded_conn(conn, &public, id).await?
+            || Self::created_by_ingest_conn(conn, &public, id).await?
+            || Self::created_by_workflow_conn(conn, &public, id).await?;
+        Ok(made.then_some(id))
+    }
+
+    /// Whether a workflow ingest created `agent`: it is credited with a claim
+    /// of a workflow, and its `agent.registered` event and that workflow's row
+    /// carry the same transaction start, to the microsecond. The counterpart of
+    /// [`Self::created_by_ingest_conn`], and evidence of the same kind.
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    async fn created_by_workflow_conn(
+        conn: &mut sqlx::PgConnection,
+        viewer: &Viewer,
+        agent: Uuid,
+    ) -> Result<bool, DbError> {
+        let sql = viewer.splice(
+            "SELECT EXISTS (SELECT 1 FROM events ev \
+               JOIN workflows w ON w.created_at = ev.created_at \
+               JOIN edges x ON x.source_id = w.id AND x.source_type = 'workflow' \
+                           AND x.target_type = 'claim' AND x.relationship = 'executes' \
+               JOIN edges e ON e.target_id = x.target_id AND e.target_type = 'claim' \
+                           AND e.source_id = ev.actor_id AND e.source_type = 'agent' \
+                           AND e.relationship = 'asserts' \
+              WHERE ev.actor_id = $1 AND ev.event_type = 'agent.registered' \
+                AND e.properties ->> 'source' = 'workflow_attribution' \
+                /* {VISIBILITY:w} */ /* {EDGE_VISIBILITY:x} */ /* {EDGE_VISIBILITY:e} */)",
+            2,
+        );
+        let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(agent);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_one(&mut *conn).await?)
+    }
+
+    /// Create the public node of an author known by name only, where
+    /// [`Self::public_name_node_conn`] finds none. Called under
+    /// [`Self::lock_identities_conn`], after looking again.
+    ///
+    /// # Errors
+    /// As [`AgentRepository::create_public_identifier_conn`].
+    pub async fn create_public_name_node_conn(
+        conn: &mut sqlx::PgConnection,
+        name: &str,
+    ) -> Result<Uuid, DbError> {
+        let node = epigraph_core::Agent::new(group_author_key(None, name), Some(name.to_string()));
+        AgentRepository::create_public_identifier_conn(conn, node).await
+    }
+
     /// The name `agent` had when it was registered, from its oldest
     /// `agent.registered` event. For comparing with a document's spelling when
     /// the node was renamed since, never for output.

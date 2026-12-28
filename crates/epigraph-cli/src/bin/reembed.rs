@@ -11,6 +11,11 @@
 //! (`epigraph_cli::embed_backfill::mock_allowed`): this tool fills NULL
 //! columns, so it would never replace one.
 //!
+//! A claim that is due to be sealed is held, for `evidence` with all of its
+//! rows: not sent, and reported at the end. `--send-held` names claims to send all
+//! the same. An evidence row left open under a sealed claim is held too, and
+//! nothing sends it; the report counts such rows.
+//!
 //! `DATABASE_URL` is required.
 
 use std::path::PathBuf;
@@ -18,7 +23,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 
-use epigraph_cli::embed_backfill::refuse_mock_outside_tests;
+use epigraph_cli::embed_backfill::{refuse_mock_outside_tests, report_held};
 use epigraph_cli::reembed::{run, ReembedConfig, ReembedTarget};
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider, OpenAiProvider};
 
@@ -42,6 +47,12 @@ struct Cli {
     /// `EPIGRAPH_ENV=test` is set.
     #[arg(long)]
     allow_mock: bool,
+    /// Send the text of these claims (with --target evidence, of their
+    /// evidence) although they are due to be sealed. Without it such a claim is
+    /// held: reported and not sent. A sealed row, and the evidence of a sealed
+    /// claim, is never sent.
+    #[arg(long, value_name = "CLAIM_ID", num_args = 1..)]
+    send_held: Vec<uuid::Uuid>,
 }
 
 #[tokio::main]
@@ -90,7 +101,8 @@ async fn main() {
             target,
             batch_size: cli.batch.get(),
             embedding_provider: provider,
-            checkpoint_path: cli.checkpoint_file,
+            checkpoint_path: cli.checkpoint_file.clone(),
+            send_held: cli.send_held,
         },
     )
     .await
@@ -109,6 +121,16 @@ async fn main() {
              embedded. Run again without --checkpoint-file for those still owed a vector.",
             summary.rows_skipped
         );
+    }
+    if summary.held_rows > 0 {
+        println!(
+            "reembed: {} rows held: text not sent ({} of them under a sealed claim)",
+            summary.held_rows, summary.held_under_sealed_claim
+        );
+    }
+    report_held("reembed", &summary.held);
+    if summary.held_rows > 0 && cli.checkpoint_file.is_some() {
+        println!("reembed: a later run reaches the held rows without --checkpoint-file only.");
     }
 }
 

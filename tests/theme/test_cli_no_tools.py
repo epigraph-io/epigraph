@@ -18,7 +18,7 @@ from scripts import classify_paper_document_type as C
 from scripts import refine_clusters as R
 from scripts import seed_themes_from_textbooks as S
 
-from lib import claude_cli
+from lib import claude_cli, tiered_enrichment
 
 SECRET = "s3cret-pw-no-tools"
 DSN = f"postgres://maint:{SECRET}@localhost:5432/sandbox_test"
@@ -105,6 +105,33 @@ def test_a_failed_call_raises_and_a_split_keeps_its_placeholder(answer, cli):
     with pytest.raises(RuntimeError):
         claude_cli.claude_cli_text("prompt")
     assert R.llm_label_subcluster(["claim"]) == ""
+
+
+@pytest.mark.parametrize("script", sorted(CALLS))
+@pytest.mark.parametrize("answer", [
+    json.dumps({"verdict": "MARKER", "document_type": "MARKER", "reason": "MARKER"}),
+    "MARKER is no JSON",
+])
+def test_an_answer_of_the_wrong_form_is_not_quoted(script, answer, cli, capsys):
+    """These scripts print what their call raises, so it holds none of the
+    answer, which can repeat the claim or paper text of the prompt."""
+    set_answer, _ = cli
+    set_answer(answer)
+    if script == "refine_clusters":
+        # It answers a placeholder label and prints the failure itself.
+        set_answer(answer, is_error=True, exit_code=1)
+        assert CALLS[script][0]() == ""
+        assert "MARKER" not in capsys.readouterr().err
+        return
+    with pytest.raises((RuntimeError, ValueError, KeyError)) as caught:
+        CALLS[script][0]()
+    assert "MARKER" not in str(caught.value)
+
+
+def test_an_enrichment_answer_without_json_is_not_quoted():
+    with pytest.raises(ValueError, match="17 characters") as caught:
+        tiered_enrichment._parse_enrichment("MARKER is no JSON", tier=1)
+    assert "MARKER" not in str(caught.value)
 
 
 def test_a_missing_cli_keeps_the_placeholder(monkeypatch, tmp_path):

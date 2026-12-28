@@ -41,6 +41,9 @@
 //!   their row security, agents by existence): a member never sees a node, or
 //!   an edge to one, that their session cannot read. A group level is served
 //!   as stored.
+//! * An agent node is labelled with the name the agent is shown under to the
+//!   caller's session at the request (`AgentDisclosureRepository::names`), as
+//!   on every other route, and not with the label stored at the build.
 //! * **The co-owned overlay** (backlog ff3b6046, in part). A map draws an
 //!   edge only when its whole audience may read it, so no team map bakes in
 //!   an edge co-owned by two teams: row security lets only members of BOTH
@@ -95,16 +98,17 @@ use axum::{
 use chrono::{DateTime, Utc};
 use epigraph_atlas::atlas_flow::weigh_leaf_edges;
 use epigraph_atlas_contract::{
-    ClaimLeaf, Hierarchy, LevelDocument, MapScope, Node, CLAIM_LEAF_SCHEMA_VERSION, SCHEMA_VERSION,
+    agent_label, ClaimLeaf, Hierarchy, LeafLevel, LevelDocument, MapScope, Node, PlainNode,
+    CLAIM_LEAF_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use epigraph_db::repos::atlas_leaf::LeafNode;
 use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, MapLevel};
 use epigraph_db::repos::atlas_serve::ThemeRoot;
 use epigraph_db::repos::claim::LabelCursor;
 use epigraph_db::{
-    AtlasMapRepository, AtlasServeRepository, ClaimListFilter, ClaimRepository, ClaimSortField,
-    ClaimSortOrder, EdgeRepository, PageLinkScope, SourceOverviewRepository, SourceQuery,
-    SourceScope, Viewer, SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
+    AgentDisclosureRepository, AtlasMapRepository, AtlasServeRepository, ClaimListFilter,
+    ClaimRepository, ClaimSortField, ClaimSortOrder, EdgeRepository, PageLinkScope,
+    SourceOverviewRepository, SourceQuery, SourceScope, Viewer, SOURCES_OVERVIEW_STATEMENT_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
@@ -320,10 +324,34 @@ async fn served_level(
                 conn, viewer, &claims, &evidence, &agents,
             )
             .await?;
-            doc.for_viewer(|n| readable.contains(&n))
+            let mut served = doc.for_viewer(|n| readable.contains(&n));
+            if let Some(LevelDocument::Leaf(leaf)) = &mut served {
+                label_agents(conn, leaf).await?;
+            }
+            served
         }
     };
     Ok(served.map(|d| (level.run_id, d)))
+}
+
+/// Label the agents of a served leaf with the name each is shown under to the
+/// session `conn` is stamped as. The stored label is the build's, and a name
+/// may have been changed or withdrawn since.
+async fn label_agents(conn: &mut PgConnection, leaf: &mut LeafLevel) -> Result<(), ApiError> {
+    let mut agents: Vec<&mut PlainNode> = leaf
+        .nodes
+        .iter_mut()
+        .filter_map(|n| match n {
+            Node::Agent(a) => Some(a),
+            Node::Claim(_) | Node::Evidence(_) => None,
+        })
+        .collect();
+    let ids: Vec<Uuid> = agents.iter().map(|a| a.id).collect();
+    let names = AgentDisclosureRepository::names(conn, &ids).await?;
+    for a in &mut agents {
+        a.label = agent_label(a.id, names.get(&a.id).and_then(Option::as_deref));
+    }
+    Ok(())
 }
 
 // ── GET /api/v1/atlas/maps ──────────────────────────────────────────────────

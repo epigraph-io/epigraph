@@ -957,10 +957,11 @@ async fn explicit_off_leaves_the_guest_routes_unlimited() {
 
 // ── The constructor's call sites ──
 
-/// `Viewer::public_only` is built ONLY in the guest route module. Anywhere
-/// else it would hand a signed-in request (or a background job) the public
-/// corpus in place of its own viewer, a silent narrowing, or put a public-only
-/// viewer behind a route that was never reviewed as anonymous.
+/// `Viewer::public_only` is built only in the guest route module, and in the
+/// one lookup named below. Anywhere else it would hand a signed-in request (or
+/// a background job) the public corpus in place of its own viewer, a silent
+/// narrowing, or put a public-only viewer behind a route that was never reviewed
+/// as anonymous.
 #[test]
 fn public_only_viewer_is_built_only_by_the_guest_routes() {
     let crates = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -998,6 +999,11 @@ fn public_only_viewer_is_built_only_by_the_guest_routes() {
             } else if rel.ends_with("epigraph-db/src/visibility.rs") {
                 // The definition, and its own unit test.
                 2
+            } else if rel.ends_with("epigraph-db/src/repos/ingest_author.rs") {
+                // `public_name_node_conn`: the lookup of a public name node asks
+                // public rows only, whoever calls, so that every caller gets one
+                // answer. It returns a node id for a write and serves no reader.
+                1
             } else {
                 0
             };
@@ -1008,7 +1014,7 @@ fn public_only_viewer_is_built_only_by_the_guest_routes() {
     }
     assert!(
         offenders.is_empty(),
-        "Viewer::public_only referenced outside the guest routes:\n{}",
+        "Viewer::public_only referenced outside the guest routes and the one named lookup:\n{}",
         offenders.join("\n")
     );
 }

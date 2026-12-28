@@ -3,7 +3,7 @@
 //! `start` says whether an experiment was started.
 //!
 //! The real binaries run against the `#[sqlx::test]` database, with both DSN
-//! variables set explicitly. No test here reaches a model: the credentials are
+//! variables set explicitly (the maintenance one to nothing). No test here reaches a model: the credentials are
 //! set empty, which the client factory reads as absent.
 
 mod viewer_fixture;
@@ -14,15 +14,17 @@ use std::process::{Command, Output};
 use uuid::Uuid;
 use viewer_fixture as fixture;
 
-/// Run `experiment` as `agent` with `path` as its whole `PATH` (where it looks
-/// for `method_search`).
+/// Run `experiment` as `agent` (named by its flag) with `path` as its whole
+/// `PATH` (where it looks for `method_search`) and no maintenance DSN.
 fn experiment(url: &str, agent: Uuid, path: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_experiment"))
+        .arg("--agent-id")
+        .arg(agent.to_string())
         .args(args)
         .env("PATH", path)
-        .env("EPIGRAPH_AGENT_ID", agent.to_string())
+        .env_remove("EPIGRAPH_AGENT_ID")
         .env("DATABASE_URL", url)
-        .env("MAINTENANCE_DATABASE_URL", url)
+        .env("MAINTENANCE_DATABASE_URL", "")
         .env("CLAUDE_CODE_OAUTH_TOKEN", "")
         .env("ANTHROPIC_API_KEY", "")
         .env("RUST_LOG", "warn")
@@ -55,7 +57,9 @@ async fn seed_experiment(pool: &PgPool, agent: Uuid, claim: Uuid, status: &str) 
 }
 
 /// `search-methods` runs the real `method_search`: a hypothesis without a gap
-/// is a success, and one that cannot be read is a failure, not a gap.
+/// is a success, and one that cannot be read is a failure, not a gap. The agent
+/// is named by the flag alone, so `experiment` must pass it on, and there is no
+/// maintenance DSN to fall back on.
 #[sqlx::test(migrations = "../../migrations")]
 async fn search_methods_runs_method_search(pool: PgPool) {
     let (agent, group) = fixture::seed_agent_with_group(&pool, "search-methods").await;
@@ -250,8 +254,8 @@ async fn start_refuses_what_it_cannot_start(pool: PgPool) {
     );
 }
 
-/// `design --llm` hands `protocol_gen` the output path, and `--overwrite` only
-/// when the operator gave it. A stub that prints its arguments stands in.
+/// `design --llm` hands `protocol_gen` its own agent and the output path, and
+/// `--overwrite` only when the operator gave it. A stub that prints its arguments stands in.
 #[cfg(unix)]
 #[sqlx::test(migrations = "../../migrations")]
 async fn design_passes_overwrite_on_only_when_given(pool: PgPool) {
@@ -265,11 +269,13 @@ async fn design_passes_overwrite_on_only_when_given(pool: PgPool) {
     std::fs::write(&stub, "#!/bin/sh\necho \"$@\"\n").expect("write stub");
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let id = claim.to_string();
+    let runs_as = agent.to_string();
     let design = ["design", id.as_str(), "--llm", "--output", "p.md"];
     for extra in [&[][..], &["--overwrite"][..]] {
         let out = experiment(&url, agent, &dir, &[&design[..], extra].concat());
         assert!(out.status.success(), "{}", stderr(&out));
-        let mut expected = vec![id.as_str(), "--output", "p.md"];
+        let mut expected = vec![id.as_str(), "--agent-id", runs_as.as_str()];
+        expected.extend(["--output", "p.md"]);
         expected.extend(extra);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
