@@ -324,7 +324,7 @@ impl EventRepository {
         Self::BELIEF_UPDATED_EVENT_TYPE,
         // Agents and claims.
         "agent.registered",
-        "claim.created", "claim.superseded", "claim.challenged",
+        "claim.created", "claim.updated", "claim.superseded", "claim.challenged",
         // Edges (`WriteRecord`).
         "edge.added", "edge.updated", "edge.retired", "edge.deleted",
         // The evidence route's records and alarms, and the conflict routes.
