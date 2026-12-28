@@ -6,6 +6,11 @@
 //! masses, and adds none. An edge still waiting for its factor is reported
 //! (`edges_missing_factor`), and a re-ingest wires it.
 //!
+//! An atom or edge whose write fails is named (`belief_write_failures`), and no
+//! factor is taken from a claim that lacks its part; a write that loses a lock
+//! conflict is repeated instead. A claim that waits for review and is committed
+//! while a walk links it is wired once.
+//!
 //! The wiring runs in short transactions, each locking the claims it writes
 //! before its first write and releasing them when it commits.
 
@@ -448,6 +453,598 @@ async fn an_edge_named_twice_is_counted_once(pool: PgPool) {
     for _ in 0..2 {
         let response = ingest(&server, &viewer, &doc).await;
         assert_eq!(response["edges_missing_factor"], 1, "{response}");
+    }
+}
+
+/// End every belief row that `condition` admits (over `NEW`) with `sqlstate`
+/// and `message`: each time, or only the first `times`. Counted in a sequence,
+/// which a rollback does not undo.
+async fn fail_belief_rows(
+    pool: &PgPool,
+    condition: &str,
+    (sqlstate, message): (&str, &str),
+    times: Option<i64>,
+) {
+    let times = times.unwrap_or(i64::MAX);
+    sqlx::raw_sql(&format!(
+        "CREATE SEQUENCE test_failures; GRANT ALL ON SEQUENCE test_failures TO PUBLIC; \
+         CREATE FUNCTION test_fail_belief_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF {condition} THEN IF nextval('test_failures') <= {times} THEN \
+             RAISE EXCEPTION USING ERRCODE = '{sqlstate}', MESSAGE = '{message}'; \
+           END IF; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER test_fail_belief_row AFTER INSERT ON mass_functions \
+           FOR EACH ROW EXECUTE FUNCTION test_fail_belief_row()"
+    ))
+    .execute(pool)
+    .await
+    .expect("test trigger");
+}
+
+/// How often [`fail_belief_rows`]' condition held.
+async fn attempts(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT last_value FROM test_failures")
+        .fetch_one(pool)
+        .await
+        .expect("read the attempts")
+}
+
+async fn allow_belief_rows(pool: &PgPool) {
+    sqlx::query("DROP TRIGGER test_fail_belief_row ON mass_functions")
+        .execute(pool)
+        .await
+        .expect("allow the rows");
+}
+
+/// Condition of [`fail_belief_rows`]: a row of `slot` (`edge`, or an atom's
+/// own) on the claim with this text.
+fn row_on(slot: &str, content: &str) -> String {
+    let slot = match slot {
+        "edge" => "NEW.slot_kind = 'edge'",
+        _ => "NEW.slot_kind IS NULL",
+    };
+    format!(
+        "{slot} AND EXISTS (SELECT 1 FROM claims \
+                             WHERE id = NEW.claim_id AND content = '{content}')"
+    )
+}
+
+async fn edge_between(pool: &PgPool, source: Uuid, target: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT id FROM edges WHERE source_id = $1 AND target_id = $2 \
+                                AND relationship = 'supports'",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(pool)
+    .await
+    .expect("the edge")
+}
+
+async fn ids_of(pool: &PgPool, tag: &str) -> [Uuid; 4] {
+    [
+        id_of(pool, &atom(tag, 'A')).await,
+        id_of(pool, &atom(tag, 'B')).await,
+        id_of(pool, &atom(tag, 'C')).await,
+        id_of(pool, &atom(tag, 'D')).await,
+    ]
+}
+
+const REFUSED: (&str, &str) = ("P0001", "test: row refused");
+const DEADLOCK: (&str, &str) = ("40P01", "deadlock detected");
+const LOCK_TIMEOUT: (&str, &str) = ("55P03", "canceling statement due to lock timeout");
+
+/// A failed edge is named in the answer, and no factor is taken from a claim it
+/// was to move, or from one behind it; the rest of the document is wired. A
+/// re-ingest reports the same until the edge can be wired, then stores what an
+/// ingest without the failure stores.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_edge_holds_back_the_edges_behind_it(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    let doc = document(
+        "edgefail",
+        &between_atoms(&[('A', 'B'), ('B', 'C'), ('C', 'D'), ('A', 'D')]),
+    );
+    fail_belief_rows(
+        &pool,
+        &row_on("edge", &atom("edgefail", 'B')),
+        REFUSED,
+        None,
+    )
+    .await;
+
+    for _ in 0..2 {
+        let response = ingest(&server, &viewer, &doc).await;
+        let [a, b, c, d] = ids_of(&pool, "edgefail").await;
+        assert_eq!(
+            response["belief_write_failures"],
+            serde_json::json!([{"kind": "edge", "id": edge_between(&pool, a, b).await}]),
+            "{response}"
+        );
+        assert_eq!(response["claims_missing_bba"], 0, "{response}");
+        assert_eq!(response["edges_missing_factor"], 3, "{response}");
+        assert_eq!(factor_mass(&pool, b, c).await, None, "from B, incomplete");
+        assert_eq!(factor_mass(&pool, c, d).await, None, "from C, behind B");
+        assert_close(
+            factor_mass(&pool, a, d).await,
+            SUPPORTS * belief(&pool, a).await,
+            "an edge the failure does not touch",
+        );
+    }
+
+    allow_belief_rows(&pool).await;
+    let again = ingest(&server, &viewer, &doc).await;
+    assert_eq!(again["edges_missing_factor"], 0, "{again}");
+    assert!(again.get("belief_write_failures").is_none(), "{again}");
+    assert!(again.get("edges_outdated_factor").is_none(), "{again}");
+    let [a, b, c, d] = ids_of(&pool, "edgefail").await;
+    for (source, target) in [(a, b), (b, c), (c, d)] {
+        assert_close(
+            factor_mass(&pool, source, target).await,
+            SUPPORTS * belief(&pool, source).await,
+            "an edge wired by the re-ingest",
+        );
+    }
+}
+
+/// The same for an atom whose own mass function fails.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_atom_holds_back_the_edges_behind_it(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    // B is supported by D as well, so it holds a belief without A's part.
+    let doc = document(
+        "atomfail",
+        &between_atoms(&[('A', 'B'), ('D', 'B'), ('B', 'C')]),
+    );
+    fail_belief_rows(&pool, &row_on("own", &atom("atomfail", 'A')), REFUSED, None).await;
+
+    for _ in 0..2 {
+        let response = ingest(&server, &viewer, &doc).await;
+        let [a, b, c, d] = ids_of(&pool, "atomfail").await;
+        assert_eq!(
+            response["belief_write_failures"],
+            serde_json::json!([{"kind": "claim", "id": a}]),
+            "{response}"
+        );
+        assert_eq!(response["claims_missing_bba"], 1, "{response}");
+        assert_eq!(response["edges_missing_factor"], 2, "{response}");
+        assert_eq!(factor_mass(&pool, a, b).await, None);
+        assert_eq!(factor_mass(&pool, b, c).await, None, "from B, incomplete");
+        assert!(factor_mass(&pool, d, b).await.is_some(), "D is complete");
+    }
+
+    allow_belief_rows(&pool).await;
+    let again = ingest(&server, &viewer, &doc).await;
+    assert_eq!(again["claims_missing_bba"], 0, "{again}");
+    assert_eq!(again["edges_missing_factor"], 0, "{again}");
+    assert!(again.get("belief_write_failures").is_none(), "{again}");
+    let [a, b, c, _] = ids_of(&pool, "atomfail").await;
+    for (source, target) in [(a, b), (b, c)] {
+        assert_close(
+            factor_mass(&pool, source, target).await,
+            SUPPORTS * belief(&pool, source).await,
+            "an edge wired by the re-ingest",
+        );
+    }
+}
+
+/// A mass function a person retracted is refused when the ingest writes its key
+/// again. That is reported, but the belief without it is the intended one: the
+/// edges behind it are wired.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retracted_mass_function_holds_nothing_back(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    let first = document("withdrawn", &between_atoms(&[('A', 'B')]));
+    ingest(&server, &viewer, &first).await;
+    let [a, b, c, d] = ids_of(&pool, "withdrawn").await;
+    let edge = edge_between(&pool, a, b).await;
+    for (claim, slot) in [(a, None), (b, Some(edge))] {
+        let row: Uuid = sqlx::query_scalar(
+            "SELECT id FROM mass_functions WHERE claim_id = $1 AND slot_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(claim)
+        .bind(slot)
+        .fetch_one(&pool)
+        .await
+        .expect("the mass function");
+        let retraction = epigraph_mcp::tools::bba_retract::RetractBbaParams {
+            mass_function_id: row.to_string(),
+            reason: "withdrawn for the test".to_string(),
+        };
+        epigraph_mcp::tools::bba_retract::retract_bba(&server, &viewer, retraction, None)
+            .await
+            .expect("retract");
+    }
+
+    let second = document(
+        "withdrawn",
+        &between_atoms(&[('A', 'B'), ('B', 'C'), ('C', 'D')]),
+    );
+    let response = ingest(&server, &viewer, &second).await;
+    assert_eq!(response["claims_missing_bba"], 1, "{response}");
+    assert_eq!(
+        response["belief_write_failures"][0],
+        serde_json::json!({"kind": "claim", "id": a}),
+        "{response}"
+    );
+    for (source, target) in [(b, c), (c, d)] {
+        assert_close(
+            factor_mass(&pool, source, target).await,
+            SUPPORTS * belief(&pool, source).await,
+            "an edge behind the retracted row",
+        );
+    }
+}
+
+/// A write that loses a lock conflict is not a failed atom or edge: its
+/// transaction gives way and is repeated, and the ingest ends complete.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lost_lock_conflict_is_repeated(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    for (n, (slot, conflict)) in [
+        ("own", DEADLOCK),
+        ("own", LOCK_TIMEOUT),
+        ("edge", DEADLOCK),
+        ("edge", LOCK_TIMEOUT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = format!("conflict{n}");
+        let doc = document(&tag, &between_atoms(&[('A', 'B'), ('B', 'C')]));
+        fail_belief_rows(&pool, &row_on(slot, &atom(&tag, 'B')), conflict, Some(2)).await;
+        let response = ingest(&server, &viewer, &doc).await;
+        assert_eq!(attempts(&pool).await, 3, "{slot} {conflict:?}");
+        assert_eq!(response["claims_ds_wired"], 4, "{response}");
+        assert_eq!(response["claims_missing_bba"], 0, "{response}");
+        assert_eq!(response["edges_missing_factor"], 0, "{response}");
+        assert!(
+            response.get("belief_write_failures").is_none(),
+            "{response}"
+        );
+        let [a, b, c, _] = ids_of(&pool, &tag).await;
+        for (source, target) in [(a, b), (b, c)] {
+            assert_close(
+                factor_mass(&pool, source, target).await,
+                SUPPORTS * belief(&pool, source).await,
+                "an edge of the repeated wiring",
+            );
+        }
+        allow_belief_rows(&pool).await;
+        sqlx::raw_sql("DROP FUNCTION test_fail_belief_row(); DROP SEQUENCE test_failures")
+            .execute(&pool)
+            .await
+            .expect("drop the test trigger's parts");
+    }
+}
+
+/// A conflict that does not end stops the wiring after a bounded number of
+/// tries: nothing is wired past it, and the answer counts what is left.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_lock_conflict_that_does_not_end_stops_the_wiring(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    let doc = document("endless", &between_atoms(&[('A', 'B'), ('B', 'C')]));
+    fail_belief_rows(
+        &pool,
+        &row_on("edge", &atom("endless", 'B')),
+        DEADLOCK,
+        None,
+    )
+    .await;
+
+    let response = ingest(&server, &viewer, &doc).await;
+    assert_eq!(attempts(&pool).await, 5);
+    assert_eq!(response["claims_missing_bba"], 0, "{response}");
+    assert_eq!(response["edges_missing_factor"], 2, "{response}");
+    assert_eq!(
+        response["belief_wiring_stopped"], "lock_conflict",
+        "{response}"
+    );
+    let [_, b, c, _] = ids_of(&pool, "endless").await;
+    assert_eq!(factor_mass(&pool, b, c).await, None);
+
+    allow_belief_rows(&pool).await;
+    let again = ingest(&server, &viewer, &doc).await;
+    assert_eq!(again["edges_missing_factor"], 0, "{again}");
+    assert!(again.get("belief_wiring_stopped").is_none(), "{again}");
+}
+
+/// The edges are wired in several transactions; one that fails in the first
+/// holds back an edge behind it in the next.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_edge_holds_back_a_later_transactions_edges(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    // A -> B -> ... -> L: eleven edges, one more than a transaction wires.
+    let letters: Vec<char> = ('A'..='L').collect();
+    let chain: Vec<(char, char)> = letters.windows(2).map(|w| (w[0], w[1])).collect();
+    let mut json = document_json("long", &between_atoms(&chain));
+    let paragraph = &mut json["sections"][0]["paragraphs"][0];
+    paragraph["atoms"] = letters.iter().map(|l| atom("long", *l)).collect();
+    paragraph["generality"] = letters.iter().map(|_| 1).collect();
+    let doc = parsed(json);
+    fail_belief_rows(&pool, &row_on("edge", &atom("long", 'B')), REFUSED, None).await;
+
+    let response = ingest(&server, &viewer, &doc).await;
+    assert_eq!(response["claims_missing_bba"], 0, "{response}");
+    assert_eq!(response["edges_missing_factor"], 11, "{response}");
+    let (k, l) = (
+        id_of(&pool, &atom("long", 'K')).await,
+        id_of(&pool, &atom("long", 'L')).await,
+    );
+    assert_eq!(factor_mass(&pool, k, l).await, None, "from K, behind B");
+}
+
+/// `document(tag)` as another paper: its atoms are the same claims.
+fn twin(tag: &str, n: u32, supports: &[(String, String)]) -> DocumentExtraction {
+    let mut json = document_json(tag, supports);
+    json["source"]["title"] = format!("Twin {n} of {tag}").into();
+    json["source"]["doi"] = format!("10.9999/twin-{n}-{tag}").into();
+    json["thesis"] = format!("The thesis of twin {n} of {tag}.").into();
+    json["sections"][0]["paragraphs"][0]["text"] =
+        format!("The paragraph of twin {n} of {tag}.").into();
+    parsed(json)
+}
+
+/// Two documents that state the same links between stored atoms, in opposite
+/// orders, ingested at the same time: each link is stored and counted once, and
+/// neither ingest fails. The second waits before it writes any of them. No lock
+/// is taken for a link of a new atom, nor for one that is stored already.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_documents_that_state_one_link_store_it_once(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    ingest(&server, &viewer, &document("shared", &[])).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_gate() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock_shared(777); RETURN NEW; END $$; \
+         CREATE TRIGGER zz_test_gate AFTER INSERT ON edges FOR EACH ROW \
+         WHEN (NEW.relationship = 'supports' AND NEW.source_type = 'claim') \
+         EXECUTE FUNCTION test_gate()",
+    )
+    .execute(&pool)
+    .await
+    .expect("create the gate");
+    // Sessions that wait for a lock, and links' own locks that are held.
+    let waits = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock'), \
+                    (SELECT count(*) FROM pg_locks \
+                      WHERE granted AND locktype = 'advisory' AND objsubid = 2 \
+                        AND database = (SELECT oid FROM pg_database \
+                                         WHERE datname = current_database()) \
+                        AND classid::int8 = \
+                            (hashtext('epigraph.link_fact')::int8 & 4294967295))",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the locks")
+    };
+    let pairs = [('A', 'B'), ('B', 'C'), ('C', 'D')];
+    let reversed = [('C', 'D'), ('B', 'C'), ('A', 'B')];
+    let new = document("unshared", &between_atoms(&pairs));
+    let twins = [
+        twin("shared", 1, &between_atoms(&pairs)),
+        twin("shared", 2, &between_atoms(&reversed)),
+    ];
+    let mut grown = pairs.to_vec();
+    grown.push(('A', 'D'));
+    let grown = document("unshared", &between_atoms(&grown));
+    for (docs, locks) in [(&[new][..], 0), (&[grown][..], 1), (&twins[..], 3)] {
+        let mut gate = pool.begin().await.expect("begin");
+        sqlx::query("SELECT pg_advisory_xact_lock(777)")
+            .execute(&mut *gate)
+            .await
+            .expect("close the gate");
+        let all = futures::future::join_all(docs.iter().map(|d| ingest(&server, &viewer, d)));
+        tokio::pin!(all);
+        let parked = async {
+            loop {
+                let (waiting, held) = waits().await;
+                if waiting == i64::try_from(docs.len()).expect("few") {
+                    return held;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let held = tokio::select! {
+            _ = &mut all => panic!("no ingest met the gate"),
+            held = parked => held,
+        };
+        assert_eq!(held, locks, "the links' locks held");
+        gate.rollback().await.expect("open the gate");
+        for response in all.await {
+            assert_eq!(response["edges_missing_factor"], 0, "{response}");
+        }
+    }
+    let [a, b, c, d] = ids_of(&pool, "shared").await;
+    for (source, target) in [(a, b), (b, c), (c, d)] {
+        // (`edge_between` expects one row)
+        let links: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges \
+              WHERE source_id = $1 AND target_id = $2 AND relationship = 'supports'",
+        )
+        .bind(source)
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .expect("count the links");
+        assert_eq!(links, 1);
+        assert_eq!(wired_once(&pool, source, target).await, (1, 1));
+    }
+}
+
+/// A factor is taken once. When a re-ingest completes a belief that factors
+/// were already taken from, it says how many: those behind the atom or the
+/// edge it wired, and no other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_re_ingest_counts_the_factors_its_own_writes_outdate(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    let doc = document(
+        "outdated",
+        &between_atoms(&[('A', 'B'), ('B', 'C'), ('D', 'C')]),
+    );
+    let first = ingest(&server, &viewer, &doc).await;
+    assert!(first.get("edges_outdated_factor").is_none(), "{first}");
+    let [a, b, _, _] = ids_of(&pool, "outdated").await;
+    let edge = edge_between(&pool, a, b).await;
+
+    // (the row an earlier ingest had left out, factors taken without it)
+    for (claim, slot, outdated) in [(a, None, 2), (b, Some(edge), 1)] {
+        let lost = sqlx::query(
+            "DELETE FROM mass_functions WHERE claim_id = $1 AND slot_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(claim)
+        .bind(slot)
+        .execute(&pool)
+        .await
+        .expect("lose the row");
+        assert_eq!(lost.rows_affected(), 1);
+        let again = ingest(&server, &viewer, &doc).await;
+        assert_eq!(again["edges_missing_factor"], 0, "{again}");
+        assert_eq!(again["edges_outdated_factor"], outdated, "{again}");
+        let third = ingest(&server, &viewer, &doc).await;
+        assert!(third.get("edges_outdated_factor").is_none(), "{third}");
+    }
+}
+
+/// The edge from the atom `source` to `target`: its edge-slot BBAs and its
+/// factors.
+async fn wired_once(pool: &PgPool, source: Uuid, target: Uuid) -> (i64, i64) {
+    let edge = edge_between(pool, source, target).await;
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM mass_functions \
+                  WHERE slot_kind = 'edge' AND slot_id = $1 AND claim_id = $2), \
+                (SELECT count(*) FROM factors WHERE properties->>'source_edge_id' = $1::text)",
+    )
+    .bind(edge)
+    .bind(target)
+    .fetch_one(pool)
+    .await
+    .expect("read the wiring")
+}
+
+/// Wait until a session of this database waits for a lock, or fail when
+/// `other` ends first.
+async fn until_blocked<T>(pool: &PgPool, other: &tokio::task::JoinHandle<T>, case: &str) {
+    for _ in 0..600 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the waits");
+        if waiting {
+            return;
+        }
+        assert!(!other.is_finished(), "{case}: it did not wait");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{case}: nothing waits");
+}
+
+/// A document repeats a claim that waits for review, and the claim is committed
+/// while the document's walk is open: whichever comes first, the document's
+/// link has its factor and its mass function once.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_of_a_claim_committed_during_the_ingest_is_wired_once(pool: PgPool) {
+    const GATE: i64 = 243_243;
+    let server = make_server(&pool).await;
+    let public = fixture::public_viewer(&pool).await;
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION test_hold_walk() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_advisory_xact_lock({GATE}); RETURN NEW; END $$; \
+         CREATE TRIGGER test_hold_walk AFTER INSERT ON edges \
+         FOR EACH ROW WHEN (NEW.relationship = 'supports') EXECUTE FUNCTION test_hold_walk()"
+    ))
+    .execute(&pool)
+    .await
+    .expect("test gate");
+
+    for (waits, walk_first) in [('A', true), ('A', false), ('B', true), ('B', false)] {
+        let case = format!("atom {waits} waits, walk first: {walk_first}");
+        let tag = format!("commit{waits}{walk_first}");
+        ingest(&server, &public, &document(&tag, &[])).await;
+        let [a, b, _, _] = ids_of(&pool, &tag).await;
+        let waiting = if waits == 'A' { a } else { b };
+        // The state machine only goes the other way (417).
+        sqlx::raw_sql(&format!(
+            "BEGIN; SET LOCAL session_replication_role = replica; \
+             UPDATE claims SET candidate_state = 'candidate' WHERE id = '{waiting}'; COMMIT"
+        ))
+        .execute(&pool)
+        .await
+        .expect("stage the claim");
+        let author: Uuid = sqlx::query_scalar("SELECT agent_id FROM claims WHERE id = $1")
+            .bind(waiting)
+            .fetch_one(&pool)
+            .await
+            .expect("the author");
+        let reviewer = epigraph_db::visibility::Viewer::resolve(&pool, author)
+            .await
+            .expect("reviewer");
+        let doc = document(&tag, &between_atoms(&[('A', 'B')]));
+        let walk = {
+            let (server, pool) = (server.clone(), pool.clone());
+            async move {
+                let viewer = fixture::public_viewer(&pool).await;
+                ingest(&server, &viewer, &doc).await
+            }
+        };
+        let scoped = fixture::scoped_pool(&pool).await;
+        let mut review = scoped.begin_as(&reviewer).await.expect("begin");
+
+        if walk_first {
+            let mut gate = pool.begin().await.expect("gate tx");
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(GATE)
+                .execute(&mut *gate)
+                .await
+                .expect("close the gate");
+            let walk = tokio::spawn(walk);
+            until_blocked(&pool, &walk, &case).await;
+            {
+                let commit = epigraph_engine::candidate_review::commit_claims(
+                    &mut review,
+                    &reviewer,
+                    std::slice::from_ref(&waiting),
+                    None,
+                );
+                tokio::pin!(commit);
+                tokio::select! {
+                    _ = &mut commit => panic!("{case}: the commit did not wait for the walk"),
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                gate.rollback().await.expect("open the gate");
+                assert_eq!(commit.await.expect("commit").decided, [waiting], "{case}");
+            }
+            review.commit().await.expect("commit the review");
+            walk.await.expect("the walk");
+        } else {
+            let done = epigraph_engine::candidate_review::commit_claims(
+                &mut review,
+                &reviewer,
+                &[waiting],
+                None,
+            )
+            .await
+            .expect("commit");
+            assert_eq!(done.decided, [waiting], "{case}");
+            let walk = tokio::spawn(walk);
+            until_blocked(&pool, &walk, &case).await;
+            review.commit().await.expect("commit the review");
+            let response = walk.await.expect("the walk");
+            assert!(response.get("waiting_candidates").is_none(), "{response}");
+            assert_eq!(response["edges_missing_factor"], 0, "{response}");
+        }
+        assert_eq!(wired_once(&pool, a, b).await, (1, 1), "{case}");
     }
 }
 

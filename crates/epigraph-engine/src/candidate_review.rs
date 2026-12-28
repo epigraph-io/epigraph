@@ -26,10 +26,9 @@
 //! A commit first takes the locks under which a link and its source claim,
 //! committed at the same time, are wired once whichever comes first
 //! ([`CandidateStateRepository::lock_claims_for_commit`],
-//! [`CandidateStateRepository::lock_edges_for_commit`]). A writer that takes no
-//! link lock before its INSERT (the document ingest's walks) is outside that:
-//! its link gets the BBA, but no factor when the claim is committed while the
-//! writer's transaction is open.
+//! [`CandidateStateRepository::lock_edges_for_commit`]). Every writer of a
+//! claim's links takes the shared half before its INSERT: the link tools on
+//! both ends, the document ingest's walk on the ends it found waiting.
 //!
 //! Every verb is bulk and runs on the caller's connection: in one transaction
 //! the decision and its wiring land together or not at all. A commit whose

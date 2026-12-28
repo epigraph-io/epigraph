@@ -2416,6 +2416,18 @@ fn bulk_slots(per_transaction: i64, sessions: i64, locks: usize) -> BulkSlots {
     }
 }
 
+/// The least [`small_lock_share`] of any server, so a writer of one or two
+/// claims, with their texts, asks for no slot and for no setting.
+const LEAST_LOCK_SHARE: usize = 4;
+
+/// How many locks a writer takes without a bulk slot, on a server with
+/// `max_locks_per_transaction` `per_transaction`.
+fn small_lock_share(per_transaction: i64) -> usize {
+    usize::try_from(per_transaction / 4)
+        .unwrap_or(LEAST_LOCK_SHARE)
+        .max(LEAST_LOCK_SHARE)
+}
+
 /// How a writer waits for the dedup locks that a large ingest holds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AgentWait {
@@ -7940,6 +7952,12 @@ impl ClaimRepository {
     /// slot. A slot is an advisory lock, so the API and the MCP servers draw on
     /// one supply. Slots are per database, the lock table is per server.
     ///
+    /// An ingest's locks on the links it adds between stored claims
+    /// ([`crate::repos::edge::EdgeRepository::lock_missing_link_facts`]) draw on
+    /// the same slots, once they are more than a small share by themselves. It
+    /// takes them after claim rows, so it never waits for a slot there: it gets
+    /// them at once or the refusal.
+    ///
     /// The first eighth of the slots (none on a server with fewer than eight) is
     /// for writers that fit in it. One that needs more takes the others, and at
     /// most all of them. A paper larger than that still runs, with no other
@@ -8330,10 +8348,7 @@ impl ClaimRepository {
         conn: &mut sqlx::PgConnection,
         wanted: &[(Uuid, i32)],
     ) -> Result<Vec<Uuid>, DbError> {
-        // The least share on any server, so a writer of one or two claims, with
-        // their texts, asks nothing.
-        const LEAST_SHARE: usize = 4;
-        if wanted.len() <= LEAST_SHARE {
+        if wanted.len() <= LEAST_LOCK_SHARE {
             return Ok(Vec::new());
         }
         let mut per_agent: std::collections::BTreeMap<Uuid, usize> =
@@ -8367,10 +8382,7 @@ impl ClaimRepository {
         let limit = Self::MAX_PAIR_LOCKS_PER_AGENT.saturating_sub(others);
         let (whole, pairs) = agents_to_lock_whole(&per_agent, limit);
         let locks = others.saturating_add(pairs).saturating_add(texts);
-        let share = usize::try_from(per_transaction / 4)
-            .unwrap_or(LEAST_SHARE)
-            .max(LEAST_SHARE);
-        if locks <= share {
+        if locks <= small_lock_share(per_transaction) {
             return Ok(whole);
         }
         let slots = bulk_slots(per_transaction, sessions, locks);
@@ -8383,6 +8395,45 @@ impl ClaimRepository {
         }
         Self::wait_for_bulk_slots(&mut *conn, slots).await?;
         Ok(whole)
+    }
+
+    /// The bulk slots of `links` link locks that a document ingest is about to
+    /// take beside the pair and text locks it holds ("Bulk slots" on
+    /// [`Self::lock_content_hash_agent`]). Up to a small writer's share they
+    /// need none. Without a wait, because the ingest already holds what the
+    /// holder of a slot may wait for.
+    ///
+    /// # Errors
+    /// [`crate::errors::bulk_claims_refusal`] when too few slots are free;
+    /// `DbError::QueryFailed` if a statement fails.
+    pub(crate) async fn draw_bulk_slots_for_links(
+        conn: &mut sqlx::PgConnection,
+        links: usize,
+    ) -> Result<(), DbError> {
+        if links <= LEAST_LOCK_SHARE {
+            return Ok(());
+        }
+        let (per_transaction, sessions, held): (i64, i64, i64) = sqlx::query_as(
+            "SELECT current_setting('max_locks_per_transaction')::int8, \
+                    current_setting('max_connections')::int8 \
+                    + current_setting('max_prepared_transactions')::int8, \
+                    (SELECT count(*) FROM pg_catalog.pg_locks \
+                      WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 2 \
+                        AND classid::int8 = \
+                            (hashtext('epigraph.claim_dedup')::int8 & 4294967295))",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if links <= small_lock_share(per_transaction) {
+            return Ok(());
+        }
+        let held = usize::try_from(held).unwrap_or(usize::MAX);
+        let slots = bulk_slots(per_transaction, sessions, held.saturating_add(links));
+        if Self::try_bulk_slots(&mut *conn, slots).await? {
+            Ok(())
+        } else {
+            Err(crate::errors::bulk_claims_refusal())
+        }
     }
 
     /// Take the bulk slots `slots` asks for if that many are free, else none,

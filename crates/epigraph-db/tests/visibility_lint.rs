@@ -1658,9 +1658,16 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "draw_bulk_slots_for_links",
+        "NO ROW READ. From the lock-table settings and this session's own entries in pg_locks, \
+         takes the bulk slots of a document ingest's link locks, or refuses. It reads no table \
+         of this schema.",
+    ),
+    (
+        "claim.rs",
         "try_bulk_slots",
-        "NO ROW READ. Tries advisory locks (the bulk slots) for agents_past_the_pair_limit, all \
-         or none. It reads no table of this schema.",
+        "NO ROW READ. Tries advisory locks (the bulk slots) for agents_past_the_pair_limit and \
+         draw_bulk_slots_for_links, all or none. It reads no table of this schema.",
     ),
     (
         "claim.rs",
@@ -3252,6 +3259,35 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE-PATH LOCK (backlogs 54ae8f50, d24e7189): the shared half of the per-claim advisory \
          link lock on each named claim, in id order, on the writer's own transaction. Names no \
          table, reads nothing back and returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_link_fact",
+        "WRITE-PATH LOCK, private to the create-or-get claim links: the exclusive advisory lock \
+         on one link's own key (its ends and its relationship), on the writer's own transaction, \
+         before the INSERT of a link the probe did not find. Names no table, reads nothing back \
+         and returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_symmetric_link",
+        "WRITE-PATH LOCK, private to the create-or-gets of a symmetric claim link: both ends' \
+         link locks, and `lock_link_fact` when the pair has no such link in force that the \
+         session's own row security shows it. Returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_link_facts",
+        "WRITE-PATH LOCK: `lock_link_fact` on each link a batch writer names, in one order for \
+         every writer, on the writer's own transaction. Names no table, reads nothing back and \
+         returns nothing.",
+    ),
+    (
+        "edge.rs",
+        "lock_missing_link_facts",
+        "WRITE-PATH LOCK: `lock_link_fact` on those links a document ingest names that no row \
+         states yet, by the probe of the create that follows, on the ingest's own transaction. \
+         The probe decides only which locks are taken; nothing is returned.",
     ),
     (
         "edge.rs",
@@ -7824,14 +7860,23 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "graph_expand_seeds_since_conn",
         &["EdgeRepository::db_now"],
     ),
+    // session: as `edge_wire_blocked` (above): on the head its caller's spliced read admitted
+    // and on the waiting claims its own spliced read returned.
+    (
+        "claim.rs",
+        "lock_links_moved_onto",
+        &[
+            "EdgeRepository::lock_link_endpoint_for_repoint",
+            "EdgeRepository::lock_link_endpoints_shared",
+        ],
+    ),
     // privileged: refuses unless the session is the privileged maintenance session, then
     // re-points the superseded claim's edges to the head of the chain the spliced read admitted;
-    // the two locks are advisory or `FOR KEY SHARE`, on that head, and read nothing back.
+    // the lock is `FOR KEY SHARE`, on that head, and reads nothing back.
     (
         "claim.rs",
         "migrate_superseded_edges_to_head_conn",
         &[
-            "EdgeRepository::lock_link_endpoint_for_repoint",
             "lock_repoint_destination",
             "migrate_superseded_edges",
             "require_privileged_session",

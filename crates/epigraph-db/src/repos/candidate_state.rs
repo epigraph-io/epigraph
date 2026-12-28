@@ -269,8 +269,10 @@ impl CandidateStateRepository {
     ///    [`Self::lock_edges_for_commit`] and [`Self::edge_wire_blocked`]. So of
     ///    a claim's commit and a link's the second starts after the first has
     ///    ended: exactly one of them finds the link with both its rows committed
-    ///    and wires it. (The document ingest's walks take no link lock before
-    ///    their INSERT, so this does not hold for a link they write.)
+    ///    and wires it. A document ingest's walk holds it shared on the claims
+    ///    it found waiting, before its first link, and so does the cascade that
+    ///    moves a superseded claim's links, on the waiting claims at their other
+    ///    ends.
     /// 2. The pairs of their symmetric links
     ///    ([`EdgeRepository::lock_symmetric_pairs_conn`]), under which a wire
     ///    asks whether another copy of the link is counted already.

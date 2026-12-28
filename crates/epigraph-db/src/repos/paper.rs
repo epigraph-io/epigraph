@@ -307,7 +307,8 @@ impl PaperRepository {
     /// including a row-security refusal (42501) for an owner group the
     /// session does not write. `DbError::InvalidData` if the insert collided
     /// on every id it tried with a row its re-runs still cannot find.
-    #[instrument(skip(conn))]
+    // The document's own text stays out of the span: the row may be private.
+    #[instrument(skip(conn, doi, title, journal))]
     pub async fn get_or_create_stored(
         conn: &mut sqlx::PgConnection,
         doi: &str,
@@ -423,10 +424,9 @@ impl PaperRepository {
         }
         // Generic on purpose: which row holds the id is not the caller's to learn.
         Err(DbError::InvalidData {
-            reason: format!(
-                "papers: could not insert or find the row of document key {canonical:?} \
-                 in the declared scope"
-            ),
+            reason: "papers: could not insert or find the row of this document key in the \
+                     declared scope"
+                .to_string(),
         })
     }
 

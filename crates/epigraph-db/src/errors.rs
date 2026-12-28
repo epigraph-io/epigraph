@@ -534,6 +534,21 @@ pub fn bulk_claims_refusal() -> DbError {
     }
 }
 
+/// `e`, from a bulk writer that takes locks before it writes, as the refusal
+/// its caller can retry ([`bulk_claims_refusal`]) when the server's lock table
+/// is full (`53200`); any other error is returned as it is.
+#[must_use]
+pub(crate) fn full_lock_table_refusal(e: DbError) -> DbError {
+    let code = e
+        .unclassified_database_error()
+        .and_then(sqlx::error::DatabaseError::code);
+    if code.as_deref() == Some("53200") {
+        bulk_claims_refusal()
+    } else {
+        e
+    }
+}
+
 /// A detail that [`names_lock_conflict`] recognises, for a front end that
 /// classified a typed error and keeps only text of it.
 pub const LOCK_CONFLICT_DETAIL: &str = "error returned from database: deadlock detected";
@@ -901,6 +916,18 @@ pub(crate) mod fake_db {
             message: message.to_string(),
             constraint: Some(constraint),
         }))
+    }
+
+    #[test]
+    fn a_full_lock_table_is_a_refusal_to_be_retried() {
+        let full = |code| {
+            crate::errors::full_lock_table_refusal(DbError::from(error(
+                code,
+                "out of shared memory",
+            )))
+        };
+        assert!(full("53200").is_lock_conflict_refusal());
+        assert!(!full("53100").is_lock_conflict_refusal());
     }
 
     /// The variant `e` is, with the kind of a `Refused` and the text of a

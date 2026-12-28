@@ -437,6 +437,15 @@ pub async fn batch_link_epistemic(
     EdgeRepository::lock_link_endpoints_shared(&mut tx, &ends)
         .await
         .map_err(internal_error)?;
+    // Then each link's own lock, for the same reason: two batches that share
+    // links take them in one order, and hold no claim row meanwhile.
+    let facts: Vec<(Uuid, Uuid, &str)> = links
+        .iter()
+        .map(|link| (link.source_id, link.target_id, link.relationship.as_str()))
+        .collect();
+    EdgeRepository::lock_link_facts(&mut tx, &facts)
+        .await
+        .map_err(internal_error)?;
     // Then the pairs of the symmetric rows, also before any target's row: a row
     // that finds its link stored asks under its pair's lock whether the fact is
     // counted already.

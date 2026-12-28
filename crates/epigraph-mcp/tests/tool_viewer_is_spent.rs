@@ -1598,6 +1598,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // stamped: `PaperRepository::find_in_scope` (backlog 1b1e16a5): the `papers` row of the
     // ingest's own declared scope, on the walk's stamped transaction before the row is written,
     // so the viewer-threaded other-scope copy read can leave it out; it returns an id, no row.
+    //
+    // write (locks): `lock_links_between_stored`, advisory locks on the plan's links between
+    // claims this walk converged on that no row states yet; it returns nothing.
     (
         "epigraph-service/src/ingest_walk.rs",
         "walk_document",
@@ -1625,6 +1628,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "epigraph_ingest_executor::record_caller_authorship",
             "ingest_plan_for_scope",
             "label_resolved_claim",
+            "lock_links_between_stored",
             "persist_planned_claim",
             "record_source_digest",
             "resolve_ingest_visibility",
@@ -1643,6 +1647,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "IngestAuthorRepository::hold_identities_conn",
             "PaperRepository::get_or_create_stored",
         ],
+    ),
+    // `EdgeRepository::lock_link_endpoints_shared`, advisory locks keyed by the
+    // waiting claims the walk converged on and read under the viewer: they
+    // answer nothing.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "lock_waiting_link_ends",
+        &["EdgeRepository::lock_link_endpoints_shared"],
     ),
     // write (locks): `EdgeRepository::lock_symmetric_pairs_conn`, advisory locks
     // on the symmetric pairs of the batch's edges before its claims' rows; it
@@ -1774,15 +1786,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; stamped: `screen_compound_target`
     // (the compound-target decomposition test, on the author-stamped transaction,
     // over the text the fn already read through the viewer); write (locks):
-    // `EdgeRepository::lock_link_endpoints_shared` and
-    // `EdgeRepository::lock_symmetric_pairs_conn`, advisory locks on the rows'
-    // claims and symmetric pairs before the first row; they read nothing. Its
-    // endpoint reads take the viewer.
+    // `EdgeRepository::lock_link_endpoints_shared`, `lock_link_facts` and
+    // `lock_symmetric_pairs_conn`, advisory locks on the rows' claims, links and
+    // symmetric pairs before the first row; they read nothing. Its endpoint
+    // reads take the viewer.
     (
         "batch_link_epistemic.rs",
         "batch_link_epistemic",
         &[
             "EdgeRepository::lock_link_endpoints_shared",
+            "EdgeRepository::lock_link_facts",
             "EdgeRepository::lock_symmetric_pairs_conn",
             "claim_helper::begin_author_stamped_tx",
             "screen_compound_target",
