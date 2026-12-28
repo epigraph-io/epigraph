@@ -385,6 +385,12 @@ impl ClusterRunRepository {
     /// membership rows take their tenancy from the paragraph (migration 070),
     /// so row security admits them only for paragraphs the stamp may write.
     ///
+    /// A paragraph sealed since the caller read it gets no row
+    /// ([`sealed_among_locked_conn`]); its cluster keeps its `size`, as in
+    /// [`Self::write_louvain_clusters`]. The stamp sees every seal that
+    /// matters: a claim is sealed only under its owner group, and a row is
+    /// admitted only when that group is writable to the stamp.
+    ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if any insert fails, including a `42501`
     /// refusal from row security.
@@ -442,11 +448,13 @@ impl ClusterRunRepository {
         }
 
         if !assignments.is_empty() {
-            let claim_ids: Vec<Uuid> = assignments.iter().map(|(id, _)| *id).collect();
-            let member_clusters: Vec<Uuid> = assignments
+            let ids: Vec<Uuid> = assignments.iter().map(|(id, _)| *id).collect();
+            let sealed = sealed_among_locked_conn(&mut *conn, &ids).await?;
+            let (claim_ids, member_clusters): (Vec<Uuid>, Vec<Uuid>) = assignments
                 .iter()
-                .map(|(_, comm)| cluster_ids[comm])
-                .collect();
+                .filter(|(id, _)| !sealed.contains(id))
+                .map(|(id, comm)| (*id, cluster_ids[comm]))
+                .unzip();
             sqlx::query(
                 "INSERT INTO claim_cluster_membership (claim_id, cluster_id, run_id)
                  SELECT u.claim_id, u.cluster_id, $3

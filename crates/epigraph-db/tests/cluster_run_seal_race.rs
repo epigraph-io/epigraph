@@ -3,17 +3,22 @@
 //! The nightly job reads its claims, clusters them for as long as that takes,
 //! and only then writes the membership rows. A seal deletes the rows that
 //! exist when it runs, so a row written after it, from a list read before it,
-//! would stay until the run is retired. Both writers therefore look again
-//! inside their own transaction, under a lock on the claim rows.
+//! would stay until the run is retired. The bridge route does the same within
+//! one request. Every writer therefore looks again inside its own transaction,
+//! under a lock on the claim rows.
 //!
 //! Three orders are pinned for each writer: the seal committed before the
 //! write, the seal still open when the write starts, and the write open when
 //! the seal starts. No sleep decides an order: a transaction is committed when
 //! a backend of the test database is seen waiting for a lock.
 //!
+//! The bridge writer runs here as in production: as the application role, on a
+//! transaction stamped for a member of the claims' group, so row security
+//! filters its lock and its look.
+//!
 //! # Verified to fail
 //!
-//! Without the second look, both writers place the sealed claim in the first
+//! Without the second look, every writer places the sealed claim in the first
 //! two orders. With the look and the lock in one statement, the second order
 //! fails: the statement's snapshot is older than the seal it waited for.
 //! Without the lock, the third fails: the seal looks for rows before the write
@@ -24,13 +29,37 @@ mod viewer_fixture;
 use epigraph_db::repos::cluster_neighborhood::{ClusterNeighborhoodRepository, NewNeighborhood};
 use epigraph_db::repos::cluster_run::{ClusterRunRepository, NewGraphCluster};
 use epigraph_db::repos::privatization::PrivatizationRepository;
+use epigraph_db::visibility::Viewer;
+use epigraph_db::{ScopedPool, SessionGucMode};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
 
+const CLUSTERS: &str = "claim_cluster_membership";
+const NEIGHBORHOODS: &str = "claim_neighborhood_membership";
+
+/// The writers under test.
+#[derive(Clone, Copy)]
+enum Writer {
+    Louvain,
+    Neighborhoods,
+    Bridge,
+}
+
+impl Writer {
+    /// The membership table it writes.
+    fn table(self) -> &'static str {
+        match self {
+            Self::Louvain | Self::Bridge => CLUSTERS,
+            Self::Neighborhoods => NEIGHBORHOODS,
+        }
+    }
+}
+
 /// The two claims of a run: `open` stays as it is, `sealed` gets sealed.
 #[derive(Clone)]
 struct Seeded {
+    agent: Uuid,
     group: Uuid,
     open: Uuid,
     sealed: Uuid,
@@ -46,6 +75,7 @@ async fn seed(pool: &PgPool) -> Seeded {
         .await
         .expect("seed a theme");
     Seeded {
+        agent,
         group,
         open,
         sealed,
@@ -62,36 +92,64 @@ async fn seal(tx: &mut Transaction<'static, Postgres>, s: &Seeded) {
 }
 
 /// Write one run placing both claims in one cluster and one neighbourhood.
-async fn write_run(pool: &PgPool, s: &Seeded, table: &str) -> Uuid {
+async fn write_run(pool: &PgPool, s: &Seeded, writer: Writer) -> Uuid {
     let run_id = Uuid::new_v4();
     let id = Uuid::new_v4();
-    if table == "claim_cluster_membership" {
-        let cluster = NewGraphCluster {
-            id,
-            label: "cluster-0".into(),
-            size: 2,
-            mean_betp: None,
-            dominant_frame_id: None,
-        };
-        let rows = [(s.sealed, id), (s.open, id)];
-        ClusterRunRepository::write_louvain_clusters(pool, run_id, &[cluster], false, &rows, None)
+    match writer {
+        Writer::Louvain => {
+            let cluster = NewGraphCluster {
+                id,
+                label: "cluster-0".into(),
+                size: 2,
+                mean_betp: None,
+                dominant_frame_id: None,
+            };
+            let rows = [(s.sealed, id), (s.open, id)];
+            ClusterRunRepository::write_louvain_clusters(
+                pool,
+                run_id,
+                &[cluster],
+                false,
+                &rows,
+                None,
+            )
             .await
             .expect("write the clusters");
-    } else {
-        ClusterRunRepository::write_louvain_clusters(pool, run_id, &[], false, &[], None)
-            .await
-            .expect("write the run the neighbourhoods belong to");
-        let hood = NewNeighborhood {
-            id,
-            label: "neighborhood-1".into(),
-            mean_betp: None,
-            dominant_frame_id: None,
-            members: vec![s.sealed, s.open],
-        };
-        ClusterNeighborhoodRepository::write_neighborhoods(pool, run_id, s.theme, &[hood])
-            .await
-            .expect("write the neighbourhoods");
+        }
+        Writer::Bridge => return write_bridge_run(pool, s).await,
+        Writer::Neighborhoods => {
+            ClusterRunRepository::write_louvain_clusters(pool, run_id, &[], false, &[], None)
+                .await
+                .expect("write the run the neighbourhoods belong to");
+            let hood = NewNeighborhood {
+                id,
+                label: "neighborhood-1".into(),
+                mean_betp: None,
+                dominant_frame_id: None,
+                members: vec![s.sealed, s.open],
+            };
+            ClusterNeighborhoodRepository::write_neighborhoods(pool, run_id, s.theme, &[hood])
+                .await
+                .expect("write the neighbourhoods");
+        }
     }
+    run_id
+}
+
+/// Write one bridge run placing both claims in one community, as the route
+/// does: on the application role, stamped for the claims' author.
+async fn write_bridge_run(pool: &PgPool, s: &Seeded) -> Uuid {
+    let url = viewer_fixture::database_url_for(pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("application-role ScopedPool");
+    let viewer = Viewer::resolve(pool, s.agent).await.expect("the author");
+    let mut tx = scoped.begin_as(&viewer).await.expect("begin_as");
+    let run_id = ClusterRunRepository::insert_bridge_run(&mut tx, &[(s.sealed, 0), (s.open, 0)])
+        .await
+        .expect("write the bridge run");
+    tx.commit().await.expect("commit the bridge run");
     run_id
 }
 
@@ -137,49 +195,53 @@ async fn backends_wait(pool: &PgPool, waiters: i64) -> bool {
     false
 }
 
-async fn a_seal_before_the_write(pool: PgPool, table: &str) {
+async fn a_seal_before_the_write(pool: PgPool, writer: Writer) {
     let s = seed(&pool).await;
-    let run = write_run(&pool, &s, table).await;
+    let run = write_run(&pool, &s, writer).await;
     assert_eq!(
-        placed(&pool, table, run).await.len(),
+        placed(&pool, writer.table(), run).await.len(),
         2,
         "CALIBRATION: with no seal both claims are placed"
     );
     let mut tx = pool.begin().await.expect("begin the seal");
     seal(&mut tx, &s).await;
     tx.commit().await.expect("commit the seal");
-    assert_eq!(placed(&pool, table, run).await, [s.open], "PREMISE");
+    assert_eq!(
+        placed(&pool, writer.table(), run).await,
+        [s.open],
+        "PREMISE"
+    );
 
-    let run = write_run(&pool, &s, table).await;
-    assert_eq!(placed(&pool, table, run).await, [s.open]);
+    let run = write_run(&pool, &s, writer).await;
+    assert_eq!(placed(&pool, writer.table(), run).await, [s.open]);
 }
 
-async fn a_seal_open_when_the_write_starts(pool: PgPool, table: &str) {
+async fn a_seal_open_when_the_write_starts(pool: PgPool, writer: Writer) {
     let s = seed(&pool).await;
     let mut tx = pool.begin().await.expect("begin the seal");
     seal(&mut tx, &s).await;
     let committer = commit_once_backends_wait(&pool, tx, 1);
-    let run = write_run(&pool, &s, table).await;
+    let run = write_run(&pool, &s, writer).await;
     assert!(
         committer.await.expect("the committer"),
         "the write never waited for the seal, so the order was not exercised"
     );
-    assert_eq!(placed(&pool, table, run).await, [s.open]);
+    assert_eq!(placed(&pool, writer.table(), run).await, [s.open]);
 }
 
 /// The write holds its claims until it commits, so a seal that starts after it
 /// waits, and then finds the rows and deletes them. A lock on the membership
 /// table keeps the write open between its look and its insert.
-async fn a_seal_that_starts_while_the_write_is_open(pool: PgPool, table: &'static str) {
+async fn a_seal_that_starts_while_the_write_is_open(pool: PgPool, writer: Writer) {
     let s = seed(&pool).await;
     let mut gate = pool.begin().await.expect("begin the gate");
-    sqlx::query(&format!("LOCK TABLE {table} IN SHARE MODE"))
+    sqlx::query(&format!("LOCK TABLE {} IN SHARE MODE", writer.table()))
         .execute(&mut *gate)
         .await
         .expect("hold inserts off");
     let write = tokio::spawn({
         let (pool, s) = (pool.clone(), s.clone());
-        async move { write_run(&pool, &s, table).await }
+        async move { write_run(&pool, &s, writer).await }
     });
     assert!(
         backends_wait(&pool, 1).await,
@@ -194,26 +256,29 @@ async fn a_seal_that_starts_while_the_write_is_open(pool: PgPool, table: &'stati
         "the seal never waited, so the order was not exercised"
     );
     let run = write.await.expect("the write");
-    assert_eq!(placed(&pool, table, run).await, [s.open]);
+    assert_eq!(placed(&pool, writer.table(), run).await, [s.open]);
 }
 
 macro_rules! orders {
-    ($($name:ident: $body:ident($table:literal);)*) => {$(
+    ($($name:ident: $body:ident($writer:ident);)*) => {$(
         #[sqlx::test(migrations = "../../migrations")]
         async fn $name(pool: PgPool) {
-            $body(pool, $table).await;
+            $body(pool, Writer::$writer).await;
         }
     )*};
 }
 
 orders! {
-    clusters_after_a_seal: a_seal_before_the_write("claim_cluster_membership");
-    neighborhoods_after_a_seal: a_seal_before_the_write("claim_neighborhood_membership");
-    clusters_wait_for_an_open_seal: a_seal_open_when_the_write_starts("claim_cluster_membership");
+    clusters_after_a_seal: a_seal_before_the_write(Louvain);
+    neighborhoods_after_a_seal: a_seal_before_the_write(Neighborhoods);
+    clusters_wait_for_an_open_seal: a_seal_open_when_the_write_starts(Louvain);
     neighborhoods_wait_for_an_open_seal:
-        a_seal_open_when_the_write_starts("claim_neighborhood_membership");
+        a_seal_open_when_the_write_starts(Neighborhoods);
     a_seal_waits_for_open_clusters:
-        a_seal_that_starts_while_the_write_is_open("claim_cluster_membership");
+        a_seal_that_starts_while_the_write_is_open(Louvain);
     a_seal_waits_for_open_neighborhoods:
-        a_seal_that_starts_while_the_write_is_open("claim_neighborhood_membership");
+        a_seal_that_starts_while_the_write_is_open(Neighborhoods);
+    a_bridge_run_after_a_seal: a_seal_before_the_write(Bridge);
+    a_bridge_run_waits_for_an_open_seal: a_seal_open_when_the_write_starts(Bridge);
+    a_seal_waits_for_an_open_bridge_run: a_seal_that_starts_while_the_write_is_open(Bridge);
 }

@@ -4641,7 +4641,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "WRITE. One `louvain_bridge` run: a `graph_cluster_runs` row (untenanted), its \
          `graph_clusters` rows and one `claim_cluster_membership` row per paragraph the SAME \
          transaction read through `bridge_edges` / `bridge_paragraphs`, which spend the \
-         caller's viewer. Nothing is read here. A membership row inherits its paragraph's \
+         caller's viewer. The one read is `sealed_among_locked_conn`'s, of the ids passed in. A membership row inherits its paragraph's \
          tenancy (migration 070), so `claim_cluster_membership_tenancy`'s WITH CHECK refuses \
          (42501) a paragraph the stamp may not write, and the route answers 403.",
     ),
@@ -4659,7 +4659,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "LOCK of the `claims` rows a clustering run is about to place, by id and projecting \
          nothing, then a READ of `claim_encryption` that projects back ids the caller passed in. \
          Private to the crate; called by the two membership writers of the nightly run on the \
-         maintenance pool. A viewer-filtered answer would let the run place a sealed claim it \
+         maintenance pool, and by `insert_bridge_run` on the caller's stamped transaction. A viewer-filtered answer would let the run place a sealed claim it \
          was not told about.",
     ),
     // Atlas W2 (migration 210): the nightly's writes of a team or public map.
