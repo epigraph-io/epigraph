@@ -1902,8 +1902,9 @@ pub struct CorrectAuthorNameRequest {
 /// PUT /api/v1/admin/agents/:id/author-name
 ///
 /// `claims:admin` and a live instance admin, as [`link_agent_identity`]. Only
-/// the shown name changes: no edge, claim, key or ORCID, and an ingest goes on
-/// finding the author by what its documents gave. Audited with both names. 200
+/// the record's own name changes: no edge, claim, key or ORCID, and an ingest
+/// goes on finding the author by what its documents gave. An author with an
+/// ORCID stays listed on each paper under that paper's spelling. Audited with both names. 200
 /// with `{agent_id, old_name, new_name}`. Refusals: 400 (AIL02 for an unusable
 /// name or reason and for an id that is no public author record, AIL03 for a
 /// record that is not one person's or was merged), 403 (AIL01, and a token

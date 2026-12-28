@@ -8607,6 +8607,7 @@ the commit that closes it. No block is open.
   ingest recorded. It writes one `platform.custodial_act` row, act `agent.name_correct`, with both
   names. The key, the ORCID, the edges and the ingest's record stay, so a later document finds the
   same record as before; one that gives the corrected name and no ORCID may get a record of its own.
+  An author with an ORCID stays listed on each paper under the spelling that paper's ingest recorded.
   A group's own record is answered like an unknown id (`AIL02`); a principal, an organization, a
   record of two ORCIDs and a merged record are refused (`AIL03`). Pinned by
   `epigraph-db/tests/author_name_correction_556.rs` and

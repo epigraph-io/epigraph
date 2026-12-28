@@ -1212,6 +1212,23 @@ async fn a_corrected_name_leaves_the_author_findable_as_before(pool: PgPool) {
     )
     .await
     .expect("a corrected record is still an author record");
+    let listed = |doi: &'static str| {
+        let (pool, admin) = (&pool, &admin);
+        async move {
+            let paper: Uuid = sqlx::query_scalar("SELECT id FROM papers WHERE doi = $1")
+                .bind(doi)
+                .fetch_one(pool)
+                .await
+                .expect("paper");
+            epigraph_db::PaperRepository::list_authors(pool, admin, paper)
+                .await
+                .expect("list_authors")
+                .into_iter()
+                .map(|a| a.display_name.expect("a name"))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(listed("10.9999/corrected-1").await, [right]);
     // And back, linked or not.
     assert_eq!(correct(id, wrong).await["new_name"], wrong);
 
@@ -1228,6 +1245,8 @@ async fn a_corrected_name_leaves_the_author_findable_as_before(pool: PgPool) {
         .await
         .expect("name");
     assert_eq!(stored, "Ada Quill", "an ingest renames nobody");
+    // An author with an ORCID is listed as each paper spells the name.
+    assert_eq!(listed("10.9999/corrected-4").await, ["Ada Qiull"]);
 }
 
 /// Two names one derived key stands for are two authors, also when one of
