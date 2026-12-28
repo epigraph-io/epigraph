@@ -29,7 +29,7 @@ use std::f64::consts::PI;
 use anyhow::Context;
 use epigraph_atlas_contract::{
     Breadcrumb, Child, ChildKind, ClaimNode, GroupLevel, Hierarchy, LeafLevel, LevelDocument,
-    MapScope, Node, Switch, MAX_LABEL_CHARS, SCHEMA_VERSION,
+    MapScope, Node, Switch, SCHEMA_VERSION,
 };
 use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, LevelDoc};
 use uuid::Uuid;
@@ -71,19 +71,10 @@ fn child_r(n: usize) -> f64 {
 }
 
 /// A claim's text as a node label: whitespace collapsed, cut to the
-/// contract's [`MAX_LABEL_CHARS`] characters with an ellipsis.
+/// contract's [`epigraph_atlas_contract::MAX_LABEL_CHARS`] characters with an ellipsis.
 #[must_use]
 pub fn claim_label(content: &str) -> String {
-    let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.is_empty() {
-        return EMPTY_LABEL.to_string();
-    }
-    if flat.chars().count() <= MAX_LABEL_CHARS {
-        return flat;
-    }
-    let mut out: String = flat.chars().take(MAX_LABEL_CHARS - 1).collect();
-    out.push('…');
-    out
+    epigraph_atlas_contract::clip_label(content).unwrap_or_else(|| EMPTY_LABEL.to_string())
 }
 
 const fn contract_hierarchy(h: AtlasHierarchy) -> Hierarchy {
@@ -379,7 +370,7 @@ mod tests {
     fn labels_are_cut_to_the_contract_length() {
         let long = "é".repeat(400);
         let l = claim_label(&long);
-        assert_eq!(l.chars().count(), MAX_LABEL_CHARS);
+        assert_eq!(l.chars().count(), epigraph_atlas_contract::MAX_LABEL_CHARS);
         assert!(l.ends_with('…'));
         assert_eq!(claim_label("  \n "), EMPTY_LABEL);
         assert_eq!(claim_label("a\tb"), "a b");

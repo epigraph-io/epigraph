@@ -145,11 +145,18 @@ pub fn select_migration_dsn(
         })
 }
 
-/// [`select_migration_dsn`] over the process environment.
+/// [`select_migration_dsn`] over the process environment. A DSN that is not
+/// Unicode is refused, not passed over for the other.
 pub fn migration_dsn_from_env() -> Result<MigrationDsn, String> {
+    let read =
+        |var: &str, raw| crate::unicode_value(var, raw).map_err(|var| crate::not_unicode(&var));
     select_migration_dsn(
-        std::env::var(MIGRATION_DATABASE_URL_ENV).ok().as_deref(),
-        std::env::var(DATABASE_URL_ENV).ok().as_deref(),
+        read(
+            MIGRATION_DATABASE_URL_ENV,
+            std::env::var_os(MIGRATION_DATABASE_URL_ENV),
+        )?
+        .as_deref(),
+        read(DATABASE_URL_ENV, std::env::var_os(DATABASE_URL_ENV))?.as_deref(),
     )
 }
 

@@ -107,6 +107,7 @@ async fn dry_run_counts_candidates_without_writing(pool: PgPool) {
         BackfillEmbeddingsParams {
             limit: Some(100),
             dry_run: Some(true),
+            send_held: None,
         },
     )
     .await
@@ -154,6 +155,7 @@ async fn limit_is_respected_and_clamped(pool: PgPool) {
         BackfillEmbeddingsParams {
             limit: Some(2),
             dry_run: Some(true),
+            send_held: None,
         },
     )
     .await
@@ -175,6 +177,7 @@ async fn limit_is_respected_and_clamped(pool: PgPool) {
         BackfillEmbeddingsParams {
             limit: Some(0),
             dry_run: Some(true),
+            send_held: None,
         },
     )
     .await
@@ -204,6 +207,7 @@ async fn non_dry_run_with_mock_embedder_fails_loudly(pool: PgPool) {
         BackfillEmbeddingsParams {
             limit: Some(100),
             dry_run: Some(false),
+            send_held: None,
         },
     )
     .await
@@ -239,6 +243,7 @@ async fn zero_candidates_succeeds_even_without_a_key(pool: PgPool) {
         BackfillEmbeddingsParams {
             limit: Some(100),
             dry_run: Some(false),
+            send_held: None,
         },
     )
     .await
@@ -303,6 +308,7 @@ async fn a_claim_that_changes_after_the_selection_is_not_sent(pool: PgPool) {
         BackfillEmbeddingsParams {
             limit: Some(100),
             dry_run: Some(false),
+            send_held: None,
         },
     )
     .await
@@ -314,6 +320,136 @@ async fn a_claim_that_changes_after_the_selection_is_not_sent(pool: PgPool) {
     );
     assert_eq!(sent.lock().expect("sent").len(), 1);
     assert_eq!((&body["embedded"], &body["failed"]), (&1.into(), &2.into()));
+}
+
+/// A claim that is due to be sealed is reported and not sent, and leaves `limit`
+/// to the others; `send_held` sends it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_due_to_be_sealed_is_held(pool: PgPool) {
+    use std::sync::{Arc, Mutex};
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = sent.clone();
+    let generator = move |text: &str| {
+        seen.lock().expect("sent").push(text.to_string());
+        Ok(vec![0.01_f32; 1536])
+    };
+    let embedder = McpEmbedder::new(pool.clone(), None).with_generator(Arc::new(generator));
+    let server = build_server_with(pool.clone(), false, embedder);
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "backfill-held").await;
+    let held = fixture::seed_group_claim(&pool, agent, group, "held").await;
+    fixture::seed_group_claim(&pool, agent, group, "free").await;
+    fixture::seed_seal_plan(&pool, agent, group, &[held], 0).await;
+    let backfill = |dry_run: bool, send_held: Option<Vec<String>>| {
+        let (server, pool) = (&server, &pool);
+        async move {
+            tools::embeddings::backfill_embeddings(
+                server,
+                &mut fixture::scoped_pool(pool)
+                    .await
+                    .maintenance_session(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+                    .await
+                    .expect("a maintenance session over the test database"),
+                BackfillEmbeddingsParams {
+                    limit: Some(1),
+                    dry_run: Some(dry_run),
+                    send_held,
+                },
+            )
+            .await
+            .map(parse)
+        }
+    };
+
+    for dry_run in [true, false] {
+        let body = backfill(dry_run, None).await.expect("run");
+        assert_eq!(body["candidates"], 1, "{body}");
+        assert_eq!(body["failed"], 0, "{body}");
+        assert_eq!(body["held"], 1, "{body}");
+        assert_eq!(body["held_claims"][0]["claim_id"], held.to_string());
+        assert!(body["held_claims"][0]["until"].is_string(), "{body}");
+    }
+    assert_eq!(*sent.lock().expect("sent"), ["free"]);
+
+    let body = backfill(false, Some(vec![held.to_string()]))
+        .await
+        .expect("run");
+    assert_eq!((&body["embedded"], &body["held"]), (&1.into(), &0.into()));
+    assert_eq!(*sent.lock().expect("sent"), ["free", "held"]);
+
+    backfill(true, Some(vec!["not an id".into()]))
+        .await
+        .expect_err("an override that names no claim is refused");
+}
+
+/// The hold is asked again just before each send: a claim that a seal plan
+/// takes up while an earlier one is at the provider is held, not sent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_planned_for_a_seal_after_the_selection_is_held(pool: PgPool) {
+    use std::sync::{Arc, Mutex};
+
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "backfill-planned").await;
+    let claims = [
+        fixture::seed_group_claim(&pool, agent, group, "first").await,
+        fixture::seed_group_claim(&pool, agent, group, "second").await,
+    ];
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = sent.clone();
+    let options = (*pool.connect_options()).clone();
+    let generator = move |text: &str| {
+        let calls = {
+            let mut seen = seen.lock().expect("sent");
+            seen.push(text.to_string());
+            seen.len()
+        };
+        if calls == 1 {
+            let other = claims[usize::from(text == "first")];
+            let options = options.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async {
+                        let pool = PgPool::connect_with(options).await.expect("connect");
+                        fixture::seed_seal_plan(&pool, agent, group, &[other], 0).await;
+                        pool.close().await;
+                    });
+            })
+            .join()
+            .expect("join");
+        }
+        Ok(vec![0.01_f32; 1536])
+    };
+    let embedder = McpEmbedder::new(pool.clone(), None).with_generator(Arc::new(generator));
+    let server = build_server_with(pool.clone(), false, embedder);
+
+    let out = tools::embeddings::backfill_embeddings(
+        &server,
+        &mut fixture::scoped_pool(&pool)
+            .await
+            .maintenance_session(epigraph_db::visibility::SystemReason::EmbeddingBackfill)
+            .await
+            .expect("a maintenance session over the test database"),
+        BackfillEmbeddingsParams {
+            limit: Some(100),
+            dry_run: Some(false),
+            send_held: None,
+        },
+    )
+    .await
+    .expect("run");
+    let body = parse(out);
+    assert_eq!(body["candidates"], 2, "CALIBRATION: both were selected");
+    let sent = sent.lock().expect("sent").clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let held = claims[usize::from(sent[0] == "first")];
+    assert_eq!(
+        (&body["embedded"], &body["failed"], &body["held"]),
+        (&1.into(), &0.into(), &1.into()),
+        "{body}"
+    );
+    assert_eq!(body["held_claims"][0]["claim_id"], held.to_string());
 }
 
 /// The store checks the text again: a claim edited while its text is at the
@@ -363,6 +499,7 @@ async fn a_claim_edited_during_its_request_is_not_stored(pool: PgPool) {
         BackfillEmbeddingsParams {
             limit: Some(100),
             dry_run: Some(false),
+            send_held: None,
         },
     )
     .await

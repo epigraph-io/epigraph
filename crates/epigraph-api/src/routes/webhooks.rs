@@ -310,6 +310,9 @@ pub enum WebhookSecretKeyError {
     /// The key id is empty or whitespace.
     #[error("{WEBHOOK_SECRET_KEY_ID_ENV} must not be blank")]
     BlankKeyId,
+    /// This variable is set to something that is not valid Unicode.
+    #[error("{0} is not valid Unicode")]
+    NotUnicode(&'static str),
 }
 
 /// Why a signing secret could not be sealed or opened. Carries no secret and
@@ -372,12 +375,17 @@ impl WebhookSecretKey {
     /// unavailable, which the caller logs.
     ///
     /// # Errors
-    /// One is set without the other, or [`Self::from_base64`] refuses them.
+    /// One is set without the other, one is not Unicode, or
+    /// [`Self::from_base64`] refuses them.
     pub fn from_env() -> Result<Option<Self>, WebhookSecretKeyError> {
-        let read = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let read = |name: &'static str| {
+            crate::unicode_value(name, std::env::var_os(name))
+                .map(|v| v.filter(|v| !v.trim().is_empty()))
+                .map_err(|_| WebhookSecretKeyError::NotUnicode(name))
+        };
         Self::from_values(
-            read(WEBHOOK_SECRET_KEY_ENV).as_deref(),
-            read(WEBHOOK_SECRET_KEY_ID_ENV).as_deref(),
+            read(WEBHOOK_SECRET_KEY_ENV)?.as_deref(),
+            read(WEBHOOK_SECRET_KEY_ID_ENV)?.as_deref(),
         )
     }
 

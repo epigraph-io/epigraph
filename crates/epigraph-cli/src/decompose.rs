@@ -2177,6 +2177,7 @@ mod tests {
 
     // --- plan gaps: every chosen claim is accounted for ---
 
+    /// A provider that is down, whose error repeats the prompt.
     #[cfg(feature = "db")]
     struct DownLlm;
 
@@ -2194,10 +2195,10 @@ mod tests {
         }
         async fn complete_json(
             &self,
-            _prompt: &str,
+            prompt: &str,
         ) -> Result<serde_json::Value, epigraph_interfaces::LlmError> {
             Err(epigraph_interfaces::LlmError::RequestFailed {
-                message: "503 upstream".into(),
+                message: format!("HTTP 503: {prompt}"),
             })
         }
     }
@@ -2235,7 +2236,11 @@ mod tests {
             gaps.llm_error.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             claims.iter().map(|c| c.claim_id).collect::<Vec<_>>()
         );
-        assert!(gaps.llm_error[0].1.contains("503 upstream"));
+        // What is printed and kept of it says why, without the claims' text.
+        for (_, why) in &gaps.llm_error {
+            assert!(why.contains("HTTP 503"), "{why}");
+            assert!(!why.contains("compound"), "{why}");
+        }
     }
 
     #[test]

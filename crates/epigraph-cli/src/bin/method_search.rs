@@ -1,8 +1,12 @@
 //! Finds the methods of a hypothesis's experiments that lack evidence, and asks
 //! the model for leads on each.
 //!
-//! Usage: method_search <hypothesis_id> [--gaps-only]
+//! Usage: method_search --agent-id UUID <hypothesis_id> [--gaps-only]
 //!                       [--gap "PEG-silane SAM on HfO2"]
+//!
+//! It runs as the agent it names, on a connection stamped with that agent's
+//! viewer ([`epigraph_cli::agent_session`]): a hypothesis the agent cannot read
+//! is not found, and a method is scored on the claims the agent may read.
 //!
 //! **It stores nothing.** The model is given no search tool and no reference is
 //! looked up, so what it returns is recalled, not found: a paper, a DOI or a
@@ -14,6 +18,7 @@
 //! printed), 1 on an error, 2 on a usage error.
 
 use clap::Parser;
+use epigraph_cli::agent_session::{Access, AgentSession};
 use epigraph_cli::enrichment::llm_client::{create_llm_client, LlmError, LlmProvider};
 use std::io::Write;
 use std::sync::Arc;
@@ -31,6 +36,16 @@ const EXIT_GAPS_REMAIN: i32 = 3;
 struct Args {
     /// Hypothesis claim UUID
     hypothesis_id: Uuid,
+
+    /// The agent the command runs as (required). It reads what this agent may
+    /// read.
+    #[arg(
+        long,
+        env = "EPIGRAPH_AGENT_ID",
+        hide_env_values = true,
+        value_name = "UUID"
+    )]
+    agent_id: Uuid,
 
     /// Only process methods with evidence_score < 0.3
     #[arg(long)]
@@ -57,24 +72,7 @@ async fn main() {
 
     let args = Args::parse();
 
-    // CLI maintenance bin: the operator is the authority and the work is
-    // corpus-wide. See `epigraph_cli::MaintenancePool` for why that earns a
-    // bypass and a request handler does not.
-    //
-    // Built AFTER clap has parsed: an argv error must be reported as an argv
-    // error, not as a connection failure. And `_maint_conn` is held for the
-    // whole run — the lease attests to THAT connection, and the pre-PR-15
-    // template dropped it while the viewer lived on.
-    let maint = epigraph_cli::MaintenancePool::connect("method_search")
-        .await
-        .expect("maintenance pool");
-    let session = maint
-        .viewer(epigraph_db::visibility::SystemReason::SchemaContractTest)
-        .await
-        .expect("maintenance viewer");
-    let viewer = session.viewer();
-    let connect = || create_llm_client("epigraph");
-    let exit_code = match run(&args, maint.pool(), viewer, connect, &mut std::io::stdout()).await {
+    let exit_code = match connect_and_run(&args).await {
         Ok(Outcome::NoGaps) => 0,
         Ok(Outcome::GapsRemain) => EXIT_GAPS_REMAIN,
         Err(e) => {
@@ -85,6 +83,12 @@ async fn main() {
     std::process::exit(exit_code);
 }
 
+async fn connect_and_run(args: &Args) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let session = AgentSession::from_env(args.agent_id).await?;
+    let connect = || create_llm_client("epigraph");
+    run(args, &session, connect, &mut std::io::stdout()).await
+}
+
 /// Print each gap and the model's leads for it to `out`. Reads the graph and
 /// writes nothing to it. `connect` is called only when there is a gap.
 ///
@@ -93,30 +97,37 @@ async fn main() {
 /// usable answer for one of the gaps (after the others were printed).
 async fn run(
     args: &Args,
-    pool: &sqlx::PgPool,
-    viewer: &epigraph_db::visibility::Viewer,
+    session: &AgentSession,
     connect: impl FnOnce() -> Result<Arc<dyn LlmProvider>, LlmError>,
     out: &mut impl Write,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let mut read = session.read().await?;
+    session
+        .require_hypothesis(&mut read, args.hypothesis_id, Access::Read)
+        .await?;
+
     // 1. Load hypothesis
     let (statement,): (String,) = sqlx::query_as("SELECT content FROM claims WHERE id = $1")
         .bind(args.hypothesis_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *read)
         .await
         .map_err(|e| format!("Hypothesis {}: {e}", args.hypothesis_id))?;
 
     // 2. Load methods for hypothesis's experiments
     let experiments =
-        epigraph_db::ExperimentRepository::get_for_hypothesis(pool, args.hypothesis_id).await?;
+        epigraph_db::ExperimentRepository::get_for_hypothesis(&mut *read, args.hypothesis_id)
+            .await?;
 
     let mut gaps: Vec<(String, f64)> = Vec::new(); // (method name, evidence_score)
 
     for exp in &experiments {
         if let Some(method_ids) = &exp.method_ids {
             for mid in method_ids {
-                if let Some(method) = epigraph_db::MethodRepository::get(pool, *mid).await? {
+                if let Some(method) = epigraph_db::MethodRepository::get(&mut *read, *mid).await? {
                     let evidence = epigraph_db::MethodRepository::get_evidence_strength(
-                        pool, viewer, method.id,
+                        &mut *read,
+                        session.viewer(),
+                        method.id,
                     )
                     .await?;
                     let score = evidence.avg_belief;
@@ -129,6 +140,9 @@ async fn run(
             }
         }
     }
+
+    // No connection is held while the model answers.
+    drop(read);
 
     if gaps.is_empty() {
         writeln!(
@@ -179,7 +193,7 @@ Focus on: specific concentrations, temperatures, thicknesses, performance metric
 Return at most 8 leads."#,
         );
 
-        tracing::info!("Asking for leads on: {gap_desc}");
+        tracing::info!("Asking for leads for hypothesis {}", args.hypothesis_id);
         let response = match client.complete_json(&prompt).await {
             Ok(v) => v,
             Err(e) => {
@@ -249,9 +263,10 @@ mod viewer_fixture;
 
 #[cfg(test)]
 mod tests {
-    use super::{run, Args, Outcome};
+    use super::{run, AgentSession, Args, Outcome};
     use crate::viewer_fixture as fixture;
     use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider, MockLlmClient};
+    use epigraph_db::SessionGucMode;
     use sqlx::PgPool;
     use std::sync::Arc;
     use uuid::Uuid;
@@ -293,19 +308,31 @@ mod tests {
         .expect("count the graph")
     }
 
+    /// `agent`'s session, as the command opens it: on the test database, with
+    /// every connection in the application role.
+    async fn session(pool: &PgPool, agent: Uuid) -> AgentSession {
+        let url = fixture::database_url_for(pool).await;
+        let joint = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{joint}options[role]=epigraph_app");
+        AgentSession::connect(&url, SessionGucMode::Session, agent)
+            .await
+            .expect("the agent's session")
+    }
+
     async fn search(
         pool: &PgPool,
+        agent: Uuid,
         hypothesis_id: Uuid,
         connect: impl FnOnce() -> Result<Arc<dyn LlmProvider>, LlmError>,
     ) -> (Result<Outcome, String>, String) {
-        let (_scoped, viewer) = fixture::bypass(pool).await;
         let args = Args {
             hypothesis_id,
+            agent_id: agent,
             gaps_only: false,
             gap: None,
         };
         let mut printed = Vec::new();
-        let outcome = run(&args, pool, &viewer, connect, &mut printed)
+        let outcome = run(&args, &session(pool, agent).await, connect, &mut printed)
             .await
             .map_err(|e| e.to_string());
         (outcome, String::from_utf8(printed).expect("utf-8"))
@@ -325,7 +352,7 @@ mod tests {
             {"doi": "10.1000/no-content"},
         ]);
         let before = graph(&pool).await;
-        let (outcome, printed) = search(&pool, hypothesis, || {
+        let (outcome, printed) = search(&pool, agent, hypothesis, || {
             Ok(Arc::new(MockLlmClient::with_responses(vec![answer])))
         })
         .await;
@@ -345,13 +372,47 @@ mod tests {
     /// A model that did not answer is an error, not a gap report.
     #[sqlx::test(migrations = "../../migrations")]
     async fn a_model_that_gives_no_answer_is_an_error(pool: PgPool) {
-        let (_, hypothesis) = seed_gap(&pool).await;
-        let (outcome, _) = search(&pool, hypothesis, || {
+        let (agent, hypothesis) = seed_gap(&pool).await;
+        let (outcome, _) = search(&pool, agent, hypothesis, || {
             let client = MockLlmClient::new();
             client.set_malformed(true);
             Ok(Arc::new(client))
         })
         .await;
         assert!(outcome.is_err_and(|e| e.contains("spin coating")));
+    }
+
+    /// A method is scored on the claims the agent may read: evidence private to
+    /// a group fills the gap for a member and not for anyone else. To an agent
+    /// that cannot read the hypothesis, it does not exist.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_run_sees_what_its_agent_may_read(pool: PgPool) {
+        let (member, hypothesis) = seed_gap(&pool).await;
+        let (other, group) = fixture::seed_agent_with_group(&pool, "method-evidence").await;
+        let evidence = fixture::seed_group_claim(&pool, other, group, "private evidence").await;
+        sqlx::query("UPDATE claims SET truth_value = 0.9, pignistic_prob = NULL WHERE id = $1")
+            .bind(evidence)
+            .execute(&pool)
+            .await
+            .expect("set the truth value");
+        sqlx::query("UPDATE methods SET source_claim_ids = ARRAY[$1]")
+            .bind(evidence)
+            .execute(&pool)
+            .await
+            .expect("cite the evidence");
+        let empty = || -> Result<Arc<dyn LlmProvider>, LlmError> {
+            Ok(Arc::new(MockLlmClient::with_responses(vec![
+                serde_json::json!([]),
+            ])))
+        };
+        let (outcome, _) = search(&pool, other, hypothesis, empty).await;
+        assert_eq!(outcome, Ok(Outcome::NoGaps));
+        let (outcome, _) = search(&pool, member, hypothesis, empty).await;
+        assert_eq!(outcome, Ok(Outcome::GapsRemain));
+
+        let private = fixture::seed_group_claim(&pool, other, group, "private hypothesis").await;
+        let (outcome, printed) = search(&pool, member, private, empty).await;
+        assert!(outcome.is_err_and(|e| e.contains(&format!("hypothesis {private} not found"))));
+        assert_eq!(printed, "");
     }
 }

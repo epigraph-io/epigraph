@@ -2175,7 +2175,8 @@ pub struct NeedingEmbeddingsQuery {
 /// GET /api/v1/claims/needing-embeddings
 ///
 /// Returns claims with NULL embeddings for the caller to process
-/// through an embedding service and write back.
+/// through an embedding service and write back. A claim that is due to be
+/// sealed is not among them.
 ///
 /// # Authorization
 ///
@@ -2238,11 +2239,12 @@ pub async fn find_claims_needing_embeddings(
     // mutably and the viewer immutably at the same moment, which one `&mut`
     // borrow of the session cannot otherwise express.
     let (maint_conn, viewer) = session.split();
-    let claims = ClaimRepository::find_claims_needing_embeddings(&mut *maint_conn, viewer, limit)
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: e.to_string(),
-        })?;
+    let claims =
+        ClaimRepository::find_claims_needing_embeddings(&mut *maint_conn, viewer, &[], limit)
+            .await
+            .map_err(|e| ApiError::DatabaseError {
+                message: e.to_string(),
+            })?;
 
     Ok(Json(serde_json::json!({
         "claims": claims.iter().map(|(id, content)| {

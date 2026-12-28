@@ -75,6 +75,22 @@ same order.
 One whose source can hold no belief (a thesis, section or paragraph that
 nothing supports) is not counted.
 
+**A belief write that fails.** An atom's mass function or an edge factor whose
+write fails is undone alone and listed in `belief_write_failures` (`kind`:
+`claim` or `edge`, and its `id`). No factor is taken from a claim that is
+incomplete for it, or from any claim the document's relationships lead to from
+there: those relationships stay in `edges_missing_factor` until a re-ingest
+completes the claim. An atom's write refused because its mass function was
+retracted (RT07) is listed too, but holds nothing back. A batch that loses a lock conflict
+is repeated a few times first; when the conflict outlasts that, the wiring ends
+there and `belief_wiring_stopped` says `lock_conflict` (`error` for any other
+cause). A conflict in the walk itself is not repeated: the call fails with
+`lock_conflict: true`, nothing of the document is stored, and it can be sent
+again. A factor is taken once: when a re-ingest adds to
+a belief that a stored factor was taken from, `edges_outdated_factor` counts
+that factor, and only that ingest can count it. The three fields are left out
+when there is nothing to report.
+
 **Which claim an atom resolves to.** A public ingest resolves an atom only to
 an existing PUBLIC claim with the same text: a current one before a retired
 one, then the one this document already asserts, then the one under the id
@@ -152,7 +168,10 @@ field is the document_key to query and label with.
 check the call returns `{status: 'queued', paper_id, document_key, title}`
 and a background task writes everything, the paper row included. `paper_id`
 is the id that row has or will have; `title` is the title the row holds,
-which an earlier ingest may have set. The task is all-or-nothing too, but a
+which an earlier ingest may have set, or the one this ingest gives it (`null`
+when the paper has none and belongs to a group you do not write: an ingest
+changes no field of such a paper, and the waited answers' `paper_title` is
+`null` for it too). The task is all-or-nothing too, but a
 failure reaches only the server log (nothing is written, and retrying is
 safe). To confirm a queued ingest landed, compare
 `query_paper(document_key)`'s `claim_count` before and after: a new document
@@ -215,7 +234,11 @@ ingest of this paper row fixes it (each scope's copy of a paper has its own
 row and so its own digest). A later Tier-1 ingest of different text into the
 same row still completes, the row keeps the
 first digest, and the result carries `source_digest_mismatch {stored,
-computed}` (with `wait: false` only the server log shows it). A Tier-2 ingest
+computed}` (with `wait: false` only the server log shows it). Only an agent
+that writes the paper's owner group records a digest: a Tier-1 ingest by
+another onto a paper that has none completes, and the result carries
+`source_digest_not_recorded: true` (with `wait: false` only the server log
+shows it). A Tier-2 ingest
 (no `source_text`) records nothing, and so does a chunked ingest
 (`source.metadata.chapter_index`): a chunk's text is not the whole document.
 
@@ -260,7 +283,7 @@ thesis, sections and paragraphs and ignores atom fields.
 - Every claim the walk writes or converges on gets a
   `paper -ingested_claim-> claim` record, as in `ingest_document_inline`.
 - With `source_text` it records the paper's source digest, and answers
-  `source_digest_mismatch`, as in
+  `source_digest_mismatch` or `source_digest_not_recorded`, as in
   [ingest_document_inline](#ingest_document_inline).
 - Authors: see [Document authors](#document-authors). Give the same
   `agent_id` on the spine call and on the `ingest_document_inline` call: a
@@ -324,9 +347,9 @@ A later paper that spells the author otherwise is ingested as usual and does
 not rename the node: the entry reports the node's name in `stored_name`, so
 check then that the ORCID is that person's. `query_paper`, a claim's `paper`
 block and `GET /api/v1/papers` list each paper's author under that paper's own
-spelling; the agent card and the graph views show the node's name. An
-administrator (`agents:write` with `claims:admin`) corrects the name of a
-public node with `PUT /api/v1/agents/:id`.
+spelling; the agent card and the graph views show the node's name. No route
+renames an author node: `PUT /api/v1/agents/:id` changes the caller's own
+record only, for an administrator too.
 
 **Refused before any write:** an unknown id, a system identity, a role node,
 an id on a placeholder name, the same id twice, an id that is another entry's

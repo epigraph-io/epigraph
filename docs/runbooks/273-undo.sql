@@ -12,6 +12,11 @@
 -- routes and tools through 309/343 and calls 273 only from
 -- `GET /api/v1/groups/:id`.
 --
+-- IF MIGRATION 541 IS APPLIED, run docs/runbooks/541-undo.sql FIRST: 541's two
+-- guards on `privatization_plans` read this roster, and every new plan and
+-- approval fails (42883) without it. The binaries' own privatization checks
+-- read it too.
+--
 -- WHAT IT DOES: drops the function. 273 changes nothing else (no table, no
 -- other body, no grant on anything else).
 --

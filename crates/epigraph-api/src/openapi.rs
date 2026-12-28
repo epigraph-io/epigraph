@@ -581,7 +581,8 @@ async fn search_agents_doc() {}
 /// `candidate` (it waits for review) or `rejected`. Any writer of such a group
 /// can make a claim name a commit, so it is no proof that a claim is the
 /// commit's. The packet's own checks (its signature where one is required, its
-/// content) are not part of the answer.
+/// content) are not part of the answer. Where agent scopes are enforced it is
+/// for a packet with evidence, and one with labels only when `labels` says so.
 /// Scope `claims:write`.
 #[utoipa::path(
     get,
@@ -592,6 +593,7 @@ async fn search_agents_doc() {}
         ("public_key" = Option<String>, Query, description = "The author's Ed25519 public key (64 hex characters), registered or not"),
         ("idempotency_key" = Option<String>, Query, description = "A packet's claim.idempotency_key, answered by `stored`"),
         ("commit_hashes" = Option<String>, Query, description = "Up to 100 full commit hashes, separated by commas, answered by `commit_claims`"),
+        ("labels" = Option<bool>, Query, description = "Whether the packet carries claim.labels"),
     ),
     responses(
         (status = 200, description = "The verdict"),

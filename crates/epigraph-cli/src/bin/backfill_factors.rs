@@ -60,6 +60,16 @@
 //! target for nothing, and the verify would count it as a rewrite.
 //! `--rewrite-unchanged` opts out, for predict and apply alike.
 //!
+//! Listed links (`--phase missing-factors --edges-from <list>`, never part of
+//! `all`): give each listed link the factor and the belief entry it misses,
+//! and touch no other link. It is a DRY RUN unless `--apply` is given: the
+//! same work in one transaction, printed link by link and rolled back.
+//! `--apply` WRITES NO UNDO RECORD: save a copy of the affected factor and
+//! belief rows first (docs/runbooks/factor-audit.md names them). It refuses
+//! (exit 2) when the calibration file did not load. A link that repeats one
+//! which holds the entry gets none. Take the list from a `factor-audit` manifest's header (`uncoupled_edge_ids`,
+//! `edge_entry_missing_ids`); see `epigraph_cli::missing_factors`.
+//!
 //! A flag that would do nothing in the chosen mode is refused (exit 2) rather
 //! than ignored: `--limit`, `--offset` and `--written-before` on a targeted
 //! run, `--max-passes` without `--until-fixed` (one pass), `--snapshot` and
@@ -92,6 +102,7 @@ use epigraph_cli::edge_rewire::{
     running_binary_sha256, seed_from_waves, TargetedRunOptions, DEFAULT_EPSILON,
     DEFAULT_MAX_PASSES,
 };
+use epigraph_cli::missing_factors::run_missing_factors;
 use epigraph_db::visibility::Viewer;
 use epigraph_service::ds_auto::{self, EdgeFactorOutcome};
 use sqlx::{Acquire, PgPool};
@@ -113,9 +124,15 @@ struct Cli {
     /// phases page separately, and not in targeted mode.
     #[arg(long)]
     offset: Option<usize>,
-    /// Log what would be written without persisting
+    /// Log what would be written without persisting (the default of
+    /// missing-factors)
     #[arg(long)]
     dry_run: bool,
+    /// missing-factors only: write. Without it that phase is a dry run.
+    /// Writes no undo record: save a copy of the affected factor and belief
+    /// rows first (docs/runbooks/factor-audit.md)
+    #[arg(long, conflicts_with = "dry_run")]
+    apply: bool,
     /// rewire-edges only: rewrite only edge-factor rows last written before
     /// this RFC 3339 instant (e.g. the deploy time of the new BBA shape)
     #[arg(long)]
@@ -131,7 +148,8 @@ struct Cli {
     #[arg(long, num_args = 1.., value_name = "WAVE_FILE")]
     sources_from_waves: Vec<PathBuf>,
     /// rewire-edges, targeted: the accepted edge list (one edge id per line;
-    /// blank and `#` lines ignored). Required for a real targeted run.
+    /// blank and `#` lines ignored). Required for a real targeted run, and
+    /// for missing-factors, where it is the links to repair.
     #[arg(long)]
     edges_from: Option<PathBuf>,
     /// rewire-edges, targeted, --dry-run: write the predict report here
@@ -188,9 +206,18 @@ fn argv_problem(cli: &Cli) -> Option<String> {
         (!flags.is_empty())
             .then(|| format!("{} {why}; refused rather than ignored", flags.join(", ")))
     };
+    if cli.phase != Phase::MissingFactors {
+        if let Some(p) = refuse(
+            named(&[(cli.apply, "--apply")]),
+            "applies only to --phase missing-factors (the other phases write unless --dry-run)",
+        ) {
+            return Some(p);
+        }
+    }
     if cli.sources_from_waves.is_empty() {
+        let listed = cli.phase == Phase::MissingFactors;
         let targeted_only = named(&[
-            (cli.edges_from.is_some(), "--edges-from"),
+            (cli.edges_from.is_some() && !listed, "--edges-from"),
             (cli.predict_json.is_some(), "--predict-json"),
             (cli.snapshot.is_some(), "--snapshot"),
             (cli.edge_rows.is_some(), "--edge-rows"),
@@ -202,6 +229,20 @@ fn argv_problem(cli: &Cli) -> Option<String> {
         ]);
         if let Some(p) = refuse(targeted_only, "need targeted mode (--sources-from-waves)") {
             return Some(p);
+        }
+        if listed {
+            if cli.edges_from.is_none() {
+                return Some("--phase missing-factors needs --edges-from".into());
+            }
+            if let Some(p) = refuse(
+                named(&[
+                    (cli.limit.is_some(), "--limit"),
+                    (cli.offset.is_some(), "--offset"),
+                ]),
+                "page the phases that select for themselves (missing-factors takes its list whole)",
+            ) {
+                return Some(p);
+            }
         }
         if let Some(p) = refuse(
             named(&[(
@@ -280,6 +321,20 @@ enum Phase {
     Edges,
     /// Rewrite already-wired edge-factor BBAs (not part of `all`)
     RewireEdges,
+    /// Give the links of `--edges-from` the factor and the belief entry they
+    /// miss (not part of `all`; a dry run unless `--apply`)
+    MissingFactors,
+}
+
+impl Cli {
+    /// Whether this run commits nothing.
+    fn writes_nothing(&self) -> bool {
+        if self.phase == Phase::MissingFactors {
+            !self.apply
+        } else {
+            self.dry_run
+        }
+    }
 }
 
 #[tokio::main]
@@ -304,22 +359,26 @@ async fn main() {
     for warning in epigraph_engine::calibration::CalibrationConfig::startup_warnings() {
         tracing::warn!("calibration: {warning}");
     }
-    if !cli.sources_from_waves.is_empty() {
+    let refused_run = if !cli.sources_from_waves.is_empty() {
+        Some("a targeted rewire")
+    } else if cli.phase == Phase::MissingFactors && cli.apply {
+        Some("--phase missing-factors --apply")
+    } else {
+        None
+    };
+    if let Some(run) = refused_run {
         // A calibration that did not load would weight every row under the
-        // wrong vocabulary (backlog d83b998a): a targeted run refuses.
+        // wrong vocabulary (backlog d83b998a): these runs refuse.
         let problems = epigraph_engine::calibration::CalibrationConfig::startup_problems();
         if !problems.is_empty() {
-            eprintln!(
-                "backfill_factors: refusing a targeted rewire: {}",
-                problems.join("; ")
-            );
+            eprintln!("backfill_factors: refusing {run}: {}", problems.join("; "));
             std::process::exit(2);
         }
     }
 
     // Before the database: a writing run must show its belief modes match the
     // API's (SPEC §10.2). A dry run writes nothing and is exempt.
-    let intent = if cli.dry_run {
+    let intent = if cli.writes_nothing() {
         RunIntent::WritesNothing
     } else {
         RunIntent::Writes
@@ -377,6 +436,13 @@ async fn run(
         println!("edge phase: {summary}");
         summary.print_paging("edge", limit, offset, cli.dry_run);
         failed += summary.failed;
+    }
+    if let (Phase::MissingFactors, Some(list)) = (cli.phase, &cli.edges_from) {
+        let report = run_missing_factors(&pool, viewer, &read_edge_list(list)?, cli.apply)
+            .await
+            .map_err(|e| format!("missing-factors: {e:#}"))?;
+        println!("{report}");
+        return Ok(0);
     }
     if cli.phase == Phase::RewireEdges && !cli.sources_from_waves.is_empty() {
         return run_targeted(&cli, &pool, viewer).await;

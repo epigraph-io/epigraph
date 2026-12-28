@@ -606,6 +606,11 @@ fn name_key(name: &str) -> [u8; 32] {
     epigraph_crypto::did_key::did_key_for_author(None, name).1
 }
 
+/// The key a workflow stores a public author of `name` under.
+fn own_key(name: &str) -> [u8; 32] {
+    epigraph_crypto::did_key::group_author_key(None, name)
+}
+
 async fn agent_with_key(pool: &PgPool, key: &[u8; 32]) -> Option<Uuid> {
     sqlx::query_scalar("SELECT id FROM agents WHERE public_key = $1")
         .bind(key.as_slice())
@@ -802,7 +807,7 @@ async fn workflow_ingest_skips_an_author_naming_the_system_identity(pool: PgPool
     for state in RESERVED_STATES {
         enter(&pool, s, state).await;
         ingest_workflow_authors(&pool, &["Ada Lovelace", RESERVED_AUTHOR]).await;
-        let ada = agent_with_key(&pool, &name_key("Ada Lovelace"))
+        let ada = agent_with_key(&pool, &own_key("Ada Lovelace"))
             .await
             .expect("control: the Ada agent exists");
         assert!(
@@ -915,7 +920,7 @@ async fn an_author_resolving_to_a_registered_agent_is_never_adopted(pool: PgPool
     assert!(fixture::register_system_agent(&pool, n).await);
 
     ingest_workflow_authors(&pool, &["Ada Lovelace", "Some Name"]).await;
-    let ada = agent_with_key(&pool, &name_key("Ada Lovelace"))
+    let ada = agent_with_key(&pool, &own_key("Ada Lovelace"))
         .await
         .expect("control: the Ada agent exists");
     assert!(

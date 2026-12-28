@@ -21,6 +21,7 @@ pub mod epoch;
 pub mod errors;
 pub mod hasher;
 pub mod key_exchange;
+pub mod log_tag;
 pub mod signer;
 pub mod verifier;
 
@@ -41,6 +42,7 @@ pub use key_exchange::{
     ecdh_shared_secret, ed25519_to_x25519_public, ed25519_to_x25519_secret, unwrap_group_key,
     wrap_group_key,
 };
+pub use log_tag::log_tag;
 pub use signer::AgentSigner;
 pub use verifier::SignatureVerifier;
 

@@ -353,6 +353,22 @@ pub struct AgentPublicProfile {
 /// with `key_kind: "seed-derived"`).
 pub const KEY_KIND_SEED_DERIVED: &str = "seed-derived";
 
+/// The `agents.properties` field that records, for a public identifier stored
+/// while another row held its key, which key it stands for (lower-case hex).
+///
+/// Only [`AgentRepository::create_public_identifier_conn`] writes it, with the
+/// row. No route, tool or import stores a caller's `properties` on an agent,
+/// and `tests/agent_name_disclosure_lint.rs` reviews every statement that
+/// writes the column, so the field is the server's own word.
+pub const STANDS_FOR_KEY: &str = "stands_for_key";
+
+/// The `properties` of the node that stands for `key`.
+fn stands_for(key: &[u8; 32]) -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert(STANDS_FOR_KEY.to_string(), hex::encode(key).into());
+    properties.into()
+}
+
 /// `agents.display_name` is `varchar(255)`.
 const DISPLAY_NAME_MAX_CHARS: usize = 255;
 
@@ -720,6 +736,16 @@ impl AgentRepository {
         conn: &mut sqlx::PgConnection,
         agent: &Agent,
     ) -> Result<Agent, DbError> {
+        Self::insert_seed_derived_conn(conn, agent, serde_json::json!({})).await
+    }
+
+    /// The INSERT of [`Self::create_seed_derived_conn`], with the row's
+    /// `properties`.
+    async fn insert_seed_derived_conn(
+        conn: &mut sqlx::PgConnection,
+        agent: &Agent,
+        properties: serde_json::Value,
+    ) -> Result<Agent, DbError> {
         type Row = (
             Uuid,
             Vec<u8>,
@@ -732,8 +758,8 @@ impl AgentRepository {
         let id: Uuid = agent.id.into();
         let row: Row = sqlx::query_as(
             "INSERT INTO agents (id, public_key, display_name, created_at, updated_at, labels, \
-                                 orcid, ror_id, key_kind) \
-             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8) \
+                                 orcid, ror_id, key_kind, properties) \
+             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9) \
              RETURNING id, public_key, display_name, created_at, labels, orcid, ror_id",
         )
         .bind(id)
@@ -744,6 +770,7 @@ impl AgentRepository {
         .bind(agent.orcid.as_deref())
         .bind(agent.ror_id.as_deref())
         .bind(KEY_KIND_SEED_DERIVED)
+        .bind(properties)
         .fetch_one(&mut *conn)
         .await
         .map_err(|err| {
@@ -769,6 +796,134 @@ impl AgentRepository {
             ror_id,
         )
         .await
+    }
+
+    /// The public node the server itself stored under `key`, a hash no private
+    /// key is known for (`did_key::group_author_key` of a name,
+    /// `did_key::group_organization_key`). Such a key is never proven, so
+    /// `POST /api/v1/agents` stores no `seed-derived` row under it and a row of
+    /// another kind is not the server's. When another row holds the key, the
+    /// node is the one that records it as its [`STANDS_FOR_KEY`].
+    ///
+    /// # Errors
+    /// `DbError::QueryFailed` if the read fails.
+    pub async fn public_identifier_conn(
+        conn: &mut sqlx::PgConnection,
+        key: &[u8; 32],
+    ) -> Result<Option<Uuid>, DbError> {
+        let held: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM agents \
+              WHERE public_key = $1 AND scope_group_id IS NULL AND key_kind = $2",
+        )
+        .bind(key.as_slice())
+        .bind(KEY_KIND_SEED_DERIVED)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if held.is_some() {
+            return Ok(held);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM agents \
+              WHERE properties @> $1 AND scope_group_id IS NULL AND key_kind = $2 \
+              ORDER BY created_at, id LIMIT 1",
+        )
+        .bind(stands_for(key))
+        .bind(KEY_KIND_SEED_DERIVED)
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
+    /// Store `agent` as a public identifier ([`Self::create_seed_derived_conn`])
+    /// under its key or, when another row holds that key, under the public half
+    /// of a fresh keypair whose secret is dropped here, with the key it stands
+    /// for recorded ([`STANDS_FOR_KEY`]). [`Self::public_identifier_conn`] finds
+    /// it either way.
+    ///
+    /// Two calls at once for one held key would store two nodes: call it under
+    /// the name's lock, after looking again.
+    ///
+    /// # Errors
+    /// As [`Self::create_seed_derived_conn`].
+    pub async fn create_public_identifier_conn(
+        conn: &mut sqlx::PgConnection,
+        mut agent: Agent,
+    ) -> Result<Uuid, DbError> {
+        use sqlx::Acquire;
+        let mut sp = conn.begin().await?;
+        match Self::create_seed_derived_conn(&mut sp, &agent).await {
+            Ok(created) => {
+                sp.commit().await?;
+                return Ok(created.id.into());
+            }
+            Err(DbError::DuplicateKey { .. }) => sp.rollback().await?,
+            Err(e) => return Err(e),
+        }
+        let properties = stands_for(&agent.public_key);
+        agent.public_key = epigraph_crypto::AgentSigner::generate().public_key();
+        Ok(Self::insert_seed_derived_conn(conn, &agent, properties)
+            .await?
+            .id
+            .into())
+    }
+
+    /// The public node of the organization `org_name`, and whether this call
+    /// created it. The node is stored under a key of the organization's own
+    /// (`did_key::group_organization_key`), by the name's
+    /// `did_key::author_name_identity`.
+    ///
+    /// A node from before that key was used here is under the key derived from
+    /// `org:<name>`, which is one key for several names and an author's key for
+    /// others: it is taken only when it is an identifier labelled
+    /// `organization` and nothing else, that has exactly this name and no ROR id
+    /// or ORCID, as the server stored it.
+    ///
+    /// # Errors
+    /// As [`Self::create_seed_derived_conn`], or `DbError::QueryFailed` if a
+    /// read or the lock fails.
+    pub async fn find_or_create_public_organization_conn(
+        conn: &mut sqlx::PgConnection,
+        org_name: &str,
+    ) -> Result<(Uuid, bool), DbError> {
+        use epigraph_crypto::did_key;
+        let stored = format!("org:{}", did_key::author_name_identity(org_name));
+        let key = did_key::group_organization_key(org_name);
+        if let Some(id) = Self::public_organization_conn(conn, &key, &stored).await? {
+            return Ok((id, false));
+        }
+        // Another request may be creating it: wait for that one, and look again.
+        let lock = crate::repos::IngestAuthorRepository::name_lock(None, &stored);
+        crate::repos::IngestAuthorRepository::lock_identities_conn(conn, &[lock]).await?;
+        if let Some(id) = Self::public_organization_conn(conn, &key, &stored).await? {
+            return Ok((id, false));
+        }
+        let mut agent = Agent::new(key, Some(stored));
+        agent.labels = vec!["organization".to_string()];
+        Ok((
+            Self::create_public_identifier_conn(conn, agent).await?,
+            true,
+        ))
+    }
+
+    async fn public_organization_conn(
+        conn: &mut sqlx::PgConnection,
+        key: &[u8; 32],
+        stored: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        if let Some(id) = Self::public_identifier_conn(conn, key).await? {
+            return Ok(Some(id));
+        }
+        let derived = epigraph_crypto::did_key::keypair_from_name(stored).public_key();
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM agents \
+              WHERE public_key = $1 AND scope_group_id IS NULL AND key_kind = $2 \
+                AND display_name = $3 AND labels = ARRAY['organization'] \
+                AND ror_id IS NULL AND orcid IS NULL",
+        )
+        .bind(derived.as_slice())
+        .bind(KEY_KIND_SEED_DERIVED)
+        .bind(stored)
+        .fetch_optional(&mut *conn)
+        .await?)
     }
 
     /// The id of `owner_group_id`'s own author node for the name whose
@@ -2836,6 +2991,37 @@ impl AgentRepository {
         .bind(writer)
         .bind(group_id)
         .bind(author)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Refuse a session whose principal's declared agent scopes in `group_id`
+    /// do not admit every kind of row `POST /api/v1/submit/packet` writes
+    /// there: the claim, its evidence and their edges, and for a packet with
+    /// `labels` the labels it sets on the new claim. This asks migration
+    /// 370's row doors' question of the roles those doors ask it of, before
+    /// anything is written.
+    ///
+    /// # Errors
+    /// The doors' own refusal ([`DbError::is_agent_scope_refusal`]), or
+    /// `DbError::QueryFailed` if the call fails.
+    pub async fn require_submit_scopes(
+        conn: &mut sqlx::PgConnection,
+        group_id: Uuid,
+        labels: bool,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "SELECT public.epigraph_require_session_agent_scope($1, c.class) \
+               FROM unnest(ARRAY['claim_write', 'evidence_write', 'edge_write', \
+                                 'label_write']) c(class) \
+              WHERE (c.class <> 'label_write' OR $2) \
+                AND pg_catalog.pg_has_role(current_user, 'epigraph_app', 'USAGE') \
+                AND NOT (SELECT r.rolsuper FROM pg_catalog.pg_roles r \
+                          WHERE r.rolname = current_user)",
+        )
+        .bind(group_id)
+        .bind(labels)
         .execute(&mut *conn)
         .await?;
         Ok(())

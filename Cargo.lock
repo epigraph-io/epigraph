@@ -1767,6 +1767,7 @@ version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "ciborium",
+ "epigraph-crypto",
  "openssl",
  "serde",
  "serde_cbor_2",

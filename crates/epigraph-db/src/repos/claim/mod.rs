@@ -220,6 +220,22 @@ pub const NOT_EMBED_OPTED_OUT_PLAN_CLAIM: &str = "NOT EXISTS ( \
             AND ow.embed_opt_out \
      )";
 
+/// What a backfill does with one selected claim
+/// ([`ClaimRepository::claim_text_to_backfill`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackfillText {
+    /// Send this text.
+    Send(String),
+    /// The claim is due to be sealed and was not named: send nothing.
+    Held,
+    /// The claim is no longer owed a vector.
+    NotOwed,
+}
+
+/// A claim held for a planned seal, and when the hold ends by itself (`None` if
+/// only a seal, an unseal or a revert ends it).
+pub type HeldClaim = (Uuid, Option<DateTime<Utc>>);
+
 /// Whether a claim with these `labels` and `properties` is telemetry-shaped,
 /// and so outside the embedded population: it carries the exact label
 /// `telemetry`, or its `properties` is a JSON object with a non-null `event`
@@ -2378,7 +2394,7 @@ struct BulkSlots {
     first: i64,
     /// The highest, which is how many the server has.
     last: i64,
-    /// How many it takes.
+    /// How many it holds in the end, those it held before included.
     needed: i64,
 }
 
@@ -2398,6 +2414,27 @@ fn bulk_slots(per_transaction: i64, sessions: i64, locks: usize) -> BulkSlots {
         last,
         needed: fills.min(last - first + 1),
     }
+}
+
+impl BulkSlots {
+    /// How many slots a transaction that holds `held` of them still takes. One
+    /// held below `first` counts too: it stands for locks of the same run.
+    fn still_needed(self, held: usize) -> i64 {
+        let held = i64::try_from(held).unwrap_or(i64::MAX);
+        self.needed.saturating_sub(held).max(0)
+    }
+}
+
+/// The least [`small_lock_share`] of any server, so a writer of one or two
+/// claims, with their texts, asks for no slot and for no setting.
+const LEAST_LOCK_SHARE: usize = 4;
+
+/// How many locks a writer takes without a bulk slot, on a server with
+/// `max_locks_per_transaction` `per_transaction`.
+fn small_lock_share(per_transaction: i64) -> usize {
+    usize::try_from(per_transaction / 4)
+        .unwrap_or(LEAST_LOCK_SHARE)
+        .max(LEAST_LOCK_SHARE)
 }
 
 /// How a writer waits for the dedup locks that a large ingest holds.
@@ -7932,6 +7969,12 @@ impl ClaimRepository {
     /// slot. A slot is an advisory lock, so the API and the MCP servers draw on
     /// one supply. Slots are per database, the lock table is per server.
     ///
+    /// An ingest's locks on the links it adds between stored claims
+    /// ([`crate::repos::edge::EdgeRepository::lock_missing_link_facts`]) draw on
+    /// the same slots, once they are more than a small share by themselves. It
+    /// takes them after claim rows, so it never waits for a slot there: it gets
+    /// them at once or the refusal.
+    ///
     /// The first eighth of the slots (none on a server with fewer than eight) is
     /// for writers that fit in it. One that needs more takes the others, and at
     /// most all of them. A paper larger than that still runs, with no other
@@ -7939,7 +7982,9 @@ impl ClaimRepository {
     /// locks together can then pass the half: they are that paper's own and, at
     /// most, the reserve's, an eighth of the half. Runs that fit in the reserve
     /// use it first and the other slots after it, so many of them can still make
-    /// a very large one wait.
+    /// a very large one wait. A transaction that asks again, for more locks,
+    /// takes only the slots it does not hold yet: one that began in the reserve
+    /// and grows past it keeps those slots and takes the rest above them.
     ///
     /// A writer takes the slots it needs at once if they are free. If not, it
     /// waits for them in ascending order, at most [`Self::BULK_SLOT_WAIT`], and
@@ -8322,10 +8367,7 @@ impl ClaimRepository {
         conn: &mut sqlx::PgConnection,
         wanted: &[(Uuid, i32)],
     ) -> Result<Vec<Uuid>, DbError> {
-        // The least share on any server, so a writer of one or two claims, with
-        // their texts, asks nothing.
-        const LEAST_SHARE: usize = 4;
-        if wanted.len() <= LEAST_SHARE {
+        if wanted.len() <= LEAST_LOCK_SHARE {
             return Ok(Vec::new());
         }
         let mut per_agent: std::collections::BTreeMap<Uuid, usize> =
@@ -8359,10 +8401,7 @@ impl ClaimRepository {
         let limit = Self::MAX_PAIR_LOCKS_PER_AGENT.saturating_sub(others);
         let (whole, pairs) = agents_to_lock_whole(&per_agent, limit);
         let locks = others.saturating_add(pairs).saturating_add(texts);
-        let share = usize::try_from(per_transaction / 4)
-            .unwrap_or(LEAST_SHARE)
-            .max(LEAST_SHARE);
-        if locks <= share {
+        if locks <= small_lock_share(per_transaction) {
             return Ok(whole);
         }
         let slots = bulk_slots(per_transaction, sessions, locks);
@@ -8377,27 +8416,80 @@ impl ClaimRepository {
         Ok(whole)
     }
 
-    /// Take the bulk slots `slots` asks for if that many are free, else none,
-    /// without waiting. A slot this transaction already holds counts as free.
+    /// The bulk slots of `links` link locks that a document ingest is about to
+    /// take beside the pair and text locks it holds ("Bulk slots" on
+    /// [`Self::lock_content_hash_agent`]). Up to a small writer's share they
+    /// need none. Without a wait, because the ingest already holds what the
+    /// holder of a slot may wait for.
+    ///
+    /// # Errors
+    /// [`crate::errors::bulk_claims_refusal`] when too few slots are free;
+    /// `DbError::QueryFailed` if a statement fails.
+    pub(crate) async fn draw_bulk_slots_for_links(
+        conn: &mut sqlx::PgConnection,
+        links: usize,
+    ) -> Result<(), DbError> {
+        if links <= LEAST_LOCK_SHARE {
+            return Ok(());
+        }
+        let (per_transaction, sessions, held): (i64, i64, i64) = sqlx::query_as(
+            "SELECT current_setting('max_locks_per_transaction')::int8, \
+                    current_setting('max_connections')::int8 \
+                    + current_setting('max_prepared_transactions')::int8, \
+                    (SELECT count(*) FROM pg_catalog.pg_locks \
+                      WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 2 \
+                        AND classid::int8 = \
+                            (hashtext('epigraph.claim_dedup')::int8 & 4294967295))",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if links <= small_lock_share(per_transaction) {
+            return Ok(());
+        }
+        let held = usize::try_from(held).unwrap_or(usize::MAX);
+        let slots = bulk_slots(per_transaction, sessions, held.saturating_add(links));
+        if Self::try_bulk_slots(&mut *conn, slots).await? {
+            Ok(())
+        } else {
+            Err(crate::errors::bulk_claims_refusal())
+        }
+    }
+
+    /// Bring this transaction's bulk slots up to the number `slots` asks for if
+    /// enough are free, else take none, without waiting. A slot it already holds
+    /// counts wherever it is: a run that grows past the reserve keeps the slots
+    /// it took there.
     async fn try_bulk_slots(
         conn: &mut sqlx::PgConnection,
         slots: BulkSlots,
     ) -> Result<bool, DbError> {
+        let held: Vec<i64> = sqlx::query_scalar(
+            "SELECT objid::int8 FROM pg_catalog.pg_locks \
+              WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND objsubid = 2 \
+                AND granted \
+                AND classid::int8 = (hashtext('epigraph.claim_dedup_bulk')::int8 & 4294967295)",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        let needed = slots.still_needed(held.len());
         // A rollback to the savepoint gives back an incomplete set.
         let mut savepoint = sqlx::Connection::begin(&mut *conn).await?;
         // `LIMIT` stops at the last slot needed, so no more are taken.
         let taken: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM \
                (SELECT i FROM generate_series($3::int8, $1::int8) AS i \
-                 WHERE pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup_bulk'), i::int4) \
+                 WHERE CASE WHEN i = ANY($4) THEN false ELSE \
+                       pg_try_advisory_xact_lock(hashtext('epigraph.claim_dedup_bulk'), i::int4) \
+                       END \
                  LIMIT $2) t",
         )
         .bind(slots.last)
-        .bind(slots.needed)
+        .bind(needed)
         .bind(slots.first)
+        .bind(&held)
         .fetch_one(&mut *savepoint)
         .await?;
-        if taken == slots.needed {
+        if taken == needed {
             savepoint.commit().await?;
             return Ok(true);
         }
@@ -9449,6 +9541,11 @@ impl ClaimRepository {
     ///
     /// Excludes activity log claims (content starting with known activity prefixes).
     ///
+    /// Excludes a claim that is due to be sealed
+    /// ([`due_to_be_sealed_sql`](super::privatization::due_to_be_sealed_sql)), so
+    /// it does not use up `limit`; [`Self::claims_held_for_sealing`] lists those.
+    /// One named in `send_held` is selected all the same, before the others.
+    ///
     /// # The executor is generic, and that is the point
     ///
     /// This is a corpus-wide maintenance enumerator: it runs under a bypass
@@ -9469,6 +9566,7 @@ impl ClaimRepository {
     pub async fn find_claims_needing_embeddings<'e, E>(
         executor: E,
         viewer: &crate::visibility::Viewer,
+        send_held: &[Uuid],
         limit: i64,
     ) -> Result<Vec<(Uuid, String)>, DbError>
     where
@@ -9490,6 +9588,12 @@ impl ClaimRepository {
         // excluded. Also restrict to current claims: per the embedding
         // invariant, `is_current = false` rows should have `embedding = NULL`
         // by design, so they never "need" an embedding. (backlog a4aaa487)
+        let named_first = if send_held.is_empty() {
+            ""
+        } else {
+            "id = ANY($2) DESC,"
+        };
+        let held = super::privatization::due_to_be_sealed_sql("claims.id");
         let rows: Vec<(Uuid, String)> = sqlx::query_as(&format!(
             r#"
             -- VISIBILITY-EXEMPT: embedding backfill must see every unembedded
@@ -9515,14 +9619,50 @@ impl ClaimRepository {
             WHERE embedding IS NULL
               AND {EMBEDDABLE_POPULATION}
               AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM}
-            ORDER BY created_at
+              AND (id = ANY($2) OR NOT {held})
+            ORDER BY {named_first} created_at
             LIMIT $1
             "#
         ))
         .bind(limit)
+        .bind(send_held)
         .fetch_all(executor)
         .await?;
 
+        Ok(rows)
+    }
+
+    /// The claims [`find_claims_needing_embeddings`](Self::find_claims_needing_embeddings)
+    /// leaves out only because they are due to be sealed, each with the time the
+    /// hold ends by itself: `None`, listed first, if only a seal, an unseal or a
+    /// revert ends it.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn claims_held_for_sealing<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+    ) -> Result<Vec<HeldClaim>, DbError> {
+        debug_assert!(
+            viewer.is_bypass(),
+            "claims_held_for_sealing is a maintenance enumerator; a Scoped viewer here would \
+             leave out the claims its operator is to be told about"
+        );
+        let held = super::privatization::due_to_be_sealed_sql("claims.id");
+        let until = super::privatization::due_to_be_sealed_until_sql("claims.id");
+        let rows = sqlx::query_as(&format!(
+            "-- VISIBILITY-EXEMPT: the held part of the corpus-wide gap that\n\
+             -- `find_claims_needing_embeddings` enumerates; ids and times only.\n\
+             SELECT id, {until} AS until FROM claims \
+              WHERE embedding IS NULL \
+                AND {EMBEDDABLE_POPULATION} \
+                AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
+                AND {held} \
+              ORDER BY until NULLS FIRST, id"
+        ))
+        .fetch_all(executor)
+        .await?;
         Ok(rows)
     }
 
@@ -9645,6 +9785,9 @@ impl ClaimRepository {
     /// for one claim, as of now. A backfill reads each text here just before it
     /// sends it, because its selection can be hours old by then.
     ///
+    /// The text of a claim that is due to be sealed is not read, unless the
+    /// claim is named in `send_held`.
+    ///
     /// Maintenance only: under row security a hidden opted-out workflow would
     /// not exclude its plan.
     ///
@@ -9655,25 +9798,34 @@ impl ClaimRepository {
         executor: E,
         viewer: &crate::visibility::Viewer,
         claim_id: Uuid,
-    ) -> Result<Option<String>, DbError> {
+        send_held: &[Uuid],
+    ) -> Result<BackfillText, DbError> {
         debug_assert!(
             viewer.is_bypass(),
             "claim_text_to_backfill reads every workflow's opt-out; a Scoped viewer's row \
              security would hide an opted-out plan from it"
         );
+        let held = super::privatization::due_to_be_sealed_sql("claims.id");
         let sql = viewer.splice(
             &format!(
-                "SELECT content FROM claims WHERE id = $1 AND embedding IS NULL \
+                "SELECT CASE WHEN id = ANY($2) OR NOT {held} THEN content END \
+                   FROM claims WHERE id = $1 AND embedding IS NULL \
                  AND {EMBEDDABLE_POPULATION} AND {NOT_EMBED_OPTED_OUT_PLAN_CLAIM} \
                  /* {{VISIBILITY:claims}} */"
             ),
-            2,
+            3,
         );
-        let mut q = sqlx::query_scalar::<_, String>(&sql).bind(claim_id);
+        let mut q = sqlx::query_scalar::<_, Option<String>>(&sql)
+            .bind(claim_id)
+            .bind(send_held);
         if let Some(g) = viewer.group_bind() {
             q = q.bind(g);
         }
-        Ok(q.fetch_optional(executor).await?)
+        Ok(match q.fetch_optional(executor).await? {
+            Some(Some(content)) => BackfillText::Send(content),
+            Some(None) => BackfillText::Held,
+            None => BackfillText::NotOwed,
+        })
     }
 
     /// Read a claim's cached CDST classification label (`supported` |

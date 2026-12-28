@@ -146,6 +146,22 @@ impl ServiceError {
         }
     }
 
+    /// The error for a server log line, with its cause and without the caller's
+    /// input: the message of an [`InvalidParams`](Self::InvalidParams) may quote
+    /// the document or name it refuses, and a driver error's `Debug` a row.
+    #[must_use]
+    pub fn log_text(&self) -> String {
+        match self {
+            Self::InvalidParams(_) => {
+                "the input was refused as invalid (its message, which may quote the input, goes \
+                 to a caller that waits for the answer)"
+                    .to_string()
+            }
+            Self::InternalLogged { message, cause } => format!("{message}: {cause}"),
+            e => e.to_string(),
+        }
+    }
+
     /// The [`HttpClass`] an HTTP front end answers this error with.
     #[must_use]
     pub fn http_class(&self) -> HttpClass {

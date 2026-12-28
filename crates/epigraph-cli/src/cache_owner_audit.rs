@@ -503,7 +503,9 @@ async fn audit_claims(
 /// The stored relationships of in-force claim-to-claim edges that the edge
 /// wire treats as epistemic, decided by the engine's own
 /// `restriction_kind_with_profile` (the wire's first gate), not by a list.
-async fn epistemic_relationships(conn: &mut sqlx::PgConnection) -> Result<Vec<String>, String> {
+pub(crate) async fn epistemic_relationships(
+    conn: &mut sqlx::PgConnection,
+) -> Result<Vec<String>, String> {
     let all: Vec<String> = sqlx::query_scalar(&format!(
         "SELECT DISTINCT e.relationship FROM edges e \
           WHERE e.source_type = 'claim' AND e.target_type = 'claim' AND {EDGE_IN_FORCE} \

@@ -45,8 +45,9 @@
 
 use std::collections::HashMap;
 
-use epigraph_db::repos::claim_role::{is_compound_sql, is_procedural_sql};
-use epigraph_db::repos::cluster_neighborhood::{ClusterNeighborhoodRepository, NewNeighborhood};
+use epigraph_db::repos::cluster_neighborhood::{
+    neighborhood_member_sql, ClusterNeighborhoodRepository, NewNeighborhood,
+};
 use epigraph_db::repos::edge::EDGE_IN_FORCE;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -150,14 +151,10 @@ async fn run_one_theme(
         FROM claims c
         LEFT JOIN claim_frames cf ON cf.claim_id = c.id
         WHERE c.theme_id = $1
-          AND c.is_current
-          AND NOT EXISTS (SELECT 1 FROM claim_encryption ce WHERE ce.claim_id = c.id)
-          AND NOT {compound}
-          AND NOT {procedural}
+          AND {member}
         ORDER BY c.id, cf.frame_id
         "#,
-        compound = is_compound_sql("c"),
-        procedural = is_procedural_sql("c"),
+        member = neighborhood_member_sql("c"),
     );
     let atoms: Vec<AtomRow> = sqlx::query_as::<_, AtomRow>(&atoms_sql)
         .bind(theme_id)

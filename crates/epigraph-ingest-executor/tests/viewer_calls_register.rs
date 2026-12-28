@@ -103,7 +103,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["sqlx::query_scalar(SELECT).fetch_all"],
     ),
     // The ingest walk on the author-stamped transaction:
-    // * write: `create_or_get_declaring_conn` (a public author's node) under
+    // * write: `create_public_name_node_conn` (a public author's node) under
     //   `lock_identities_conn`, `create_with_id_or_readable_twin_conn`,
     //   `lock_new_claims` (their dedup locks), the three edge inserts,
     //   `insert_root`, `revive_deprecation_retired`,
@@ -115,6 +115,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     //   `inherited_generation_tenancy` (ids and tenancy pairs of the lineage);
     // * untenanted: `get_by_public_key`, `registered_agent_ids`,
     //   `get_or_create_system_agent`;
+    // * public only: `public_name_node_conn` (before and under the lock) asks
+    //   its marks of public rows alone, so no caller's groups change which
+    //   node a public plan credits;
     // * the refill of an existing public row (migration 414): stamped
     //   `WorkflowRepository::tenancy_of` (the row's own tenancy, on the stamp
     //   that just wrote or found it), authority
@@ -131,7 +134,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "workflow.rs",
         "execute_plan",
         &[
-            "AgentRepository::create_or_get_declaring_conn",
             "AgentRepository::get_by_public_key",
             "ClaimRepository::create_with_id_or_readable_twin_conn",
             "ClaimRepository::default_decl_for_author",
@@ -145,7 +147,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_plan_members_by_definer_signed_conn",
             "EdgeRepository::link_sources_not_written",
             "GroupMembershipRepository::session_admits_group_write_conn",
+            "IngestAuthorRepository::create_public_name_node_conn",
             "IngestAuthorRepository::lock_identities_conn",
+            "IngestAuthorRepository::public_name_node_conn",
+            "IngestAuthorRepository::public_name_node_conn",
             "SystemAgentRepository::registered_agent_ids",
             "WorkflowRepository::find_root_by_canonical",
             "WorkflowRepository::find_root_by_canonical",

@@ -3605,6 +3605,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // report.
     ("epigraph_events_latest_version", 538),
     ("epigraph_event_log_bounds", 538),
+    // 542: stores a match candidate without the verifier's words when a claim of
+    // the pair is sealed. It reads the FORCEd `claim_encryption`: under a
+    // non-member owner a claim whose ciphertext the owner cannot see reads as
+    // unsealed and the words are stored with no error (fails OPEN, silently). The
+    // owner is the control here.
+    ("epigraph_match_candidate_sealed_words", 542),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -7934,6 +7940,8 @@ mod definer_register_tests {
         "epigraph_community_member_clear_folds",
         // 544: the lock of a change of a row's audience against its links.
         "epigraph_audience_change_waits_for_links",
+        // 542: no matcher words about a sealed claim.
+        "epigraph_match_candidate_sealed_words",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

@@ -135,6 +135,9 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
 
+    if let Err(reason) = epigraph_engine::belief_modes::check_unicode() {
+        fail(&reason);
+    }
     // Belief modes (SPEC §10.2, backlog a7ab715d): read once, here, and
     // journalled before anything can stop the run, as the API server does at
     // boot, so the journal shows the modes every job of this run ran under.
@@ -231,7 +234,8 @@ async fn main() {
     let maintenance = scoped.inner().clone();
     let scoped = Arc::new(scoped.with_maintenance_pool(maintenance));
     let queue = epigraph_jobs::PostgresJobQueue::new(scoped.inner().clone());
-    let (embedder, provider) = epigraph_api::embedding_restore::embedding_service_from_env();
+    let (embedder, provider) = epigraph_api::embedding_restore::embedding_service_from_env()
+        .unwrap_or_else(|var| fail(&format!("{var} is set, but is not valid Unicode")));
     let runner = jobs_drain::build_job_runner(
         Arc::clone(&scoped),
         Arc::new(queue.clone()),

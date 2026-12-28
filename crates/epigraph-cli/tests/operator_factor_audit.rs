@@ -2047,3 +2047,103 @@ async fn factor_audit_d2_prefers_the_same_relationship_but_not_for_a_neutral_edg
     std::fs::remove_dir_all(&dir).ok();
     drop_login(&pool, &role).await;
 }
+
+/// A link's belief entry in its edge slot, stored directly.
+async fn entry(pool: &PgPool, link: Uuid, target: Uuid, retracted: bool) {
+    sqlx::query(
+        "INSERT INTO mass_functions (claim_id, frame_id, masses, slot_kind, slot_id, retracted_at, \
+                                     retracted_by, retract_reason) \
+         SELECT $1, f.id, '{\"0\": 0.5, \"0,1\": 0.5}'::jsonb, 'edge', $2, \
+                CASE WHEN $3 THEN now() END, \
+                CASE WHEN $3 THEN (SELECT agent_id FROM claims WHERE id = $1) END, \
+                CASE WHEN $3 THEN 'test' END \
+           FROM frames f ORDER BY f.name LIMIT 1",
+    )
+    .bind(target)
+    .bind(link)
+    .bind(retracted)
+    .execute(pool)
+    .await
+    .expect("seed a belief entry");
+}
+
+/// The audit names the live links that should hold a belief entry of their
+/// own and do not, and none of the links that hold one, had one withdrawn, or
+/// are due none.
+#[sqlx::test(migrations = "../../migrations")]
+async fn factor_audit_names_the_links_without_a_belief_entry(pool: PgPool) {
+    let (role, dsn) = maintenance_login(&pool).await;
+    let (operator, _) = fixture::seed_human_operator(&pool, "operator").await;
+    let c = public_claims(&pool, 15).await;
+    let source = c[0];
+    for believed in [source, c[12]] {
+        exec(
+            &pool,
+            "UPDATE claims SET belief = 0.8, plausibility = 0.9 WHERE id = $1",
+            believed,
+        )
+        .await;
+    }
+    let missing = edge(&pool, source, c[1], "supports", "{}").await;
+    let against = edge(&pool, source, c[2], "CONTRADICTS", "{}").await;
+    let held = edge(&pool, source, c[3], "supports", "{}").await;
+    entry(&pool, held, c[3], false).await;
+    // The same fact again, in the other stored spelling: it is counted.
+    let repeat = edge(&pool, source, c[3], "SUPPORTS", "{}").await;
+    let withdrawn = edge(&pool, source, c[4], "supports", "{}").await;
+    entry(&pool, withdrawn, c[4], true).await;
+    let unmoving = edge(
+        &pool,
+        source,
+        c[5],
+        "supports",
+        r#"{"moves_belief": false}"#,
+    )
+    .await;
+    let retired = edge(&pool, source, c[6], "supports", "{}").await;
+    retract(&pool, retired).await;
+    let candidate = edge(&pool, source, c[7], "supports", "{}").await;
+    as_candidate(&pool, "edges", candidate).await;
+    let from_candidate = edge(&pool, c[12], c[13], "supports", "{}").await;
+    as_candidate(&pool, "claims", c[12]).await;
+    let to_candidate = edge(&pool, source, c[14], "supports", "{}").await;
+    as_candidate(&pool, "claims", c[14]).await;
+    let to_old = edge(&pool, source, c[8], "supports", "{}").await;
+    exec(
+        &pool,
+        "UPDATE claims SET is_current = false WHERE id = $1",
+        c[8],
+    )
+    .await;
+    let neutral = edge(&pool, source, c[9], "relates_to", "{}").await;
+    // Its source holds no belief: nothing to pass on yet.
+    let beliefless = edge(&pool, c[10], c[11], "supports", "{}").await;
+
+    let dir = scratch_dir();
+    let out = dir.join("entries.jsonl");
+    let r = audit(&dsn, operator, ALL, &out, None);
+    assert_eq!(r.code, 0, "{}", r.show());
+    let mut want = vec![missing.to_string(), against.to_string()];
+    want.sort();
+    assert_eq!(
+        manifest_header(&out)["edge_entry_missing_ids"],
+        serde_json::json!(want),
+        "held={held} withdrawn={withdrawn} unmoving={unmoving} retired={retired} \
+         candidate={candidate} from_candidate={from_candidate} to_candidate={to_candidate} \
+         repeat={repeat} to_old={to_old} neutral={neutral} beliefless={beliefless}\n{}",
+        r.show()
+    );
+    let line = r
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("EDGE-ENTRIES-MISSING\t"))
+        .unwrap_or_else(|| panic!("the count: {}", r.show()));
+    assert!(
+        line.starts_with("EDGE-ENTRIES-MISSING\t2\t")
+            && line.contains(" 1 more are due none")
+            && line.contains(" 1 more repeat a link that has one"),
+        "{line}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    drop_login(&pool, &role).await;
+}

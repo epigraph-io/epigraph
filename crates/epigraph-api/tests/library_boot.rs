@@ -137,6 +137,8 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
         "EPIGRAPH_MIGRATE_ON_BOOT",
         "EPIGRAPH_WEBHOOK_SECRET_KEY",
         "EPIGRAPH_WEBHOOK_SECRET_KEY_ID",
+        "OPENAI_API_KEY",
+        "JINA_API_KEY",
     ] {
         std::env::remove_var(unset);
     }
@@ -173,6 +175,30 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
         "{}",
         r.line()
     );
+
+    // A key that is set but is not Unicode is refused by name, without its
+    // value. Read as unset it would start the server without the key.
+    for var in ["EPIGRAPH_JWT_SECRET", "EPIGRAPH_JWT_SIGNING_KEY"] {
+        let r = refused_with(var, OsStr::from_bytes(b"MARKER\xff")).await;
+        assert!(
+            matches!(&r, BootRefusal::NotUnicode(v) if v == var),
+            "{r:?}"
+        );
+        assert!(!r.line().contains("MARKER"), "{}", r.line());
+    }
+    for var in [
+        "EPIGRAPH_WEBHOOK_SECRET_KEY",
+        "EPIGRAPH_WEBHOOK_SECRET_KEY_ID",
+    ] {
+        let r = refused_with(var, OsStr::from_bytes(b"MARKER\xff")).await;
+        assert!(matches!(r, BootRefusal::WebhookSecretKey(_)), "{r:?}");
+        assert!(
+            r.line().contains(&format!("{var} is not valid Unicode")),
+            "{}",
+            r.line()
+        );
+        assert!(!r.line().contains("MARKER"), "{}", r.line());
+    }
 
     // A database URL that is not UTF-8 is refused without its text.
     let r = refused_with(
@@ -237,6 +263,18 @@ async fn an_embedder_gets_the_servers_refusals_and_a_router_with_its_extension(p
     );
     let r = refused_with("EPIGRAPH_API_SIGNING_KEY_FILE", "/nonexistent/key").await;
     assert!(matches!(r, BootRefusal::EdgeSigner(_)), "{r:?}");
+    for var in [
+        "EPIGRAPH_API_SIGNING_KEY_FILE",
+        "OPENAI_API_KEY",
+        "JINA_API_KEY",
+    ] {
+        let r = refused_with(var, OsStr::from_bytes(b"/MARKER\xff")).await;
+        assert!(
+            matches!(&r, BootRefusal::NotUnicode(v) if v == var),
+            "{r:?}"
+        );
+        assert!(!r.line().contains("MARKER"), "{}", r.line());
+    }
     let r = refused_with("EPIGRAPH_ASSERTION_V1", "maybe").await;
     assert!(matches!(r, BootRefusal::Startup(_)), "{r:?}");
     sqlx::query("ALTER TABLE public.entity_types RENAME TO entity_types_away")
