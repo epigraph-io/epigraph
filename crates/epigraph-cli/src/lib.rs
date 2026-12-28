@@ -62,6 +62,8 @@ pub mod matching_client;
 #[cfg(feature = "db")]
 pub mod missing_factors;
 #[cfg(feature = "db")]
+pub mod missing_factors_undo;
+#[cfg(feature = "db")]
 pub mod model_dependence_census;
 #[cfg(feature = "db")]
 pub mod operator;

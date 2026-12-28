@@ -38,8 +38,8 @@
 //! [`LOCK_TIMEOUT`] on a lock another writer holds: keep a list to a few
 //! hundred links. Any failure rolls the whole list back.
 //!
-//! `--apply` writes no undo record. Save a copy of the affected factor and
-//! belief rows before it; `docs/runbooks/factor-audit.md` names them.
+//! An applying run writes an undo record first, to a file that must not exist:
+//! see [`crate::missing_factors_undo`], which also takes the run back.
 //!
 //! A link reads its source's belief as it is at its turn. When a list holds
 //! two links in a row (A to B, B to C) and C comes first, C is folded from B's
@@ -47,8 +47,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, bail, Context};
 use epigraph_db::repos::factor::mints_factor_sql;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ClaimRepository, EdgeRepository, MassFunctionRepository};
@@ -57,6 +58,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::belief_cache::{read_cache_columns, CacheColumns};
+use crate::missing_factors_undo::{write_record, Listed, Snapshot, Wrote};
 
 /// How long the run waits for a row another writer holds.
 pub const LOCK_TIMEOUT: &str = "10s";
@@ -87,6 +89,22 @@ pub enum LinkOutcome {
     },
 }
 
+impl LinkOutcome {
+    fn factor(&self) -> Option<&Half> {
+        match self {
+            Self::Checked { factor, .. } => Some(factor),
+            Self::Skipped(_) => None,
+        }
+    }
+
+    fn entry(&self) -> Option<&Half> {
+        match self {
+            Self::Checked { entry, .. } => Some(entry),
+            Self::Skipped(_) => None,
+        }
+    }
+}
+
 /// The result of a run, in the order the links were taken.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -104,19 +122,28 @@ impl Report {
     /// How many factors were minted.
     #[must_use]
     pub fn factors(&self) -> usize {
-        self.written(|o| match o {
-            LinkOutcome::Checked { factor, .. } => Some(factor),
-            LinkOutcome::Skipped(_) => None,
-        })
+        self.written(LinkOutcome::factor)
     }
 
     /// How many belief entries were stored.
     #[must_use]
     pub fn entries(&self) -> usize {
-        self.written(|o| match o {
-            LinkOutcome::Checked { entry, .. } => Some(entry),
-            LinkOutcome::Skipped(_) => None,
-        })
+        self.written(LinkOutcome::entry)
+    }
+
+    /// The links each half was written for.
+    fn wrote(&self) -> Wrote {
+        let links = |half: fn(&LinkOutcome) -> Option<&Half>| {
+            self.links
+                .iter()
+                .filter(|(_, o)| matches!(half(o), Some(Half::Written(_))))
+                .map(|(link, _)| *link)
+                .collect()
+        };
+        Wrote {
+            factors: links(LinkOutcome::factor),
+            entries: links(LinkOutcome::entry),
+        }
     }
 
     /// How many links repeat one that holds the entry.
@@ -257,9 +284,6 @@ async fn read_link(conn: &mut PgConnection, link: Uuid) -> anyhow::Result<Option
     .await?)
 }
 
-/// A listed link: its id, its two ends and its relationship.
-type Listed = (Uuid, Uuid, Uuid, String);
-
 /// The listed links between claims, by target and then by age, and those that
 /// are none (no such link, or an end that is no claim).
 async fn in_order(
@@ -280,7 +304,7 @@ async fn in_order(
 }
 
 /// Repair the links in `listed` on one transaction, committed only when
-/// `apply` is set. See the module documentation.
+/// `apply` names the file for its undo record. See the module documentation.
 ///
 /// # Errors
 /// Any failure, named with the link it was at; nothing is written then.
@@ -288,8 +312,14 @@ pub async fn run_missing_factors(
     pool: &PgPool,
     viewer: &Viewer,
     listed: &BTreeSet<Uuid>,
-    apply: bool,
+    apply: Option<&Path>,
 ) -> anyhow::Result<Report> {
+    if let Some(path) = apply.filter(|p| p.symlink_metadata().is_ok()) {
+        bail!(
+            "the undo record {} exists; an earlier run's record is never overwritten",
+            path.display()
+        );
+    }
     let mut tx = pool.begin().await.context("begin")?;
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(LOCK_TIMEOUT)
@@ -318,8 +348,12 @@ pub async fn run_missing_factors(
             .with_context(|| format!("locking claim {target}"))?;
     }
     let before = read_cache_columns(&mut *tx, &targets).await?;
+    let rows_before = match apply {
+        Some(_) => Snapshot::read(&mut tx, &links).await?,
+        None => Snapshot::default(),
+    };
     let mut report = Report {
-        applied: apply,
+        applied: apply.is_some(),
         links: unknown
             .into_iter()
             .map(|id| {
@@ -331,7 +365,7 @@ pub async fn run_missing_factors(
             .collect(),
         ..Report::default()
     };
-    for (link, ..) in links {
+    for &(link, ..) in &links {
         let outcome = repair(&mut tx, viewer, link)
             .await
             .with_context(|| format!("link {link}; nothing was written"))?;
@@ -345,10 +379,17 @@ pub async fn run_missing_factors(
             }
         }
     }
-    if apply {
-        tx.commit()
+    if let Some(path) = apply {
+        write_record(&mut tx, path, &links, &rows_before, &report.wrote())
             .await
-            .context("commit: whether the list was repaired is unknown; run it again")?;
+            .context("the undo record; nothing was written to the graph")?;
+        tx.commit().await.with_context(|| {
+            format!(
+                "commit: whether the list was repaired is unknown; a dry run of \
+                 --phase undo-missing-factors --undo-record {} tells",
+                path.display()
+            )
+        })?;
     } else {
         tx.rollback().await.context("rollback")?;
     }

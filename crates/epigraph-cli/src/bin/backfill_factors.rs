@@ -64,9 +64,10 @@
 //! `all`): give each listed link the factor and the belief entry it misses,
 //! and touch no other link. It is a DRY RUN unless `--apply` is given: the
 //! same work in one transaction, printed link by link and rolled back.
-//! `--apply` WRITES NO UNDO RECORD: save a copy of the affected factor and
-//! belief rows first (docs/runbooks/factor-audit.md names them). It refuses
-//! (exit 2) when the calibration file did not load. A link that repeats one
+//! `--apply` needs `--undo-record <new file>` and writes there what
+//! `--phase undo-missing-factors --undo-record <file>` takes back, a dry run
+//! as well unless `--apply` is given (docs/runbooks/factor-audit.md). The
+//! repair refuses (exit 2) when the calibration file did not load. A link that repeats one
 //! which holds the entry gets none. Take the list from a `factor-audit` manifest's header (`uncoupled_edge_ids`,
 //! `edge_entry_missing_ids`); see `epigraph_cli::missing_factors`.
 //!
@@ -103,6 +104,7 @@ use epigraph_cli::edge_rewire::{
     DEFAULT_MAX_PASSES,
 };
 use epigraph_cli::missing_factors::run_missing_factors;
+use epigraph_cli::missing_factors_undo::undo_missing_factors;
 use epigraph_db::visibility::Viewer;
 use epigraph_service::ds_auto::{self, EdgeFactorOutcome};
 use sqlx::{Acquire, PgPool};
@@ -125,14 +127,17 @@ struct Cli {
     #[arg(long)]
     offset: Option<usize>,
     /// Log what would be written without persisting (the default of
-    /// missing-factors)
+    /// missing-factors and undo-missing-factors)
     #[arg(long)]
     dry_run: bool,
-    /// missing-factors only: write. Without it that phase is a dry run.
-    /// Writes no undo record: save a copy of the affected factor and belief
-    /// rows first (docs/runbooks/factor-audit.md)
+    /// missing-factors and undo-missing-factors only: write. Without it these
+    /// phases are a dry run. Needs `--undo-record`
     #[arg(long, conflicts_with = "dry_run")]
     apply: bool,
+    /// missing-factors with --apply: write the rows this run changes here
+    /// (must not exist). undo-missing-factors: the file to take back
+    #[arg(long, value_name = "FILE")]
+    undo_record: Option<PathBuf>,
     /// rewire-edges only: rewrite only edge-factor rows last written before
     /// this RFC 3339 instant (e.g. the deploy time of the new BBA shape)
     #[arg(long)]
@@ -206,10 +211,29 @@ fn argv_problem(cli: &Cli) -> Option<String> {
         (!flags.is_empty())
             .then(|| format!("{} {why}; refused rather than ignored", flags.join(", ")))
     };
-    if cli.phase != Phase::MissingFactors {
+    let undo = cli.phase == Phase::UndoMissingFactors;
+    if cli.phase != Phase::MissingFactors && !undo {
         if let Some(p) = refuse(
-            named(&[(cli.apply, "--apply")]),
-            "applies only to --phase missing-factors (the other phases write unless --dry-run)",
+            named(&[
+                (cli.apply, "--apply"),
+                (cli.undo_record.is_some(), "--undo-record"),
+            ]),
+            "applies only to --phase missing-factors and undo-missing-factors (the other phases \
+             write unless --dry-run)",
+        ) {
+            return Some(p);
+        }
+    }
+    if undo {
+        if cli.undo_record.is_none() {
+            return Some("--phase undo-missing-factors needs --undo-record".into());
+        }
+        if let Some(p) = refuse(
+            named(&[
+                (cli.limit.is_some(), "--limit"),
+                (cli.offset.is_some(), "--offset"),
+            ]),
+            "page the phases that select for themselves (a run is undone whole)",
         ) {
             return Some(p);
         }
@@ -233,6 +257,15 @@ fn argv_problem(cli: &Cli) -> Option<String> {
         if listed {
             if cli.edges_from.is_none() {
                 return Some("--phase missing-factors needs --edges-from".into());
+            }
+            if cli.apply && cli.undo_record.is_none() {
+                return Some("--phase missing-factors --apply needs --undo-record".into());
+            }
+            if let Some(p) = refuse(
+                named(&[(cli.undo_record.is_some() && !cli.apply, "--undo-record")]),
+                "records what --apply writes (a dry run writes nothing)",
+            ) {
+                return Some(p);
             }
             if let Some(p) = refuse(
                 named(&[
@@ -324,12 +357,18 @@ enum Phase {
     /// Give the links of `--edges-from` the factor and the belief entry they
     /// miss (not part of `all`; a dry run unless `--apply`)
     MissingFactors,
+    /// Take back the missing-factors run recorded in `--undo-record` (not part
+    /// of `all`; a dry run unless `--apply`)
+    UndoMissingFactors,
 }
 
 impl Cli {
     /// Whether this run commits nothing.
     fn writes_nothing(&self) -> bool {
-        if self.phase == Phase::MissingFactors {
+        if matches!(
+            self.phase,
+            Phase::MissingFactors | Phase::UndoMissingFactors
+        ) {
             !self.apply
         } else {
             self.dry_run
@@ -438,9 +477,17 @@ async fn run(
         failed += summary.failed;
     }
     if let (Phase::MissingFactors, Some(list)) = (cli.phase, &cli.edges_from) {
-        let report = run_missing_factors(&pool, viewer, &read_edge_list(list)?, cli.apply)
+        let apply = cli.undo_record.as_deref().filter(|_| cli.apply);
+        let report = run_missing_factors(&pool, viewer, &read_edge_list(list)?, apply)
             .await
             .map_err(|e| format!("missing-factors: {e:#}"))?;
+        println!("{report}");
+        return Ok(0);
+    }
+    if let (Phase::UndoMissingFactors, Some(record)) = (cli.phase, &cli.undo_record) {
+        let report = undo_missing_factors(&pool, viewer, record, cli.apply)
+            .await
+            .map_err(|e| format!("undo-missing-factors: {e:#}"))?;
         println!("{report}");
         return Ok(0);
     }

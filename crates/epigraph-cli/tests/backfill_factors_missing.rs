@@ -108,8 +108,12 @@ async fn backfill_env(pool: &PgPool, args: &[&str], env: &[(&str, &str)]) -> Run
     }
 }
 
-/// Run the phase over `links`.
+/// Run the phase over `links`; an `--apply` records to a file of its own.
 async fn repair(pool: &PgPool, links: &[Uuid], extra: &[&str]) -> Run {
+    if extra.contains(&"--apply") {
+        let record = Record::new();
+        return repair_to(pool, links, extra, &record).await;
+    }
     let list = List::of(links);
     let mut args = vec![
         "--phase",
@@ -119,6 +123,52 @@ async fn repair(pool: &PgPool, links: &[Uuid], extra: &[&str]) -> Run {
     ];
     args.extend(extra);
     backfill(pool, &args).await
+}
+
+/// [`repair`] with `--apply` and the undo record at `record`.
+async fn repair_to(pool: &PgPool, links: &[Uuid], extra: &[&str], record: &Record) -> Run {
+    let list = List::of(links);
+    let mut args = vec![
+        "--phase",
+        "missing-factors",
+        "--edges-from",
+        list.0.to_str().unwrap(),
+        "--undo-record",
+        record.path(),
+    ];
+    args.extend(extra);
+    backfill(pool, &args).await
+}
+
+/// Take the run in `record` back.
+async fn undo(pool: &PgPool, record: &Record, extra: &[&str]) -> Run {
+    let mut args = vec![
+        "--phase",
+        "undo-missing-factors",
+        "--undo-record",
+        record.path(),
+    ];
+    args.extend(extra);
+    backfill(pool, &args).await
+}
+
+/// A path for an undo record, removed on drop.
+struct Record(PathBuf);
+
+impl Record {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("missing-factors-{}.undo", Uuid::new_v4())))
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
 }
 
 /// A list file, removed on drop.
@@ -452,6 +502,32 @@ async fn the_phase_refuses_flags_that_do_not_apply(pool: PgPool) {
     for (args, names) in [
         (vec!["--phase", "missing-factors"], "--edges-from"),
         (vec!["--phase", "edges", "--apply"], "--apply"),
+        (
+            vec![
+                "--phase",
+                "missing-factors",
+                "--edges-from",
+                path,
+                "--apply",
+            ],
+            "--undo-record",
+        ),
+        (
+            vec![
+                "--phase",
+                "missing-factors",
+                "--edges-from",
+                path,
+                "--undo-record",
+                "x",
+            ],
+            "--undo-record",
+        ),
+        (
+            vec!["--phase", "edges", "--undo-record", "x"],
+            "--undo-record",
+        ),
+        (vec!["--phase", "undo-missing-factors"], "--undo-record"),
         (vec!["--apply"], "--apply"),
         (
             vec!["--phase", "edges", "--edges-from", path],
@@ -609,9 +685,11 @@ async fn repairs_at_once_store_one_entry_per_fact(pool: PgPool) {
             // Processes, started together: `backfill` blocks until its run ends.
             let url = fixture::database_url_for(&pool).await;
             let api = health();
+            let records = [Record::new(), Record::new()];
             let runs: Vec<_> = list
                 .iter()
-                .map(|l| {
+                .zip(&records)
+                .map(|(l, record)| {
                     Command::new(env!("CARGO_BIN_EXE_backfill_factors"))
                         .env_clear()
                         .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -620,6 +698,7 @@ async fn repairs_at_once_store_one_entry_per_fact(pool: PgPool) {
                         .current_dir(std::env::temp_dir())
                         .args(["--phase", "missing-factors", "--apply", "--edges-from"])
                         .arg(&l.0)
+                        .args(["--undo-record", record.path()])
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::piped())
                         .spawn()
@@ -714,12 +793,15 @@ async fn an_apply_refuses_a_calibration_that_does_not_load(pool: PgPool) {
     let target = claim(&pool, agent, 10, None).await;
     let link = supports(&pool, source, target).await;
     let list = List::of(&[link]);
+    let record = Record::new();
     let args = [
         "--phase",
         "missing-factors",
         "--edges-from",
         list.0.to_str().unwrap(),
         "--apply",
+        "--undo-record",
+        record.path(),
     ];
     let env = [("CALIBRATION_PATH", "/nonexistent/calibration.toml")];
     let r = backfill_env(&pool, &args, &env).await;
@@ -836,6 +918,7 @@ async fn a_repair_waits_for_a_symmetric_pair_before_it_holds_a_target(pool: PgPo
         .expect("hold the pair");
     let url = fixture::database_url_for(&pool).await;
     let file = List::of(&list);
+    let record = Record::new();
     let run = Command::new(env!("CARGO_BIN_EXE_backfill_factors"))
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -844,6 +927,7 @@ async fn a_repair_waits_for_a_symmetric_pair_before_it_holds_a_target(pool: PgPo
         .current_dir(std::env::temp_dir())
         .args(["--phase", "missing-factors", "--apply", "--edges-from"])
         .arg(&file.0)
+        .args(["--undo-record", record.path()])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -880,4 +964,226 @@ async fn a_repair_waits_for_a_symmetric_pair_before_it_holds_a_target(pool: PgPo
         stored.push(halves(&pool, link).await.1);
     }
     assert_eq!(stored.iter().sum::<i64>(), 2, "{stored:?}");
+}
+
+/// Every row of the tables a repair writes, as PostgreSQL prints it, without
+/// the time of the last fold, which a reversal stamps again.
+async fn state(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT 'factor ' || to_jsonb(f)::text FROM factors f \
+         UNION ALL SELECT 'entry ' || to_jsonb(m)::text FROM mass_functions m \
+         UNION ALL SELECT 'frame ' || to_jsonb(cf)::text FROM claim_frames cf \
+         UNION ALL SELECT 'claim ' || (to_jsonb(c) - 'belief_folded_at' - 'updated_at')::text \
+                     FROM claims c \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the state")
+}
+
+/// Two targets: one new to belief, one with an entry and a cached belief from
+/// an earlier repair. Returns the links to repair and the second target.
+async fn two_targets(pool: &PgPool) -> (Vec<Uuid>, Uuid) {
+    let agent = agent(pool).await;
+    let mut from = Vec::new();
+    // An interval whose decimals have no short binary form.
+    for n in 1..=4 {
+        from.push(claim(pool, agent, n, Some((0.1 + 0.2 * n as f64, 0.95))).await);
+    }
+    let fresh = claim(pool, agent, 10, None).await;
+    let held = claim(pool, agent, 11, None).await;
+    let wired = supports(pool, from[0], held).await;
+    let first = repair(pool, &[wired], &["--apply"]).await;
+    assert_eq!(first.code, Some(0), "{}", first.all);
+    let links = vec![
+        supports(pool, from[1], held).await,
+        supports(pool, from[2], fresh).await,
+        supports(pool, from[3], fresh).await,
+    ];
+    drop_factor(pool, links[0]).await;
+    drop_factor(pool, links[1]).await;
+    (links, held)
+}
+
+/// The reversal puts every row back exactly, and only with `--apply`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_is_undone_from_its_record(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let (links, held) = two_targets(&pool).await;
+    // The repair sets the index of an assignment that has another one.
+    exec(
+        &pool,
+        "UPDATE claim_frames SET hypothesis_index = NULL WHERE claim_id = $1",
+        held,
+    )
+    .await;
+    let before = state(&pool).await;
+    let record = Record::new();
+    let run = repair_to(&pool, &links, &["--apply"], &record).await;
+    assert_eq!(run.code, Some(0), "{}", run.all);
+    assert!(
+        run.stdout
+            .contains("factors=2 belief_entries=3 beliefs_changed=2"),
+        "{}",
+        run.all
+    );
+    let mode = std::fs::metadata(&record.0).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the record names claims");
+    let after = state(&pool).await;
+    assert_ne!(after, before);
+
+    let dry = undo(&pool, &record, &[]).await;
+    assert_eq!(dry.code, Some(0), "{}", dry.all);
+    let counts = "factors_removed=2 belief_entries_removed=3 frame_assignments_restored=2 \
+                  beliefs_restored=2 messages_removed=0";
+    assert!(
+        dry.stdout.contains("DRY RUN") && dry.stdout.contains(counts),
+        "{}",
+        dry.all
+    );
+    assert_eq!(state(&pool).await, after, "a dry run undoes nothing");
+
+    let undone = undo(&pool, &record, &["--apply"]).await;
+    assert!(
+        undone.code == Some(0) && undone.stdout.contains(counts),
+        "{}",
+        undone.all
+    );
+    assert_eq!(state(&pool).await, before, "{}", undone.all);
+
+    let again = undo(&pool, &record, &["--apply"]).await;
+    assert!(
+        again.code == Some(0) && again.stdout.contains("nothing to undo"),
+        "{}",
+        again.all
+    );
+    assert_eq!(state(&pool).await, before);
+    // The record of an earlier run is never written over.
+    let text = std::fs::read(&record.0).unwrap();
+    let rerun = repair_to(&pool, &links, &["--apply"], &record).await;
+    assert!(
+        rerun.code == Some(1) && rerun.all.contains("exists"),
+        "{}",
+        rerun.all
+    );
+    assert_eq!(std::fs::read(&record.0).unwrap(), text);
+    assert_eq!(state(&pool).await, before);
+}
+
+/// A write after the run stops the whole reversal, whichever row it hit.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_undo_refuses_when_a_recorded_row_was_written_since(pool: PgPool) {
+    let (links, held) = two_targets(&pool).await;
+    let record = Record::new();
+    let run = repair_to(&pool, &links, &["--apply"], &record).await;
+    assert_eq!(run.code, Some(0), "{}", run.all);
+    for (change, back, id, names) in [
+        (
+            "UPDATE claims SET belief = belief / 2 WHERE id = $1",
+            "UPDATE claims SET belief = belief * 2 WHERE id = $1",
+            held,
+            "Claims",
+        ),
+        (
+            "UPDATE mass_functions SET source_strength = source_strength / 2 \
+              WHERE slot_kind = 'edge' AND slot_id = $1",
+            "UPDATE mass_functions SET source_strength = source_strength * 2 \
+              WHERE slot_kind = 'edge' AND slot_id = $1",
+            links[1],
+            "MassFunctions",
+        ),
+        (
+            "UPDATE factors SET description = 'later' \
+              WHERE properties->>'source_edge_id' = $1::text",
+            "UPDATE factors SET description = NULL \
+              WHERE properties->>'source_edge_id' = $1::text",
+            links[0],
+            "Factors",
+        ),
+    ] {
+        exec(&pool, change, id).await;
+        let changed = state(&pool).await;
+        let refused = undo(&pool, &record, &["--apply"]).await;
+        assert!(
+            refused.code == Some(1)
+                && refused.all.contains("nothing was undone")
+                && refused.all.contains(names),
+            "{names}: {}",
+            refused.all
+        );
+        assert_eq!(state(&pool).await, changed, "{names}");
+        exec(&pool, back, id).await;
+    }
+    // One recorded row removed by hand: neither done nor undone.
+    exec(
+        &pool,
+        "DELETE FROM factors WHERE properties->>'source_edge_id' = $1::text",
+        links[0],
+    )
+    .await;
+    let part = state(&pool).await;
+    let refused = undo(&pool, &record, &["--apply"]).await;
+    assert!(
+        refused.code == Some(1) && refused.all.contains("nothing was undone"),
+        "{}",
+        refused.all
+    );
+    assert_eq!(state(&pool).await, part);
+}
+
+/// The record is written before the commit. When the commit then fails, the
+/// graph is as before and the record undoes nothing.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_record_whose_run_never_committed_undoes_nothing(pool: PgPool) {
+    let (links, _) = two_targets(&pool).await;
+    let before = state(&pool).await;
+    for sql in [
+        "CREATE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$",
+        "CREATE CONSTRAINT TRIGGER refuse_commit AFTER INSERT ON mass_functions \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_commit()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect(sql);
+    }
+    let record = Record::new();
+    let run = repair_to(&pool, &links, &["--apply"], &record).await;
+    assert!(
+        run.code == Some(1) && run.all.contains("undo-missing-factors"),
+        "{}",
+        run.all
+    );
+    assert_eq!(state(&pool).await, before);
+    let undone = undo(&pool, &record, &["--apply"]).await;
+    assert!(
+        undone.code == Some(0) && undone.stdout.contains("nothing to undo"),
+        "{}",
+        undone.all
+    );
+    assert_eq!(state(&pool).await, before);
+
+    // A record cut short is refused.
+    let text = std::fs::read_to_string(&record.0).unwrap();
+    std::fs::write(&record.0, &text[..text.len() / 2]).unwrap();
+    let cut = undo(&pool, &record, &["--apply"]).await;
+    assert!(
+        cut.code == Some(1) && cut.all.contains("no complete undo record"),
+        "{}",
+        cut.all
+    );
+}
+
+/// A record that cannot be written stops the run before it commits.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_without_its_record_writes_nothing(pool: PgPool) {
+    let (links, _) = two_targets(&pool).await;
+    let before = state(&pool).await;
+    let nowhere = Record(std::env::temp_dir().join(format!("{}/undo", Uuid::new_v4())));
+    let run = repair_to(&pool, &links, &["--apply"], &nowhere).await;
+    assert!(
+        run.code == Some(1) && run.all.contains("undo record"),
+        "{}",
+        run.all
+    );
+    assert_eq!(state(&pool).await, before);
 }

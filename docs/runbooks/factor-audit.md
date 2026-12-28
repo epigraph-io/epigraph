@@ -89,7 +89,7 @@ Take the ids from the header of a current dry run, one per line, and look at
 what the repair would do. Without `--apply` it writes nothing:
 
     backfill_factors --phase missing-factors --edges-from links.txt
-    backfill_factors --phase missing-factors --edges-from links.txt --apply
+    backfill_factors --phase missing-factors --edges-from links.txt --apply --undo-record links.undo.json
 
 It connects as the other phases of `backfill_factors` do, not with this
 command's DSN. For each link it prints the factor and the belief entry apart:
@@ -110,23 +110,26 @@ not stored again.
   target claims until it ends and gives up after ten seconds on a lock another
   writer holds, so keep a list to a few hundred links.
 - Any failure names its link and writes nothing of the list.
-- **`--apply` writes no undo record**, and `factor-audit-reverse` does not undo
-  it. Before every `--apply`, save a copy of the rows it affects: the `factors`
-  and `mass_functions` rows of the listed links and of their target claims, the
-  targets' `claim_frames` rows, and the targets' `claims` rows, which hold the
-  stored belief it recomputes. Without that copy there is nothing to restore
-  from.
-- Undoing takes two steps: put the old values back into the rows in the copy,
-  and delete the rows the repair added, which are not in the copy: the listed
-  links' `factors` and `mass_functions` rows, and the targets' `claim_frames`
-  rows. Restoring the old values alone leaves the new entries, and the next
-  recompute counts them again. A row of another link that is not in the copy
-  came from another writer since: keep it, and recompute that target instead of
-  restoring its `claims` row.
-- It also writes three tables that need no copy: `frames` (one row, only when
-  the frame an entry needs does not exist yet), `belief_recompute_queue`
-  (requests to recompute the same targets) and `mass_function_masses_writes`
-  (a log of writes to `mass_functions`).
+- **`--apply` needs `--undo-record`**, a file that must not exist yet. The run
+  writes every row it changes there, before and after, and syncs the file
+  before it commits. Keep it as long as the run may have to be undone;
+  `factor-audit-reverse` does not read it. The file names claims and links, and
+  only its owner can read it.
+- To take the run back, dry run first:
+
+      backfill_factors --phase undo-missing-factors --undo-record links.undo.json
+      backfill_factors --phase undo-missing-factors --undo-record links.undo.json --apply
+
+  It removes the factors, belief entries and frame assignments the run added
+  and puts the targets' stored belief back, in one transaction. It refuses and
+  names the rows when any of them was written after the run: then keep the
+  newer writes, remove what the run added by hand and recompute those targets.
+  `nothing to undo` means that the run never committed or was undone already.
+- Not taken back: an empty `binary_truth` frame, if the run was the first to
+  need one; belief propagation messages of a removed factor, which go with it;
+  the time in `claims.belief_folded_at`; and what other runs derived from a
+  target's new belief since, which `--phase rewire-edges` refreshes. The
+  removal queues the targets in `belief_recompute_queue`, as the run did.
 - Keep its output, and take a dry run of step 4 before and after.
 
 ## Undo
