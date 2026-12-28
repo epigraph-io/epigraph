@@ -184,11 +184,13 @@ async fn a_public_identifier_is_found_by_the_key_it_stands_for(pool: PgPool) {
         .expect("a second one");
     assert_eq!(find(wanted).await, Some(stands), "the first one stored");
     narrow(stands).await;
-    assert_eq!(
-        find(wanted).await,
-        Some(later),
-        "a group's node is not public"
-    );
+    // Asked by a session that reads every row, so that not row security but the
+    // lookup leaves the group's node out.
+    let mut all = pool.acquire().await.expect("acquire");
+    let found = AgentRepository::public_identifier_conn(&mut all, &wanted)
+        .await
+        .expect("find");
+    assert_eq!(found, Some(later), "a group's node is not public");
     sqlx::query("UPDATE agents SET key_kind = 'ed25519' WHERE id = $1")
         .bind(later)
         .execute(&pool)
