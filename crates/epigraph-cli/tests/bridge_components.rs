@@ -246,6 +246,46 @@ async fn only_current_committed_claims_join_components(pool: PgPool) {
     }
 }
 
+/// A link that waits for review, or was rejected, joins nothing, though its
+/// ends are committed and its window is open.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_committed_edges_join_components(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    for (state, joins) in [
+        ("committed", true),
+        ("candidate", false),
+        ("rejected", false),
+    ] {
+        let a = seed_claim(&pool, agent, 3).await;
+        let b = seed_claim(&pool, agent, 3).await;
+        seed_edge(&pool, a, "claim", b, "claim", "corroborates").await;
+        // The guard of migration 417 admits no way back from `committed`.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let set = sqlx::query(
+            "UPDATE edges SET candidate_state = $2::epigraph_candidate_state \
+              WHERE source_id = $1 AND valid_to IS NULL",
+        )
+        .bind(a)
+        .bind(state)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(set.rows_affected(), 1, "CALIBRATION: the edge is in force");
+
+        let joined = compute_components(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.claim_ids.contains(&a) && c.claim_ids.contains(&b));
+        assert_eq!(joined, joins, "{state}");
+    }
+}
+
 #[test]
 fn structural_relationships_includes_all_five() {
     let names: Vec<&str> = STRUCTURAL_RELATIONSHIPS.to_vec();

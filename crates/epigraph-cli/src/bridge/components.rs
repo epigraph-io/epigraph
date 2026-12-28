@@ -31,9 +31,10 @@ pub struct ComponentSummary {
 
 /// Compute connected components over the claim graph using STRUCTURAL_RELATIONSHIPS.
 ///
-/// Only edges in force join: a retracted edge (`valid_to` in the past)
-/// connects nothing. Only current, committed claims are members: a retired
-/// claim keeps edges in force, and must not join what its successor does not.
+/// Only committed edges in force join: a retracted edge (`valid_to` in the
+/// past), or one that waits for review or was rejected, connects nothing. Only
+/// current, committed claims are members: a retired claim keeps edges in force,
+/// and must not join what its successor does not.
 ///
 /// Returns one `ComponentSummary` per component, sorted by `size` descending.
 /// Singleton components (claims with no structural edges) are still returned —
@@ -55,7 +56,7 @@ pub async fn compute_components(pool: &PgPool) -> Result<Vec<ComponentSummary>, 
         index.insert(*id, i);
     }
 
-    // 2. Pull all structural edges in force (claim-to-claim only).
+    // 2. Pull all committed structural edges in force (claim-to-claim only).
     let edge_rows: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
         r#"
         SELECT source_id, target_id
@@ -64,6 +65,7 @@ pub async fn compute_components(pool: &PgPool) -> Result<Vec<ComponentSummary>, 
           AND target_type = 'claim'
           AND relationship = ANY($1)
           AND {EDGE_IN_FORCE_UNALIASED}
+          AND candidate_state = 'committed'
         "#
     ))
     .bind(STRUCTURAL_RELATIONSHIPS)
