@@ -1348,8 +1348,10 @@ delete from (`jobs`, `graph_cluster_runs`, `graph_clusters`, `cluster_edges`,
 `claim_cluster_membership`, `claim_themes`). Migrations 115, 117 and 118
 grant the cascade's. Later migrations add DELETE where a maintenance verb
 needs it: `frames` (158, for `epigraph-operator delete-frames`; moved off the
-role by 410 to the custodial delete definer's owner), and
-`recall_events` and `events` (186, for `prune_recall_events`). The
+role by 410 to the custodial delete definer's owner),
+`recall_events` and `events` (186, for `prune_recall_events`), and
+`cluster_centroids` (560, for `delete_empty_centroids`, which deletes the
+centroids no cluster member is left of; a dry run without `--apply`). The
 sealed-content tables are deliberately not granted. 119 also removes the
 application role's ability to enqueue any job: `jobs_app`'s WITH CHECK admits
 only a privileged session.

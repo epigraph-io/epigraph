@@ -1949,7 +1949,7 @@ grant | table | claim_withdrawals | epigraph_maintenance | INSERT,SELECT
 grant | table | claims | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | claims | epigraph_maintenance | INSERT,SELECT,UPDATE
 grant | table | cluster_centroids | epigraph_app | DELETE,INSERT,SELECT,UPDATE
-grant | table | cluster_centroids | epigraph_maintenance | INSERT,SELECT,UPDATE
+grant | table | cluster_centroids | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | cluster_edges | epigraph_app | DELETE,INSERT,SELECT,UPDATE
 grant | table | cluster_edges | epigraph_maintenance | DELETE,INSERT,SELECT,UPDATE
 grant | table | cluster_labels | epigraph_app | DELETE,INSERT,SELECT,UPDATE

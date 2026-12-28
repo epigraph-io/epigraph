@@ -45,6 +45,8 @@ pub mod edge_rewire;
 #[cfg(feature = "db")]
 pub mod embed_backfill;
 #[cfg(feature = "db")]
+pub mod empty_centroids;
+#[cfg(feature = "db")]
 pub mod enqueue_job;
 pub mod enrichment;
 #[cfg(feature = "db")]

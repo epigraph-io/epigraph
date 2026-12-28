@@ -1,0 +1,201 @@
+//! `delete_empty_centroids` driven as a real process on real LOGIN roles, in
+//! the deployed shape: `DATABASE_URL` is an `epigraph_app` login and
+//! `MAINTENANCE_DATABASE_URL` an `epigraph_maintenance` login. Neither is a
+//! superuser, so `--apply` works only by migration 560's grant.
+
+#[path = "viewer_fixture.rs"]
+mod viewer_fixture;
+
+use std::process::Command;
+
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const REASON: &str = "their members moved to a later run";
+
+async fn login(pool: &PgPool, parent: &str) -> String {
+    let role = format!("centroids_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!(
+        "CREATE ROLE {role} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'probe-only' IN ROLE {parent}"
+    ))
+    .execute(pool)
+    .await
+    .expect("create the login");
+    let base = viewer_fixture::database_url_for(pool).await;
+    let (scheme, rest) = base.split_once("://").expect("scheme");
+    let (_, host) = rest.split_once('@').expect("credentials");
+    format!("{scheme}://{role}:probe-only@{host}")
+}
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn summary(&self) -> Value {
+        assert_eq!(self.code, Some(0), "{}\n{}", self.stdout, self.stderr);
+        serde_json::from_str(&self.stdout).expect("stdout is one JSON object")
+    }
+}
+
+fn run(args: &[&str], app: &str, maintenance: Option<&str>) -> Run {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_delete_empty_centroids"));
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DATABASE_URL", app)
+        .env("RUST_LOG", "warn")
+        .args(args)
+        .current_dir(std::env::temp_dir());
+    if let Some(m) = maintenance {
+        cmd.env("MAINTENANCE_DATABASE_URL", m);
+    }
+    let out = cmd.output().expect("run delete_empty_centroids");
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// `(cluster, claim_count)` centroids of one run, `days` old.
+async fn centroids(pool: &PgPool, run: Uuid, days: i32, clusters: &[(i32, i32)]) {
+    for (cluster, count) in clusters {
+        sqlx::query(
+            "INSERT INTO cluster_centroids \
+                 (cluster_run_id, cluster_id, umap_centroid, claim_count, created_at) \
+             VALUES ($1, $2, array_fill(0.5::real, ARRAY[32])::vector, $3, \
+                     now() - make_interval(days => $4))",
+        )
+        .bind(run)
+        .bind(cluster)
+        .bind(count)
+        .bind(days)
+        .execute(pool)
+        .await
+        .expect("seed the centroid");
+    }
+}
+
+async fn stored(pool: &PgPool) -> Vec<(Uuid, i32)> {
+    sqlx::query_as("SELECT cluster_run_id, cluster_id FROM cluster_centroids ORDER BY 1, 2")
+        .fetch_all(pool)
+        .await
+        .expect("read the centroids")
+}
+
+async fn audited(pool: &PgPool) -> Vec<Value> {
+    sqlx::query_scalar("SELECT details FROM security_events WHERE event_type = $1")
+        .bind(epigraph_cli::empty_centroids::DELETED_EVENT)
+        .fetch_all(pool)
+        .await
+        .expect("audit rows")
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_memberless_centroids_go_and_only_with_apply(pool: PgPool) {
+    // Fixed so that the output's order (by run id) is known.
+    let old = Uuid::from_u128(1);
+    let newest = Uuid::from_u128(2);
+    let (author, group) = viewer_fixture::seed_agent_with_group(&pool, "centroids").await;
+    // Old run: 0 has a member of a PRIVATE group, 1 never had one, 2 lost its
+    // members. Newest run: 0 is seeded and waits, 1 was split away.
+    centroids(&pool, old, 9, &[(0, 1), (1, 0), (2, 5)]).await;
+    centroids(&pool, newest, 1, &[(0, 0), (1, 4)]).await;
+    let member = viewer_fixture::seed_group_claim(&pool, author, group, "member").await;
+    sqlx::query(
+        "INSERT INTO claim_clusters (claim_id, cluster_id, centroid_distance, \
+            second_centroid_dist, boundary_ratio, silhouette_score, cluster_run_id) \
+         VALUES ($1, 0, 0.1, 0.2, 0.5, 0.5, $2)",
+    )
+    .bind(member)
+    .bind(old)
+    .execute(&pool)
+    .await
+    .expect("seed the membership");
+    let before = stored(&pool).await;
+    assert_eq!(before.len(), 5, "CALIBRATION");
+
+    let app = login(&pool, "epigraph_app").await;
+    let maint = login(&pool, "epigraph_maintenance").await;
+    let row = |run: Uuid, cluster: i32, count: i32| json!({"cluster_run_id": run, "cluster_id": cluster, "claim_count": count});
+    let expected = |applied: bool| {
+        json!({
+            "applied": applied,
+            "count": 3,
+            "centroids": [row(old, 1, 0), row(old, 2, 5), row(newest, 1, 4)],
+            "kept": [row(newest, 0, 0)],
+        })
+    };
+
+    assert_eq!(run(&[], &app, Some(&maint)).summary(), expected(false));
+    assert_eq!(stored(&pool).await, before, "a dry run deletes nothing");
+
+    // Refused: no reason, a blank one, no maintenance DSN (even when the
+    // application DSN would do), an application login as the maintenance one.
+    let apply = ["--apply", "--reason", REASON];
+    for (args, dsn, maintenance, code, says) in [
+        (&["--apply"][..], &app, Some(&maint), 2, "--reason"),
+        (
+            &["--apply", "--reason", " "],
+            &app,
+            Some(&maint),
+            1,
+            "--reason",
+        ),
+        (&apply, &maint, None, 1, "it is unset"),
+        (
+            &apply,
+            &app,
+            Some(&app),
+            1,
+            "does not satisfy epigraph_bypass()",
+        ),
+    ] {
+        let refused = run(args, dsn, maintenance.map(String::as_str));
+        assert_eq!(refused.code, Some(code), "{args:?}: {}", refused.stderr);
+        assert!(
+            refused.stderr.contains(says),
+            "{args:?}: {}",
+            refused.stderr
+        );
+    }
+    assert_eq!(stored(&pool).await, before);
+    assert_eq!(audited(&pool).await, Vec::<Value>::new());
+
+    assert_eq!(run(&apply, &app, Some(&maint)).summary(), expected(true));
+    assert_eq!(stored(&pool).await, [(old, 0), (newest, 0)]);
+    let audit = audited(&pool).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["reason"], REASON);
+    assert_eq!(audit[0]["deleted"], expected(true)["centroids"]);
+
+    // Nothing left to do: no second audit row.
+    assert_eq!(run(&apply, &app, Some(&maint)).summary()["count"], 0);
+    assert_eq!(audited(&pool).await.len(), 1);
+}
+
+/// 560's undo takes the grant back, and with it only `--apply`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn without_the_grant_apply_fails_and_deletes_nothing(pool: PgPool) {
+    centroids(&pool, Uuid::from_u128(1), 9, &[(0, 3)]).await;
+    let undo = include_str!("../../../docs/runbooks/560-undo.sql");
+    sqlx::raw_sql(undo).execute(&pool).await.expect("the undo");
+    let app = login(&pool, "epigraph_app").await;
+    let maint = login(&pool, "epigraph_maintenance").await;
+
+    assert_eq!(run(&[], &app, Some(&maint)).summary()["count"], 1);
+    let refused = run(&["--apply", "--reason", REASON], &app, Some(&maint));
+    assert_eq!(refused.code, Some(1), "{}", refused.stderr);
+    assert!(
+        refused
+            .stderr
+            .contains("permission denied for table cluster_centroids"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(stored(&pool).await.len(), 1);
+    assert_eq!(audited(&pool).await, Vec::<Value>::new());
+}
