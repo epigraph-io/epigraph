@@ -3228,6 +3228,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "edge.rs",
+        "lock_symmetric_link",
+        "WRITE-PATH LOCK, private to the create-or-gets of a symmetric claim link: both ends' \
+         link locks, and `lock_link_fact` when the pair has no such link in force that the \
+         session's own row security shows it. Returns nothing.",
+    ),
+    (
+        "edge.rs",
         "lock_link_facts",
         "WRITE-PATH LOCK: `lock_link_fact` on each link a batch writer names, in one order for \
          every writer, on the writer's own transaction. Names no table, reads nothing back and \

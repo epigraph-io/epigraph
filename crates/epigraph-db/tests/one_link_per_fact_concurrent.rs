@@ -71,8 +71,7 @@ async fn blocks<T>(pool: &PgPool, case: &str, second: std::pin::Pin<&mut impl Fu
 async fn two_writers_of_one_link_store_one_edge(pool: PgPool) {
     for (relationship, again, reversed) in [
         ("decomposes_to", "decomposes_to", false),
-        // One relationship in two spellings, and one fact from either end
-        // (there the pair's unique index makes the second wait).
+        // One relationship in two spellings, and one fact from either end.
         ("SUPPORTS", "supports", false),
         ("alternative_of", "alternative_of", true),
     ] {
@@ -114,6 +113,129 @@ async fn two_writers_of_one_link_store_one_edge(pool: PgPool) {
             .await
             .expect("count");
             assert_eq!(live, 1, "{case}");
+        }
+    }
+}
+
+/// The creates of a symmetric claim link.
+#[derive(Clone, Copy, Debug)]
+enum Symmetric {
+    /// `link_epistemic`'s.
+    Oriented,
+    /// `POST /api/v1/edges`'s.
+    Row,
+    /// The matcher's, and that of a match someone accepts.
+    Matcher,
+    /// A batch's locks, taken before its first link; then as `Oriented`.
+    Batch,
+}
+
+async fn symmetric(
+    conn: &mut PgConnection,
+    by: Symmetric,
+    (a, relationship, b): (Uuid, &str, Uuid),
+) -> bool {
+    let properties = serde_json::json!({});
+    match by {
+        Symmetric::Row => EdgeRepository::create_symmetric_if_absent_row_conn(
+            conn,
+            a,
+            b,
+            relationship,
+            Some(properties),
+            None,
+            None,
+        )
+        .await
+        .map(|(_, created)| created),
+        Symmetric::Matcher => {
+            EdgeRepository::create_symmetric_if_absent_conn(conn, a, b, relationship, properties)
+                .await
+        }
+        Symmetric::Oriented | Symmetric::Batch => {
+            if matches!(by, Symmetric::Batch) {
+                EdgeRepository::lock_link_facts(conn, &[(a, b, relationship)])
+                    .await
+                    .expect("lock the batch's links");
+            }
+            EdgeRepository::create_symmetric_if_absent_oriented_conn(
+                conn,
+                a,
+                b,
+                relationship,
+                properties,
+            )
+            .await
+            .map(|link| link.was_created)
+        }
+    }
+    .expect("create or get")
+}
+
+/// `contradicts` and `corroborates` state one fact about a pair of claims, from
+/// either end: whichever two writers meet, in whichever direction, the second
+/// waits and finds the first's link. The unique index on such links covers the
+/// matcher's own only.
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_writers_of_one_symmetric_link_store_one_edge(pool: PgPool) {
+    use Symmetric::{Batch, Matcher, Oriented, Row};
+    for (first, second) in [
+        (Oriented, Oriented),
+        (Row, Row),
+        (Oriented, Batch),
+        (Batch, Row),
+        (Oriented, Matcher),
+        (Matcher, Row),
+    ] {
+        for (relationship, again, reversed) in [
+            ("contradicts", "CONTRADICTS", false),
+            ("contradicts", "contradicts", true),
+            ("corroborates", "corroborates", false),
+            ("corroborates", "corroborates", true),
+        ] {
+            let case = format!("{first:?} {second:?} {relationship} reversed: {reversed}");
+            let (a, b) = claims(&pool).await;
+            let mut one = pool.begin().await.expect("begin");
+            assert!(
+                symmetric(&mut one, first, (a, relationship, b)).await,
+                "{case}"
+            );
+            let other = async {
+                let mut two = pool.begin().await.expect("begin");
+                let (s, t) = if reversed { (b, a) } else { (a, b) };
+                let created = symmetric(&mut two, second, (s, again, t)).await;
+                two.commit().await.expect("commit the second");
+                created
+            };
+            tokio::pin!(other);
+            blocks(&pool, &case, other.as_mut()).await;
+            one.commit().await.expect("commit the first");
+            assert!(!other.await, "{case}");
+            let live: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM edges WHERE source_id = ANY($1) AND target_id = ANY($1)",
+            )
+            .bind([a, b])
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+            assert_eq!(live, 1, "{case}");
+
+            // A link that is stored takes no lock of its own.
+            let mut holder = pool.begin().await.expect("begin");
+            EdgeRepository::lock_link_facts(&mut holder, &[(a, b, relationship)])
+                .await
+                .expect("hold the link's lock");
+            if !matches!(second, Batch) {
+                let mut three = pool.begin().await.expect("begin");
+                sqlx::query("SET LOCAL lock_timeout = '2s'")
+                    .execute(&mut *three)
+                    .await
+                    .expect("lock timeout");
+                assert!(
+                    !symmetric(&mut three, second, (b, again, a)).await,
+                    "{case}"
+                );
+            }
         }
     }
 }

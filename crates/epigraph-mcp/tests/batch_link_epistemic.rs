@@ -478,6 +478,56 @@ async fn a_batch_that_waits_for_a_link_holds_no_claim(pool: PgPool) {
     );
 }
 
+/// `contradicts` and `corroborates` are one fact about a pair of claims. Two
+/// calls that state it at the same time, from either end, by either tool, store
+/// one link and one mass function, as they do one after the other.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_symmetric_link_made_twice_at_once_is_stored_and_counted_once(pool: PgPool) {
+    let server = server(&pool).await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let make = |by_batch: bool, source: Uuid, target: Uuid, relationship: &'static str| {
+        let (server, viewer) = (&server, &viewer);
+        async move {
+            if by_batch {
+                let rows = vec![edge(source, target, relationship)];
+                let resp = run(server, viewer, batch(rows, BatchLinkMode::PerEdge, false)).await;
+                resp["results"][0]["status"] == "created"
+            } else {
+                let result =
+                    do_link_epistemic(server, viewer, link(source, target, relationship), None)
+                        .await
+                        .expect("link_epistemic");
+                first_text(&result)["was_created"] == true
+            }
+        }
+    };
+    for (first_batch, second_batch, reversed) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        for relationship in ["contradicts", "corroborates"] {
+            for round in 0..3 {
+                let case = format!(
+                    "{relationship}, batches: {first_batch} {second_batch}, \
+                     reversed: {reversed}, round {round}"
+                );
+                let a = seed_claim_with_belief(&pool, 0.9, 0.9, Some(0.9)).await;
+                let b = seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await;
+                let (s, t) = if reversed { (b, a) } else { (a, b) };
+                let (one, two) = tokio::join!(
+                    make(first_batch, a, b, relationship),
+                    make(second_batch, s, t, relationship)
+                );
+                assert!(one != two, "{case}: one call creates the link");
+                assert_eq!(edges_among(&pool, &[a, b]).await, 1, "{case}");
+                assert_eq!(edge_bbas_on(&pool, &[a, b]).await, 1, "{case}");
+            }
+        }
+    }
+}
+
 /// S -> T1, then T1 -> T2: T1 is refolded before the second row reads it, and
 /// not again at the end; T2 once at the end. Two recomputes, and T1's wire
 /// into T2 sees T1's belief (it is not `source_has_no_belief`).
