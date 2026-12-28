@@ -20,6 +20,7 @@
 //! [`MatchBlockerRepository::nearest_to_claim`], which then has no vector to
 //! rank by and returns visible claims in no particular order.
 
+use crate::repos::claim::not_sealed_sql;
 use crate::repos::match_candidate::STRUCTURAL_LEVELS;
 use crate::visibility::Viewer;
 use sqlx::PgConnection;
@@ -210,6 +211,7 @@ impl MatchBlockerRepository {
     /// The claims of `ids` that are eligible to match. A claim is dropped when
     ///
     /// * it waits for review or was rejected (migration 417), always;
+    /// * it is sealed, always: there is no text to compare;
     /// * its `properties->>'level'` is one of [`STRUCTURAL_LEVELS`] (thesis,
     ///   section, paragraph), always; a claim with no level is kept;
     /// * or, for a non-empty `exclude_labels`, it carries one of them or a
@@ -225,13 +227,17 @@ impl MatchBlockerRepository {
         exclude_labels: &[String],
     ) -> Result<Vec<Uuid>, sqlx::Error> {
         let sql = viewer.splice(
-            "SELECT c.id FROM claims c
+            &format!(
+                "SELECT c.id FROM claims c
              WHERE c.id = ANY($1)
                AND c.candidate_state = 'committed'
+               AND {not_sealed}
                AND NOT (COALESCE(btrim(c.properties->>'level'), '') = ANY($4::text[]))
-               AND (NOT $3 OR (NOT (COALESCE(c.labels, '{}'::text[]) && $2::text[])
+               AND (NOT $3 OR (NOT (COALESCE(c.labels, '{{}}'::text[]) && $2::text[])
                                AND (c.properties->>'event') IS NULL))
-               /* {VISIBILITY:c} */",
+               /* {{VISIBILITY:c}} */",
+                not_sealed = not_sealed_sql("c"),
+            ),
             5,
         );
         let mut q = sqlx::query_scalar(&sql)

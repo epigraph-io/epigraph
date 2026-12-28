@@ -5135,7 +5135,10 @@ impl PrivatizationRepository {
     ///    [`SEAL_DELETE_TABLES`], keeping the writer-owned rows of
     ///    [`SEAL_KEEPS_WRITER_OWNED`] (an outsider's challenge, ruling R-5).
     ///
-    /// Statement 1b clears the claim's stored cluster labels, 7b its graph
+    /// Statement 1b clears the claim's stored cluster labels, 7a the matcher's
+    /// words about it
+    /// ([`crate::repos::match_candidate::MatchCandidateRepo::clear_words_of_sealed_conn`]),
+    /// 7b its graph
     /// neighbourhoods' labels and its graph-map membership rows, 7c its text
     /// and the names in the stored Atlas maps that drew it
     /// ([`crate::repos::seal_map_rows`]).
@@ -5702,6 +5705,13 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
         }
+
+        // 7a. The matcher's words about the claims.
+        crate::repos::match_candidate::MatchCandidateRepo::clear_words_of_sealed_conn(
+            conn, &sealed,
+        )
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
 
         // 7b. The claims' places on the graph map (backlog 06cdffaa).
         crate::repos::seal_map_rows::SealMapRowsRepository::clear_graph_rows_conn(

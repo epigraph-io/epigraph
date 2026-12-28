@@ -192,6 +192,11 @@ pub struct UpsertOutcome {
     /// verdict the caller attempted to write: a mismatch means the row was
     /// already decided and the gate preserved the decided verdict.
     pub verifier_verdict: Option<String>,
+    /// The rationale on the row after the statement ran. `None` although the
+    /// caller gave one: a claim of the pair is sealed, and no words about it are
+    /// stored (migration 542). A caller that repeats the words elsewhere repeats
+    /// these.
+    pub verifier_rationale: Option<String>,
     /// The row was already decided (`decided_at` set) when the statement ran,
     /// so its `status` and verdict stand as the decision left them. A caller
     /// must write no edge for such a row: the decide and retire writers own it.
@@ -385,7 +390,12 @@ impl MatchCandidateRepo {
         rationale: Option<&str>,
     ) -> sqlx::Result<UpsertOutcome> {
         debug_assert!(claim_a < claim_b, "callers must pass canonical order");
-        let (id, verifier_verdict, decided): (Uuid, Option<String>, bool) = sqlx::query_as(
+        let (id, verifier_verdict, verifier_rationale, decided): (
+            Uuid,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = sqlx::query_as(
             "INSERT INTO match_candidates
                 (claim_a, claim_b, score, features, status, matcher_run_id,
                  verifier_verdict, verifier_rationale)
@@ -414,7 +424,7 @@ impl MatchCandidateRepo {
              -- decided_at / decided_by are deliberately absent from this SET
              -- list: omitted columns are left untouched by ON CONFLICT, which
              -- is exactly the desired behaviour. Do not add them.
-             RETURNING id, verifier_verdict, decided_at IS NOT NULL",
+             RETURNING id, verifier_verdict, verifier_rationale, decided_at IS NOT NULL",
         )
         .bind(claim_a)
         .bind(claim_b)
@@ -429,8 +439,43 @@ impl MatchCandidateRepo {
         Ok(UpsertOutcome {
             id,
             verifier_verdict,
+            verifier_rationale,
             decided,
         })
+    }
+
+    /// Clear the verifier's words from every candidate of `sealed`: the
+    /// rationale, and the three notes in `features` that carry a digest of the
+    /// claims' text. The verdict, the score, the status and the scorer's
+    /// features stay.
+    ///
+    /// For the seal, on its connection, after it locked the claims. The
+    /// candidates are locked in id order, so two seals that share some do not
+    /// meet in a deadlock. Migration 542's trigger keeps a later write from
+    /// putting the words back.
+    ///
+    /// # Errors
+    /// The statement's error.
+    pub async fn clear_words_of_sealed_conn(
+        conn: &mut sqlx::PgConnection,
+        sealed: &[Uuid],
+    ) -> sqlx::Result<u64> {
+        let done = sqlx::query(
+            "WITH held AS MATERIALIZED (
+                 SELECT m.id FROM match_candidates m
+                 WHERE (m.claim_a = ANY($1) OR m.claim_b = ANY($1))
+                   AND (m.verifier_rationale IS NOT NULL OR m.features ?| $2)
+                 ORDER BY m.id FOR UPDATE
+             )
+             UPDATE match_candidates m
+                SET verifier_rationale = NULL, features = m.features - $2
+               FROM held WHERE m.id = held.id",
+        )
+        .bind(sealed)
+        .bind(&[VERDICT_BASIS_KEY, DECLINED_BASIS_KEY, FAILED_BASIS_KEY][..])
+        .execute(&mut *conn)
+        .await?;
+        Ok(done.rows_affected())
     }
 
     /// Which of `pairs` (each `(least, greatest)`, as the table stores them)

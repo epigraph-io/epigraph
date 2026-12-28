@@ -514,3 +514,37 @@ async fn a_promotion_writes_its_link_beside_a_candidate(pool: PgPool) {
         );
     }
 }
+
+/// The edge carries the words the candidate row holds: none when a claim of the
+/// pair was sealed while the verifier answered (migration 542).
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_about_a_sealed_claim_carries_no_words(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "sealed-edge").await;
+    for sealed in [false, true] {
+        let a = fixture::seed_group_claim(&pool, agent, group, &format!("a {sealed}")).await;
+        let b = fixture::seed_group_claim(&pool, agent, group, &format!("b {sealed}")).await;
+        if sealed {
+            let mut conn = pool.acquire().await.expect("acquire");
+            fixture::seal_bare_claim(&mut conn, group, b).await;
+        }
+        Policy::new(pool.clone(), Uuid::new_v4(), true)
+            .act(
+                PolicyAction::AutoPromote,
+                a,
+                b,
+                &features(0.9),
+                Some(verdict(a, b, "supports", "both name the heron")),
+            )
+            .await
+            .expect("act");
+        let props: serde_json::Value =
+            sqlx::query_scalar("SELECT properties FROM edges WHERE source_id = $1")
+                .bind(a)
+                .fetch_one(&pool)
+                .await
+                .expect("the edge");
+        assert_eq!(props["verifier_verdict"], "supports");
+        let words = props["verifier_rationale"].as_str();
+        assert_eq!(words, (!sealed).then_some("both name the heron"));
+    }
+}

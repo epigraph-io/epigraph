@@ -3586,6 +3586,12 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // `groups`; under a non-member owner it returns NULL and the gauge shows
     // -1, not measured (no request is affected).
     ("epigraph_groups_reseal_overdue", 504),
+    // 542: stores a match candidate without the verifier's words when a claim of
+    // the pair is sealed. It reads the FORCEd `claim_encryption`: under a
+    // non-member owner a claim whose ciphertext the owner cannot see reads as
+    // unsealed and the words are stored with no error (fails OPEN, silently). The
+    // owner is the control here.
+    ("epigraph_match_candidate_sealed_words", 542),
 ];
 
 /// Registered definers that a LATER migration re-owns from
@@ -7880,6 +7886,8 @@ mod definer_register_tests {
         "epigraph_sealed_claim_owner_guard",
         // 488: the community-membership trigger that clears stale folds.
         "epigraph_community_member_clear_folds",
+        // 542: no matcher words about a sealed claim.
+        "epigraph_match_candidate_sealed_words",
     ];
 
     /// The function names [`OPERATOR_FUNCTION_GRANTS`] checks, read from each

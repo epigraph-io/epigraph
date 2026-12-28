@@ -8503,6 +8503,17 @@ the commit that closes it. No block is open.
   idempotent), BEFORE `273-undo.sql` and `271-undo.sql`. **Deploy order:** after 271 and 273; none
   against the binaries. **Validated on throwaway databases only.**
 
+- **542**: `matcher_words_of_sealed_claims` (follow-up audit row 250d). A BEFORE trigger on
+  `match_candidates` (`epigraph_match_candidate_sealed_words`, a definer body owned by
+  `epigraph_maintenance`) stores a candidate without the verifier's rationale and its three notes
+  when either claim is sealed, after waiting for a seal in progress; one UPDATE clears them from the
+  candidates of claims sealed already. The write itself goes through: verdict, score, status and the
+  scorer's features are stored. A seal clears the words itself
+  (`MatchCandidateRepo::clear_words_of_sealed_conn`). Pinned by
+  `epigraph-db/tests/matcher_text_of_sealed_claims.rs`. Undo: `docs/runbooks/542-undo.sql`
+  (md5-guarded, idempotent); it brings no words back. **Deploy order:** none against the binaries;
+  after a seal by an older binary, run the UPDATE again. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

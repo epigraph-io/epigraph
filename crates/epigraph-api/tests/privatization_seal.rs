@@ -176,6 +176,7 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
     for needle in [
         "a former group of the claim still holds",
         "properties of the edges",
+        "include its words about both claims",
         "provenance-log rows about those edges",
         "is not searched for",
         "audit record of an admin edit made before the seal keeps the claim's labels and properties",
