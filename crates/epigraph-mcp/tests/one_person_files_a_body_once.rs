@@ -136,6 +136,7 @@ async fn file(
         delegated_by: None,
     };
     let params = UpdateWithEvidenceParams {
+        submission_id: None,
         claim_id: claim.to_string(),
         canonical_name: None,
         step_index: None,
