@@ -25,7 +25,9 @@
 -- and 284's re-meets keep honouring it. 450's `_sqlx_migrations` row.
 -- Re-introducing any of it is a NEW migration, never a re-run of 450. Run this
 -- BEFORE `284-undo.sql` and `260-undo.sql`, and AFTER `470-undo.sql` where 470
--- was applied (refused otherwise, 55000). Idempotent.
+-- was applied (refused otherwise, 55000). Also AFTER `538-undo.sql` where 538 is
+-- applied (refused otherwise, 55000): the read policy on `events` calls
+-- `epigraph_edge_tenancy_by_ids(uuid[])`. Idempotent.
 -- ===================================================================
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -33,6 +35,13 @@ SET LOCAL lock_timeout = '3s';
 DO $$
 DECLARE v_src text;
 BEGIN
+    -- 538's functions call `epigraph_edge_tenancy_by_ids`. A function body is
+    -- text, so the DROP below would succeed and every read of an event would fail.
+    IF pg_catalog.to_regprocedure('public.epigraph_event_subjects_readable(jsonb, uuid[])')
+       IS NOT NULL THEN
+        RAISE EXCEPTION '450-undo: migration 538 is applied; run 538-undo.sql first; nothing was '
+                        'changed' USING ERRCODE = '55000';
+    END IF;
     SELECT p.prosrc INTO v_src
       FROM pg_catalog.pg_proc p
      WHERE p.oid = pg_catalog.to_regprocedure('public.epigraph_edges_record_declaration()');

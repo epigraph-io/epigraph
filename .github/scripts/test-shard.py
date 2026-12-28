@@ -349,6 +349,8 @@ WALKERS = {
     "crates/epigraph-db/tests/custodian_role.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/edge_writer_signing_ratchet.rs": ("crates/*/src/*",),
     "crates/epigraph-db/tests/elevated_access.rs": ("migrations/*",),
+    # Every undo script, for one that takes away what migration 538 uses.
+    "crates/epigraph-db/tests/event_log_row_security_538.rs": ("docs/runbooks/*-undo.sql",),
     # Every production source that could call the content-lineage hull.
     # It also reads tools/, not declared: no other test reads the Python there,
     # so such a change runs no shard. A call there is caught by a full run.
