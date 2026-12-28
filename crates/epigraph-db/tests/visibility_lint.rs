@@ -6556,6 +6556,17 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          edge could not read; the caller's authority is the workflow authority rule, not read \
          visibility, so no caller viewer is spliced.",
     ),
+    (
+        "workflow.rs",
+        "retired_plan_indices",
+        "READ of `edges`: the `plan_index` of each PUBLIC retired `executes` edge between one \
+         workflow and one step, which decides the `plan_index` of the one edge `add_step` writes \
+         when it puts that step back. As `executes_plan_indices`: it runs on the caller's \
+         stamped transaction, so row security bounds it to what that stamp may read, only after \
+         the plan's workflow authority admitted the caller; and an ordinal is used only when \
+         every live `executes` edge read is public. On a group-private plan none is used and the \
+         step is written unindexed, so no former position of a private plan is disclosed.",
+    ),
     // Backlog 8a168dd6 (F-PR18a-B1): the security-event read moved onto the
     // caller's stamped connection, so the repo fn became executor-generic.
     (
