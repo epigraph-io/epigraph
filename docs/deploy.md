@@ -6684,12 +6684,15 @@ undo, not damage.
 | `530-undo.sql` | 530 (restores 001's `trigger_validate_edge_refs`) | `271-undo.sql` | First undo any later migration that hides rows which edges name: those edges cannot be ended while 001's body stands. Refuses over any other body. |
 | `537-undo.sql` | 537 (drops the policy, returns the `activities` grants) | `530-undo.sql` | Roll the binaries back first: the API server refuses to serve where the table is not FORCEd (the MCP server starts). Every application session then reads every source artifact again. Refuses over a later policy on either table. |
 | `538-undo.sql` | 538 (drops the policies and functions, takes both tables out of row security, restores the table-wide UPDATE on `workflow_executions`) | `125-undo.sql`, `250-undo.sql`, `450-undo.sql`, `499-undo.sql`, `530-undo.sql` (each is refused while 538 is applied) | Roll the binaries back FIRST: one built with 538 calls its functions, and the API server refuses to serve without FORCE (the MCP server starts, and its event reads fail). Refuses over a policy that is not 538's. Changes no row. |
+| `541-undo.sql` | 541 (restores 081's two guards on `privatization_plans`) | `273-undo.sql`, `271-undo.sql` | No binary needs rolling back. Refuses over any other body. The database's own check then counts a lapsed admin again; the API route and the dispatch check do not. |
+| `542-undo.sql` | 542 (drops the trigger and its function) | — | No binary needs rolling back. Refuses over any other body. The words that 542 or a seal cleared do not come back. |
 | `543-undo.sql` | 543 (restores 246's `papers_update`) | `246-undo.sql` | No binary needs rolling back. Refuses over any other policy. |
 | `edge-relationship-casefold-undo.sql` | the case-fold data runbook | — | Does not undo 175, and does not need to. |
 
 Chains to keep in order:
 
 - **440 → 439 → 389 → 185 → 153 → 123**, with **130** (and 131 before it) also before 123.
+- **541 → 273**, and **541 → 271.**
 - **543 → 246.**
 - **523 → 505 → 482 → 455 → 413** (and 456 before 455); **523 → 364**.
   Re-applying 482 alone restores its `epigraph_add_plan_claim_link` body: re-apply 505 after it, then 523.
