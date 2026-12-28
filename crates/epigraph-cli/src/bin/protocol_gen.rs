@@ -15,11 +15,16 @@
 //! hypothesis reads. So the claims given to the model are the ones all of them
 //! may read (the audience rule of `ClaimRepository::grounded_neighborhood`),
 //! whatever else the agent could read.
+//!
+//! The protocol of a hypothesis that is not public is written only to a path
+//! named with `--output`, and only its owner may open the file.
 
 use clap::Parser;
 use epigraph_cli::agent_session::{Access, AgentSession};
 use epigraph_cli::enrichment::llm_client::{create_llm_client, LlmProvider};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -42,9 +47,11 @@ struct Args {
     )]
     agent_id: Uuid,
 
-    /// Output file path for the protocol markdown
-    #[arg(long, default_value = "docs/protocols/generated-protocol.md")]
-    output: String,
+    /// Output file path for the protocol markdown. Required when the
+    /// hypothesis is not public; for a public one the default is
+    /// docs/protocols/generated-protocol.md
+    #[arg(long)]
+    output: Option<String>,
 
     /// Replace the experiment's stored protocol and the output file. Without
     /// it the run is refused when either exists.
@@ -56,6 +63,50 @@ struct Args {
 /// prompt holds.
 const NEIGHBOR_LIMIT: i64 = 50;
 const PROMPT_NEIGHBORS: usize = 10;
+
+/// Where the protocol of a public hypothesis goes when no path is named.
+const PUBLIC_OUTPUT: &str = "docs/protocols/generated-protocol.md";
+
+/// The path to write to. The default is a shared folder, so it is only for a
+/// public hypothesis.
+fn output_for(args: &Args, public: bool) -> Result<&str, String> {
+    match &args.output {
+        Some(named) => Ok(named),
+        None if public => Ok(PUBLIC_OUTPUT),
+        None => Err(format!(
+            "hypothesis {} is not public; name the file for its protocol with --output",
+            args.hypothesis_id
+        )),
+    }
+}
+
+/// Write the protocol. A `private` one, and each folder made for it, is open to
+/// its owner alone, whatever the umask and whatever an overwritten file allowed.
+fn write_protocol(path: &Path, text: &str, overwrite: bool, private: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let mut folder = std::fs::DirBuilder::new();
+        folder.recursive(true);
+        if private {
+            folder.mode(0o700);
+        }
+        folder.create(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    if overwrite {
+        options.write(true).create(true).truncate(true);
+    } else {
+        options.write(true).create_new(true);
+    }
+    if private {
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    if private {
+        // An existing file keeps its mode when it is opened.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(text.as_bytes())
+}
 
 #[tokio::main]
 async fn main() {
@@ -97,9 +148,16 @@ async fn run(
         .await?;
 
     // 1. Load hypothesis claim
-    let hypothesis: (String, serde_json::Value, Option<Uuid>, Option<String>) = sqlx::query_as(
+    let hypothesis: (
+        String,
+        serde_json::Value,
+        Option<Uuid>,
+        Option<String>,
+        bool,
+    ) = sqlx::query_as(
         "SELECT content, properties, \
-                CASE WHEN visibility = 'group' THEN owner_group_id END, embedding::text \
+                CASE WHEN visibility = 'group' THEN owner_group_id END, embedding::text, \
+                visibility = 'public' \
            FROM claims WHERE id = $1",
     )
     .bind(args.hypothesis_id)
@@ -109,7 +167,7 @@ async fn run(
 
     // `audience`: the group a private hypothesis is private to, `None` for a
     // public one.
-    let (statement, properties, audience, vector) = hypothesis;
+    let (statement, properties, audience, vector, public) = hypothesis;
     tracing::info!("Hypothesis: {}", args.hypothesis_id);
 
     // 2. Load experiments and methods with evidence scores
@@ -119,7 +177,8 @@ async fn run(
     tracing::info!("Found {} experiments", experiments.len());
 
     // Before the model call: what this run would replace.
-    let output_path = std::path::Path::new(&args.output);
+    let output = output_for(args, public)?;
+    let output_path = Path::new(output);
     if !args.overwrite {
         if let Some(exp) = experiments.first().filter(|e| e.protocol.is_some()) {
             return Err(format!(
@@ -130,8 +189,7 @@ async fn run(
         }
         if output_path.exists() {
             return Err(format!(
-                "{} already exists; pass --overwrite to replace it, or another --output",
-                args.output
+                "{output} already exists; pass --overwrite to replace it, or another --output"
             )
             .into());
         }
@@ -286,6 +344,14 @@ IMPORTANT: Return ONLY the JSON object. No markdown wrapping, no explanation."##
     session
         .require_hypothesis(&mut tx, args.hypothesis_id, Access::Write)
         .await?;
+    // So may its visibility, which decides where the file may go.
+    let still_public: bool =
+        sqlx::query_scalar("SELECT visibility = 'public' FROM claims WHERE id = $1")
+            .bind(args.hypothesis_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let public = public && still_public;
+    output_for(args, public)?;
     if let Some(exp) = experiments.first() {
         let stored = sqlx::query(
             "UPDATE experiments SET protocol = $1 WHERE id = $2 AND ($3 OR protocol IS NULL)",
@@ -305,27 +371,16 @@ IMPORTANT: Return ONLY the JSON object. No markdown wrapping, no explanation."##
             .into());
         }
     }
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    if args.overwrite {
-        options.write(true).create(true).truncate(true);
-    } else {
-        options.write(true).create_new(true);
-    }
-    let mut file = options
-        .open(output_path)
-        .map_err(|e| format!("could not write {}: {e}", args.output))?;
-    file.write_all(protocol_md.as_bytes())?;
+    write_protocol(output_path, protocol_md, args.overwrite, !public)
+        .map_err(|e| format!("could not write {output}: {e}"))?;
     tx.commit().await?;
-    tracing::info!("Protocol written to {}", args.output);
+    tracing::info!("Protocol written to {output}");
     if let Some(exp) = experiments.first() {
         tracing::info!("Updated experiment {} protocol column", exp.id);
     }
 
     // 8. Report summary
-    println!("Protocol generated: {}", args.output);
+    println!("Protocol generated: {output}");
     println!("Methods used: {}", method_context.len());
     if !critical_gaps.is_empty() {
         println!("\nCritical gaps (evidence_score < 0.5):");
@@ -349,6 +404,7 @@ mod viewer_fixture;
 mod tests {
     use super::{run, AgentSession, Args};
     use crate::viewer_fixture as fixture;
+    use clap::Parser;
     use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
     use epigraph_db::SessionGucMode;
     use sqlx::PgPool;
@@ -406,13 +462,15 @@ mod tests {
         agent: Uuid,
         client: &dyn LlmProvider,
         hypothesis_id: Uuid,
-        output: &std::path::Path,
+        output: impl Into<Option<&std::path::Path>>,
         overwrite: bool,
     ) -> Result<(), String> {
         let args = Args {
             hypothesis_id,
             agent_id: agent,
-            output: output.to_str().expect("utf-8").to_string(),
+            output: output
+                .into()
+                .map(|p| p.to_str().expect("utf-8").to_string()),
             overwrite,
         };
         run(&args, &session(pool, agent).await, client)
@@ -523,7 +581,7 @@ mod tests {
             experiment(&pool, hypothesis, agent, &[method], None).await;
             let client = Recorder::default();
             let file = output();
-            generate(&pool, agent, &client, hypothesis, &file, false)
+            generate(&pool, agent, &client, hypothesis, file.as_path(), false)
                 .await
                 .expect("generate");
             std::fs::remove_file(&file).expect("the protocol file was written");
@@ -554,7 +612,7 @@ mod tests {
         let client = Recorder::default();
 
         let file = output();
-        let refused = generate(&pool, agent, &client, hypothesis, &file, false).await;
+        let refused = generate(&pool, agent, &client, hypothesis, file.as_path(), false).await;
         assert!(refused.is_err_and(|e| e.contains("--overwrite")));
         assert_eq!(
             stored(&pool, run_id).await.as_deref(),
@@ -568,7 +626,7 @@ mod tests {
             .await
             .expect("clear the stored protocol");
         std::fs::write(&file, "a file by hand").expect("write the file");
-        let refused = generate(&pool, agent, &client, hypothesis, &file, false).await;
+        let refused = generate(&pool, agent, &client, hypothesis, file.as_path(), false).await;
         assert!(refused.is_err_and(|e| e.contains("--overwrite")));
         assert_eq!(
             std::fs::read_to_string(&file).expect("read"),
@@ -577,7 +635,7 @@ mod tests {
         assert_eq!(stored(&pool, run_id).await, None);
         assert!(client.prompts().is_empty(), "no model call was made");
 
-        generate(&pool, agent, &client, hypothesis, &file, true)
+        generate(&pool, agent, &client, hypothesis, file.as_path(), true)
             .await
             .expect("overwrite");
         assert_eq!(
@@ -609,7 +667,15 @@ mod tests {
         .await
         .expect("install the refusing trigger");
         let file = output();
-        let refused = generate(&pool, agent, &Recorder::default(), hypothesis, &file, false).await;
+        let refused = generate(
+            &pool,
+            agent,
+            &Recorder::default(),
+            hypothesis,
+            file.as_path(),
+            false,
+        )
+        .await;
         assert!(refused.is_err_and(|e| e.contains("protocol refused")));
         assert!(!file.exists(), "no file is left behind");
     }
@@ -627,7 +693,7 @@ mod tests {
             .expect("make the read fail");
         let client = Recorder::default();
         let file = output();
-        let failed = generate(&pool, agent, &client, hypothesis, &file, false).await;
+        let failed = generate(&pool, agent, &client, hypothesis, file.as_path(), false).await;
         assert!(failed.is_err_and(|e| e.contains("edges")));
         assert!(client.prompts().is_empty(), "no model call was made");
     }
@@ -649,7 +715,7 @@ mod tests {
             (reader, "holds no admin or writer membership".to_string()),
         ] {
             let client = Recorder::default();
-            let refused = generate(&pool, agent, &client, hypothesis, &file, true).await;
+            let refused = generate(&pool, agent, &client, hypothesis, file.as_path(), true).await;
             assert!(
                 refused.as_ref().is_err_and(|e| e.contains(&said)),
                 "{refused:?}"
@@ -658,14 +724,169 @@ mod tests {
             assert_eq!(stored(&pool, run_id).await, None);
             assert!(!file.exists(), "a refused run writes no file");
         }
-        generate(&pool, author, &Recorder::default(), hypothesis, &file, true)
-            .await
-            .expect("a writer");
+        generate(
+            &pool,
+            author,
+            &Recorder::default(),
+            hypothesis,
+            file.as_path(),
+            true,
+        )
+        .await
+        .expect("a writer");
         std::fs::remove_file(&file).expect("the protocol file was written");
         assert_eq!(
             stored(&pool, run_id).await.as_deref(),
             Some("# the generated protocol")
         );
+    }
+
+    /// Without `--output` only a public hypothesis has a path.
+    #[test]
+    fn the_default_path_is_for_a_public_hypothesis_only() {
+        let id = Uuid::new_v4().to_string();
+        let args = |more: &[&str]| {
+            let start = ["protocol_gen", "--agent-id", id.as_str(), id.as_str()];
+            Args::parse_from(start.iter().chain(more))
+        };
+        let named = args(&["--output", "p.md"]);
+        assert_eq!(
+            super::output_for(&args(&[]), true),
+            Ok(super::PUBLIC_OUTPUT)
+        );
+        assert!(super::output_for(&args(&[]), false).is_err());
+        assert_eq!(super::output_for(&named, true), Ok("p.md"));
+        assert_eq!(super::output_for(&named, false), Ok("p.md"));
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).expect("stat");
+        meta.permissions().mode() & 0o777
+    }
+
+    /// The default folder is shared, so a hypothesis that is not public needs a
+    /// named file: without one the model is not asked, nothing is stored or
+    /// written, and the refusal does not quote the hypothesis.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_private_hypothesis_needs_a_named_output(pool: PgPool) {
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-unnamed").await;
+        let hypothesis = fixture::seed_group_claim(&pool, agent, own, "zebrafish secret").await;
+        let run_id = experiment(&pool, hypothesis, agent, &[], None).await;
+        let client = Recorder::default();
+        for overwrite in [false, true] {
+            let refused = generate(&pool, agent, &client, hypothesis, None, overwrite)
+                .await
+                .expect_err("no file was named");
+            assert!(refused.contains("--output"), "{refused}");
+            assert!(refused.contains(&hypothesis.to_string()), "{refused}");
+            assert!(!refused.contains("zebrafish"), "{refused}");
+        }
+        assert!(client.prompts().is_empty(), "no model call was made");
+        assert_eq!(stored(&pool, run_id).await, None);
+        assert!(!std::path::Path::new(super::PUBLIC_OUTPUT).exists());
+    }
+
+    /// The protocol of a private hypothesis is open to its owner alone: the
+    /// file, each folder made for it, and a file that others could read before
+    /// it was overwritten. A folder that was there keeps its mode.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_private_protocol_is_open_to_its_owner_alone(pool: PgPool) {
+        use std::os::unix::fs::PermissionsExt;
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-mode").await;
+        let hypothesis = fixture::seed_group_claim(&pool, agent, own, "zebrafish secret").await;
+        let base = output().with_extension("");
+        std::fs::create_dir(&base).expect("base");
+        let open = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        open(&base, 0o755);
+        let file = base.join("made/deeper/p.md");
+        let client = Recorder::default();
+        generate(&pool, agent, &client, hypothesis, file.as_path(), false)
+            .await
+            .expect("a named file");
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&base.join("made")), 0o700);
+        assert_eq!(mode(&base.join("made/deeper")), 0o700);
+        assert_eq!(mode(&base), 0o755);
+        let names = |folder: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(folder)
+                .expect("list")
+                .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+                .collect()
+        };
+        assert_eq!(names(&base), ["made"], "only the folders and file named");
+        assert_eq!(names(&base.join("made")), ["deeper"]);
+        assert_eq!(names(&base.join("made/deeper")), ["p.md"]);
+        assert!(!std::path::Path::new(super::PUBLIC_OUTPUT).exists());
+
+        open(&file, 0o644);
+        generate(&pool, agent, &client, hypothesis, file.as_path(), true)
+            .await
+            .expect("overwrite");
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "# the generated protocol"
+        );
+        std::fs::remove_dir_all(&base).expect("clean up");
+    }
+
+    /// Makes `hypothesis` private to its group while the model answers.
+    struct GoesPrivate {
+        pool: PgPool,
+        hypothesis: Uuid,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for GoesPrivate {
+        fn name(&self) -> &str {
+            "goes-private"
+        }
+        fn model_name(&self) -> &str {
+            "goes-private"
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        async fn complete_json(&self, _prompt: &str) -> Result<serde_json::Value, LlmError> {
+            sqlx::query("UPDATE claims SET visibility = 'group' WHERE id = $1")
+                .bind(self.hypothesis)
+                .execute(&self.pool)
+                .await
+                .expect("the hypothesis goes private");
+            Ok(serde_json::json!({ "protocol_markdown": "# the generated protocol" }))
+        }
+    }
+
+    /// The visibility is asked again after the model call: a hypothesis that
+    /// went private meanwhile is treated as private.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_hypothesis_that_goes_private_during_the_call_is_private(pool: PgPool) {
+        let (agent, own) = fixture::seed_agent_with_group(&pool, "pg-goes").await;
+        let base = output().with_extension("");
+        std::fs::create_dir(&base).expect("base");
+        let file = base.join("p.md");
+        for named in [None, Some(file.as_path())] {
+            let hypothesis =
+                fixture::seed_owned_public_claim(&pool, agent, own, "hypothesis: closing").await;
+            let run_id = experiment(&pool, hypothesis, agent, &[], None).await;
+            let client = GoesPrivate {
+                pool: pool.clone(),
+                hypothesis,
+            };
+            let done = generate(&pool, agent, &client, hypothesis, named, false).await;
+            if named.is_some() {
+                done.expect("a named file");
+                assert_eq!(mode(&file), 0o600);
+            } else {
+                assert!(done.is_err_and(|e| e.contains("--output")));
+                assert_eq!(stored(&pool, run_id).await, None);
+                assert!(!std::path::Path::new(super::PUBLIC_OUTPUT).exists());
+            }
+        }
+        std::fs::remove_dir_all(&base).expect("clean up");
     }
 
     /// Gives `hypothesis` to the group `to` while the model answers.
@@ -712,7 +933,7 @@ mod tests {
             to,
         };
         let file = output();
-        let refused = generate(&pool, agent, &client, hypothesis, &file, false).await;
+        let refused = generate(&pool, agent, &client, hypothesis, file.as_path(), false).await;
         assert!(!file.exists(), "a refused run writes no file");
         assert!(
             refused

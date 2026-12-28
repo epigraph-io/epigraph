@@ -100,7 +100,7 @@ const REGISTER: &[(&str, Class, &str, &str)] = &[
     ("crates/epigraph-cli/src/bin/embed_bridge.rs", Filtered, "find_bridge_candidates", "the seeds and the neighbours test the state; the statement left reads the content of a pair already selected"),
     ("crates/epigraph-cli/src/bin/ingest_git/signed_run.rs", Test, "a_pr_ingest_completes_with_signatures_required_and_repeats_as_a_no_op an_outside_contributors_commits_are_credited_to_the_system_agent commit_claim credits nodes", "unit test in the source tree; it seeds and reads its own database"),
     ("crates/epigraph-cli/src/bin/method_search.rs", ById, "run", "the text of the claim the operator names, used as the query"),
-    ("crates/epigraph-cli/src/bin/protocol_gen.rs", ById, "run", "the claim the operator names; its neighbours test the state"),
+    ("crates/epigraph-cli/src/bin/protocol_gen.rs", ById, "run*2", "the claim the operator names; its neighbours test the state"),
     ("crates/epigraph-cli/src/bin/recompute_betp.rs", Maintenance, "run_cohort_v1_report", "operator report on stored beliefs"),
     ("crates/epigraph-cli/src/bin/tenancy_backfill.rs", Maintenance, "backfill_claims claims_batch_update_sql materialize_personal_groups*4 residual_for", "operator repair of ownership columns"),
     ("crates/epigraph-cli/src/bridge/candidates.rs", Filtered, "bridgeable_atoms", "public_current, added by format!, tests the state"),
