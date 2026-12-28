@@ -6711,6 +6711,11 @@ mod definer_register_tests {
         "epigraph_workflow_plan_claims",
         // 517: the same for a paper merge, read by 406's revert definer.
         "epigraph_paper_merge_reasons",
+        // 538: the rule of the `events` read policies. It runs as the session
+        // that reads; what each uuid names it asks the tenancy lookups by ids,
+        // which are registered above.
+        "epigraph_event_subjects_readable",
+        "epigraph_event_edge_exists",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.
