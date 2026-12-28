@@ -23,7 +23,7 @@ pub const STRUCTURAL_RELATIONSHIPS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct ComponentSummary {
     /// Canonical ID for the component: the smallest claim UUID it contains.
-    /// Stable across runs (UUID ordering is total).
+    /// Stable across runs (UUID ordering is total) until that claim is retired.
     pub component_id: Uuid,
     pub claim_ids: Vec<Uuid>,
     pub size: usize,
@@ -32,16 +32,19 @@ pub struct ComponentSummary {
 /// Compute connected components over the claim graph using STRUCTURAL_RELATIONSHIPS.
 ///
 /// Only edges in force join: a retracted edge (`valid_to` in the past)
-/// connects nothing.
+/// connects nothing. Only current, committed claims are members: a retired
+/// claim keeps edges in force, and must not join what its successor does not.
 ///
 /// Returns one `ComponentSummary` per component, sorted by `size` descending.
 /// Singleton components (claims with no structural edges) are still returned —
 /// callers can filter.
 pub async fn compute_components(pool: &PgPool) -> Result<Vec<ComponentSummary>, sqlx::Error> {
-    // 1. Pull all claim IDs (compact-index them).
-    let claim_rows: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM claims ORDER BY id")
-        .fetch_all(pool)
-        .await?;
+    // 1. Pull all member claim IDs (compact-index them).
+    let claim_rows: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM claims WHERE is_current AND candidate_state = 'committed' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
     let claim_ids: Vec<Uuid> = claim_rows.into_iter().map(|(id,)| id).collect();
     let n = claim_ids.len();
     if n == 0 {

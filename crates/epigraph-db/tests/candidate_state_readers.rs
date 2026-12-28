@@ -105,7 +105,6 @@ const REGISTER: &[(&str, Class, &str, &str)] = &[
     ("crates/epigraph-cli/src/bin/tenancy_backfill.rs", Maintenance, "backfill_claims claims_batch_update_sql materialize_personal_groups*4 residual_for", "operator repair of ownership columns"),
     ("crates/epigraph-cli/src/bridge/candidates.rs", Filtered, "bridgeable_atoms", "public_current, added by format!, tests the state"),
     ("crates/epigraph-cli/src/bridge/candidates.rs", Filtered, "build_candidate_table", "the ids come from bridgeable_atoms"),
-    ("crates/epigraph-cli/src/bridge/components.rs", Filtered, "compute_components", "the ids come from the candidate table"),
     ("crates/epigraph-cli/src/bridge/spine.rs", Write, "compute_spine_destination*2", "the audience of the claims a bridge is written between"),
     ("crates/epigraph-cli/src/cache_owner_audit.rs", Maintenance, "claim_page edge_page", "operator audit of the belief cache"),
     ("crates/epigraph-cli/src/cross_source_recent.rs", Filtered, "due_seeds_sql", "CROSS_SOURCE_SEED_RULE, added by format!, tests the state"),

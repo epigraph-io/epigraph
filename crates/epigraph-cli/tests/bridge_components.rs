@@ -184,6 +184,68 @@ async fn only_edges_in_force_join_components(pool: PgPool) {
     assert_eq!(members, vec![vec![a], joined]);
 }
 
+/// A retired claim, and one still waiting for review, join nothing and are no
+/// members, though their structural edges are in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_current_committed_claims_join_components(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    for (is_current, state, joins) in [
+        (true, "committed", true),
+        (false, "committed", false),
+        (true, "candidate", false),
+    ] {
+        let a = seed_claim(&pool, agent, 3).await;
+        let b = seed_claim(&pool, agent, 3).await;
+        let middle = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, is_current, \
+                                 candidate_state) \
+             VALUES ($1, 'middle ' || $1::text, sha256(convert_to($1::text, 'UTF8')), $2, 0.5, \
+                     $3, $4::epigraph_candidate_state)",
+        )
+        .bind(middle)
+        .bind(agent)
+        .bind(is_current)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for end in [a, b] {
+            seed_edge(&pool, middle, "claim", end, "claim", "decomposes_to").await;
+        }
+        let in_force: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges WHERE source_id = $1 AND valid_to IS NULL",
+        )
+        .bind(middle)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            in_force, 2,
+            "CALIBRATION: the middle claim's edges are in force"
+        );
+
+        let mut members: Vec<Vec<Uuid>> = compute_components(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.claim_ids)
+            .filter(|ids| ids.iter().any(|id| [a, b, middle].contains(id)))
+            .collect();
+        members.sort();
+        let mut expected = if joins {
+            vec![vec![a, b, middle]]
+        } else {
+            vec![vec![a], vec![b]]
+        };
+        for ids in &mut expected {
+            ids.sort_unstable();
+        }
+        expected.sort();
+        assert_eq!(members, expected, "is_current={is_current}, {state}");
+    }
+}
+
 #[test]
 fn structural_relationships_includes_all_five() {
     let names: Vec<&str> = STRUCTURAL_RELATIONSHIPS.to_vec();
