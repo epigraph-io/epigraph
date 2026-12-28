@@ -8508,6 +8508,27 @@ the commit that closes it. No block is open.
   before `271-undo.sql` when both run. **Deploy order:** none against the binaries. No row is read or
   changed and `edges` is not locked. **Validated on throwaway databases only.**
 
+- **531**: `drop_same_source_papers` (backlog wave M1222-268). Drops 041's
+  `same_source_papers(uuid, uuid)`: nothing calls it, and its walk follows retired lateral edges
+  (`same_source` and the like), which the matcher's own
+  (`epigraph-engine::matching::source_key::derive_source_key`) does not. No
+  CASCADE, so an object with a recorded dependency (a view) refuses the drop (2BP01). A call inside
+  a PL/pgSQL body is not recorded: look for callers first (query in `docs/deploy.md`). Pinned by
+  `epigraph-db/tests/drop_same_source_papers_531.rs`. Undo: `docs/runbooks/531-undo.sql`. **Deploy
+  order:** none. **Validated on throwaway databases only.**
+
+- **532**, **533**, **534**, **535**: `claim_neighborhood_membership (neighborhood_id)` and
+  `(claim_id)`, `neighborhood_edges (neighborhood_a)` and `(neighborhood_b)` (backlog wave
+  M1222-268), each a single-statement `-- no-transaction` `CREATE INDEX CONCURRENTLY IF NOT EXISTS`.
+  The foreign keys of 026's tables cascade by one column, and each existing index started with
+  `run_id`. On a throwaway database with 60,000 neighbourhoods, 900,000 memberships and 600,000
+  links, a delete of 50 themes went from 179 s to 0.11 s, a claim's lookup of its memberships from
+  58 ms to under 1 ms, and each index took under half a second to build.
+  `graph_neighborhoods (theme_id)` was measured too and left out: 3 ms of those 0.11 s. Pinned by
+  `epigraph-db/tests/neighborhood_fk_indexes.rs` and `tenancy_migration_shape.rs`. Undo:
+  `docs/runbooks/532-undo.sql` to `535-undo.sql`, in any order. **Deploy order:** none; no binary
+  needs them. **Validated on throwaway databases only.**
+
 - **537**: `source_artifacts_maintenance_activity_grants` (backlog 75d6dd3c, a part of it).
   `source_artifacts` (001) names no owner and nothing in this repository writes it, so it gets 485's
   class: ENABLE and FORCE row security with one bypass-only policy, `source_artifacts_bypass_only`.
@@ -8590,8 +8611,10 @@ rerun the migration.
 ### Recovery from a failed `CREATE INDEX CONCURRENTLY`
 
 There is no transaction, so a failure leaves an **INVALID index** behind and no
-`_sqlx_migrations` row. Re-running the migration is safe (`IF NOT EXISTS`) but
-will *not* rebuild the invalid index — an operator must drop it first:
+`_sqlx_migrations` row. An operator must drop it BEFORE running the migrator
+again: `IF NOT EXISTS` skips the invalid index, so a re-run without the drop
+builds nothing and still records the migration as applied. If that has happened,
+drop the index and apply the file by hand. To find one:
 
 ```sql
 SELECT c.relname FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
@@ -8599,7 +8622,7 @@ SELECT c.relname FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
 ```
 
 ```sql
-DROP INDEX CONCURRENTLY <name>;   -- then re-run the migration
+DROP INDEX CONCURRENTLY <name>;   -- only then re-run the migration
 ```
 
 ### Production window

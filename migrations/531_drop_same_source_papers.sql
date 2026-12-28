@@ -1,0 +1,20 @@
+-- 531: drop `same_source_papers(uuid, uuid)` (migration 041), which nothing
+-- calls.
+--
+-- WHY: 041 wrote it for the locality discount of edge evidence. That discount
+-- now compares the papers of the supporters' evidence rows and never asks this
+-- function, and the cross-source matcher derives its own source key in Rust
+-- (`epigraph-engine/src/matching/source_key.rs::derive_source_key`), with a
+-- narrower walk that follows a lateral edge only while it is in force. 041's
+-- walk also follows retired edges, so a new caller would get an answer the
+-- matcher does not give. Dropping it leaves one definition.
+--
+-- No CASCADE: a view or a function with a recorded dependency on it makes the
+-- DROP fail with 2BP01 and nothing is changed. PostgreSQL records none for a
+-- call inside a PL/pgSQL body; `docs/deploy.md` has the query that finds one.
+-- IF EXISTS: a database without the function is left as it is.
+--
+-- LOCKS: none on any table. No row is read or changed.
+-- ORDER: none, against the binaries or other migrations: no binary calls it.
+-- Undo: `docs/runbooks/531-undo.sql`.
+DROP FUNCTION IF EXISTS public.same_source_papers(uuid, uuid);
