@@ -55,6 +55,11 @@ impl ClusterNeighborhoodRepository {
     /// caller read it gets no row ([`sealed_among_locked_conn`]); `size` stays
     /// the count the caller gave, as it does when a seal deletes a row.
     ///
+    /// The members are locked for the one `INSERT` of their rows, which comes
+    /// last. The rows are not deleted again afterwards, as a Louvain run's
+    /// are: the maintenance role holds no DELETE on this table. Its foreign
+    /// key locks the claims while the rows are written in any case.
+    ///
     /// # Errors
     /// The first failing statement's error; nothing is committed then.
     pub async fn write_neighborhoods(
@@ -64,11 +69,6 @@ impl ClusterNeighborhoodRepository {
         neighborhoods: &[NewNeighborhood],
     ) -> Result<(), sqlx::Error> {
         let mut tx = pool.begin().await?;
-        let members: Vec<Uuid> = neighborhoods
-            .iter()
-            .flat_map(|n| n.members.iter().copied())
-            .collect();
-        let sealed = sealed_among_locked_conn(&mut tx, &members).await?;
         for n in neighborhoods {
             sqlx::query(
                 "INSERT INTO graph_neighborhoods
@@ -84,19 +84,28 @@ impl ClusterNeighborhoodRepository {
             .bind(n.dominant_frame_id)
             .execute(&mut *tx)
             .await?;
-
-            for claim_id in n.members.iter().filter(|m| !sealed.contains(m)) {
-                sqlx::query(
-                    "INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id)
-                     VALUES ($1, $2, $3)",
-                )
-                .bind(run_id)
-                .bind(claim_id)
-                .bind(n.id)
-                .execute(&mut *tx)
-                .await?;
-            }
         }
+
+        let members: Vec<Uuid> = neighborhoods
+            .iter()
+            .flat_map(|n| n.members.iter().copied())
+            .collect();
+        let sealed = sealed_among_locked_conn(&mut tx, &members).await?;
+        let (claims, hoods): (Vec<Uuid>, Vec<Uuid>) = neighborhoods
+            .iter()
+            .flat_map(|n| n.members.iter().map(|m| (*m, n.id)))
+            .filter(|(m, _)| !sealed.contains(m))
+            .unzip();
+        sqlx::query(
+            "INSERT INTO claim_neighborhood_membership (run_id, claim_id, neighborhood_id)
+             SELECT $1, u.claim_id, u.neighborhood_id
+             FROM UNNEST($2::uuid[], $3::uuid[]) AS u(claim_id, neighborhood_id)",
+        )
+        .bind(run_id)
+        .bind(&claims)
+        .bind(&hoods)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await
     }
 

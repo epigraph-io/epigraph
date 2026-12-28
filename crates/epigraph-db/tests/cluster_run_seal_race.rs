@@ -5,24 +5,31 @@
 //! exist when it runs, so a row written after it, from a list read before it,
 //! would stay until the run is retired. The bridge route does the same within
 //! one request. Every writer therefore looks again inside its own transaction,
-//! under a lock on the claim rows.
+//! under a lock on the claim rows, and keeps no row of a sealed claim.
 //!
 //! Three orders are pinned for each writer: the seal committed before the
 //! write, the seal still open when the write starts, and the write open when
 //! the seal starts. No sleep decides an order: a transaction is committed when
 //! a backend of the test database is seen waiting for a lock.
 //!
-//! The bridge writer runs here as in production: as the application role, on a
-//! transaction stamped for a member of the claims' group, so row security
-//! filters its lock and its look.
+//! The lock also stops edits of the claims that take the row `FOR UPDATE`, so
+//! it comes last: while a run's rows are still being written, its claims are
+//! free.
+//!
+//! The writers run here as in production: the nightly ones as the maintenance
+//! role, which may delete only what it was granted, and the bridge writer as
+//! the application role, on a transaction stamped for a member of the claims'
+//! group, so row security filters its lock, its look and its delete.
 //!
 //! # Verified to fail
 //!
 //! Without the second look, every writer places the sealed claim in the first
 //! two orders. With the look and the lock in one statement, the second order
 //! fails: the statement's snapshot is older than the seal it waited for.
-//! Without the lock, the third fails: the seal looks for rows before the write
-//! has committed them.
+//! Without the lock, the third fails for the two cluster writers: the seal
+//! looks for rows before the write has committed them. (A neighbourhood row
+//! has a foreign key to its claim, so writing it locks the claim too.) With
+//! the lock ahead of the inserts, the claims are not free.
 
 mod viewer_fixture;
 
@@ -93,6 +100,7 @@ async fn seal(tx: &mut Transaction<'static, Postgres>, s: &Seeded) {
 
 /// Write one run placing both claims in one cluster and one neighbourhood.
 async fn write_run(pool: &PgPool, s: &Seeded, writer: Writer) -> Uuid {
+    let nightly = viewer_fixture::downgraded_pool(pool, "epigraph_maintenance").await;
     let run_id = Uuid::new_v4();
     let id = Uuid::new_v4();
     match writer {
@@ -106,19 +114,19 @@ async fn write_run(pool: &PgPool, s: &Seeded, writer: Writer) -> Uuid {
             };
             let rows = [(s.sealed, id), (s.open, id)];
             ClusterRunRepository::write_louvain_clusters(
-                pool,
+                &nightly,
                 run_id,
                 &[cluster],
                 false,
                 &rows,
-                None,
+                Some(&["supports"]),
             )
             .await
             .expect("write the clusters");
         }
         Writer::Bridge => return write_bridge_run(pool, s).await,
         Writer::Neighborhoods => {
-            ClusterRunRepository::write_louvain_clusters(pool, run_id, &[], false, &[], None)
+            ClusterRunRepository::write_louvain_clusters(&nightly, run_id, &[], false, &[], None)
                 .await
                 .expect("write the run the neighbourhoods belong to");
             let hood = NewNeighborhood {
@@ -128,7 +136,7 @@ async fn write_run(pool: &PgPool, s: &Seeded, writer: Writer) -> Uuid {
                 dominant_frame_id: None,
                 members: vec![s.sealed, s.open],
             };
-            ClusterNeighborhoodRepository::write_neighborhoods(pool, run_id, s.theme, &[hood])
+            ClusterNeighborhoodRepository::write_neighborhoods(&nightly, run_id, s.theme, &[hood])
                 .await
                 .expect("write the neighbourhoods");
         }
@@ -230,22 +238,34 @@ async fn a_seal_open_when_the_write_starts(pool: PgPool, writer: Writer) {
 }
 
 /// The write holds its claims until it commits, so a seal that starts after it
-/// waits, and then finds the rows and deletes them. A lock on the membership
-/// table keeps the write open between its look and its insert.
+/// waits, and then finds the rows and deletes them. A deferred trigger keeps
+/// the write open at its commit, after its lock and its look.
 async fn a_seal_that_starts_while_the_write_is_open(pool: PgPool, writer: Writer) {
     let s = seed(&pool).await;
+    for ddl in [
+        "CREATE FUNCTION public.test_gate() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock_shared(4242); RETURN NULL; END $$"
+            .to_string(),
+        format!(
+            "CREATE CONSTRAINT TRIGGER test_gate AFTER INSERT ON public.{} \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.test_gate()",
+            writer.table()
+        ),
+    ] {
+        sqlx::query(&ddl).execute(&pool).await.expect("the gate");
+    }
     let mut gate = pool.begin().await.expect("begin the gate");
-    sqlx::query(&format!("LOCK TABLE {} IN SHARE MODE", writer.table()))
+    sqlx::query("SELECT pg_advisory_xact_lock(4242)")
         .execute(&mut *gate)
         .await
-        .expect("hold inserts off");
+        .expect("hold the commit off");
     let write = tokio::spawn({
         let (pool, s) = (pool.clone(), s.clone());
         async move { write_run(&pool, &s, writer).await }
     });
     assert!(
         backends_wait(&pool, 1).await,
-        "the write never reached its insert"
+        "the write never reached its commit"
     );
     let gate = commit_once_backends_wait(&pool, gate, 2);
     let mut tx = pool.begin().await.expect("begin the seal");
@@ -257,6 +277,55 @@ async fn a_seal_that_starts_while_the_write_is_open(pool: PgPool, writer: Writer
     );
     let run = write.await.expect("the write");
     assert_eq!(placed(&pool, writer.table(), run).await, [s.open]);
+}
+
+/// While the write is still inserting into `table`, its claims are free: an
+/// edit that takes the row `FOR UPDATE`, as a seal does, gets it at once.
+async fn claims_are_free_while_a_run_writes(pool: PgPool, writer: Writer, table: &str) {
+    let s = seed(&pool).await;
+    let mut gate = pool.begin().await.expect("begin the gate");
+    sqlx::query(&format!("LOCK TABLE {table} IN SHARE MODE"))
+        .execute(&mut *gate)
+        .await
+        .expect("hold inserts off");
+    let write = tokio::spawn({
+        let (pool, s) = (pool.clone(), s.clone());
+        async move { write_run(&pool, &s, writer).await }
+    });
+    assert!(
+        backends_wait(&pool, 1).await,
+        "the write never reached its insert into {table}"
+    );
+    let mut edit = pool.begin().await.expect("begin the edit");
+    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) FOR UPDATE NOWAIT")
+        .bind([s.open, s.sealed])
+        .execute(&mut *edit)
+        .await
+        .unwrap_or_else(|e| panic!("the claims are held during the insert into {table}: {e}"));
+    edit.rollback().await.expect("end the edit");
+    gate.commit().await.expect("release the gate");
+    let run = write.await.expect("the write");
+    assert_eq!(placed(&pool, writer.table(), run).await.len(), 2);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_are_free_while_clusters_are_written(pool: PgPool) {
+    claims_are_free_while_a_run_writes(pool, Writer::Louvain, CLUSTERS).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_are_free_while_cluster_edges_are_counted(pool: PgPool) {
+    claims_are_free_while_a_run_writes(pool, Writer::Louvain, "cluster_edges").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_are_free_while_neighborhoods_are_written(pool: PgPool) {
+    claims_are_free_while_a_run_writes(pool, Writer::Neighborhoods, "graph_neighborhoods").await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn claims_are_free_while_a_bridge_run_is_written(pool: PgPool) {
+    claims_are_free_while_a_run_writes(pool, Writer::Bridge, CLUSTERS).await;
 }
 
 macro_rules! orders {
