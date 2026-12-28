@@ -35,8 +35,9 @@ fn the_check_and_a_start_agree_and_neither_shows_a_key() {
     let not_unicode = [GOOD, b"\xff"].concat();
     let dev = [epigraph_auth::DEV_JWT_SECRET, b"\n"].concat();
     let repeated = b"MARKER-u".repeat(4);
-    // (signing key, secret, why it is refused; "" when it is not)
-    let cases: [(Option<&[u8]>, Option<&[u8]>, &str); 11] = [
+    // Signing key, secret, why it is refused ("" when it is not).
+    type Case<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, &'a str);
+    let cases: [Case; 11] = [
         (None, Some(GOOD), ""),
         (Some(SEED), None, ""),
         (Some(SEED), Some(GOOD), ""),
