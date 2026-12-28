@@ -548,6 +548,7 @@ async fn revoking_the_first_source_keeps_the_claim_and_the_second_sources_suppor
         &server,
         &viewer(&pool, b).await,
         epigraph_mcp::types::UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: control.to_string(),

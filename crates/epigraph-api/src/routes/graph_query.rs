@@ -22,7 +22,7 @@ pub struct GraphQueryRequest {
 
 #[cfg(feature = "db")]
 pub async fn execute_graph_query(
-    // PR-07: added. `load_subgraph` now requires a `Viewer`; this handler
+    // PR-07: added. `load_subgraph_conn` requires a `Viewer`; this handler
     // previously had only the fail-open `auth_ctx` and passed no viewer at all,
     // so both of its subgraph loads returned unfiltered claim content.
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,

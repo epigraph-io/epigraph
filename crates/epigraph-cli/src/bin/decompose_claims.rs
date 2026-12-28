@@ -253,6 +253,7 @@ use epigraph_cli::decompose::{
     write_plan_jsonl, writer_group, AtomParent, BatchClaim, DecomposeDb, EligibilityFilters,
     PlanGaps, Population, Priority, SingletonLedger,
 };
+use epigraph_cli::enrichment::api_token::ApiToken;
 use epigraph_cli::enrichment::llm_client::{FixtureLlmClient, LlmProvider};
 use epigraph_cli::retarget::{
     apply_retarget, load_retarget_items, read_retarget_manifest, run_retarget, verdict,
@@ -686,11 +687,14 @@ const FIXTURE_PATH_ENV: &str = "DECOMPOSE_FIXTURE_PATH";
 /// branch, and only when `DECOMPOSE_FIXTURE_PATH` is also set — two locks, both
 /// opt-in.
 ///
+/// `token` is what the run writes with, `None` when it writes nothing.
+///
 /// Takes the already-read env value rather than reading it here so the guard is
 /// a pure function, testable without mutating global process env.
 fn resolve_llm_client(
     provider: &str,
     fixture_path: Option<String>,
+    token: Option<&ApiToken>,
 ) -> Result<Arc<dyn LlmProvider>, Box<dyn std::error::Error>> {
     if provider == "fixture" {
         let path = fixture_path.ok_or(
@@ -701,9 +705,15 @@ fn resolve_llm_client(
             std::path::Path::new(&path),
         )?));
     }
-    Ok(epigraph_cli::enrichment::llm_client::create_llm_client(
-        provider,
-    )?)
+    // Not beyond the end of the token the answers are written with.
+    let until = token.and_then(ApiToken::wait_until);
+    if let Some(until) = until {
+        eprintln!(
+            "rate limits: no wait goes on after {}, when the API token is about to end",
+            until.format("%H:%M:%S UTC")
+        );
+    }
+    Ok(epigraph_cli::enrichment::rate_limit::create_patient_llm_client(provider, until)?)
 }
 
 /// `None` unless both service-client credential env values are present AND
@@ -794,9 +804,16 @@ enum MintError {
     Request(#[from] reqwest::Error),
     #[error("token endpoint returned HTTP {0}")]
     HttpStatus(reqwest::StatusCode),
-    #[error("token endpoint response was not a usable token: {0}")]
-    MalformedResponse(String),
+    /// Without the body, which can hold a credential in another field.
+    #[error("token endpoint returned HTTP {status} with {bytes} bytes and no usable access_token")]
+    MalformedResponse {
+        status: reqwest::StatusCode,
+        bytes: usize,
+    },
 }
+
+/// How long one mint may take, its answer included.
+const MINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Mint a bearer token from service-client credentials via the OAuth
 /// client_credentials flow. Pure aside from the network call: takes the
@@ -814,6 +831,7 @@ async fn mint_service_token(
 ) -> Result<String, MintError> {
     let resp = http
         .post(token_url)
+        .timeout(MINT_TIMEOUT)
         .form(&[
             ("grant_type", "client_credentials"),
             ("client_id", client_id),
@@ -826,17 +844,13 @@ async fn mint_service_token(
     if !status.is_success() {
         return Err(MintError::HttpStatus(status));
     }
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| MintError::MalformedResponse(e.to_string()))?;
-    json.get("access_token")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            MintError::MalformedResponse(format!(
-                "no string 'access_token' field in response body: {json}"
-            ))
+    let body = resp.bytes().await?;
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|json| Some(json.get("access_token")?.as_str()?.to_owned()))
+        .ok_or(MintError::MalformedResponse {
+            status,
+            bytes: body.len(),
         })
 }
 
@@ -942,7 +956,7 @@ async fn resolve_token(
     api_base: &str,
     scope: &str,
     http: &reqwest::Client,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<ApiToken, Box<dyn std::error::Error>> {
     // EPIGRAPH_TOKEN if present (non-empty) and used as-is; otherwise mint a
     // fresh bearer token from service-client credentials via
     // client_credentials, so container deployments work without a token-mint
@@ -966,7 +980,7 @@ async fn resolve_token(
     Ok(match plan {
         AuthPlan::UseToken(t) => {
             eprintln!("token: using EPIGRAPH_TOKEN from env (len={})", t.len());
-            t
+            ApiToken::fixed(t)
         }
         AuthPlan::Mint {
             client_id,
@@ -981,8 +995,37 @@ async fn resolve_token(
                 "token: minted via client_credentials (len={})",
                 minted.len()
             );
-            minted
+            minted_token(
+                minted,
+                client_id,
+                client_secret,
+                token_url,
+                scope.to_string(),
+                http.clone(),
+            )
         }
+    })
+}
+
+/// `minted`, minted again the same way when it is about to end: a run can outlast
+/// it, above all one that waits for a rate limit.
+fn minted_token(
+    minted: String,
+    client_id: String,
+    client_secret: String,
+    token_url: String,
+    scope: String,
+    http: reqwest::Client,
+) -> ApiToken {
+    ApiToken::renewed(minted, move || {
+        let (id, secret, http) = (client_id.clone(), client_secret.clone(), http.clone());
+        let (url, scope) = (token_url.clone(), scope.clone());
+        Box::pin(async move {
+            eprintln!("token: about to end, minting another at {url}");
+            mint_service_token(&id, &secret, &url, &scope, &http)
+                .await
+                .map_err(|e| e.to_string())
+        })
     })
 }
 
@@ -999,7 +1042,7 @@ async fn resolve_token(
 async fn submit_atom(
     http: reqwest::Client,
     api_base: String,
-    token: String,
+    token: ApiToken,
     atom_text: String,
     generality: i64,
     parent: AtomParent,
@@ -1011,7 +1054,7 @@ async fn submit_atom(
     eprintln!("POST {url}");
     let resp = match http
         .post(&url)
-        .bearer_auth(&token)
+        .bearer_auth(token.bearer().await?)
         .json(&atom_create_body(&atom_text, generality, parent))
         .send()
         .await
@@ -1141,20 +1184,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Auth FIRST in every writing mode, before any LLM call (gh-375). Skipped
     // entirely for a mode that cannot reach the write path; see
     // `Mode::writes` / `provider_writes_to_api`.
-    let token = if mode.writes(&cli.provider) {
+    let writes_with = if mode.writes(&cli.provider) {
         eprintln!("api_base={api_base}");
         let scope = token_scope(&mode, cli.as_agent.is_some());
-        resolve_token(&api_base, &scope, &http).await?
+        Some(resolve_token(&api_base, &scope, &http).await?)
     } else {
         eprintln!("token: not resolved — this mode performs no API write");
-        String::new()
+        None
     };
+
+    // A mode that writes nothing never sends this empty one.
+    let token = writes_with
+        .clone()
+        .unwrap_or_else(|| ApiToken::fixed(String::new()));
 
     // --as-agent: atoms are created as the TOKEN's agent and `decomposes_to`
     // edges as `--as-agent`. A writing run refuses, before any LLM call or
     // write, unless they are the same agent (backlog 076e94cc).
-    if let (Some(agent), true) = (cli.as_agent, mode.writes(&cli.provider)) {
-        check_token_acts_as(&http, &api_base, &token, agent).await?;
+    if let (Some(agent), Some(token)) = (cli.as_agent, &writes_with) {
+        check_token_acts_as(&http, &api_base, &token.bearer().await?, agent).await?;
     }
 
     match mode {
@@ -1167,7 +1215,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 batch_size: cli.batch_size,
                 apply,
             };
-            let llm = resolve_llm_client(&cli.provider, std::env::var(FIXTURE_PATH_ENV).ok())?;
+            let llm = resolve_llm_client(
+                &cli.provider,
+                std::env::var(FIXTURE_PATH_ENV).ok(),
+                writes_with.as_ref(),
+            )?;
             // The dry run is handed NO API client at all, so it cannot write
             // even through a bug in the `apply` gate below it.
             let api = apply.then(|| EdgeApiClient {
@@ -1406,7 +1458,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // first active provider (Anthropic-from-env, OAuth-preferred);
             // "mock" for smoke; "fixture" for a deterministic, credential-free
             // write-path exercise.
-            let llm = resolve_llm_client(&cli.provider, std::env::var(FIXTURE_PATH_ENV).ok())?;
+            let llm = resolve_llm_client(
+                &cli.provider,
+                std::env::var(FIXTURE_PATH_ENV).ok(),
+                writes_with.as_ref(),
+            )?;
             if let Mode::Plan(path) = &mode {
                 let (mut plans, gaps) =
                     plan_decomposition_batches_with_gaps(&claims, llm.as_ref(), cli.batch_size)
@@ -1832,9 +1888,9 @@ fn print_applied(applied: &[epigraph_cli::retarget::AppliedEntry]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_token_acts_as, mint_service_token, provider_writes_to_api, resolve_api_base,
-        resolve_auth_plan, resolve_llm_client, resolve_service_credentials, resolve_token_url,
-        token_scope, AuthError, AuthPlan, MintError,
+        check_token_acts_as, mint_service_token, minted_token, provider_writes_to_api,
+        resolve_api_base, resolve_auth_plan, resolve_llm_client, resolve_service_credentials,
+        resolve_token_url, submit_atom, token_scope, AtomParent, AuthError, AuthPlan, MintError,
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -2325,6 +2381,104 @@ mod tests {
         assert_eq!(token, "edge-scoped");
     }
 
+    /// Answers after one rate limit that states 11 minutes.
+    #[derive(Default)]
+    struct LimitedOnce(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl epigraph_cli::enrichment::llm_client::LlmProvider for LimitedOnce {
+        fn name(&self) -> &str {
+            "limited-once"
+        }
+        fn model_name(&self) -> &str {
+            "limited-once"
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        async fn complete_json(
+            &self,
+            _: &str,
+        ) -> Result<serde_json::Value, epigraph_cli::enrichment::llm_client::LlmError> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Err(
+                    epigraph_cli::enrichment::llm_client::LlmError::RateLimited {
+                        retry_after_secs: 11 * 60,
+                    },
+                );
+            }
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    /// The run waits, unless its token would be gone after the wait: 11 minutes
+    /// are more than one of 15 minutes leaves.
+    #[tokio::test(start_paused = true)]
+    async fn the_model_client_waits_as_long_as_the_token_allows() {
+        let handed = super::ApiToken::fixed("of unknown age".into());
+        let minted =
+            super::ApiToken::renewed("minted".into(), || Box::pin(async { Err("unused".into()) }));
+        for (token, answered) in [(None, true), (Some(&minted), true), (Some(&handed), false)] {
+            epigraph_interfaces::register_llm_provider(std::sync::Arc::new(LimitedOnce::default()));
+            let llm = resolve_llm_client("limited-once", None, token).unwrap();
+            assert_eq!(llm.complete_json("p").await.is_ok(), answered, "{token:?}");
+        }
+    }
+
+    /// A minted token that ends is minted again, with the same credentials and
+    /// scope; `POST /api/v1/claims` then carries the new one.
+    #[tokio::test]
+    async fn an_ended_minted_token_is_minted_again_before_a_write() {
+        use wiremock::matchers::{body_string_contains, header};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(body_string_contains("client_id=the-client"))
+            .and(body_string_contains("client_secret=the-secret"))
+            .and(body_string_contains("scope=claims%3Awrite"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": "second"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let id = uuid::Uuid::new_v4();
+        Mock::given(method("POST"))
+            .and(path("/api/v1/claims"))
+            .and(header("authorization", "Bearer second"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": id})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        // `{"exp":1}`, long ago.
+        let http = reqwest::Client::new();
+        let token = minted_token(
+            "e30.eyJleHAiOjF9.c2ln".into(),
+            "the-client".into(),
+            "the-secret".into(),
+            format!("{}/oauth/token", server.uri()),
+            "claims:write".into(),
+            http.clone(),
+        );
+        assert_eq!(token.wait_until(), None);
+        for _ in 0..2 {
+            let parent = AtomParent {
+                claim_id: uuid::Uuid::new_v4(),
+                agent_id: uuid::Uuid::new_v4(),
+            };
+            let made = submit_atom(
+                http.clone(),
+                server.uri(),
+                token.clone(),
+                "An atom.".into(),
+                0,
+                parent,
+            );
+            assert_eq!(made.await.unwrap(), id);
+        }
+    }
+
     // --- mint_service_token: HTTP mock coverage ---
 
     #[tokio::test]
@@ -2398,7 +2552,7 @@ mod tests {
         )
         .await
         .expect_err("a malformed JSON body must surface as an Err");
-        assert!(matches!(err, MintError::MalformedResponse(_)));
+        assert!(matches!(err, MintError::MalformedResponse { .. }));
     }
 
     #[tokio::test]
@@ -2408,7 +2562,7 @@ mod tests {
             .and(path("/oauth/token"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"token_type": "bearer"})),
+                    .set_body_json(serde_json::json!({"refresh_token": "marker-value"})),
             )
             .mount(&server)
             .await;
@@ -2424,7 +2578,32 @@ mod tests {
         )
         .await
         .expect_err("a response with no access_token field must be a clear error");
-        assert!(matches!(err, MintError::MalformedResponse(_)));
+        // `{"refresh_token":"marker-value"}`, of which nothing is shown.
+        let said = "token endpoint returned HTTP 200 OK with 32 bytes and no usable access_token";
+        assert_eq!(err.to_string(), said);
+        assert!(!format!("{err:?}").contains("marker"), "{err:?}");
+    }
+
+    /// On the paused clock the timeout comes at once, long before the answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_token_endpoint_that_hangs_does_not_hold_the_run() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": "late"}))
+                    .set_delay(std::time::Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let start = tokio::time::Instant::now();
+        let minted = mint_service_token("id", "secret", &server.uri(), "claims:write", &http).await;
+        assert!(
+            matches!(&minted, Err(MintError::Request(e)) if e.is_timeout()),
+            "{minted:?}"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
     }
 
     /// `--provider fixture` without `DECOMPOSE_FIXTURE_PATH` must fail, not
@@ -2433,7 +2612,7 @@ mod tests {
     /// reach it by omission.
     #[test]
     fn fixture_provider_requires_an_explicit_fixture_path() {
-        let err = match resolve_llm_client("fixture", None) {
+        let err = match resolve_llm_client("fixture", None, None) {
             Ok(_) => panic!("fixture provider must not resolve without DECOMPOSE_FIXTURE_PATH"),
             Err(e) => e.to_string(),
         };
@@ -2448,7 +2627,8 @@ mod tests {
     /// is ignored entirely.
     #[test]
     fn fixture_path_does_not_divert_other_providers() {
-        let client = resolve_llm_client("mock", Some("/nonexistent/fixture.json".to_string()))
+        let fixture = Some("/nonexistent/fixture.json".to_string());
+        let client = resolve_llm_client("mock", fixture, None)
             .expect("mock must resolve regardless of DECOMPOSE_FIXTURE_PATH");
         assert_eq!(client.name(), "mock");
     }
@@ -2478,6 +2658,7 @@ mod tests {
         let err = match resolve_llm_client(
             "fixture",
             Some("/nonexistent/decompose-fixture.json".to_string()),
+            None,
         ) {
             Ok(_) => panic!("a missing fixture file must not resolve"),
             Err(e) => e.to_string(),

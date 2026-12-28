@@ -101,3 +101,56 @@ pub async fn is_operator_team_public_claim(
     .fetch_one(conn)
     .await?)
 }
+
+/// Whether this session may add evidence to `claim_id` as its OWNER side does,
+/// decided without writing an `evidence` row.
+///
+/// For a writer that stores evidence as a BBA alone, so that it admits exactly
+/// whom the `evidence` INSERT admits on a claim that is not foreign-public:
+///
+/// * a writer of the owning group, or an operated agent of a team its live
+///   operator writes (the two arms of `evidence`'s row security), or a
+///   privileged session;
+/// * under armed declared scopes (370), only with both scopes the open claim
+///   asks for, in its order: `evidence_write` for the `evidence` row and
+///   `edge_write` for that row's edge to the claim. Neither row is written here
+///   and their doors have no counterpart on `mass_functions`, so both are
+///   asked here, and answer with their own `AGS01`.
+///
+/// `false` for a claim this session cannot read.
+///
+/// # Errors
+/// Returns `DbError` if a statement fails or the scope door refuses.
+pub async fn may_add_own_evidence(
+    conn: &mut PgConnection,
+    claim_id: Uuid,
+) -> Result<bool, DbError> {
+    let row: Option<(Uuid, bool, bool)> = sqlx::query_as(
+        "SELECT c.owner_group_id, \
+                public.epigraph_session_is_privileged_writer() \
+                 OR c.owner_group_id = ANY (public.epigraph_writable_groups()) \
+                 OR c.owner_group_id = ANY ((SELECT \
+                    public.epigraph_session_operator_teams(NULL::text[]))::uuid[]), \
+                EXISTS (SELECT 1 FROM pg_roles app, pg_roles me \
+                         WHERE app.rolname = 'epigraph_app' AND me.rolname = current_user \
+                           AND NOT me.rolsuper \
+                           AND pg_has_role(me.oid, app.oid, 'USAGE')) \
+           FROM public.claims c WHERE c.id = $1",
+    )
+    .bind(claim_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((owner, may, as_app)) = row else {
+        return Ok(false);
+    };
+    if may && as_app {
+        for class in ["evidence_write", "edge_write"] {
+            sqlx::query("SELECT public.epigraph_require_session_agent_scope($1, $2)")
+                .bind(owner)
+                .bind(class)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(may)
+}

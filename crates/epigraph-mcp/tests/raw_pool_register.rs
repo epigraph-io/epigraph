@@ -84,8 +84,9 @@ use std::path::{Path, PathBuf};
 /// The table read or written carries no row security, so the stamp changes
 /// nothing about which rows are admitted.
 const NO_ROW_SECURITY: &str = "NO_ROW_SECURITY: every statement here reads or writes \
-     tables without tenancy row security (papers, match_candidates, events, \
-     behavioral_executions, agents and the like), so an unstamped session is admitted \
+     tables without tenancy row security (papers, match_candidates, \
+     behavioral_executions, agents and the like), or inserts into `events`, which accepts \
+     an insert from every session (538), so an unstamped session is admitted \
      exactly as a stamped one would be.";
 
 /// A write's visibility resolution, run before the stamped transaction it

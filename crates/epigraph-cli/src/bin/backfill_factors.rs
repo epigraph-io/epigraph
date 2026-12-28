@@ -794,7 +794,7 @@ async fn wire_evidence_row(
         weight,
         true, // existing ingest semantics: evidence supports its claim
         Some(evidence_type),
-        Some(*evidence_id),
+        ds_auto::EvidenceSource::Row(*evidence_id),
         // No truth_value seed: a factorless claim's truth_value may already
         // be derived from the very evidence this backfills, so seeding it
         // would count that evidence twice (drain U026, operator Q3).

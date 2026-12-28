@@ -203,6 +203,13 @@ DECLARE t text;
           -- ---- tasks (485) ------------------------------------------------
           -- FORCEd by 485, maintenance-only, same precedent and reason.
           'tasks',
+          -- ---- source artifacts (537) -------------------------------------
+          -- FORCEd by 537, maintenance-only, same precedent and reason.
+          'source_artifacts',
+          -- ---- the event log and the conflict lessons (538) ----------------
+          -- FORCEd by 538, same precedent and reason.
+          'events',
+          'learning_events',
           -- ---- per-space evidence vectors (449) --------------------------
           -- FORCEd by 449 at creation, same precedent and reason.
           'evidence_embeddings',

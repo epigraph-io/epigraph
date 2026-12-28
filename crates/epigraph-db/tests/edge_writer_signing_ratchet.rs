@@ -539,6 +539,14 @@ const REGISTER: &[Site] = &[
         1,
         Signed,
     ),
+    // An importer's record that its source states another group's public claim
+    // too, signed with the key its caller passes.
+    site(
+        "crates/epigraph-db/src/repos/external_identity.rs",
+        "record_reassertion",
+        1,
+        Signed,
+    ),
     // An external import's edge, symmetric or directed (backlog 16f30831),
     // signed with the key its caller passes.
     site(

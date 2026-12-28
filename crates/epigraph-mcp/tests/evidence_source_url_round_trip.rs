@@ -277,6 +277,7 @@ async fn update_with_evidence_stores_an_empirical_source_url(pool: PgPool) {
         &server,
         &viewer,
         epigraph_mcp::types::UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),

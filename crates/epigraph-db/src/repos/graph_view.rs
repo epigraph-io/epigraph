@@ -219,7 +219,7 @@ pub struct CompoundNodeRow {
     pub frame_id: Option<Uuid>,
 }
 
-/// A claim node in a `load_subgraph` response.
+/// A claim node in a `load_subgraph_conn` response.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SubgraphClaimRow {
     pub id: Uuid,
@@ -233,7 +233,7 @@ pub struct SubgraphClaimRow {
     pub mass_on_missing: Option<f64>,
 }
 
-/// An evidence node in a `load_subgraph` response.
+/// An evidence node in a `load_subgraph_conn` response.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SubgraphEvidenceRow {
     pub id: Uuid,
@@ -284,7 +284,7 @@ pub struct ThemeNeighborhoodEdgeRow {
     pub weight: f64,
 }
 
-/// An edge in a `load_subgraph` response.
+/// An edge in a `load_subgraph_conn` response.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SubgraphEdgeRow {
     pub id: Uuid,
@@ -1654,11 +1654,11 @@ impl GraphViewRepository {
         Ok(q.fetch_one(executor).await?)
     }
 
-    /// Claim nodes of an arbitrary id set, for `load_subgraph`.
+    /// Claim nodes of an arbitrary id set, for `load_subgraph_conn`.
     ///
     /// # Why this exists
     ///
-    /// `routes/graph_query_utils.rs::load_subgraph` is a **shared helper**
+    /// `routes/graph_query_utils.rs::load_subgraph_conn` is a **shared helper**
     /// reached from three handlers (`graph_query.rs` twice, `edges.rs` once).
     /// It took no `Viewer` and ran
     /// `SELECT id, content, ... FROM claims WHERE id = ANY($1)` unfiltered,
@@ -1697,7 +1697,7 @@ impl GraphViewRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// Evidence nodes of an arbitrary id set, for `load_subgraph`.
+    /// Evidence nodes of an arbitrary id set, for `load_subgraph_conn`.
     ///
     /// `evidence` is a `tier_a` root in migration 062 and carries its own
     /// tenancy columns, so it is filtered on its own predicate rather than
@@ -1724,7 +1724,7 @@ impl GraphViewRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// Edges wholly inside an id set, for `load_subgraph`.
+    /// Edges wholly inside an id set, for `load_subgraph_conn`.
     ///
     /// `edges` is a `tier_a` root and carries tenancy columns, so unlike the
     /// structural traversals elsewhere in this module this one CAN be filtered
@@ -1734,12 +1734,12 @@ impl GraphViewRepository {
     ///
     /// This doc previously asserted that "the caller additionally narrows
     /// `node_ids` to the ids that survived the node projections". No caller
-    /// did: `load_subgraph` fetched edges FIRST, before any node projection had
+    /// did: `load_subgraph_conn` fetched edges FIRST, before any node projection had
     /// run, and never recomputed the set — so the response's `edges` array
     /// enumerated ids the `nodes` projection had withheld (an id-enumeration
     /// oracle, since `edges.visibility` defaults to `'public'` under migration
     /// 062 and the edge predicate therefore matches every row today). PR-07's
-    /// follow-up reordered `load_subgraph` so the narrowing the doc described
+    /// follow-up reordered `load_subgraph_conn` so the narrowing the doc described
     /// actually happens.
     ///
     /// The obligation is on the caller and cannot be enforced by a signature,
@@ -1788,7 +1788,7 @@ impl GraphViewRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// Reasoning-trace nodes of an arbitrary id set, for `load_subgraph`.
+    /// Reasoning-trace nodes of an arbitrary id set, for `load_subgraph_conn`.
     ///
     /// `reasoning_traces` IS in migration 062's `tier_a` array — it is listed
     /// beside `challenges` and `experiment_triples` — and therefore carries
@@ -1822,7 +1822,7 @@ impl GraphViewRepository {
     /// `conditions` (newest first, `limit` of them), or, with a `walk`, every
     /// node the walk reaches from those anchors at a depth in
     /// `min_hops..=max_hops`. The caller projects the ids through
-    /// `load_subgraph`, which filters each node table again.
+    /// `load_subgraph_conn`, which filters each node table again.
     ///
     /// # Viewer
     ///
@@ -1833,7 +1833,7 @@ impl GraphViewRepository {
     /// neighbours, the walk crossed edges the caller cannot read, and
     /// unreadable rows filled the `LIMIT` window before the projection dropped
     /// them. The anchor table carries `{VISIBILITY:n}` (except `agents`, which
-    /// has no tenancy columns, as in `load_subgraph`), and the recursive step
+    /// has no tenancy columns, as in `load_subgraph_conn`), and the recursive step
     /// carries `{EDGE_VISIBILITY:e}`, so the walk follows only edges the viewer
     /// can read. Both markers bind the same group array. The walk crosses only
     /// an edge in force, as [`Self::claim_neighborhood_ids`] does.

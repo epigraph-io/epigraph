@@ -15,11 +15,10 @@
 //! than either honest alternative.
 //!
 //! It became reachable when the MCP submission path put a real transaction around
-//! `create_strict`. Today it is otherwise LATENT: `events` is not RLS-enabled by
-//! migration 077 and not in 079's FORCE set, so the INSERT is governed by GRANTs
-//! alone. These arms are what keep it latent when `events` grows a policy or a
-//! constraint — the failure is injected with a trigger for exactly that reason,
-//! rather than waiting for a policy to supply one.
+//! `create_strict`. Today it is otherwise LATENT: row security on `events` (538)
+//! accepts an INSERT from every session, so only the GRANT and 250's assessment
+//! guard can refuse one. These arms are what keep it latent; the failure is
+//! injected with a trigger, rather than waiting for a policy to supply one.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;

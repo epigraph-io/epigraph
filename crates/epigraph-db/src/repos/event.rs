@@ -428,7 +428,13 @@ impl EventRepository {
     /// # Tenancy (PR-09)
     ///
     /// `events` is **not** in migration 062's `tier_a` array and has no
-    /// `visibility` / `owner_group_id` of its own. But an event payload is not
+    /// `visibility` / `owner_group_id` of its own. Since migration 538 its row
+    /// policies state the rules below too, for the SESSION's groups, so the
+    /// connection must be stamped with `viewer`: on an unstamped application
+    /// connection the policy hides every event about a private record, the
+    /// viewer's own included. The predicates here stay: they are the rule for a
+    /// privileged connection, and what the policy is measured against
+    /// (`tests/event_log_row_security_538.rs`). But an event payload is not
     /// metadata: `epigraph-events/src/events.rs` puts `claim_id`, `agent_id`
     /// and `initial_truth` in it, so `list_events` was handing a stranger the
     /// id and asserted truth value of every claim written to the graph,
@@ -498,8 +504,8 @@ impl EventRepository {
     /// looks sufficient and is not. Arm 2 would still be narrowed by the policy
     /// to `visibility = 'public'` whatever `$V` binds, because nothing on the
     /// request path stamps the session GUCs
-    /// (`D-PR17-request-path-never-stamps-session-gucs`) — this function takes
-    /// a raw `&PgPool` and all three callers hand it an unstamped one. A
+    /// (`D-PR17-request-path-never-stamps-session-gucs`) — this function then
+    /// took a raw `&PgPool` and all three callers handed it an unstamped one. A
     /// group-private claim a MEMBER viewer is entitled to read then looks
     /// invisible and the event carrying it is dropped: over-suppression, the
     /// opposite failure, silent and 200-shaped. PR-24 measured that as its
@@ -574,9 +580,9 @@ impl EventRepository {
     /// call, attributed to the caller) is returned only when its `actor_id` is
     /// the viewer's own principal, or to a `Bypass` viewer. A row with a NULL
     /// actor matches no principal and is therefore bypass-only. An `Elevated`
-    /// viewer is held to its own rows too: elevation widens what the ROW
-    /// POLICIES admit, and `events` has none, so there is nothing for it to
-    /// widen here. Filtering by `actor_id` does not get around it: the actor
+    /// viewer is held to its own rows too, here and in the restrictive policy
+    /// `events_session_kind` (538): elevation widens which claims and edges are
+    /// readable, not whose tool calls are. Filtering by `actor_id` does not get around it: the actor
     /// filter narrows the rows this predicate already admitted.
     ///
     /// ## Two shapes that deliberately survive the filter
@@ -820,11 +826,16 @@ impl EventRepository {
 
     /// The most events one [`Self::list_after`] page examines, matching or not
     /// (its "The scan budget"). Above both transports' largest `limit`, so an
-    /// unfiltered page can still be full.
+    /// unfiltered page can still be full. The database holds the same number, in
+    /// `epigraph_event_log_bounds` (538): change both.
     pub const LOG_SCAN_BUDGET: i64 = 2_000;
 
     /// The horizon, the end of the log below it, and where the scan budget
-    /// counted from `after` ends.
+    /// counted from `after` ends, from `public.epigraph_event_log_bounds`
+    /// (migration 538), which holds the budget, [`Self::LOG_SCAN_BUDGET`], as a
+    /// literal. A definer, so the positions are the log's and not those of the
+    /// rows this session may read. Migrate to 538 before a binary carrying this
+    /// serves.
     ///
     /// No viewer: it returns transaction ids and one `graph_version`. The
     /// horizon moves with every write transaction in the cluster. By replaying
@@ -838,25 +849,12 @@ impl EventRepository {
     ) -> Result<LogBounds, DbError> {
         type Row = (String, Option<String>, Option<String>, Option<i64>);
         let (horizon, head, budget_xact, budget_version): Row = sqlx::query_as(
-            "SELECT s.horizon::text, \
-                    (SELECT e.written_xact::text FROM events e \
-                      WHERE e.written_xact < s.horizon \
-                      ORDER BY e.written_xact DESC LIMIT 1), \
-                    b.written_xact::text, b.graph_version \
-             FROM (SELECT pg_catalog.pg_snapshot_xmin(pg_catalog.pg_current_snapshot()) \
-                          AS horizon) s \
-             LEFT JOIN LATERAL ( \
-                    SELECT e.written_xact, e.graph_version FROM events e \
-                     WHERE (e.written_xact, e.graph_version, e.id) \
-                           > ($1::text::xid8, $2::bigint, $3::uuid) \
-                       AND e.written_xact < s.horizon \
-                     ORDER BY e.written_xact, e.graph_version, e.id \
-                     OFFSET $4::bigint - 1 LIMIT 1) b ON true",
+            "SELECT horizon::text, head_xact::text, budget_xact::text, budget_version \
+             FROM public.epigraph_event_log_bounds($1::text::xid8, $2::bigint, $3::uuid)",
         )
         .bind(after.written_xact.to_string())
         .bind(after.graph_version)
         .bind(after.id)
-        .bind(Self::LOG_SCAN_BUDGET)
         .fetch_one(conn)
         .await?;
         let budget_xact = budget_xact.as_deref().map(parse_xact).transpose()?;
@@ -1009,22 +1007,25 @@ impl EventRepository {
         q.fetch_all(executor).await.map_err(DbError::from)
     }
 
-    /// Get the latest graph version number.
+    /// The latest graph version number: the highest `graph_version` of the whole
+    /// log, 0 when it is empty.
     ///
-    /// **Deliberately viewer-less** (recorded by PR-25, which rewrote the doc
-    /// of its `graph_snapshot` caller). `events` carries no tenancy columns and
-    /// no RLS, and the projection is a single global `MAX(graph_version)` — a
-    /// monotonic count of write activity, not a row anyone owns. There is
-    /// nothing here for a viewer predicate to narrow, so this takes no
-    /// `Viewer`. `visibility_lint.rs` inspects `.splice(` bodies and therefore
-    /// cannot see a viewer-less function at all; this note is the record that
-    /// the exclusion is a decision rather than an omission. It is NOT a
-    /// `VISIBILITY-EXEMPT` annotation, which that lint would not read here.
-    pub async fn get_latest_version(pool: &PgPool) -> Result<i64, DbError> {
-        let version: Option<i64> = sqlx::query_scalar("SELECT MAX(graph_version) FROM events")
-            .fetch_one(pool)
-            .await?;
-        Ok(version.unwrap_or(0))
+    /// **Deliberately viewer-less** (recorded by PR-25). The projection is a
+    /// single global counter of write activity, not a row anyone owns, so there
+    /// is nothing here for a viewer predicate to narrow. It reads through
+    /// `public.epigraph_events_latest_version()` (migration 538) because row
+    /// security on `events` WOULD narrow a plain `MAX`: a caller would be told
+    /// that a version it has seen elsewhere does not exist. Migrate to 538
+    /// before a binary carrying this serves: without the function it raises
+    /// `42883`.
+    pub async fn get_latest_version<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+    ) -> Result<i64, DbError> {
+        Ok(
+            sqlx::query_scalar("SELECT public.epigraph_events_latest_version()")
+                .fetch_one(executor)
+                .await?,
+        )
     }
 
     /// Fire-and-forget event publish: insert and swallow + log on failure.
@@ -1092,10 +1093,10 @@ impl EventRepository {
     /// either way. Same construction and same reasoning as
     /// `epigraph-service/src/claims.rs::emit_verb_edge_best_effort`.
     ///
-    /// `events` is not RLS-enabled by migration 077 and not in 079's FORCE set,
-    /// so today the INSERT is governed by GRANTs alone and the abort is latent
-    /// rather than live. The savepoint is what keeps it latent when `events`
-    /// grows a policy or a constraint.
+    /// Row security on `events` (538) admits an INSERT from every session, so
+    /// what can refuse one is the grant and 250's `events_assessment_guard`.
+    /// The savepoint is what keeps such a refusal from costing the caller's
+    /// transaction.
     ///
     /// A failure to take or release the savepoint itself is also logged and
     /// swallowed: it means the caller's transaction was already unusable, which

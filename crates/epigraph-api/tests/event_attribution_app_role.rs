@@ -12,6 +12,9 @@
 //!   but not once that link is retired, and never the other way round (an
 //!   agent does not speak for its human).
 //!
+//! The reads of the same routes are the caller's too:
+//! [`the_event_reads_run_as_the_caller`].
+//!
 //! `POST /api/v1/spans` shared the rule until the span routes were deleted
 //! (backlog a9ef44ac).
 //!
@@ -342,4 +345,80 @@ async fn a_registered_name_is_the_registration_s_own(pool: PgPool) {
     .await;
     assert!(res.is_err(), "refused: {res:?}");
     assert_eq!(name(pool).await, None, "the read is unchanged");
+}
+
+/// `GET /events`, by filter and by `after`, and `GET /graph/snapshot/:version`
+/// read on the caller's stamped connection (migration 538): with the raw pool
+/// closed, a member is served the event about its own group's private claim and
+/// a stranger is not, while both are told the same latest version.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_event_reads_run_as_the_caller(pool: PgPool) {
+    use axum::extract::{Path, Query};
+    use epigraph_api::routes::events::{graph_snapshot, list_events, EventFilter};
+    use epigraph_db::EventRepository;
+
+    let state = app_role_state(&pool).await;
+    state.db_pool.close().await;
+    let (member, group) = seed_agent_with_group(&pool, "event-member").await;
+    let (stranger, _) = seed_agent_with_group(&pool, "event-stranger").await;
+    let private = viewer_fixture::seed_group_claim(&pool, member, group, "a private claim").await;
+    let open = EventRepository::insert(&pool, "test.read", None, &serde_json::json!({"n": 1}))
+        .await
+        .expect("seed an open event");
+    let about_it = EventRepository::insert(
+        &pool,
+        "test.read",
+        None,
+        &serde_json::json!({ "claim_id": private }),
+    )
+    .await
+    .expect("seed an event about the claim");
+    let latest: i64 = sqlx::query_scalar("SELECT max(graph_version) FROM events")
+        .fetch_one(&pool)
+        .await
+        .expect("latest version");
+
+    let filters = [
+        serde_json::json!({ "event_type": "test.read", "limit": 100 }),
+        serde_json::json!({ "since": "2020-01-01T00:00:00Z", "event_type": "test.read" }),
+        serde_json::json!({ "after": "start", "event_type": "test.read" }),
+    ];
+    for (agent, want) in [(member, vec![open, about_it]), (stranger, vec![open])] {
+        for filter in &filters {
+            let mut want = want.clone();
+            want.sort();
+            // An `after` page ends at the cluster's oldest open transaction,
+            // which another test may hold: ask again until it is caught up.
+            let mut got: Vec<Uuid> = Vec::new();
+            for _ in 0..300 {
+                let query: EventFilter =
+                    serde_json::from_value(filter.clone()).expect("a list filter");
+                let Json(page) = list_events(
+                    State(state.clone()),
+                    viewer(&pool, agent).await,
+                    Query(query),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("list {filter}: {e:?}"));
+                got = page.events.iter().map(|e| e.id).collect();
+                got.sort();
+                if filter.get("after").is_none() || got == want {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert_eq!(got, want, "{filter}");
+        }
+        let Json(snapshot) = graph_snapshot(
+            State(state.clone()),
+            viewer(&pool, agent).await,
+            Path(latest),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("snapshot of a version that exists: {e:?}"));
+        assert_eq!(snapshot.current_version, latest);
+        let ids: Vec<Uuid> = snapshot.events.iter().map(|e| e.id).collect();
+        assert!(ids.contains(&open));
+        assert_eq!(ids.contains(&about_it), agent == member);
+    }
 }

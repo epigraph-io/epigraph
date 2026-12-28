@@ -84,6 +84,13 @@ pub struct AddMemberRequest {
     pub agent_id: Uuid,
     /// Member's wrapped key share (hex-encoded encrypted payload)
     pub wrapped_key_share: String,
+    /// The epoch the share was wrapped for: the group's `current_epoch`, as
+    /// given to `epigraph-group wrap --epoch`.
+    ///
+    /// The share is stored only while that epoch is current; otherwise the
+    /// request is refused (409). Required, with no default: every request here
+    /// carries a share, and the server cannot read the epoch out of one.
+    pub expected_epoch: i32,
     /// Role: "admin", "writer", or "reader".
     ///
     /// BREAKING (PR-01): "member" is no longer accepted. It was never storable
@@ -164,6 +171,13 @@ pub struct RotateShare {
 /// satisfiable by a value the server cannot check.
 #[derive(Debug, Deserialize)]
 pub struct RotateKeyRequest {
+    /// The epoch this rotation retires: the group's `current_epoch` that the
+    /// new key was minted against (`epigraph-group rotate --current-epoch`).
+    ///
+    /// Every share is bound to the epoch after this one, so a submission whose
+    /// `expected_epoch` is no longer current is refused (409). Required, with
+    /// no default: the server cannot read the epoch out of a share.
+    pub expected_epoch: i32,
     /// A re-wrapped share for EVERY live member, and for no one else.
     ///
     /// A partial roster is refused rather than partially applied: an epoch
@@ -320,12 +334,21 @@ pub async fn create_group(
 /// Add a member to a group.
 ///
 /// The caller must have already wrapped the group base key for the new member
-/// using ECDH key exchange (`wrap_key_for_member`).
+/// using ECDH key exchange (`wrap_key_for_member`), and names the epoch it was
+/// wrapped for.
+///
+/// # Refusals
+/// 409 when that epoch is not the group's current one, naming both; nothing is
+/// written. Read the group again and wrap the current epoch's key.
+///
+/// 409 with `code: lock_conflict` when the request gave way to a concurrent
+/// change of the same roster; nothing is written, and it can be sent again.
 ///
 /// # Authorization
 /// `groups:admin` scope AND a live `role='admin'` membership in this group.
 /// Both, never either: the scope says the token class may manage groups, the
-/// membership says which ones.
+/// membership says which ones. The membership is read again once the roster is
+/// locked, so an admin removed while the request waited gets 403.
 pub async fn add_member(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
@@ -379,15 +402,13 @@ pub async fn add_member(
     // — on the member's machine, long after the admin who submitted it has
     // moved on. Reject at the boundary instead.
     //
-    // Length is all this can check, and the residual is wider than it used to
-    // be: a share is now bound to the group, the epoch and the member it was
-    // wrapped for, and the server holds no key with which to verify any of the
-    // three. A well-formed share bound to the wrong tuple is stored and fails
-    // closed on the member's machine. That is the cost of the server never
-    // holding a group key, not an oversight. Neither side verifies the tuple:
-    // the operator supplies it to the ceremony tool, which contacts no server
-    // and so cannot know the group's live state, and this route stamps the
-    // membership row with the epoch it reads from the database.
+    // Length is all this can check of the bytes: a share is bound to the group,
+    // the epoch and the member it was wrapped for, and the server holds no key
+    // with which to verify any of the three. The epoch is the one that moves,
+    // so the caller states it (`expected_epoch`) and it is compared below. A
+    // share bound to another group or member, or stated for the wrong epoch, is
+    // stored and fails closed on the member's machine. That is the cost of the
+    // server never holding a group key, not an oversight.
     const WRAPPED_KEY_SHARE_BYTES: usize = 12 + 32 + 16;
 
     let wrapped_key_bytes =
@@ -410,32 +431,16 @@ pub async fn add_member(
         }
     })?;
 
-    // Get current epoch. A group with no current epoch is a broken group — it
-    // cannot have been created by `create_group` (which writes epoch 0 in the
-    // same transaction), and pinning the new member to a fabricated epoch 0
-    // would hand them a share that decrypts nothing. "Current" and not "active":
-    // the row may be `rotating` while a removal's re-key obligation is
-    // outstanding, and a newcomer is pinned to it in that state too.
-    let current_epoch = GroupKeyEpochRepository::get_current_epoch_conn(&mut tx, group_id)
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to query current epoch: {e}"),
-        })?
-        .ok_or_else(|| ApiError::Conflict {
-            reason: "Group has no current key epoch; rotate or re-provision it \
-                 before adding members"
-                .to_string(),
-        })?;
-
-    let epoch = current_epoch.epoch;
-
-    // Persist membership
-    let membership_id = GroupMembershipRepository::add_member_conn(
+    // Persist the membership, if the share was wrapped for the epoch that is
+    // current once the locks a rotation takes are held. "Current" and not
+    // "active": the row may be `rotating` while a removal's re-key obligation
+    // is outstanding, and a newcomer is pinned to it in that state too.
+    let outcome = GroupMembershipRepository::add_member_conn(
         &mut tx,
         group_id,
         req.agent_id,
         &wrapped_key_bytes,
-        epoch,
+        req.expected_epoch,
         &req.role,
     )
     .await
@@ -446,20 +451,57 @@ pub async fn add_member(
         // already a live member violates the partial unique index
         // `group_memberships_one_live` (23505); naming an agent that does not
         // exist violates `group_memberships_agent_id_fkey` (23503).
-        epigraph_db::DbError::DuplicateKey { .. } => ApiError::Conflict {
-            reason: "Agent is already a live member of this group".to_string(),
+        //
+        // An agent whose row at the current epoch is revoked still holds that
+        // row's (group, agent, epoch) key until a rotation. So does a live
+        // member at the current epoch, and PostgreSQL reports the same
+        // constraint for both, so the answer to it names both.
+        epigraph_db::DbError::DuplicateKey { constraint, .. } => ApiError::Conflict {
+            reason: if constraint.as_deref() == Some("group_memberships_one_live") {
+                "Agent is already a live member of this group"
+            } else {
+                "Agent is already a live member of this group, or was removed from it since \
+                 its last key rotation. A removed member can be added again once the group's \
+                 key has been rotated"
+            }
+            .to_string(),
         },
         epigraph_db::DbError::ForeignKeyViolation { .. } => ApiError::NotFound {
             entity: "Agent".to_string(),
             id: req.agent_id.to_string(),
         },
-        other => ApiError::DatabaseError {
-            message: format!("Failed to add member: {other}"),
-        },
+        other => roster_db_error(other, "groups::add_member", "Failed to add member"),
     })?;
-    tx.commit().await.map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to commit membership: {e}"),
-    })?;
+    // The check above ran before the roster lock. A removal of the caller that
+    // was under way has committed by now, and none can start while the lock is
+    // held. Before the outcome, which a removed admin has no claim to.
+    crate::middleware::group_authz::require_group_admin_conn(&auth_ctx, group_id, &mut tx).await?;
+    // Returning drops the transaction, which rolls it back.
+    let membership_id = match outcome {
+        epigraph_db::AddMemberOutcome::Added { membership_id } => membership_id,
+        // A group with no current epoch cannot have been created by
+        // `create_group`, which writes epoch 0 in the same transaction. There
+        // is no epoch to pin the newcomer to.
+        epigraph_db::AddMemberOutcome::NoCurrentEpoch => {
+            return Err(ApiError::Conflict {
+                reason: "Group has no current key epoch; rotate or re-provision it \
+                     before adding members"
+                    .to_string(),
+            });
+        }
+        epigraph_db::AddMemberOutcome::EpochMismatch { expected, current } => {
+            return Err(ApiError::Conflict {
+                reason: format!(
+                    "This share was wrapped for epoch {expected}, but the group's current \
+                     epoch is {current}. The member could not open it: wrap the key of epoch \
+                     {current} for this member and submit that share"
+                ),
+            });
+        }
+    };
+    tx.commit()
+        .await
+        .map_err(|e| roster_db_error(e, "groups::add_member", "Failed to commit membership"))?;
 
     tracing::info!(
         group_id = %group_id,
@@ -478,7 +520,7 @@ pub async fn add_member(
             group_id,
             agent_id: req.agent_id,
             role: req.role,
-            epoch,
+            epoch: req.expected_epoch,
         }),
     ))
 }
@@ -495,12 +537,13 @@ pub async fn add_member(
 ///
 /// # Authorization
 /// `groups:admin` scope AND a live `role='admin'` membership in this group.
-/// Refuses (409) to remove the group's LAST live admin — that would leave the
+/// Refuses (409) to remove an admin when no OTHER live admin remains (an
+/// unrevoked admin row that has lapsed is not one) — that would leave the
 /// group permanently unadministrable, since `require_group_admin_conn` is the only
 /// way in and there is no break-glass path.
 ///
 /// Every refusal the DATABASE makes on this route is a 403, never a 500 (ruling
-/// R-56): see [`removal_db_error`].
+/// R-56), and a lost lock conflict a 409 to retry: see [`roster_db_error`].
 pub async fn remove_member(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
     State(state): State<AppState>,
@@ -517,7 +560,7 @@ pub async fn remove_member(
     // Verify group exists
     GroupRepository::get_by_id_conn(&mut tx, group_id)
         .await
-        .map_err(|e| removal_db_error(e, "Failed to query group"))?
+        .map_err(|e| roster_db_error(e, "groups::remove_member", "Failed to query group"))?
         .ok_or_else(|| ApiError::NotFound {
             entity: "Group".to_string(),
             id: group_id.to_string(),
@@ -544,10 +587,14 @@ pub async fn remove_member(
         &mut tx, group_id, agent_id,
     )
     .await
-    .map_err(|e| removal_db_error(e, "Failed to remove member"))?;
-    tx.commit()
-        .await
-        .map_err(|e| removal_db_error(e, "Failed to commit member removal"))?;
+    .map_err(|e| roster_db_error(e, "groups::remove_member", "Failed to remove member"))?;
+    tx.commit().await.map_err(|e| {
+        roster_db_error(
+            e,
+            "groups::remove_member",
+            "Failed to commit member removal",
+        )
+    })?;
 
     match outcome {
         epigraph_db::RevokeOutcome::Revoked => {}
@@ -575,28 +622,47 @@ pub async fn remove_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The answer `DELETE /api/v1/groups/:id/members/:agent_id` gives a database
-/// error (ruling R-56, backlog 323773fe).
+/// The answer the three routes that change a group's roster or its shares
+/// ([`add_member`], [`remove_member`], [`rotate_key`]) give a database error
+/// (ruling R-56, backlog 323773fe).
 ///
-/// SQLSTATE 42501 is the database refusing THIS caller this roster change: a
-/// policy's `WITH CHECK`, migration 181's re-key mark (`GRA01`), or migration
-/// 164's verb-made team group, whose roster only the maintenance verbs write.
-/// That is a denial, not a server fault, so it is a 403; the refusal aborts the
-/// transaction, so nothing was changed. The writer-authority refusals the
-/// other write surfaces answer 403 ([`epigraph_db::DbError::is_write_authority_refusal`])
-/// keep their own mapping. Anything else is still a 500.
+/// SQLSTATE 42501 is the database refusing THIS caller this change: a policy's
+/// `WITH CHECK` (also for an admin removed while the request waited), migration
+/// 181's re-key mark (`GRA01`), or migration 164's verb-made team group, whose
+/// roster only the maintenance verbs write. That is a denial, not a server
+/// fault, so it is a 403; the refusal aborts the transaction, so nothing was
+/// changed. The writer-authority refusals the other write surfaces answer 403
+/// ([`epigraph_db::DbError::is_write_authority_refusal`]) keep their own
+/// mapping.
 ///
-/// Logged at `warn`, with the database's message (server-side only): the same
-/// 42501 is also what a deploy fault looks like here (181's guarded `GRANT`
-/// no-opped, so EXECUTE on the mark is denied and every removal is a 403), and
-/// an operator alerting on warn must be able to tell that from a client denial.
-fn removal_db_error(e: epigraph_db::DbError, context: &str) -> ApiError {
+/// A transaction PostgreSQL ended over a lock changed nothing either, and the
+/// same request can be sent again: the 409 with `code: lock_conflict` that a
+/// community's removal gives. The three routes lock a roster in one order, but
+/// a member added while one of them waits is not in the set it asked for, and
+/// the community and team definers take locks of their own.
+///
+/// Anything else is still a 500.
+///
+/// A 403 is logged at `warn`, with the database's message (server-side only):
+/// the same 42501 is also what a deploy fault looks like here (181's guarded
+/// `GRANT` no-opped, so EXECUTE on the mark is denied and every removal is a
+/// 403), and an operator alerting on warn must be able to tell that from a
+/// client denial.
+fn roster_db_error(e: epigraph_db::DbError, handler: &'static str, context: &str) -> ApiError {
+    if e.lost_to_concurrent_change() {
+        tracing::warn!(
+            error = %e,
+            handler,
+            "group change undone by a concurrent one"
+        );
+        return ApiError::from(epigraph_db::lock_conflict_refusal());
+    }
     if crate::errors::db_is_insufficient_privilege(&e) {
         tracing::warn!(
             target: "tenancy.scoped_write",
             error = %e,
-            handler = "groups::remove_member",
-            "member removal refused by the database"
+            handler,
+            "group change refused by the database"
         );
         return ApiError::Forbidden {
             reason: "the database refused this membership change for the caller; nothing was \
@@ -777,7 +843,8 @@ pub async fn get_group(
 /// Both, never either — the same rule as `add_member` and `remove_member`. The
 /// membership half is checked ON THE ROTATION'S OWN TRANSACTION, so the
 /// decision and the writes it authorises cannot be taken on different
-/// connections.
+/// connections, and again once the roster is locked, so an admin removed while
+/// the rotation waited gets 403.
 ///
 /// # Why the whole body runs on `ScopedPool::begin_as`
 ///
@@ -795,6 +862,12 @@ pub async fn get_group(
 ///
 /// # The refusals, and why each is a refusal rather than a best effort
 ///
+/// * **409, a different current epoch.** Each share is bound to the epoch it
+///   was wrapped for, so a submission prepared against an epoch that is no
+///   longer current would leave every member with a share that does not unwrap.
+///   Of two rotations prepared against the same epoch, one succeeds and the
+///   other gets this. The remedy is a new key and new shares for the current
+///   epoch, not the same shares with another number.
 /// * **409, unrecoverable retiring key.** Retiring epoch N when nobody can
 ///   produce N's key strands every claim sealed under it, permanently. Either
 ///   the epoch row already carries a `wrapped_key` or the group names an
@@ -816,7 +889,9 @@ pub async fn get_group(
 ///
 /// # Errors
 /// `403` scope or membership; `400` a malformed share or a roster mismatch;
-/// `409` an unrecoverable retiring key or a group with no current epoch;
+/// `409` a stale `expected_epoch`, an unrecoverable retiring key, a group with
+/// no current epoch, or (`code: lock_conflict`, to be sent again) a concurrent
+/// change of the same roster; `422` a body without `expected_epoch`;
 /// `500` a database fault or a process that was not built from a `ScopedPool`.
 pub async fn rotate_key(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -889,11 +964,12 @@ pub async fn rotate_key(
 
     crate::middleware::group_authz::require_group_admin_conn(&auth_ctx, group_id, &mut tx).await?;
 
-    let outcome = GroupKeyEpochRepository::rotate_conn(&mut tx, group_id, &shares)
-        .await
-        .map_err(|e| ApiError::DatabaseError {
-            message: format!("Failed to rotate group key: {e}"),
-        })?;
+    let outcome =
+        GroupKeyEpochRepository::rotate_conn(&mut tx, group_id, req.expected_epoch, &shares)
+            .await
+            .map_err(|e| roster_db_error(e, "groups::rotate_key", "Failed to rotate group key"))?;
+    // Again now that the roster lock is held, as in `add_member`.
+    crate::middleware::group_authz::require_group_admin_conn(&auth_ctx, group_id, &mut tx).await?;
 
     // Every arm below except `Rotated` returns without committing, so the
     // transaction rolls back on drop and the refusal leaves no partial epoch.
@@ -908,6 +984,16 @@ pub async fn rotate_key(
                 reason: "Group has no current key epoch to retire; re-provision it \
                          rather than rotating"
                     .to_string(),
+            });
+        }
+        epigraph_db::RotateOutcome::EpochMismatch { expected, current } => {
+            return Err(ApiError::Conflict {
+                reason: format!(
+                    "This rotation was prepared against epoch {expected}, but the group's \
+                     current epoch is {current}. Its shares are bound to the wrong epoch: mint \
+                     a new key against epoch {current}, wrap it for every live member and \
+                     submit those shares"
+                ),
             });
         }
         epigraph_db::RotateOutcome::RetiringKeyUnrecoverable => {
@@ -944,9 +1030,9 @@ pub async fn rotate_key(
         }
     };
 
-    tx.commit().await.map_err(|e| ApiError::DatabaseError {
-        message: format!("Failed to commit rotation: {e}"),
-    })?;
+    tx.commit()
+        .await
+        .map_err(|e| roster_db_error(e, "groups::rotate_key", "Failed to commit rotation"))?;
 
     tracing::info!(
         group_id = %group_id,

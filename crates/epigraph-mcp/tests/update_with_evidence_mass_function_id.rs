@@ -72,6 +72,7 @@ async fn the_returned_mass_function_id_is_this_calls_bba_and_retract_bba_accepts
         &server,
         &viewer,
         UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim.to_string(),
