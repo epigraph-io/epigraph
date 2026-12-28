@@ -2996,8 +2996,11 @@ plaintext is one `pg_dump` away.
 - **A belief input on a sealed claim carries no words of the caller's own.** MCP
   `submit_ds_evidence`, `POST /api/v1/frames/:id/evidence` and
   `POST /api/v1/claims/:id/assess` take, on a sealed claim, only an
-  `evidence_type` the calibration lists (or an alias of one) and, where the call
-  has one, a `locality_tag` of the fixed vocabulary. Any other value is refused
+  `evidence_type` the calibration lists (or an alias of one, or `supports`,
+  `corroborates`, `refutes`, `supersedes`, `derived_support`, `derived_refute`,
+  `derived_supersession`) and, where the call has one, a `locality_tag` of the
+  fixed vocabulary (`cross`, `intra`, `intra_methodological_overlap`,
+  `intra_self_cite`, `unknown`). Any other value is refused
   with `claim_sealed` and writes nothing. An open claim keeps any key.
 - **The audit record of an earlier admin edit is not scrubbed.** An edit on the
   audited `claims:admin` path writes a `claims.admin_write` row to

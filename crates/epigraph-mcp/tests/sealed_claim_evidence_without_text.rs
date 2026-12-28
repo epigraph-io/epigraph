@@ -644,6 +644,18 @@ async fn a_submitted_bba_on_a_sealed_claim_carries_no_word(pool: PgPool) {
                 .contains(&format!("{field} must be a listed value")),
             "{err:?}"
         );
+        // The words that are on no calibration table are named too.
+        for listed in [
+            "supports",
+            "corroborates",
+            "refutes",
+            "supersedes",
+            "derived_support",
+            "derived_refute",
+            "derived_supersession",
+        ] {
+            assert!(err.message.contains(listed), "{listed}: {err:?}");
+        }
         assert!(!err.message.contains(WORD), "{err:?}");
         assert_eq!(rows(&pool, w.sealed).await, before);
         assert_eq!(tables_with_word(&pool).await, Vec::<String>::new());
