@@ -858,6 +858,13 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          no count and nothing of any claim.",
     ),
     (
+        "claim_theme.rs",
+        "split_parts_without_newer_run",
+        "READ of `claim_themes` (no tenancy columns) and `graph_cluster_runs` (untenanted): the \
+         ids, parent ids and creation times of the themes a split made since the newest Louvain \
+         run. No label, no count and nothing of any claim.",
+    ),
+    (
         "job.rs",
         "insert_unless_pending_of_type",
         "INSERT into `jobs` unless one of its type is pending. `jobs` has no visibility or \

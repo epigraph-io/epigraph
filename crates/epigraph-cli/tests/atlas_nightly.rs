@@ -2859,6 +2859,116 @@ async fn a_split_that_commits_and_then_fails_is_found_committed(pool: PgPool) {
     }
 }
 
+/// A theme part as a split leaves it: `split_of` names its parent, and it was
+/// made `minutes` ago.
+async fn split_part(pool: &PgPool, parent: Uuid, minutes: i32) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO claim_themes (label, centroid, properties, created_at) \
+         SELECT 'a part', centroid, jsonb_build_object('split_of', id), \
+                now() - make_interval(mins => $2) \
+           FROM claim_themes WHERE id = $1 RETURNING id",
+    )
+    .bind(parent)
+    .bind(minutes)
+    .fetch_one(pool)
+    .await
+    .expect("create the part")
+}
+
+/// Backlog 30633061: the rebuild a theme split needs is reported every night,
+/// a dry run included and with nothing over the cap and no split hook, until
+/// a clustering run newer than the split exists. A bridge run is not one, and
+/// neither is a Louvain run from before the split.
+///
+/// Verified to fail: without the nightly's own look at the database, the
+/// first night here has no `themes.rebuild`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_split_is_reported_until_a_newer_clustering_run_exists(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    let run = |algo: &'static str, minutes: i32| {
+        sqlx::query(
+            "INSERT INTO graph_cluster_runs (run_id, cluster_count, degraded, algo, completed_at) \
+             VALUES (gen_random_uuid(), 1, FALSE, $1, now() - make_interval(mins => $2))",
+        )
+        .bind(algo)
+        .bind(minutes)
+        .execute(&pool)
+    };
+    let dry = NightOptions {
+        apply: false,
+        ..opts()
+    };
+    let rebuild = |s: Value| s["themes"].get("rebuild").cloned();
+
+    run("louvain", 90).await.expect("a run before the splits");
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    assert_eq!(rebuild(s), None, "CALIBRATION: no split, no report");
+
+    // The part that keeps its parent's id names itself.
+    sqlx::query(
+        "UPDATE claim_themes SET properties = jsonb_build_object('split_of', id) WHERE id = $1",
+    )
+    .bind(c.t1)
+    .execute(&pool)
+    .await
+    .expect("mark the kept part");
+    let first = split_part(&pool, c.t1, 60).await;
+    let second = split_part(&pool, c.t2, 30).await;
+    run("louvain_bridge", 1).await.expect("a bridge run");
+    let ids = |v: &[Uuid]| {
+        let mut v: Vec<String> = v.iter().map(Uuid::to_string).collect();
+        v.sort();
+        serde_json::json!(v)
+    };
+    for (what, o) in [
+        ("a dry run", &dry),
+        ("a night", &opts()),
+        ("the next", &opts()),
+    ] {
+        let s = night(&pool, &viewer, &namer(), o).await;
+        let r = rebuild(s).unwrap_or_else(|| panic!("{what} reports the splits"));
+        assert_eq!(r["status"], "needed", "{what}");
+        assert_eq!(
+            r["touched_theme_ids"],
+            ids(&[c.t1, first, c.t2, second]),
+            "{what}"
+        );
+        assert_eq!(
+            r["rebuild_next"],
+            serde_json::json!(epigraph_cli::atlas_nightly::build::REBUILD_STEPS)
+        );
+    }
+
+    run("louvain", 45).await.expect("a run between the splits");
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    assert_eq!(
+        rebuild(s).expect("the second split")["touched_theme_ids"],
+        ids(&[c.t2, second]),
+        "a run covers only the splits before it"
+    );
+
+    run("louvain", 5).await.expect("a run after both");
+    let s = night(&pool, &viewer, &namer(), &dry).await;
+    assert_eq!(rebuild(s), None, "covered");
+}
+
+/// The steps the nightly prints are the split script's own.
+#[test]
+fn the_rebuild_steps_are_the_split_scripts() {
+    let script = include_str!("../../../scripts/theme_cap_split.py");
+    let list = script
+        .split_once("\nREBUILD_STEPS = [\n")
+        .and_then(|(_, rest)| rest.split_once("\n]\n"))
+        .expect("the script's list")
+        .0;
+    let steps: Vec<&str> = list
+        .lines()
+        .map(|l| l.trim().trim_end_matches(',').trim_matches('"'))
+        .collect();
+    assert_eq!(steps, epigraph_cli::atlas_nightly::build::REBUILD_STEPS);
+}
+
 /// A split that wrote its manifest and then did not commit is not taken for a
 /// committed one, although an unrelated change brought its theme under the
 /// cap meanwhile.

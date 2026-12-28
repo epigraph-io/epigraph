@@ -1787,6 +1787,33 @@ impl ClaimThemeRepository {
         Ok(found)
     }
 
+    /// The themes a split made that no clustering run has covered yet, as
+    /// `(part, the theme it was split from, when it was made)`, oldest first.
+    ///
+    /// A split writes `properties.split_of` on every part; the part that keeps
+    /// the parent's id names itself there and is not listed on its own. A part
+    /// is covered once a Louvain run is newer than its row, whoever asked for
+    /// that run. Both times are the start of their transaction, so a run that
+    /// began while a split was still open counts as newer than it.
+    ///
+    /// # Errors
+    /// [`DbError`] for a failed statement.
+    pub async fn split_parts_without_newer_run(
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>, DbError> {
+        sqlx::query_as(
+            "SELECT t.id, t.properties->>'split_of', t.created_at \
+               FROM public.claim_themes t \
+              WHERE t.properties->>'split_of' <> t.id::text \
+                AND NOT EXISTS (SELECT 1 FROM public.graph_cluster_runs r \
+                                 WHERE r.algo = 'louvain' AND r.completed_at > t.created_at) \
+              ORDER BY t.created_at, t.id",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(DbError::from)
+    }
+
     /// One page of the themes overview for `viewer`: every theme with at least
     /// one CURRENT member the viewer can read, with that live count, ordered
     /// `member_count DESC, id ASC` (backlog 57917c13).
