@@ -40,6 +40,7 @@ pub mod decomposes_to_factor_sweep;
 pub mod dekg_frames;
 #[cfg(feature = "db")]
 pub mod edge_entries;
+#[cfg(feature = "db")]
 pub mod edge_rewire;
 #[cfg(feature = "db")]
 pub mod embed_backfill;
@@ -58,6 +59,7 @@ pub mod key_input;
 pub mod matching_client;
 #[cfg(feature = "db")]
 pub mod missing_factors;
+#[cfg(feature = "db")]
 pub mod model_dependence_census;
 #[cfg(feature = "db")]
 pub mod operator;
