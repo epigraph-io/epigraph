@@ -979,6 +979,104 @@ async fn a_later_edge_does_not_make_its_writer_the_filer(pool: PgPool) {
         .expect("the linker's own observation");
 }
 
+/// A writer who has left the team is still the one who filed its row, named or
+/// not, though the session no longer reads the team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_writer_who_left_the_team_is_still_the_filer(pool: PgPool) {
+    let c = cast(&pool).await;
+    let others = claim_of(&pool, c.outsider, c.outside, "public").await;
+    let teams = claim_of(&pool, c.outsider, c.team, "public").await;
+    let mut conn = session(&pool, c.writer).await;
+    for (claim, owner) in [(others, Some(c.team)), (teams, None)] {
+        let id = file(&mut conn, c.writer, claim, "seen", owner)
+            .await
+            .expect("a member's row");
+        assert_eq!(tenancy(&pool, "evidence", id).await.0, c.team, "PREMISE");
+    }
+    exec(
+        &pool,
+        "UPDATE group_memberships SET revoked_at = now() WHERE group_id = $1 AND agent_id = $2",
+        &[c.team, c.writer],
+    )
+    .await;
+    let mut conn = session(&pool, c.writer).await;
+    let reads: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM groups WHERE id = $1)")
+        .bind(c.team)
+        .fetch_one(&mut conn)
+        .await
+        .expect("the team, as the writer sees it");
+    assert!(!reads, "PREMISE: the team is hidden");
+    for (what, claim) in [("another party's claim", others), ("the team's", teams)] {
+        let again = file(&mut conn, c.writer, claim, "seen", None).await;
+        assert!(is_duplicate(&again), "{what}: {again:?}");
+        assert_eq!(evidence_on(&pool, claim).await, 1, "{what}");
+    }
+}
+
+/// A row that is not public is not looked at: the same words beside it are
+/// stored like any others.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_that_is_not_public_refuses_nothing(pool: PgPool) {
+    let c = cast(&pool).await;
+    let claim = claim_of(&pool, c.outsider, c.outside, "public").await;
+    let mut conn = session(&pool, c.writer).await;
+    let first = file(&mut conn, c.writer, claim, "seen", Some(c.team))
+        .await
+        .expect("the team's row");
+    exec(
+        &pool,
+        "UPDATE evidence SET visibility = 'group' WHERE id = $1",
+        &[first],
+    )
+    .await;
+    assert_eq!(
+        tenancy(&pool, "evidence", first).await.1,
+        "group",
+        "PREMISE"
+    );
+    let second = file(&mut conn, c.writer, claim, "seen", None)
+        .await
+        .expect("stored beside it");
+    assert_eq!(
+        tenancy(&pool, "evidence", second).await,
+        public(c.home, true)
+    );
+    let again = file(&mut conn, c.writer, claim, "seen", None).await;
+    assert!(is_duplicate(&again), "{again:?}");
+}
+
+/// An operated agent's row for its operator's team is recognised as its own
+/// too, though the agent is no member of the team.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_operated_agents_text_counts_once(pool: PgPool) {
+    let (human, home) = fixture::seed_human_operator(&pool, "554-human").await;
+    let (outsider, outside) = fixture::seed_agent_with_group(&pool, "554-outsider").await;
+    let team = team_of(&pool, human).await;
+    let second = team_of(&pool, human).await;
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "554-agent").await;
+    exec(
+        &pool,
+        "INSERT INTO operator_links (agent_id, operator_id, operator_group_id) \
+         VALUES ($1, $2, $3)",
+        &[agent, human, home],
+    )
+    .await;
+    let mut conn = session(&pool, agent).await;
+    for (what, first, then) in [
+        ("nothing, then the team", None, Some(team)),
+        ("the team, then nothing", Some(team), None),
+        ("the team, then another", Some(team), Some(second)),
+    ] {
+        let claim = claim_of(&pool, outsider, outside, "public").await;
+        file(&mut conn, agent, claim, what, first)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let again = file(&mut conn, agent, claim, what, then).await;
+        assert!(is_duplicate(&again), "{what}: {again:?}");
+        assert_eq!(evidence_on(&pool, claim).await, 1, "{what}");
+    }
+}
+
 /// Where the database does not honour the name, the call refuses instead of
 /// leaving the row with another owner: a maintenance session, whose rows
 /// inherit, and a database without 554.

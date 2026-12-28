@@ -938,7 +938,12 @@ impl EvidenceRepository {
     ///   (`edges.writer_group_id`). A row filed for a named group is that
     ///   group's, and this edge is what says who filed it. The oldest edge
     ///   counts, the one the filing itself wrote: somebody else can add an edge
-    ///   between the same two later;
+    ///   between the same two later. Limit: a row stored without its edge
+    ///   (before 2d60f619) has the edge of whoever links it first, and that
+    ///   person's own filing of the same body is then refused as a repeat.
+    ///   `epigraph-operator backfill-evidence-edges` gives such rows an edge. The arm
+    ///   does not look at the kind of the row's group: `groups` has row
+    ///   security, and a writer who has left the team would not be recognised;
     /// * the public rows a belief entry of the same person cites: the
     ///   session's principal, or an agent with the same human
     ///   (`epigraph_human_of`). `evidence.signer_id` does not say who filed a

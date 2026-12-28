@@ -16,8 +16,8 @@
 //! * **Rust.** Every non-test source file under `crates/*/src`, for an
 //!   `INSERT INTO evidence` / `INSERT INTO public.evidence` statement. The
 //!   function the statement sits in (the text from its `fn` declaration to the
-//!   next `fn` declaration) must call `link_to_claims_signed_conn(`. `#[cfg(test)]`
-//!   modules are skipped.
+//!   next `fn` declaration) must call `link_to_claims_signed_conn(`. Inline
+//!   `#[cfg(test)]` modules are skipped, and only they: code after one is read.
 //! * **SQL.** Every function defined in `migrations/*.sql`, at its LIVE
 //!   definition (the last `CREATE [OR REPLACE] FUNCTION` of that name, in
 //!   migration order), whose body inserts into `evidence` must also insert
@@ -31,7 +31,8 @@
 //!
 //! # What it does not see
 //!
-//! An INSERT assembled from pieces, or through `EXECUTE format(..)`, or a
+//! An INSERT whose table or columns are put in with `format!` or assembled from
+//! pieces, or one through `EXECUTE format(..)`, or a
 //! function body quoted with single quotes. None writes evidence in-tree; the
 //! inventory counts below fail if the scanner stops finding the writers it
 //! knows about.
@@ -83,9 +84,51 @@ fn fn_name(line: &str) -> String {
         .collect()
 }
 
+/// `text` in lower case without its double quotes, escaped or not: a quoted
+/// `"evidence"` is the same table.
+fn unquoted(text: &str) -> String {
+    text.to_ascii_lowercase()
+        .replace("\\\"", "")
+        .replace('"', "")
+}
+
+/// `src` with the lines of its inline `#[cfg(test)]` modules blank. A module
+/// ends at the brace on its own indentation, as rustfmt writes it.
+fn without_test_modules(src: &str) -> String {
+    let mut lines: Vec<&str> = src.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let start = i;
+        i += 1;
+        if !lines[start].trim_start().starts_with("#[cfg(test)]") {
+            continue;
+        }
+        // Other attributes and comments may stand before the item.
+        let Some(item) = (i..lines.len()).find(|&j| {
+            let t = lines[j].trim_start();
+            !(t.is_empty() || t.starts_with("#[") || t.starts_with("//"))
+        }) else {
+            continue;
+        };
+        let decl = lines[item].trim_start();
+        let is_module = decl.starts_with("mod ")
+            || (decl.starts_with("pub") && decl.split_whitespace().nth(1) == Some("mod"));
+        if !is_module || !decl.trim_end().ends_with('{') {
+            continue;
+        }
+        let close = format!("{}}}", &lines[item][..lines[item].len() - decl.len()]);
+        let end = (item..lines.len())
+            .find(|&j| lines[j].trim_end() == close)
+            .unwrap_or(lines.len() - 1);
+        lines[start..=end].fill("");
+        i = end + 1;
+    }
+    lines.join("\n")
+}
+
 /// Whether a line holds an evidence INSERT (either schema spelling).
 fn inserts_evidence(line: &str) -> bool {
-    let l = line.to_ascii_lowercase();
+    let l = unquoted(line);
     let Some(at) = l.find("insert into ") else {
         return false;
     };
@@ -103,12 +146,9 @@ struct RustSite {
 }
 
 fn scan_rust(src: &str, file: &str) -> Vec<RustSite> {
+    let src = without_test_modules(src);
     let lines: Vec<&str> = src.lines().collect();
-    // Cut the file at its first `#[cfg(test)]` (the in-crate test module).
-    let end = lines
-        .iter()
-        .position(|l| l.trim_start().starts_with("#[cfg(test)]"))
-        .unwrap_or(lines.len());
+    let end = lines.len();
     let decls: Vec<usize> = (0..end).filter(|&i| is_fn_decl(lines[i])).collect();
     let mut by_fn: BTreeMap<usize, RustSite> = BTreeMap::new();
     for i in 0..end {
@@ -184,7 +224,7 @@ fn sql_function_bodies(migrations: &Path) -> BTreeMap<String, (String, String)> 
 
 fn sql_inserts_into(body: &str, table: &str) -> bool {
     body.lines().any(|l| {
-        let l = l.trim();
+        let l = unquoted(l.trim());
         l.contains(&format!("insert into public.{table} "))
             || l.contains(&format!("insert into public.{table}("))
             || l.contains(&format!("insert into {table} "))
@@ -253,8 +293,7 @@ fn every_sql_evidence_writer_writes_the_claim_edge() {
 
 /// The column lists of the evidence INSERTs in `code`, lower case.
 fn evidence_insert_columns(code: &str) -> Vec<Vec<String>> {
-    let code: String = code
-        .to_ascii_lowercase()
+    let code: String = unquoted(code)
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .map(|l| l.split("--").next().unwrap_or(""))
@@ -280,7 +319,7 @@ fn evidence_insert_columns(code: &str) -> Vec<Vec<String>> {
             .map_or("", |(list, _)| list);
         found.push(
             list.split(',')
-                .map(|c| c.trim().trim_matches('"').to_string())
+                .map(|c| c.trim().to_string())
                 .filter(|c| !c.is_empty())
                 .collect(),
         );
@@ -305,8 +344,7 @@ fn one_statement_names_an_evidence_owner() {
             continue;
         }
         let src = std::fs::read_to_string(&f).expect("read source");
-        let code = src.split("#[cfg(test)]").next().unwrap_or("");
-        for columns in evidence_insert_columns(code) {
+        for columns in evidence_insert_columns(&without_test_modules(&src)) {
             inserts.push((rel.clone(), columns));
         }
     }
@@ -344,12 +382,14 @@ fn the_scanner_reads_an_inserts_columns() {
          // INSERT INTO evidence (owner_group_id)\n\
          insert into public.evidence(id, owner_group_id, -- the pair\n visibility) SELECT\n\
          INSERT INTO evidence_encryption (owner_group_id)\n\
-         INSERT INTO evidence\n (id)",
+         INSERT INTO evidence\n (id)\n\
+         INSERT INTO \"public\".\"evidence\" (\"id\", \"owner_group_id\")\n\
+         insert into \\\"evidence\\\" (\\\"owner_group_id\\\", \\\"visibility\\\")",
     )
     .iter()
     .map(|c| names_an_owner(c))
     .collect();
-    assert_eq!(names, [true, false, false]);
+    assert_eq!(names, [true, false, false, true, false]);
 }
 
 #[test]
@@ -372,6 +412,11 @@ impl X {
 mod tests {
     fn seeds() { sqlx::query(\"INSERT INTO evidence (id) VALUES (1)\"); }
 }
+#[cfg(test)]
+use x::y;
+fn after() {
+    sqlx::query(\"INSERT INTO \\\"evidence\\\" (id) VALUES (1)\");
+}
 ";
     let sites = scan_rust(src, "x.rs");
     let got: Vec<(String, bool)> = sites
@@ -380,7 +425,12 @@ mod tests {
         .collect();
     assert_eq!(
         got,
-        vec![("good".to_string(), true), ("bad".to_string(), false)],
-        "a writer with the helper, a writer without it; not evidence_encryption, not a test"
+        vec![
+            ("good".to_string(), true),
+            ("bad".to_string(), false),
+            ("after".to_string(), false)
+        ],
+        "a writer with the helper, a writer without it, one after the test module; not \
+         evidence_encryption, not a test"
     );
 }
