@@ -4,14 +4,16 @@
 //! `agent -CORROBORATED-> claim` records that an agent said again what a claim
 //! already says without writing or restating it: an MCP `submit_claim` /
 //! `memorize` / `batch_submit_claims` content-hash dedup hit, a novelty-gate
-//! attach (`epigraph_mcp::tools::novelty_gate::corroborate`) and an author's
-//! REST `POST /api/v1/claims` re-submit. `AUTHORED` keeps only "wrote or
+//! attach (`epigraph_mcp::tools::novelty_gate::corroborate`), an author's
+//! REST `POST /api/v1/claims` re-submit, and a public external import whose
+//! text is another owner group's public claim
+//! ([`crate::repos::external_identity`]). `AUTHORED` keeps only "wrote or
 //! restated" ([`crate::authored_act`]), so credit read from it no longer
 //! counts a repeat. The edge carries no belief mass (no factor type, no
 //! recompute, no sheaf restriction).
 //!
 //! A generic edge writer (`POST /api/v1/edges`, MCP `link_epistemic` and
-//! `batch_link_epistemic`) and every ingest never write it, in any spelling
+//! `batch_link_epistemic`) and every document ingest never write it, in any spelling
 //! (the lower-case `corroborated` included, unlike `authored`): they call
 //! [`corroborated_act_only_refusal`] (or, in the ingest crate, the shared
 //! predicate in `epigraph_core::edge::relationships`) and answer

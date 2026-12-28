@@ -375,9 +375,9 @@ unless that number comes from the real calculation.
 * **The queue is the source of truth.** A team lists the open proposals on what it owns, and a
   proposer lists their own. Neither depends on an event being delivered.
 * Events `proposal.opened`, `.revised`, `.reviewed`, `.merged`, `.rejected` and `.withdrawn`
-  carry **ids only**, never titles, text or reasons. The `events` table has no row security, and
+  carry **ids only**, never titles, text or reasons. The row policy of `events` (538),
   the readers and the webhook fan-out hide an event only when it names a **claim** the reader
-  may not see. A proposal id is not a claim id, so both need a matching check for proposals
+  may not see. A proposal id is not a claim id, so all three need a matching check for proposals
   before the first such event is written.
 * How a person is told (Explorer badge, webhook, mail or chat) is **[open Q8]**.
 

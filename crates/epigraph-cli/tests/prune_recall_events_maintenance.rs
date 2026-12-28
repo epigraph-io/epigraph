@@ -24,7 +24,7 @@
 //! * an application login is refused by the binary before it deletes
 //!   anything, and the application role's own DELETE on `recall_events`
 //!   (which it holds as a grant) matches no row under FORCE row security.
-//!   On `events` (no row security) the application role holds no DELETE at
+//!   On `events` the application role holds no DELETE at
 //!   all since migration 189, so its own DELETE of the expired telemetry row
 //!   is refused with 42501 and the row stays.
 //!

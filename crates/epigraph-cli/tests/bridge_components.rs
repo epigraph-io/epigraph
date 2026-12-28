@@ -184,6 +184,108 @@ async fn only_edges_in_force_join_components(pool: PgPool) {
     assert_eq!(members, vec![vec![a], joined]);
 }
 
+/// A retired claim, and one still waiting for review, join nothing and are no
+/// members, though their structural edges are in force.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_current_committed_claims_join_components(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    for (is_current, state, joins) in [
+        (true, "committed", true),
+        (false, "committed", false),
+        (true, "candidate", false),
+    ] {
+        let a = seed_claim(&pool, agent, 3).await;
+        let b = seed_claim(&pool, agent, 3).await;
+        let middle = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, is_current, \
+                                 candidate_state) \
+             VALUES ($1, 'middle ' || $1::text, sha256(convert_to($1::text, 'UTF8')), $2, 0.5, \
+                     $3, $4::epigraph_candidate_state)",
+        )
+        .bind(middle)
+        .bind(agent)
+        .bind(is_current)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for end in [a, b] {
+            seed_edge(&pool, middle, "claim", end, "claim", "decomposes_to").await;
+        }
+        let in_force: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges WHERE source_id = $1 AND valid_to IS NULL",
+        )
+        .bind(middle)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            in_force, 2,
+            "CALIBRATION: the middle claim's edges are in force"
+        );
+
+        let mut members: Vec<Vec<Uuid>> = compute_components(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.claim_ids)
+            .filter(|ids| ids.iter().any(|id| [a, b, middle].contains(id)))
+            .collect();
+        members.sort();
+        let mut expected = if joins {
+            vec![vec![a, b, middle]]
+        } else {
+            vec![vec![a], vec![b]]
+        };
+        for ids in &mut expected {
+            ids.sort_unstable();
+        }
+        expected.sort();
+        assert_eq!(members, expected, "is_current={is_current}, {state}");
+    }
+}
+
+/// A link that waits for review, or was rejected, joins nothing, though its
+/// ends are committed and its window is open.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_committed_edges_join_components(pool: PgPool) {
+    let agent = seed_agent(&pool).await;
+    for (state, joins) in [
+        ("committed", true),
+        ("candidate", false),
+        ("rejected", false),
+    ] {
+        let a = seed_claim(&pool, agent, 3).await;
+        let b = seed_claim(&pool, agent, 3).await;
+        seed_edge(&pool, a, "claim", b, "claim", "corroborates").await;
+        // The guard of migration 417 admits no way back from `committed`.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let set = sqlx::query(
+            "UPDATE edges SET candidate_state = $2::epigraph_candidate_state \
+              WHERE source_id = $1 AND valid_to IS NULL",
+        )
+        .bind(a)
+        .bind(state)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(set.rows_affected(), 1, "CALIBRATION: the edge is in force");
+
+        let joined = compute_components(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.claim_ids.contains(&a) && c.claim_ids.contains(&b));
+        assert_eq!(joined, joins, "{state}");
+    }
+}
+
 #[test]
 fn structural_relationships_includes_all_five() {
     let names: Vec<&str> = STRUCTURAL_RELATIONSHIPS.to_vec();

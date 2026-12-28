@@ -178,6 +178,7 @@ async fn attach_paper_b(pool: &PgPool, server: &EpiGraphMcpFull, claim: Uuid) ->
         server,
         &viewer,
         UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim.to_string(),

@@ -1357,6 +1357,15 @@ write and recomputable, and truth_value is never moved by a non-owner.
 
 ## submit_ds_evidence
 
+**A sealed claim.** `evidence_type` and `locality_tag` are stored readable, so
+on a sealed claim each must be a listed value. For `evidence_type`: a key or
+alias of the calibration's evidence type weights, or one of `supports`,
+`corroborates`, `refutes`, `supersedes`, `derived_support`, `derived_refute`,
+`derived_supersession`. For `locality_tag`: `cross`, `intra`,
+`intra_methodological_overlap`, `intra_self_cite` or `unknown`. Any other value
+is refused: `INVALID_REQUEST`, `data.code="claim_sealed"`, nothing written. The
+call moves the claim's cached belief and not its `truth_value`, as on any claim.
+
 **The replaced BBA.** `list_claim_bbas` (HTTP: `GET /api/v1/claims/:id/bbas`)
 lists the BBAs you may read on a claim and frame with the key each one holds,
 so read it before you choose a `perspective_id`. When `write_outcome` is
@@ -1878,6 +1887,43 @@ atom shared with another workflow, a re-ingest) keeps its creator's edge and
 gets none.
 
 ## update_with_evidence
+
+**A sealed claim.** The evidence of a sealed claim is given without text: send
+`evidence_type`, `supports`, `strength` and a `submission_id`, and leave out
+`evidence_data`, `source_url` and `labels`. The claim's `truth_value` and cached
+belief then move by the same numbers as on a claim that is not sealed, for the
+same callers: a writer of the group that owns the claim, or an agent whose
+operator writes it, and under armed agent scopes only with `evidence_write` and
+`edge_write` there. `truth_value` needs `claims:write` as well, as everywhere.
+
+- A call that carries any of the three text fields answers `INVALID_REQUEST`
+  with `data.kind="conflict"` and `data.code="EVS01"`, names the fields to leave
+  out, and writes nothing. To keep the text with the claim, unseal it, add the
+  evidence, and seal it again.
+- No evidence row is written: `evidence_id` is `null`, and the evidence is the
+  BBA `mass_function_id`. `evidence_type` is checked against its fixed list and
+  not stored.
+- There is no text to recognise a repeat by, so `submission_id` is required: a
+  random UUID you choose for this submission. A retry reuses it and a new
+  observation takes a new one. The same agent sending the same id to the same
+  claim again, with whatever numbers, is refused like a repeated
+  `evidence_data` on an open claim: `INVALID_PARAMS`,
+  `data.error="duplicate_evidence"`,
+  `data.rule="submission_id_already_recorded"`, with the first call's
+  `mass_function_id`, and nothing is written. Of two such calls at the same
+  moment one counts. An id whose BBA was retracted stays used. Only a hash of
+  claim, agent and id is stored. A call without one, or with one that is not a
+  UUID, is `INVALID_PARAMS` and writes nothing. On a claim that is not sealed the
+  field is ignored.
+- A retry can count twice if the claim was sealed or unsealed between the two
+  calls: an open claim knows a repeat by its `evidence_data`, a sealed one by
+  its `submission_id`. If the answer to a call was lost and its retry is refused
+  with `EVS01` or with "evidence_data is required", look at the claim first
+  (`list_claim_bbas`) and send it again only if the first call is not there.
+- Undo a submission with `retract_bba` on its `mass_function_id`; the reason
+  given there is stored readable.
+- On a claim that is not sealed `evidence_data` is required, and a call without
+  it (or with a blank one) is `INVALID_PARAMS`.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
@@ -2777,10 +2823,8 @@ properties, `update_labels`, `resolve_backlog_item` and
 `refresh_workflow_promotion` answer it the same way with
 `data.code="claim_sealed"`.
 
-`update_with_evidence` by a writer of the sealed claim's own group, with labels
-or without, is refused by the evidence guard first: an internal error code
-(`-32603`) with `data.kind="conflict"` and `data.code="EVS01"`, and nothing is
-written. Unseal the claim, add the evidence, and seal it again.
+`update_with_evidence` on a sealed claim takes evidence without text and moves
+its `truth_value`; see [update_with_evidence](#update_with_evidence).
 
 **A claim that is not committed.** A claim that waits for review, or was
 rejected in review, is not superseded: `INVALID_REQUEST` with

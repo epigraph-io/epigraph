@@ -138,10 +138,6 @@ const SPENT: &[(&str, &str, &str)] = &[
         ".acquire; PasskeyCeremony::pending"),
     ("routes/events.rs", "create_event",
         "epigraph_db::EventRepository::get_latest_version; epigraph_db::EventRepository::insert"),
-    ("routes/events.rs", "graph_snapshot",
-        "epigraph_db::EventRepository::get_latest_version; epigraph_db::EventRepository::list_query"),
-    ("routes/events.rs", "list_events",
-        "epigraph_db::EventRepository::list_query"),
     ("routes/hypothesis.rs", "create_hypothesis",
         ".acquire; drop; epigraph_db::ClaimRepository::default_decl_for_author; epigraph_db::Viewer::resolve_conn"),
     ("routes/papers.rs", "create_paper",
@@ -255,7 +251,7 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
         Wiring, "boot: reads whether the database is armed for operator binding, and refuses to start on the answer; writes nothing"),
     ("routes/belief.rs", "record_event", 1,
         "epigraph_db::EventRepository::publish_or_log",
-        NoRowSecurity, "inserts into `events`, which has no row security, after the caller's own transaction has committed"),
+        NoRowSecurity, "inserts into `events`, which accepts an insert from every session (538), after the caller's own transaction has committed"),
     ("routes/elevate.rs", "act_assert", 6,
         "AdminActCeremony::confirm; AdminActCeremony::passkeys; audited_standing_refusal; let; live_act; sqlx::Connection::begin",
         PreViewer, CEREMONY),
@@ -274,12 +270,6 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
     ("routes/elevate.rs", "ticket_page", 2,
         "let; live_ticket",
         PreViewer, CEREMONY),
-    ("routes/graph_query_utils.rs", "load_subgraph", 2,
-        ".acquire; load_subgraph_conn",
-        ReadOnly, "reads claims, evidence, traces and edges for the viewer it is passed, and agent names as the session may see them, on a connection with no principal the least audience; no route calls it"),
-    ("routes/independence.rs", "analyze_independence", 1,
-        "epigraph_db::AgentRepository::humans_of",
-        ReadOnly, "reads which human each agent belongs to; the `agents` rows of principals are readable by every session, and no route calls it"),
     ("routes/webhooks.rs", "agent_is_not_operated", 1,
         "epigraph_db::AgentRepository::operator_of_author_pool",
         ReadOnly, WEBHOOK),
@@ -344,7 +334,7 @@ const OTHER_POOLS: &[(&str, &str, usize, &str, Class, &str)] = &[
 
 /// The sum of [`OTHER_POOLS`]. It falls with the rows; a rise is the
 /// maintainer's to approve, on a reason why the new site cannot be stamped.
-const OTHER_POOLS_HIGH_WATER: usize = 111;
+const OTHER_POOLS_HIGH_WATER: usize = 108;
 
 /// The workspace's functions outside this crate that return a pool, beside
 /// `ScopedPool::inner`, which the register's own scan knows.

@@ -38,6 +38,7 @@ async fn update_with_evidence_does_not_violate_plausibility_bounds_at_one(pool: 
         &server,
         &viewer,
         UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),

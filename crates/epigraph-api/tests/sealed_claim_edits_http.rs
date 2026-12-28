@@ -6,6 +6,11 @@
 //! with `details.code` `claim_sealed` and write nothing. The same caller makes
 //! the same call on an open claim, so no refusal here is about authority.
 //!
+//! `POST /api/v1/frames/:id/evidence` and `POST /api/v1/claims/:id/assess` file a
+//! belief input on a sealed claim, with an `evidence_type` from the
+//! calibration's list only: any other is the same 409. Sent again, neither
+//! moves a sealed claim's belief, nor an open one's.
+//!
 //! `POST /api/v1/claims/:id/dedup` and `/retract` stand on a sealed claim; the
 //! text of their reason is then kept in no table and no log line, and the
 //! answer says so.
@@ -15,7 +20,9 @@
 //! With `not_sealed_sql` answering `(true)` and `refuse_sealed_edit_conn`
 //! answering `Ok(())` (`epigraph-db/src/repos/claim/sealed.rs`), each
 //! test of a refusal fails at its first refusal. With `either_sealed_conn`
-//! answering `Ok(false)` the reason test fails.
+//! answering `Ok(false)` the reason test fails. With
+//! `refuse_unlisted_words_on_sealed_claim` answering `Ok(())`
+//! (`epigraph-engine/src/sealed_bba.rs`) the belief-input test fails.
 
 mod viewer_fixture;
 
@@ -24,7 +31,7 @@ use axum::http::Request;
 use axum::routing::{patch, post};
 use epigraph_api::middleware::bearer::AuthContext;
 use epigraph_api::middleware::ClientType;
-use epigraph_api::routes::{claims, versioning, workflows};
+use epigraph_api::routes::{assess, belief, claims, versioning, workflows};
 use epigraph_api::state::{ApiConfig, AppState};
 use epigraph_db::repos::privatization::{
     seal_content_sentinel, PrivatizationRepository, SealCommitItem,
@@ -64,6 +71,8 @@ async fn app(pool: &PgPool) -> axum::Router {
             patch(claims::patch_claim).put(claims::update_claim),
         )
         .route("/api/v1/claims/:id/labels", patch(claims::update_labels))
+        .route("/api/v1/claims/:id/assess", post(assess::assess_claim))
+        .route("/api/v1/frames/:id/evidence", post(belief::submit_evidence))
         .route("/api/v1/claims/:id/dedup", post(versioning::mark_duplicate))
         .route(
             "/api/v1/claims/:id/retract",
@@ -320,6 +329,134 @@ async fn an_admins_edit_of_a_sealed_claim_is_409_claim_sealed(pool: PgPool) {
         i64::try_from(edits.len()).expect("a small count"),
         "CONTROL: the admin's edits took the audited path"
     );
+}
+
+/// A belief input's `evidence_type` is readable beside the claim, so on a sealed
+/// claim it is a listed value; an open claim keeps any key.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_belief_input_on_a_sealed_claim_carries_no_word(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-belief-input").await;
+    let sealed = seed_group_claim(&pool, agent, group, "to be sealed").await;
+    let open = seed_group_claim(&pool, agent, group, "an open claim").await;
+    seal(&pool, sealed, group).await;
+    oauth_client(&pool, agent, &["claims:write", "evidence:write"]).await;
+    let auth = token(
+        agent,
+        agent,
+        &["claims:read", "claims:write", "evidence:write"],
+    );
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('sealed belief input', \
+                                                       ARRAY['h0','h1']::text[]) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("seed frame");
+    let call = |route: &str, claim: Uuid, kind: &str| match route {
+        "evidence" => (
+            format!("/api/v1/frames/{frame}/evidence"),
+            json!({ "claim_id": claim, "agent_id": agent, "evidence_type": kind,
+                    "masses": { "0": 0.6, "0,1": 0.4 } }),
+        ),
+        _ => (
+            format!("/api/v1/claims/{claim}/assess"),
+            json!({ "evidence_type": kind, "methodology": "instrumental", "confidence": 0.9,
+                    "supports": true }),
+        ),
+    };
+    let stored = |claim: Uuid| {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT evidence_type FROM mass_functions WHERE claim_id = $1",
+        )
+        .bind(claim)
+        .fetch_all(&pool)
+    };
+    let before = row(&pool, sealed).await;
+    for route in ["evidence", "assess"] {
+        let (uri, body) = call(route, sealed, WORD);
+        let out = send(&app, &auth, "POST", &uri, &body).await;
+        assert!(!out.1.to_string().contains(WORD), "{route}: {}", out.1);
+        assert_refused(&pool, sealed, &before, out, route).await;
+        assert_eq!(stored(sealed).await.expect("BBAs"), vec![], "{route}");
+    }
+    for route in ["evidence", "assess"] {
+        for (claim, kind) in [(sealed, "empirical"), (open, WORD)] {
+            let (uri, body) = call(route, claim, kind);
+            let (status, answer) = send(&app, &auth, "POST", &uri, &body).await;
+            assert!(
+                (200..300).contains(&status),
+                "CONTROL {route} {kind}: {status} {answer}"
+            );
+        }
+    }
+    let kinds = |kind: &str| vec![Some(kind.to_string()); 2];
+    assert_eq!(stored(sealed).await.expect("BBAs"), kinds("empirical"));
+    assert_eq!(stored(open).await.expect("BBAs"), kinds(WORD));
+}
+
+/// Both routes write one BBA per author and key, so the same call sent again
+/// is not new evidence, sealed or not, and needs no id to be recognised by.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repeated_belief_input_moves_no_claim(pool: PgPool) {
+    let app = app(&pool).await;
+    let (agent, group) = seed_agent_with_group(&pool, "sealed-belief-repeat").await;
+    oauth_client(&pool, agent, &["claims:write", "evidence:write"]).await;
+    let auth = token(
+        agent,
+        agent,
+        &["claims:read", "claims:write", "evidence:write"],
+    );
+    let frame: Uuid = sqlx::query_scalar(
+        "INSERT INTO frames (name, hypotheses) VALUES ('sealed belief repeat', \
+                                                       ARRAY['h0','h1']::text[]) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("seed frame");
+    for route in ["evidence", "assess"] {
+        let mut ends = Vec::new();
+        for sealed in [true, false] {
+            let claim = seed_group_claim(&pool, agent, group, &format!("{route} {sealed}")).await;
+            if sealed {
+                seal(&pool, claim, group).await;
+            }
+            let (uri, body) = match route {
+                "evidence" => (
+                    format!("/api/v1/frames/{frame}/evidence"),
+                    json!({ "claim_id": claim, "agent_id": agent, "evidence_type": "empirical",
+                            "masses": { "0": 0.6, "0,1": 0.4 } }),
+                ),
+                _ => (
+                    format!("/api/v1/claims/{claim}/assess"),
+                    json!({ "evidence_type": "empirical", "methodology": "instrumental",
+                            "confidence": 0.9, "supports": true }),
+                ),
+            };
+            let mut first: Option<Value> = None;
+            for n in 0..3 {
+                let what = format!("{route}, sealed {sealed}, call {n}");
+                let (status, answer) = send(&app, &auth, "POST", &uri, &body).await;
+                assert!((200..300).contains(&status), "{what}: {status} {answer}");
+                // The claim's belief columns, then its BBAs with their masses.
+                let now: Value = sqlx::query_scalar(
+                    "SELECT jsonb_build_array(c.truth_value, c.belief, c.plausibility, \
+                                              c.pignistic_prob, \
+                              (SELECT jsonb_agg(m.masses) FROM mass_functions m \
+                                WHERE m.claim_id = c.id)) \
+                       FROM claims c WHERE c.id = $1",
+                )
+                .bind(claim)
+                .fetch_one(&pool)
+                .await
+                .expect("belief");
+                assert_eq!(now[4].as_array().map(Vec::len), Some(1), "{what}: {now}");
+                assert_eq!(first.get_or_insert(now.clone()), &now, "{what}");
+            }
+            ends.push(first);
+        }
+        assert_eq!(ends[0], ends[1], "{route}: sealed as open");
+    }
 }
 
 /// The outcome counters live in the workflow claim's properties. A seal

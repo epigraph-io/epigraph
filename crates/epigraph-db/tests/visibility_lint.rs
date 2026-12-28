@@ -1493,6 +1493,15 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          `corroborate`, read the claim through the caller's viewer on the same transaction.",
     ),
     (
+        "foreign_attach.rs",
+        "may_add_own_evidence",
+        "WRITE path, an authority check: one boolean, whether the stamped session may add \
+         evidence to this claim as its owner's side does, for evidence that writes no `evidence` \
+         row whose policy would answer it. Read under the session's own row security, so a claim \
+         it cannot see answers false. Its caller, `update_with_evidence`, read the claim through \
+         the caller's viewer on the same transaction.",
+    ),
+    (
         "claim.rs",
         "supersede_conn",
         "WRITE. The body of `supersede`, moved onto a caller-owned connection so the HTTP route \
@@ -1723,7 +1732,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "event.rs",
         "log_bounds",
-        "READ of positions in the event log (migration 499): the snapshot horizon, the highest \
+        "READ of positions in the event log (migration 499), through 538's definer \
+         `epigraph_event_log_bounds`: the snapshot horizon, the highest \
          `events.written_xact` below it, and the transaction and `graph_version` where the page's \
          scan budget ends. The horizon moves with every write \
          transaction in the cluster. By replaying cursors, a caller can learn how many hidden \
@@ -1780,8 +1790,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "group_key_epoch.rs",
         "rotate_conn",
-        "Two READs with nothing to filter on. The `group_memberships` read is the live roster the \
-         rotation locks FOR UPDATE, and that table carries neither `visibility` nor \
+        "READs with nothing to filter on. `group_memberships` is locked FOR UPDATE and its live \
+         roster read through migration 273's function; that table carries neither `visibility` nor \
          `owner_group_id` — it is not in migration 062's tier_a array — so there is no predicate \
          a Viewer could be spent on; narrowing it to a viewer's own memberships would break the \
          very contract the function enforces, which is that the submission covers EVERY live \
@@ -3794,6 +3804,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "claim.rs",
+        "claim_is_sealed_conn",
+        "WRITE path: `either_sealed_conn` above, asked of one claim: one boolean, on the \
+         transaction of a write of evidence or a belief input (`update_with_evidence`, \
+         `refuse_unlisted_words_on_sealed_claim`), after it took the claim's lock. Read under \
+         the caller's row security; it projects no row content.",
+    ),
+    (
+        "claim.rs",
         "refuse_uncommitted_claims",
         "WRITE path: under the claims' row locks, on the transaction of the act that is about to \
          supersede or consolidate them (supersede_act_conn, evolve_step_conn, \
@@ -4328,16 +4346,33 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "get_current_epoch_conn",
         "READ of `group_key_epochs`, which carries neither `visibility` nor `owner_group_id`. Its \
          control is migration 077 section 8's group_key_epochs_tenancy policy (live members of \
-         the group), which selects on the CONNECTION; the member and read routes call it on the \
-         stamped connection their membership check ran on.",
+         the group), which selects on the CONNECTION; the read route calls it on the stamped \
+         connection its membership check ran on.",
+    ),
+    (
+        "group_key_epoch.rs",
+        "lock_current_epoch",
+        "LOCK of one group's unrevoked `group_memberships` rows, then of its current \
+         `group_key_epochs` row, for `rotate_conn` and `add_member_conn` (crate-private). Neither \
+         table carries `visibility` or `owner_group_id`, and narrowing the lock to a viewer's \
+         rows would let a rotation and a member write pass each other. Both routes have checked \
+         group admin on the same stamped transaction, and migration 077's policies on the two \
+         tables select on that CONNECTION.",
     ),
     (
         "group_membership.rs",
         "add_member_conn",
         "WRITE. One `group_memberships` INSERT for POST /api/v1/groups/:id/members, on the \
-         caller's stamped transaction after `require_group_admin_conn` on the same connection. \
+         caller's stamped transaction after `require_group_admin_conn` on the same connection, \
+         once the roster and epoch locks are held and the named epoch is the current one. \
          group_memberships_tenancy's WITH CHECK (`epigraph_is_group_admin`, keyed on the \
          stamped principal) is the control; an INSERT has no read for a viewer marker to filter.",
+    ),
+    (
+        "group_membership.rs",
+        "insert_member",
+        "WRITE. The INSERT of `add_member_conn`, private to the repository and under the same \
+         control; `add_member`, which seeds rosters, is its other caller.",
     ),
     (
         "group_membership.rs",
@@ -4489,7 +4524,8 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "ingest_author.rs",
         "registered_name_conn",
         "UNTENANTED. The name an agent was registered under, from its `agent.registered` event \
-         (backlog def105f5): `events` has no visibility column. Compared with the document's own \
+         (backlog def105f5): it names no claim and no edge, so 538's policy shows it to every \
+         session. Compared with the document's own \
          spelling for a node renamed since, and never output.",
     ),
     (
@@ -5166,6 +5202,13 @@ fn every_conn_taking_repo_fn_takes_a_viewer_or_is_exempt() {
 /// function.
 const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
+        "event.rs",
+        "get_latest_version",
+        "READ of one number, the highest `events.graph_version` of the whole log, through \
+         `epigraph_events_latest_version()` (538, SECURITY DEFINER). A write counter, not a \
+         row: a viewer has nothing to narrow, and over the readable rows it would be too low.",
+    ),
+    (
         "run.rs",
         "unknown_agents",
         "READ of which of the caller's own ids name no `agents` row. `agents` carries its own \
@@ -5253,7 +5296,8 @@ const EXECUTOR_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     (
         "learning_event.rs",
         "insert",
-        "INSERT INTO `learning_events` (no tenancy columns, no row security). The route writes \
+        "INSERT INTO `learning_events` (no tenancy columns; 538 lets every session but an \
+         elevated one append). The route writes \
          it on the stamped transaction that filed the challenge it names, and `list` filters by \
          the challenge and claims with the viewer (backlog 30c84267).",
     ),
@@ -7985,8 +8029,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write (backlog 16f30831, K9 import), all on the caller's stamped
-    // transaction: the transaction-scoped advisory lock that serializes one
-    // identity's imports (`lock_identity`); the read of its current holder in
+    // transaction: whether the session may write in the declared owner group
+    // (it reads the stamp, no table); the transaction-scoped advisory lock that
+    // serializes one identity's imports (`lock_identity`); the read of its current holder in
     // the declared owner group, the check for a retired record of the same
     // content (423's row policy and claims' row security hide what the session
     // cannot read) and the read-back of the claim just written, each only
@@ -8005,11 +8050,13 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &[
             "ClaimRepository::create_signed_reporting_conn",
             "ClaimRepository::supersede_act_conn",
+            "GroupMembershipRepository::session_admits_group_write_conn",
             "lock_claims",
             "lock_identity",
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_scalar(dynamic).fetch_one",
+            "sqlx::query_scalar(dynamic).fetch_optional",
         ],
     ),
     // write: classifies an `{WRITABLE}` update that matched no row (the claim is
@@ -8064,6 +8111,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "paper_fields",
             "sqlx::query_as(dynamic).fetch_optional",
         ],
+    ),
+    // write: the importer's own re-assertion of a public claim it was just
+    // answered with, after a spliced probe for the same record; migration 438
+    // admits the edge only from the stamped principal.
+    (
+        "external_identity.rs",
+        "record_reassertion",
+        &["EdgeRepository::create_signed_conn"],
     ),
     // exempt: a corpus-wide enumerator in EXPECTED_EXEMPTIONS.
     (

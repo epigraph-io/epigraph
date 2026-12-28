@@ -179,6 +179,7 @@ async fn update_with_evidence_weights_its_strength_from_the_served_calibration(p
         &server,
         &viewer,
         UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),

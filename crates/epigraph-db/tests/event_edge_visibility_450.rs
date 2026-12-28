@@ -7,14 +7,17 @@
 //! receive the same event: a filter that returned nothing would pass the first
 //! half alone.
 //!
-//! The reads run on an unstamped `epigraph_app` pool, the authority the
-//! production readers have: under `edges`' FORCEd policy a filter that read the
-//! table directly could not tell a hidden edge from a missing one.
+//! The event reads run as the production readers do, on an `epigraph_app`
+//! connection stamped with the viewer (538 gives `events` row security); the
+//! webhook half (`hidden_edge_ids`) runs on an unstamped one, where a filter
+//! that read `edges` directly could not tell a hidden edge from a missing one.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
-use epigraph_db::{EdgeRepository, EventQuery, EventRepository, Viewer};
+use epigraph_db::{
+    EdgeRepository, EventQuery, EventRepository, ScopedPool, SessionGucMode, Viewer,
+};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::collections::HashSet;
@@ -68,18 +71,25 @@ async fn edge_events(pool: &PgPool, edge: Uuid, source: Uuid, target: Uuid) -> H
     ])
 }
 
-async fn listed(pool: &PgPool, viewer: &Viewer, group: Option<Uuid>) -> HashSet<Uuid> {
+async fn app_scoped(pool: &PgPool) -> ScopedPool {
+    let url = fixture::database_url_for(pool).await;
+    ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+        .await
+        .expect("app-role ScopedPool")
+}
+
+async fn listed(app: &ScopedPool, viewer: &Viewer, group: Option<Uuid>) -> HashSet<Uuid> {
     let query = EventQuery {
         group_id: group,
         limit: 1000,
         ..EventQuery::default()
     };
-    EventRepository::list_query(pool, viewer, &query)
+    let mut read = app.read_as(viewer).await.expect("stamped read");
+    let rows = EventRepository::list_query(&mut *read, viewer, &query)
         .await
-        .expect("list_query")
-        .into_iter()
-        .map(|r| r.id)
-        .collect()
+        .expect("list_query");
+    read.commit().await.expect("close the read");
+    rows.into_iter().map(|r| r.id).collect()
 }
 
 async fn viewer(pool: &PgPool, agent: Uuid) -> Viewer {
@@ -102,7 +112,7 @@ async fn a_private_edges_events_reach_its_readers_only(pool: PgPool) {
     )
     .await;
 
-    let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let app = app_scoped(&pool).await;
     let for_stranger = listed(&app, &viewer(&pool, stranger).await, None).await;
     assert!(
         for_stranger.is_disjoint(&hidden) && !for_stranger.contains(&quoted),
@@ -117,15 +127,19 @@ async fn a_private_edges_events_reach_its_readers_only(pool: PgPool) {
     );
     assert!(for_member.contains(&quoted) && for_member.is_superset(&open));
 
-    // The snapshot route's entry point is the same query.
-    let ids: HashSet<Uuid> =
-        EventRepository::list(&app, &viewer(&pool, stranger).await, None, None, None, 1000)
+    // `list` is the same query. On an unstamped connection the row policy
+    // hides the private edge's events from its member too.
+    let unstamped = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    for agent in [stranger, member] {
+        let reader = viewer(&pool, agent).await;
+        let ids: HashSet<Uuid> = EventRepository::list(&unstamped, &reader, None, None, None, 1000)
             .await
             .expect("list")
             .into_iter()
             .map(|r| r.id)
             .collect();
-    assert!(ids.is_disjoint(&hidden));
+        assert!(ids.is_disjoint(&hidden) && ids.is_superset(&open));
+    }
 
     // The webhook fan-out's half of the rule.
     let asked = [private, public, Uuid::new_v4()];
@@ -133,7 +147,7 @@ async fn a_private_edges_events_reach_its_readers_only(pool: PgPool) {
         (stranger, HashSet::from([private])),
         (member, HashSet::new()),
     ] {
-        let got = EdgeRepository::hidden_edge_ids(&app, &viewer(&pool, agent).await, &asked)
+        let got = EdgeRepository::hidden_edge_ids(&unstamped, &viewer(&pool, agent).await, &asked)
             .await
             .expect("hidden_edge_ids");
         assert_eq!(got, want);
@@ -173,7 +187,7 @@ async fn a_co_owned_edges_events_need_both_groups(pool: PgPool) {
     }
     let edge = link(&pool, (a, b), Some(g), Some(h)).await;
     let events = edge_events(&pool, edge, a, b).await;
-    let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let app = app_scoped(&pool).await;
     for one in [a, b] {
         assert!(listed(&app, &viewer(&pool, one).await, None)
             .await
@@ -231,7 +245,7 @@ async fn an_edge_event_whose_edge_is_gone_is_hidden(pool: PgPool) {
     // And one that only starts like it is not held to the rule.
     let unrelated = event(&pool, "edgecase.found", json!({ "id": Uuid::new_v4() })).await;
 
-    let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let app = app_scoped(&pool).await;
     let (m, s) = (viewer(&pool, member).await, viewer(&pool, stranger).await);
 
     // Retired, as the product's delete does: the readers keep the events.
@@ -259,7 +273,16 @@ async fn an_edge_event_whose_edge_is_gone_is_hidden(pool: PgPool) {
         assert!(got.contains(&unrelated));
     }
     let (_scoped, bypass) = fixture::bypass(&pool).await;
-    let all = listed(&pool, &bypass, None).await;
+    let query = EventQuery {
+        limit: 1000,
+        ..EventQuery::default()
+    };
+    let all: HashSet<Uuid> = EventRepository::list_query(&pool, &bypass, &query)
+        .await
+        .expect("a maintenance reader's list")
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
     assert!(all.is_superset(&events) && all.is_superset(&shapeless));
 }
 
@@ -280,7 +303,7 @@ async fn a_teams_claim_edge_events_still_arrive(pool: PgPool) {
     .await;
     // Names no claim: only the edge says whose it is.
     let deleted = event(&pool, "edge.deleted", json!({ "edge_id": edge })).await;
-    let app = fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let app = app_scoped(&pool).await;
     let m = viewer(&pool, member).await;
     let got = listed(&app, &m, None).await;
     assert!(got.contains(&added) && got.contains(&deleted));

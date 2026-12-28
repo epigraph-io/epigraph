@@ -1134,7 +1134,10 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; authority:
     // `foreign_attach::is_foreign_public_claim`,
     // `CallerAuthority::must_own` (`require_owner_or_admin` over HTTP). (The DS wiring and
-    // its divergence record run in `wire_attached_evidence_in_tx`, entry below.)
+    // its divergence record run in `wire_attached_evidence_in_tx`, entry below.) Also
+    // authority, for evidence without text on a sealed claim:
+    // `foreign_attach::may_add_own_evidence`; and, on the claim the fn already read through
+    // the viewer, `claim_is_sealed_conn`, which answers a boolean, never a row.
     (
         "claims.rs",
         "update_with_evidence",
@@ -1143,7 +1146,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ClaimRepository::update_truth_value_conn",
             "EvidenceRepository::create_with_source_url",
             "claim_helper::begin_author_stamped_tx",
+            "epigraph_db::claim_is_sealed_conn",
             "foreign_attach::is_foreign_public_claim",
+            "foreign_attach::may_add_own_evidence",
             "must_own",
         ],
     ),
@@ -1311,7 +1316,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,
     // `ds_divergence::record_divergence`; opener: `claim_helper::begin_author_stamped_tx`;
-    // authority: `foreign_attach::is_foreign_public_claim`; no SQL: `evidence_type_resolves`.
+    // authority: `foreign_attach::is_foreign_public_claim`; no SQL: `evidence_type_resolves`;
+    // refusal: `refuse_unlisted_words_on_sealed_claim`, whether the claim the fn already read
+    // through the viewer is sealed, a boolean and never a row.
     (
         "ds.rs",
         "submit_ds_evidence",
@@ -1322,6 +1329,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ds_divergence::record_divergence",
             "evidence_type_resolves",
             "foreign_attach::is_foreign_public_claim",
+            "sealed_bba::refuse_unlisted_words_on_sealed_claim",
         ],
     ),
     // write: `FrameRepository::assign_claim`, `MassFunctionRepository::store_with_perspective`,

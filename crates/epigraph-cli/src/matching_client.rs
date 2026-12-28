@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::enrichment::llm_client::create_llm_client;
+use crate::enrichment::rate_limit::RateLimitBudget;
 use crate::rerank::{
     candidates::CandidatePair,
     core::{ask_about_claim, ask_control},
@@ -61,6 +62,13 @@ impl RerankBridgesClient {
             ..RerankConfig::default()
         };
         Self { pool, config }
+    }
+
+    /// Wait for rate limits within `budget`.
+    #[must_use]
+    pub fn with_rate_limit(mut self, budget: RateLimitBudget) -> Self {
+        self.config.rate_limit = budget;
+        self
     }
 
     /// Override the rerank config; `dry_run` is forced to `true` regardless of
@@ -137,8 +145,8 @@ fn ordered(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
 /// of writing, are these five — and none of them is a finding about the pair:
 ///
 /// 1. the model answered the batch but omitted this pair,
-/// 2. the batch's LLM call failed outright, was refused, or its answer was not
-///    JSON — `rerank::core::rerank_inner`'s failed-answer arm bumps `summary.errors` and `continue`s, so
+/// 2. the batch's LLM call failed outright, was rate limited or refused, or its
+///    answer was not JSON — `rerank::core::rerank_inner`'s failed-answer arm bumps `summary.errors` and `continue`s, so
 ///    every pair in that batch is absent,
 /// 3. the pair never reached the model at all —
 ///    `rerank::core::find_candidates_from_table` filters out pairs already
@@ -283,6 +291,10 @@ impl VerifierClient for RerankBridgesClient {
         ask_about_claim(&self.pool, &self.config, claim)
             .await
             .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    fn rate_limited(&self) -> bool {
+        self.config.rate_limit.is_used_up()
     }
 
     /// The provider, the model and the prompt without its pairs.

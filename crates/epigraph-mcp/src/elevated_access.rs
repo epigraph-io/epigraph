@@ -49,6 +49,14 @@ fn rows_of(result: &serde_json::Value) -> i32 {
     n
 }
 
+/// The id-shaped fields of a call's `arguments`, without `submission_id`: that
+/// id names no row, and `update_with_evidence` stores only a hash of it.
+fn recorded_arguments(arguments: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    let mut arguments = arguments.clone();
+    arguments.remove("submission_id");
+    id_fields_in(&serde_json::Value::Object(arguments))
+}
+
 /// Record one elevated tool call and hand its result back, or withhold it.
 ///
 /// `arguments` are the call's arguments (only their id-shaped fields are
@@ -86,10 +94,7 @@ pub async fn record_elevated_call(
         Err(e) => return Err(withheld(&e.to_string())),
     };
     let body = value.to_string();
-    let args = arguments.map_or_else(
-        || serde_json::json!({}),
-        |a| id_fields_in(&serde_json::Value::Object(a.clone())),
-    );
+    let args = arguments.map_or_else(|| serde_json::json!({}), recorded_arguments);
     let access = epigraph_db::ElevatedAccess {
         surface: bounded(
             &format!("mcp:{tool}"),
@@ -115,7 +120,20 @@ pub async fn record_elevated_call(
 
 #[cfg(test)]
 mod tests {
-    use super::rows_of;
+    use super::{recorded_arguments, rows_of};
+
+    #[test]
+    fn a_submission_id_is_not_recorded() {
+        let claim = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let arguments = serde_json::json!({
+            "claim_id": claim,
+            "submission_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+        });
+        assert_eq!(
+            recorded_arguments(arguments.as_object().expect("an object")),
+            serde_json::json!({ "claim_id": [claim] })
+        );
+    }
 
     #[test]
     fn rows_are_counted_inside_json_text_content() {

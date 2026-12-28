@@ -901,7 +901,7 @@ pub async fn corroborate(
         viewer,
         existing_id,
         author.agent_id(),
-        evidence_id,
+        crate::tools::ds_auto::EvidenceSource::Row(evidence_id),
         ev.strength,
         true,
         /* seed_truth */ false,

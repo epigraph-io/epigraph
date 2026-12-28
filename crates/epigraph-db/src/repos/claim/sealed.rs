@@ -140,6 +140,18 @@ pub async fn either_sealed_conn(
     .await?)
 }
 
+/// Whether `claim` is sealed, by either mark, asked as [`either_sealed_conn`]
+/// asks it: a seal in flight is waited for.
+///
+/// # Errors
+/// `DbError::QueryFailed` when a statement fails.
+pub async fn claim_is_sealed_conn(
+    conn: &mut sqlx::PgConnection,
+    claim: Uuid,
+) -> Result<bool, DbError> {
+    either_sealed_conn(conn, [claim, claim]).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
