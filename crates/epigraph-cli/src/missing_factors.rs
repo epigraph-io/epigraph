@@ -257,22 +257,25 @@ async fn read_link(conn: &mut PgConnection, link: Uuid) -> anyhow::Result<Option
     .await?)
 }
 
+/// A listed link: its id, its two ends and its relationship.
+type Listed = (Uuid, Uuid, Uuid, String);
+
 /// The listed links between claims, by target and then by age, and those that
 /// are none (no such link, or an end that is no claim).
 async fn in_order(
     conn: &mut PgConnection,
     listed: &BTreeSet<Uuid>,
-) -> anyhow::Result<(Vec<(Uuid, Uuid)>, Vec<Uuid>)> {
+) -> anyhow::Result<(Vec<Listed>, Vec<Uuid>)> {
     let ids: Vec<Uuid> = listed.iter().copied().collect();
-    let found: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT e.id, e.target_id FROM edges e \
+    let found: Vec<Listed> = sqlx::query_as(
+        "SELECT e.id, e.source_id, e.target_id, e.relationship::text FROM edges e \
           WHERE e.id = ANY($1) AND e.source_type = 'claim' AND e.target_type = 'claim' \
           ORDER BY e.target_id, e.created_at, e.id",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await?;
-    let known: BTreeSet<Uuid> = found.iter().map(|(link, _)| *link).collect();
+    let known: BTreeSet<Uuid> = found.iter().map(|(link, ..)| *link).collect();
     Ok((found, listed.difference(&known).copied().collect()))
 }
 
@@ -295,16 +298,19 @@ pub async fn run_missing_factors(
     let (links, unknown) = in_order(&mut tx, listed).await?;
     let targets: Vec<Uuid> = links
         .iter()
-        .map(|(_, target)| *target)
+        .map(|(_, _, target, _)| *target)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // The locks a repeat is decided under, before any claim's row: another
-    // run or a normal write that would store the same fact's entry waits.
-    let ids: Vec<Uuid> = links.iter().map(|(link, _)| *link).collect();
-    EdgeRepository::lock_symmetric_link_ends_conn(&mut tx, &ids)
+    // The locks a symmetric repeat is decided under, before any claim's row:
+    // another run or a normal write that would store the fact's entry waits.
+    let ends: Vec<(Uuid, Uuid, &str)> = links
+        .iter()
+        .map(|(_, source, target, relationship)| (*source, *target, relationship.as_str()))
+        .collect();
+    EdgeRepository::lock_symmetric_pairs_conn(&mut tx, &ends)
         .await
-        .context("locking the ends of the symmetric links")?;
+        .context("locking the pairs of the symmetric links")?;
     // The targets first, in id order, then each link's row: the wire's order.
     for target in &targets {
         MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, *target)
@@ -325,7 +331,7 @@ pub async fn run_missing_factors(
             .collect(),
         ..Report::default()
     };
-    for (link, _) in links {
+    for (link, ..) in links {
         let outcome = repair(&mut tx, viewer, link)
             .await
             .with_context(|| format!("link {link}; nothing was written"))?;

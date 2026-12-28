@@ -815,3 +815,69 @@ async fn a_factor_in_a_named_frame_counts(pool: PgPool) {
     .expect("count factors");
     assert_eq!(factors, 1, "{}", r.all);
 }
+
+/// A repair locks the pairs of its symmetric links before any target: while it
+/// waits for one, another writer can lock every target of the list.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repair_waits_for_a_symmetric_pair_before_it_holds_a_target(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let believed = Some((0.8, 0.9));
+    let a = claim(&pool, agent, 1, believed).await;
+    let b = claim(&pool, agent, 2, believed).await;
+    let target = claim(&pool, agent, 3, None).await;
+    let list = [
+        supports(&pool, a, target).await,
+        link(&pool, a, b, "contradicts").await,
+        link(&pool, b, a, "contradicts").await,
+    ];
+    let mut held = pool.begin().await.expect("begin");
+    epigraph_db::EdgeRepository::lock_symmetric_pairs_conn(&mut held, &[(b, a, "contradicts")])
+        .await
+        .expect("hold the pair");
+    let url = fixture::database_url_for(&pool).await;
+    let file = List::of(&list);
+    let run = Command::new(env!("CARGO_BIN_EXE_backfill_factors"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DATABASE_URL", &url)
+        .env("EPIGRAPH_API_URL", health())
+        .current_dir(std::env::temp_dir())
+        .args(["--phase", "missing-factors", "--apply", "--edges-from"])
+        .arg(&file.0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start backfill_factors");
+    let mut waiting = false;
+    for _ in 0..600 {
+        waiting = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event = 'advisory')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the waits");
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(waiting, "the repair waits for the pair");
+    sqlx::query("SELECT 1 FROM claims WHERE id = ANY($1) FOR UPDATE NOWAIT")
+        .bind([a, b, target])
+        .execute(&mut *held)
+        .await
+        .expect("the waiting repair holds no claim");
+    held.commit().await.expect("release");
+    let out = run.wait_with_output().expect("backfill_factors ends");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut stored = Vec::new();
+    for link in list {
+        stored.push(halves(&pool, link).await.1);
+    }
+    assert_eq!(stored.iter().sum::<i64>(), 2, "{stored:?}");
+}

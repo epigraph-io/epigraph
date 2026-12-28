@@ -16,8 +16,11 @@
 //! `backfill_factors --phase missing-factors`, ask
 //! [`EdgeRepository::counted_repeat_locked_conn`] first.
 
+use std::collections::BTreeSet;
+
 use epigraph_core::edge::relationships::{
-    CASE_FOLDED_RELATIONSHIPS, SYMMETRIC_CLAIM_RELATIONSHIPS,
+    canonical_relationship, is_symmetric_claim_relationship, CASE_FOLDED_RELATIONSHIPS,
+    SYMMETRIC_CLAIM_RELATIONSHIPS,
 };
 use uuid::Uuid;
 
@@ -88,51 +91,83 @@ pub fn counted_repeat_sql() -> String {
     )
 }
 
+/// Key class of the lock per link: the first key of
+/// `pg_advisory_xact_lock(hashtext(LINK_FACT_LOCK), hashtext(<link key>))`.
+const LINK_FACT_LOCK: &str = "epigraph.link_fact";
+
+/// The key of the lock on the symmetric claim-to-claim link between `a` and
+/// `b`: one for both directions and for every spelling of the relationship.
+/// A writer that locks a link to create it uses this key and this class too, so
+/// that creating it and giving it its belief entry are under one lock.
+pub(crate) fn symmetric_link_key(a: Uuid, b: Uuid, relationship: &str) -> String {
+    let relationship = canonical_relationship(relationship);
+    format!("{} {relationship} {}", a.min(b), a.max(b))
+}
+
+/// Lock each of `keys` ([`symmetric_link_key`]), EXCLUSIVE, in the order of the
+/// keys: one order for every writer, however it lists its links.
+async fn lock_pairs(conn: &mut sqlx::PgConnection, keys: BTreeSet<String>) -> Result<(), DbError> {
+    for key in keys {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
+            .bind(LINK_FACT_LOCK)
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
 impl EdgeRepository {
-    /// Before a run that gives several existing links their entries: take the
-    /// link locks of both ends of each symmetric link of `edges` EXCLUSIVELY,
-    /// in id order, to the end of the transaction.
+    /// The pair lock of each symmetric link among `links` (claim source, claim
+    /// target, relationship), to the end of the transaction: what
+    /// [`Self::counted_repeat_locked_conn`] takes for one link. The others are
+    /// passed over.
     ///
-    /// Two rows of a symmetric link can have different targets, so the target
-    /// claim's lock does not order their writers; these locks do
-    /// ([`Self::counted_repeat_locked_conn`] takes them shared). Link locks
-    /// come before claim rows, so call this before the first claim is locked.
+    /// Two copies of a symmetric link can have different targets, so the target
+    /// claim's lock does not order their writers; this one does.
+    ///
+    /// **Lock order, each step in one order for every writer:**
+    ///
+    /// 1. the link locks of the ends (`lock_link_endpoints`), by claim id;
+    /// 2. the links' own locks, by key: first one that a create-or-get takes to
+    ///    store its link once, then this one. For a symmetric link both are the
+    ///    same lock (`symmetric_link_key`), so a writer that has it from the
+    ///    create does not wait again when it asks about the entry;
+    /// 3. claim rows, by id; then edge rows, then belief entries
+    ///    ([`MassFunctionRepository::lock_claim_for_refold`]).
+    ///
+    /// A transaction that asks about several links, or that locks claim rows
+    /// before it asks, calls this between 1 and 3 with all of its links. A
+    /// supersession, a marked duplicate, a consolidation and a seal take no
+    /// link's own lock, so none of them can be waited for in a circle through
+    /// it.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors (a `lock_timeout`
     /// included).
-    pub async fn lock_symmetric_link_ends_conn(
+    pub async fn lock_symmetric_pairs_conn(
         conn: &mut sqlx::PgConnection,
-        edges: &[Uuid],
+        links: &[(Uuid, Uuid, &str)],
     ) -> Result<(), DbError> {
-        let ends: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "SELECT DISTINCT u.id FROM edges e \
-               CROSS JOIN LATERAL (VALUES (e.source_id), (e.target_id)) AS u(id) \
-              WHERE e.id = ANY($1) AND e.source_type = 'claim' AND e.target_type = 'claim' \
-                AND {} \
-              ORDER BY u.id",
-            either_way_round_sql("e")
-        ))
-        .bind(edges)
-        .fetch_all(&mut *conn)
-        .await?;
-        for claim in ends {
-            Self::lock_link_endpoint_for_repoint(&mut *conn, claim).await?;
-        }
-        Ok(())
+        let keys = links
+            .iter()
+            .filter(|(_, _, r)| is_symmetric_claim_relationship(r) || *r == "alternative_of")
+            .map(|&(source, target, relationship)| symmetric_link_key(source, target, relationship))
+            .collect();
+        lock_pairs(conn, keys).await
     }
 
     /// The other link that already holds the belief entry of the fact
     /// `edge_id` states ([`counted_repeat_sql`]), or `None`: whether an entry
     /// on `edge_id` would count that fact twice.
     ///
-    /// Decided under the lock every entry is written under, held to the end of
-    /// the caller's transaction: the target claim's row
-    /// ([`MassFunctionRepository::lock_claim_for_refold`]), and for a
-    /// symmetric link, whose repeats may have the other end as target, the
-    /// link locks of both ends first. The look is a statement of its own, so
-    /// it sees what the lock waited for. In a transaction only; the caller
-    /// stores its entry in the same one.
+    /// Decided under the locks every entry of the fact is written under, held
+    /// to the end of the caller's transaction: for a symmetric link, whose
+    /// repeats may have the other end as target, the pair's
+    /// ([`Self::lock_symmetric_pairs_conn`], which states the order), then the
+    /// target claim's row ([`MassFunctionRepository::lock_claim_for_refold`]).
+    /// The look is a statement of its own, so it sees what the locks waited
+    /// for. In a transaction only; the caller stores its entry in the same one.
     ///
     /// A link that nothing repeats takes no lock and is answered at once. A
     /// copy stored after that look is a new link, whose writer gives it its
@@ -141,6 +176,16 @@ impl EdgeRepository {
     /// The session's row security applies: a link the session cannot read is
     /// not found, as the writers' own probe does not find it.
     ///
+    /// Two limits of the answer:
+    ///
+    /// * It says that a copy HOLDS an entry, not on which claim. A supersession
+    ///   moves a link to the new claim and leaves the entry on the old one; the
+    ///   copy still counts here, though the present target has no entry.
+    /// * It is given once. When the copy it names is retired later, the fact
+    ///   has no entry in force until a link that states it is asserted again or
+    ///   `backfill_factors --phase missing-factors` is run on one; the factor
+    ///   audit lists it.
+    ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.
     pub async fn counted_repeat_locked_conn(
@@ -148,9 +193,9 @@ impl EdgeRepository {
         viewer: &Viewer,
         edge_id: Uuid,
     ) -> Result<Option<Uuid>, DbError> {
-        let ends: Option<(Uuid, Uuid, bool)> = sqlx::query_as(&format!(
+        let ends: Option<(Uuid, Uuid, String, bool)> = sqlx::query_as(&format!(
             "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path.\n\
-             SELECT e.source_id, e.target_id, {} FROM edges e \
+             SELECT e.source_id, e.target_id, e.relationship::text, {} FROM edges e \
               WHERE e.id = $1 AND e.source_type = 'claim' AND e.target_type = 'claim' \
                 AND EXISTS (SELECT 1 FROM edges o WHERE o.id <> e.id AND {})",
             either_way_round_sql("e"),
@@ -159,11 +204,12 @@ impl EdgeRepository {
         .bind(edge_id)
         .fetch_optional(&mut *conn)
         .await?;
-        let Some((source, target, either_way_round)) = ends else {
+        let Some((source, target, relationship, either_way_round)) = ends else {
             return Ok(None);
         };
         if either_way_round {
-            Self::lock_link_endpoints_shared(&mut *conn, &[source, target]).await?;
+            let key = symmetric_link_key(source, target, &relationship);
+            lock_pairs(&mut *conn, BTreeSet::from([key])).await?;
         }
         MassFunctionRepository::lock_claim_for_refold(&mut *conn, viewer, target).await?;
         let found: Option<Option<Uuid>> = sqlx::query_scalar(&format!(
@@ -175,5 +221,19 @@ impl EdgeRepository {
         .fetch_optional(&mut *conn)
         .await?;
         Ok(found.flatten())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_symmetric_link_has_one_key() {
+        let (low, high) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let key = format!("{low} contradicts {high}");
+        assert_eq!(symmetric_link_key(low, high, "contradicts"), key);
+        assert_eq!(symmetric_link_key(high, low, "CONTRADICTS"), key);
+        assert_ne!(symmetric_link_key(low, high, "corroborates"), key);
     }
 }

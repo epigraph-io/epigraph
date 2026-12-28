@@ -4680,10 +4680,21 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "link_repeat.rs",
-        "lock_symmetric_link_ends_conn",
-        "LOCK. Reads the claim ends of the symmetric edges the caller names and takes the \
-         transaction-scoped link locks of those ends; returns nothing. A viewer-filtered answer \
-         would leave an end unlocked.",
+        "lock_symmetric_pairs_conn",
+        "LOCK. Takes the transaction-scoped pair locks of the symmetric links the caller names by \
+         their ends; reads no table and returns nothing.",
+    ),
+    (
+        "link_repeat.rs",
+        "lock_pairs",
+        "LOCK. The body of lock_symmetric_pairs_conn: the transaction-scoped advisory locks of \
+         the keys it is given, in their order. Private; reads no table and returns nothing.",
+    ),
+    (
+        "candidate_state.rs",
+        "lock_pairs_of",
+        "LOCK. Hands the links a commit has already read to lock_symmetric_pairs_conn. Private; \
+         reads no table and returns nothing.",
     ),
     // Atlas W2 (migration 210): the nightly's writes of a team or public map.
     (
@@ -7651,13 +7662,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     (
         "candidate_state.rs",
         "lock_claims_for_commit",
-        &["EdgeRepository::lock_link_endpoint_for_repoint"],
+        &[
+            "EdgeRepository::lock_link_endpoint_for_repoint",
+            "Self::lock_pairs_of",
+        ],
     ),
     // session: as `edge_wire_blocked` (above).
     (
         "candidate_state.rs",
         "lock_edges_for_commit",
-        &["EdgeRepository::lock_link_endpoints_shared"],
+        &[
+            "EdgeRepository::lock_link_endpoints_shared",
+            "Self::lock_pairs_of",
+        ],
     ),
     // write: the viewer's spliced probe found the row; `refuse_waiting_claim` asks one boolean
     // about that id, and refuses the write when it is a candidate waiting for review.
@@ -8067,7 +8084,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "link_repeat.rs",
         "counted_repeat_locked_conn",
         &[
-            "Self::lock_link_endpoints_shared",
+            "lock_pairs",
             "sqlx::query_as(dynamic).fetch_optional",
             "sqlx::query_scalar(dynamic).fetch_optional",
         ],

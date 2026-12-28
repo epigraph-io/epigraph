@@ -203,7 +203,8 @@ async fn only_a_live_copy_that_holds_an_entry_counts(pool: PgPool) {
 
 /// The look waits for a writer that is storing the fact's entry on another
 /// copy, and then sees it. The copies of the symmetric link have different
-/// targets, so there only the link locks can hold it back.
+/// targets, so there only the pair's lock can hold it back; both sides take it
+/// by the same call, as two wake-ups at once do.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_look_waits_for_an_open_writer(pool: PgPool) {
     let (agent, _) = fixture::seed_agent_with_group(&pool, "open writer").await;
@@ -221,9 +222,6 @@ async fn the_look_waits_for_an_open_writer(pool: PgPool) {
         drop(conn);
 
         let mut writer = pool.begin().await.expect("begin the writer");
-        EdgeRepository::lock_symmetric_link_ends_conn(&mut writer, &[copy])
-            .await
-            .expect("the writer's link locks");
         assert_eq!(
             EdgeRepository::counted_repeat_locked_conn(&mut writer, &viewer, copy)
                 .await
@@ -262,4 +260,81 @@ async fn the_look_waits_for_an_open_writer(pool: PgPool) {
         assert_eq!(found.expect("look"), Some(copy), "{relationship}");
         other.rollback().await.expect("rollback");
     }
+}
+
+/// Writers of several symmetric links lock the pairs in one order, however they
+/// list them and whichever way round they name them: while the first pair of
+/// that order is taken, a writer that waits for it holds none of the others.
+#[sqlx::test(migrations = "../../migrations")]
+async fn pairs_are_locked_in_one_order(pool: PgPool) {
+    let links: Vec<(Uuid, Uuid, &str)> = (0..4)
+        .map(|_| (Uuid::new_v4(), Uuid::new_v4(), "contradicts"))
+        .collect();
+    let turned: Vec<(Uuid, Uuid, &str)> = links.iter().rev().map(|&(a, b, r)| (b, a, r)).collect();
+    // Which pairs are free while a writer with `list` waits for `held`.
+    let free = |held: usize, list: Vec<(Uuid, Uuid, &'static str)>| {
+        let (pool, links) = (pool.clone(), links.clone());
+        async move {
+            let mut holder = pool.begin().await.expect("begin the holder");
+            EdgeRepository::lock_symmetric_pairs_conn(&mut holder, &links[held..=held])
+                .await
+                .expect("hold one pair");
+            let mut writer = pool.begin().await.expect("begin the writer");
+            sqlx::query("SET LOCAL lock_timeout = '20s'")
+                .execute(&mut *writer)
+                .await
+                .expect("lock timeout");
+            let look = async {
+                let started = std::time::Instant::now();
+                loop {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(20),
+                        "the writer never waited for pair {held}"
+                    );
+                    let waits: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                                         WHERE datname = current_database() \
+                                           AND wait_event = 'advisory')",
+                    )
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read the waits");
+                    if waits {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let mut free = Vec::new();
+                for (i, link) in links.iter().enumerate() {
+                    let mut probe = pool.begin().await.expect("begin the probe");
+                    sqlx::query("SET LOCAL lock_timeout = '200ms'")
+                        .execute(&mut *probe)
+                        .await
+                        .expect("lock timeout");
+                    let got = EdgeRepository::lock_symmetric_pairs_conn(&mut probe, &[*link]).await;
+                    if got.is_ok() {
+                        free.push(i);
+                    }
+                    probe.rollback().await.expect("end the probe");
+                }
+                holder.rollback().await.expect("release the pair");
+                free
+            };
+            let (took, free) = tokio::join!(
+                EdgeRepository::lock_symmetric_pairs_conn(&mut writer, &list),
+                look
+            );
+            took.expect("the writer gets its pairs");
+            writer.rollback().await.expect("end the writer");
+            free
+        }
+    };
+    let mut held_before = Vec::new();
+    for held in 0..links.len() {
+        let one = free(held, links.clone()).await;
+        assert_eq!(one, free(held, turned.clone()).await, "pair {held}");
+        held_before.push(links.len() - 1 - one.len());
+    }
+    held_before.sort_unstable();
+    assert_eq!(held_before, [0, 1, 2, 3], "each pair has its own place");
 }
