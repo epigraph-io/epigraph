@@ -797,6 +797,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          connection reads (migration 514). Maintenance connection only.",
     ),
     (
+        "admin_cascade.rs",
+        "unfollowed_feeders",
+        "READ of `mass_functions`, `edges`, `security_events` and `privatization_audit`: which of \
+         the edges into the given claims come from a claim whose refold after a widening act is \
+         still to come. Maintenance connection only (the operator CLI and the replay), to derive \
+         those edges' masses anew; it returns pairs of claim ids and no content.",
+    ),
+    (
         "run.rs",
         "create_conn",
         "WRITE: one `experiments` INSERT and its `provenance_log` row on the caller's stamped \

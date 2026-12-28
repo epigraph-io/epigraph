@@ -759,6 +759,90 @@ pub async fn widening_progress<'e, E: sqlx::PgExecutor<'e>>(
         })
 }
 
+/// The claims that give one of `holders` a BBA over an edge while a widening act
+/// has yet to derive that edge anew, as `(source, holder)`: the BBA is of the
+/// value the source had for other readers. `except` are sources to leave out.
+/// An act has claims to follow until its repair is recorded as applied, also
+/// where it failed or was retired: those it moved and those a record of its
+/// progress names, which an operator's batch begins with. A claim a plan's revert
+/// gave back as the plan had taken it is none of them. A walk that is only to
+/// be repeated counts too, since a client may have committed a BBA of the earlier
+/// value meanwhile. Maintenance connection only.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unfollowed_feeders(
+    conn: &mut sqlx::PgConnection,
+    holders: &[Uuid],
+    except: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, DbError> {
+    let fed: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT ed.source_id, mf.claim_id \
+           FROM mass_functions mf JOIN edges ed ON ed.id = mf.slot_id \
+          WHERE mf.claim_id = ANY($1) AND mf.slot_kind = 'edge' AND mf.retracted_at IS NULL \
+            AND ed.source_type = 'claim' AND ed.source_id <> ALL($2) \
+          ORDER BY 1, 2",
+    )
+    .bind(holders)
+    .bind(except)
+    .fetch_all(&mut *conn)
+    .await?;
+    if fed.is_empty() {
+        return Ok(fed);
+    }
+    let sources: Vec<Uuid> = fed.iter().map(|(source, _)| *source).collect();
+    let sql = format!(
+        "WITH open AS MATERIALIZED ( \
+            SELECT e.id::text AS id, e.event_type, e.details, e.created_at \
+              FROM security_events e \
+             WHERE e.event_type IN ('claim.publicized', 'claim.shared_with_team', \
+                                    '{EVENT_PLAN_REVERTED}', '{EVENT_OPERATOR_MOVED}') \
+               AND e.success \
+               AND e.created_at >= '{WIDENING_ACTS_FROM}'::timestamptz \
+               AND NOT EXISTS (SELECT 1 FROM security_events a \
+                                WHERE a.event_type = '{EVENT_APPLIED}' \
+                                  AND a.details->>'cause' = 'widening' \
+                                  AND a.details->'trigger'->>'subject_id' = e.id::text)), \
+         lists AS ( \
+            SELECT o.details->'claim_ids' AS ids FROM open o \
+             UNION ALL \
+            SELECT p.details->'progress'->'next' FROM open o \
+              JOIN security_events p ON p.event_type = '{EVENT_CONTINUED}' \
+                                    AND p.details->'trigger'->>'subject_id' = o.id), \
+         listed AS MATERIALIZED ( \
+            SELECT DISTINCT x.id FROM lists l CROSS JOIN LATERAL jsonb_array_elements_text( \
+                CASE WHEN jsonb_typeof(l.ids) = 'array' THEN l.ids ELSE '[]' END) AS x(id)) \
+         SELECT s.id, NULL::uuid AS plan_id FROM unnest($1::uuid[]) AS s(id) \
+          WHERE s.id::text IN (SELECT id FROM listed) \
+          UNION \
+         SELECT a.entity_id, a.plan_id FROM open o \
+           JOIN privatization_audit a ON a.plan_id = (o.details->>'plan_id')::uuid \
+          WHERE o.event_type = '{EVENT_PLAN_REVERTED}' \
+            AND a.kind = 'claim' AND a.action = 'item.revert' \
+            AND a.created_at = o.created_at AND a.entity_id = ANY($1)"
+    );
+    let named: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&sql)
+        .bind(&sources)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut open: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut reverted: std::collections::BTreeMap<Uuid, Vec<Uuid>> =
+        std::collections::BTreeMap::new();
+    for (source, plan) in named {
+        match plan {
+            None => _ = open.insert(source),
+            Some(plan) => reverted.entry(plan).or_default().push(source),
+        }
+    }
+    // The replay of a plan's revert leaves what a claim nobody changed gives.
+    for (plan, mut sources) in reverted {
+        let unchanged = unchanged_while_held(&mut *conn, plan, &sources).await?;
+        sources.retain(|s| !unchanged.contains(s));
+        open.extend(sources);
+    }
+    Ok(fed.into_iter().filter(|(s, _)| open.contains(s)).collect())
+}
+
 /// `opn AS (...)`: the open client transactions that can have written a claim or
 /// a BBA, or hold a row a repair locks, by id and server process. Such a
 /// transaction has an id of its own and holds a lock on `claims`, `edges` or

@@ -537,6 +537,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "settle_rederived",
         &["is_compound_target"],
     ),
+    // maintenance: which claims that feed the ones this pass locks were moved by
+    // another act whose refold is still to come; the pass derives their edges'
+    // masses anew.
+    (
+        "retraction_cascade.rs",
+        "lock_replay_pass",
+        &["admin_cascade::unfollowed_feeders"],
+    ),
     // maintenance: the act's own audit row (which claims it moved, and when),
     // and for a plan's revert which claims nobody changed while the plan held
     // them, read by the replay on the maintenance connection.
@@ -715,6 +723,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ScopedBeliefRepository::delete_folds_of_claim",
             "admin_cascade::record_operator_move",
             "admin_cascade::unchanged_while_held",
+            "admin_cascade::unfollowed_feeders",
             "may_count",
         ],
     ),

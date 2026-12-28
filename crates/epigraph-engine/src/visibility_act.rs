@@ -188,8 +188,13 @@
 //! command refolds them, and the claims downstream of them, in transactions of
 //! their own that lock no table
 //! ([`crate::admin_cascade::follow_operator_move`]). Until that one commits a
-//! reader sees the earlier number, which is one its readers were served before the
-//! command. What the command cannot finish, or does not get to, the maintenance
+//! claim that did not move keeps the number it shows. A moved claim that gained
+//! readers does not wait for it, nor for the follow-up of an earlier batch or act,
+//! which may have given up or died: where one of the claims that feed it is still
+//! to be followed, the batch derives the BBA of that edge anew from what the
+//! feeding claim shows now, and refolds
+//! (`epigraph_db::repos::admin_cascade::unfollowed_feeders`). It locks the claims
+//! it moves for that and none that they feed. What the command cannot finish, or does not get to, the maintenance
 //! replay does from the same record, normally within two minutes.
 //!
 //! # Fail closed when the session cannot write the moved claim
@@ -1125,6 +1130,13 @@ pub async fn after_operator_move(
         MovedReaders::Fewer | MovedReaders::New => HashSet::new(),
     };
 
+    // A source that an earlier batch or act moved, and whose follow-up is still to
+    // come, left these claims a BBA of the number it showed its earlier readers.
+    // The refold below derives it anew, so whoever holds one is refolded.
+    let gaining: Vec<Uuid> = moved.iter().copied().filter(has_new_readers).collect();
+    let feeders = admin_cascade::unfollowed_feeders(&mut *conn, &gaining, &[]).await?;
+    let stale_input: HashSet<Uuid> = feeders.iter().map(|(_, holder)| *holder).collect();
+
     let may = may_count(&mut *conn, &before.held).await?;
     let mut refold: Vec<Uuid> = Vec::new();
     let mut rescope: Vec<Uuid> = Vec::new();
@@ -1135,7 +1147,7 @@ pub async fn after_operator_move(
         let judged = has_new_readers(claim_id) && !unchanged.contains(claim_id);
         let (other, compound) = match before.compounds.get(claim_id) {
             Some(was_fold) => (*was_fold && loses, true),
-            None => (loses || gains, false),
+            None => (loses || gains || stale_input.contains(claim_id), false),
         };
         let stale = if other && !compound {
             true
@@ -1164,21 +1176,54 @@ pub async fn after_operator_move(
     // so theirs are refolded here, also where one of them feeds another. Every
     // other claim shows a number its readers were served already.
     let now: Vec<Uuid> = (refold.iter().copied()).filter(has_new_readers).collect();
-    let done = retraction_cascade::cascade_after_widening(
-        &mut *conn,
-        viewer,
-        &now,
-        &Downstream::only(moved),
-        WideningWalk::Act,
-    )
-    .await
-    .map_err(refold_error)?;
+    let mut refolded_now: HashSet<Uuid> = HashSet::new();
+    if !gaining.is_empty() {
+        let given = feeders.iter().map(|(source, _)| *source).collect();
+        let mut reach = Downstream::of_batch(moved, given);
+        let mut next = now;
+        loop {
+            let done = retraction_cascade::cascade_after_widening(
+                &mut *conn,
+                viewer,
+                &next,
+                &reach,
+                WideningWalk::Act,
+            )
+            .await
+            .map_err(refold_error)?;
+            refolded_now.extend(done.report.recomputed);
+            refolded_now.extend(
+                (done.refolded.into_iter())
+                    .filter(|(_, shows)| *shows)
+                    .map(|(id, _)| id),
+            );
+            // A compound keeps its cache when a BBA it holds is derived anew, so
+            // it is judged again by those it holds now.
+            next = Vec::new();
+            for claim_id in before.compounds.keys() {
+                if gaining.contains(claim_id)
+                    && !unchanged.contains(claim_id)
+                    && !refold.contains(claim_id)
+                    && crate::edge_factor::cache_may_not_be_served(&mut *conn, viewer, *claim_id)
+                        .await
+                        .map_err(refold_error)?
+                {
+                    next.push(*claim_id);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            refold.extend(&next);
+            stored_anew.extend(&next);
+            reach = Downstream::of_batch(moved, std::collections::BTreeSet::new());
+        }
+    }
     if readers == MovedReaders::New {
         HypothesisRepository::clear_voi_scores_conn(&mut *conn, viewer, moved).await?;
     }
     for claim_id in moved {
-        let refolded = done.refolded.get(claim_id).copied().unwrap_or(false)
-            || done.report.recomputed.contains(claim_id);
+        let refolded = refolded_now.contains(claim_id);
         if refolded && before.shown.contains(claim_id) {
             ClaimRepository::mirror_refolded_cache_into_truth_conn(&mut *conn, viewer, *claim_id)
                 .await?;
