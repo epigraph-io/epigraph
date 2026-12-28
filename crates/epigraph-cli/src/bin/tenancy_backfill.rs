@@ -6700,6 +6700,9 @@ mod definer_register_tests {
         "epigraph_workflow_plan_claims",
         // 517: the same for a paper merge, read by 406's revert definer.
         "epigraph_paper_merge_reasons",
+        // 547: numbers the audit event of a publish, share or take back, as the
+        // session that writes the event (the act's definer body). It reads nothing.
+        "epigraph_visibility_act_order",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

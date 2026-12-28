@@ -564,7 +564,7 @@ async fn a_team_admin_publicizes_and_others_are_refused(pool: PgPool) {
     let t = team(&pool, "team").await;
     let (alice, _) = fixture::seed_human_operator(&pool, "vis-writer").await;
     let (eve, _) = fixture::seed_human_operator(&pool, "vis-admin").await;
-    let (carol, _) = fixture::seed_agent_with_group(&pool, "vis-stranger").await;
+    let (carol, carols) = fixture::seed_agent_with_group(&pool, "vis-stranger").await;
     add_member(&pool, t, alice, "writer").await;
     add_member(&pool, t, eve, "admin").await;
 
@@ -594,6 +594,13 @@ async fn a_team_admin_publicizes_and_others_are_refused(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("edge");
+    // Carol stated it, so it goes public with the claim (migration 546).
+    sqlx::query("UPDATE edges SET writer_group_id = $2 WHERE id = $1")
+        .bind(edge)
+        .bind(carols)
+        .execute(&pool)
+        .await
+        .expect("the writer of the edge");
     assert_eq!(
         tenancy(&pool, "edges", edge).await.0,
         "group",

@@ -349,19 +349,18 @@ COMMENT ON FUNCTION public.epigraph_edges_source_link_hold() IS
     'Migration 546: a publish makes a link public only when its actor or the person who stated '
     'the link writes for the group of the link''s source; otherwise the link stays as it was.';
 
-DO $$
-DECLARE f text;
-BEGIN
-    FOREACH f IN ARRAY ARRAY['epigraph_propagate_tenancy()',
-                             'epigraph_edges_source_link_hold()'] LOOP
-        EXECUTE 'REVOKE EXECUTE ON FUNCTION public.' || f || ' FROM PUBLIC';
-        IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_maintenance') THEN
-            EXECUTE 'ALTER FUNCTION public.' || f || ' OWNER TO epigraph_maintenance';
-        ELSE
-            RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; % stays owned by '
-                         'the migration runner.', f;
-        END IF;
-    END LOOP;
+REVOKE EXECUTE ON FUNCTION public.epigraph_propagate_tenancy() FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.epigraph_edges_source_link_hold() FROM PUBLIC;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_maintenance') THEN
+        EXECUTE 'ALTER FUNCTION public.epigraph_propagate_tenancy() '
+                'OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_edges_source_link_hold() '
+                'OWNER TO epigraph_maintenance';
+    ELSE
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the functions of 546 stay '
+                     'owned by the migration runner.';
+    END IF;
 END $$;
 
 CREATE TRIGGER edges_tenancy_source_link_hold

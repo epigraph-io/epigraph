@@ -99,19 +99,18 @@ COMMENT ON FUNCTION public.epigraph_visibility_act_order() IS
     'Migration 547: numbers the audit event of a publish, share or take back from the sequence '
     'of privatization_audit, so a plan''s revert knows which decision about a claim came last.';
 
-DO $$
-DECLARE f text;
-BEGIN
-    FOREACH f IN ARRAY ARRAY['epigraph_claims_block_widening()',
-                             'epigraph_visibility_act_order()'] LOOP
-        EXECUTE 'REVOKE EXECUTE ON FUNCTION public.' || f || ' FROM PUBLIC';
-        IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_maintenance') THEN
-            EXECUTE 'ALTER FUNCTION public.' || f || ' OWNER TO epigraph_maintenance';
-        ELSE
-            RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; % stays owned by '
-                         'the migration runner.', f;
-        END IF;
-    END LOOP;
+REVOKE EXECUTE ON FUNCTION public.epigraph_claims_block_widening() FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.epigraph_visibility_act_order() FROM PUBLIC;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'epigraph_maintenance') THEN
+        EXECUTE 'ALTER FUNCTION public.epigraph_claims_block_widening() '
+                'OWNER TO epigraph_maintenance';
+        EXECUTE 'ALTER FUNCTION public.epigraph_visibility_act_order() '
+                'OWNER TO epigraph_maintenance';
+    ELSE
+        RAISE NOTICE 'epigraph tenancy: role epigraph_maintenance absent; the functions of 547 stay '
+                     'owned by the migration runner.';
+    END IF;
 END $$;
 
 CREATE TRIGGER security_events_visibility_act_order

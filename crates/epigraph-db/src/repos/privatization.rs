@@ -4302,8 +4302,15 @@ impl PrivatizationRepository {
         if entity_ids.is_empty() {
             return Ok(BoundaryMeet::default());
         }
-        let mut entity_ids = entity_ids.to_vec();
-        entity_ids.extend(Self::analyses_concluding_on_conn(conn, &entity_ids).await?);
+        let analyses: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT a.id FROM public.analyses a \
+              WHERE a.concluded_claim_ids && $1 ORDER BY a.id",
+        )
+        .bind(entity_ids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        let entity_ids = [entity_ids, &analyses].concat();
         let entity_ids = entity_ids.as_slice();
         crate::DeclaredEdge::lock_touching(&mut *conn, entity_ids).await?;
         let (updated, held_ids, held_meet, held_unmet): (i64, Vec<Uuid>, Vec<String>, Vec<bool>) =
@@ -4418,21 +4425,6 @@ impl PrivatizationRepository {
             updated: u64::try_from(updated).unwrap_or(0),
             held,
         })
-    }
-
-    /// The analyses that conclude on any of `claim_ids`.
-    async fn analyses_concluding_on_conn(
-        conn: &mut PgConnection,
-        claim_ids: &[Uuid],
-    ) -> Result<Vec<Uuid>, DbError> {
-        sqlx::query_scalar(
-            "SELECT a.id FROM public.analyses a \
-              WHERE a.concluded_claim_ids && $1 ORDER BY a.id",
-        )
-        .bind(claim_ids)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|source| DbError::QueryFailed { source })
     }
 
     /// Record, in a plan's audit trail, the declared edges a re-meet kept off
