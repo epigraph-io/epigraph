@@ -69,6 +69,13 @@
 //! A share's definer also locks the claims next to the moved ones (migration
 //! 479), so for a share the two sets are locked together, in one statement.
 //!
+//! What feeds a moved claim may have been moved by another act too, whose
+//! follow-up is still to come. The act then derives the BBA of that edge anew
+//! from what the feeding claim shows now, and refolds
+//! (`epigraph_db::repos::admin_cascade::unfollowed_feeders`, migration 555). It
+//! asks again after its walk, since the other act can commit meanwhile. If it
+//! cannot derive such a BBA of a moved claim, it fails and changes nothing.
+//!
 //! # Scoped beliefs
 //!
 //! Migration 215 deletes a moved claim's `ds_combined_beliefs` and
@@ -415,7 +422,7 @@
 //! becomes readable to a home reader outside the team
 //! (`docs/tenancy/share-with-team.md` section 4.5).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use epigraph_db::errors::RefusalKind;
 use epigraph_db::repos::admin_cascade;
@@ -1216,7 +1223,7 @@ pub async fn after_operator_move(
             }
             refold.extend(&next);
             stored_anew.extend(&next);
-            reach = Downstream::of_batch(moved, std::collections::BTreeSet::new());
+            reach = Downstream::of_batch(moved, BTreeSet::new());
         }
     }
     if readers == MovedReaders::New {
@@ -1332,24 +1339,43 @@ async fn refold_for_new_audience(
         .filter(|c| !unchanged.contains(c))
         .copied()
         .collect();
-    let widened = retraction_cascade::cascade_after_widening(
-        &mut *conn,
-        viewer,
-        &to_refold,
-        reach,
-        WideningWalk::Act,
-    )
-    .await
-    .map_err(refold_error)?;
-    tracing::debug!(
-        refolded = widened.report.recomputed.len(),
-        left = widened.report.errors.len(),
-        "{act}: claims downstream refolded"
-    );
+    // Another act may have yet to follow a claim that feeds one of these: what
+    // that one's edges give is derived anew here too. Such an act can commit
+    // while this one folds, so the question is asked again after each walk.
+    let fed = reach.with(moved);
+    let mut given = BTreeSet::new();
+    let mut refolded: HashMap<Uuid, bool> = HashMap::new();
+    let mut recomputed: BTreeSet<Uuid> = BTreeSet::new();
+    let mut first = true;
+    loop {
+        let known: Vec<Uuid> = moved.iter().chain(&given).copied().collect();
+        let feeders = admin_cascade::unfollowed_feeders(&mut *conn, &fed, &known).await?;
+        if feeders.is_empty() && !first {
+            break;
+        }
+        first = false;
+        given.extend(feeders.into_iter().map(|(source, _)| source));
+        let widened = retraction_cascade::cascade_after_widening(
+            &mut *conn,
+            viewer,
+            &to_refold,
+            &reach.with_given(given.clone()),
+            WideningWalk::Act,
+        )
+        .await
+        .map_err(refold_error)?;
+        tracing::debug!(
+            refolded = widened.report.recomputed.len(),
+            left = widened.report.errors.len(),
+            "{act}: claims downstream refolded"
+        );
+        refolded.extend(widened.refolded);
+        recomputed.extend(widened.report.recomputed);
+    }
     HypothesisRepository::clear_voi_scores_conn(&mut *conn, viewer, moved).await?;
     for &claim_id in moved {
-        let admissible = unchanged.contains(&claim_id)
-            || widened.refolded.get(&claim_id).copied().unwrap_or(false);
+        let admissible =
+            unchanged.contains(&claim_id) || refolded.get(&claim_id).copied().unwrap_or(false);
         // The Beta track, rebuilt from the evidence the new audience may read
         // (see the module doc, "The Beta track"). For every moved claim, with
         // or without a cache-owner frame: the track is served either way.
@@ -1373,7 +1399,7 @@ async fn refold_for_new_audience(
             tracing::debug!(%claim_id, ?report, "{act}: scoped beliefs recomputed");
         }
     }
-    Ok(widened.report.recomputed)
+    Ok(recomputed.into_iter().collect())
 }
 
 /// One moved claim's Beta track as [`rebuild_moved_beta_tracks`] found and

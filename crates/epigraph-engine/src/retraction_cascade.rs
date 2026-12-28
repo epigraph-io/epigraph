@@ -1702,7 +1702,8 @@ pub(crate) struct Downstream {
     /// (`epigraph_db::repos::admin_cascade::unfollowed_feeders`). The BBAs their
     /// edges give `claims` are derived anew here, from what they show now, so
     /// that no fold counts what they showed other readers. The walk locks no such
-    /// source and leaves the rest of its edges to that act.
+    /// source and leaves the rest of its edges to that act. An act fails where it
+    /// cannot derive one of them into a claim it moves anew.
     given: BTreeSet<Uuid>,
     /// An operator's batch only: an edge that cannot be derived anew fails it.
     whole: bool,
@@ -1727,6 +1728,21 @@ impl Downstream {
             whole: true,
             ..Self::only(claims)
         }
+    }
+
+    /// The same, with the BBAs `given` give its claims derived anew.
+    pub(crate) fn with_given(&self, given: BTreeSet<Uuid>) -> Self {
+        Self {
+            given,
+            ..self.clone()
+        }
+    }
+
+    /// Its claims, `moved` among them.
+    pub(crate) fn with(&self, moved: &[Uuid]) -> Vec<Uuid> {
+        let mut all = self.claims.clone();
+        all.extend(moved);
+        all.into_iter().collect()
     }
 
     /// Its claims other than `moved`.
@@ -1967,7 +1983,8 @@ pub(crate) struct Widened {
 /// Unlike the other cascades: the text of a failure that would leave a claim
 /// without a BBA it should hold, or on an old value. The caller must roll
 /// back. It names no claim but a moved one. In an act, an edge the caller
-/// cannot repair is no error: it is left whole, for the replay.
+/// cannot repair is no error: it is left whole, for the replay, unless it is one
+/// of [`Downstream::given`] into a moved claim.
 pub(crate) async fn cascade_after_widening(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -2073,7 +2090,15 @@ pub(crate) async fn cascade_after_widening(
             if let Some(e) = done.report.errors.iter().find(|e| is_deadlock(e)) {
                 return Err(downstream_failed("repair the claims downstream", e));
             }
-            if reach.whole && !done.refused.is_empty() {
+            let may_not_stay = |edge: &Uuid| {
+                reach.whole
+                    || graph.iter().any(|r| {
+                        r.edge_id == *edge
+                            && reach.given.contains(&r.source_id)
+                            && acting.contains(&r.holder_id)
+                    })
+            };
+            if done.refused.iter().any(may_not_stay) {
                 return Err(downstream_failed(
                     "derive the edges into a moved claim anew",
                     &done.report.errors.join("; "),

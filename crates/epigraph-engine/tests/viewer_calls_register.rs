@@ -727,6 +727,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "may_count",
         ],
     ),
+    // session: which claims feeding the act's another act has yet to follow up.
+    // Migration 555's definer answers for the session it runs in: a caller hears
+    // only of holders it writes, over sources, edges and BBAs it reads.
+    (
+        "visibility_act.rs",
+        "refold_for_new_audience",
+        &["admin_cascade::unfollowed_feeders"],
+    ),
     // session: clears, then reads, the transaction setting migration 476's act
     // leaves its author report in. The names it adds are read on the caller's
     // stamped session, under the row security of `agents`; the act in between
