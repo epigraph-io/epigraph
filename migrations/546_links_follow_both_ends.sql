@@ -39,7 +39,8 @@
 -- (an operator's repair) is not asked. A privatization plan's job has none
 -- either and asks for itself: its revert makes such a link public when that plan
 -- found it public, or found it kept private by another plan that had, or when
--- the group that would own it is the plan's own target group or the personal
+-- the group that owns the link has published its other end since, or when the
+-- group that would own it is the plan's own target group or the personal
 -- group of whoever stated it
 -- (`PrivatizationRepository::give_back_boundary_meet_conn`). "Writes for" is a
 -- live writer or admin membership, or, for an agent, its live human operator's

@@ -427,8 +427,11 @@ Then, for the `publicize` claims:
    plan's apply recorded it as public (`edge.apply` in `privatization_audit`), or when the group
    that would own it is the plan's target group or the personal group of whoever stated it. A plan
    also records a link that another plan keeps private, while that plan's move is the newest decision
-   about its end, so the last of them to be reverted gives it back. When the owner of either end
-   takes it back in between, the record ends there.
+   about its end, so the last of them to be reverted gives it back. When the owner of the link's
+   target takes the target back in between, the record ends there. A publish of the link's other
+   end during the plan, by the team that owns the link, counts as well: the publish would have
+   made the link public, so the plan's revert does, for a link its apply found (`edge.found` in
+   `privatization_audit` records a private one).
 9. Insert one `security_events` row, `event_type = 'claim.publicized'`, with `agent_id` set to
    the principal and details `{claim_ids, owner_group_ids, reason, edges_widened,
    evidence_kept_private, migration, session_user}`.

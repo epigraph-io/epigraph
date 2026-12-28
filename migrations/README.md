@@ -8612,8 +8612,9 @@ the commit that closes it. No block is open.
   its live human operator writes (392), and while 370's scopes are armed an agent needs a live
   `edge_write` scope in the group. A session with no principal is not asked; a plan's revert asks
   for itself (`give_back_boundary_meet_conn`: the links its apply recorded as public, `edge.apply`,
-  also when another standing plan had already taken them out, and those its target group or their
-  writer would own). Refuses (55000) over a propagation body but 491's. Pinned by
+  also when another standing plan had already taken them out; the links it found private, `edge.found`,
+  when their own team has published the other end since; and those its target group or their writer
+  would own). Refuses (55000) over a propagation body but 491's. Pinned by
   `epigraph-db/tests/links_follow_both_ends_546.rs`. Undo: `docs/runbooks/546-undo.sql` (md5-guarded,
   idempotent), BEFORE `491-undo.sql`, `482-undo.sql`, `472-undo.sql` and `426-undo.sql` (which refuse
   until then). **Deploy order:** after 472, 482 and 491; none against the binaries. No row is changed. **Validated on throwaway databases only.**

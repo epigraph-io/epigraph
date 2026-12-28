@@ -2112,9 +2112,9 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
-        "public_links_conn",
+        "plan_links_conn",
         "READ of `edges` ids on an apply batch's maintenance transaction, for the plan's audit \
-         trail: which links are public before the batch moves their ends. A viewer predicate \
+         trail: which links are there, and public, before the batch moves their ends. A viewer predicate \
          would leave a link out of the record, and the revert would then not give it back.",
     ),
     (
@@ -2122,7 +2122,7 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
         "record_public_links_conn",
         "WRITE (INSERT) of `privatization_audit` rows recording the links an apply batch took out \
          of public. Same table and argument as `record_item_audit_conn`; the ids come from \
-         `public_links_conn`, not from a caller.",
+         `plan_links_conn`, not from a caller.",
     ),
     (
         "privatization.rs",

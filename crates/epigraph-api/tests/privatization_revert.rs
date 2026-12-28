@@ -29,6 +29,7 @@
 mod fx;
 
 use epigraph_api::errors::ApiError;
+use epigraph_db::repos::privatization::{ConflictPolicy, PrivatizationRepository};
 use fx::viewer_fixture;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -1153,18 +1154,38 @@ async fn a_link_its_owner_took_back_between_two_plans_stays_private(pool: PgPool
 
 /// A plan that no longer keeps an end private hands its record to no later one:
 /// not after a publish that left the link private, and not once it is reverted,
-/// also when its end has since become private to the same group without it.
+/// also when its end has since become private to the same group without it, and
+/// not when an operator made the end public by hand.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_plan_records_only_what_another_plan_still_keeps_private(pool: PgPool) {
     let scoped = fx::scoped(&pool).await;
-    for ended in ["published", "reverted"] {
+    for ended in [
+        "published",
+        "published and hidden",
+        "made public",
+        "reverted",
+    ] {
         let h = held_by_two(&pool).await;
         let first = hold(&pool, &scoped, &h.worlds[1], h.target).await;
-        if ended == "published" {
+        if ended.starts_with("published") {
             fx::publicize(&pool, &h.worlds[1], h.target).await;
+        } else if ended == "made public" {
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("SELECT set_config('epigraph.allow_declassify', 'yes', true)")
+                .execute(&mut *tx)
+                .await
+                .expect("allow it");
+            sqlx::query("UPDATE claims SET visibility = 'public' WHERE id = $1")
+                .bind(h.target)
+                .execute(&mut *tx)
+                .await
+                .expect("make the end public by hand");
+            tx.commit().await.expect("commit");
         } else {
             fx::run_plan(&pool, &h.worlds[1], &scoped, first, "reverting").await;
             assert_eq!(link_pair(&pool, h.edge).await, h.public, "CALIBRATION");
+        }
+        if ["published and hidden", "reverted"].contains(&ended) {
             sqlx::query(
                 "UPDATE claims SET visibility = 'group', owner_group_id = $2 WHERE id = $1",
             )
@@ -1259,6 +1280,294 @@ async fn a_later_decision_about_an_end_ends_an_older_plans_hold(pool: PgPool) {
         }
     }
     assert_eq!(found, wanted);
+}
+
+/// A claim that `world`'s group owns, and publishes with its own act.
+async fn published_claim(pool: &PgPool, world: &fx::World, text: &str) -> Uuid {
+    let claim = viewer_fixture::seed_group_claim(pool, world.actor, world.target_group, text).await;
+    fx::publicize(pool, world, claim).await;
+    claim
+}
+
+async fn take_back(pool: &PgPool, world: &fx::World, claim: Uuid) {
+    let narrow = "SELECT outcome FROM public.epigraph_narrow_claims($1::uuid[], 'group', 'test')";
+    let outcome = fx::visibility_act(pool, world, narrow, claim).await;
+    assert_eq!(outcome, "narrowed", "CALIBRATION");
+}
+
+/// The team that owns a link takes its own claim back and publishes it again
+/// around a third team's plan on the other end. Without the plan its publish
+/// makes the link public, so with it the link is public once the plan is
+/// reverted, wherever the two acts fall. The link the other way is the other
+/// team's: this team's publish does not give it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_team_that_publishes_its_claim_again_gets_its_link_back(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let other = fx::World::seed(&pool).await;
+    let holder = fx::World::seed(&pool).await;
+    let mut found = Vec::new();
+    for case in [
+        "plan, take back, publish, revert",
+        "take back, plan, publish, revert",
+        "plan, take back, revert, publish",
+        "take back, plan, revert, publish",
+    ] {
+        let source = published_claim(&pool, &team, &format!("source: {case}")).await;
+        let target = published_claim(&pool, &other, &format!("target: {case}")).await;
+        let theirs = link(&pool, source, target).await;
+        let others = link(&pool, target, source).await;
+        let mut plan = None;
+        for step in case.split(", ") {
+            match step {
+                "plan" => plan = Some(hold(&pool, &scoped, &holder, target).await),
+                "take back" => take_back(&pool, &team, source).await,
+                "publish" => fx::publicize(&pool, &team, source).await,
+                _ => {
+                    let plan = plan.expect("the plan comes first");
+                    fx::run_plan(&pool, &holder, &scoped, plan, "reverting").await;
+                }
+            }
+        }
+        found.push((
+            case,
+            link_pair(&pool, theirs).await,
+            link_pair(&pool, others).await.0,
+        ));
+    }
+    for (case, theirs, others) in found {
+        let public = ("public".to_string(), team.target_group);
+        assert_eq!((theirs, others), (public, "group".to_string()), "{case}");
+    }
+}
+
+/// The same with a second plan, on the published claim: both plans give the
+/// link back, so the one reverted last does, in either order. And for a team
+/// that owns both claims, whichever of them it publishes again.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_link_published_under_a_plan_comes_back_in_any_order(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let holders = [fx::World::seed(&pool).await, fx::World::seed(&pool).await];
+    let mut found = Vec::new();
+    for own_target in [false, true] {
+        for taken_first in [false, true] {
+            for revert_order in [[0, 1], [1, 0]] {
+                let case = (own_target, taken_first, revert_order);
+                let source = published_claim(&pool, &team, &format!("source {case:?}")).await;
+                let owner = if own_target { &team } else { &holders[0] };
+                let target = published_claim(&pool, owner, &format!("target {case:?}")).await;
+                let edge = link(&pool, source, target).await;
+                // The team publishes `again` while the first plan holds `held`.
+                let (again, held) = if own_target {
+                    (target, source)
+                } else {
+                    (source, target)
+                };
+                if taken_first {
+                    take_back(&pool, &team, again).await;
+                }
+                let first = hold(&pool, &scoped, &holders[0], held).await;
+                if !taken_first {
+                    take_back(&pool, &team, again).await;
+                }
+                fx::publicize(&pool, &team, again).await;
+                let second = hold(&pool, &scoped, &holders[1], again).await;
+                for i in revert_order {
+                    let kept = link_pair(&pool, edge).await.0;
+                    assert_eq!(kept, "group", "{case:?}");
+                    let plan = [first, second][i];
+                    fx::run_plan(&pool, &holders[i], &scoped, plan, "reverting").await;
+                }
+                found.push((case, link_pair(&pool, edge).await));
+            }
+        }
+    }
+    for (case, pair) in found {
+        let public = ("public".to_string(), team.target_group);
+        assert_eq!(pair, public, "{case:?}");
+    }
+}
+
+/// A publish that is still open when a plan takes the other end: the apply waits
+/// for it and records the link as the publish left it, so the revert gives the
+/// link back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_waits_for_an_open_publish_of_the_other_end(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let holder = fx::World::seed(&pool).await;
+    let source = published_claim(&pool, &team, "source").await;
+    let target = published_claim(&pool, &holder, "target").await;
+    let edge = link(&pool, source, target).await;
+    take_back(&pool, &team, source).await;
+
+    let (plan, _) = fx::create_plan(&pool, &holder, &[target]).await;
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT set_config('epigraph.principal_id', $1, true), \
+                set_config('epigraph.group_ids', $2, true), \
+                set_config('epigraph.writable_group_ids', $2, true)",
+    )
+    .bind(team.actor.to_string())
+    .bind(team.target_group.to_string())
+    .execute(&mut *tx)
+    .await
+    .expect("stamp the session");
+    let outcome: String = sqlx::query_scalar(
+        "SELECT outcome FROM public.epigraph_publicize_claims($1::uuid[], 'test')",
+    )
+    .bind(vec![source])
+    .fetch_one(&mut *tx)
+    .await
+    .expect("publish the source");
+    assert_eq!(outcome, "publicized", "CALIBRATION");
+    let release = async {
+        let mut waiting = false;
+        for _ in 0..200 {
+            waiting = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("look for the waiting apply");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tx.commit().await.expect("commit the publish");
+        assert!(
+            waiting,
+            "CALIBRATION: the apply did not meet the open publish"
+        );
+    };
+    tokio::join!(
+        fx::run_plan(&pool, &holder, &scoped, plan, "applying"),
+        release
+    );
+    assert_eq!(link_pair(&pool, edge).await.0, "group", "CALIBRATION");
+    fx::run_plan(&pool, &holder, &scoped, plan, "reverting").await;
+    let public = ("public".to_string(), team.target_group);
+    assert_eq!(link_pair(&pool, edge).await, public);
+}
+
+/// What a publish cannot give, it does not give through a plan either: a link
+/// stated after the plan took its end was not there to be published, and a
+/// publish from before the plan is not one the plan stood in the way of.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_publish_gives_only_the_links_the_plan_found(pool: PgPool) {
+    let scoped = fx::scoped(&pool).await;
+    let team = fx::World::seed(&pool).await;
+    let other = fx::World::seed(&pool).await;
+    let source = published_claim(&pool, &team, "source").await;
+    let target = published_claim(&pool, &other, "target").await;
+    let plan = hold(&pool, &scoped, &other, target).await;
+    take_back(&pool, &team, source).await;
+    fx::publicize(&pool, &team, source).await;
+    let since = link(&pool, source, target).await;
+    fx::run_plan(&pool, &other, &scoped, plan, "reverting").await;
+    for end in [source, target] {
+        assert_eq!(fx::tenancy(&pool, end).await.0, "public", "CALIBRATION");
+    }
+    assert_eq!(link_pair(&pool, since).await.0, "group");
+
+    let source = published_claim(&pool, &team, "earlier source").await;
+    let target = published_claim(&pool, &other, "earlier target").await;
+    let closed = link(&pool, source, target).await;
+    take_back(&pool, &other, target).await;
+    fx::publicize(&pool, &other, target).await;
+    assert_eq!(link_pair(&pool, closed).await.0, "group", "CALIBRATION");
+    let plan = hold(&pool, &scoped, &other, target).await;
+    fx::run_plan(&pool, &other, &scoped, plan, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, target).await.0, "public", "CALIBRATION");
+    assert_eq!(link_pair(&pool, closed).await.0, "group");
+}
+
+/// Rows of `security_events` this transaction has read.
+async fn acts_read(conn: &mut sqlx::PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT seq_tup_read + COALESCE(idx_tup_fetch, 0) FROM pg_stat_xact_user_tables \
+          WHERE relid = 'public.security_events'::regclass",
+    )
+    .fetch_one(conn)
+    .await
+    .expect("read the transaction's counters")
+}
+
+/// A batch reads the past publishes, shares and take backs once per question,
+/// however many links it moves.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_reads_the_past_acts_once_not_per_link(pool: PgPool) {
+    const ACTS: i64 = 400;
+    const LINKS: i64 = 30;
+    let scoped = fx::scoped(&pool).await;
+    let h = held_by_two(&pool).await;
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            properties) \
+         SELECT $1, 'claim', $2, 'claim', 'supports', jsonb_build_object('n', n) \
+           FROM generate_series(1, $3) n",
+    )
+    .bind(h.source)
+    .bind(h.target)
+    .bind(LINKS)
+    .execute(&pool)
+    .await
+    .expect("seed the links");
+    sqlx::query(
+        "INSERT INTO security_events (event_type, agent_id, success, details) \
+         SELECT CASE WHEN n % 2 = 0 THEN 'claim.narrowed' ELSE 'claim.publicized' END, $1, true, \
+                jsonb_build_object('claim_ids', jsonb_build_array(gen_random_uuid())) \
+           FROM generate_series(1, $2) n",
+    )
+    .bind(h.worlds[0].actor)
+    .bind(ACTS)
+    .execute(&pool)
+    .await
+    .expect("seed the acts");
+    let first = hold(&pool, &scoped, &h.worlds[0], h.source).await;
+    let [_, world] = &h.worlds;
+    let (second, _) = fx::create_plan(&pool, world, &[h.target]).await;
+
+    let mut tx = pool.begin().await.expect("begin");
+    let group = world.target_group;
+    let moves = PrivatizationRepository::restrict_plan_items_conn(
+        &mut tx,
+        second,
+        &[h.target],
+        group,
+        ConflictPolicy::Leave,
+    )
+    .await
+    .expect("move the target");
+    assert_eq!(moves.moved, [h.target], "CALIBRATION");
+    let apply = acts_read(&mut tx).await;
+    tx.rollback()
+        .await
+        .expect("leave the second plan unapplied");
+
+    let mut tx = pool.begin().await.expect("begin");
+    let group = h.worlds[0].target_group;
+    PrivatizationRepository::restore_claims_conn(&mut tx, first, &[h.source], group)
+        .await
+        .expect("restore the source");
+    let before = acts_read(&mut tx).await;
+    let meet = PrivatizationRepository::give_back_boundary_meet_conn(
+        &mut tx,
+        &[h.source],
+        &[first],
+        group,
+    )
+    .await
+    .expect("give the links back");
+    let revert = acts_read(&mut tx).await - before;
+    assert_eq!(meet.updated, LINKS as u64 + 1, "CALIBRATION");
+    assert!(
+        apply <= 2 * ACTS && revert <= 2 * ACTS,
+        "{LINKS} links, {ACTS} acts: the apply read {apply} and the revert {revert}"
+    );
 }
 
 /// A person's own link, stated while the claim was private, is public with it.

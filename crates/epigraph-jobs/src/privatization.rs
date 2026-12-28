@@ -1254,7 +1254,7 @@ async fn run_batch(
                 plan.id,
                 dispatched_by,
                 Some(correlation_id),
-                &moves.public_links,
+                &moves.links,
                 &[changed.as_slice(), &moved_workflows].concat(),
             )
             .await?;
