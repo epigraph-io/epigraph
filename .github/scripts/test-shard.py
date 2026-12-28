@@ -27,8 +27,9 @@ cannot drift apart.
     test-shard.py scan-args <targets>  the source-scans shard's cargo invocations,
                                        one "<threads> <args>" line per package
 
-A sharded package's integration-test binaries are sorted by name and dealt
-round-robin across its shards; shard 1 also takes the package's unit tests
+A sharded package's integration-test binaries are dealt across its
+shards round-robin by name, or by measured time for a package in
+TARGET_MINUTES; shard 1 also takes the package's unit tests
 (`--lib --bins`) and its doc tests. Nothing about how a binary runs changes:
 the same `--test-threads`, the same order within a shard, a fresh migrated
 database per shard exactly as the single job had one fresh database.
@@ -74,19 +75,25 @@ computed. Whatever is selected, `check` always runs over the full plan.
 LIGHT PLAN (operator ruling 2026-11-27, "light CI on fix PRs"). A pull
 request from a branch in LIGHT_BRANCHES (the backlog burndown's
 `fix/triage-*` PRs) runs neither every shard nor the affected ones: its plan
-holds only the `source-scans` shard over LIGHT_TARGETS, the cross-crate
-ratchets and registers that parallel burndown PRs break, and turns off every
+holds only the `source-scans` shard over the light targets, and turns off every
 other gated job (`test-extra`, `lint-features`, the NON_LIGHT_JOBS, and the
 ci.yml jobs that read the plan's `mode` output). The diff is not consulted, so a migration or a
 `.github/` change on such a head is still light. These PRs reach `main` only
 through a staging PR (FULL_BRANCHES), whose full run is the authoritative
 one: ci.yml names a light run's gate `test (light plan)`, not `test`, so a
 light run never satisfies the required check. The FULL_LABEL label still runs
-every shard on a light head. `check`
-fails if a LIGHT_TARGETS entry is not a test target of its package.
+every shard on a light head.
+
+The light targets are every test target that only reads files
+(`source_only_targets` finds them from their sources, so a new ratchet is
+picked up without an edit here), plus LIGHT_TARGETS, the few that need a
+database or start a program. `check` fails if a LIGHT_TARGETS entry is not a
+test target of its package, and prints the whole-tree scans that no light plan
+runs because their file also holds database tests.
 """
 
 import fnmatch
+import functools
 import json
 import os
 import posixpath
@@ -98,18 +105,101 @@ import sys
 # simply too long for one job. `threads` is passed as `--test-threads`; see the
 # comments in ci.yml for why each package has the value it has.
 #
-# `shards` keeps a shard's expected time near an hour on a typical runner,
-# because runners up to 1.49 times slower than typical have been measured and
-# the job is cancelled at 90 minutes. Setup and build take about 17 minutes in
+# `shards` of the db, api and mcp packages keeps their longest shard at about
+# an hour on the slowest runners measured (about 1.5 times slower than
+# typical); the job is cancelled at 90 minutes. Setup and build take about 17 minutes in
 # every shard whatever its size, so each added shard costs that much runner
 # time: add one for margin under the limit, not to save runner time.
 SHARDED = [
     # (package, shards, test threads)
     ("epigraph-cli", 3, 1),
-    ("epigraph-db", 3, 4),
-    ("epigraph-api", 5, 1),
-    ("epigraph-mcp", 4, 1),
+    ("epigraph-db", 5, 4),
+    ("epigraph-api", 8, 1),
+    ("epigraph-mcp", 6, 1),
 ]
+# How a sharded package's test targets are dealt when a few of them take most
+# of the time: minutes on a typical runner, for a target that is not listed,
+# for the unit and doc tests of shard 1, and for each heavy target. Each target
+# goes to the shard with the least time so far, the heaviest first. A package
+# that is not here is dealt by position in the sorted list of names.
+#
+# A new deal changes which targets follow each other in one shard's cluster, as
+# every added or renamed target already did when they were dealt by position.
+# That is safe while targets run one at a time, bind port 0, write to
+# directories of their own and drop the uniquely named roles they create. Most
+# tests create their own database. The rest, registered in epigraph-db's
+# shared_test_pool_ratchet, share the shard's and must not rely on another
+# target's rows.
+#
+# Fitted on 6 full runs of 2026-12-26 and 27: every target of 1.5 minutes or
+# more is listed. It is a balance, not a promise: a wrong or missing entry makes
+# a shard longer, never drops a test. Measure again when the shards drift apart.
+TARGET_MINUTES = {
+    "epigraph-api": {
+        "unlisted": 0.29,
+        "unit and doc tests": 7.9,
+        "heavy": {
+            "assess_canonical_frame": 1.6,
+            "atlas_latency_gate": 1.6,
+            "atlas_maps_route_test": 1.7,
+            "boot_rate_limit_test": 5.1,
+            "boot_serving_settings": 1.6,
+            "cross_source_route_tests": 1.7,
+            "db_integration_tests": 1.7,
+            "delegated_run_token_viewer": 1.5,
+            "elevation_acceptance": 2.3,
+            "elevation_ceremony": 4.7,
+            "evidence_submissions_serialize_per_claim": 1.7,
+            "group_lifecycle": 1.7,
+            "mcp_twin_read_routes": 1.6,
+            "oauth_authorization_code": 3.8,
+            "privatization_revert_beliefs": 3.9,
+            "privatization_seal": 5.9,
+            "privatization_workflow_rows": 2.0,
+            "rulings_record": 1.6,
+            "search_theme_filter": 2.4,
+            "semantic_search_integration_tests": 1.6,
+            "tenancy_trigger_boot_refusal": 1.8,
+            "workflow_delegate_authority": 2.3,
+            "workflow_frozen_plan_read": 2.2,
+            "workflow_ingest_group_tenancy": 6.3,
+            "workflow_writes_as_caller": 3.0,
+        },
+    },
+    "epigraph-db": {
+        "unlisted": 0.23,
+        "unit and doc tests": 2.1,
+        "heavy": {
+            "agent_lookup": 1.6,
+            "author_widening_476": 6.5,
+            "claim_lock_order_479": 2.1,
+            "elevation_sessions": 1.5,
+            "group_role_membership": 2.4,
+            "human_identity_visibility": 1.8,
+            "operated_attach_lock_484": 1.7,
+            "recall_hidden_rows_side_channel": 1.9,
+            "role_attached_agents": 1.7,
+            "share_lineage_hull_456": 1.7,
+        },
+    },
+    "epigraph-mcp": {
+        "unlisted": 0.32,
+        "unit and doc tests": 2.6,
+        "heavy": {
+            "claim_visibility_cascade_app_role": 12.4,
+            "claim_visibility_controls_app_role": 2.2,
+            "dedup_sweep_tool": 1.6,
+            "elevated_request_viewer": 2.5,
+            "ingest_author_orcid": 2.4,
+            "ingest_author_resolution": 2.9,
+            "ingest_document_smoke": 2.4,
+            "matching_tools_smoke": 1.8,
+            "own_claim_authority_app_role": 1.9,
+            "recall_with_context": 3.5,
+            "writer_owned_attach_app_role": 1.9,
+        },
+    },
+}
 # Packages small enough to share one job, run by one `cargo test` invocation.
 GROUPED = [
     ("engine-embeddings", ["epigraph-engine", "epigraph-embeddings"], 1),
@@ -141,24 +231,26 @@ FULL_EVENTS = ("push", "merge_group", "workflow_dispatch", "schedule")
 # the module docstring): the backlog burndown's fix PRs, which reach main only
 # through a staging PR. fnmatch, as FULL_BRANCHES.
 LIGHT_BRANCHES = ("fix/triage-*",)
-# What the light plan runs, in the `source-scans` shard: the ratchets and
-# registers that a parallel burndown PR most often breaks (the ones the staging
-# runs of 2026-11-23..27 had to re-derive or fix), all source scans or catalog
-# checks that run in seconds once built. Their cost is compiling six
-# packages' test targets, not running them. A name here that is not a test
-# target of its package fails `check`, so a renamed ratchet fails `plan`
+# What the light plan runs besides the targets `source_only_targets` finds: the
+# catalog checks and registers that a parallel burndown PR most often breaks and
+# that need a database, a program or no file, so the rule cannot find them. A
+# scan listed here that the rule also finds runs once. A name here that is not a
+# test target of its package fails `check`, so a renamed ratchet fails `plan`
 # instead of the shard.
 LIGHT_TARGETS = {
     "epigraph-api": (
         "no_inline_sql_in_routes",
         "raw_pool_register",
         "router_extension_seam_lint",
+        "tls_dependency_boundary",
         "viewer_route_table_lint",
         "viewer_spend_lint",
     ),
     "epigraph-atlas": ("viewer_calls_register",),
+    "epigraph-cli": ("maintenance_units",),
     "epigraph-db": (
         "bba_retract_read_lint",
+        "candidate_state_readers",
         "definer_search_path_ratchet",
         "edge_writer_signing_ratchet",
         "lineage_hull_callers_ratchet",
@@ -177,6 +269,8 @@ LIGHT_TARGETS = {
     "epigraph-engine": ("belief_fold_literal_ratchet", "viewer_calls_register"),
     "epigraph-ingest-executor": ("viewer_calls_register",),
     "epigraph-mcp": (
+        # A changed tool needs `catalog/mcp_tools.json` written again.
+        "checked_in_tool_list",
         "no_inline_sql_in_tools",
         "raw_pool_register",
         "tool_viewer_coverage",
@@ -439,6 +533,23 @@ def targets(pkg):
     return sorted(runnable), skipped, has_lib, has_bins
 
 
+def deal(names, total, minutes=None):
+    """`names` dealt to `total` shards: a list of sorted lists.
+
+    Without `minutes` (an entry of TARGET_MINUTES), by position in `names`."""
+    if minutes is None:
+        return [[t for j, t in enumerate(names) if j % total == i] for i in range(total)]
+    heavy, unlisted = minutes["heavy"], minutes["unlisted"]
+    hands = [[] for _ in range(total)]
+    load = [0.0] * total
+    load[0] = minutes["unit and doc tests"]
+    for t in sorted(names, key=lambda t: (-heavy.get(t, unlisted), t)):
+        i = load.index(min(load))
+        hands[i].append(t)
+        load[i] += heavy.get(t, unlisted)
+    return [sorted(hand) for hand in hands]
+
+
 def plan(pkgs):
     """Every shard: id -> description dict."""
     shards = {}
@@ -446,8 +557,8 @@ def plan(pkgs):
     for package, total, threads in SHARDED:
         runnable, _skipped, has_lib, has_bins = targets(pkgs[package])
         excluded.append(package)
-        for i in range(total):
-            mine = [t for j, t in enumerate(runnable) if j % total == i]
+        hands = deal(runnable, total, TARGET_MINUTES.get(package))
+        for i, mine in enumerate(hands):
             args = ["-p", package]
             if i == 0:
                 if has_lib:
@@ -511,6 +622,10 @@ def check(pkgs, shards):
             print(f"FAIL {package}: binary unit tests (--bins) are in no shard")
         sizes = "/".join(str(len(s["tests"])) for s in mine)
         print(f"ok   {package}: {len(runnable)} test targets in {total} shards ({sizes})")
+        gone = sorted(set(TARGET_MINUTES.get(package, {}).get("heavy", ())) - set(runnable))
+        if gone:
+            # Balance only: no target is lost, so this does not fail the check.
+            print(f"note {package}: TARGET_MINUTES names no test target: {', '.join(gone)}")
         for name, missing in skipped:
             print(f"     not run here: {name} (needs feature {', '.join(missing)})")
     named = {p for p, _, _ in SHARDED} | {m for _, ms, _ in GROUPED for m in ms}
@@ -966,9 +1081,100 @@ def event_light_reason(event, head_ref):
     return None
 
 
-def light_targets():
-    """LIGHT_TARGETS in `affected`'s `partial` shape: {package: {target: why}}."""
-    return {p: {t: "light plan" for t in ts} for p, ts in LIGHT_TARGETS.items()}
+_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+_TEXT = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+_MOD = re.compile(r"\bmod\s+(\w+)\s*;")
+_MOD_PATH = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?$')
+_READS_FILES = re.compile(
+    r"\bread_to_string\b|\bread_dir\b|\bfs::read\b|\bWalkDir\b|\binclude_str!|\bCARGO_MANIFEST_DIR\b"
+)
+# A test that is more than a read of files: an async test (`#[sqlx::test]`,
+# `#[tokio::test]`), a runtime of its own, a child process or a socket. A plain
+# `#[test]` without one of these cannot query a database, whatever it links.
+_RUNS_MORE = re.compile(
+    r"#\[\s*(?:\w+::)+test\b|\bblock_on\b|\btokio::runtime\b|\bCommand::new\b"
+    r"|\breqwest::blocking\b|\bTcp(?:Stream|Listener)\b"
+)
+
+
+def rust_code(text):
+    """`text` without whole-line comments, and the same, equally long, with
+    every string literal and block comment blanked."""
+    text = "\n".join("" if line.lstrip().startswith("//") else line for line in text.splitlines())
+    # A char literal holding a quote would pair the wrong quotes.
+    text = text.replace("'\"'", "'.'").replace("'\\\"'", "'..'")
+
+    def blank(m):
+        return re.sub(r"[^\n]", " ", m.group(0))
+
+    code = _TEXT.sub(blank, _RAW.sub(blank, text))
+    return text, _COMMENT.sub(blank, code)
+
+
+@functools.lru_cache(maxsize=None)
+def rust_file(path):
+    """(text, code, [(name, `#[path]` or None) of each `mod name;`])."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        text, code = rust_code(fh.read())
+    mods = []
+    for m in _MOD.finditer(code):
+        at = _MOD_PATH.search(text[max(0, m.start() - 300) : m.start()])
+        mods.append((m.group(1), at and at.group(1)))
+    return text, code, mods
+
+
+def target_sources(root, src):
+    """[(text, code)] of a test target's file and the modules it declares."""
+    out, seen, todo = [], set(), [(src, True)]
+    while todo:
+        f, is_root = todo.pop()
+        path = os.path.join(root, f)
+        if f in seen or not os.path.isfile(path):
+            continue
+        seen.add(f)
+        text, code, mods = rust_file(path)
+        out.append((text, code))
+        here, name = posixpath.split(f)
+        inner = here if is_root or name == "mod.rs" else posixpath.join(here, name[: -len(".rs")])
+        for mod, at in mods:
+            if at:
+                todo.append((posixpath.normpath(posixpath.join(here, at)), True))
+            else:
+                todo.append((posixpath.join(inner, mod + ".rs"), False))
+                todo.append((posixpath.join(inner, mod, "mod.rs"), False))
+    return out
+
+
+def source_only_targets(root, pkgs):
+    """{package: [test target]}: those that read files and do nothing more."""
+    out = {}
+    for src, (package, target) in test_targets(root, pkgs, package_dirs(root, pkgs)).items():
+        sources = target_sources(root, src)
+        # In the text, not the code: `CARGO_MANIFEST_DIR` stands in a string literal.
+        if any(_READS_FILES.search(text) for text, _code in sources) and not any(
+            _RUNS_MORE.search(code) for _text, code in sources
+        ):
+            out.setdefault(package, []).append(target)
+    return out
+
+
+def light_targets(root, pkgs):
+    """What a light plan runs, in `affected`'s `partial` shape."""
+    out = {p: {t: "only reads files" for t in ts} for p, ts in source_only_targets(root, pkgs).items()}
+    for p, ts in LIGHT_TARGETS.items():
+        for t in ts:
+            out.setdefault(p, {}).setdefault(t, "listed in LIGHT_TARGETS")
+    return out
+
+
+def print_light_plan(root, pkgs, reads, out=None):
+    """The size of the light plan, and the whole-tree scans it leaves out."""
+    out = sys.stdout if out is None else out
+    light = light_targets(root, pkgs)
+    print(f"ok   light plan: {sum(map(len, light.values()))} test targets in {len(light)} packages", file=out)
+    left = {(p, t) for p, _kind, _pat, _reach, ts, f in reads if f in WALKERS for t in ts if t not in light.get(p, ())}
+    for p, t in sorted(left):
+        print(f"     not in the light plan (it does more than read files): {p} --test {t}", file=out)
 
 
 def check_light_targets(pkgs, out=None):
@@ -984,9 +1190,6 @@ def check_light_targets(pkgs, out=None):
         for name in sorted(set(names) - known):
             ok = False
             print(f"FAIL LIGHT_TARGETS: {package} has no test target {name}", file=out)
-    if ok:
-        n = sum(len(ts) for ts in LIGHT_TARGETS.values())
-        print(f"ok   light plan: {n} test targets in {len(LIGHT_TARGETS)} packages, all present", file=out)
     return ok
 
 
@@ -1064,7 +1267,7 @@ def decide(root, pkgs, shards, env, changed=None, reads=None):
     `reads` (`scan_reads`'s first result) from the tree. Returns a
     dict: mode ("full", "affected" or "light"), reason, ids (the matrix's
     shard ids, source-scans included), whole and partial (see `affected`;
-    in a light plan `partial` is LIGHT_TARGETS), matrix, run, runs_on,
+    in a light plan `partial` is `light_targets`), matrix, run, runs_on,
     max_parallel, warnings."""
     event = env.get("GITHUB_EVENT_NAME", "")
     try:
@@ -1079,7 +1282,7 @@ def decide(root, pkgs, shards, env, changed=None, reads=None):
         # The diff is not consulted: a light head is light whatever it
         # touches (migrations and .github/ included). Its staging PR is full.
         mode, reason = "light", light
-        whole, partial, ids = {}, light_targets(), []
+        whole, partial, ids = {}, light_targets(root, pkgs), []
     elif reason is None and changed is None:
         base = env.get("DIFF_BASE", "")
         if not base:
@@ -1231,9 +1434,10 @@ def main(argv):
     shards = plan(pkgs)
     if mode == "check":
         ok = check(pkgs, shards)
-        _reads, walkers = scan_reads(root, pkgs, package_dirs(root, pkgs), git_files(root))
+        reads, walkers = scan_reads(root, pkgs, package_dirs(root, pkgs), git_files(root))
         ok = check_walkers(walkers) and ok
         ok = check_light_targets(pkgs) and ok
+        print_light_plan(root, pkgs, reads)
         unknown = sorted({p for ps in EXTRA_JOBS.values() for p in ps} - set(pkgs))
         if unknown:
             ok = False

@@ -51,7 +51,7 @@ async fn app_role_state_in(pool: &PgPool, mode: SessionGucMode) -> AppState {
         .await
         .expect("app-role ScopedPool");
     let raw = downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
 }

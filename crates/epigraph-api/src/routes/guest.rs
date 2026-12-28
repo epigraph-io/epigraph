@@ -150,6 +150,10 @@ pub struct GuestClaimCard {
     pub created_at: DateTime<Utc>,
     /// The documents the claim was ingested from, creating document first.
     pub sources: Vec<GuestSource>,
+    /// `candidate` or `rejected` while the claim is not committed (migration 417),
+    /// absent once it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// The documents an [`AuthoredBy`] names, creating document first, each once.
@@ -196,6 +200,8 @@ async fn read_claim_card(
         epigraph_db::PROMPT_SNAPSHOT_AUDIENCE,
     )
     .await?;
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_state(&mut read, viewer, id).await?;
     finish_scoped_read(read, "guest_claim_card").await?;
 
     Ok(Json(GuestClaimCard {
@@ -205,6 +211,7 @@ async fn read_claim_card(
         labels,
         created_at: claim.created_at,
         sources: sources_of(&authored),
+        candidate_state,
     }))
 }
 

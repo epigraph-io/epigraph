@@ -13,6 +13,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::repos::claim::{not_sealed_sql, refuse_sealed_edit_conn};
 use crate::visibility::Viewer;
 
 /// Statements of the hypothesis lifecycle.
@@ -46,8 +47,9 @@ impl HypothesisRepository {
     /// when `viewer` writes the claim's group (`{WRITABLE:claims}`).
     ///
     /// # Errors
-    /// `DbError::WriteRefused` when no row was changed; `DbError` if the
-    /// update fails.
+    /// The `claim_sealed` refusal of a sealed claim
+    /// ([`refuse_sealed_edit_conn`]); `DbError::WriteRefused` when no row was
+    /// changed for another reason; `DbError` if the update fails.
     #[instrument(skip(conn, viewer))]
     pub async fn set_voi_score_conn(
         conn: &mut PgConnection,
@@ -56,8 +58,11 @@ impl HypothesisRepository {
         score: f64,
     ) -> Result<(), DbError> {
         let sql = viewer.splice_write(
-            "UPDATE claims SET properties = properties || $2 \
-              WHERE id = $1 /* {WRITABLE:claims} */",
+            &format!(
+                "UPDATE claims SET properties = properties || $2 \
+                  WHERE id = $1 AND {} /* {{WRITABLE:claims}} */",
+                not_sealed_sql("claims")
+            ),
             3,
         );
         let mut q = sqlx::query(&sql)
@@ -67,6 +72,7 @@ impl HypothesisRepository {
             q = q.bind(w);
         }
         if q.execute(&mut *conn).await?.rows_affected() == 0 {
+            refuse_sealed_edit_conn(&mut *conn, claim_id).await?;
             return Err(DbError::WriteRefused {
                 entity: "claim".to_string(),
                 id: claim_id,
@@ -115,7 +121,8 @@ impl HypothesisRepository {
     ///
     /// # Errors
     /// Returns `DbError` if the update fails; a row-security refusal (`42501`)
-    /// is `DbError::QueryFailed` carrying it.
+    /// is `DbError::QueryFailed` carrying it. The `claim_sealed` refusal of a
+    /// sealed claim ([`refuse_sealed_edit_conn`]).
     #[instrument(skip(conn, viewer))]
     pub async fn mark_promoted_conn(
         conn: &mut PgConnection,
@@ -123,17 +130,25 @@ impl HypothesisRepository {
         claim_id: Uuid,
     ) -> Result<u64, DbError> {
         let sql = viewer.splice_write(
-            "UPDATE claims SET properties = properties || '{\"hypothesis_status\": \"promoted\"}' \
-              WHERE id = $1 \
-                AND properties->>'hypothesis_status' IS DISTINCT FROM 'promoted' \
-                    /* {WRITABLE:claims} */",
+            &format!(
+                "UPDATE claims \
+                    SET properties = properties || '{{\"hypothesis_status\": \"promoted\"}}' \
+                  WHERE id = $1 \
+                    AND properties->>'hypothesis_status' IS DISTINCT FROM 'promoted' \
+                    AND {} /* {{WRITABLE:claims}} */",
+                not_sealed_sql("claims")
+            ),
             2,
         );
         let mut q = sqlx::query(&sql).bind(claim_id);
         if let Some(w) = viewer.writable_bind() {
             q = q.bind(w);
         }
-        Ok(q.execute(&mut *conn).await?.rows_affected())
+        let changed = q.execute(&mut *conn).await?.rows_affected();
+        if changed == 0 {
+            refuse_sealed_edit_conn(&mut *conn, claim_id).await?;
+        }
+        Ok(changed)
     }
 
     /// Whether some analysis that concludes on this hypothesis states its
@@ -149,6 +164,9 @@ impl HypothesisRepository {
     /// `NoExplicitScope` on a hypothesis it may not write. `analyzes` is not
     /// in the edge route's allow-list: only the gated experiment loop (and the
     /// operator CLI) writes it.
+    ///
+    /// Both edges count only while in force: a retired link no longer supports
+    /// a promotion.
     ///
     /// Takes no viewer. `analyses` (migration 472) and `edges` are under forced
     /// row security, so the caller's stamped connection decides which it sees:
@@ -172,6 +190,7 @@ impl HypothesisRepository {
                             AND e.target_id = $1
                             AND e.target_type = 'claim'
                             AND e.relationship IN ('concludes', 'provides_evidence')
+                            AND (e.valid_to IS NULL OR e.valid_to > now())
                 WHERE a.properties->>'scope_limitations' IS NOT NULL
                   AND a.properties->'scope_limitations' != '[]'::jsonb
                   AND EXISTS (
@@ -182,6 +201,7 @@ impl HypothesisRepository {
                         AND az.source_type = 'analysis'
                         AND az.target_type = 'experiment_result'
                         AND az.relationship = 'analyzes'
+                        AND (az.valid_to IS NULL OR az.valid_to > now())
                         AND x.hypothesis_id = $1
                   )
             )

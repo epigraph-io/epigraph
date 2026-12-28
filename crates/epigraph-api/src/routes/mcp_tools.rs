@@ -5,7 +5,7 @@ use crate::middleware::bearer::AuthContext;
 
 /// GET /api/v1/mcp/tools
 ///
-/// Returns the MCP tools registered on the live server as a JSON array, as the
+/// Returns the MCP server's registered tools as a JSON array, as the
 /// caller may see them. Each entry includes `name`, `description`, and
 /// `inputSchema` (JSON Schema).
 ///
@@ -22,14 +22,15 @@ use crate::middleware::bearer::AuthContext;
 /// request (EL-12b), and never `sudo`/`unsudo`, which an MCP connection lists
 /// to a role holder itself.
 ///
-/// The tool LIST still comes from the MCP server's static router, the one
-/// reference this file keeps to the MCP crate: handing the route that list
-/// through the application state is the open step of backlog 7299e380.
+/// The tool list is the checked-in copy of the MCP server's static router
+/// (`epigraph_service::catalog::mcp_tools`, backlog 2c0d2ea9), so this crate
+/// does not link the MCP crate. A test in the MCP crate fails when the copy
+/// and the router differ.
 #[cfg(feature = "db")]
 pub async fn list_mcp_tools(Extension(auth): Extension<AuthContext>) -> Json<Value> {
     let tools = epigraph_service::catalog::catalog_for(
-        epigraph_mcp::EpiGraphMcpFull::static_tools(),
-        |t| t.name.as_ref(),
+        epigraph_service::catalog::mcp_tools(),
+        |t| epigraph_service::catalog::mcp_tool_name(t),
         &auth,
     );
     Json(serde_json::to_value(tools).unwrap_or(Value::Array(vec![])))

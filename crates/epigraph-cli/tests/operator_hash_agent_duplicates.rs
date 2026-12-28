@@ -9,7 +9,8 @@
 //! * `cross`: a public and a group claim (held: cross_group);
 //! * `two_successors`: two members each supersede a retired claim (held);
 //! * `one_successor`: the member that supersedes a claim survives, though it
-//!   is the younger.
+//!   is the younger;
+//! * `waiting`: a public claim and one that waits for review (no group).
 
 mod viewer_fixture;
 
@@ -120,6 +121,17 @@ async fn seed(pool: &PgPool) -> Fx {
         claim(pool, agent, "plain", 20).await,
         claim(pool, agent, "plain", 10).await,
     ];
+    claim(pool, agent, "waiting", 27).await;
+    sqlx::query(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, candidate_state) \
+         SELECT content, content_hash, truth_value, agent_id, true, visibility, owner_group_id, \
+                'candidate' \
+           FROM claims WHERE content = 'waiting'",
+    )
+    .execute(pool)
+    .await
+    .expect("stage a claim");
     let cross_group = fixture::seed_group_claim(pool, agent, group, "cross").await;
     let cross = [claim(pool, agent, "cross", 29).await, cross_group];
     let two_successors = [

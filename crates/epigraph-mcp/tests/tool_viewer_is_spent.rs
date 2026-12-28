@@ -950,6 +950,32 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
         ],
     ),
+    // opener: `claim_helper::begin_author_stamped_tx`; the decision itself
+    // (`ReviewRequest::apply`) takes the viewer.
+    (
+        "candidates.rs",
+        "decide",
+        &["claim_helper::begin_author_stamped_tx"],
+    ),
+    // write: `upsert_link_edge`, armed and disarmed by `set_config` on the same
+    // transaction (`CandidateStateRepository::arm_candidate_writes` /
+    // `disarm_candidate_writes`, no table); opener: `claim_helper::begin_author_stamped_tx`;
+    // stamped: `EdgeRepository::owned_by_session`, `screen_compound_target` (over a target
+    // read through the viewer just before); audit: `record_link_edge`. As
+    // `link_epistemic`'s own entries.
+    (
+        "candidates.rs",
+        "stage_candidate_edge",
+        &[
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
+            "EdgeRepository::owned_by_session",
+            "claim_helper::begin_author_stamped_tx",
+            "record_link_edge",
+            "screen_compound_target",
+            "upsert_link_edge",
+        ],
+    ),
     // write: `ChallengeRepository::create`; opener: `claim_helper::begin_author_stamped_tx`;
     // audit: `EventRepository::publish_or_log_conn`.
     (
@@ -972,11 +998,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // caller's author-stamped transaction. write: the automatic challenge and
     // the record row; `ResolutionRepository::record` is 471's definer, which
     // re-derives the plan and the authority from the stamped principal.
+    // `ClaimRepository::lock_claim_author` is an advisory lock on the caller's own
+    // agent and reads no table (backlog 5ff7a0c9).
     (
         "epigraph-service/src/resolutions.rs",
         "resolve",
         &[
             "ChallengeRepository::create",
+            "ClaimRepository::lock_claim_author",
             "ResolutionRepository::record",
         ],
     ),
@@ -1080,6 +1109,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     ),
     // opener: `claim_helper::begin_author_stamped_tx_for`; audit:
     // `WriteRecord::claim_created`.
+    (
+        "claims.rs",
+        "stage_claim_response",
+        &["claim_helper::begin_author_stamped_tx_for"],
+    ),
+    // opener: `claim_helper::begin_author_stamped_tx_for`.
     (
         "claims.rs",
         "submit_claim_response",
@@ -1433,11 +1468,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // row and takes its lineage's advisory lock on the evolve's own write transaction, between
     // two viewer-threaded `require_lineage_authority` passes (backlog bf2e9aa6); it returns
     // nothing. Nor does `lock_plans`, which takes the plan lock `add_step` and `delete_step`
-    // take for the plans each of those passes admitted, on the same transaction.
+    // take for the plans each of those passes admitted, on the same transaction, nor
+    // `ClaimRepository::lock_claim_any_visibility`, the dedup locks of the step about to be
+    // written (backlog 5ff7a0c9), which read no table.
     (
         "evolve_step.rs",
         "require_lineage_authority_locked",
         &[
+            "ClaimRepository::lock_claim_any_visibility",
             "WorkflowRepository::lock_step_lineage_for_evolve",
             "lock_plans",
             "lock_plans",
@@ -1500,24 +1538,22 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "public_name_nodes",
         &["IngestAuthorRepository::key_holder_conn", "holds_name"],
     ),
-    // write (locks): `ClaimRepository::lock_new_content_hash_agents` takes, in key order, the
-    // (content hash, ingesting agent) dedup lock of every NEW atom in the plan before the walk
-    // takes any claim row lock (backlog 5b587ae8, #1029); advisory locks only, it reads nothing.
+    // write (locks): `ClaimRepository::lock_new_claims` takes, in key order, the
+    // dedup lock of every NEW claim in the plan before the walk takes any claim row lock
+    // (backlog 5b587ae8, #1029); advisory locks only, it returns no row.
     // write: `ClaimIngestRepository::record_signed_conn`,
     // `ClaimRepository::set_properties_conn`, `ClaimRepository::update_labels_conn`,
     // `ClaimRepository::update_trace_id_conn`,
     // `EdgeRepository::create_if_absent_including_retracted_signed_conn`,
     // `EdgeRepository::create_processed_by_stamp_if_absent_signed_conn`,
-    // `EvidenceRepository::create`, `PaperRepository::get_or_create_stored`,
-    // `ReasoningTraceRepository::create`,
+    // `EvidenceRepository::create`, `ReasoningTraceRepository::create`,
     // `epigraph_db::create_ingest_written_edge_if_absent_conn`,
     // `epigraph_db::create_ingest_author_edge_if_absent_conn`, `label_resolved_claim`,
     // `persist_planned_claim`; opener: `begin_ingest_tx`; authority:
     // `resolve_ingest_visibility`; stamped: `PaperRepository::licence`, read by the id the
-    // write returned on the same stamped transaction. Since
-    // migration 246 `PaperRepository::get_or_create_stored` writes `papers` in the ingest's declared
-    // scope on that stamped transaction (`begin_ingest_tx`), not on `server.pool`; since
-    // backlog b995f117 it is the only write of that row on the detached path too. The one
+    // write of the row returned (`hold_authors_and_paper_row`, below) on the same stamped
+    // transaction. Since backlog b995f117 that is the only write of that row on the
+    // detached path too. The one
     // document walk (backlog 3716a30b): the full ingests (`do_ingest_document_reporting`,
     // `ingest_document_walk`) and the spine ingest (`do_ingest_document_spine`) are thin
     // wrappers over it, with no SQL of their own; the spine level takes no atom lock and
@@ -1561,7 +1597,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "AuthoredByRepository::record_paper_ingest",
             "ClaimIngestRepository::record_signed_conn",
             "ClaimIngestRepository::record_signed_conn",
-            "ClaimRepository::lock_new_content_hash_agents",
+            "ClaimRepository::lock_new_claims",
             "ClaimRepository::set_properties_conn",
             "ClaimRepository::update_labels_conn",
             "ClaimRepository::update_trace_id_conn",
@@ -1569,7 +1605,6 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_processed_by_stamp_if_absent_signed_conn",
             "EvidenceRepository::create",
             "PaperRepository::find_in_scope",
-            "PaperRepository::get_or_create_stored",
             "PaperRepository::licence",
             "ReasoningTraceRepository::create",
             "WorkflowRepository::exists",
@@ -1586,6 +1621,19 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "record_source_digest",
             "resolve_ingest_visibility",
             "write_claim_link",
+        ],
+    ),
+    // write (locks): `IngestAuthorRepository::hold_identities_conn`, shared advisory locks
+    // on the public identities the walk may credit (read through the viewer by
+    // `author_merge_locks`), it reads nothing; write:
+    // `PaperRepository::get_or_create_stored`, the `papers` row in the ingest's declared
+    // scope on the walk's stamped transaction, which returns that row's id and title.
+    (
+        "epigraph-service/src/ingest_walk.rs",
+        "hold_authors_and_paper_row",
+        &[
+            "IngestAuthorRepository::hold_identities_conn",
+            "PaperRepository::get_or_create_stored",
         ],
     ),
     // stamped: `EdgeRepository::is_in_force` on an edge the walk just wrote or
@@ -1709,12 +1757,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // The batch twin of `do_link_epistemic` (backlog 2ab4d695): opener:
     // `claim_helper::begin_author_stamped_tx`; stamped: `screen_compound_target`
     // (the compound-target decomposition test, on the author-stamped transaction,
-    // over the text the fn already read through the viewer). Its endpoint reads
-    // take the viewer.
+    // over the text the fn already read through the viewer); write (locks):
+    // `EdgeRepository::lock_link_endpoints_shared`, advisory locks on the rows'
+    // claims before the first row; it reads nothing. Its endpoint reads take the
+    // viewer.
     (
         "batch_link_epistemic.rs",
         "batch_link_epistemic",
         &[
+            "EdgeRepository::lock_link_endpoints_shared",
             "claim_helper::begin_author_stamped_tx",
             "screen_compound_target",
         ],
@@ -1864,13 +1915,15 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // below). Moved from `memory.rs`, where it was `server.scoped` (6c79d2df).
     // opener: `optional_read`, the savepoint on the page's own stamped read that
     // one degradable read runs in (backlog d6d73a05). It returns no row; the
-    // read inside it is handed the viewer. Five: belief, lens, dispute,
-    // diversity and the open-challenge count (backlog 9bc507f2).
+    // read inside it is handed the viewer. Six: belief, lens, dispute,
+    // diversity, the open-challenge count (backlog 9bc507f2) and the
+    // `candidate_state` marks (backlog d24e7189).
     (
         "epigraph-service/src/recall.rs",
         "recall_post_embed",
         &[
             "host.audit_scoped",
+            "optional_read",
             "optional_read",
             "optional_read",
             "optional_read",
@@ -1975,10 +2028,16 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // audit: `spawn_recall_audit`, handed the host for its `audit_scoped()`
     // pool and its detached runner: the caller's own recall event, written as
     // `recall`'s is. Moved from `recall.rs` (e4437f4d).
+    // opener: `recall::optional_read`, the savepoint on the page's own stamped
+    // read that the review-state read runs in.
     (
         "epigraph-service/src/recall_context.rs",
         "recall_with_context_core",
-        &["spawn_recall_audit", "spawn_recall_audit"],
+        &[
+            "recall::optional_read",
+            "spawn_recall_audit",
+            "spawn_recall_audit",
+        ],
     ),
     // write: `ClaimRepository::create_strict_signed`, `ClaimRepository::update_labels_conn`,
     // `claims::emit_verb_edge_best_effort` (the AUTHORED edge, and the `cites` edge onto the
@@ -2016,11 +2075,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // write: `emit_verb_edge_best_effort` (the AUTHORED edge, with the novelty
     // gate's telemetry since backlog c9e81bb0; `create_claim_idempotent` now
     // delegates here). (This entry and the next are keyed by their
-    // service-crate path since backlog 371bd58a moved them.)
+    // service-crate path since backlog 371bd58a moved them.) no SQL on a table:
+    // `CandidateStateRepository::arm_candidate_writes` / `disarm_candidate_writes`,
+    // a `set_config` around a staged claim's INSERT.
     (
         "epigraph-service/src/claims.rs",
         "create_claim_idempotent_gated",
-        &["emit_verb_edge_best_effort"],
+        &[
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
+            "emit_verb_edge_best_effort",
+        ],
     ),
     // write: `ClaimRepository::update_truth_value_conn`.
     (
@@ -2290,7 +2355,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // caller's authority on the same stamped transaction with its own viewer:
     // `workflow_authority.rs::ReporterAuthority`) and
     // `require_outsider_write_group` (reads `epigraph_writer_group()`, the
-    // session's own write group, no tenant row).
+    // session's own write group, no tenant row). no row: `lock_outcome_companion`
+    // takes the advisory lock of the reporter's own companion.
     (
         "workflow_hierarchical.rs",
         "do_report_hierarchical_outcome_as",
@@ -2298,6 +2364,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "BehavioralExecutionRepository::create_reported",
             "require_outsider_write_group",
             "standing",
+            "workflow_outcome::lock_outcome_companion",
         ],
     ),
     // stamped: `WorkflowRunRepository::find_own` (migration 425's `workflow_runs`,
@@ -2382,6 +2449,9 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `workflow_authority::require_workflow_authority` now takes the viewer (its own entry).
     // write: `record_ingest_embed_opt_out`, the row's `embed_opt_out` on the ingest's own
     // transaction (migration 382), returning the row's one flag.
+    // authority: `workflow_authority::plan_admin_act`, whether the token's own client
+    // record still grants `claims:admin` to the caller, which the plan definers check
+    // again on the write. It reads no content; untenanted: `oauth_clients`.
     (
         "workflow_ingest.rs",
         "execute_workflow_ingest_with_inserted",
@@ -2393,6 +2463,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "epigraph_ingest_executor::record_caller_authorship",
             "record_ingest_embed_opt_out",
             "workflow_authority::audit_admin_workflow_write",
+            "workflow_authority::plan_admin_act",
             "workflow_authority::record_caller_workflow_write",
         ],
     ),
@@ -2514,7 +2585,8 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // `claim_helper::begin_author_stamped_tx`; authority:
     // `foreign_attach::is_foreign_public_claim`. The dispatch probe is
     // `WorkflowRepository::viewer_reads_row` on the caller's `read_as` (backlog 4cbd4192 removed
-    // the no-ScopedPool `WorkflowRepository::exists` fallback on `server.pool`).
+    // the no-ScopedPool `WorkflowRepository::exists` fallback on `server.pool`). no row:
+    // `workflow_outcome::lock_outcome_companion`, as in `do_report_hierarchical_outcome_as`.
     (
         "workflows.rs",
         "report_workflow_outcome",
@@ -2525,6 +2597,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "claim_helper::begin_author_stamped_tx",
             "claim_helper::begin_author_stamped_tx",
             "foreign_attach::is_foreign_public_claim",
+            "workflow_outcome::lock_outcome_companion",
         ],
     ),
     // no SQL: `workflow_ingest::embed_created_workflow_claims`,

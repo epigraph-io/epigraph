@@ -169,6 +169,26 @@ async fn applied_seal_plan(pool: &PgPool, world: &fx::World, seeds: &[Uuid]) -> 
     ] {
         assert!(blanked.contains(needle), "{needle:?}: {blanked}");
     }
+    let stays = effects
+        .stays_plaintext
+        .expect("the seal preview must say what stays in plaintext")
+        .join("\n");
+    for needle in [
+        "a former group of the claim still holds",
+        "properties of the edges",
+        "provenance-log rows about those edges",
+        "is not searched for",
+        "audit record of an admin edit made before the seal keeps the claim's labels and properties",
+        "readable to the admin who made it and to instance admins",
+    ] {
+        assert!(stays.contains(needle), "{needle:?}: {stays}");
+    }
+    let clusters = effects
+        .deletes_clusters
+        .expect("the seal preview must say that whole clusters go");
+    for needle in ["every member", "outside this plan included"] {
+        assert!(clusters.contains(needle), "{needle:?}: {clusters}");
+    }
 
     let plan = preview.0.plan_id;
     let scoped = fx::scoped(pool).await;
@@ -289,7 +309,7 @@ async fn query_seal_manifest(
     plan: Uuid,
     query: routes::ManifestQuery,
 ) -> Result<routes::SealManifest, ApiError> {
-    let state = fx::split_state(pool).await;
+    let state = fx::signing_state(pool).await;
     routes::seal_manifest(
         epigraph_api::middleware::bearer::ViewerExtractor(
             epigraph_db::visibility::Viewer::resolve(pool, world.actor)
@@ -311,7 +331,7 @@ async fn post_seal_commit(
     plan: Uuid,
     body: routes::SealCommitRequest,
 ) -> Result<routes::CommitResponse, ApiError> {
-    let state = fx::split_state(pool).await;
+    let state = fx::signing_state(pool).await;
     routes::seal_commit(
         epigraph_api::middleware::bearer::ViewerExtractor(
             epigraph_db::visibility::Viewer::resolve(pool, world.actor)
@@ -1635,7 +1655,7 @@ async fn fetch_unseal_manifest_page(
     cursor: Option<Uuid>,
     limit: Option<i64>,
 ) -> routes::UnsealManifest {
-    let state = fx::split_state(pool).await;
+    let state = fx::signing_state(pool).await;
     routes::unseal_manifest(
         epigraph_api::middleware::bearer::ViewerExtractor(
             epigraph_db::visibility::Viewer::resolve(pool, world.actor)
@@ -1730,7 +1750,7 @@ async fn post_unseal_commit(
     plan: Uuid,
     body: routes::UnsealCommitRequest,
 ) -> Result<routes::CommitResponse, ApiError> {
-    let state = fx::split_state(pool).await;
+    let state = fx::signing_state(pool).await;
     routes::unseal_commit(
         epigraph_api::middleware::bearer::ViewerExtractor(
             epigraph_db::visibility::Viewer::resolve(pool, world.actor)
@@ -3587,14 +3607,6 @@ fn the_preview_names_exactly_the_tables_whose_writer_owned_rows_the_seal_keeps()
     );
 }
 
-/// Tables the seal deletes from that the preview does not name, with why. A row
-/// here is a decision, not a default.
-const SEAL_DELETES_OUTSIDE_THE_PREVIEW: &[(&str, &str)] = &[(
-    "cluster_centroids",
-    "an aggregate over member claims, recomputed by the next clustering run; not a row derived \
-     from one claim's text",
-)];
-
 /// The preview names every table a REAL seal deletes from, and no other.
 ///
 /// `routes::SEAL_DESTROYS` is what the operator is told a seal destroys. It is
@@ -3639,15 +3651,14 @@ async fn the_preview_names_exactly_the_tables_the_seal_deletes(pool: PgPool) {
             .expect("read the recorded DELETEs")
             .into_iter()
             .collect();
-    let accounted: std::collections::BTreeSet<String> = routes::SEAL_DESTROYS
+    let told: std::collections::BTreeSet<String> = routes::SEAL_DESTROYS
         .iter()
         .copied()
-        .chain(SEAL_DELETES_OUTSIDE_THE_PREVIEW.iter().map(|(t, _)| *t))
         .map(str::to_string)
         .collect();
     assert_eq!(
-        accounted, deleted,
-        "left: what the preview (or a stated exception) names; right: what the seal deleted from"
+        told, deleted,
+        "left: what the preview names; right: what the seal deleted from"
     );
 }
 
@@ -4728,6 +4739,181 @@ async fn an_evidence_row_in_flight_at_the_commit_makes_it_stale(pool: PgPool) {
     .await
     .expect("count plaintext evidence");
     assert_eq!(plain, 0);
+}
+
+/// An OAuth client for provenance rows to name.
+async fn ledger_client(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO oauth_clients (client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, created_at, updated_at) \
+         VALUES (gen_random_uuid()::text, 'ledger-writer', 'human', ARRAY['claims:write'], \
+                 ARRAY['claims:write'], 'active', now(), now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("an oauth client")
+}
+
+/// A patch row about `claim` in the provenance ledger.
+async fn ledger_patch(pool: &PgPool, claim: Uuid, payload: &serde_json::Value) {
+    let client = ledger_client(pool).await;
+    epigraph_db::ProvenanceRepository::append(
+        pool,
+        "claim",
+        claim,
+        "patch",
+        client,
+        client,
+        &[client],
+        "auto_policy",
+        &[7; 32],
+        &[],
+        Uuid::new_v4(),
+        &["claims:write".to_string()],
+        Some(payload),
+    )
+    .await
+    .expect("a ledger row");
+}
+
+/// A server that cannot sign serves no seal manifest for a claim with
+/// provenance rows, and opens no such claim for a re-seal it could not finish.
+/// The plain unseal needs no key of the server's.
+#[sqlx::test(migrations = "../../migrations")]
+async fn provenance_rows_are_sealed_and_resealed_only_by_a_server_that_signs(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "with a patch row").await;
+    ledger_patch(&pool, claim, &serde_json::json!([7])).await;
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+
+    let refused = fetch_seal_manifest(&pool, &world, plan)
+        .await
+        .map(|m| m.items.len())
+        .expect_err("no signing key");
+    assert!(
+        matches!(&refused, ApiError::Conflict { reason } if reason.starts_with("SLP03: ")),
+        "{refused:?}"
+    );
+
+    let server = fx::register_server_key(&pool).await;
+    seal_through_routes(&pool, &world, plan, 1).await;
+    let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
+    assert_eq!(manifest.seal_refusal, None, "CALIBRATION");
+
+    // The server now runs with no key; the one it sealed with is on record.
+    sqlx::query(
+        "INSERT INTO agent_keys (agent_id, public_key, key_type, status, valid_from, valid_until) \
+         SELECT id, public_key, 'signing', 'rotated', created_at, clock_timestamp() \
+           FROM agents WHERE id = $1",
+    )
+    .bind(server)
+    .execute(&pool)
+    .await
+    .expect("record the old key");
+    sqlx::query("UPDATE agents SET public_key = decode(repeat('5a', 32), 'hex') WHERE id = $1")
+        .bind(server)
+        .execute(&pool)
+        .await
+        .expect("replace the key");
+    let manifest = fetch_unseal_manifest(&pool, &world, plan).await;
+    let reason = manifest.seal_refusal.as_deref().expect("a refusal");
+    assert!(reason.starts_with("SLP03: "), "{reason}");
+    let refused = post_unseal_commit(&pool, &world, plan, unseal_body(&manifest, true))
+        .await
+        .map(|r| r.committed)
+        .expect_err("a re-seal that could not finish");
+    assert!(
+        matches!(&refused, ApiError::Conflict { reason } if reason.contains("SLP03: ")),
+        "{refused:?}"
+    );
+    assert_eq!(sealed_rows(&pool, &[claim]).await, 1);
+
+    let mut changed = unseal_body(&manifest, false);
+    changed.items[0].properties["$sealed_provenance"]["rows"][0]["payload"] =
+        serde_json::json!("[8]");
+    let refused = post_unseal_commit(&pool, &world, plan, changed)
+        .await
+        .map(|r| r.committed)
+        .expect_err("not the seal's rows");
+    assert!(
+        matches!(&refused, ApiError::Conflict { reason } if reason.starts_with("SLP01: ")),
+        "{refused:?}"
+    );
+    unseal_through_routes(&pool, &world, plan, 1).await;
+}
+
+/// A provenance row another session is adding when the commit arrives, about
+/// the claim or about its evidence, is waited for and then seen: the seal takes
+/// no ledger row the client did not encrypt.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_ledger_row_in_flight_at_the_commit_makes_it_stale(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    make_keyed(&pool, world.target_group).await;
+    let claim = seed_subject(&pool, &world, "a subject that gains a ledger row").await;
+    let evidence: Uuid = sqlx::query_scalar("SELECT id FROM evidence WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the subject's evidence");
+    let plan = applied_seal_plan(&pool, &world, &[claim]).await;
+    let client = ledger_client(&pool).await;
+    fx::register_server_key(&pool).await;
+
+    for (kind, record) in [("claim", claim), ("evidence", evidence)] {
+        let manifest = fetch_seal_manifest(&pool, &world, plan)
+            .await
+            .expect("seal manifest");
+        let body = seal_body(&manifest).await;
+
+        let mut writer = pool.begin().await.expect("begin the ledger writer");
+        let row: Uuid = sqlx::query_scalar(
+            "INSERT INTO provenance_log \
+                 (record_type, record_id, action, submitted_by, principal_id, \
+                  authorization_chain, authorization_type, content_hash, provenance_sig, \
+                  token_jti, scopes_used, patch_payload) \
+             VALUES ($1, $2, 'patch', $3, $3, ARRAY[$3], 'auto_policy', '\\x07'::bytea, \
+                     '\\x'::bytea, gen_random_uuid(), ARRAY['claims:write'], '[7]') RETURNING id",
+        )
+        .bind(kind)
+        .bind(record)
+        .bind(client)
+        .fetch_one(&mut *writer)
+        .await
+        .expect("a ledger row, uncommitted");
+        let commit = until_it_waits(&pool, post_seal_commit(&pool, &world, plan, body)).await;
+        writer.commit().await.expect("the ledger row commits first");
+
+        let err = in_time("the commit, once the other writer was done", commit)
+            .await
+            .expect_err("the set grew");
+        assert!(
+            matches!(&err, ApiError::Conflict { reason } if reason.contains("digest")),
+            "{kind}: expected a stale-digest 409, got {err:?}"
+        );
+        assert_eq!(sealed_rows(&pool, &[claim]).await, 0, "{kind}");
+        let kept: bool = sqlx::query_scalar(
+            "SELECT patch_payload = '[7]' AND content_hash = '\\x07' FROM provenance_log \
+              WHERE id = $1",
+        )
+        .bind(row)
+        .fetch_one(&pool)
+        .await
+        .expect("the late row");
+        assert!(kept, "{kind}: a refused commit changes no ledger row");
+    }
+
+    // CONTROL: a fresh manifest carries both rows, and the seal takes them.
+    seal_through_routes(&pool, &world, plan, 1).await;
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provenance_log \
+          WHERE record_id = ANY($1) AND patch_payload = '[7]'",
+    )
+    .bind(vec![claim, evidence])
+    .fetch_one(&pool)
+    .await
+    .expect("count the ledger rows");
+    assert_eq!(open, 0);
 }
 
 /// A commit delivered twice seals once and says so.

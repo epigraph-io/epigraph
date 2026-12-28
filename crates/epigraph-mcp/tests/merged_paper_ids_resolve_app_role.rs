@@ -257,7 +257,7 @@ async fn a_merged_papers_old_id_resolves_for_its_group_until_the_merge_is_revert
         "a stranger countersigning the old id gets the unknown-id answer"
     );
 
-    sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'merged by mistake')")
+    sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'different_documents')")
         .bind(merge)
         .execute(&pool)
         .await

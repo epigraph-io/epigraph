@@ -36,7 +36,9 @@ fn app() -> axum::Router {
             "postgres://test_dummy:test_dummy@localhost/test_dummy",
         );
     }
-    let state = AppState::new(config()).with_providers(Arc::new(ProviderRegistry::default()));
+    let state = AppState::new(config())
+        .with_dev_jwt_fallback()
+        .with_providers(Arc::new(ProviderRegistry::default()));
     create_router(state)
 }
 
@@ -156,6 +158,7 @@ async fn a_rate_limited_oauth_response_is_not_cacheable() {
         enable_global_limit: false,
     });
     let state = AppState::new(config())
+        .with_dev_jwt_fallback()
         .with_providers(Arc::new(ProviderRegistry::default()))
         .with_rate_limiter(limiter);
     let app = create_router(state);
@@ -217,6 +220,7 @@ fn pkce_challenge(verifier: &str) -> String {
 /// validation cannot drift from the secret the issuing AppState actually used.
 async fn db_app(pool: PgPool) -> (axum::Router, PgPool, Arc<JwtConfig>) {
     let state = AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
         .with_providers(Arc::new(ProviderRegistry::default()));
     let jwt = state.jwt_config.clone();
     let app = create_router(state);
@@ -665,7 +669,9 @@ async fn both_metadata_documents_advertise_every_mcp_tool_scope() {
 
 fn app_with_jwt(cfg: epigraph_api::oauth::JwtConfig) -> axum::Router {
     let _ = app(); // sets the dummy DATABASE_URL the state needs
-    let mut state = AppState::new(config()).with_providers(Arc::new(ProviderRegistry::default()));
+    let mut state = AppState::new(config())
+        .with_dev_jwt_fallback()
+        .with_providers(Arc::new(ProviderRegistry::default()));
     state.jwt_config = Arc::new(cfg);
     create_router(state)
 }
@@ -824,7 +830,9 @@ async fn db_app_with_google(pool: PgPool) -> (axum::Router, PgPool, ProviderFixt
             Some(provider as Arc<dyn epigraph_api::oauth::providers::OidcRedirectFlow>),
         )
         .expect("register google");
-    let state = AppState::with_db(pool.clone(), config()).with_providers(Arc::new(registry));
+    let state = AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
+        .with_providers(Arc::new(registry));
     let app = create_router(state);
     (app, pool, fx)
 }
@@ -1282,8 +1290,11 @@ async fn the_consent_page_cannot_be_framed_or_cached(pool: PgPool) {
             Some(provider as Arc<dyn epigraph_api::oauth::providers::OidcRedirectFlow>),
         )
         .expect("register google");
-    let app =
-        create_router(AppState::with_db(pool.clone(), config()).with_providers(Arc::new(registry)));
+    let app = create_router(
+        AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
+            .with_providers(Arc::new(registry)),
+    );
 
     let google_state = format!("gstate_{}", Uuid::new_v4().simple());
     AuthorizeSessionRepository::create(
@@ -1340,8 +1351,11 @@ async fn app_with_google_token_endpoint(
             Some(provider as Arc<dyn epigraph_api::oauth::providers::OidcRedirectFlow>),
         )
         .expect("register google");
-    let app =
-        create_router(AppState::with_db(pool.clone(), config()).with_providers(Arc::new(registry)));
+    let app = create_router(
+        AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
+            .with_providers(Arc::new(registry)),
+    );
     (app, fx)
 }
 
@@ -1574,6 +1588,7 @@ const CODEX_CALLBACK: &str = "http://127.0.0.1:53682/callback/Xq3vT0aBk9Lm";
 async fn dcr_accepts_loopback_redirects_for_native_clients(pool: PgPool) {
     let app = create_router(
         AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
             .with_providers(Arc::new(ProviderRegistry::default())),
     );
     for uri in [
@@ -1664,8 +1679,11 @@ async fn loopback_authorize_app(
             Some(provider as Arc<dyn epigraph_api::oauth::providers::OidcRedirectFlow>),
         )
         .expect("register google");
-    let app =
-        create_router(AppState::with_db(pool.clone(), config()).with_providers(Arc::new(registry)));
+    let app = create_router(
+        AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
+            .with_providers(Arc::new(registry)),
+    );
     let (client_id, _uuid) = seed_active_human_client(pool, &["claims:read".to_string()]).await;
     sqlx::query("UPDATE oauth_clients SET redirect_uris = $2 WHERE client_id = $1")
         .bind(&client_id)
@@ -1816,6 +1834,7 @@ async fn consent_page_with_origins(
         .expect("register google");
     let app = create_router(
         AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
             .with_providers(Arc::new(registry))
             .with_oauth_redirect_origins(origins),
     );
@@ -1907,7 +1926,9 @@ fn dcr_body(redirect_uri: &str) -> serde_json::Value {
 #[sqlx::test(migrations = "../../migrations")]
 async fn dcr_accepts_a_configured_origin_and_refuses_an_unlisted_one(pool: PgPool) {
     let configured = create_router(
-        AppState::with_db(pool.clone(), config()).with_oauth_redirect_origins(partner_origins()),
+        AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
+            .with_oauth_redirect_origins(partner_origins()),
     );
     let (status, body) = post_json2(
         configured.clone(),
@@ -1931,7 +1952,7 @@ async fn dcr_accepts_a_configured_origin_and_refuses_an_unlisted_one(pool: PgPoo
     }
 
     let (status, body) = post_json2(
-        create_router(AppState::with_db(pool.clone(), config())),
+        create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback()),
         "/oauth/register",
         dcr_body(PARTNER_CALLBACK),
     )
@@ -1983,7 +2004,7 @@ fn chatgpt_dcr_body(redirect_uri: &str) -> serde_json::Value {
 /// refused with 400).
 #[sqlx::test(migrations = "../../migrations")]
 async fn dcr_accepts_chatgpt_callbacks(pool: PgPool) {
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
     for uri in [CHATGPT_REDIRECT, CHATGPT_CALLBACK] {
         let (status, body) =
             post_json2(app.clone(), "/oauth/register", chatgpt_dcr_body(uri)).await;
@@ -2138,6 +2159,7 @@ async fn app_signing_in_a_user(
         .expect("register google");
     let app = create_router(
         AppState::with_db(pool.clone(), config())
+            .with_dev_jwt_fallback()
             .with_providers(Arc::new(registry))
             .with_oauth_redirect_origins(origins),
     );
@@ -2470,6 +2492,7 @@ fn config_with_base(base: &str) -> ApiConfig {
 #[sqlx::test(migrations = "../../migrations")]
 async fn authorization_responses_identify_the_issuer(pool: PgPool) {
     let state = AppState::with_db(pool.clone(), config_with_base("https://test.example/"))
+        .with_dev_jwt_fallback()
         .with_providers(Arc::new(ProviderRegistry::default()));
     let app = create_router(state);
 
@@ -2516,7 +2539,7 @@ async fn authorization_responses_identify_the_issuer(pool: PgPool) {
 /// any of the allowlist runs (axum's JSON extractor 422).
 #[sqlx::test(migrations = "../../migrations")]
 async fn dcr_without_a_client_name_registers(pool: PgPool) {
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
     let mut body = chatgpt_dcr_body(CHATGPT_REDIRECT);
     body.as_object_mut().unwrap().remove("client_name");
     let (status, reg) = post_json2(app.clone(), "/oauth/register", body).await;

@@ -510,7 +510,7 @@ impl From<sqlx::Error> for DbError {
 // What a caller is told of [`DbError::is_deadlock`] and by
 // [`lock_conflict_refusal`]. Defined with the code both answers carry, in the
 // crate that also builds without a database.
-pub use epigraph_core::lock_conflict::{DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
+pub use epigraph_core::lock_conflict::{BULK_CLAIMS_RETRY, DEADLOCK_RETRY, LOCK_CONFLICT_RETRY};
 
 /// The refusal that says [`LOCK_CONFLICT_RETRY`]: the state refusal the
 /// publish and share acts answer a lost lock conflict with.
@@ -519,6 +519,18 @@ pub fn lock_conflict_refusal() -> DbError {
     DbError::Refused {
         kind: RefusalKind::State,
         message: LOCK_CONFLICT_RETRY.to_string(),
+    }
+}
+
+/// The refusal that says [`BULK_CLAIMS_RETRY`]: a run of many new claims that
+/// waited too long for its share of the lock table. A lock conflict like
+/// [`lock_conflict_refusal`], in words of its own
+/// ([`DbError::is_lock_conflict_refusal`] is `true` for both).
+#[must_use]
+pub fn bulk_claims_refusal() -> DbError {
+    DbError::Refused {
+        kind: RefusalKind::State,
+        message: BULK_CLAIMS_RETRY.to_string(),
     }
 }
 
@@ -552,6 +564,35 @@ pub fn is_lock_conflict(e: &sqlx::Error) -> bool {
     e.as_database_error()
         .and_then(sqlx::error::DatabaseError::code)
         .is_some_and(|c| matches!(c.as_ref(), "40P01" | "55P03"))
+}
+
+/// Whether PostgreSQL ended a statement because it waited too long: `55P03` (a
+/// session's `lock_timeout`), or `57014` when it was the `statement_timeout`. A
+/// statement an operator cancelled has `57014` too and is not one: only its
+/// text tells the two apart.
+///
+/// Only for a statement that does nothing long but wait for a lock: another
+/// one's `57014` says that it was slow, and sending it again would not help.
+#[must_use]
+pub fn is_lock_wait_timeout(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .is_some_and(|db| match db.code().as_deref() {
+            Some("55P03") => true,
+            Some("57014") => !db.message().contains("user request"),
+            _ => false,
+        })
+}
+
+/// `e`, from a statement that only waits for a lock, as the refusal its caller
+/// can retry ([`lock_conflict_refusal`]) when the wait took too long
+/// ([`is_lock_wait_timeout`]); a deadlock and any other error keep their own.
+#[must_use]
+pub fn lock_wait_error(e: sqlx::Error) -> DbError {
+    if is_lock_wait_timeout(&e) {
+        lock_conflict_refusal()
+    } else {
+        DbError::from(e)
+    }
 }
 
 impl DbError {
@@ -615,6 +656,17 @@ impl DbError {
     #[must_use]
     pub fn is_lock_conflict(&self) -> bool {
         matches!(self, Self::QueryFailed { source } if is_lock_conflict(source))
+    }
+
+    /// `true` for the refusal of a write that waited too long for a lock
+    /// ([`lock_conflict_refusal`], [`bulk_claims_refusal`]). A front end that
+    /// adds its own words to an error, or answers it as a fault, sends this one
+    /// as it is: a client knows it by its whole text
+    /// ([`epigraph_core::lock_conflict::is_answer`]).
+    #[must_use]
+    pub fn is_lock_conflict_refusal(&self) -> bool {
+        matches!(self, Self::Refused { message, .. }
+            if epigraph_core::lock_conflict::is_answer(message))
     }
 
     /// `true` when the statement gave way to a concurrent transaction: a lock
@@ -688,6 +740,36 @@ impl DbError {
                 .is_some_and(|c| c.code == refusal_codes::DECOMPOSES_TO_ROOT_ATTACH_REFUSED))
     }
 
+    /// The answer to a live write of a claim or link (`what`) that is already
+    /// staged and waiting for review as `id` (migration 417): nothing was
+    /// written, and the candidate is not committed by being asserted again. A
+    /// state refusal, so HTTP answers 409 and MCP an invalid request, both
+    /// with this text. Built only from a row the caller's session can see.
+    #[must_use]
+    pub fn waiting_candidate(what: &str, id: Uuid) -> Self {
+        Self::Refused {
+            kind: RefusalKind::State,
+            message: format!(
+                "{WAITING_CANDIDATE_PREFIX}{id}: this {what} is staged and not yet decided, so \
+                 nothing was written; commit or reject the candidate first"
+            ),
+        }
+    }
+
+    /// The candidate named by a [`Self::waiting_candidate`] refusal.
+    #[must_use]
+    pub fn waiting_candidate_id(&self) -> Option<Uuid> {
+        let Self::Refused { message, .. } = self else {
+            return None;
+        };
+        message
+            .strip_prefix(WAITING_CANDIDATE_PREFIX)?
+            .split(':')
+            .next()?
+            .parse()
+            .ok()
+    }
+
     /// `true` for migration 482's refusal of a link between two public claims
     /// whose source claim belongs to a group the session does not write
     /// (`LNK01`). A batch writer that wires many edges (a document ingest,
@@ -701,6 +783,14 @@ impl DbError {
         matches!(self, Self::Refused { message, .. }
             if refusal_codes::message_code(message)
                 == Some(refusal_codes::SOURCE_CLAIM_LINK_REFUSED))
+    }
+
+    /// `true` for the `LNK01` that is about the ORDER of two claims alone
+    /// ([`refusal_codes::is_plan_order_text`], migration 523).
+    #[must_use]
+    pub fn is_plan_order_refusal(&self) -> bool {
+        matches!(self, Self::Refused { message, .. }
+            if refusal_codes::is_plan_order_text(message))
     }
 
     /// `true` for a plan definer's refusal of what it was asked to write
@@ -726,6 +816,9 @@ impl DbError {
                 .contains(&message.as_str()))
     }
 }
+
+/// How a [`DbError::waiting_candidate`] refusal begins; the id follows.
+const WAITING_CANDIDATE_PREFIX: &str = "a candidate is waiting for review: ";
 
 impl From<serde_json::Error> for DbError {
     fn from(err: serde_json::Error) -> Self {
@@ -965,6 +1058,28 @@ mod tests {
                 "{code} {message:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_waiting_candidate_refusal_names_its_candidate() {
+        let id = Uuid::from_u128(7);
+        let refusal = DbError::waiting_candidate("link", id);
+        assert_eq!(refusal.waiting_candidate_id(), Some(id));
+        assert!(matches!(
+            refusal,
+            DbError::Refused {
+                kind: RefusalKind::State,
+                ..
+            }
+        ));
+        assert_eq!(
+            DbError::Refused {
+                kind: RefusalKind::State,
+                message: format!("another refusal: {id}"),
+            }
+            .waiting_candidate_id(),
+            None
+        );
     }
 
     #[test]

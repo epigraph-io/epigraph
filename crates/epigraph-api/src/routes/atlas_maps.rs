@@ -596,6 +596,9 @@ pub async fn atlas_map_theme_claims(
             .await?
         }
     };
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &page, &[])
+            .await?;
     crate::routes::finish_scoped_read(read, "atlas_map_theme_claims").await?;
     let (links, links_truncated) = capped_links(found);
     Ok(private_json(MapThemeClaimsResponse {
@@ -603,7 +606,10 @@ pub async fn atlas_map_theme_claims(
         next_cursor: last
             .filter(|_| rows.len() >= limit as usize)
             .map(|c| c.encode()),
-        claims: rows.into_iter().map(ClaimSummary::from).collect(),
+        claims: rows
+            .into_iter()
+            .map(|c| ClaimSummary::of(c, &uncommitted))
+            .collect(),
         links,
         links_truncated,
     }))

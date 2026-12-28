@@ -114,6 +114,7 @@ pub mod role_assignment;
 pub mod rulings_docket;
 pub mod run;
 pub mod scoped_belief;
+pub mod seal_ledger;
 pub mod seal_map_rows;
 pub mod security_event;
 pub mod seed_posture;
@@ -132,6 +133,7 @@ pub mod workflow_execution;
 pub mod workflow_outcome_metrics;
 pub mod workflow_portability;
 pub mod workflow_run;
+pub mod workflow_visibility;
 pub mod write_record;
 
 // Re-export all repositories for convenience
@@ -195,27 +197,29 @@ pub use authored_by::{
     PromptSnapshotAudience, PROMPT_SNAPSHOT_AUDIENCE,
 };
 pub use candidate_state::{
-    CandidateDecision, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
+    CandidateDecision, CandidateKind, CandidateQueueRow, CandidateStateRepository, DecidedEdge,
+    LiveTwin, UncommittedRows,
 };
 pub use challenge::{ChallengeRepository, ChallengeRow, GapChallengeRow};
 pub use claim::{
-    carries_dedup_identity_key, is_telemetry_shaped, reserved_edge_property_refusal,
-    workflow_source_edge_refusal, AdminClaimAction, AdminClaimWrite, AdminToken,
-    BeliefBoundedClaimHit, BeliefSort, BetaTrackInput, ClaimBeliefColumns, ClaimDispute,
-    ClaimEmbeddingHit, ClaimListFilter, ClaimNeighbor, ClaimPairDistance, ClaimRepository,
-    ClaimSortField, ClaimSortOrder, ConsolidateEdgeMigration, ConsolidateMode, ConsolidateResult,
-    CreatedWindow, DedupRepair, DedupReversal, DedupRevert, DuplicateProvenance, EdgeTenancy,
-    EmbeddingPage, EmbeddingSeedScope, EvolveStepResult, FlatPage, FlatRanking,
-    FrameClaimBeliefHit, GraphExpansionHit, GroundedNeighbor, HybridCandidates, HybridHit,
-    HybridPage, LabelQuery, LevelAndSourceType, LineageHead, MarkedDuplicateRow, MarkedDuplicates,
-    MovedBba, NearestClaimHit, PatchClaimDiff, PatchClaimInput, PromotionStanding,
-    SemanticFlatPage, SemanticSelectedClaim, SortDirection, SupersedeActor, SupersedeCause,
-    SupersedeEdgeMigration, SupersedeTool, SweepCandidate, UnmarkedDuplicate,
-    CONSOLIDATE_MAX_SOURCES, CONSOLIDATE_MIN_SOURCES, DEDUP_IDENTITY_KEY_RESERVED,
-    DEDUP_IDENTITY_SETTING, DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP,
-    EXPANSION_RELATIONSHIPS, NOT_EMBED_OPTED_OUT_PLAN_CLAIM, RESERVED_EDGE_PROPERTIES,
-    SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY, SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS,
-    TEXT_LOCK_HOLDER,
+    carries_dedup_identity_key, claim_sealed_code, either_sealed_conn, is_telemetry_shaped,
+    reserved_edge_property_refusal, workflow_source_edge_refusal, AdminClaimAction,
+    AdminClaimWrite, AdminToken, BeliefBoundedClaimHit, BeliefSort, BetaTrackInput,
+    ClaimBeliefColumns, ClaimDispute, ClaimEmbeddingHit, ClaimListFilter, ClaimNeighbor,
+    ClaimPairDistance, ClaimRepository, ClaimSortField, ClaimSortOrder, ConsolidateEdgeMigration,
+    ConsolidateMode, ConsolidateResult, CreatedWindow, DedupRepair, DedupReversal, DedupRevert,
+    DuplicateProvenance, EdgeTenancy, EmbeddingPage, EmbeddingSeedScope, EvolveStepResult,
+    FlatPage, FlatRanking, FrameClaimBeliefHit, GraphExpansionHit, GroundedNeighbor,
+    HybridCandidates, HybridHit, HybridPage, LabelQuery, LevelAndSourceType, LineageHead,
+    MarkedDuplicate, MarkedDuplicateRow, MarkedDuplicates, MovedBba, NearestClaimHit,
+    PatchClaimDiff, PatchClaimInput, PromotionStanding, SemanticFlatPage, SemanticSelectedClaim,
+    SortDirection, SupersedeActor, SupersedeCause, SupersedeEdgeMigration, SupersedeTool,
+    SweepCandidate, UnmarkedDuplicate, CLAIM_SEALED, CONSOLIDATE_MAX_SOURCES,
+    CONSOLIDATE_MIN_SOURCES, DEDUP_IDENTITY_KEY_RESERVED, DEDUP_IDENTITY_SETTING,
+    DUPLICATE_IDENTITY_PROPERTY, DUPLICATE_IDENTITY_RELATIONSHIP, EXPANSION_RELATIONSHIPS,
+    NOT_EMBED_OPTED_OUT_PLAN_CLAIM, REASON_WITHHELD_KEY, REASON_WITHHELD_NOTICE,
+    RESERVED_EDGE_PROPERTIES, SUPERSEDE_ACT_KEY_RESERVED, SUPERSEDE_ACT_PROPERTY,
+    SUPERSEDE_ACT_SETTING, SUPERSEDE_ACT_TOOLS, TEXT_LOCK_HOLDER,
 };
 pub use claim_context::{
     ClaimContextRepository, ContextClaimRow, ContextEdgeRow, ContextEdgeTally, ContextPage,
@@ -251,8 +255,9 @@ pub use claim_theme::{
 };
 pub use claim_version::{ClaimVersionRepository, ClaimVersionRow};
 pub use claim_visibility::{
-    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome, NarrowTo,
-    PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome, WriteTenancyReport,
+    preview_refusal, AuthorOutcome, ChoiceResolution, DefaultGroupSetting, NarrowOutcome,
+    NarrowRun, NarrowTo, PrivateReason, ResolvedWriteDecl, TeamWriteGrant, VisibilityActOutcome,
+    WriteTenancyReport,
 };
 pub use claim_withdrawal::{
     ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND,
@@ -309,7 +314,7 @@ pub use graph_view::{
     SubgraphEvidenceRow, SubgraphTraceRow,
 };
 pub use hypothesis::HypothesisRepository;
-pub use ingest_author::IngestAuthorRepository;
+pub use ingest_author::{IngestAuthorRepository, MayCredit};
 pub use ingest_written::{
     create_ingest_author_edge_if_absent_conn, create_ingest_written_edge_if_absent_conn,
     ingest_written_by_sql, ingest_written_edge_sql, record_author_replacement_signed_conn,
@@ -415,6 +420,10 @@ pub use system_agent::{SystemAgentLookup, SystemAgentRepository, SystemAgentRole
 pub use workflow_execution::{WorkflowExecutionRepository, WorkflowExecutionRow};
 pub use workflow_portability::{PortabilityFilter, PortabilityMarker, StoredPortability};
 pub use workflow_run::{WorkflowRunRepository, WorkflowRunRow};
+pub use workflow_visibility::{
+    unreadable_parts_left_out, workflow_refusal, workflow_undo_needs_own_sign_in,
+    WorkflowPlanToShare, WorkflowRowOutcome,
+};
 
 /// Compare what a write could SEE with what it CHANGED, and refuse loudly when
 /// row security left a row it had to change as it was.

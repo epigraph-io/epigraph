@@ -4938,7 +4938,7 @@ async fn a_repeat_an_author_merge_closed_follows_a_paper_merge(pool: PgPool) {
         let mut at = public;
         for (step, merged) in [Some(d.node), Some(n), None].into_iter().enumerate() {
             if step == back_at {
-                sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'not the same work')")
+                sqlx::query("SELECT public.epigraph_revert_paper_merge($1, 'rollback')")
                     .bind(papers)
                     .execute(&pool)
                     .await

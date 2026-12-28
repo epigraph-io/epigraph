@@ -62,6 +62,11 @@ pub struct DedupResponse {
     pub duplicate_id: Uuid,
     pub canonical_id: Uuid,
     pub mode: &'static str,
+    /// Present when a reason was given and not kept, because one of the two
+    /// claims is sealed: it says so. The act itself stands, and its record
+    /// carries `reason_withheld` in place of the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_withheld: Option<&'static str>,
     /// The administrative cascade that follows the dedup (migration 117):
     /// `status` is `applied`, `deferred` (no maintenance connection; the dedup
     /// itself committed) or `failed`, with its `security_events` row id.
@@ -119,6 +124,11 @@ pub struct RetractResponse {
     pub edge_id: Uuid,
     /// `retraction`.
     pub mode: &'static str,
+    /// Present when a reason was given and not kept, because one of the two
+    /// claims is sealed: it says so. The act itself stands, and its record
+    /// carries `reason_withheld` in place of the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_withheld: Option<&'static str>,
     /// The administrative cascade that follows the retraction (migration
     /// 398): `applied`, `deferred` (no maintenance connection; the act itself
     /// committed) or `failed`, with its `security_events` row id.
@@ -213,6 +223,10 @@ pub struct ClaimVersion {
     pub created_at: DateTime<Utc>,
     /// The ID of the claim that superseded this one (forward link)
     pub superseded_by: Option<Uuid>,
+    /// `candidate` or `rejected` while this version is not committed
+    /// (migration 417), absent once it is
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// Response for a version history query
@@ -259,7 +273,8 @@ pub struct VersionHistoryResponse {
 ///   are indistinguishable)
 /// - 409 Conflict: the claim is already superseded (operator ruling R-55), or
 ///   it is sealed (`SEAL01`): a sealed claim is superseded only by an encrypted
-///   successor, and this route stores its replacement in plaintext
+///   successor, and this route stores its replacement in plaintext; or it is
+///   waiting for review or was rejected in review
 /// - 201 Created: New claim created successfully
 #[cfg(feature = "db")]
 #[utoipa::path(
@@ -849,7 +864,8 @@ pub async fn mark_duplicate(
         principal = %principal,
         dup_id = %dup_id,
         canonical_id = %req.canonical_id,
-        reason = req.reason.as_deref().unwrap_or(""),
+        // Whether there is one, not its text: the claims are not read yet.
+        reason_given = req.reason.is_some(),
         "mark_duplicate"
     );
 
@@ -941,7 +957,7 @@ pub async fn mark_duplicate(
     .reason(req.reason.as_deref());
     // The identity edge is attested at INSERT with the API's own key (backlog
     // dae795f8), `None` when this API has none configured.
-    ClaimRepository::mark_duplicate_act_attributed_conn(
+    let marked = ClaimRepository::mark_duplicate_act_attributed_conn(
         &mut tx,
         state.edge_signing_key(),
         ClaimId::from_uuid(dup_id),
@@ -958,7 +974,15 @@ pub async fn mark_duplicate(
         Some(req.canonical_id),
     );
     let (mut session, deferred) = admin_session_or_deferral(&state, &mut tx, &trigger).await?;
-    record_mark_duplicate(&mut tx, &auth, principal, dup_id, &req).await;
+    record_mark_duplicate(
+        &mut tx,
+        &auth,
+        principal,
+        dup_id,
+        &req,
+        marked.reason_withheld,
+    )
+    .await;
     tx.commit().await.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit the dedup: {e}"),
     })?;
@@ -988,6 +1012,9 @@ pub async fn mark_duplicate(
         duplicate_id: dup_id,
         canonical_id: req.canonical_id,
         mode: "mark_duplicate",
+        reason_withheld: marked
+            .reason_withheld
+            .then_some(epigraph_db::REASON_WITHHELD_NOTICE),
         cascade,
         belief_cascade,
     }))
@@ -996,6 +1023,8 @@ pub async fn mark_duplicate(
 /// The `provenance_log` row of a dedup, on the act's own transaction: the two
 /// commit together, so the row takes the tenancy the claim has when it is
 /// marked. `content_hash` is 32 zero bytes, as this action always records.
+/// `reason_withheld` is the act's: the row then says that a reason was given
+/// and withheld, and does not carry it.
 ///
 /// Best-effort under a SAVEPOINT, as `WriteRecord` writes an edge's row: a
 /// refused INSERT is logged and leaves the act to commit.
@@ -1006,8 +1035,19 @@ async fn record_mark_duplicate(
     principal: Uuid,
     dup_id: Uuid,
     req: &DedupRequest,
+    reason_withheld: bool,
 ) {
     use sqlx::Acquire as _;
+
+    let mut payload = serde_json::json!({
+        "canonical_id": req.canonical_id,
+        "mode": "mark_duplicate",
+    });
+    if reason_withheld {
+        payload[epigraph_db::REASON_WITHHELD_KEY] = epigraph_db::CLAIM_SEALED.into();
+    } else {
+        payload["reason"] = req.reason.clone().unwrap_or_default().into();
+    }
 
     let mut sp = match conn.begin().await {
         Ok(sp) => sp,
@@ -1029,11 +1069,7 @@ async fn record_mark_duplicate(
         &[],
         auth.jti,
         &auth.scopes,
-        Some(&serde_json::json!({
-            "canonical_id": req.canonical_id,
-            "mode": "mark_duplicate",
-            "reason": req.reason.clone().unwrap_or_default(),
-        })),
+        Some(&payload),
     )
     .await;
     let closed = match &appended {
@@ -1238,6 +1274,9 @@ pub async fn retract_claim(
         retracted_by: act.retracted_by,
         edge_id: act.edge_id,
         mode: "retraction",
+        reason_withheld: act
+            .reason_withheld
+            .then_some(epigraph_db::REASON_WITHHELD_NOTICE),
         cascade,
         belief_cascade,
     }))
@@ -1633,6 +1672,11 @@ pub async fn claim_history(
         });
     }
 
+    let ids: Vec<Uuid> = hits.iter().map(|hit| hit.id).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &ids, &[])
+            .await?;
+
     // `superseded_by` comes from `claims.supersedes` (see
     // `ClaimVersionHit::superseded_by`), NOT from the position of the next row.
     // Positional inference is wrong on a forked chain — `mark_duplicate` points
@@ -1658,6 +1702,7 @@ pub async fn claim_history(
                 is_current: hit.is_current,
                 created_at: hit.created_at,
                 superseded_by: hit.superseded_by,
+                candidate_state: uncommitted.state_of(hit.id),
             }
         })
         .collect();

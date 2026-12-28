@@ -172,6 +172,87 @@ async fn the_skeleton_masks_every_claim_the_caller_did_not_name(pool: PgPool) {
     );
 }
 
+/// A withdrawn `step_follows`, or one that is not committed, is no successor
+/// (migration 523): the plan-order
+/// readers walk the ones in force, and an outcome report orders a plan as they do.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_withdrawn_order_link_is_no_successor(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "skeleton-withdrawn").await;
+    let workflow = Uuid::new_v4();
+    epigraph_db::WorkflowRepository::insert_root(
+        &pool,
+        workflow,
+        "skeleton-withdrawn",
+        0,
+        "A plan with a withdrawn order link.",
+        None,
+        serde_json::json!({}),
+        epigraph_core::TenancyDecl::inherited(),
+    )
+    .await
+    .expect("insert workflow root");
+    let (a, b) = (claim(&pool, agent, 2).await, claim(&pool, agent, 2).await);
+    for (c, pi) in [(a, 0), (b, 1)] {
+        sqlx::query(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, properties) \
+             VALUES ($1, 'workflow', $2, 'claim', 'executes', jsonb_build_object('plan_index', $3::int))",
+        )
+        .bind(workflow)
+        .bind(c)
+        .bind(pi)
+        .execute(&pool)
+        .await
+        .expect("executes");
+    }
+    let edge: Uuid = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'step_follows') RETURNING id",
+    )
+    .bind(b)
+    .bind(a)
+    .fetch_one(&pool)
+    .await
+    .expect("step_follows");
+    let viewer = epigraph_db::Viewer::resolve(&pool, agent)
+        .await
+        .expect("viewer");
+    // An uncommitted link beside the withdrawn one, in the last case.
+    let uncommitted = "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                          relationship, candidate_state) \
+                       SELECT source_id, source_type, target_id, target_type, relationship, \
+                              'candidate' FROM edges WHERE id = $1";
+    let valid_to = |at: &str| format!("UPDATE edges SET valid_to = {at} WHERE id = $1");
+    for (change, successors, order) in [
+        (valid_to("NULL"), vec![1], [b, a]),
+        (valid_to("now() + interval '1 hour'"), vec![1], [b, a]),
+        (valid_to("now() - interval '1 minute'"), vec![], [a, b]),
+        (uncommitted.to_string(), vec![], [a, b]),
+    ] {
+        sqlx::query(&change)
+            .bind(edge)
+            .execute(&pool)
+            .await
+            .expect(&change);
+        let got: Vec<i32> = sqlx::query_scalar(
+            "SELECT successors FROM public.epigraph_plan_step_skeleton($1, $2) \
+              WHERE claim_id = $3",
+        )
+        .bind(workflow)
+        .bind(vec![a, b])
+        .bind(b)
+        .fetch_one(&pool)
+        .await
+        .expect("skeleton");
+        assert_eq!(got, successors, "{change}");
+        let mut conn = pool.acquire().await.expect("acquire");
+        let steps =
+            epigraph_db::WorkflowRepository::plan_step_claim_ids(&mut conn, &viewer, workflow)
+                .await
+                .expect("plan_step_claim_ids");
+        assert_eq!(steps, order, "{change}: what a report indexes");
+    }
+}
+
 async fn catalog(pool: &PgPool) -> BTreeSet<String> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT 'rel ' || c.relname || ' ' || c.relkind::text \

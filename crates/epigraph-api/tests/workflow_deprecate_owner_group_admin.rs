@@ -69,7 +69,7 @@ async fn router(pool: &PgPool, harness: Harness) -> axum::Router {
                 .expect("app-role ScopedPool")
         }
     };
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback();
     state
         .load_entity_type_cache()
         .await

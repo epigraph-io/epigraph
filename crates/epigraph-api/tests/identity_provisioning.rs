@@ -30,7 +30,7 @@ use uuid::Uuid;
 // =============================================================================
 
 fn app(pool: PgPool) -> axum::Router {
-    create_router(AppState::with_db(pool, ApiConfig::default()))
+    create_router(AppState::with_db(pool, ApiConfig::default()).with_dev_jwt_fallback())
 }
 
 async fn post_json(app: axum::Router, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -354,13 +354,16 @@ async fn a_derived_key_is_refused_by_the_packet_verifier(pool: PgPool) {
     // key_kind='ed25519', so the placeholder is invisible to the verifier and
     // the request is refused as an unregistered signer — never accepted, and
     // never a 500 from feeding a hash output to an Ed25519 verifier.
-    let signing_app = create_router(AppState::with_db(
-        pool.clone(),
-        ApiConfig {
-            require_packet_signatures: true,
-            ..ApiConfig::default()
-        },
-    ));
+    let signing_app = create_router(
+        AppState::with_db(
+            pool.clone(),
+            ApiConfig {
+                require_packet_signatures: true,
+                ..ApiConfig::default()
+            },
+        )
+        .with_dev_jwt_fallback(),
+    );
 
     let packet = json!({
         "claim": {

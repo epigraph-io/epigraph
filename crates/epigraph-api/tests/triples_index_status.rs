@@ -233,3 +233,46 @@ async fn query_triples_refuses_a_min_confidence_outside_the_unit_interval(pool: 
         assert_eq!(v["count"], serde_json::json!(count), "for {ok}: {v}");
     }
 }
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// The facts of a claim that waits for review, or was rejected, are left out
+/// of both reads, and are back once it is committed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_the_facts_of_committed_claims_are_served(pool: PgPool) {
+    let (triple, subject) = seed_public_triple(&pool).await;
+    let claim: Uuid = sqlx::query_scalar("SELECT claim_id FROM triples WHERE id = $1")
+        .bind(triple)
+        .fetch_one(&pool)
+        .await
+        .expect("the triple's claim");
+    for (review, count) in [("candidate", 0), ("rejected", 0), ("committed", 1)] {
+        set_review_state(&pool, claim, review).await;
+        let v = query(&pool, request(None, None)).await.expect("query");
+        assert_eq!(v["count"], serde_json::json!(count), "{review}: {v}");
+        let v = entity_neighborhood(
+            ViewerExtractor(public_viewer(&pool).await),
+            State(state(&pool).await),
+            Path(subject),
+        )
+        .await
+        .map(|r| serde_json::to_value(r.0).expect("serialize response"))
+        .expect("neighborhood");
+        assert_eq!(v["count"], serde_json::json!(count), "{review}: {v}");
+    }
+}

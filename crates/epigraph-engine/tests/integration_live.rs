@@ -9,10 +9,14 @@ use uuid::Uuid;
 
 // ── Test harness (Task 1) ─────────────────────────────────────────────────
 
+/// `None` is reported as a skip, so a migration that fails must panic instead.
 async fn get_pool() -> Option<PgPool> {
     let url = std::env::var("DATABASE_URL").ok()?;
     let pool = PgPool::connect(&url).await.ok()?;
-    sqlx::migrate!("../../migrations").run(&pool).await.ok()?;
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .expect("migrate the test database");
     Some(pool)
 }
 

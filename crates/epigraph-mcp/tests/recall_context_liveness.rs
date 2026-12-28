@@ -358,3 +358,200 @@ async fn recall_context_returns_no_superseded_claim_and_no_retracted_corroborate
         violations.join("\n  ")
     );
 }
+
+/// The five legs that walk `decomposes_to` cross only an edge in force. Each
+/// leg has a live edge, one whose `valid_to` has passed and one whose
+/// `valid_to` is still ahead; every claim is current, so the edge alone decides.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_context_does_not_cross_a_retired_decomposition(pool: PgPool) {
+    const LIVE: Option<&str> = None;
+    const RETIRED: Option<&str> = Some("-1 second");
+    const SCHEDULED: Option<&str> = Some("1 hour");
+    async fn parent_of(pool: &PgPool, parent: Uuid, child: Uuid, offset: Option<&str>) {
+        edge(pool, parent, child, "decomposes_to", false).await;
+        sqlx::query(
+            "UPDATE edges SET valid_to = now() + $3::interval \
+              WHERE source_id = $1 AND target_id = $2 AND relationship = 'decomposes_to'",
+        )
+        .bind(parent)
+        .bind(child)
+        .bind(offset)
+        .execute(pool)
+        .await
+        .expect("set valid_to");
+    }
+
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "retired-links").await;
+    let viewer = fixture::public_viewer(&pool).await;
+
+    // 3. One hit per state of the section edge.
+    let p = claim(&pool, agent, "retired: hit p", 2, None).await;
+    let past = claim(&pool, agent, "retired: hit with a retired section", 2, None).await;
+    let ahead = claim(&pool, agent, "retired: hit with a scheduled one", 2, None).await;
+    let section = claim(&pool, agent, "retired: section of p", 1, None).await;
+    let other = claim(&pool, agent, "retired: section of the others", 1, None).await;
+    parent_of(&pool, section, p, LIVE).await;
+    parent_of(&pool, other, past, RETIRED).await;
+    parent_of(&pool, other, ahead, SCHEDULED).await;
+
+    // 4, 5, 6. Atoms of p, other parents of its live atom, siblings of p.
+    // 10. Parents of an atom the live atom supports.
+    let atom = claim(&pool, agent, "retired: the live atom", 3, None).await;
+    parent_of(&pool, p, atom, LIVE).await;
+    let outside = claim(&pool, agent, "retired: the outside atom", 3, None).await;
+    edge(&pool, atom, outside, "supports", false).await;
+    let (mut atoms, mut bridges, mut siblings, mut outside_parents) =
+        (vec![atom], Vec::new(), Vec::new(), Vec::new());
+    for (name, offset) in [("live", LIVE), ("past", RETIRED), ("ahead", SCHEDULED)] {
+        let a = claim(&pool, agent, &format!("retired: atom {name}"), 3, None).await;
+        let b = claim(&pool, agent, &format!("retired: bridge {name}"), 2, None).await;
+        let s = claim(&pool, agent, &format!("retired: sibling {name}"), 2, None).await;
+        let o = claim(&pool, agent, &format!("retired: outside {name}"), 2, None).await;
+        parent_of(&pool, p, a, offset).await;
+        parent_of(&pool, b, atom, offset).await;
+        parent_of(&pool, section, s, offset).await;
+        parent_of(&pool, o, outside, offset).await;
+        if offset != RETIRED {
+            atoms.push(a);
+            bridges.push(b);
+            siblings.push(s);
+            outside_parents.push(o);
+        }
+    }
+
+    let ctx = fetch_batched_context(&pool, &viewer, &[p, past, ahead], 50, 50, 50)
+        .await
+        .expect("fetch_batched_context");
+    let mut violations: Vec<String> = Vec::new();
+    for (leg, hit, want) in [
+        ("section, live edge", p, set([section])),
+        ("section, retired edge", past, set([])),
+        ("section, scheduled edge", ahead, set([other])),
+    ] {
+        let got = set(ctx.section_meta.get(&hit).map(|s| s.section_id));
+        check(&mut violations, leg, got, want);
+    }
+    let served = ctx.atoms_by_paragraph.get(&p).cloned().unwrap_or_default();
+    check(
+        &mut violations,
+        "atoms",
+        set(served.iter().map(|a| a.atom_id)),
+        set(atoms),
+    );
+    check(
+        &mut violations,
+        "bridge parents",
+        set(served
+            .iter()
+            .filter(|a| a.atom_id == atom)
+            .flat_map(|a| a.bridge_to_paragraphs.iter().copied())),
+        set(bridges),
+    );
+    check(
+        &mut violations,
+        "siblings",
+        set(ctx
+            .siblings_by_paragraph
+            .get(&p)
+            .into_iter()
+            .flatten()
+            .map(|s| s.paragraph_id)),
+        set(siblings),
+    );
+    check(
+        &mut violations,
+        "parents of the outside atom",
+        set(ctx
+            .paragraphs_by_atom
+            .get(&outside)
+            .into_iter()
+            .flatten()
+            .copied()),
+        set(outside_parents),
+    );
+    let totals = (
+        ctx.atoms_total_by_paragraph.get(&p),
+        ctx.siblings_total_by_paragraph.get(&p),
+    );
+    if totals != (Some(&3), Some(&2)) {
+        violations.push(format!("atom and sibling totals of p: got {totals:?}"));
+    }
+    assert!(
+        violations.is_empty(),
+        "recall context crossed a retired decomposition, or dropped one in force:\n  {}",
+        violations.join("\n  ")
+    );
+}
+
+/// A link that waits for review, and a committed link to a claim that waits,
+/// are not a hit's context either (migration 417).
+#[sqlx::test(migrations = "../../migrations")]
+async fn recall_context_returns_no_candidate_link_or_neighbour(pool: PgPool) {
+    let (agent, _group) = fixture::seed_agent_with_group(&pool, "candidates").await;
+    let viewer = fixture::public_viewer(&pool).await;
+    let p = claim(&pool, agent, "candidates: paragraph", 2, None).await;
+    let atom = claim(&pool, agent, "candidates: atom", 3, None).await;
+    edge(&pool, p, atom, "decomposes_to", false).await;
+    // The bridge leg follows atom-to-atom links only, so the atom's three
+    // neighbours are atoms and the paragraph's are paragraphs.
+    let mut live = Vec::new();
+    for (from, level, relationships) in [
+        (p, 2, &["corroborates", "contradicts"][..]),
+        (atom, 3, &["supports"][..]),
+    ] {
+        let committed = claim(
+            &pool,
+            agent,
+            &format!("candidates: live {level}"),
+            level,
+            None,
+        )
+        .await;
+        let linked = claim(
+            &pool,
+            agent,
+            &format!("candidates: linked {level}"),
+            level,
+            None,
+        )
+        .await;
+        let waiting: Uuid = sqlx::query_scalar(
+            "INSERT INTO claims (content, content_hash, truth_value, agent_id, visibility, \
+                                 owner_group_id, properties, candidate_state) \
+             SELECT content || ' waiting', sha256(id::text::bytea), 0.5, agent_id, \
+                    visibility, owner_group_id, properties, 'candidate' \
+               FROM claims WHERE id = $1 RETURNING id",
+        )
+        .bind(committed)
+        .fetch_one(&pool)
+        .await
+        .expect("a waiting claim");
+        for relationship in relationships {
+            edge(&pool, from, committed, relationship, false).await;
+            edge(&pool, from, waiting, relationship, false).await;
+            sqlx::query(
+                "INSERT INTO edges (source_id, source_type, target_id, target_type, \
+                                    relationship, candidate_state) \
+                 VALUES ($1, 'claim', $2, 'claim', $3, 'candidate')",
+            )
+            .bind(from)
+            .bind(linked)
+            .bind(relationship)
+            .execute(&pool)
+            .await
+            .expect("a waiting link");
+        }
+        live.push(committed);
+    }
+
+    let ctx = fetch_batched_context(&pool, &viewer, &[p], 50, 50, 50)
+        .await
+        .expect("fetch_batched_context");
+    let corroborates = ctx.corroborates_by_paragraph.get(&p).into_iter().flatten();
+    assert_eq!(set(corroborates.map(|c| c.claim_id)), set([live[0]]));
+    assert_eq!(ctx.corroborates_total_by_paragraph.get(&p), Some(&1));
+    let epistemic = ctx.epistemic_edges_by_paragraph.get(&p).into_iter();
+    assert_eq!(set(epistemic.flatten().map(|c| c.claim_id)), set([live[0]]));
+    let bridges = ctx.atom_atom_links_by_atom.get(&atom).into_iter().flatten();
+    assert_eq!(set(bridges.map(|(b, _)| *b)), set([live[1]]));
+}

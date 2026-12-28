@@ -46,7 +46,7 @@ jobs:
   # What runs where is decided by .github/scripts/test-shard.py, which is also
   # what the `plan` job runs to PROVE that the shards of a package cover each
   # of its test targets exactly once. Adding a test file needs no edit here:
-  # it is dealt to a shard by name. Adding a crate needs none either: it lands
+  # test-shard.py deals it to a shard. Adding a crate needs none either: it lands
   # in `workspace-rest`, which is selected by exclusion.
   #
   # `test` (below) is the single required check. It fails unless every shard
@@ -56,7 +56,7 @@ jobs:
   #
   # ON A PULL REQUEST ONLY THE AFFECTED SHARDS RUN. The org's GitHub-hosted
   # runners are capped at 20 concurrent jobs for every PR together, and the
-  # full plan is 17 shards plus the other jobs, so one PR running everything
+  # full plan is 24 shards plus the other jobs, so one PR running everything
   # fills the whole cap and queues its last few jobs. `plan` diffs the PR against its base and keeps
   # the shards of the packages the change can affect: packages with changed
   # files, everything that depends on them, and the test targets whose source
@@ -83,9 +83,10 @@ jobs:
   #   * runs: plan (the planner's unit tests and the coverage check), lint
   #     (clippy over every target, which is the workspace type-check, fmt,
   #     no-db check, SQLite graph), ONE source-scans shard over
-  #     test-shard.py LIGHT_TARGETS (the cross-crate ratchets and registers
-  #     parallel PRs break, on a database migrated from empty, so a broken
-  #     migration still fails), the gate job, secrets and
+  #     every test target that only reads files, which test-shard.py finds by
+  #     itself, and its LIGHT_TARGETS (the cross-crate registers parallel PRs
+  #     break, on a database migrated from empty, so a broken migration still
+  #     fails), the gate job, secrets and
   #     commit-message-lint;
   #   * skipped: every other shard, test-extra, lint-features, kanban,
   #     python, audit and layout-digest-arm64 (and the MSRV and cargo-deny
@@ -208,7 +209,7 @@ jobs:
     # a fork can edit this line too).
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON(needs.plan.outputs.runs_on) }}
     # A package shard is planned at 40-65 minutes on a typical runner (setup
-    # and build ~17, tests 25-45). 90 bounds a hang with a named cause and
+    # and build ~17, tests 20-45). 90 bounds a hang with a named cause and
     # leaves room for a slow runner; if a shard approaches it, add a shard in
     # test-shard.py instead of raising this.
     timeout-minutes: 90

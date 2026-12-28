@@ -28,7 +28,8 @@ pub struct EvidenceTypeCount {
     pub count: i64,
 }
 
-/// Repository for the agent epistemic-profile reads.
+/// Repository for the agent epistemic-profile reads. Both take committed claims
+/// only: a waiting or a rejected claim is not part of the agent's record.
 pub struct AgentProfileRepository;
 
 impl AgentProfileRepository {
@@ -40,8 +41,8 @@ impl AgentProfileRepository {
         viewer: &crate::visibility::Viewer,
         agent_id: Uuid,
     ) -> Result<Vec<AgentClaimProfileRow>, DbError> {
-        // The `edges` marker is in the LEFT JOIN's ON clause (a WHERE-clause
-        // marker would null-filter it into an inner join), and the pre-existing
+        // The `edges` marker and the `valid_to` check are in the LEFT JOIN's ON
+        // clause (in the WHERE clause either would drop the agent's own claims), and the pre-existing
         // OR is parenthesised so the claim predicate ANDs with the whole
         // disjunction rather than only its right arm.
         let sql = viewer.splice(
@@ -52,9 +53,11 @@ impl AgentProfileRepository {
             LEFT JOIN edges e ON e.source_id = c.id AND e.source_type = 'claim'
                               AND e.target_id = $1 AND e.target_type = 'agent'
                               AND e.relationship IN ('attributed_to', 'ATTRIBUTED_TO', 'ORIGINATED_BY')
+                              AND (e.valid_to IS NULL OR e.valid_to > now())
                               /* {EDGE_VISIBILITY:e} */
             WHERE (c.agent_id = $1 OR e.id IS NOT NULL)
               /* {VISIBILITY:c} */
+              AND c.candidate_state = 'committed'
             ORDER BY c.created_at DESC
             "#,
             2,
@@ -68,7 +71,8 @@ impl AgentProfileRepository {
         Ok(rows)
     }
 
-    /// Get evidence type distribution for an agent's claims
+    /// Get evidence type distribution for an agent's claims, over the evidence
+    /// links in force.
     #[instrument(skip(executor, viewer))]
     pub async fn get_agent_evidence_distribution<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
@@ -82,8 +86,9 @@ impl AgentProfileRepository {
             JOIN edges e ON e.source_id = ev.id AND e.source_type = 'evidence'
                         AND e.target_type = 'claim'
                         AND e.relationship IN ('supports', 'SUPPORTS', 'uses_evidence')
-            JOIN claims c ON e.target_id = c.id
+            JOIN claims c ON e.target_id = c.id AND c.candidate_state = 'committed'
             WHERE c.agent_id = $1
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {VISIBILITY:ev} */ /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */
             GROUP BY ev.evidence_type
             ORDER BY count DESC

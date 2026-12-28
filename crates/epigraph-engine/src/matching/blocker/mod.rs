@@ -216,6 +216,8 @@ pub async fn union_block_detailed(
 /// Keep only pairs whose BOTH endpoints are eligible to match. One batched
 /// query over the distinct claim ids. A claim is ineligible when
 ///
+/// * it waits for review or was rejected (migration 417). Always applied; a
+///   waiting claim is a seed once it is committed, and finds its pairs then;
 /// * it is a structural node: its `properties->>'level'` is one of
 ///   [`epigraph_db::repos::match_candidate::STRUCTURAL_LEVELS`] (thesis,
 ///   section, paragraph). Always applied: a

@@ -119,7 +119,7 @@ async fn clients_for(pool: &PgPool, client_id: &str) -> Vec<(String, Vec<String>
 
 #[sqlx::test(migrations = "../../migrations")]
 async fn registering_an_agent_mints_no_login_without_an_admin_login_request(pool: PgPool) {
-    let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+    let mut state = AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(viewer_fixture::scoped_pool(&pool).await);
     let (writer_client, writer_agent) = caller(&pool, "bulk-ingester").await;
     let writer = token(&state, writer_client, writer_agent, &["agents:write"]);
@@ -211,7 +211,7 @@ async fn registering_an_agent_mints_no_login_without_an_admin_login_request(pool
 /// is created. The same name without a login is only a display name.
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_login_under_a_canonical_client_name_is_refused(pool: PgPool) {
-    let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+    let mut state = AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(viewer_fixture::scoped_pool(&pool).await);
     let (client, agent) = caller(&pool, "admin").await;
     let access = token(&state, client, agent, &["agents:write", "claims:admin"]);
@@ -269,7 +269,7 @@ async fn re_registering_an_existing_key_does_not_read_back_its_private_profile(p
     )
     .await
     .expect("ScopedPool");
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback();
     let (writer_client, writer_agent) = caller(&pool, "outsider-writer").await;
     let writer = token(&state, writer_client, writer_agent, &["agents:write"]);
     let (admin_client, admin_agent) = caller(&pool, "admin").await;

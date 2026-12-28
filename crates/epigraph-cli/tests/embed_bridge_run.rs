@@ -130,3 +130,64 @@ async fn a_failed_model_call_makes_the_exit_status_non_zero(pool: PgPool) {
     assert!(r.stdout.contains("Found 1 candidate pairs"), "{}", r.show());
     assert_eq!(r.code, Some(1), "{}", r.show());
 }
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// A claim that waits for review, or was rejected, is one end of no candidate
+/// pair, on either side; the committed pair is the control.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_committed_claims_are_candidates(pool: PgPool) {
+    let (agent, _) = fixture::seed_agent_with_group(&pool, "embed-bridge").await;
+    public(&pool, agent, "bridge pair one, left", 0, 0.0).await;
+    public(&pool, agent, "bridge pair one, right", 0, 0.01).await;
+    for (i, (state, first)) in [
+        ("candidate", true),
+        ("candidate", false),
+        ("rejected", true),
+        ("rejected", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let axis = 10 * (i + 1);
+        let mut pair = [
+            public(
+                &pool,
+                agent,
+                &format!("bridge pair {axis}, left"),
+                axis,
+                0.0,
+            )
+            .await,
+            public(
+                &pool,
+                agent,
+                &format!("bridge pair {axis}, right"),
+                axis,
+                0.01,
+            )
+            .await,
+        ];
+        // The query orders a pair by id: hold each side in turn.
+        pair.sort();
+        set_review_state(&pool, pair[usize::from(!first)], state).await;
+    }
+    let r = run(&pool, &["--dry-run", "--provider", "mock"], None).await;
+    assert_eq!(r.code, Some(0), "{}", r.show());
+    assert!(r.stdout.contains("Found 1 candidate pairs"), "{}", r.show());
+}

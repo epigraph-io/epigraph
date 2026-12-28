@@ -72,6 +72,7 @@ async fn app_scoped(pool: &PgPool) -> ScopedPool {
 
 async fn api_state(pool: &PgPool) -> AppState {
     let state = AppState::with_scoped_pool(app_scoped(pool).await, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_run_tokens(RunTokens::On);
     state
         .load_entity_type_cache()

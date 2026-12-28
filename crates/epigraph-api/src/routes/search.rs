@@ -349,9 +349,14 @@ pub struct SemanticSearchResult {
     /// emission semantics as `theme_id`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster_id: Option<Uuid>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
-/// A graph neighbor of a search result, providing epistemic context
+/// A graph neighbor of a search result, providing epistemic context: a
+/// committed claim over a committed link
 #[derive(Debug, Serialize)]
 pub struct GraphNeighbor {
     /// The neighbor claim ID
@@ -1620,6 +1625,14 @@ pub async fn semantic_search(
                 .await
                 .unwrap_or_default();
 
+                let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+                    &mut read,
+                    &viewer,
+                    &selected_claim_ids,
+                    &[],
+                )
+                .await?;
+
                 // Group neighbors by the selected claim they connect to
                 let mut neighbor_map: HashMap<Uuid, Vec<GraphNeighbor>> = HashMap::new();
                 for row in neighbor_rows {
@@ -1668,6 +1681,7 @@ pub async fn semantic_search(
                             graph_neighbors: neighbors,
                             theme_id: row.theme_id,
                             cluster_id: row.cluster_id,
+                            candidate_state: uncommitted.state_of(claim_id),
                         }
                     })
                     .collect();
@@ -1801,6 +1815,10 @@ pub async fn semantic_search(
         let full_page = rows.len() == page_limit;
         rows.truncate(limit);
         let keys: Vec<(f64, Uuid)> = rows.iter().map(|r| (r.distance, r.claim_id)).collect();
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.claim_id).collect();
+        let uncommitted =
+            epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &ids, &[])
+                .await?;
 
         // Step 3: Convert rows to response DTOs. Every pinned hit is in the
         // pinned theme by construction, so it says so.
@@ -1818,6 +1836,7 @@ pub async fn semantic_search(
                 graph_neighbors: None,
                 theme_id: theme_filter,
                 cluster_id: None,
+                candidate_state: uncommitted.state_of(row.claim_id),
             })
             .collect();
 
@@ -1964,6 +1983,7 @@ mod tests {
                 graph_neighbors: None,
                 theme_id: None,
                 cluster_id: None,
+                candidate_state: None,
             }],
             total: 1,
             query_time_ms: 15,
@@ -1997,6 +2017,7 @@ mod tests {
             graph_neighbors: None,
             theme_id: None,
             cluster_id: None,
+            candidate_state: None,
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -2030,6 +2051,7 @@ mod tests {
             graph_neighbors: None,
             theme_id: Some(theme_id),
             cluster_id: Some(cluster_id),
+            candidate_state: None,
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -2464,6 +2486,7 @@ mod tests {
             ),
             theme_id: Some(Uuid::new_v4()),
             cluster_id: Some(Uuid::new_v4()),
+            candidate_state: Some("candidate".to_string()),
         }
     }
 

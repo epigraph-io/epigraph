@@ -28,6 +28,10 @@ struct ChainNode {
     labels: Vec<String>,
     is_current: bool,
     depth: i32,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -202,6 +206,12 @@ async fn chain_result(
     .await
     .map_err(internal_error)?;
 
+    let ids: Vec<uuid::Uuid> = chain.nodes.iter().map(|n| n.id).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, viewer, &ids, &[])
+            .await
+            .map_err(internal_error)?;
+
     let response = ChainResponse {
         root: chain.root.to_string(),
         nodes: chain
@@ -214,6 +224,7 @@ async fn chain_result(
                 labels: n.labels,
                 is_current: n.is_current,
                 depth: n.depth,
+                candidate_state: uncommitted.state_of(n.id),
             })
             .collect(),
         edges: chain

@@ -116,6 +116,7 @@ async fn app(pool: &PgPool) -> (axum::Router, Texts) {
             .expect("app-role ScopedPool");
     let texts: Texts = Arc::default();
     let state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_embedding_service(Arc::new(WordSetEmbedder(texts.clone())));
     state
         .load_entity_type_cache()

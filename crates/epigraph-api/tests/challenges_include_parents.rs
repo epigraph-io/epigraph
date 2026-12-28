@@ -56,7 +56,7 @@ async fn app_role_scoped(pool: &PgPool) -> ScopedPool {
 async fn spawn_app(pool: &PgPool) -> (SocketAddr, oneshot::Sender<()>) {
     let scoped = app_role_scoped(pool).await;
     let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     let app = epigraph_api::routes::create_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

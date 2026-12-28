@@ -182,7 +182,8 @@ async fn world(pool: &PgPool) -> World {
         "PREMISE: the principal writes the other group"
     );
 
-    let state = AppState::with_scoped_pool(app_scoped(pool).await, ApiConfig::default());
+    let state = AppState::with_scoped_pool(app_scoped(pool).await, ApiConfig::default())
+        .with_dev_jwt_fallback();
     let client = Uuid::new_v4();
     let token = token(&state, client, principal);
     World {

@@ -2823,6 +2823,10 @@ pub struct FindWorkflowResult {
     /// the default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// Flat results: `candidate` (waiting for review) or `rejected` (migration
+    /// 417); absent on a committed workflow claim and on hierarchical results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// The promotion gate's verdict on a workflow variant as discovery shows it.
@@ -2972,6 +2976,10 @@ pub struct NeighborhoodEdge {
     /// database clock at read time (backlog c7b9d39f). Only
     /// `include_retired: true` returns such an edge.
     pub retired: bool,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3013,6 +3021,10 @@ pub struct TraverseNode {
     /// one `recall` reports as `belief_score` for the same claim and caller.
     pub belief_score: Option<f64>,
     pub depth: i32,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3020,6 +3032,10 @@ pub struct TraverseEdge {
     pub source_id: String,
     pub target_id: String,
     pub relationship: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3122,6 +3138,10 @@ pub struct DsEvidenceResponse {
 #[derive(Debug, Serialize)]
 pub struct BeliefResponse {
     pub claim_id: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
     pub belief: f64,
     pub plausibility: f64,
     pub ignorance: f64,
@@ -3172,6 +3192,10 @@ pub struct ScopedBeliefResponse {
     pub mass_on_conflict: f64,
     pub mass_on_missing: f64,
     pub pignistic_prob: Option<f64>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3181,6 +3205,10 @@ pub struct DivergenceResponse {
     pub bayesian_posterior: f64,
     pub kl_divergence: f64,
     pub computed_at: String,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 // ── Claim mutation ──
@@ -3191,7 +3219,7 @@ pub struct MarkDuplicateParams {
     pub claim_id: String,
     #[schemars(description = "UUID of the canonical claim")]
     pub canonical_id: String,
-    #[schemars(description = "Reason for marking duplicate")]
+    #[schemars(description = "Reason for marking duplicate; not kept when either claim is sealed")]
     pub reason: Option<String>,
 }
 
@@ -3204,7 +3232,8 @@ pub struct RetractClaimParams {
     )]
     pub retracted_by: String,
     #[schemars(
-        description = "Why the claim is retracted (required; recorded on the retracted_by edge)"
+        description = "Why the claim is retracted (required; recorded on the retracted_by edge, \
+                       not kept when either claim is sealed)"
     )]
     pub reason: String,
 }
@@ -3578,6 +3607,12 @@ pub struct ShareClaimsWithTeamParams {
     pub selection: Option<SelectionParams>,
 
     #[schemars(
+        description = "Instead of claim_ids or selection: the UUID of a hierarchical workflow (any generation). Shares the WHOLE workflow: every generation's row, its edges, and every thesis, phase and step claim, with every version of its steps, so the team can find and run it, and its writers can add and change steps. All or nothing: refused if any of them may not move. Its execution records and outcome reports go with it, except the ones their reporter owns. Its level-3 operation atoms go too when only this workflow uses them; one (or a version of one) that another workflow or a document also uses, or that you may not share, stays and is listed in plan.workflow.operation_atoms_left. Also moves a workflow whose claims are already the team's and whose row was left behind."
+    )]
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+
+    #[schemars(
         description = "true (the DEFAULT): change nothing and return the plan ({claims, boundaries, capped}) the call would carry out and, when it would run, its effects (edges_widened, edges_kept, evidence_moved, evidence_kept, revisions_left_behind, undo), measured by running it and rolling it back. false: do it. Show the person the preview before you send false."
     )]
     #[serde(default)]
@@ -3600,31 +3635,64 @@ pub struct ShareClaimsWithTeamParams {
     pub reason: String,
 }
 
-/// `narrow_claims` (migration 396, backlog c83619e4).
+/// `narrow_claims` (migration 396, backlog c83619e4). An unknown field is refused,
+/// so that one this build does not know never turns a rehearsal into an act.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NarrowClaimsParams {
     #[schemars(
-        description = "UUIDs to narrow (1 to 500): claims you or an agent you operate wrote, or ones your own share or publicize moved. All or nothing."
+        description = "UUIDs to narrow (1 to 500): claims you or an agent you operate wrote, or ones your own share or publicize moved. All or nothing. May be empty with workflow_ids."
     )]
+    #[serde(default)]
     pub claim_ids: Vec<String>,
+
+    #[schemars(
+        description = "Only with to: \"private\": UUIDs of workflows your own share_claims_with_team moved into a team (undo.workflow_ids of that call), to take back with their claims. If one cannot go back, nothing changes. A workflow whose claims you take back on your own sign-in without naming it goes back too when it can, and is listed in workflows when it cannot."
+    )]
+    #[serde(default)]
+    pub workflow_ids: Vec<String>,
 
     #[schemars(
         description = "\"group\": take PUBLIC claims back to their owning group (the inverse of publicize_claims; you must be a live member of that group). \"private\": take TEAM claims back to your home group (the inverse of share_claims_with_team). A public claim goes to \"group\" first."
     )]
     pub to: String,
 
-    #[schemars(description = "Why. Required, and recorded in the claim.narrowed audit event.")]
-    pub reason: String,
+    #[schemars(
+        description = "Why; recorded in the claim.narrowed audit event. Required to act. Leave it out with dry_run: true, which refuses it: a server too old to know dry_run then refuses the call instead of acting."
+    )]
+    #[serde(default)]
+    pub reason: Option<String>,
+
+    #[schemars(
+        description = "true: say what would happen, including which author names would be hidden, and change nothing. Default false: the call acts."
+    )]
+    #[serde(default)]
+    pub dry_run: Option<bool>,
 }
 
 /// The response of `narrow_claims`.
 #[derive(Debug, Serialize)]
 pub struct NarrowClaimsResponse {
+    /// Whether this was a dry run: nothing was changed, and `results` and
+    /// `authors` say what would happen.
+    pub dry_run: bool,
     pub results: Vec<NarrowClaimsItem>,
     /// Saved revisions of these claims that are still with the wider audience;
     /// narrow them too to take the history back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
+    /// The workflows these claims are the plan of: `returned`, or still with
+    /// the team and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
+    /// When a workflow's rows moved: whether some of its parts were left out
+    /// because the caller may not read them. Never how many, or which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
+    /// The authors your publicize or share had made readable with these claims:
+    /// `hidden`, or `kept` with why (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3715,6 +3783,14 @@ pub struct VisibilityActResponse {
     /// Saved revisions you read that the new audience cannot open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<uuid::Uuid>,
+    /// A share's workflows: `shared` when the row moved with its plan, or
+    /// still in your home group and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
+    /// When a workflow's rows moved: whether some of its parts were left out
+    /// because the caller may not read them. Never how many, or which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
     /// The authors of what moved: `widened`, `merged` or `kept`; on a dry run,
     /// what would happen to them (`epigraph_db::AuthorOutcome`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -4222,6 +4298,32 @@ pub struct DecideMatchCandidateParams {
         description = "Decision: 'promote' (records the edge the row's verifier_verdict calls for — corroborates for same/paraphrase/overlapping, contradicts for contradicts; refused for distinct) or 'reject'. To undo a promotion use the separate `retire_match_candidate` tool — it requires claims:admin because it withdraws another principal's assertion."
     )]
     pub verdict: String,
+}
+
+/// Params for `list_candidates` (backlog d24e7189).
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListCandidatesParams {
+    #[schemars(description = "Optional: 'claim' or 'edge' to list one kind; both when omitted")]
+    pub kind: Option<String>,
+    #[schemars(description = "Rows per page (default 50, clamped to 1..=500)")]
+    pub limit: Option<i64>,
+    #[schemars(description = "The next_cursor of the page before, to read the next one")]
+    pub after: Option<String>,
+}
+
+/// Params for `decide_candidate_claims` and `decide_candidate_edges`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecideCandidatesParams {
+    #[schemars(
+        description = "1 to 500 candidate UUIDs of this tool's kind, from list_candidates. A repeated id counts once."
+    )]
+    pub ids: Vec<String>,
+    #[schemars(description = "'commit' or 'reject', applied to every id")]
+    pub decision: String,
+    #[schemars(
+        description = "Why, up to 2000 characters, stored with each row. Required to reject; optional to commit."
+    )]
+    pub reason: Option<String>,
 }
 
 /// Params for `retire_match_candidate`.

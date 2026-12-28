@@ -468,7 +468,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // first); the reads are the gated claim's own columns, its agent's
     // properties (agents), neighbour truth values for ids that came from
     // viewer-filtered edges, and best-effort derived rows (the silence
-    // alarm) that reach no response field. narrows: the source count
+    // alarm) that reach no response field. no table: `EdgeRepository::db_now`
+    // (`SELECT now()`, the clock a retired neighbour edge is judged by).
+    // narrows: the source count
     // keeps only the cache-admissible rows of `get_for_claim_frame`, read
     // through the viewer just before it. write (backlog 8fcc36a0): the
     // submission's events INSERT into `events` (no tenancy columns, no row
@@ -480,6 +482,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "submit_evidence",
         &[
             "ConflictDensityRepository::for_frames",
+            "EdgeRepository::db_now",
             "EventRepository::publish_or_log_conn",
             "MassFunctionRepository::store_with_perspective",
             "ScopedBeliefRepository::upsert",
@@ -600,9 +603,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "claims.rs",
         "update_claim",
         &[
+            "ClaimRepository::set_properties_conn",
             "ClaimRepository::update_trace_id_conn",
             "ClaimRepository::update_truth_value_conn",
-            "sqlx::query(UPDATE).execute",
         ],
     ),
     // gated (`write_target_of`) then write, stamped from the author's viewer on
@@ -900,13 +903,18 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // transaction (`WriteRecord`, backlogs 8fcc36a0, 49efaec1).
     (
         "edges.rs",
-        "create_edge",
+        "create_edge_core",
         &[
             "AgentRepository::speaks_for",
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
             "EdgeRepository::create_if_not_exists_signed_conn",
             "EdgeRepository::create_signed_conn",
             "EdgeRepository::create_symmetric_if_absent_row_signed_conn",
             "EdgeRepository::owned_by_session",
+            // backlog d24e7189: the unconditional arm's dedup question, on the
+            // same stamped transaction: does this link wait for review?
+            "EdgeRepository::refuse_waiting_claim_link_conn",
             "WriteRecord::edge_created",
             // backlog b4c2fc2f: the compound-target decomposition test for a
             // `contradicts` / `refutes` edge, read on the caller-stamped
@@ -1431,6 +1439,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "PrivatizationRepository::lock_claims_for_seal_conn",
             "PrivatizationRepository::plan_contains_conn",
             "PrivatizationRepository::record_seal_audit_conn",
+            // The claims this transaction has just restored, read back in it for the
+            // size of their seal; an answer names only ids the request holds.
+            "PrivatizationRepository::seal_commit_rows_conn",
             "PrivatizationRepository::unseal_claims_conn",
             "PrivatizationRepository::unseal_commit_rows_conn",
             "enqueue_reseal_check",
@@ -1719,6 +1730,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "evolve_step",
         &[
             "ClaimRepository::evolve_step_conn",
+            "ClaimRepository::lock_claim_any_visibility",
             "WorkflowRepository::embed_opt_out_any",
             "WorkflowRepository::lock_plans_for_evolve",
             "WorkflowRepository::lock_plans_for_evolve",
@@ -1861,6 +1873,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "create_claim_core",
         &[
             "AgentRepository::get_by_id",
+            "CandidateStateRepository::arm_candidate_writes",
+            "CandidateStateRepository::disarm_candidate_writes",
             "ClaimRepository::create_strict_signed",
             "ClaimRepository::lock_claim_create",
             "ClaimRepository::resolve_write_decl",
@@ -2028,6 +2042,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "write_outcome_companion_in",
         &["AgentRepository::get_by_id"],
     ),
+    // no row: the advisory lock of the caller's own companion, whose author is
+    // the viewer's principal.
+    (
+        "workflows.rs",
+        "lock_outcome_companion_in",
+        &["workflow_outcome::lock_outcome_companion"],
+    ),
     // backlog c831df4a: the step routes and the lineage gate hand the caller's
     // viewer to `workflow_authority`, which reads the target row through it
     // (`WorkflowRepository::tenancy_as_viewer`, viewed) before any answer names
@@ -2073,6 +2094,15 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "epigraph_ingest_executor::delete_step",
             "record_api_caller_workflow_write",
         ],
+    ),
+    // authority: whether the token's own client record still grants
+    // `claims:admin` to the viewer's principal, one boolean the plan definers
+    // check again on the write. untenanted: `oauth_clients`. The ingest itself
+    // is handed the viewer.
+    (
+        "workflows.rs",
+        "execute_admitted_ingest",
+        &["live_admin_grant"],
     ),
     (
         "workflows.rs",

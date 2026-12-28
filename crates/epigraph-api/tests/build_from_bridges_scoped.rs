@@ -62,7 +62,7 @@ mod viewer_fixture;
 /// Both pools are the superuser login: only the spliced predicate filters.
 async fn superuser_router(pool: &PgPool) -> axum::Router {
     let scoped = viewer_fixture::scoped_pool(pool).await;
-    create_router(AppState::with_scoped_pool(scoped, ApiConfig::default()))
+    create_router(AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback())
 }
 
 /// Both pools are `epigraph_app`, as in production.
@@ -82,7 +82,7 @@ async fn app_role_router(pool: &PgPool) -> axum::Router {
             .await
             .expect("app-role ScopedPool");
     let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     create_router(state)
 }

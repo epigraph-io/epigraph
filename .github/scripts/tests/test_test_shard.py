@@ -373,6 +373,39 @@ class SourceScanDetection(unittest.TestCase):
         self.assertEqual(reads()[1], set(ts.WALKERS))
 
 
+class Dealing(unittest.TestCase):
+    """How a sharded package's test targets are spread over its shards."""
+
+    MINUTES = {"unlisted": 1.0, "unit and doc tests": 3.0, "heavy": {"m": 9.0, "z": 4.0}}
+
+    def test_every_target_is_dealt_once_and_the_time_is_even(self):
+        names = [chr(c) for c in range(ord("a"), ord("z") + 1)]
+        hands = ts.deal(names, 4, self.MINUTES)
+        self.assertEqual(sorted(t for h in hands for t in h), names)
+        load = [sum(self.MINUTES["heavy"].get(t, 1.0) for t in h) for h in hands]
+        load[0] += self.MINUTES["unit and doc tests"]
+        self.assertEqual(sum(load), 40.0)
+        self.assertLessEqual(max(load) - min(load), 1.0)
+
+    def test_without_minutes_targets_are_dealt_by_position(self):
+        self.assertEqual(ts.deal(list("abcde"), 2), [["a", "c", "e"], ["b", "d"]])
+
+    def test_a_heavy_name_that_is_no_target_loses_nothing(self):
+        minutes = dict(self.MINUTES, heavy={"gone": 9.0})
+        hands = ts.deal(list("abcde"), 2, minutes)
+        self.assertEqual(sorted(t for h in hands for t in h), list("abcde"))
+
+    def test_the_shards_dealt_by_time_are_planned_even(self):
+        _root, pkgs, shards = workspace()
+        self.assertEqual(set(ts.TARGET_MINUTES), {"epigraph-api", "epigraph-db", "epigraph-mcp"})
+        for package, minutes in ts.TARGET_MINUTES.items():
+            mine = [s for s in shards.values() if s["package"] == package]
+            self.assertEqual(sorted(t for s in mine for t in s["tests"]), ts.targets(pkgs[package])[0])
+            load = [sum(minutes["heavy"].get(t, minutes["unlisted"]) for t in s["tests"]) for s in mine]
+            load[0] += minutes["unit and doc tests"]
+            self.assertLess(max(load) - min(load), 1.0, (package, load))
+
+
 class ScriptLocation(unittest.TestCase):
     """Which workspace the planner plans, in place and as a copy."""
 
@@ -527,7 +560,14 @@ class LightPlan(unittest.TestCase):
         [entry] = d["matrix"]["include"]
         self.assertEqual(entry["shard"], ts.SCANS)
         self.assertFalse(entry["save"])
-        self.assertEqual(json.loads(entry["targets"]), {p: sorted(t) for p, t in ts.LIGHT_TARGETS.items()})
+        got = json.loads(entry["targets"])
+        # Source scans that fix PRs broke without a light run noticing.
+        self.assertIn("no_role_blind_belief_reads", got["epigraph-db"])
+        self.assertIn("readme_bin_classification", got.get("epigraph-cli", []))
+        root, pkgs, _shards = workspace()
+        self.assertEqual(got, {p: sorted(t) for p, t in ts.light_targets(root, pkgs).items()})
+        for package, names in ts.LIGHT_TARGETS.items():
+            self.assertLessEqual(set(names), set(got[package]), package)
         self.assertEqual(
             d["run"],
             {"test-shard": True, "test-extra": False, "lint-features": False, "python": False, "kanban": False},
@@ -605,6 +645,71 @@ class LightPlan(unittest.TestCase):
                 self.assertIn("FAIL LIGHT_TARGETS", out.getvalue())
             finally:
                 ts.LIGHT_TARGETS = saved
+
+
+class SourceOnlyTargets(unittest.TestCase):
+    """The rule that puts a test target in the light plan without a list."""
+
+    READS = 'fn src() -> String { std::fs::read_to_string("src/lib.rs").unwrap() }\n'
+
+    def found(self, **files):
+        """Whether target `t` counts, with tests/t.rs and helpers as given."""
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in files.items():
+                path = os.path.join(root, "crates/x/tests", name.replace("__", "/") + ".rs")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            pkg = {
+                "manifest_path": os.path.join(root, "crates/x/Cargo.toml"),
+                "features": {},
+                "targets": [{"name": "t", "kind": ["test"], "src_path": os.path.join(root, "crates/x/tests/t.rs")}],
+            }
+            return ts.source_only_targets(root, {"x": pkg}) == {"x": ["t"]}
+
+    def test_a_new_source_scan_is_found(self):
+        self.assertTrue(self.found(t=self.READS + "#[test]\nfn a() { src(); }"))
+        self.assertTrue(self.found(t='const M: &str = include_str!("../Cargo.toml");\n#[test]\nfn a() {}'))
+
+        self.assertTrue(self.found(t='#[test]\nfn a() { std::fs::read_dir("src").unwrap(); }'))
+        self.assertTrue(self.found(t='#[test]\nfn a() { h::scan(env!("CARGO_MANIFEST_DIR")); }'))
+
+    def test_a_test_that_reads_no_file_is_not(self):
+        self.assertFalse(self.found(t="#[test]\nfn a() { assert_eq!(1 + 1, 2); }"))
+
+    def test_a_test_that_does_more_than_read_is_not(self):
+        for more in (
+            "#[sqlx::test]\nasync fn a(p: PgPool) {}",
+            '#[sqlx::test(migrations = "../../migrations")]\nasync fn a(p: PgPool) {}',
+            "#[tokio::test]\nasync fn a() {}",
+            "#[test]\nfn a() { rt().block_on(b()); }",
+            '#[test]\nfn a() { std::process::Command::new("sh"); }',
+            "#[test]\nfn a() { tokio::runtime::Handle::current(); }",
+            '#[test]\nfn a() { reqwest::blocking::get("http://x"); }',
+            '#[test]\nfn a() { std::net::TcpListener::bind("127.0.0.1:0"); }',
+        ):
+            self.assertFalse(self.found(t=self.READS + more), more)
+
+    def test_what_a_scan_searches_for_is_not_what_it_does(self):
+        self.assertTrue(self.found(t=self.READS + """#[test]
+            fn a() {
+                // #[sqlx::test]
+                /* #[sqlx::test] */
+                let quote = '"';
+                assert!(!src().contains("#[sqlx::test]") && !src().contains(r#"Command::new("sh")"#));
+            }"""))
+
+    def test_declared_modules_count(self):
+        scan = "#[test]\nfn a() { h::src(); }"
+        reader = "pub " + self.READS
+        self.assertTrue(self.found(t="mod h;\n" + scan, h=reader))
+        self.assertTrue(self.found(t="mod h;\n" + scan, h__mod=reader))
+        self.assertTrue(self.found(t='#[path = "sub/h.rs"]\nmod h;\n' + scan, sub__h=reader))
+        self.assertTrue(self.found(t='#[path = "sub/h.rs"]\npub mod h;\n' + scan, sub__h=reader))
+        self.assertFalse(self.found(t="mod h;\n" + self.READS + scan, h="#[tokio::test]\nasync fn b() {}"))
+        # A module named inside a string literal is not declared.
+        text = self.READS + '#[test]\nfn a() { src(); let s = r#"\nmod h;\n"#; }'
+        self.assertTrue(self.found(t=text, h="#[tokio::test]\nasync fn b() {}"))
 
 
 class PythonGate(unittest.TestCase):

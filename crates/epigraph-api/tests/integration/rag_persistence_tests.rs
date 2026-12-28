@@ -172,7 +172,7 @@ async fn create_test_router(pool: PgPool) -> Router {
     let scoped = epigraph_db::ScopedPool::connect(&url, epigraph_db::SessionGucMode::Session)
         .await
         .expect("connect a scoped pool");
-    let state = AppState::with_scoped_pool(scoped, config);
+    let state = AppState::with_scoped_pool(scoped, config).with_dev_jwt_fallback();
     create_router(state)
 }
 

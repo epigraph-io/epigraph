@@ -27,7 +27,7 @@ async fn create_test_router(pool: PgPool) -> Router {
     )
     .await
     .expect("ScopedPool over the test database");
-    let mut state = AppState::with_db(pool, config);
+    let mut state = AppState::with_db(pool, config).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     create_router(state)
 }
@@ -237,8 +237,8 @@ async fn returns_corroborates_edges_and_pending_candidates(pool: PgPool) {
 // create real CORROBORATES edges.
 // ---------------------------------------------------------------------------
 
-/// Mint a Bearer token against the dev JWT secret (the fallback used by
-/// `default_jwt_config()` in state.rs when `EPIGRAPH_JWT_SECRET` is unset).
+/// Mint a Bearer token against the dev JWT secret (the one
+/// `AppState::with_dev_jwt_fallback` installs).
 /// Same pattern as `integration/embed_on_create_claim.rs::test_bearer_token`.
 fn decide_bearer_token(client_id: Uuid, agent_id: Option<Uuid>, client_type: &str) -> String {
     decide_bearer_token_with_scopes(
@@ -340,7 +340,9 @@ async fn decide_state(pool: PgPool, admin: bool) -> AppState {
     } else {
         scoped
     };
-    AppState::with_scoped_pool(scoped, ApiConfig::default()).with_admin_cascade(admin)
+    AppState::with_scoped_pool(scoped, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_admin_cascade(admin)
 }
 
 async fn post_decide(
@@ -1001,7 +1003,9 @@ async fn app_role_state(pool: &PgPool, admin: bool) -> AppState {
     } else {
         scoped
     };
-    AppState::with_scoped_pool(scoped, ApiConfig::default()).with_admin_cascade(admin)
+    AppState::with_scoped_pool(scoped, ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_admin_cascade(admin)
 }
 
 /// A public claim owned by `group`, authored by `agent`.

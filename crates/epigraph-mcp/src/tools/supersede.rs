@@ -316,7 +316,7 @@ fn claim_act_refusal(
 }
 
 /// Row security's refusal of a supersession, in the words the HTTP route
-/// answers it with (`epigraph_api::errors::write_refused("claim")`).
+/// answers it with (`write_refused("claim")` in `epigraph-api`'s `errors.rs`).
 pub const SUPERSEDE_GROUP_WRITE_REFUSED: &str =
     "no write authority over the group that owns this claim; nothing was written";
 
@@ -787,17 +787,21 @@ pub async fn retract_claim(
         (None, status) => (status, CascadeReport::default()),
     };
 
+    let mut out = serde_json::json!({
+        "retracted_id": act.retracted,
+        "retracted_by": act.retracted_by,
+        "edge_id": act.edge_id,
+        "mode": "retraction",
+        "cascade": cascade,
+        "belief_cascade": belief_cascade,
+    });
+    // `reason` is the reason on record.
+    if !act.reason_withheld {
+        out["reason"] = params.reason.into();
+    }
+    say_reason_withheld(&mut out, act.reason_withheld);
     Ok(CallToolResult::success(vec![ContentBlock::text(
-        serde_json::to_string_pretty(&serde_json::json!({
-            "retracted_id": act.retracted,
-            "retracted_by": act.retracted_by,
-            "edge_id": act.edge_id,
-            "mode": "retraction",
-            "reason": params.reason,
-            "cascade": cascade,
-            "belief_cascade": belief_cascade,
-        }))
-        .map_err(internal_error)?,
+        serde_json::to_string_pretty(&out).map_err(internal_error)?,
     )]))
 }
 
@@ -978,8 +982,9 @@ pub(crate) async fn mark_duplicates_onto(
     let provenance = DuplicateProvenance::new(tool, DuplicateProvenance::RULE_CALLER_ASSERTED)
         .marked_by(Some(caller))
         .reason(reason);
+    let mut withheld = Vec::with_capacity(n);
     for dup in dups {
-        ClaimRepository::mark_duplicate_act_attributed_conn(
+        let marked = ClaimRepository::mark_duplicate_act_attributed_conn(
             &mut tx,
             Some(edge_key),
             ClaimId::from_uuid(*dup),
@@ -988,6 +993,7 @@ pub(crate) async fn mark_duplicates_onto(
         )
         .await
         .map_err(rolled_back)?;
+        withheld.push(marked.reason_withheld);
     }
 
     // 4. One administrative session for every cascade, or every deferral
@@ -1033,7 +1039,7 @@ pub(crate) async fn mark_duplicates_onto(
 
     let mut deferred = deferred.into_iter();
     let mut out = Vec::with_capacity(n);
-    for (dup, trigger) in dups.iter().zip(&triggers) {
+    for ((dup, trigger), reason_withheld) in dups.iter().zip(&triggers).zip(withheld) {
         let (cascade, belief_cascade) = match session.as_mut() {
             Some(session) => {
                 let (conn, v) = session.split();
@@ -1044,13 +1050,15 @@ pub(crate) async fn mark_duplicates_onto(
                 CascadeReport::default(),
             ),
         };
-        out.push(serde_json::json!({
+        let mut marked = serde_json::json!({
             "duplicate_id": dup,
             "canonical_id": canon,
             "mode": "mark_duplicate",
             "cascade": cascade,
             "belief_cascade": belief_cascade,
-        }));
+        });
+        say_reason_withheld(&mut marked, reason_withheld);
+        out.push(marked);
     }
     Ok(out)
 }
@@ -1095,7 +1103,7 @@ pub(crate) async fn mark_duplicate_pair(
     let provenance = DuplicateProvenance::new(tool, DuplicateProvenance::RULE_CALLER_ASSERTED)
         .marked_by(Some(caller))
         .reason(reason);
-    ClaimRepository::mark_duplicate_act_attributed_conn(
+    let marked = ClaimRepository::mark_duplicate_act_attributed_conn(
         &mut tx,
         Some(edge_key),
         dup_claim_id,
@@ -1129,13 +1137,23 @@ pub(crate) async fn mark_duplicate_pair(
         (None, status) => (status, CascadeReport::default()),
     };
 
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "duplicate_id": dup,
         "canonical_id": canon,
         "mode": "mark_duplicate",
         "cascade": cascade,
         "belief_cascade": belief_cascade,
-    }))
+    });
+    say_reason_withheld(&mut out, marked.reason_withheld);
+    Ok(out)
+}
+
+/// Say in an act's answer that its reason was not kept, when it was not: one of
+/// the two claims is sealed. Nothing is added otherwise.
+fn say_reason_withheld(out: &mut serde_json::Value, withheld: bool) {
+    if withheld {
+        out[epigraph_db::REASON_WITHHELD_KEY] = epigraph_db::REASON_WITHHELD_NOTICE.into();
+    }
 }
 
 /// The refusal an un-mark gets on a server without the administrative

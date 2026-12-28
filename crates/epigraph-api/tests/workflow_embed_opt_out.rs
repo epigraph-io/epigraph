@@ -107,6 +107,7 @@ impl Api {
         let calls: Calls = Arc::default();
         let service: Arc<dyn EmbeddingService> = Arc::new(CountingEmbedder(calls.clone()));
         let state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_embedding_service(service);
         state
             .load_entity_type_cache()

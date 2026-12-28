@@ -102,6 +102,63 @@ fn json_of(out: rmcp::model::CallToolResult) -> serde_json::Value {
     serde_json::from_str(&text).unwrap()
 }
 
+/// A claim that waits for review, or was rejected, is in no cluster, whether
+/// the sweep reaches it from its own row or as a neighbour.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_that_is_not_committed_is_in_no_cluster(pool: PgPool) {
+    let live = seed_agent(&pool).await;
+    seed(&pool, live, "a staged text", 0.9, &pgvec(0, 0.0), &[]).await;
+    for (state, tilt) in [("candidate", 0.001), ("rejected", 0.002)] {
+        let agent = seed_agent(&pool).await;
+        let mut tx = pool.begin().await.expect("begin");
+        // Only a principal decides (417's guard).
+        sqlx::query("SELECT set_config('epigraph.principal_id', $1, true)")
+            .bind(agent.to_string())
+            .execute(&mut *tx)
+            .await
+            .expect("principal");
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                                 labels, embedding, candidate_state) \
+             VALUES ('a staged text', sha256('a staged text'::bytea), 0.5, $1, true, '{}', \
+                     $2::vector, 'candidate') RETURNING id",
+        )
+        .bind(agent)
+        .bind(pgvec(0, tilt))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("stage a claim");
+        if state == "rejected" {
+            sqlx::query(
+                "UPDATE claims SET candidate_state = 'rejected', candidate_reason = 'no source' \
+                  WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .expect("reject it");
+        }
+        tx.commit().await.expect("commit");
+    }
+
+    let j = json_of(
+        sweep_semantic_duplicates(
+            &mut fixture::scoped_pool(&pool)
+                .await
+                .maintenance_session(epigraph_db::visibility::SystemReason::DedupSweep)
+                .await
+                .expect("a maintenance session over the test database"),
+            params(false),
+            acting_agent(&pool).await,
+        )
+        .await
+        .expect("sweep"),
+    );
+    assert_eq!(j["scanned"], serde_json::json!(1), "{j}");
+    assert_eq!(j["clusters"], serde_json::json!([]), "{j}");
+    assert_eq!(j["failures"], serde_json::json!([]), "{j}");
+}
+
 /// Dry run is the default and must not mutate. A sweep that silently retired
 /// claims on a default-arg call would be the worst possible failure here.
 #[sqlx::test(migrations = "../../migrations")]

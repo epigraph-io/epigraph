@@ -114,7 +114,8 @@
 //! `legacy-dedup-residue --apply` and `reconcile-hash-agent-duplicates --apply`
 //! exit 2 when a batch failed or a pair's act or cascade failed (earlier
 //! batches and pairs stand); `reverse-legacy-dedup-residue` exits 3 when it
-//! held at least one claim (changed since the strip; not fully restored).
+//! held at least one claim (changed or sealed since the strip; not fully
+//! restored).
 //! `merge-papers` exits 1 when its dry run reports a REFUSED line (the pair may
 //! not be merged; nothing is written).
 //! `clear-belief-cache` exits 3 when a listed claim was missing or held
@@ -310,7 +311,8 @@
 //!     epigraph-operator hallucination-screen snowballs --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator hallucination-screen contradictions --viewer <agent-uuid> [--run-date YYYY-MM-DD]
 //!     epigraph-operator merge-papers --duplicate <uuid> --canonical <uuid> \
-//!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason TEXT]
+//!         [--apply --confirm-count N --manifest-out merge-1.jsonl --reason CODE]
+//!         (CODE: see merge_papers::REASONS)
 //!     epigraph-operator reverse-merge-papers --manifest merge-1.jsonl [--apply]
 //!     epigraph-operator merge-authors --canonical <uuid> --duplicate <uuid> --reason CODE \
 //!         [--apply]   (CODE: see merge_authors::REASONS)
@@ -855,10 +857,10 @@ enum Command {
     },
     /// Recover a privatization plan (backlog bb682f72): `abort` a running or
     /// stranded one (`drain_jobs` exit 5), then `revert` it; or
-    /// `purge-sealed-centroids`, the one-off pass for cluster centroids an
-    /// earlier seal left (backlog 06cdffaa); or `clear-sealed-map-rows`, the
-    /// same for cluster labels and map membership rows. Each is a dry run
-    /// without `--apply`.
+    /// `purge-sealed-centroids`, the one-off pass for the centroids and
+    /// memberships of clusters with a sealed member (backlog 06cdffaa); or
+    /// `clear-sealed-map-rows`, the same for cluster labels and map membership
+    /// rows. Each is a dry run without `--apply`.
     Privatization {
         #[command(subcommand)]
         action: PrivatizationAction,
@@ -2618,7 +2620,9 @@ enum Command {
         /// Where to write the undo manifest (must not exist).
         #[arg(long)]
         manifest_out: Option<PathBuf>,
-        /// Why (manifest, audit rows). Required under `--apply`.
+        /// How it is known that the two are one document: same_document_key,
+        /// author_confirmed, publication_record or mistaken_undo (manifest,
+        /// audit rows). Required under `--apply`.
         #[arg(long, default_value = "")]
         reason: String,
         /// `lock_timeout` for the merge's one transaction.
@@ -2640,20 +2644,22 @@ enum Command {
         #[arg(long, default_value = "5s")]
         lock_timeout: String,
     },
-    /// Merge a group's author record into another author record because a
+    /// Merge a group's author record into another author record, or a public one
+    /// into another PUBLIC one with the same ORCID (migration 517), because a
     /// person says the two are one author, through migration 476's audited
     /// definer `epigraph_merge_authors` (backlog 34864fb5): its edges move
     /// onto the canonical record, none becoming readable to anyone new, and
     /// its id then resolves to that one. It ends a kept-distinct mark on the
     /// pair. The dry run (default) calls the definer, then rolls back: it
-    /// meets every refusal (a public duplicate, two ORCIDs, a person or an
-    /// organisation) and writes nothing. Reverted by
+    /// meets every refusal (a public duplicate without a public document on each
+    /// that records the one ORCID, two ORCIDs, a person or an organisation) and
+    /// writes nothing. Reverted by
     /// `epigraph_revert_agent_merge(merge, reason)`, which marks the pair.
     MergeAuthors {
         /// The record that stays.
         #[arg(long)]
         canonical: Uuid,
-        /// The group's record that is merged into it.
+        /// The record that is merged into it: a group's, or a public one.
         #[arg(long)]
         duplicate: Uuid,
         /// How it is known that the two are one author: same_orcid,
@@ -3116,10 +3122,19 @@ enum PrivatizationAction {
         #[arg(long)]
         plan_digest: Option<String>,
     },
-    /// List (or, with `--apply`, delete) the `cluster_centroids` rows of
-    /// clusters whose members are all sealed. `--apply` needs DELETE on
-    /// `cluster_centroids`, which the maintenance role is not granted: run it
-    /// as the table owner. An applied run writes one
+    /// List (or, with `--apply`, delete) the `cluster_centroids` and
+    /// `claim_clusters` rows of every cluster with a sealed member, those of its
+    /// unsealed members included. It first replaces the stored labels of runs
+    /// that hold a sealed claim, as `clear-sealed-map-rows` does, which finds
+    /// them through these rows. Afterwards place the unsealed members again,
+    /// before `project_to_themes.py`: `cluster_claims.py --assign-only --resume
+    /// --run-id <run>`, which leaves the other memberships as they are. A run
+    /// left with no centroid needs a new seed instead.
+    /// It takes the centroid, and only that, of every other cluster that has
+    /// fewer members than its `claim_count`, or none: run it before a run is
+    /// assigned again, which counts anew.
+    /// `--apply` needs DELETE on both tables, which the maintenance role is not
+    /// granted: run it as the table owner. An applied run writes one
     /// `operator.sealed_centroids_purged` audit row.
     PurgeSealedCentroids {
         /// Why; recorded in the audit row.
@@ -5432,17 +5447,46 @@ async fn main_inner() -> anyhow::Result<i32> {
                 Ok(outcome.exit_code())
             }
             PrivatizationAction::PurgeSealedCentroids { reason, apply } => {
-                let rows = privatization::purge_sealed_centroids(&mut conn, apply, &reason).await?;
-                for (run, cluster) in &rows {
+                let found =
+                    privatization::purge_sealed_centroids(&mut conn, apply, &reason).await?;
+                for k in &found.clusters {
                     println!(
-                        "{}SEALED-ONLY-CENTROID\trun={run}\tcluster={cluster}",
-                        if apply { "DELETED " } else { "" }
+                        "{}SEALED-MEMBER-CLUSTER\trun={}\tcluster={}\tcentroids={}\tclaim_clusters={}",
+                        if apply { "DELETED " } else { "" },
+                        k.cluster_run_id,
+                        k.cluster_id,
+                        k.centroids,
+                        k.memberships
+                    );
+                }
+                let (centroids, memberships) = found.totals();
+                println!(
+                    "{} {centroids} cluster centroid row(s) and {memberships} claim_clusters row(s) \
+                     of {} cluster(s) with a sealed member",
+                    if apply { "deleted" } else { "DRY RUN: found" },
+                    found.clusters.len()
+                );
+                for c in &found.above_members {
+                    println!(
+                        "{}CENTROID-ABOVE-ITS-MEMBERS\trun={}\tcluster={}\tclaim_count={}",
+                        if apply { "DELETED " } else { "" },
+                        c.cluster_run_id,
+                        c.cluster_id,
+                        c.claim_count
                     );
                 }
                 println!(
-                    "{} {} cluster centroid row(s) whose members are all sealed",
+                    "{} {} other cluster centroid row(s) with fewer members than claim_count, or \
+                     none",
                     if apply { "deleted" } else { "DRY RUN: found" },
-                    rows.len()
+                    found.above_members.len()
+                );
+                println!(
+                    "{} {} stored cluster label(s) of runs that hold a sealed claim, and {} whose \
+                     source members cannot be told",
+                    if apply { "replaced" } else { "DRY RUN: found" },
+                    found.labels.labels.len(),
+                    found.labels.untraced_labels.len()
                 );
                 Ok(0)
             }

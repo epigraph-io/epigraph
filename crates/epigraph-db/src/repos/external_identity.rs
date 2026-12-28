@@ -64,7 +64,10 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::errors::DbError;
-use crate::repos::claim::{ClaimRepository, SupersedeActor};
+use crate::repos::candidate_state::write_sees_sql;
+use crate::repos::claim::{
+    not_sealed_sql, refuse_sealed_edit_conn, ClaimRepository, SupersedeActor,
+};
 use crate::repos::edge::{
     lock_link_endpoints, EdgeRepository, EdgeWithdrawal, EDGE_IN_FORCE,
     EDGE_RETRACT_DEFERRAL_REASON,
@@ -520,7 +523,8 @@ impl ExternalIdentityRepository {
     /// `ext` replaced by (or appended as) `entry`. 423's trigger indexes the
     /// result in the same statement. The `UPDATE` touches `target` only when
     /// `viewer` may write it (`{WRITABLE:t}`), so a target outside the
-    /// viewer's writable set is `NotFound`, as a missing one is.
+    /// viewer's writable set is `NotFound`, as a missing one is. A sealed
+    /// target is refused ([`refuse_sealed_edit_conn`]).
     ///
     /// Both rows are locked first, by a statement of their own. Two imports
     /// that declare different identities on one claim hold different identity
@@ -536,10 +540,10 @@ impl ExternalIdentityRepository {
     ) -> Result<(), DbError> {
         lock_claims(&mut *conn, [target, source]).await?;
         let sql = viewer.splice_write(
-            r#"-- VISIBILITY-EXEMPT: WRITE path. Both rows are the import's own (the claim it wrote, or the record it retired into it), on the caller's stamped transaction.
+            &format!(r#"-- VISIBILITY-EXEMPT: WRITE path. Both rows are the import's own (the claim it wrote, or the record it retired into it), on the caller's stamped transaction.
              UPDATE claims t
                 SET properties = jsonb_set(
-                        COALESCE(t.properties, '{}'::jsonb), '{external}',
+                        COALESCE(t.properties, '{{}}'::jsonb), '{{external}}',
                         COALESCE((SELECT jsonb_agg(el)
                                     FROM jsonb_array_elements(
                                              CASE WHEN jsonb_typeof(s.properties -> 'external') = 'array'
@@ -552,7 +556,9 @@ impl ExternalIdentityRepository {
                                  '[]'::jsonb) || $5::jsonb),
                     updated_at = NOW()
                FROM claims s
-              WHERE t.id = $1 AND s.id = $2 /* {WRITABLE:t} */"#,
+              WHERE t.id = $1 AND s.id = $2 AND {not_sealed} /* {{WRITABLE:t}} */"#,
+                not_sealed = not_sealed_sql("t"),
+            ),
             6,
         );
         let mut q = sqlx::query(&sql)
@@ -566,6 +572,7 @@ impl ExternalIdentityRepository {
         }
         let done = q.execute(&mut *conn).await?;
         if done.rows_affected() == 0 {
+            refuse_sealed_edit_conn(&mut *conn, target).await?;
             return Err(DbError::NotFound {
                 entity: "Claim".to_string(),
                 id: target,
@@ -705,15 +712,16 @@ impl ExternalIdentityRepository {
             .await?;
         }
 
-        let in_force: Option<Uuid> = sqlx::query_scalar(&format!(
+        let in_force: Option<(Uuid, bool)> = sqlx::query_as(&format!(
             "-- VISIBILITY-EXEMPT: WRITE path, the dedup probe of the edge writers.\n\
-             SELECT e.id FROM edges e \
+             SELECT e.id, e.candidate_state = 'candidate' FROM edges e \
               WHERE ((e.source_id = $1 AND e.target_id = $2) \
                      OR ($3 AND e.source_id = $2 AND e.target_id = $1)) \
                 AND e.source_type = 'claim' AND e.target_type = 'claim' \
                 AND e.relationship = ANY($4) AND {EDGE_IN_FORCE} \
-                AND e.id IS DISTINCT FROM $5 \
-              ORDER BY e.created_at, e.id LIMIT 1"
+                AND e.id IS DISTINCT FROM $5 AND {} \
+              ORDER BY (e.candidate_state <> 'committed'), e.created_at, e.id LIMIT 1",
+            write_sees_sql("e")
         ))
         .bind(source)
         .bind(target)
@@ -722,7 +730,11 @@ impl ExternalIdentityRepository {
         .bind(old)
         .fetch_optional(&mut *conn)
         .await?;
-        if let Some(edge_id) = in_force {
+        if let Some((edge_id, waiting)) = in_force {
+            // The caller rolls back, the retraction above included.
+            if waiting {
+                return Err(DbError::waiting_candidate("link", edge_id));
+            }
             return Ok(ExternalEdgeImport::Undeclared {
                 edge_id,
                 retracted: old,

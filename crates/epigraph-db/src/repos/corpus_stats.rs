@@ -54,6 +54,9 @@ use crate::visibility::Viewer;
 
 /// The viewer-visible cardinalities `system_stats` reports.
 ///
+/// Claims and edges that wait for review or were rejected (migration 417) are
+/// in none of the claim and edge counts.
+///
 /// `workflow_claims`, `challenges` and `embedded_claims` are only populated on
 /// the `detailed` path; the caller decides, and pays for, the extra subselects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,12 +83,13 @@ pub struct CorpusCounts {
 }
 
 /// Which claims the cross-source sweep takes as seeds, as a condition on
-/// `claims`: current, embedded, and not structural. `$1` is
+/// `claims`: current, committed, embedded, and not structural. `$1` is
 /// [`STRUCTURAL_LEVELS`](crate::repos::match_candidate::STRUCTURAL_LEVELS).
 /// The default sweep (`select_due_seeds` in `epigraph-cli`) and
 /// [`CorpusStatsRepository::cross_source_sweep_status_conn`] both build on it,
 /// so a rule belongs here and not in either query.
 pub const CROSS_SOURCE_SEED_RULE: &str = "COALESCE(is_current, true) \
+     AND candidate_state = 'committed' \
      AND embedding IS NOT NULL \
      AND NOT (COALESCE(btrim(properties->>'level'), '') = ANY($1::text[]))";
 
@@ -154,13 +158,13 @@ impl CorpusStatsRepository {
               (SELECT COUNT(*) FROM evidence ev
                  WHERE true /* {VISIBILITY:ev} */)   AS evidence,
               (SELECT COUNT(*) FROM edges eg
-                 WHERE true /* {EDGE_VISIBILITY:eg} */)   AS edges,
+                 WHERE eg.candidate_state = 'committed' /* {EDGE_VISIBILITY:eg} */) AS edges,
               (SELECT COUNT(*) FROM frames f
                  WHERE true /* {VISIBILITY:f} */)    AS frames
             FROM (SELECT COUNT(*) AS total,
                          COUNT(*) FILTER (WHERE c.signature IS NOT NULL) AS signed
                     FROM claims c
-                   WHERE true /* {VISIBILITY:c} */) cs
+                   WHERE c.candidate_state = 'committed' /* {VISIBILITY:c} */) cs
         ";
         let sql = viewer.splice(base, 1);
         let mut q = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(&sql);
@@ -192,14 +196,16 @@ impl CorpusStatsRepository {
             let detail_base = r"
                 SELECT
                   (SELECT COUNT(*) FROM claims c
-                     WHERE 'workflow' = ANY(c.labels) /* {VISIBILITY:c} */)   AS workflow_claims,
+                     WHERE 'workflow' = ANY(c.labels)
+                       AND c.candidate_state = 'committed' /* {VISIBILITY:c} */)   AS workflow_claims,
                   (SELECT COUNT(*) FROM challenges ch
                      WHERE true /* {VISIBILITY:ch} */
                        AND EXISTS (SELECT 1 FROM claims chc
                                     WHERE chc.id = ch.claim_id /* {VISIBILITY:chc} */))
                                                                               AS challenges,
                   (SELECT COUNT(*) FROM claims c2
-                     WHERE c2.embedding IS NOT NULL /* {VISIBILITY:c2} */)    AS embedded_claims
+                     WHERE c2.embedding IS NOT NULL
+                       AND c2.candidate_state = 'committed' /* {VISIBILITY:c2} */)    AS embedded_claims
             ";
             let detail_sql = viewer.splice(detail_base, 1);
             let mut dq = sqlx::query_as::<_, (i64, i64, i64)>(&detail_sql);

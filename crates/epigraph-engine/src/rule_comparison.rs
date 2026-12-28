@@ -121,6 +121,10 @@ pub struct RuleComparison {
     pub fold_order: Vec<Uuid>,
     /// One row per rule, in [`COMPARED_METHODS`] order.
     pub results: Vec<RuleResult>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// Why a comparison was refused.
@@ -272,6 +276,10 @@ pub async fn compare_rules_conn(
         conflict_k,
         fold_order: rows.iter().map(|r| r.id).collect(),
         results,
+        candidate_state: epigraph_db::CandidateStateRepository::uncommitted_state(
+            conn, viewer, claim_id,
+        )
+        .await?,
     })
 }
 

@@ -115,7 +115,7 @@ pub const DEFAULT_PAGE: i64 = 1000;
 pub const MAX_PAGE: i64 = 10_000;
 
 /// The display name `epigraph-api` registers its own edge-signer agent
-/// under (`epigraph_api::edge_signer::SIGNER_DISPLAY_NAME`; this crate does
+/// under (`SIGNER_DISPLAY_NAME` in its `edge_signer.rs`; this crate does
 /// not link the API, and a test pins the two equal).
 pub const API_SIGNER_DISPLAY_NAME: &str = "epigraph-api-signer";
 

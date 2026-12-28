@@ -45,6 +45,8 @@ pub mod audit;
 #[cfg(feature = "db")]
 pub mod bba_retract;
 pub mod belief;
+#[cfg(feature = "db")]
+pub mod candidates;
 pub mod challenge;
 #[cfg(feature = "db")]
 pub mod claim_context;
@@ -1019,6 +1021,25 @@ pub fn create_router_with_extensions(
         .route(
             "/api/v1/match_candidates/:id/decide",
             post(cross_source::decide_candidate),
+        )
+        // The review queue of candidate claims and edges (migration 417,
+        // backlog d24e7189): list, decide in bulk, and stage one.
+        .route("/api/v1/candidates", get(candidates::list_queue))
+        .route(
+            "/api/v1/candidates/claims/decide",
+            post(candidates::decide_claims),
+        )
+        .route(
+            "/api/v1/candidates/edges/decide",
+            post(candidates::decide_edges),
+        )
+        .route(
+            "/api/v1/candidates/claims",
+            post(claims::stage_candidate_claim),
+        )
+        .route(
+            "/api/v1/candidates/edges",
+            post(edges::stage_candidate_edge),
         );
 
     // ------------------------------------------------------------------
@@ -2221,7 +2242,7 @@ mod tests {
 
     #[test]
     fn router_has_expected_routes() {
-        let state = AppState::new(ApiConfig::default());
+        let state = AppState::new(ApiConfig::default()).with_dev_jwt_fallback();
         let router = create_router(state);
 
         // Router should be creatable without panic
@@ -2231,7 +2252,7 @@ mod tests {
 
     #[tokio::test]
     async fn router_health_endpoint_returns_200() {
-        let state = AppState::new(ApiConfig::default());
+        let state = AppState::new(ApiConfig::default()).with_dev_jwt_fallback();
         let router = create_router(state);
 
         let request = Request::builder()
@@ -2245,7 +2266,7 @@ mod tests {
 
     #[tokio::test]
     async fn router_unknown_endpoint_returns_404() {
-        let state = AppState::new(ApiConfig::default());
+        let state = AppState::new(ApiConfig::default()).with_dev_jwt_fallback();
         let router = create_router(state);
 
         let request = Request::builder()
@@ -2261,7 +2282,7 @@ mod tests {
     async fn router_openapi_endpoint_returns_valid_spec() {
         use http_body_util::BodyExt;
 
-        let state = AppState::new(ApiConfig::default());
+        let state = AppState::new(ApiConfig::default()).with_dev_jwt_fallback();
         let router = create_router(state);
 
         let request = Request::builder()

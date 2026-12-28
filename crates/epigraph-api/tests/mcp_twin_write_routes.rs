@@ -94,8 +94,9 @@ async fn surfaces_keyed(pool: &PgPool, keyed: bool) -> Surfaces {
         assert_eq!(signer, owner, "boot names the key's registered agent");
         edge_signer = Some(Arc::new(ApiEdgeSigner::new(key, signer)));
     }
-    let mut state =
-        AppState::with_db(raw.clone(), ApiConfig::default()).with_edge_signer(edge_signer);
+    let mut state = AppState::with_db(raw.clone(), ApiConfig::default())
+        .with_dev_jwt_fallback()
+        .with_edge_signer(edge_signer);
     state.scoped = Some(scoped.clone());
     state
         .load_entity_type_cache()

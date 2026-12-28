@@ -466,6 +466,7 @@ impl MethodRepository {
         narrowed: bool,
         audience: Option<Uuid>,
     ) -> Result<MethodEvidenceStrength, DbError> {
+        // Committed claims only: one that waits for review is no evidence yet.
         // One row per CLAIM, then the papers counted on their own. Joining the
         // asserting edges onto the claims and aggregating the product counted
         // and averaged each claim once per asserting row (backlog 11402482):
@@ -482,7 +483,7 @@ impl MethodRepository {
                  FROM methods m \
                  CROSS JOIN LATERAL unnest(m.source_claim_ids) AS scid \
                  JOIN claims c ON c.id = scid \
-                 WHERE m.id = $1 /* {VISIBILITY:c} */ \
+                 WHERE m.id = $1 AND c.candidate_state = 'committed' /* {VISIBILITY:c} */ \
                    AND (NOT $2 OR c.visibility = 'public' OR c.owner_group_id = $3) \
              ) \
              SELECT \

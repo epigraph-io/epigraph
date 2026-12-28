@@ -142,7 +142,9 @@ async fn identity_outside_allowed_domains_cannot_provision(pool: PgPool) {
         JwksCache::new(),
     )
     .unwrap();
-    let state = AppState::with_db(pool.clone(), config(false)).with_providers(registry(provider));
+    let state = AppState::with_db(pool.clone(), config(false))
+        .with_dev_jwt_fallback()
+        .with_providers(registry(provider));
 
     let jwt = signed_jwt(&fx, "mallory-1", "mallory@evil.test");
     let (status, body) = post_json(
@@ -174,7 +176,9 @@ async fn identity_inside_allowed_domains_can_provision(pool: PgPool) {
         JwksCache::new(),
     )
     .unwrap();
-    let state = AppState::with_db(pool.clone(), config(false)).with_providers(registry(provider));
+    let state = AppState::with_db(pool.clone(), config(false))
+        .with_dev_jwt_fallback()
+        .with_providers(registry(provider));
 
     let jwt = signed_jwt(&fx, "alice-1", "alice@example.com");
     let (status, body) = post_json(
@@ -201,7 +205,9 @@ async fn empty_allowlist_denies_when_allow_all_identities_is_false(pool: PgPool)
         JwksCache::new(),
     )
     .unwrap();
-    let state = AppState::with_db(pool.clone(), config(false)).with_providers(registry(provider));
+    let state = AppState::with_db(pool.clone(), config(false))
+        .with_dev_jwt_fallback()
+        .with_providers(registry(provider));
 
     let jwt = signed_jwt(&fx, "anyone-1", "anyone@anywhere.test");
     let (status, body) = post_json(
@@ -224,7 +230,9 @@ async fn empty_allowlist_permits_when_allow_all_identities_is_true(pool: PgPool)
         JwksCache::new(),
     )
     .unwrap();
-    let state = AppState::with_db(pool.clone(), config(true)).with_providers(registry(provider));
+    let state = AppState::with_db(pool.clone(), config(true))
+        .with_dev_jwt_fallback()
+        .with_providers(registry(provider));
 
     let jwt = signed_jwt(&fx, "anyone-2", "anyone@anywhere.test");
     let (status, body) = post_json(
@@ -250,7 +258,7 @@ async fn an_external_identity_is_never_stored_under_a_canonical_client_name(pool
         JwksCache::new(),
     )
     .unwrap();
-    let state = AppState::with_db(pool.clone(), config(true));
+    let state = AppState::with_db(pool.clone(), config(true)).with_dev_jwt_fallback();
     for (subject, name, email, stored) in [
         ("r-1", "epigraph-admin", "r1@example.com", "r1@example.com"),
         ("r-2", "Epigraph-RO", "epigraph-wo", "google:r-2"),
@@ -291,7 +299,9 @@ async fn refresh_is_refused_for_a_de_allowlisted_identity(pool: PgPool) {
         JwksCache::new(),
     )
     .unwrap();
-    let state = AppState::with_db(pool.clone(), config(false)).with_providers(registry(provider));
+    let state = AppState::with_db(pool.clone(), config(false))
+        .with_dev_jwt_fallback()
+        .with_providers(registry(provider));
 
     let jwt = signed_jwt(&fx, "bob-1", "bob@example.com");
     let (status, body) = post_json(
@@ -317,7 +327,9 @@ async fn refresh_is_refused_for_a_de_allowlisted_identity(pool: PgPool) {
         JwksCache::new(),
     )
     .unwrap();
-    let state2 = AppState::with_db(pool.clone(), config(false)).with_providers(registry(delisted));
+    let state2 = AppState::with_db(pool.clone(), config(false))
+        .with_dev_jwt_fallback()
+        .with_providers(registry(delisted));
 
     let (status, body) = post_json(
         create_router(state2),
@@ -345,7 +357,9 @@ async fn refresh_is_refused_once_the_allowlist_is_emptied(pool: PgPool) {
         JwksCache::new(),
     )
     .unwrap();
-    let state = AppState::with_db(pool.clone(), config(false)).with_providers(registry(provider));
+    let state = AppState::with_db(pool.clone(), config(false))
+        .with_dev_jwt_fallback()
+        .with_providers(registry(provider));
 
     let jwt = signed_jwt(&fx, "dave-1", "dave@example.com");
     let (status, body) = post_json(
@@ -362,7 +376,9 @@ async fn refresh_is_refused_once_the_allowlist_is_emptied(pool: PgPool) {
         JwksCache::new(),
     )
     .unwrap();
-    let state2 = AppState::with_db(pool.clone(), config(false)).with_providers(registry(emptied));
+    let state2 = AppState::with_db(pool.clone(), config(false))
+        .with_dev_jwt_fallback()
+        .with_providers(registry(emptied));
 
     let (status, body) = post_json(
         create_router(state2),

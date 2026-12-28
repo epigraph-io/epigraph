@@ -4120,9 +4120,10 @@ async fn a_share_waits_for_a_neighbour_before_it_holds_a_later_claim(pool: PgPoo
                     t,
                     "in order",
                     hull,
+                    None,
                 )
                 .await
-                .map(|o| o.into_iter().map(|o| o.outcome).collect::<Vec<_>>())
+                .map(|o| o.results.into_iter().map(|o| o.outcome).collect::<Vec<_>>())
                 .map_err(|e| e.to_string());
                 tx.rollback().await.expect("rollback");
                 done

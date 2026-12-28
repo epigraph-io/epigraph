@@ -5,8 +5,6 @@ pub mod edge_signer;
 pub mod embedding_restore;
 pub mod errors;
 #[cfg(feature = "db")]
-pub mod ingest_walks;
-#[cfg(feature = "db")]
 pub mod jobs_drain;
 pub mod llm_provider;
 #[cfg(feature = "db")]
@@ -33,6 +31,8 @@ pub mod tenancy_disclosure;
 pub mod tenancy_gauge;
 pub mod tls;
 
+#[cfg(feature = "db")]
+pub use epigraph_service::ingest_walks;
 pub use errors::ApiError;
 pub use routes::extensions::{ExtensionNameError, RouterExtension, EXTENSION_PREFIX};
 pub use routes::{create_router, create_router_with_extensions};
@@ -194,6 +194,7 @@ pub async fn build_app_for_tests_with_webhook_egress(
     .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
     let state =
         crate::state::AppState::with_scoped_pool(scoped, crate::state::ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_webhook_egress(webhook_egress);
     Ok(crate::routes::create_router(state).layer(axum::Extension(test_webhook_secret_key())))
 }
@@ -225,6 +226,7 @@ pub async fn build_app_for_tests_with_admin_cascade(
         scoped.with_maintenance_pool(maintenance),
         crate::state::ApiConfig::default(),
     )
+    .with_dev_jwt_fallback()
     .with_webhook_egress(test_webhook_egress())
     .with_admin_cascade(true);
     Ok(crate::routes::create_router(state).layer(axum::Extension(test_webhook_secret_key())))
@@ -250,6 +252,7 @@ pub async fn build_app_for_tests_with_bp_apply(
     .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
     let state =
         crate::state::AppState::with_scoped_pool(scoped, crate::state::ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_webhook_egress(test_webhook_egress())
             .with_bp_apply(crate::state::BpApply::On);
     Ok(crate::routes::create_router(state).layer(axum::Extension(test_webhook_secret_key())))
@@ -275,6 +278,7 @@ pub async fn build_app_for_tests_with_edge_signer(
     .map_err(|e| sqlx::Error::Configuration(Box::new(e)))?;
     let state =
         crate::state::AppState::with_scoped_pool(scoped, crate::state::ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_webhook_egress(test_webhook_egress())
             .with_edge_signer(Some(std::sync::Arc::new(edge_signer)));
     Ok(crate::routes::create_router(state).layer(axum::Extension(test_webhook_secret_key())))

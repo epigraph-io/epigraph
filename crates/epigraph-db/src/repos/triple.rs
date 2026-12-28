@@ -277,8 +277,9 @@ impl TripleRepository {
 
     /// Query triples with optional filters.
     ///
-    /// Joins entities for subject_name and object_name. Filters to current claims
-    /// and canonical subject entities only. Uses pg_trgm similarity for fuzzy
+    /// Joins entities for subject_name and object_name. Filters to current,
+    /// committed claims and canonical subject entities only: what a claim that
+    /// waits for review or was rejected says is not answered as a fact. Uses pg_trgm similarity for fuzzy
     /// predicate matching when a predicate pattern is supplied.
     ///
     /// # Arguments
@@ -324,6 +325,7 @@ impl TripleRepository {
             LEFT JOIN entities oe ON oe.id = t.object_id
             JOIN  claims c  ON c.id  = t.claim_id
             WHERE c.is_current        = true
+              AND c.candidate_state   = 'committed'
               AND se.is_canonical     = true
               AND t.confidence       >= $4
               AND ($1::uuid IS NULL OR t.subject_id = $1)
@@ -367,7 +369,8 @@ impl TripleRepository {
     /// Return all triples where `entity_id` appears as subject or object.
     ///
     /// This enables "everything about X" graph neighbourhood queries.
-    /// Filters to current claims and canonical subject entities.
+    /// Filters to current, committed claims and canonical subject entities, as
+    /// [`Self::query`] does.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -401,6 +404,7 @@ impl TripleRepository {
             LEFT JOIN entities oe ON oe.id = t.object_id
             JOIN  claims c  ON c.id  = t.claim_id
             WHERE c.is_current    = true
+              AND c.candidate_state = 'committed'
               AND se.is_canonical = true
               AND (t.subject_id = $1 OR t.object_id = $1)
               AND ($3::bool OR t.visibility = 'public' OR t.owner_group_id = ANY($4::uuid[]))
@@ -439,7 +443,8 @@ impl TripleRepository {
     ///
     /// The single-claim form of [`Self::get_by_claims`], which the
     /// `search_triples` MCP tool's embedding-fallback path uses (claims located
-    /// by embedding similarity, their triples retrieved by claim_id).
+    /// by embedding similarity, their triples retrieved by claim_id). A claim
+    /// that is not committed (migration 417) answers none, as in [`Self::query`].
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -450,8 +455,9 @@ impl TripleRepository {
         claim_id: Uuid,
     ) -> Result<Vec<TripleRow>, DbError> {
         // MACRO SITE — static bypass-bool spelling. Unlike `query` and
-        // `entity_neighborhood` this one does not join `claims`, so the only
-        // alias to filter is `t`.
+        // `entity_neighborhood` this one returns no column of `claims`: `t`
+        // carries the tenancy filter, and the probe asks only whether the claim
+        // is committed.
         let rows = sqlx::query!(
             r#"
             SELECT t.id,
@@ -470,6 +476,8 @@ impl TripleRepository {
             JOIN  entities se ON se.id = t.subject_id
             LEFT JOIN entities oe ON oe.id = t.object_id
             WHERE t.claim_id = $1
+              AND EXISTS (SELECT 1 FROM claims c
+                          WHERE c.id = t.claim_id AND c.candidate_state = 'committed')
               AND ($2::bool OR t.visibility = 'public' OR t.owner_group_id = ANY($3::uuid[]))
             ORDER BY t.confidence DESC
             "#,
@@ -507,8 +515,8 @@ impl TripleRepository {
     /// `search_triples` (MCP) used to make exactly those calls, one round trip
     /// per embedding hit, and truncate afterwards.
     ///
-    /// Filters `t` through the viewer splice, as `get_by_claim` does (it joins
-    /// no `claims`, so `t` is the only alias).
+    /// Filters `t` through the viewer splice, as `get_by_claim` does, and like it
+    /// asks `claims` only whether the claim is committed.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -540,7 +548,9 @@ impl TripleRepository {
             JOIN  triples t   ON t.claim_id = want.claim_id
             JOIN  entities se ON se.id = t.subject_id
             LEFT JOIN entities oe ON oe.id = t.object_id
-            WHERE true /* {VISIBILITY:t} */
+            WHERE EXISTS (SELECT 1 FROM claims c
+                          WHERE c.id = t.claim_id AND c.candidate_state = 'committed')
+              /* {VISIBILITY:t} */
             ORDER BY want.ord, t.confidence DESC
             LIMIT $2
             "#,

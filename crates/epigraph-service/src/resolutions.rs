@@ -70,7 +70,8 @@ pub struct Resolved {
 /// `resolver`'s viewer, which the caller commits.
 ///
 /// # Errors
-/// As `ResolutionRepository::begin`, and whatever a claim, evidence, trace or
+/// As `ClaimRepository::lock_claim_author`, before anything else;
+/// as `ResolutionRepository::begin`, and whatever a claim, evidence, trace or
 /// challenge write is refused with. The caller must then roll back.
 pub async fn resolve(
     conn: &mut PgConnection,
@@ -80,6 +81,10 @@ pub async fn resolve(
     subject: ResolutionSubject,
     decision: Decision<'_>,
 ) -> Result<Resolved, DbError> {
+    // Before `begin` locks the claims concerned: an ingest that holds this lock
+    // may update one of them. The claim's text is its own (the act id below), so
+    // its create has nothing else to wait for.
+    ClaimRepository::lock_claim_author(&mut *conn, resolver).await?;
     let plan = ResolutionRepository::begin(&mut *conn, subject, decision.verdict).await?;
 
     let challenged = match subject {

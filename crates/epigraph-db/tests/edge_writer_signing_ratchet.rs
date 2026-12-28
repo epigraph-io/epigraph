@@ -334,10 +334,10 @@ struct DbSite {
 const DB_REGISTER: &[DbSite] = &[
     // The bug-report intake's evidence -> claim edge (migration 211, backlog
     // 2d60f619): a database function, so no transport key. Its live
-    // definition is 272's (which adds the intake marker, backlog e690866c,
-    // and leaves the edge INSERT as 211 wrote it).
+    // definition is 527's (272 adds the intake marker, backlog e690866c, and
+    // 527 the claim's dedup lock; both leave the edge INSERT as 211 wrote it).
     DbSite {
-        migration: "272_bug_report_intake_marker.sql",
+        migration: "527_bug_report_dedup_lock.sql",
         function: "epigraph_submit_bug_report",
         count: 1,
         status: Unsigned(NO_KEY_DB_FUNCTION),
@@ -391,9 +391,9 @@ const DB_REGISTER: &[DbSite] = &[
     },
     // A workflow edit's link between two of a plan's own claims, attested by
     // its caller (`edge_signature::insert_plan_claim_link_by_definer_conn`).
-    // Migration 505 re-states 482's body; the INSERT is unchanged.
+    // Migrations 505 and 523 re-state 482's body; the INSERT is unchanged.
     DbSite {
-        migration: "505_plan_claim_link_relationships.sql",
+        migration: "523_plan_claim_link_source_team.sql",
         function: "epigraph_add_plan_claim_link",
         count: 1,
         status: CallerAttested,
@@ -452,7 +452,7 @@ const REGISTER: &[Site] = &[
     ),
     site(
         "crates/epigraph-api/src/routes/edges.rs",
-        "create_edge",
+        "create_edge_core",
         3,
         Signed,
     ),

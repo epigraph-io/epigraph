@@ -362,7 +362,8 @@ async fn resolve_ingest_visibility(
 /// savepoint the refused statement would abort the whole transaction, and the
 /// eventual COMMIT would be answered with ROLLBACK and no error — the ingest
 /// reporting success having written nothing. Only an RLS refusal (SQLSTATE
-/// 42501) is swallowed; every other error propagates and fails the document.
+/// 42501) and the `claim_sealed` refusal of a sealed claim are swallowed; every
+/// other error propagates and fails the document.
 async fn label_resolved_claim(
     conn: &mut sqlx::PgConnection,
     claim_id: Uuid,
@@ -383,6 +384,19 @@ async fn label_resolved_claim(
                 labels = ?labels,
                 "ingest resolved to an existing claim owned by a group this agent cannot write; \
                  its document labels were NOT added (the paper still asserts it)"
+            );
+            Ok(false)
+        }
+        // The same narrow outcome for a sealed claim, which is not edited in
+        // place: it keeps no label of this document.
+        Err(epigraph_db::DbError::Refused { message, .. })
+            if epigraph_db::claim_sealed_code(&message).is_some() =>
+        {
+            sp.rollback().await.map_err(internal_error)?;
+            tracing::warn!(
+                claim_id = %claim_id,
+                "ingest resolved to a sealed claim; its document labels were NOT added \
+                 (the paper still asserts it)"
             );
             Ok(false)
         }
@@ -496,10 +510,10 @@ impl std::ops::DerefMut for IngestTx<'_> {
 }
 
 impl IngestTx<'_> {
-    async fn commit(self) -> Result<(), String> {
+    async fn commit(self) -> Result<(), ServiceError> {
         match self {
-            Self::Stamped(tx) => tx.commit().await.map_err(|e| e.to_string()),
-            Self::Privileged(tx) => tx.commit().await.map_err(|e| e.to_string()),
+            Self::Stamped(tx) => tx.commit().await.map_err(internal_error),
+            Self::Privileged(tx) => tx.commit().await.map_err(internal_error),
         }
     }
 
@@ -1057,6 +1071,10 @@ struct PlanEdgeForDs {
 /// [`factor_order`], which is then the same however much of the half an
 /// earlier ingest completed.
 ///
+/// An edge that is waiting for review, or whose source claim is, carries none
+/// (migration 417): the wire stores nothing for it and its commit wires it, so
+/// it is left out here and not counted as missing a factor.
+///
 /// # Errors
 /// An internal error when a read fails (the walk's transaction is then
 /// unusable and nothing commits).
@@ -1099,6 +1117,14 @@ async fn belief_edges(
         }
         carrying.push(edge);
     }
+    let sources: Vec<Uuid> = carrying.iter().map(|e| e.source_id).collect();
+    let ids: Vec<Uuid> = carrying.iter().map(|e| e.edge_id).collect();
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut *conn, viewer, &sources, &ids,
+    )
+    .await
+    .map_err(internal_error)?;
+    carrying.retain(|e| !uncommitted.contains(e.edge_id) && !uncommitted.contains(e.source_id));
     Ok(carrying)
 }
 
@@ -1411,7 +1437,7 @@ impl<'a> DsHalfRun<'a> {
             let batch = &atoms[done..done + len];
             let (frame_id, wired) =
                 ds_auto::auto_wire_ds_batch(&mut tx, viewer, batch, self.agent_id).await?;
-            tx.commit().await?;
+            tx.commit().await.map_err(|e| e.to_string())?;
             *half.atoms.get_or_insert(0) += wired;
             half.frame_id = Some(frame_id);
             done += len;
@@ -1431,7 +1457,7 @@ impl<'a> DsHalfRun<'a> {
                     for &i in &open[done..done + len] {
                         states.push((i, self.wire_edge(viewer, &mut tx, &self.edges[i]).await?));
                     }
-                    tx.commit().await?;
+                    tx.commit().await.map_err(|e| e.to_string())?;
                     for (i, state) in states {
                         wired_any |= state == FactorState::Wired;
                         self.states[i] = Some(state);
@@ -1683,6 +1709,7 @@ async fn ingest_document_walk_reporting<H: IngestHost>(
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
         refused_root_attach: walk.refused_root_attach,
+        waiting_candidates: walk.waiting_candidates,
         refused_source_links: walk.refused_source_links,
         other_scope_copies: walk.other_scope_copies,
         other_scope_warning: walk.other_scope_warning,
@@ -1812,6 +1839,8 @@ struct DocumentWalk {
     /// Plan `decomposes_to` edges the database refused and the walk skipped
     /// ([`write_claim_link`]).
     refused_root_attach: Vec<RefusedRootAttach>,
+    /// See `IngestDocumentResponse::waiting_candidates`.
+    waiting_candidates: Vec<WaitingCandidate>,
     /// Plan links from another group's public claim, refused and skipped
     /// ([`write_claim_link`]).
     refused_source_links: Vec<RefusedSourceLink>,
@@ -1872,6 +1901,81 @@ async fn record_source_digest(
             Ok(Some(SourceDigestMismatch { stored, computed }))
         }
     }
+}
+
+/// What [`PaperRepository::get_or_create_stored`] is given for the document.
+#[derive(Clone, Copy)]
+struct PaperRow<'a> {
+    doi: &'a str,
+    title: &'a str,
+    journal: Option<&'a str>,
+    decl: epigraph_core::TenancyDecl,
+    group_copy_id: Option<Uuid>,
+}
+
+/// How often [`hold_authors_and_paper_row`] looks again. Each time, another
+/// ingest or a merge committed between two statements of this one.
+const AUTHOR_LOCK_TRIES: usize = 5;
+
+/// The document's row, got or created and locked, in a transaction that holds
+/// the locks against a merge of every public author it may credit
+/// ([`super::authors::author_merge_locks`]). Those come first, so an ingest
+/// waits for a merge while it keeps nobody waiting ("The order of all locks" on
+/// `ClaimRepository::lock_content_hash_agent`).
+///
+/// Which authors the document lists is final only under its row's lock. When
+/// that shows one that is not held yet, the savepoint gives the row and the
+/// locks back, and all of them are taken again in one go: a lock taken late
+/// would be out of order.
+///
+/// # Errors
+/// [`epigraph_db::lock_conflict_refusal`] when the authors kept changing, or
+/// another writer kept a lock too long; a fault if a statement fails.
+async fn hold_authors_and_paper_row(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    author_scope: Option<Uuid>,
+    authors: &[epigraph_ingest::common::schema::AuthorEntry],
+    own_row: Option<Uuid>,
+    tool_name: &'static str,
+    row: PaperRow<'_>,
+) -> Result<epigraph_db::repos::paper::StoredPaper, ServiceError> {
+    use sqlx::Acquire;
+    let mut held =
+        super::authors::author_merge_locks(conn, viewer, author_scope, authors, own_row).await?;
+    for _ in 0..AUTHOR_LOCK_TRIES {
+        let mut sp = conn.begin().await.map_err(internal_error)?;
+        let identities: Vec<String> = held.iter().cloned().collect();
+        epigraph_db::IngestAuthorRepository::hold_identities_conn(&mut sp, &identities)
+            .await
+            .map_err(internal_error)?;
+        let paper = PaperRepository::get_or_create_stored(
+            &mut sp,
+            row.doi,
+            Some(row.title),
+            row.journal,
+            row.decl,
+            row.group_copy_id,
+        )
+        .await
+        .map_err(internal_error)?;
+        let now = super::authors::author_merge_locks(
+            &mut sp,
+            viewer,
+            author_scope,
+            authors,
+            Some(paper.id),
+        )
+        .await?;
+        if now.is_subset(&held) {
+            sp.commit().await.map_err(internal_error)?;
+            return Ok(paper);
+        }
+        sp.rollback().await.map_err(internal_error)?;
+        held.extend(now);
+    }
+    tracing::warn!("{tool_name}: the document's authors kept changing; the ingest gives way");
+    Err(internal_error(epigraph_db::lock_conflict_refusal()))
 }
 
 /// The document walk, at `levels`. `group_copy_id` is the id a NEW group copy
@@ -2010,74 +2114,8 @@ async fn walk_document(
         refuse_other_scope_copy(&doi, &other_scope_copies, own_row.is_none())?;
     }
     let other_scope_warning = other_scope_copy_warning(&doi, &other_scope_copies);
-    // ── 2. Get-or-create the paper node, in the declared scope ──
-    let paper = PaperRepository::get_or_create_stored(
-        &mut tx,
-        &doi,
-        Some(&paper_title),
-        extraction.source.journal.as_deref(),
-        decl,
-        group_copy_id,
-    )
-    .await
-    .map_err(internal_error)?;
-    let paper_id = paper.id;
-    // The source digest (migration 377), on this transaction, so a walk that
-    // fails records none.
-    let source_digest_mismatch =
-        record_source_digest(&mut tx, extraction, paper_id, tool_name).await?;
-    // The title the row HOLDS, for the response only (backlog 288801f8): the
-    // upsert is fill-only, so a re-ingest under another title keeps the stored
-    // one. Evidence text and provenance keep the extraction's.
-    let stored_title = paper.title.unwrap_or_else(|| paper_title.clone());
-    // The source's recorded licence decides whether evidence may keep the
-    // verbatim passage (backlog 8709d128). Read once, from the row, never
-    // from the extraction.
-    let licence = PaperRepository::licence(&mut *tx, paper_id)
-        .await
-        .map_err(internal_error)?;
-    // The plan, with ids derived for the scope `decl` owns (backlog 8f56a641):
-    // built only now, once the scope and this scope's paper row are known.
-    let (plan, adopted) = ingest_plan_for_scope(&mut tx, extraction, decl, &doi, paper_id).await?;
-
-    // The planned claims at levels this walk does not write (a spine walk's
-    // atoms): skipped, with every plan edge that touches one. Empty for a
-    // full walk.
-    let skipped_ids: HashSet<Uuid> = plan
-        .claims
-        .iter()
-        .filter(|c| !levels.includes(c.level))
-        .map(|c| c.id)
-        .collect();
-
-    // Map para planned ID → document path e.g. "sections[0].paragraphs[1]".
-    // Builder iterates sections/paragraphs in extraction order so zipping is safe.
-    let para_id_to_path: HashMap<Uuid, String> = {
-        let mut map = HashMap::new();
-        let mut level2_iter = plan.claims.iter().filter(|c| c.level == 2);
-        for (si, section) in extraction.sections.iter().enumerate() {
-            for (pi, _para) in section.paragraphs.iter().enumerate() {
-                if let Some(pc) = level2_iter.next() {
-                    map.insert(pc.id, format!("sections[{si}].paragraphs[{pi}]"));
-                }
-            }
-        }
-        map
-    };
-
-    // ── 3. Ensure author agents + agent --authored--> paper ──
-    // An author with an `agent_id` IS that existing agent (backlog 94cc12db).
-    // Every other author is matched on ORCID, or known by name only: the node
-    // the ingest itself recorded for that ORCID or name, the same across
-    // papers, which is how co-authorship lights up in the graph; a team or private
-    // ingest uses its owning group's own node for the name instead, so the
-    // name is never a world-readable row (migration 405) — and is never
-    // attached to another agent that merely shares the name (those are
-    // reported as `candidates`; see `tools::ingest_authors`). Affiliations and roles are
-    // not yet first-class on Agent and remain in the extraction JSON
-    // pending an AgentRepository properties surface.
-    let mut author_responses = Vec::new();
-    let mut author_agent_map: HashMap<usize, Uuid> = HashMap::new();
+    // The authors this walk credits, before the paper row: the locks on them
+    // come first.
     // Defensive backstop (backlog a55aac45): hierarchical extraction sometimes
     // drops `source.authors` (empty array), so a paper would be recorded with no
     // real authors. When the structured list has no real author (empty or
@@ -2139,12 +2177,87 @@ async fn walk_document(
     } else {
         &extraction.source.authors
     };
+    let author_scope = super::authors::author_scope(decl)?;
+    // ── 2. Get-or-create the paper node, in the declared scope ──
+    let paper = hold_authors_and_paper_row(
+        &mut tx,
+        viewer,
+        author_scope,
+        authors,
+        own_row,
+        tool_name,
+        PaperRow {
+            doi: &doi,
+            title: &paper_title,
+            journal: extraction.source.journal.as_deref(),
+            decl,
+            group_copy_id,
+        },
+    )
+    .await?;
+    let paper_id = paper.id;
+    // The source digest (migration 377), on this transaction, so a walk that
+    // fails records none.
+    let source_digest_mismatch =
+        record_source_digest(&mut tx, extraction, paper_id, tool_name).await?;
+    // The title the row HOLDS, for the response only (backlog 288801f8): the
+    // upsert is fill-only, so a re-ingest under another title keeps the stored
+    // one. Evidence text and provenance keep the extraction's.
+    let stored_title = paper.title.unwrap_or_else(|| paper_title.clone());
+    // The source's recorded licence decides whether evidence may keep the
+    // verbatim passage (backlog 8709d128). Read once, from the row, never
+    // from the extraction.
+    let licence = PaperRepository::licence(&mut *tx, paper_id)
+        .await
+        .map_err(internal_error)?;
+    // The plan, with ids derived for the scope `decl` owns (backlog 8f56a641):
+    // built only now, once the scope and this scope's paper row are known.
+    let (plan, adopted) = ingest_plan_for_scope(&mut tx, extraction, decl, &doi, paper_id).await?;
+
+    // The planned claims at levels this walk does not write (a spine walk's
+    // atoms): skipped, with every plan edge that touches one. Empty for a
+    // full walk.
+    let skipped_ids: HashSet<Uuid> = plan
+        .claims
+        .iter()
+        .filter(|c| !levels.includes(c.level))
+        .map(|c| c.id)
+        .collect();
+
+    // Map para planned ID → document path e.g. "sections[0].paragraphs[1]".
+    // Builder iterates sections/paragraphs in extraction order so zipping is safe.
+    let para_id_to_path: HashMap<Uuid, String> = {
+        let mut map = HashMap::new();
+        let mut level2_iter = plan.claims.iter().filter(|c| c.level == 2);
+        for (si, section) in extraction.sections.iter().enumerate() {
+            for (pi, _para) in section.paragraphs.iter().enumerate() {
+                if let Some(pc) = level2_iter.next() {
+                    map.insert(pc.id, format!("sections[{si}].paragraphs[{pi}]"));
+                }
+            }
+        }
+        map
+    };
+
+    // ── 3. Ensure author agents + agent --authored--> paper ──
+    // An author with an `agent_id` IS that existing agent (backlog 94cc12db).
+    // Every other author is matched on ORCID, or known by name only: the node
+    // the ingest itself recorded for that ORCID or name, the same across
+    // papers, which is how co-authorship lights up in the graph; a team or private
+    // ingest uses its owning group's own node for the name instead, so the
+    // name is never a world-readable row (migration 405) — and is never
+    // attached to another agent that merely shares the name (those are
+    // reported as `candidates`; see `tools::ingest_authors`). Affiliations and roles are
+    // not yet first-class on Agent and remain in the extraction JSON
+    // pending an AgentRepository properties surface.
+    let mut author_responses = Vec::new();
+    let mut author_agent_map: HashMap<usize, Uuid> = HashMap::new();
     // Explicit `agent_id`s, the name-derived default, migration 148's
     // system-identity skips and the per-author report: `tools::ingest_authors`.
     let resolved = super::authors::resolve_document_authors(
         &mut tx,
         viewer,
-        super::authors::author_scope(decl)?,
+        author_scope,
         authors,
         agent_id,
         paper_id,
@@ -2237,32 +2350,41 @@ async fn walk_document(
     let mut converged_atom_ids: Vec<Uuid> = Vec::new();
 
     // `decl` was resolved above, before the paper row (see there).
-    // Every NEW atom's `(content_hash, agent)` dedup lock, taken here at once
-    // and in key order, before the walk takes any claim row lock (its label
-    // merges, step 5d). Taken one atom at a time in
-    // document order instead, they could deadlock (40P01) against another
-    // multi-pair writer meeting the same new atoms in another order, or
-    // against a consolidation that holds one of them while it waits on a row
-    // this walk already locked (backlog 5b587ae8; see
+    // Every NEW claim's dedup lock (the text's for a public declaration, else
+    // the `(content_hash, agent)` pair's), taken here at once and in key order,
+    // before the walk takes any claim row lock (its label merges, step 5d).
+    // Taken one claim at a time in document order instead, they could deadlock
+    // (40P01) against another multi-pair writer meeting the same new claims in
+    // another order, or against a consolidation that holds one of them while it
+    // waits on a row this walk already locked (backlog 5b587ae8; see
     // `ClaimRepository::lock_content_hash_agent`, "Deadlocks and lock-table
-    // use"). The pairs are the ones `persist_planned_claim`'s
-    // `create_signed_reporting_conn` would lock on a miss: the content hash
-    // of the atom's text and the ingesting agent. Only for the atoms this walk
-    // writes: a spine walk writes none and takes none of their locks.
-    let atom_pairs: Vec<(Vec<u8>, Uuid)> = plan
+    // use"). The locks are the ones `persist_planned_claim`'s creates would
+    // take on a miss: for an atom resolved by its text, on the hash of that
+    // text; for a claim written by id, on the digest the plan stores with it.
+    // Only for the claims this walk writes: a spine walk writes no atom and
+    // takes none of their locks. For a non-public document with many new
+    // claims, one lock on the agent stands in for its pairs ("Two levels"
+    // there); a public one holds a lock per text. Either first takes its share
+    // of the lock table and is refused when others leave too little ("Bulk
+    // slots" there); nothing is kept then, and the caller sends it again.
+    let new_claims: Vec<(Option<Uuid>, Vec<u8>, Uuid)> = plan
         .claims
         .iter()
-        .filter(|planned| levels.includes(planned.level) && !writes_by_id(planned, &adopted))
+        .filter(|planned| levels.includes(planned.level))
         .map(|planned| {
-            (
-                ContentHasher::hash(planned.content.as_bytes()).to_vec(),
-                agent_id,
-            )
+            if writes_by_id(planned, &adopted) {
+                (Some(planned.id), planned.content_hash.to_vec(), agent_id)
+            } else {
+                let hash = ContentHasher::hash(planned.content.as_bytes());
+                (None, hash.to_vec(), agent_id)
+            }
         })
         .collect();
-    ClaimRepository::lock_new_content_hash_agents(&mut tx, &atom_pairs, decl)
+    ClaimRepository::lock_new_claims(&mut tx, &new_claims, decl)
         .await
         .map_err(internal_error)?;
+    // The claims this walk resolved to rather than created.
+    let mut converged_ids: Vec<Uuid> = Vec::new();
     for planned in &plan.claims {
         if !levels.includes(planned.level) {
             continue;
@@ -2342,6 +2464,7 @@ async fn walk_document(
             .map_err(internal_error)?;
             id_map.insert(planned.id, persisted_id);
             claim_ids.push(persisted_id.to_string());
+            converged_ids.push(persisted_id);
             dedup_count += 1;
             if planned.level == 2 {
                 para_dedup_count += 1;
@@ -2428,7 +2551,7 @@ async fn walk_document(
         EvidenceRepository::create(
             &mut *tx,
             &evidence,
-            epigraph_db::EvidenceEdge::supports(edge_key),
+            epigraph_db::EvidenceEdge::supports(edge_key).on_claim_inserted_here(),
         )
         .await
         .map_err(internal_error)?;
@@ -2517,6 +2640,15 @@ async fn walk_document(
     // Backlog 411124c3: an atom an earlier walk stored but whose post-commit DS
     // half was lost has no BBA, and a retry converges on it, so it is wired
     // here with the walk's new atoms.
+    //
+    // A converged claim that is waiting for review (migration 417) stays a
+    // candidate and is never given belief here; it is reported.
+    let mut waiting_candidates =
+        waiting_candidates_of(&mut tx, viewer, &converged_ids, &[]).await?;
+    converged_atoms.retain(|a| {
+        let id = a.entry.claim_id.to_string();
+        waiting_candidates.iter().all(|w| w.id != id)
+    });
     let backfill = atoms_missing_a_bba(
         &mut tx,
         viewer,
@@ -2671,6 +2803,12 @@ async fn walk_document(
             needs_factor: true,
         });
     }
+    let converged_edges: Vec<Uuid> = written_edges
+        .iter()
+        .filter(|e| !e.was_created)
+        .map(|e| e.edge_id)
+        .collect();
+    waiting_candidates.extend(waiting_candidates_of(&mut tx, viewer, &[], &converged_edges).await?);
 
     let factor_edges = if levels == IngestLevels::Spine {
         Vec::new()
@@ -2738,6 +2876,10 @@ async fn walk_document(
     }
 
     tx.commit().await.map_err(|e| {
+        // A deadlock keeps its type: the document can be sent again.
+        if e.is_deadlock() {
+            return e;
+        }
         crate::errors::internal_error_logged(format!("{tool_name}: could not commit"), e)
     })?;
 
@@ -2838,8 +2980,33 @@ async fn walk_document(
         converged_atoms_retired,
         source_digest_mismatch,
         refused_root_attach,
+        waiting_candidates,
         refused_source_links,
     })
+}
+
+/// The candidates waiting for review among the rows a walk converged on, as
+/// the ingest responses report them. Reads nothing when it converged on none.
+async fn waiting_candidates_of(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    claim_ids: &[Uuid],
+    edge_ids: &[Uuid],
+) -> Result<Vec<WaitingCandidate>, ServiceError> {
+    if claim_ids.is_empty() && edge_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(
+        epigraph_db::CandidateStateRepository::uncommitted_among(conn, viewer, claim_ids, edge_ids)
+            .await
+            .map_err(internal_error)?
+            .waiting()
+            .map(|(kind, id)| WaitingCandidate {
+                kind: kind.as_str(),
+                id: id.to_string(),
+            })
+            .collect(),
+    )
 }
 
 /// URN prefix for a synthesized (non-DOI) document identity key.
@@ -3283,7 +3450,7 @@ async fn persist_planned_claim(
 
     // Atom: content-addressed, so `create` dedupes on content_hash and
     // returns the existing row. Whether THIS call created the row is what its
-    // INSERT reports (`create_signed_reporting_conn`), never inferred from the
+    // INSERT reports (`create_signed_converging_conn`), never inferred from the
     // row: an existing row is resolved to, never rewritten (no
     // `set_properties`, no trace or evidence hung on it) and never recorded as
     // this ingest's creation, whoever filed it and whether or not it has a
@@ -3305,7 +3472,7 @@ async fn persist_planned_claim(
     // A public ingest resolves to a public claim only, and a new row may take
     // another id than `planned.id`: the returned id is the row's, `planned.id`
     // only names it in the plan.
-    let (persisted, inserted) = ClaimRepository::create_signed_reporting_conn(
+    let (persisted, inserted) = ClaimRepository::create_signed_converging_conn(
         &mut *conn,
         claim,
         decl,
@@ -3532,6 +3699,7 @@ pub async fn spine_walk<H: IngestHost>(
         already_ingested: walk.paragraphs_new == 0 && walk.paragraphs_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
         refused_root_attach: walk.refused_root_attach,
+        waiting_candidates: walk.waiting_candidates,
         refused_source_links: walk.refused_source_links,
         other_scope_copies: walk.other_scope_copies,
         other_scope_warning: walk.other_scope_warning,
@@ -3724,6 +3892,9 @@ pub struct IngestDocumentSpineResponse {
     /// converged on is another group's root.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_root_attach: Vec<RefusedRootAttach>,
+    /// See `IngestDocumentResponse::waiting_candidates`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting_candidates: Vec<WaitingCandidate>,
     /// See `IngestDocumentResponse::refused_source_links`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_source_links: Vec<RefusedSourceLink>,
@@ -3865,6 +4036,12 @@ pub struct IngestDocumentResponse {
     /// per refused edge (target `tenancy.scoped_write`) instead.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_root_attach: Vec<RefusedRootAttach>,
+    /// Claims and links the document repeats that are staged and WAITING FOR
+    /// REVIEW (migration 417). The ingest points at each and leaves it a
+    /// candidate: it moves no belief until a writer of its group commits it.
+    /// Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting_candidates: Vec<WaitingCandidate>,
     /// Links the document states that this ingest did NOT write because the
     /// database refused them (`LNK01`, migration 482): the link's SOURCE is a
     /// public claim this ingest converged on, owned by a group the ingesting
@@ -3895,6 +4072,15 @@ pub struct RefusedRootAttach {
     pub source_id: String,
     /// The existing claim it would have attached above.
     pub target_id: String,
+}
+
+/// A candidate waiting for review that a document ingest converged on (see
+/// [`IngestDocumentResponse::waiting_candidates`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaitingCandidate {
+    /// `claim` or `edge`.
+    pub kind: &'static str,
+    pub id: String,
 }
 
 /// One link a document ingest skipped because its source is another group's

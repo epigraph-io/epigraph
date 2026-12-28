@@ -620,8 +620,9 @@ pub async fn execute_workflow_ingest_plan(
 /// go through migration 414's definer, in one call, with the any-state dedup,
 /// which re-checks the caller's live workflow authority and stamps the plan's
 /// group (operator ruling 2026-12-06, option 1). `admin` is the audited
-/// `claims:admin` act when the entry point admitted the caller over the row
-/// through its admin arm (`None` otherwise); the definer re-checks it. A
+/// `claims:admin` act when the caller passes the entry point's admin arm
+/// (`None` otherwise); the definer re-checks it, and only for a row no writer
+/// arm admits. A
 /// refusal there is [`IngestExecutorError::PlanMemberRefused`]. No other edge
 /// goes through it: a `variant_of` from such a row stays an ordinary INSERT.
 ///
@@ -699,7 +700,8 @@ pub async fn execute_workflow_ingest_plan_in_group(
 /// a brand-new lineage. When the walk was `admitted` over an existing row that
 /// carries no plan, that row is the one anchor: the claims written under it
 /// take its tenancy, not the caller's default, which would split the plan.
-/// Read on the plan walk's own (stamped) transaction.
+/// Read on the plan walk's own (stamped) transaction, under the lineage's row
+/// locks: see [`inherited_generation_tenancy`].
 #[derive(Debug, Default)]
 struct InheritedTenancy {
     /// The group of the first GROUP-visibility anchor (ruling R-98 Q6(a)):
@@ -710,11 +712,34 @@ struct InheritedTenancy {
     public_owner: Option<Uuid>,
 }
 
-async fn inherited_generation_tenancy(
+/// A caller writes only to a lineage it can read IN FULL (migration 202): on
+/// its own stamp a generation private to a group it is not in looks absent, so
+/// without this a non-member could mint the next generation of a hidden
+/// lineage, or link a hidden parent as none. Asked of the name and of the
+/// parent it names.
+async fn refuse_lineage_outside_view(
+    conn: &mut sqlx::PgConnection,
+    extraction: &WorkflowExtraction,
+) -> Result<(), IngestExecutorError> {
+    for name in std::iter::once(extraction.source.canonical_name.as_str())
+        .chain(extraction.source.parent_canonical_name.as_deref())
+    {
+        if WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, name).await? {
+            return Err(IngestExecutorError::LineageOutsideView {
+                canonical_name: name.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The rows a new generation takes its tenancy from, in order; none when the
+/// walk extends nothing ([`InheritedTenancy`]).
+async fn tenancy_sources(
     conn: &mut sqlx::PgConnection,
     extraction: &WorkflowExtraction,
     admitted: Option<Uuid>,
-) -> Result<InheritedTenancy, IngestExecutorError> {
+) -> Result<Vec<Uuid>, IngestExecutorError> {
     let anchors = WorkflowRepository::ingest_anchors(
         &mut *conn,
         &extraction.source.canonical_name,
@@ -722,13 +747,41 @@ async fn inherited_generation_tenancy(
         extraction.source.parent_canonical_name.as_deref(),
     )
     .await?;
-    let mut inherited = InheritedTenancy::default();
     let sources = match anchors.existing {
         None => [anchors.lineage_head, anchors.linked_parent],
         Some(row) if admitted == Some(row) => [Some(row), None],
-        Some(_) => return Ok(inherited),
+        Some(_) => [None, None],
     };
-    for anchor in sources.into_iter().flatten() {
+    Ok(sources.into_iter().flatten().collect())
+}
+
+/// [`InheritedTenancy`] of this ingest, read under the row locks of the
+/// lineages it extends.
+///
+/// The locks are the ones a share of a workflow, its undo and every plan edit
+/// take first (`WorkflowRepository::lock_lineages_for_deprecation`; the name's
+/// lineage and the parent's in one call, so in one id order). They are held to
+/// the end of the transaction: a generation lands in the group its lineage is
+/// in when the ingest commits. After the wait the view check
+/// (`check_view`: the walk has a caller) and the anchors are asked again,
+/// because the lineage may have moved, or grown, meanwhile. A walk that
+/// extends nothing takes no lock.
+async fn inherited_generation_tenancy(
+    conn: &mut sqlx::PgConnection,
+    extraction: &WorkflowExtraction,
+    admitted: Option<Uuid>,
+    check_view: bool,
+) -> Result<InheritedTenancy, IngestExecutorError> {
+    let mut inherited = InheritedTenancy::default();
+    let extended = tenancy_sources(&mut *conn, extraction, admitted).await?;
+    if extended.is_empty() {
+        return Ok(inherited);
+    }
+    WorkflowRepository::lock_lineages_for_deprecation(&mut *conn, &extended).await?;
+    if check_view {
+        refuse_lineage_outside_view(&mut *conn, extraction).await?;
+    }
+    for anchor in tenancy_sources(&mut *conn, extraction, admitted).await? {
         if let Some((visibility, group)) =
             WorkflowRepository::tenancy_of(&mut *conn, anchor).await?
         {
@@ -1013,23 +1066,13 @@ async fn execute_plan(
         ),
         None => None,
     };
-    // A caller writes only to a lineage it can read IN FULL (migration 202):
-    // on its own stamp a generation private to a group it is not in looks
-    // absent, so without this a non-member could mint the next generation of
-    // a hidden lineage, or link a hidden parent as none. Checked before any
-    // anchor is read, for the name and for the parent it names.
+    // Checked before any anchor is read, and again under the lineage's locks.
     if caller_agent.is_some() {
-        for name in std::iter::once(extraction.source.canonical_name.as_str())
-            .chain(extraction.source.parent_canonical_name.as_deref())
-        {
-            if WorkflowRepository::name_has_hidden_rows_conn(&mut *conn, name).await? {
-                return Err(IngestExecutorError::LineageOutsideView {
-                    canonical_name: name.to_string(),
-                });
-            }
-        }
+        refuse_lineage_outside_view(&mut *conn, extraction).await?;
     }
-    let inherited = inherited_generation_tenancy(&mut *conn, extraction, admitted).await?;
+    let inherited =
+        inherited_generation_tenancy(&mut *conn, extraction, admitted, caller_agent.is_some())
+            .await?;
     // Declaring PUBLIC on a new generation of a group-private lineage would
     // publish the lineage: refused, before anything is written. (Declaring
     // another GROUP the caller writes moves the generation, privately.)
@@ -1198,6 +1241,126 @@ async fn execute_plan(
         }
     };
 
+    // ── 2b. Ensure author agents ─────────────────────────────────────────
+    // Before the claims' locks (2c), as the document walk does: an ingest of
+    // one kind that held them while it waited here for an author the other
+    // kind was creating would close a cycle.
+    let mut author_agent_map: HashMap<usize, Uuid> = HashMap::new();
+    // Migration 148: a workflow never names a system identity as its author.
+    // The legacy public-constant key is refused before the lookup (never
+    // adopted, never re-minted after a rotation); an author that resolves to a
+    // REGISTERED system agent under any other key is skipped after it. A
+    // skipped author has no `author_agent_map` entry, so its
+    // `author_placeholder` plan edges are skipped below.
+    let registered_system_agents = if extraction.source.authors.is_empty() {
+        Vec::new()
+    } else {
+        epigraph_db::SystemAgentRepository::registered_agent_ids(&mut *conn)
+            .await
+            .map_err(|e| {
+                IngestExecutorError::AgentCreation(format!("system-agent registry read: {e}"))
+            })?
+    };
+    // A group plan's authors are its group's own nodes, except on a claim the
+    // group already credits to the public one; a public plan's are the public
+    // nodes under the name's key, as before. `decl`, not the caller's
+    // declaration: an undeclared new workflow is private too.
+    if decl.visibility_bind().is_none() {
+        return Err(IngestExecutorError::AgentCreation(
+            "the plan's tenancy did not resolve to an owner group".to_string(),
+        ));
+    }
+    let author_group = decl.audience_group();
+    let mut group_authors: Vec<GroupAuthor<'_>> = Vec::new();
+    let mut new_public_authors: Vec<(usize, &str, [u8; 32])> = Vec::new();
+    for (idx, author) in extraction.source.authors.iter().enumerate() {
+        if author.name.is_empty() {
+            continue;
+        }
+        let (_did, pub_key_bytes) =
+            epigraph_crypto::did_key::did_key_for_author(None, &author.name);
+        if epigraph_db::is_reserved_author_key(&pub_key_bytes) {
+            tracing::warn!(
+                target: "ingest.authors",
+                author_index = idx,
+                "skipping an author whose name derives a system agent's legacy key: a document \
+                 cannot name a system identity as its author (migration 148)"
+            );
+            continue;
+        }
+        let existing = AgentRepository::get_by_public_key(&mut *conn, &pub_key_bytes)
+            .await
+            .map_err(|e| IngestExecutorError::AgentCreation(format!("author lookup: {e}")))?;
+        if let Some(existing) = &existing {
+            if registered_system_agents.contains(&Uuid::from(existing.id)) {
+                tracing::warn!(
+                    target: "ingest.authors",
+                    author_index = idx,
+                    "skipping an author that resolves to a registered system agent: a document \
+                     cannot name a system identity as its author (migration 148)"
+                );
+                continue;
+            }
+        }
+        if author_group.is_some() {
+            group_authors.push(GroupAuthor {
+                idx,
+                name: &author.name,
+                public: existing,
+            });
+            continue;
+        }
+        match existing {
+            Some(existing) => {
+                author_agent_map.insert(idx, existing.id.into());
+            }
+            None => new_public_authors.push((idx, &author.name, pub_key_bytes)),
+        }
+    }
+    if !new_public_authors.is_empty() {
+        // Every ingest takes this lock before it creates an author's node, all
+        // at once and in one order, and looks again under it.
+        let locks: Vec<String> = new_public_authors
+            .iter()
+            .map(|(_, name, _)| {
+                IngestAuthorRepository::name_lock(None, &author_name_identity(name))
+            })
+            .collect();
+        IngestAuthorRepository::lock_identities_conn(&mut *conn, &locks).await?;
+    }
+    for (idx, name, pub_key_bytes) in new_public_authors {
+        let author_agent = epigraph_core::Agent::new(pub_key_bytes, Some(name.to_string()));
+        // The name-derived key's private half is computable from the name: the
+        // node is an identifier, never a signer (backlog bfc2eff8). A node
+        // another writer committed since the lookup above is taken as it is.
+        let (node, _created) =
+            AgentRepository::create_or_get_declaring_conn(&mut *conn, &author_agent, true)
+                .await
+                .map_err(|e| IngestExecutorError::AgentCreation(format!("author create: {e}")))?;
+        author_agent_map.insert(idx, node.id.into());
+    }
+    let mut kept_authors: HashMap<(usize, Uuid), Uuid> = HashMap::new();
+    if let Some(group) = author_group {
+        // A group plan always has a caller: the caller-less entry point
+        // declares public, and a group it would inherit is refused above.
+        let caller = caller.ok_or(IngestExecutorError::CallerUnidentified)?;
+        let nodes = group_author_nodes(&mut *conn, caller, group, plan, &group_authors).await?;
+        author_agent_map.extend(nodes.own);
+        kept_authors = nodes.kept;
+    }
+
+    // ── 2c. The new claims' dedup locks ─────────────────────────────────
+    // All at once, in key order, after the authors and before the workflow row
+    // and every claim row (`ClaimRepository::lock_content_hash_agent`,
+    // "Deadlocks"), so two walks do not both insert one claim under a fresh id
+    // (step 5).
+    let new_claims: Vec<(Option<Uuid>, Vec<u8>, Uuid)> = plan
+        .claims
+        .iter()
+        .map(|planned| (Some(planned.id), planned.content_hash.to_vec(), author_id))
+        .collect();
+    ClaimRepository::lock_new_claims(&mut *conn, &new_claims, decl).await?;
+
     // ── 3. Insert workflow row (idempotent) ──────────────────────────────
     // The parent is resolved in ONE place, shared with the authority check
     // (`WorkflowRepository::ingest_anchors`): the named parent at
@@ -1288,94 +1451,6 @@ async fn execute_plan(
         false
     };
 
-    // ── 4. Ensure author agents ──────────────────────────────────────────
-    let mut author_agent_map: HashMap<usize, Uuid> = HashMap::new();
-    // Migration 148: a workflow never names a system identity as its author.
-    // The legacy public-constant key is refused before the lookup (never
-    // adopted, never re-minted after a rotation); an author that resolves to a
-    // REGISTERED system agent under any other key is skipped after it. A
-    // skipped author has no `author_agent_map` entry, so its
-    // `author_placeholder` plan edges are skipped below.
-    let registered_system_agents = if extraction.source.authors.is_empty() {
-        Vec::new()
-    } else {
-        epigraph_db::SystemAgentRepository::registered_agent_ids(&mut *conn)
-            .await
-            .map_err(|e| {
-                IngestExecutorError::AgentCreation(format!("system-agent registry read: {e}"))
-            })?
-    };
-    // A group plan's authors are its group's own nodes, except on a claim the
-    // group already credits to the public one; a public plan's are the public
-    // nodes under the name's key, as before. `decl`, not the caller's
-    // declaration: an undeclared new workflow is private too.
-    if decl.visibility_bind().is_none() {
-        return Err(IngestExecutorError::AgentCreation(
-            "the plan's tenancy did not resolve to an owner group".to_string(),
-        ));
-    }
-    let author_group = decl.audience_group();
-    let mut group_authors: Vec<GroupAuthor<'_>> = Vec::new();
-    for (idx, author) in extraction.source.authors.iter().enumerate() {
-        if author.name.is_empty() {
-            continue;
-        }
-        let (_did, pub_key_bytes) =
-            epigraph_crypto::did_key::did_key_for_author(None, &author.name);
-        if epigraph_db::is_reserved_author_key(&pub_key_bytes) {
-            tracing::warn!(
-                target: "ingest.authors",
-                author_index = idx,
-                "skipping an author whose name derives a system agent's legacy key: a document \
-                 cannot name a system identity as its author (migration 148)"
-            );
-            continue;
-        }
-        let existing = AgentRepository::get_by_public_key(&mut *conn, &pub_key_bytes)
-            .await
-            .map_err(|e| IngestExecutorError::AgentCreation(format!("author lookup: {e}")))?;
-        if let Some(existing) = &existing {
-            if registered_system_agents.contains(&Uuid::from(existing.id)) {
-                tracing::warn!(
-                    target: "ingest.authors",
-                    author_index = idx,
-                    "skipping an author that resolves to a registered system agent: a document \
-                     cannot name a system identity as its author (migration 148)"
-                );
-                continue;
-            }
-        }
-        if author_group.is_some() {
-            group_authors.push(GroupAuthor {
-                idx,
-                name: &author.name,
-                public: existing,
-            });
-            continue;
-        }
-        let agent_uuid: Uuid = if let Some(existing) = existing {
-            existing.id.into()
-        } else {
-            let author_agent = epigraph_core::Agent::new(pub_key_bytes, Some(author.name.clone()));
-            // The name-derived key's private half is computable from the name:
-            // the node is an identifier, never a signer (backlog bfc2eff8).
-            let created = AgentRepository::create_seed_derived_conn(&mut *conn, &author_agent)
-                .await
-                .map_err(|e| IngestExecutorError::AgentCreation(format!("author create: {e}")))?;
-            created.id.into()
-        };
-        author_agent_map.insert(idx, agent_uuid);
-    }
-    let mut kept_authors: HashMap<(usize, Uuid), Uuid> = HashMap::new();
-    if let Some(group) = author_group {
-        // A group plan always has a caller: the caller-less entry point
-        // declares public, and a group it would inherit is refused above.
-        let caller = caller.ok_or(IngestExecutorError::CallerUnidentified)?;
-        let nodes = group_author_nodes(&mut *conn, caller, group, plan, &group_authors).await?;
-        author_agent_map.extend(nodes.own);
-        kept_authors = nodes.kept;
-    }
-
     // ── 5. Walk planned claims: dedup-by-id ─────────────────────────────
     let mut claims_ingested = 0_usize;
     let mut claims_skipped_dedup = 0_usize;
@@ -1388,15 +1463,8 @@ async fn execute_plan(
     // `id_map` holds the id each planned claim is STORED under, which is the
     // planned one unless this session cannot read the row that has it
     // (`create_with_id_or_readable_twin_conn`); everything below links the
-    // stored id. The dedup locks come first, in key order, so two walks do not
-    // both insert such a claim.
+    // stored id. Its dedup lock is held since step 2c.
     let mut reused_ids: Vec<Uuid> = Vec::new();
-    let pairs: Vec<(Vec<u8>, Uuid)> = plan
-        .claims
-        .iter()
-        .map(|planned| (planned.content_hash.to_vec(), author_id))
-        .collect();
-    ClaimRepository::lock_new_content_hash_agents(&mut *conn, &pairs, decl).await?;
 
     for planned in &plan.claims {
         // A claim the plan names twice is stored once.
@@ -1427,7 +1495,7 @@ async fn execute_plan(
             truth,
             &labels,
             decl,
-            None,
+            key.map(|k| k.attest_claim(&planned.content_hash)),
         )
         .await?;
 
@@ -1677,7 +1745,8 @@ async fn execute_plan(
     let mut inserted_edges: Vec<InsertedPlanEdge> = Vec::new();
     // A plan claim reused from another group (an earlier generation's step, say)
     // is a link source this session does not write for: its links go through
-    // migration 482's definer, on the caller's workflow authority.
+    // migration 482's definer: the plan's order and nesting on the caller's
+    // workflow authority, any other link on the source's group's (523).
     let link_sources: Vec<Uuid> = plan.claims.iter().map(|c| c.id).collect();
     let foreign_sources =
         EdgeRepository::link_sources_not_written(&mut *conn, &link_sources).await?;

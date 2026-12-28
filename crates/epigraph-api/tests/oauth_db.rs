@@ -123,7 +123,9 @@ async fn first_time_provisioning_creates_oauth_client(pool: PgPool) {
     )
     .unwrap();
     let registry = registry_with_google(provider);
-    let state = AppState::with_db(pool.clone(), config()).with_providers(registry);
+    let state = AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
+        .with_providers(registry);
     let app = create_router(state);
 
     let jwt = signed_jwt(&fx, "11223344", "alice@example.com");
@@ -171,7 +173,9 @@ async fn second_provisioning_is_idempotent(pool: PgPool) {
     let registry = registry_with_google(provider);
 
     // First call.
-    let state = AppState::with_db(pool.clone(), config()).with_providers(registry.clone());
+    let state = AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
+        .with_providers(registry.clone());
     let app1 = create_router(state);
     let jwt1 = signed_jwt(&fx, "55667788", "bob@example.com");
     let (s1, _b1) = post_json(
@@ -183,7 +187,9 @@ async fn second_provisioning_is_idempotent(pool: PgPool) {
     assert_eq!(s1, StatusCode::OK);
 
     // Second call (fresh JWT to avoid replay-cache hits, same sub).
-    let state2 = AppState::with_db(pool.clone(), config()).with_providers(registry);
+    let state2 = AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
+        .with_providers(registry);
     let app2 = create_router(state2);
     let jwt2 = signed_jwt(&fx, "55667788", "bob@example.com");
     let (s2, _b2) = post_json(
@@ -215,7 +221,9 @@ async fn auto_provision_disabled_returns_403(pool: PgPool) {
     )
     .unwrap();
     let registry = registry_with_google(provider);
-    let state = AppState::with_db(pool.clone(), config()).with_providers(registry);
+    let state = AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
+        .with_providers(registry);
     let app = create_router(state);
 
     let jwt = signed_jwt(&fx, "99000099", "carol@example.com");

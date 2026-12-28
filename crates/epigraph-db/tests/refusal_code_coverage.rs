@@ -356,7 +356,7 @@ const REDACTED: &[(&[&str], &str)] = &[
     (
         &["PTM01", "PTM02", "PTM03", "PTM04", "PTM05"],
         "migration 406's paper merge revert definer, reached only by a maintenance \
-         SESSION over SQL; no Rust caller",
+         SESSION over SQL; no Rust caller. 517 re-states PTM02",
     ),
     (
         &["PTN01"],
@@ -368,7 +368,8 @@ const REDACTED: &[(&[&str], &str)] = &[
         &["AGN01", "AGN02"],
         "migration 475's agents narrowing guard; the application role holds no UPDATE \
          on the two columns, so only a maintenance session (`scope-authors`, which reads \
-         the same two rules first) or a definer reaches it, as its 42501",
+         the same two rules first) or a definer reaches it, as its 42501. 516's narrowing \
+         answers both as the record's `kept` reason, never as an error",
     ),
     (
         &["PTW01", "PTW02"],
@@ -385,12 +386,18 @@ const REDACTED: &[(&[&str], &str)] = &[
         ],
         "migration 476's named author merge and merge revert definers, reached only by a \
          maintenance SESSION over SQL (`merge-authors` prints the message as it is); no Rust \
-         arm. 503 re-states AGM02",
+         arm. 503 re-states AGM02, 517 AGM07",
     ),
     (
         &["AGM11"],
         "migration 476's author step of the publicize / share acts: a shape check the acts \
          never fail (they pass a fixed act)",
+    ),
+    (
+        &["AGM13"],
+        "migration 516's deferred check that a rehearsal of `narrow_claims` is not committed; \
+         the repo that sets the rehearsal always rolls back, so only a hand-written \
+         transaction reaches it",
     ),
 ];
 

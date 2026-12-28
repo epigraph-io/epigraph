@@ -300,6 +300,71 @@ async fn an_operated_agents_caller_labels_reach_its_operators_team_claim_on_the_
     an_operated_agents_caller_labels_reach_its_operators_team_claim(pool, server, "harness").await;
 }
 
+/// A sealed claim is not edited in place, so ingesting a private document again
+/// after one of its atoms was sealed leaves that atom's labels alone, discloses
+/// the row as unlabelled, labels the document's other claims, and does not fail.
+/// (A non-public ingest writes by an id derived from the text and the owning
+/// group, and a seal keeps the id, so the walk resolves to the sealed row.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_ingest_does_not_label_a_sealed_claim_it_converges_onto(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let agent = server.server_agent_id().await.expect("server agent");
+    let viewer = epigraph_db::Viewer::resolve(&pool, agent)
+        .await
+        .expect("the ingesting agent's viewer");
+    do_ingest_document(
+        &server,
+        &viewer,
+        &doc_b(&["first"]),
+        None,
+        epigraph_core::VisibilityChoice::Private,
+    )
+    .await
+    .expect("the document ingests");
+    let rows = the_only_row_with_the_atom(&pool).await;
+    assert_eq!(rows.len(), 1, "PREMISE: one row of the atom: {rows:?}");
+    let sealed = rows[0];
+    let before = labels_of(&pool, sealed).await;
+
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) \
+         SELECT owner_group_id, 0, 'active' FROM claims WHERE id = $1 ON CONFLICT DO NOTHING",
+    )
+    .bind(sealed)
+    .execute(&pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         SELECT id, owner_group_id, 0, 'fully_private', decode('0badc0de', 'hex') \
+           FROM claims WHERE id = $1",
+    )
+    .bind(sealed)
+    .execute(&pool)
+    .await
+    .expect("the ciphertext row");
+
+    let result = do_ingest_document(
+        &server,
+        &viewer,
+        &doc_b(&["first", "late"]),
+        None,
+        epigraph_core::VisibilityChoice::Private,
+    )
+    .await
+    .expect("the document ingests again");
+    assert_eq!(the_only_row_with_the_atom(&pool).await, vec![sealed]);
+    assert_eq!(labels_of(&pool, sealed).await, before);
+    let json = response_json(&result);
+    assert_eq!(json["converged_claims_unlabelled"], 1, "{json}");
+    let labelled: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM claims WHERE 'late' = ANY(labels)")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert!(labelled > 0, "CONTROL: the document's open claims took it");
+}
+
 /// B WROTE the team's claim, then stopped writing the team (demoted to
 /// `reader`). Its ingest converges onto its own claim, and its caller labels
 /// are withheld: authorship confers no control.

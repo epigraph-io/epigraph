@@ -26,6 +26,10 @@
 --   * It does NOT drop the bookkeeping tables. `tenancy_backfill_progress`,
 --     `tenancy_undeclared_writes` and `tenancy_transcription_log` belong to
 --     migration 062, not to this one, and `schema_contract.rs` pins their shape.
+--   * It does NOT delete 070's and 071's `_sqlx_migrations` rows, so
+--     `epigraph-migrate` does not run them again: restoring them means running
+--     the files by hand, then each later re-statement of their functions. Until
+--     then `epigraph-tenancy-backfill verify` fails and names the missing ones.
 --   * It does NOT revoke the grants to `epigraph_maintenance`. They are
 --     prerequisites of 074/077 as well.
 --

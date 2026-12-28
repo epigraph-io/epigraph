@@ -123,7 +123,7 @@ async fn a_registered_system_key_answers_409_with_agk01_over_http(pool: PgPool) 
     .await
     .expect("seed the caller");
 
-    let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+    let mut state = AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(fixture::scoped_pool(&pool).await);
     let app = create_router(state);
     let request = Request::builder()

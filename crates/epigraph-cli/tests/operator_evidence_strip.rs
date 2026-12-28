@@ -1999,7 +1999,12 @@ async fn a_licensed_row_under_another_letter_case_holds_the_row(pool: PgPool) {
     let merged = dir.join("merge.jsonl");
     let mut merge = vec!["merge-papers", "--duplicate", &duplicate];
     merge.extend(["--canonical", &canonical, "--apply", "--confirm-count", "2"]);
-    merge.extend(["--manifest-out", s(&merged), "--reason", "test"]);
+    merge.extend([
+        "--manifest-out",
+        s(&merged),
+        "--reason",
+        "same_document_key",
+    ]);
     let merge = run_op(&pool, &merge).await;
     assert_eq!(merge.code, 0, "{}", merge.show());
     let dry = run_op(&pool, &["strip-evidence-passages"]).await;

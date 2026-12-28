@@ -60,16 +60,24 @@ before their find, so concurrent first creates serialize rather than both
 inserting. The other find-then-insert writers of the pair take the same lock
 before their find: the legacy content-hash creates (`ClaimRepository::create`,
 `create_conn`, `create_with_tx`) and `consolidate_act_conn`'s existing-merge
-probe. Writers that do not take it:
-the unconditional INSERTs, which have no find (`create_strict`, supersede,
-`evolve_step`, `batch_create`, hypothesis creation, raw-SQL fixtures); the
-deterministic-id paths (`create_with_id_if_absent` and the ingest-executor's
-workflow `add_step`, which dedup only on their primary key through
-`ON CONFLICT (id)` and not on the pair at all, so a random-id `create_or_get`
-of the same pair by the same agent, earlier or concurrent, still leaves a
-second row); and the policy-challenge route, whose find is scoped to the
-`policy:challenge` label and which serializes its own callers under a separate
-lock. A row from one of those is not deduplicated by the lock.
+probe. So does every other Rust writer that INSERTs a claim (backlog 5ff7a0c9),
+before its INSERT: the unconditional ones (`create_strict`, supersede,
+`evolve_step`, `batch_create`), the deterministic-id ones
+(`create_with_id_if_absent`, which the document and workflow ingests and
+hypothesis creation use, and the ingest-executor's workflow `add_step`) and the
+policy-challenge route. A find made under the lock therefore sees their rows,
+also while they run. A public legacy create resolves to any agent's public row
+of the text, so it takes the text's lock (the same lock with a nil id in the
+agent's place) and a create by id does as it does; a writer of a row that may be
+public takes the pair's and the text's. Those writers still have no find of the
+pair themselves:
+one that writes a pair which already has a row leaves a second row. From 527 the
+bug-report intake's database function takes the pair's lock too, on the same
+keys, and has no find either. Raw-SQL fixtures take none. A bulk writer with
+more than 1,024 new pairs takes one lock on the agent with the most of them
+instead of one per pair (`lock_content_hash_agent`, "Two levels"). A text's lock
+has no such stand-in: a public ingest holds one per new claim. Every bulk writer
+first takes its share of the lock table ("Bulk slots" there).
 
 **Do not re-add the full constraint.** A bare `ADD CONSTRAINT` fails on the
 duplicates (most are supersession history, which a full UNIQUE would force us
@@ -8326,6 +8334,163 @@ the commit that closes it. No block is open.
   `docs/runbooks/514-undo.sql`. **Deploy order:** before, or with, the binary. Policy DDL under
   `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on a
   throwaway database when written.**
+- **516**: `take_back_hides_authors` (backlog 34864fb5). `epigraph_narrow_claims` (455's body plus
+  three statements; md5 precondition, 55000) takes the author records and organizations that 476
+  had opened with the claims back to the group they came from, each only while nothing else names it
+  to that audience (475's count, `epigraph_agent_foreign_references`): `hidden`, or `kept` with
+  `still_named` or `principal`. Only listed, `kept`: a record the group opened that only a document
+  still with that audience names (`still_named`). A record that was public from the start, or that an
+  act opened before 516, never moves; merges and kept-distinct marks are untouched, and a record another group's was merged into
+  stays. A trigger on `agents` (`agents_scope_left`) keeps the group and the group key a widening
+  takes from a record in one unattributed `author.scope_left` audit row, so that the group's next
+  ingest finds it again; `security_events_author_act_privileged` (RESTRICTIVE) keeps the three
+  `author.*` types to the definers, and only rows written under it are read:
+  `share_settings.author_events_trusted_from` is when 516 was applied, `author_events_untrusted` the
+  rows that were there already with a later date. The answer is the transaction setting
+  `epigraph.author_narrowing_report`; one `author.narrowed` audit row per act. **Locks:** after the
+  claims (479's order) the `readable_set_epochs` rows it will write (452's order), then `edges`
+  against writers, then the records, 3 s at most, else AGM12 (retry). It lets go of the epoch rows
+  whenever `edges` is not free, so a writer that needs them the other way round goes first. A
+  rehearsal (`epigraph.narrowing_rehearsal`) takes neither lock, and a deferred trigger on
+  `security_events` refuses its commit (AGM13).
+  Not covered: a document published or shared with its claims stays so (406) and goes on naming its
+  authors; an administrator's narrowing moves no author. The eight helpers are INVOKER functions
+  registered in `tenancy_backfill`. Pinned by `epigraph-db/tests/author_take_back_516.rs` and, as
+  the application role, `epigraph-mcp/tests/author_widening_app_role.rs` and
+  `epigraph-api/tests/claim_visibility_http.rs`. Undo: `docs/runbooks/516-undo.sql`, before 476's
+  (which refuses while 516 stands), 475's and 455's. **Deploy order:** none against the binaries.
+- **517**: `public_author_merge_and_paper_codes` (backlog 34864fb5, in part). PUBLIC AUTHORS:
+  `epigraph_merge_authors` takes a public duplicate when the canonical record is public too and a
+  public authorship of each records one ORCID; else `AGM07` (22023), which until now refused every
+  public duplicate. An ORCID that only a private document records does not do, since the merge
+  shows everybody that the two are one, nor does a value without an ORCID's form and check digit.
+  The merge first takes, alone, the advisory lock (`epigraph:author-merge:public:...`) that a public
+  ingest holds shared on every author it looks up, so no credit is written to the merged row
+  meanwhile. Every other refusal is unchanged. The merged row keeps its
+  scope, name and key; `agent_merges.from_group_id`, `old_scoped_name_key` and
+  `retired_scoped_name_key` become nullable and are NULL together for such a merge
+  (`agent_merges_public_check`). `epigraph_revert_agent_merge` undoes it like any other and also
+  keeps every other public record of that ORCID distinct from the survivor. The undo of an
+  author merge now gives back a credit that ANY standing merge closed as a repeat after the undone
+  one was made, not only a later author merge: also a late write that was recorded with an older
+  merge, and what a merge of two paper records closed. It is reopened for the
+  survivor (`paper_merge_id` in `reopened_for_survivor`) or for the record that comes back, unless
+  a credit that says the same is in force or was retracted. PAPERS: NEW
+  `epigraph_paper_merge_reasons('merge' | 'undo')` (maintenance only, SECURITY INVOKER). The merge
+  that a publicize or a share makes (`epigraph_widen_act_papers`) is recorded as
+  `same_document_key`, in `paper_merges` and in the key correction; the act's own reason stays in
+  its events. `epigraph_revert_paper_merge` takes a code of `undo` and refuses anything else with
+  `PTM02` (22023), which lists the codes and does not repeat what was given. It locks the rows of
+  `readable_set_epochs` before anything else, the order of a narrowing (516). The codes are 503's
+  where they can be true of a document. Re-states those four and `epigraph_merge_author_node`,
+  md5-guarded (55000 over any body but those of 503, 476 and 406); signatures, owners and grants
+  are unchanged. No row is changed, and a merge recorded with a text can still be undone.
+  `epigraph-operator merge-papers` lists the same codes. Pinned by
+  `epigraph-db/tests/public_author_merge_517.rs` and by `epigraph-cli/tests/operator_merge_authors.rs`
+  and `operator_merge_papers.rs`. Undo: `docs/runbooks/517-undo.sql`, before 503's (which refuses
+  while 517 is in place), 476's and 406's; it refuses while a merge of a public record is not
+  undone. **Deploy order:** after 503, none against the binaries; join no public records while an
+  ingesting binary from before this runs an ingest. **Validated on throwaway databases only.**
+
+- **518**: `neutral_relations_mint_no_factor`. `epigraph_mint_edge_factor(edges)`
+  (417) returns early for a `refines` or `derived_from` edge, as it does for `decomposes_to`: both
+  are neutral, so neither the INSERT trigger nor a candidate's commit mints a factor for one. The
+  match is exact: `DERIVED_FROM` is a different relationship, and it and `derives_from` still mint.
+  `edge_to_factor_type` keeps both rows (graph views read it for weights), and
+  `REGENERATE_EDGE_FACTORS_SQL` and the operator tools' `mints_factor_sql` change with it. No table,
+  policy, grant or row changes; existing factors stay until `factor-audit --class D2`, then `--class C2`, re-keys or removes them.
+  **Precondition** (`55000`, nothing changed): 417's body, `f081aa665438adec8835ea4e416ce80a`.
+  Pinned by `epigraph-db/tests/neutral_relations_mint_no_factor_518.rs`. Undo:
+  `docs/runbooks/518-undo.sql` (518 before 417). **Deploy order:** none against the binaries.
+  **Validated on a throwaway database when written.**
+
+- **519**: `ledger_rows_of_sealed_claims`. A seal covers the `provenance_log` rows about the claim
+  and about its sealed evidence that the claim's owner group holds: `patch_payload` and
+  `content_hash` travel in the claim's encrypted properties, the row keeps a placeholder of each
+  (its sealed form, a function of the row id), and an unseal restores both. Re-states 421's
+  `epigraph_provenance_log_append_only()` (md5-guarded) to admit that one change of those two
+  columns, into or out of the sealed form, while the record has a `claim_encryption` or
+  `evidence_encryption` row; DELETE and every other UPDATE stay refused. Each admitted change writes
+  one `security_events` row (`provenance_log.sealed_form`) with no payload and no digest. The new
+  trigger `provenance_log_not_sealed_at_insert` refuses an INSERT of a row in its sealed form. No row
+  is read or changed; no grant or policy. **Lock:** SHARE ROW EXCLUSIVE on `provenance_log`
+  (`lock_timeout` 3s): ledger writers wait, readers do not. Pinned by
+  `epigraph-db/tests/seal_ledger_rows.rs` and `epigraph-cli/tests/privatize_real_routes.rs`.
+  **Deploy order:** before the binaries built with it; without it such a binary fails the seal of a
+  claim that has ledger rows (P0001), nothing written. Undo: unseal the sealed claims with a binary
+  built with 519, then roll the binary back, then `docs/runbooks/519-undo.sql`, then 421's; it refuses
+  (55000) while a ledger row is in its sealed form. **Validated on throwaway databases only.**
+
+- **523**: `plan_claim_link_source_team` (follow-up to 482 and 505, backlog 63018764). Re-states
+  505's `epigraph_add_plan_claim_link` and 364's `epigraph_plan_step_skeleton`, md5-guarded (55000).
+  The plan's own order and nesting (thesis over phase, phase over step, phase after phase, step after
+  step, no properties), judged by the level and kind of both claims and their level in this plan, are
+  written on the plan's authority as before. Every other new link out of a plan claim takes a live
+  writer of the team that owns the source claim or the audited `claims:admin` arm; anyone else is
+  refused `LNK01` (HTTP 403), nothing written. So does an order or nesting between two claims that a
+  live generation of the source's team, or another team's under the plan's name, executes, unless that
+  generation has it: its own chain leads from the first to the second (a bounded search), or the
+  nesting is stored. Who owns a link, the stored link as the answer, the
+  accepted relationships and the audit row are 505's. The skeleton names the `step_follows`
+  successors that are committed and in force only, as the plan readers do. Only a committed link
+  counts as stored. No table lock, no row change. Pinned by
+  `epigraph-db/tests/plan_claim_link_source_team_523.rs`, `workflow_plan_claim_link_482.rs`,
+  `plan_step_skeleton_definer.rs` and `epigraph-mcp/tests/workflow_plan_links_app_role.rs`. **No
+  order against the binaries**, but one built before 523 does not name the admin act for a NEW
+  generation, so a `claims:admin` caller's is refused where it states such a link out of a reused
+  claim, and it refuses a step removal whose gap link takes that authority. Undo:
+  `docs/runbooks/523-undo.sql`, BEFORE `505-undo.sql` and `364-undo.sql`. **Validated on throwaway
+  databases only.**
+
+- **524**: `workflow_rows_follow_share` (backlogs 159c1462, b40a1dfc). A workflow's rows move with
+  its plan claims. NEW `epigraph_workflow_plan_claims(uuid[])` (SECURITY INVOKER) states what a plan
+  is: the claims a row executes over an edge in force and the other versions of its steps, with
+  level-3 operation atoms marked. NEW `epigraph_share_workflow_rows(uuid[], uuid, text)`, a
+  maintenance-owned definer, moves whole lineages from the caller's home group into a team under
+  456's gate, and only once the team can read every plan claim the caller reads; a lineage that may
+  not move is an outcome with its reason, not an error. NEW `epigraph_return_workflow_rows(uuid[],
+  text)` is its undo: the caller's own share, within `share_settings.undo_window` or while no reader
+  loses the row, refused once the workflow was built on (a generation, a step or another link; an
+  edge that is unsigned, or signed by an agent that does not read the home group, counts whoever
+  drew it), or once it has a run record, an outcome report or a link the caller reads that the
+  share's audit row does not list. Each writes one audit
+  row (`workflow.shared_with_team`, `workflow.returned_from_team`), reserved to the
+  definers by the RESTRICTIVE policy `security_events_workflow_share_privileged`. Edges, execution
+  records and outcome reports follow the row by the triggers of 368, 240 and 363. No existing body is
+  re-stated and no row is changed. **Locks:** the caller takes the home group's share lock, the
+  rows, the claims and the edges in that order; both definers take rows and claims `SKIP LOCKED`
+  and answer VIS04 for one that is held. It refuses
+  (55000) a database that already holds either event, or that lacks a function or column its bodies
+  use, and (42501) a role that `security_events`' row security filters. Pinned by
+  `epigraph-db/tests/workflow_share_migration_524.rs` and
+  `epigraph-mcp/tests/workflow_share_app_role.rs`. **Deploy order:** before the binaries,
+  which call it. Undo: `docs/runbooks/524-undo.sql`, before 396's, 363's, 240's and 183's.
+  **Validated on throwaway databases only.**
+
+- **525**: `idx_claims_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
+  `claims (created_at, id) WHERE candidate_state = 'candidate'`, which serves the claims arm of the
+  review queue's page, as 526 serves the edge arm. Undo: `docs/runbooks/525-undo.sql`.
+  **Deploy order:** after 417; no binary depends on it. **Validated on a throwaway database when
+  written.**
+
+- **526**: `idx_edges_candidate_queue` (backlog d24e7189, `-- no-transaction`). The partial index
+  `edges (created_at, id) WHERE candidate_state = 'candidate'`, which serves the edge arm of the
+  review queue's page (`CandidateStateRepository::list_queue`). It holds only the edges waiting for
+  review. The claims arm's index is 525's: an index file holds one statement (below). Undo:
+  `docs/runbooks/526-undo.sql`. **Deploy order:** after 417; no binary depends on it. **Validated on
+  a throwaway database when written.**
+
+- **527**: `bug_report_dedup_lock` (backlog 5ff7a0c9, in part). `epigraph_submit_bug_report` (272's
+  body) takes the claim dedup lock of its `(content_hash, author)` pair, on the keys of
+  `ClaimRepository::lock_content_hash_agent` (the author's in shared mode, then the pair's), once
+  the input is checked and before the per-reporter lock; so a create of the same text by the same
+  agent that runs beside a report waits for it. The row is private, so it takes no lock on the text
+  alone. The lock is all it adds: the signature, the answer (a repeated report is filed again),
+  every check, the owner, the grants and the `search_path` are unchanged. A change of the Rust helper's keys re-states
+  this function. Refuses (55000) over any body but 272's. Pinned by
+  `epigraph-db/tests/bug_report_takes_the_dedup_lock.rs`, which compares the locks both sides take.
+  Undo: `docs/runbooks/527-undo.sql` (md5-guarded, idempotent), BEFORE `272-undo.sql`. **Deploy
+  order:** after 272; none against the binaries. **Validated on throwaway databases only.**
 
 ## `-- no-transaction` migrations
 

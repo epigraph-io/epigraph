@@ -634,7 +634,9 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
     // `UPDATE claims SET embedding` became
     // `ClaimRepository::store_embedding_if_unsealed` on a transaction stamped
     // with the caller's viewer (`AppState::store_claim_embedding_as`).
-    ("claims.rs", 3),
+    // 3 -> 2: `update_claim`'s `UPDATE claims SET properties` became
+    // `ClaimRepository::set_properties_conn` on the same stamped transaction.
+    ("claims.rs", 2),
     ("computation.rs", 2),
     // 2 -> 1 (backlog 1c822492): `learn_convention`'s inline
     // `UPDATE claims SET labels` became `ClaimRepository::update_labels_conn`
@@ -684,8 +686,6 @@ const ROUTE_LAYER_WRITES: &[(&str, usize)] = &[
 /// * [`CREATED_IN_REQUEST`]: the row was created by this same request, on the
 ///   same transaction (guarded on `was_created`, or written right after the
 ///   `INSERT`). No existing claim is controlled.
-/// * [`OWNER_GROUP_GATED`]: an existing claim, written on the caller-stamped
-///   transaction after the owner-group gate (`scopes::require_owner_or_admin`).
 /// * [`DOCUMENTED_EXCEPTION`]: an existing claim written without a claim
 ///   control gate, by design, with the reason in the row's comment.
 /// * [`TEST_CODE`]: inside the file's `#[cfg(test)]` module.
@@ -698,7 +698,6 @@ const ROUTE_LAYER_CLAIM_WRITE_CLASSES: &[(&str, &str, usize, &str)] = &[
     ("claims.rs", "create_claim_core", 2, CREATED_IN_REQUEST),
     // `PUT /api/v1/claims/:id` `properties`, after the owner-group gate on the
     // same caller-stamped transaction.
-    ("claims.rs", "update_claim", 1, OWNER_GROUP_GATED),
     // BP's belief CACHE (`pignistic_prob`, `belief`, `plausibility`), a
     // derived value, not a claim edit: it is written on the caller-stamped
     // transaction to claims the caller can see, and `claims_tenancy`'s WITH
@@ -720,9 +719,6 @@ const ROUTE_LAYER_CLAIM_WRITE_CLASSES: &[(&str, &str, usize, &str)] = &[
 
 /// The row was created by the same request: no existing claim is controlled.
 const CREATED_IN_REQUEST: &str = "created in the same request";
-/// An existing claim, written after the owner-group gate on the stamped
-/// transaction.
-const OWNER_GROUP_GATED: &str = "owner-group gated";
 /// An existing claim written without a claim-control gate, by design.
 const DOCUMENTED_EXCEPTION: &str = "documented exception";
 /// Test code.

@@ -23,7 +23,9 @@ use crate::types::{QueryCompoundClaimsParams, ScreenClaimAtomicityParams};
 use epigraph_core::atomicity::{
     conjunct_screen, ConjunctScreen, COMPOUND_ATOM_LABEL, COMPOUND_MIN_CONJUNCTS,
 };
-use epigraph_db::{AtomicityScreenRepository, ScreenPopulation, ScreenRow};
+use epigraph_db::{
+    AtomicityScreenRepository, CandidateStateRepository, ScreenPopulation, ScreenRow,
+};
 
 /// Most ids one `screen_claim_atomicity` call takes.
 pub const MAX_SCREEN_IDS: usize = 200;
@@ -58,6 +60,10 @@ struct ScreenedClaim {
     decomposes_to_parents: i64,
     /// Whether the claim carries the sweep's `compound-atom` label.
     labelled_compound_atom: bool,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_state: Option<String>,
 }
 
 impl ScreenedClaim {
@@ -74,8 +80,25 @@ impl ScreenedClaim {
             decomposes_to_children: row.children,
             decomposes_to_parents: row.parents,
             labelled_compound_atom: row.labels.iter().any(|l| l == COMPOUND_ATOM_LABEL),
+            candidate_state: None,
         }
     }
+}
+
+/// Fill `candidate_state` on the rows an answer carries.
+async fn mark_uncommitted(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    rows: &mut [ScreenedClaim],
+) -> Result<(), McpError> {
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.claim_id).collect();
+    let uncommitted = CandidateStateRepository::uncommitted_among(conn, viewer, &ids, &[])
+        .await
+        .map_err(internal_error)?;
+    for row in rows {
+        row.candidate_state = uncommitted.state_of(row.claim_id);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -106,17 +129,18 @@ pub async fn screen_claim_atomicity(
     let rows = AtomicityScreenRepository::rows_by_ids(&mut *read, viewer, &ids)
         .await
         .map_err(internal_error)?;
-    read.commit().await.map_err(internal_error)?;
 
     let found: std::collections::HashSet<Uuid> = rows.iter().map(|r| r.id).collect();
     let not_found = ids.into_iter().filter(|id| !found.contains(id)).collect();
-    let claims = rows
+    let mut claims: Vec<ScreenedClaim> = rows
         .into_iter()
         .map(|r| {
             let s = conjunct_screen(&r.content);
             ScreenedClaim::new(r, s)
         })
         .collect();
+    mark_uncommitted(&mut read, viewer, &mut claims).await?;
+    read.commit().await.map_err(internal_error)?;
     success_json(&ScreenResponse { claims, not_found })
 }
 
@@ -211,6 +235,7 @@ pub async fn query_compound_claims(
             break;
         }
     }
+    mark_uncommitted(&mut read, viewer, &mut hits).await?;
     read.commit().await.map_err(internal_error)?;
 
     success_json(&CompoundPage {

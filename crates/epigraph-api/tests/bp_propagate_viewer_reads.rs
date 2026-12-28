@@ -567,3 +567,70 @@ async fn an_unkeyed_factor_is_not_loaded_even_where_its_pair_has_a_private_edge(
          unkeyed row: {mine}"
     );
 }
+
+/// A retired `alternative_of` groups nothing: the run answers what it answers
+/// with the edge gone. One whose `valid_to` is still ahead groups as before.
+/// The value an earlier applied run stored stays until the next applied run.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_retired_alternative_link_no_longer_moves_the_computed_belief(pool: PgPool) {
+    async fn valid_to(pool: &PgPool, f: &AltFixture, offset: &str) {
+        sqlx::query(
+            "UPDATE edges SET valid_to = now() + $3::interval \
+              WHERE relationship = 'alternative_of' AND source_id = $1 AND target_id = $2",
+        )
+        .bind(f.s1)
+        .bind(f.s2)
+        .bind(offset)
+        .execute(pool)
+        .await
+        .expect("set valid_to");
+    }
+    let f = alt_fixture(&pool, "retired", false).await;
+    let reading = bypass_state(&pool, false).await;
+    let applying = bypass_state(&pool, true).await;
+    let body = json!({"claim_ids": [f.v], "max_hops": 1, "mode": "cdst", "max_iterations": 30});
+    let mut apply = body.clone();
+    apply["apply_updates"] = json!(true);
+
+    let grouped = betps(&run(&pool, &applying, f.member, apply.clone()).await)[&f.v];
+    let written = stored(&pool, f.v).await;
+    assert!(
+        (written.2.expect("v has a BetP") - grouped).abs() < 1e-12,
+        "CALIBRATION: the applied run stored the grouped value"
+    );
+
+    valid_to(&pool, &f, "1 hour").await;
+    let scheduled = betps(&run(&pool, &reading, f.member, body.clone()).await)[&f.v];
+    assert!(
+        (scheduled - grouped).abs() < 1e-9,
+        "a link not yet expired still groups: {scheduled} vs {grouped}"
+    );
+
+    valid_to(&pool, &f, "-1 second").await;
+    let retired = betps(&run(&pool, &reading, f.member, body.clone()).await)[&f.v];
+    assert!(
+        (retired - grouped).abs() > 1e-6,
+        "a retired link must not group s1 and s2: {retired} vs {grouped}"
+    );
+    assert_eq!(
+        stored(&pool, f.v).await,
+        written,
+        "retiring the link rewrites no stored belief"
+    );
+    let _ = run(&pool, &applying, f.member, apply).await;
+    let rewritten = stored(&pool, f.v).await.2.expect("v has a BetP");
+    assert!(
+        (rewritten - retired).abs() < 1e-9,
+        "the next applied run stores the ungrouped value: {rewritten} vs {retired}"
+    );
+
+    sqlx::query("DELETE FROM edges WHERE relationship = 'alternative_of'")
+        .execute(&pool)
+        .await
+        .expect("drop the alternative_of edge");
+    let gone = betps(&run(&pool, &reading, f.member, body).await)[&f.v];
+    assert!(
+        (gone - retired).abs() < 1e-9,
+        "retired and absent links compute alike: {retired} vs {gone}"
+    );
+}

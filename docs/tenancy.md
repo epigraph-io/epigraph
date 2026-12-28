@@ -2310,8 +2310,11 @@ or thesis no other workflow executes and somebody besides the caller put in the
 plan), writes only a chain, hierarchy or claim-to-claim relationship from its
 list (505 adds `alternative_of` and `shifted_to`), stamps the source claim's group and records the act in `security_events`
 (`workflows.plan_claim_link_write`). A public link already stored between the
-two claims is answered as it is, in any relationship and with nothing written
-(505), so a new generation may repeat every link its reused steps have. A stored
+two claims is answered as it is, in any relationship, whoever may write a new
+one, and with nothing written (505), so a new generation may repeat every link
+its reused steps have. Stored means committed: a link waiting for review, or
+rejected in one, is not there yet, and the new link is judged and written beside
+it (523). A stored
 `alternative_of` answers either direction, because a pair of claims holds one;
 the reverse of a stored `shifted_to` contradicts it and is refused (HTTP 409, MCP
 `INVALID_REQUEST`). What the
@@ -2332,6 +2335,46 @@ nothing written, and the message says who can remove it. Appending the step stil
 works. No link tool or route calls either function; retiring such a link any
 other way stays its owner's act, and `link_alternative` or `link_epistemic` out of
 another group's public claim stay `LNK01`.
+
+The authority over the generation the edit names covers that plan's structure:
+thesis over phase and phase over step (`decomposes_to`), phase after phase
+(`phase_follows`) and step after step (`step_follows`), without properties. Both
+claims are judged by their level and kind and by their level in this plan, not
+by the relationship's name. Every other new link out of a claim, a step's link
+to an operation and an extraction's cross-reference included, says something
+about that claim. Its caller is a live writer of the group that owns the claim,
+or acts by the audited `claims:admin` arm (523). An ingest asks that arm for the
+link itself, by the workflow gate's own checks (the token's `claims:admin` under
+the admin-scope switch, and its client record's live grant), whichever arm
+admitted the caller over the workflow; writing for the group that owns the
+generation does not stand in for it, and a link it opens is audited as `admin`.
+With the switch armed no write transaction is elevated, so the arm is closed
+there as it is for every admin write. The same is asked for a structural link
+between two claims that a protected generation executes, unless that generation
+already has it. Protected are the live generations of the source claim's group,
+and every other group's live generation under the name of the plan being
+written. An ordering link is one it has where its own chain leads from the first
+to the second, next to each other or further apart; two steps of different
+phases have no such order. A nesting is one it has where the link is stored, so a
+new generation that moves such a step to another phase is refused too. The
+search for an order is bounded, and a plan too large for it is refused with a
+text that says so. So two teams with live plans of one name do not order or nest
+a claim neither writes for in different ways: a writer of the claim's own team,
+or an admin, does. A step's removal still succeeds there: it leaves out the link
+that would close its gap and lists the pair in `gap_left_open`. Putting the step
+back (`add_step`) keeps its phase and, at its old place, its `plan_index`, and
+leaves such an ordering link out where the plan reads in the order asked for
+without it; where it does not, the call is refused with nothing written. Anyone else is
+refused `LNK01` with nothing written, a whole new generation included. A
+generation that another group owns therefore goes on adding, inserting and
+removing its own steps and phases around the ones it reuses. Whichever kind it
+is, the link belongs to the source claim's group.
+
+A withdrawn `step_follows` (`valid_to` passed), or one that is not committed,
+orders nothing: every plan-order
+reader, `add_step` and the skeleton behind the outcome reports' step indexes walk
+the links in force. Withdrawing a wrong one (`delete_edge`, by whoever may retire
+that link) gives the plan its order back.
 
 **An edge with a workflow end: its source end's group (413).**
 
@@ -2901,6 +2944,7 @@ a future change to any of these tables can be checked against it.
 | `evidence.embedding_3072` | → `NULL` | **not restored** — see the gap below |
 | `evidence_embeddings` (per-space vectors, migration 449) | rows **DELETED** | **no** |
 | `evidence.properties` | → `'{}'`; ciphertext to `evidence_encryption.encrypted_properties` | yes |
+| `provenance_log.patch_payload`, `.content_hash` of the rows about the claim and its sealed evidence that the claim's owner group holds | → a placeholder derived from the row's id; ciphertext inside `claim_encryption.encrypted_properties` | yes, and only with the server's signature over the values the seal took (`repos::seal_ledger`); who acted, when and the kind of act never change. Each change into or out of the placeholder is a `security_events` row, `provenance_log.sealed_form` (migration 519) |
 | `triples`, `entity_mentions`, `experiment_entity_mentions`, `reasoning_traces`, `challenges`, `experiment_triples` | rows **DELETED** | **no** — re-extraction is a separate, explicit operation |
 | `harvester_fragments.content_text`, `.context_window` (before migration 354 only) | blanked, including a fragment cited by claims outside the plan | **no, and not recoverable** — the fragment text *is* the source. Since 354 the table is dropped and the seal has no such step. |
 
@@ -2935,6 +2979,21 @@ plaintext is one `pg_dump` away.
   encrypted successor, and those paths store plaintext. Unseal the claim first.
   `evolve_step` with `revises` and `consolidate_claims` with `mode=abstract`
   retire nothing and are admitted: the sealed claim stays current.
+- **A sealed claim is not edited in place.** A write of its labels or
+  properties is refused with `claim_sealed` (HTTP 409, `details.code`; MCP
+  `INVALID_REQUEST`, `data.code`) and writes nothing, on every route and tool,
+  the audited `claims:admin` path included. The claim row decides it under its
+  own lock, so an edit that waited for a seal is refused by it. Unseal the claim
+  first. A document ingest that resolves to a sealed claim adds no label to it
+  and goes on. Its truth value, its trace link and its belief are not sealed:
+  they stay readable and writable, because a sealed claim's truth value is meant
+  to follow changes in its evidence.
+- **The audit record of an earlier admin edit is not scrubbed.** An edit on the
+  audited `claims:admin` path writes a `claims.admin_write` row to
+  `security_events` with the claim's labels and properties before and after it. A
+  later seal leaves that row as it is, readable to the admin who made the edit
+  and to instance admins (where admin scopes are armed, only while elevated). The
+  seal preview says so in `side_effects.stays_plaintext`.
 - **Ciphertext length is padded, not hidden.** `pad_to` buckets the stored
   length so a one-byte and a two-hundred-byte plaintext are indistinguishable at
   `pad_to=256`; a nine-kilobyte one is still distinguishable from both.
@@ -2959,6 +3018,16 @@ group; no more than one page is ever in that state.
   page carries `active_epoch` and `seal_refusal`, and the client stops on a
   refusal before it opens the page. It also decrypts the whole page before it
   posts anything, so a wrong or missing old key opens nothing.
+- **Size counts.** A claim's seal is one request, so it has to fit in
+  `EPIGRAPH_MAX_REQUEST_BYTES` (10 MiB by default), encrypted, padded and in
+  base64. Both manifests name that limit (`max_request_bytes`). The client splits a
+  page into as many requests as it needs and makes a claim's new ciphertext before
+  it opens the claim; the server measures the claim again with the rows recorded
+  about it since, keeps a sixteenth of the limit in hand, and refuses the unseal
+  with `409`, `SLP04`. A claim that does not fit stays sealed under its older epoch
+  and the run ends with an error that names it, after it has moved the others:
+  raise the limit and run it again. A first `seal` passes such a claim over the
+  same way and leaves it in plaintext, named.
 - **A ciphertext is labelled with the epoch of the key that made it.** Every key is
   given with its epoch, and the client stops when the group's active epoch is another
   one: a rotation in the middle of a run ends it. The server refuses a seal-commit

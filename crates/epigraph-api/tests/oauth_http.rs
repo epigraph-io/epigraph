@@ -113,7 +113,9 @@ fn registry_with(google: bool, cf: bool) -> Arc<ProviderRegistry> {
 
 fn app(registry: Arc<ProviderRegistry>) -> axum::Router {
     ensure_database_url_for_lazy_pool();
-    let state = AppState::new(config()).with_providers(registry);
+    let state = AppState::new(config())
+        .with_dev_jwt_fallback()
+        .with_providers(registry);
     create_router(state)
 }
 

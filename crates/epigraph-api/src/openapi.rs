@@ -565,14 +565,24 @@ async fn search_agents_doc() {}
 ///
 /// The author and owner-group checks of `POST /api/v1/submit/packet` for a
 /// packet that names no visibility, without a packet and without writing:
-/// `{agent_id, verdict, caller_bound, stored}`. `verdict` is `admitted`, or the
+/// `{agent_id, verdict, caller_bound, stored, commit_claims}`. `verdict` is `admitted`, or the
 /// refusal: `no_such_agent`, `unbound`, `retired`, `other_human`,
 /// `author_revoked`, `not_writable` or `no_role_holder`. A public key no agent
 /// holds has a null `agent_id` and is answered as the new agent it would be.
 /// `stored` says whether the caller has already stored a packet under
-/// `idempotency_key`; a repeat of it is answered from its record. The packet's
-/// own checks (its signature where one is required, its content) are not part
-/// of the answer. Scope `claims:write`.
+/// `idempotency_key`; a repeat of it is answered from its record.
+/// `commit_claims` lists for each commit of `commit_hashes` the claims that name
+/// it (`{claim_id, agent_id, content_hash, first_line, is_current,
+/// replaced_by, replaced}`) in the groups the caller writes. `replaced_by` is
+/// the current claim that a claim which is not current was replaced by
+/// (`{claim_id, agent_id, content_hash, first_line}`), or null when there is
+/// none that the caller writes; `replaced` is false when it was retracted. Each
+/// of the two claims has a `candidate_state` when it is not committed:
+/// `candidate` (it waits for review) or `rejected`. Any writer of such a group
+/// can make a claim name a commit, so it is no proof that a claim is the
+/// commit's. The packet's own checks (its signature where one is required, its
+/// content) are not part of the answer.
+/// Scope `claims:write`.
 #[utoipa::path(
     get,
     path = "/api/v1/agents/author-naming",
@@ -581,6 +591,7 @@ async fn search_agents_doc() {}
         ("agent_id" = Option<uuid::Uuid>, Query, description = "The author's agent id; give this or public_key"),
         ("public_key" = Option<String>, Query, description = "The author's Ed25519 public key (64 hex characters), registered or not"),
         ("idempotency_key" = Option<String>, Query, description = "A packet's claim.idempotency_key, answered by `stored`"),
+        ("commit_hashes" = Option<String>, Query, description = "Up to 100 full commit hashes, separated by commas, answered by `commit_claims`"),
     ),
     responses(
         (status = 200, description = "The verdict"),

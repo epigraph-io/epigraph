@@ -160,11 +160,19 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          operator act",
     ),
     (
+        "epigraph-cli/src/operator/merge_authors.rs",
+        "evidence",
+        "operator merge-authors CLI on the maintenance DSN (spec 7.J): prints who wrote each \
+         credit that gives one of those two records its ORCID, so that the operator can judge the \
+         source; a privileged operator act, output to the operator's terminal only",
+    ),
+    (
         "epigraph-db/src/repos/claim_visibility.rs",
-        "author_outcomes_conn",
+        "author_report",
         "only the ids migration 476's act reports as `widened`, which are author records of an \
-         ingest: `epigraph_author_hold` keeps a person or any other principal out of them. Read \
-         on the caller's own session, to say whose name the act makes readable",
+         ingest: `epigraph_author_hold` keeps a person or any other principal out of them; and \
+         those migration 516's narrowing reports, which such an act had widened. Read on the \
+         caller's own session, to say whose name the act makes readable or hides",
     ),
     (
         "epigraph-cli/src/operator/author_orcid_report.rs",

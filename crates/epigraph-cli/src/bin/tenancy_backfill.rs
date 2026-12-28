@@ -2267,7 +2267,8 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     // control here.
     ("epigraph_refuse_sealed_claim_vector", 212),
     ("epigraph_refuse_sealed_evidence_vector", 212),
-    // 207, the bug-report intake (both bodies re-stated by 272). The write
+    // 207, the bug-report intake (both bodies re-stated by 272, the write's
+    // again by 527, which only adds the claim dedup lock). The write
     // fails LOUD under a non-member owner: its inserts into the FORCEd
     // `claims`, `reasoning_traces` and `evidence` are refused by their WITH
     // CHECK (the owner no longer passes `epigraph_definer_bypass()`), and
@@ -3265,6 +3266,15 @@ const DEFERRED_DEFINER_FUNCTIONS: &[(&str, i64)] = &[
     ("epigraph_narrowing_readers_losing", 396),
     ("epigraph_narrowing_built_on", 396),
     ("epigraph_narrow_claims", 396),
+    // 524 (backlogs 159c1462, b40a1dfc), a workflow's rows move with a share
+    // and come back. Both read and lock the FORCEd `workflows` and `claims`,
+    // update `workflows` past 183's immutability guards, and write an audit
+    // row past 524's restrictive policy, all admitted only from a
+    // maintenance-owned definer frame. Under a non-member owner the UPDATE is
+    // refused (loud); the plan and reader checks before it would see only the
+    // caller's own rows.
+    ("epigraph_share_workflow_rows", 524),
+    ("epigraph_return_workflow_rows", 524),
     // 404 (backlog 8773a687), the frame-tier enqueue trigger on `frames`: it
     // reads `mass_functions` and `claims` (FORCEd; admitted whatever the
     // row's tenancy by `epigraph_definer_bypass()`, the owner) and writes the
@@ -5564,6 +5574,24 @@ const OPERATOR_FUNCTION_GRANTS: &[(&str, &str, bool)] = &[
         "public.epigraph_narrow_claims(uuid[], text, text)",
         true,
     ),
+    // 524: share_claims_with_team and narrow_claims (MCP and REST) call the two
+    // acts, and read the plan, on the request DSN. The plan function reads as
+    // its caller.
+    (
+        "epigraph_share_workflow_rows",
+        "public.epigraph_share_workflow_rows(uuid[], uuid, text)",
+        true,
+    ),
+    (
+        "epigraph_return_workflow_rows",
+        "public.epigraph_return_workflow_rows(uuid[], text)",
+        true,
+    ),
+    (
+        "epigraph_workflow_plan_claims",
+        "public.epigraph_workflow_plan_claims(uuid[])",
+        true,
+    ),
     (
         "epigraph_reads_group",
         "public.epigraph_reads_group(uuid, uuid)",
@@ -5761,6 +5789,7 @@ const GRANT_SIGNATURE_VERSIONS: &[(&str, i64)] = &[
         "public.epigraph_share_claims_with_team(uuid[], uuid, text, boolean)",
         456,
     ),
+    ("public.epigraph_workflow_plan_claims(uuid[])", 524),
 ];
 
 /// The migration that installs a registered signature.
@@ -6636,9 +6665,30 @@ mod definer_register_tests {
         "epigraph_merge_author_node",
         "epigraph_author_follow_merge",
         "epigraph_author_record_replay",
+        // 516: the steps of the narrowing that take the author records an act
+        // opened back, and the trigger that keeps where such a record came from.
+        // Each runs as the maintenance owner of `epigraph_narrow_claims` or
+        // `epigraph_widen_act_authors`, both registered above; no other role holds
+        // EXECUTE.
+        "epigraph_agent_scope_left",
+        "epigraph_author_take_back_candidates",
+        "epigraph_author_opened_affiliations",
+        "epigraph_affiliation_still_credited",
+        "epigraph_narrow_act_authors_lock",
+        "epigraph_narrow_act_authors",
+        // 516: the setting a rehearsal of that narrowing runs under, and the
+        // trigger that refuses to commit one. Neither reads a row.
+        "epigraph_narrowing_rehearsed",
+        "epigraph_narrowing_rehearsal_ends",
         // 503: the reason codes of the author merge and its undo, read by the
         // two definers, as `epigraph_maintenance`.
         "epigraph_author_merge_reasons",
+        // 524: the claims a workflow's plan names. The application role calls it
+        // too, and must see only what it reads; the two workflow acts that also
+        // call it (registered above) are the definers.
+        "epigraph_workflow_plan_claims",
+        // 517: the same for a paper merge, read by 406's revert definer.
+        "epigraph_paper_merge_reasons",
     ];
 
     /// Re-owned by a migration, then dropped by a later one: nothing to check.

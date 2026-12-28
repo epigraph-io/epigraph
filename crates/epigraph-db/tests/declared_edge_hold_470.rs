@@ -1675,7 +1675,8 @@ async fn whole_schema(pool: &PgPool) -> Vec<String> {
 
 /// 470's triggers name columns that 426's and 405's undos drop, and a trigger
 /// of 472 calls a function that 470's undo drops; 475 is newer than those three,
-/// the acts of 476 ask 475's rule, and 503 re-states functions of 476.
+/// the acts of 476 ask 475's rule, 503 re-states functions of 476, and 516's
+/// narrowing calls them.
 /// Each undo refuses while a later migration it depends on stands, says to run
 /// that one's undo first and changes nothing; after it, all run in their place
 /// in the order of undos.
@@ -1689,7 +1690,13 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
     let undo_476 = repo_file("docs/runbooks/476-undo.sql");
     let undo_479 = repo_file("docs/runbooks/479-undo.sql");
     let undo_484 = repo_file("docs/runbooks/484-undo.sql");
+    let undo_516 = repo_file("docs/runbooks/516-undo.sql");
     let undo_503 = repo_file("docs/runbooks/503-undo.sql");
+    // 517 re-states functions of 503, 476 and 406, so its undo runs first.
+    sqlx::raw_sql(&repo_file("docs/runbooks/517-undo.sql"))
+        .execute(&pool)
+        .await
+        .expect("the 517 undo");
     // 494 re-states bodies that 475's, 472's and 426's undos restore or drop, so
     // its undo runs before any of them.
     sqlx::raw_sql(&repo_file("docs/runbooks/494-undo.sql"))
@@ -1701,6 +1708,8 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
         (&undo_405, "470"),
         (&undo_470, "475"),
         (&undo_475, "476"),
+        (&undo_476, "516"),
+        (&undo_516, ""),
         (&undo_476, "479"),
         (&undo_484, ""),
         (&undo_479, ""),
@@ -1742,6 +1751,7 @@ async fn the_426_and_405_undos_run_only_after_470s(pool: PgPool) {
         ("470", undo_470),
         ("426", undo_426),
         ("457", repo_file("docs/runbooks/457-undo.sql")),
+        ("519", repo_file("docs/runbooks/519-undo.sql")),
         ("421", repo_file("docs/runbooks/421-undo.sql")),
         ("449", repo_file("docs/runbooks/449-undo.sql")),
         ("491", repo_file("docs/runbooks/491-undo.sql")),

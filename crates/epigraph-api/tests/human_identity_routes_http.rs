@@ -45,7 +45,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
         "CALIBRATION: the scoped pool must not be privileged"
     );
     let raw = downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
 }
@@ -437,7 +437,8 @@ async fn an_unnamed_humans_authorship_edge_carries_no_spelling_of_its_name(pool:
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_authored_edge_shows_its_author_record_only_to_a_privileged_reader(pool: PgPool) {
     let state = app_role_state(&pool).await;
-    let mut privileged = AppState::with_db(pool.clone(), ApiConfig::default());
+    let mut privileged =
+        AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     privileged.scoped = Some(
         ScopedPool::connect(&database_url_for(&pool).await, SessionGucMode::Session)
             .await

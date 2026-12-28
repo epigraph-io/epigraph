@@ -156,7 +156,7 @@ impl std::fmt::Debug for ExchangedToken {
 ///
 /// Call this ONLY at binary boot, gated behind an opt-out env var for dev/CI.
 /// Do NOT call it inside `JwtConfig::from_secret` or any state/builder
-/// constructor — those are exercised by the test suite with the dev fallback.
+/// constructor — the test suite builds those with [`DEV_JWT_SECRET`].
 pub fn assert_production_secret(secret: &[u8]) -> Result<(), String> {
     if secret.is_empty() {
         return Err("EPIGRAPH_JWT_SECRET is empty".to_string());
@@ -558,6 +558,24 @@ impl JwtConfig {
             hs256: Some(DecodingKey::from_secret(secret)),
             ed25519: Vec::new(),
         }
+    }
+
+    /// No key at all: it signs nothing (`InvalidKeyFormat`) and accepts no
+    /// token. What a state holds until a key is configured or asked for.
+    #[must_use]
+    pub fn without_keys() -> Self {
+        Self {
+            signer: Signer::None,
+            hs256: None,
+            ed25519: Vec::new(),
+        }
+    }
+
+    /// Whether this config is [`Self::without_keys`]: it neither signs nor
+    /// accepts anything.
+    #[must_use]
+    pub fn holds_no_key(&self) -> bool {
+        matches!(self.signer, Signer::None) && self.hs256.is_none() && self.ed25519.is_empty()
     }
 
     /// The kernel signing EdDSA with the Ed25519 key whose 32-byte seed this
@@ -1958,6 +1976,28 @@ mod asymmetric_signing_tests {
 
     fn jwks_json(cfg: &JwtConfig) -> String {
         serde_json::to_string(&cfg.jwks()).unwrap()
+    }
+
+    /// A config without keys mints nothing and admits nothing, the dev
+    /// secret's tokens included; every config with a key says it holds one,
+    /// a verify-only one too. Mutations caught: `without_keys` built from the
+    /// dev secret, and `holds_no_key` reading the signer alone.
+    #[test]
+    fn a_config_without_keys_signs_nothing_and_accepts_nothing() {
+        let none = JwtConfig::without_keys();
+        assert!(none.holds_no_key());
+        assert!(mint(&none, Duration::minutes(5)).is_err());
+        let kernel = JwtConfig::from_ed25519_seed(&seed(2));
+        let dev = JwtConfig::from_secret(DEV_JWT_SECRET);
+        let verifier = JwtConfig::verifier_from_jwks(&jwks_json(&kernel)).unwrap();
+        for cfg in [&kernel, &dev] {
+            let token = mint(cfg, Duration::minutes(5)).unwrap();
+            assert!(cfg.validate_token(&token).is_ok(), "CALIBRATION");
+            assert!(none.validate_token(&token).is_err());
+        }
+        for cfg in [&kernel, &dev, &verifier] {
+            assert!(!cfg.holds_no_key());
+        }
     }
 
     /// Known answer (RFC 8037 A.2 and A.3): the published `x` and the `kid`

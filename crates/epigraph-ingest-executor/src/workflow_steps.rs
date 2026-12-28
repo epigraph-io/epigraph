@@ -34,6 +34,8 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use epigraph_db::repos::edge::EDGE_IN_FORCE;
+// The readers' own key, so an edit counts slots in the order a plan is shown in.
+use epigraph_db::repos::workflow::PLAN_ORDER_KEY as PLAN_ORDER;
 use epigraph_ingest::common::ids::{compound_claim_id, compound_content_hash, content_hash};
 use epigraph_ingest::workflow::builder::{
     CONTENT_HASH_SCOPE_CANONICAL_NAME, CONTENT_HASH_SCOPE_KEY,
@@ -47,7 +49,8 @@ pub struct AddStepResult {
     pub step_claim_id: Uuid,
     pub step_index: u32,
     /// The `plan_index` on the step's `executes` edge, or `None` when it has
-    /// none. Only an append to an all-public plan is indexed (see
+    /// none. Only an append to an all-public plan, and a step put back where
+    /// it was in one, is indexed (see
     /// [`add_step`]'s "plan_index" section); `None` means the edge was written
     /// unindexed, and the frozen plan read reports the plan as mutated in
     /// place.
@@ -80,6 +83,12 @@ pub struct DeleteStepResult {
     /// The head workflow's `executes` edges into the lineage this call
     /// retired (`valid_to` set). Never empty on success.
     pub retired_edge_ids: Vec<Uuid>,
+    /// The `[before, after]` neighbours of a removed step that were NOT linked,
+    /// because the order is `before`'s owner's to state (migration 523), and
+    /// any two steps the removal put apart in the order the plan now reads in.
+    /// They stay in the plan, read by `plan_index`. Empty when the other steps
+    /// keep their order and their links.
+    pub gap_left_open: Vec<[Uuid; 2]>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -196,20 +205,6 @@ pub async fn find_workflow_head(
     row.ok_or_else(|| StepOpError::WorkflowNotFound(canonical_name.to_string()))
 }
 
-/// SQL `ORDER BY` key for a workflow's `executes` edges in PLAN order.
-///
-/// The `plan_index` ordinal `execute_workflow_ingest_plan` records on each edge,
-/// then `(c.created_at, c.id)` for edges that carry none (written before the
-/// ordinal existed, or by an [`add_step`] it did not index). `c.created_at` cannot lead: the
-/// executor writes a whole plan in ONE transaction, so every claim and every
-/// edge of it shares one `NOW()`, and the order would fall through to `c.id` — a
-/// content-derived UUID. See the comment on the `executes` loop in
-/// `workflow.rs`.
-const PLAN_ORDER: &str = "CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                               THEN (e.properties->>'plan_index')::int \
-                               ELSE 2147483647 END, \
-                          c.created_at ASC, c.id ASC";
-
 /// First level-1 phase claim under a workflow, in PLAN order (migrate
 /// convention: one phase; for a multi-phase workflow, the plan's first).
 ///
@@ -249,9 +244,9 @@ pub async fn find_phase(
 /// (backlog 99f6dd92).
 ///
 /// The pairs are read on this connection with no viewer predicate (the caller
-/// stamped it, so row security is the filter), retracted rows included, as
-/// the readers count them: a surviving retracted pair beside a live one is a
-/// fork, and a fork (or a cycle) falls back to [`PLAN_ORDER`].
+/// stamped it, so row security is the filter), those committed and in force
+/// only, as the readers count them: a withdrawn link orders nothing. A fork (or a cycle)
+/// falls back to [`PLAN_ORDER`].
 pub async fn ordered_steps(
     conn: &mut sqlx::PgConnection,
     workflow_id: Uuid,
@@ -283,6 +278,7 @@ async fn ordered_steps_with_follows(
     let follows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT source_id, target_id FROM edges \
          WHERE relationship = 'step_follows' \
+           AND (valid_to IS NULL OR valid_to > now()) AND candidate_state = 'committed' \
            AND source_id = ANY($1::uuid[]) AND target_id = ANY($1::uuid[])",
     )
     .bind(&all)
@@ -290,6 +286,34 @@ async fn ordered_steps_with_follows(
     .await?;
     let order = epigraph_db::WorkflowRepository::order_by_step_follows(&all, &follows);
     Ok((order, follows))
+}
+
+/// The phase of this plan that `step` is nested under, the plan's first such.
+async fn phase_of(
+    conn: &mut sqlx::PgConnection,
+    workflow_id: Uuid,
+    step: Uuid,
+) -> Result<Option<Uuid>, StepOpError> {
+    let sql = format!(
+        "SELECT c.id FROM claims c \
+         JOIN edges e ON e.target_id = c.id AND e.source_type = 'workflow' \
+                      AND e.relationship = 'executes' \
+         WHERE e.source_id = $1 \
+           AND {EDGE_IN_FORCE} \
+           AND (c.properties->>'level')::int = 1 \
+           AND EXISTS (SELECT 1 FROM edges n \
+                        WHERE n.source_id = c.id AND n.source_type = 'claim' \
+                          AND n.target_id = $2 AND n.target_type = 'claim' \
+                          AND n.relationship = 'decomposes_to' \
+                          AND n.candidate_state = 'committed' \
+                          AND (n.valid_to IS NULL OR n.valid_to > now())) \
+         ORDER BY {PLAN_ORDER} LIMIT 1"
+    );
+    Ok(sqlx::query_scalar(&sql)
+        .bind(workflow_id)
+        .bind(step)
+        .fetch_optional(&mut *conn)
+        .await?)
 }
 
 /// The `step_follows` pairs that keep `chain` linked once the steps in
@@ -358,7 +382,7 @@ fn bridges_around(
 }
 
 /// The `step_follows` pairs between `step` and a member of `chain`, either
-/// direction, retracted rows included (the readers count them).
+/// direction, committed and in force (the readers count no other).
 async fn follows_with_chain(
     conn: &mut sqlx::PgConnection,
     step: Uuid,
@@ -370,6 +394,7 @@ async fn follows_with_chain(
     Ok(sqlx::query_as(
         "SELECT DISTINCT source_id, target_id FROM edges \
          WHERE relationship = 'step_follows' \
+           AND (valid_to IS NULL OR valid_to > now()) AND candidate_state = 'committed' \
            AND ((source_id = $1 AND target_id = ANY($2::uuid[])) \
              OR (target_id = $1 AND source_id = ANY($2::uuid[]))) \
          ORDER BY source_id, target_id",
@@ -436,7 +461,7 @@ async fn plan_edges(
 ///   reader of that edge something about the private plan (its size, or a
 ///   private step's position), so a plan with any non-public `executes` edge
 ///   gets none.
-/// * An insert would have to move every `executes` edge at or past its index
+/// * An insert of a step the plan never had would have to move every `executes` edge at or past its index
 ///   up by one. On an all-public plan those edges are world-owned (written
 ///   before migration 413) or the plan group's, and the generic edge path
 ///   refuses to rewrite a public plan's `executes` edge (`WEX01`); taking the
@@ -454,6 +479,66 @@ fn plan_placement(append: bool, plan: &PlanEdges) -> Option<u32> {
     plan.max_index
         .and_then(|max| max.checked_add(1))
         .filter(|k| *k <= PLAN_INDEX_MAX)
+}
+
+/// The ordinal in `had`, the ones a step had in this plan, that places it again
+/// at `position` of `chain`: free, above every index before the slot and below
+/// every one after it. `None` on a plan with any non-public `executes` edge, as
+/// for an append.
+///
+/// The slot is then held by `plan_index` as it was before the step was taken
+/// out, also where the chain breaks beside it (a phase boundary has no
+/// `step_follows` link).
+fn restored_placement(
+    had: &[i64],
+    position: usize,
+    chain: &[Uuid],
+    plan: &PlanEdges,
+) -> Option<u32> {
+    if !plan.all_public {
+        return None;
+    }
+    let index = |step: &Uuid| plan.by_target.get(step).copied().flatten();
+    let (before, after) = chain.split_at(position);
+    had.iter().filter_map(|k| u32::try_from(*k).ok()).find(|k| {
+        !plan.by_target.values().any(|live| *live == Some(*k))
+            && before.iter().filter_map(index).all(|b| b < *k)
+            && after.iter().filter_map(index).all(|a| a > *k)
+    })
+}
+
+/// Why an added step was refused its slot: the fork that keeps the plan from
+/// following its links, if there is one, and what the caller can do.
+fn misplaced(
+    canonical_name: &str,
+    (step, created, position): (Uuid, bool, usize),
+    placed: &[Uuid],
+    follows: &[(Uuid, Uuid)],
+) -> String {
+    let verb = if created { "added" } else { "put back" };
+    let head = format!("step {step} cannot be {verb} at position {position} of {canonical_name:?}");
+    match epigraph_db::WorkflowRepository::step_follows_fork(placed, follows) {
+        Some(fork) => {
+            let [one, two] = fork.links;
+            let (side, ends) = if fork.after {
+                ("after", "to")
+            } else {
+                ("before", "from")
+            };
+            format!(
+                "{head}: step {} would have two step_follows links {side} it, {ends} {one} and \
+                 {two}, so the plan has no one order to put the step in; nothing was written. \
+                 Append the step instead, or first withdraw the wrong link (delete_edge) or take \
+                 one of the steps out (delete_step) and put it back",
+                fork.step
+            )
+        }
+        None => format!(
+            "{head}: the step_follows order the plan's steps share with another generation of \
+             this workflow would place it, or another step, elsewhere; nothing was written. Add \
+             it at another position, or ingest a new generation"
+        ),
+    }
 }
 
 /// Whether a workflow other than `workflow_id` executes both `prev` and
@@ -486,18 +571,20 @@ async fn pair_executed_elsewhere(
 /// session's own under row security, then those the group of `prev` owns on
 /// the plan gate's authority (`plan`, as [`write_plan_link`] takes it;
 /// [`epigraph_db::EdgeRepository::remove_plan_step_link_conn`]). Refuse with
-/// [`StepOpError::ChainRewireRefused`] when fewer went than the session can
-/// see.
+/// [`StepOpError::ChainRewireRefused`] when one the session can see is still in
+/// force afterwards. A pair with none in force orders nothing, and is left.
 async fn remove_follows_pair(
     conn: &mut sqlx::PgConnection,
     (workflow_id, admin): (Uuid, Option<epigraph_db::repos::PlanMemberAdminAct>),
     prev: Uuid,
     next: Uuid,
 ) -> Result<(), StepOpError> {
-    // Every prev -> next row the session can see, RETRACTED ones included:
-    // `ordered_steps` (and every plan-order reader) counts a retracted
-    // `step_follows` too (no `valid_to` filter), so a surviving retracted
-    // row would still fork the chain and send the order back to plan_index.
+    // Only a link in force orders the plan (`ordered_steps` and every
+    // plan-order reader), so only one is in the way of the insert.
+    let existing = follows_in_force(&mut *conn, prev, next).await?;
+    if existing == 0 {
+        return Ok(());
+    }
     let existing_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM edges \
          WHERE source_id = $1 AND target_id = $2 AND relationship = 'step_follows'",
@@ -506,7 +593,6 @@ async fn remove_follows_pair(
     .bind(next)
     .fetch_all(&mut *conn)
     .await?;
-    let existing = i64::try_from(existing_ids.len()).unwrap_or(i64::MAX);
     // Migration 120: the rewire DELETEs these rows, so it withdraws them.
     // Their edge-keyed BBA cleanup (the session's own now, any other
     // writer's deferred to the maintenance replay) is recorded BEFORE the
@@ -522,7 +608,7 @@ async fn remove_follows_pair(
         )
         .await?;
     }
-    let mut removable = sqlx::query(
+    sqlx::query(
         "DELETE FROM edges \
          WHERE source_id = $1 AND target_id = $2 \
            AND relationship = 'step_follows'",
@@ -530,34 +616,54 @@ async fn remove_follows_pair(
     .bind(prev)
     .bind(next)
     .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    let fewer = |n: u64| i64::try_from(n).unwrap_or(i64::MAX) < existing;
-    if fewer(removable) {
-        // Its refusal aborts the transaction, which the caller rolls back.
-        match epigraph_db::EdgeRepository::remove_plan_step_link_conn(
-            &mut *conn,
-            workflow_id,
-            prev,
-            next,
-            admin,
-        )
-        .await
-        {
-            Ok(n) => removable += n,
-            Err(e) if is_plan_link_refusal(&e) => {}
-            Err(e) => return Err(StepOpError::Repo(e)),
-        }
+    .await?;
+    let remaining = follows_in_force(&mut *conn, prev, next).await?;
+    if remaining == 0 {
+        return Ok(());
     }
-    if fewer(removable) {
-        return Err(StepOpError::ChainRewireRefused {
-            prev,
-            next,
-            existing,
-            removable,
-        });
+    // Its refusal aborts the transaction, which the caller rolls back, so the
+    // count is taken before the call.
+    let refused = |remaining: i64| StepOpError::ChainRewireRefused {
+        prev,
+        next,
+        existing,
+        removable: u64::try_from(existing - remaining).unwrap_or(0),
+    };
+    match epigraph_db::EdgeRepository::remove_plan_step_link_conn(
+        &mut *conn,
+        workflow_id,
+        prev,
+        next,
+        admin,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(e) if is_plan_link_refusal(&e) => return Err(refused(remaining)),
+        Err(e) => return Err(StepOpError::Repo(e)),
     }
-    Ok(())
+    match follows_in_force(&mut *conn, prev, next).await? {
+        0 => Ok(()),
+        left => Err(refused(left)),
+    }
+}
+
+/// How many `prev -> next` `step_follows` rows this session can see are
+/// committed and in force: the ones the plan-order readers count.
+async fn follows_in_force(
+    conn: &mut sqlx::PgConnection,
+    prev: Uuid,
+    next: Uuid,
+) -> Result<i64, StepOpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM edges \
+         WHERE source_id = $1 AND target_id = $2 AND relationship = 'step_follows' \
+           AND (valid_to IS NULL OR valid_to > now()) AND candidate_state = 'committed'",
+    )
+    .bind(prev)
+    .bind(next)
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// 482's removal definer answered that this link is not the plan gate's to
@@ -618,6 +724,7 @@ async fn write_plan_link(
 ///
 /// An append to a plan whose every live `executes` edge is public writes the
 /// new edge as `{"level": 2, "plan_index": max + 1}`, and nothing else moves.
+/// A step put back where it was takes the index it had (`restored_placement`).
 /// Every other add (an insert, an append to a plan with a non-public
 /// `executes` edge or with no integer `plan_index`) writes the edge WITHOUT
 /// `plan_index`, and [`AddStepResult::plan_index`] is `None`: the frozen plan
@@ -716,6 +823,12 @@ pub async fn add_step_as(
     }
     refuse_hidden_lineage(&mut *conn, canonical_name).await?;
     let (workflow_id, _generation) = find_workflow_head(&mut *conn, canonical_name).await?;
+    let step_hash = content_hash(step_text);
+    let stored_hash = compound_content_hash(&step_hash, canonical_name);
+    // The new step's dedup locks, before the plan lock and every row lock
+    // (`ClaimRepository::lock_content_hash_agent`, "Deadlocks").
+    epigraph_db::ClaimRepository::lock_claim_any_visibility(&mut *conn, &stored_hash, caller)
+        .await?;
     // Before the plan is read: a concurrent add_step on this workflow waits
     // here, so the two cannot both take the same next `plan_index`.
     epigraph_db::WorkflowRepository::lock_for_plan_edit(&mut *conn, workflow_id).await?;
@@ -727,7 +840,9 @@ pub async fn add_step_as(
     let (plan_group, plan_public_owner) = match plan_tenancy {
         Some((visibility, group)) if visibility == "group" => (Some(group), None),
         Some((_, owner)) => (None, Some(owner)),
-        None => (None, None),
+        // Read above, and not since the lock was granted: the workflow moved
+        // to a group the caller does not read while this waited.
+        None => return Err(StepOpError::WorkflowNotFound(canonical_name.to_string())),
     };
     if let Some(group) = plan_group {
         if !crate::owner::caller_writes_group_now(&mut *conn, caller, group).await? {
@@ -741,7 +856,6 @@ pub async fn add_step_as(
     let chain = ordered_steps(&mut *conn, workflow_id).await?;
     let plan = plan_edges(&mut *conn, workflow_id).await?;
 
-    let step_hash = content_hash(step_text);
     let step_claim_id = compound_claim_id(&step_hash, canonical_name);
 
     if let Some(idx) = chain.iter().position(|id| *id == step_claim_id) {
@@ -767,7 +881,17 @@ pub async fn add_step_as(
         Some(p) if (p as usize) <= chain.len() => p as usize,
         _ => chain.len(),
     };
-    let plan_index = plan_placement(position == chain.len(), &plan);
+    let plan_index = if position == chain.len() {
+        plan_placement(true, &plan)
+    } else {
+        let had = epigraph_db::WorkflowRepository::retired_plan_indices(
+            &mut *conn,
+            workflow_id,
+            step_claim_id,
+        )
+        .await?;
+        restored_placement(&had, position, &chain, &plan)
+    };
 
     // A step put back after `delete_step` took it out of this plan (its claim
     // id is content-addressed per `canonical_name`, so it is the same row)
@@ -840,10 +964,14 @@ pub async fn add_step_as(
         }
     };
 
+    let (signature, signer_id) = key
+        .map(|k| k.attest_claim(&stored_hash))
+        .map(|(_, signature, signer_id)| (signature.to_vec(), signer_id))
+        .unzip();
     let claim_created = sqlx::query(
         "INSERT INTO claims (id, content, content_hash, agent_id, truth_value, labels, properties, step_lineage_id, \
-                             visibility, owner_group_id) \
-         VALUES ($1, $2, $3, $4, 0.99, ARRAY['claim','workflow_step'], $5, $6, $7, $8) \
+                             visibility, owner_group_id, signature, signer_id) \
+         VALUES ($1, $2, $3, $4, 0.99, ARRAY['claim','workflow_step'], $5, $6, $7, $8, $9, $10) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(step_claim_id)
@@ -854,7 +982,7 @@ pub async fn add_step_as(
     // workflow's step of the same text (backlog 6178a205; 013's
     // `uq_claims_content_hash_agent` through migration 149, the app-layer
     // lock from 150).
-    .bind(compound_content_hash(&step_hash, canonical_name).as_slice())
+    .bind(stored_hash.as_slice())
     .bind(agent_id)
     .bind(serde_json::json!({
         "level": 2,
@@ -868,6 +996,8 @@ pub async fn add_step_as(
     .bind(step_lineage)
     .bind(decl.visibility_bind())
     .bind(decl.owner_group_bind())
+    .bind(signature)
+    .bind(signer_id)
     .execute(&mut *conn)
     .await?
     .rows_affected()
@@ -946,6 +1076,14 @@ pub async fn add_step_as(
         )
         .await?;
     }
+    // A step that has a phase of this plan already keeps it.
+    let phase_id = if claim_created {
+        phase_id
+    } else {
+        phase_of(&mut *conn, workflow_id, step_claim_id)
+            .await?
+            .unwrap_or(phase_id)
+    };
     write_plan_link(
         &mut *conn,
         key,
@@ -957,70 +1095,52 @@ pub async fn add_step_as(
     .await
     .map_err(plan_refusal)?;
 
-    if !chain.is_empty() {
-        if position == 0 {
-            write_plan_link(
-                &mut *conn,
-                key,
-                (workflow_id, admin),
-                step_claim_id,
-                chain[0],
-                "step_follows",
-            )
-            .await
-            .map_err(plan_refusal)?;
-        } else if position == chain.len() {
-            write_plan_link(
-                &mut *conn,
-                key,
-                (workflow_id, admin),
-                chain[chain.len() - 1],
-                step_claim_id,
-                "step_follows",
-            )
-            .await
-            .map_err(plan_refusal)?;
-        } else if let Some((prev, next)) = rewire {
-            // `prev -> next` was removed (and verified) above, or kept for
-            // another generation that still executes both.
-            write_plan_link(
-                &mut *conn,
-                key,
-                (workflow_id, admin),
-                prev,
-                step_claim_id,
-                "step_follows",
-            )
-            .await
-            .map_err(plan_refusal)?;
-            write_plan_link(
-                &mut *conn,
-                key,
-                (workflow_id, admin),
-                step_claim_id,
-                next,
-                "step_follows",
-            )
-            .await
-            .map_err(plan_refusal)?;
+    // An order the owner of the earlier step does not have in its live plan
+    // (migration 523) is left out, as `delete_step` leaves its bridge out. The
+    // step can stand at `position` without it (the first of a phase follows the
+    // last of the one before by plan order); the check below decides.
+    let new_links = if chain.is_empty() {
+        vec![]
+    } else if let Some((prev, next)) = rewire {
+        // `prev -> next` was removed (and verified) above, or kept for
+        // another generation that still executes both.
+        vec![(prev, step_claim_id), (step_claim_id, next)]
+    } else if position == 0 {
+        vec![(step_claim_id, chain[0])]
+    } else {
+        vec![(chain[chain.len() - 1], step_claim_id)]
+    };
+    for (before, after) in new_links {
+        match write_plan_link(
+            &mut *conn,
+            key,
+            (workflow_id, admin),
+            before,
+            after,
+            "step_follows",
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(e) if e.is_plan_order_refusal() => {}
+            Err(e) => return Err(plan_refusal(e)),
         }
     }
 
-    // An existing claim can carry `step_follows` edges this call may not
-    // remove (another generation of the name executes both ends). If those
-    // put it anywhere but `position`, the slot this call would report is not
-    // the one the readers show: refuse, and the caller's transaction is
-    // rolled back.
-    if !claim_created {
-        let placed = ordered_steps(&mut *conn, workflow_id).await?;
-        if placed.get(position) != Some(&step_claim_id) {
-            return Err(StepOpError::Invalid(format!(
-                "step {step_claim_id} cannot be put back at position {position} of \
-                 {canonical_name:?}: step_follows edges another generation of this workflow \
-                 shares with it would place it elsewhere; nothing was written. Add it at \
-                 another position, or ingest a new generation"
-            )));
-        }
+    // The plan as the readers now show it must be the one asked for, every
+    // step in its place, else the caller's transaction is rolled back. Links
+    // this call may not remove, or may not write, can decide otherwise: those
+    // another generation of the name shares, and a fork among the plan's own.
+    let (placed, follows) = ordered_steps_with_follows(&mut *conn, workflow_id).await?;
+    let mut whole = chain;
+    whole.insert(position, step_claim_id);
+    if placed != whole {
+        return Err(StepOpError::Invalid(misplaced(
+            canonical_name,
+            (step_claim_id, claim_created, position),
+            &placed,
+            &follows,
+        )));
     }
 
     Ok(AddStepResult {
@@ -1124,8 +1244,9 @@ pub async fn delete_step(
     // refusal). The step's own pairs stay; the readers ignore them while it is
     // out of the plan, and `add_step` removes them if it is put back.
     let removed: std::collections::HashSet<Uuid> = members.iter().map(|(_, c)| *c).collect();
+    let mut gap_left_open = Vec::new();
     for (prev, next) in bridges_around(&chain, &removed, &follows) {
-        write_plan_link(
+        match write_plan_link(
             &mut *conn,
             key,
             (workflow_id, None),
@@ -1134,13 +1255,42 @@ pub async fn delete_step(
             "step_follows",
         )
         .await
-        .map_err(|e| {
-            if is_plan_authority_refusal(&e) {
-                not_writable()
-            } else {
-                StepOpError::Repo(e)
+        {
+            Ok(()) => {}
+            Err(e) if is_plan_authority_refusal(&e) => return Err(not_writable()),
+            // The owner of `prev` runs both steps in a live plan without this
+            // order (migration 523): the gap stays open and the answer says so.
+            // The refused insert was rolled back to its savepoint. Any other
+            // refusal fails the removal.
+            Err(e) if e.is_plan_order_refusal() => {
+                tracing::warn!(
+                    %workflow_id, before = %prev, after = %next,
+                    "delete_step: the link that closes the gap is the source step's owner's to \
+                     write; left out"
+                );
+                gap_left_open.push([prev, next]);
             }
-        })?;
+            Err(e) => return Err(StepOpError::Repo(e)),
+        }
+    }
+
+    // Where no link held the neighbours together, an unindexed step can have
+    // had its place from the removed one alone. The answer names the pairs that
+    // no longer stand next to each other.
+    let now = ordered_steps(&mut *conn, workflow_id).await?;
+    let kept: Vec<Uuid> = chain
+        .iter()
+        .copied()
+        .filter(|c| !removed.contains(c))
+        .collect();
+    if now != kept {
+        let next: HashMap<Uuid, Uuid> = now.windows(2).map(|w| (w[0], w[1])).collect();
+        for w in kept.windows(2) {
+            let pair = [w[0], w[1]];
+            if next.get(&w[0]) != Some(&w[1]) && !gap_left_open.contains(&pair) {
+                gap_left_open.push(pair);
+            }
+        }
     }
 
     Ok(DeleteStepResult {
@@ -1148,6 +1298,7 @@ pub async fn delete_step(
         step_claim_id: claim_id,
         step_lineage_id,
         retired_edge_ids,
+        gap_left_open,
     })
 }
 
@@ -1195,6 +1346,34 @@ mod tests {
         );
         assert_eq!(plan_placement(true, &plan(Some(999_999_999), true)), None);
         assert_eq!(plan_placement(true, &plan(Some(u32::MAX), true)), None);
+    }
+
+    /// A step put back takes an ordinal it had in the plan, the last retired
+    /// first, only where that ordinal is free and lies between its neighbours'.
+    #[test]
+    fn a_step_put_back_takes_its_old_index_only_at_its_old_place() {
+        let v = ids(4);
+        let plan = |all_public| PlanEdges {
+            // The third step is unindexed; an operation holds index 5.
+            by_target: [
+                (v[0], Some(2)),
+                (v[1], Some(7)),
+                (v[2], None),
+                (v[3], Some(5)),
+            ]
+            .into(),
+            max_index: Some(7),
+            all_public,
+        };
+        let at = |had: &[i64], position| restored_placement(had, position, &v[..3], &plan(true));
+        assert_eq!(at(&[4], 1), Some(4));
+        assert_eq!(at(&[6, 4], 1), Some(6), "the last retired first");
+        assert_eq!(at(&[4], 0), None, "above the step after it");
+        assert_eq!(at(&[4], 2), None, "below a step before it");
+        assert_eq!(at(&[5], 1), None, "taken");
+        assert_eq!(at(&[5, 4], 1), Some(4), "taken, then free");
+        assert_eq!(at(&[], 1), None);
+        assert_eq!(restored_placement(&[4], 1, &v[..3], &plan(false)), None);
     }
 
     fn ids(n: u128) -> Vec<Uuid> {

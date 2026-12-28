@@ -236,6 +236,7 @@ migration have an entry in `migrations/README.md`; a migration not listed there 
 | Migration 475 | A public author node may be narrowed only while nothing outside the target group names it; its edges follow |
 | Merged paper ids | `get_neighborhood`, `traverse` and the countersign route resolve the id of a merged paper |
 | Migration 476 | An author node follows its claims and documents on publicize and share; ORCID merge, redirect, revert (below) |
+| Migration 516 | Taking such an act back takes the author node back too, unless something else names it (below) |
 
 ### What 476 does
 
@@ -256,7 +257,8 @@ the authors, in one transaction. The authors considered are the source groups' n
   made from an ORCID or from a name.
 * **Only what the caller can read, or the groups the claims leave, counts.** An ORCID recorded
   only on another group's private work joins nothing, as in the ingest's look-up, so a second
-  public node of one author can appear; no act and no operator command merges two public nodes.
+  public node of one author can appear. No act merges two public nodes; a person can (migration
+  517, below).
   Whatever stops the other node from taking a merge is one reason, `identity_held`.
 * **Only authorships open.** An `asserts`, `authored` or `ATTRIBUTED_TO` edge (in any case) with a
   claim or a document takes the narrower of its two ends' readers; an `AFFILIATED_WITH` edge does so
@@ -277,7 +279,41 @@ the authors, in one transaction. The authors considered are the source groups' n
   they are credited on, is readable in the target. An organization listed as an author itself is
   `organisation`. The affiliation edge waits with it, also when the organization is public
   already; a later act on the claim it came with does not look at it again.
-* **Undoing the act** (`narrow_claims`) does not move an author or an organization back.
+* **Undoing the act** (`narrow_claims`) takes the authors and organizations it opened back
+  (migration 516, next section).
+
+### Taking the act back (migration 516)
+
+`narrow_claims` takes the claims back, and with them each author or organization node that a
+publicize or share had taken out of that group. Its answer lists each one; `dry_run: true`, without a
+`reason`, gives the same answer and changes nothing.
+
+| Outcome | When |
+|---|---|
+| `hidden` | nothing else names it to the audience the claims left; the node is back in its group, under the key the group's ingest finds it by |
+| `kept`, `still_named` | something else does: another public (or team) claim, a document, another group's work (also where only that group reads it), a link to a person, or another group's node merged into it. The answer does not say which |
+| `kept`, `principal` | it has become a person's or an agent's record |
+
+* **A document stays where the act put it.** If the act published or shared the whole document, its
+  record stays public (or the team's) and goes on naming its authors, so they are `still_named`,
+  and so is an author whom only the document lists.
+  An author is hidden when only claims were published and the document stayed private.
+* **A node that was public from the start is not touched** and not listed, whoever's claims named it;
+  nor is one that an act opened before 516 was applied. `scope-authors` can put that one back.
+* **An author and its organization do not keep each other.** The affiliation the act opened closes
+  with the author. The organization stays while such an author is still credited on public work of
+  the group (after a share, on the team's work), and otherwise goes back, also when the author is a
+  person and public.
+* **Merges stay merged**, and kept-distinct marks stay. A node goes back with everything merged into
+  it when all of that came from the same group, and a later revert works as before.
+* **What was kept is not looked at again** when the last other thing that names it is itself hidden
+  or removed, unless that too is a claim taken back from the same group. Publicizing the claim again
+  and taking it back asks again.
+* **An administrator's narrowing** (`restrict-claims`, a visibility plan) moves no author;
+  `scope-authors` does.
+* A node published before 516 returns under a key of its own, since the group's was not kept, and
+  only when its act left a single group. The group's next ingest of that author on another document
+  then makes a second node.
 
 ### Merge, redirect, revert
 
@@ -294,8 +330,19 @@ the authors, in one transaction. The authors considered are the source groups' n
 * The reason of a merge and of a revert is a code (`epigraph_author_merge_reasons`, migration
   503), so the merge's record and the events `author.merged` and `author.merge_reverted` hold no
   free text about a person. A merge made by an act is `same_orcid`; a person may give that code
-  only where an ingest recorded the same ORCID on both records. Merges of papers (406) and the
-  acts themselves still take a text, which the act's own events (`author.widened`) hold.
+  only where an ingest recorded the same ORCID on both records. A merge of papers (406) and its
+  undo have a list of their own since migration 517 (`epigraph_paper_merge_reasons`): the merge an
+  act makes is `same_document_key`. The acts themselves still take a text, which their own events
+  (`author.widened`, `paper.widened`) hold.
+* **Two public nodes** can be merged by a person (`merge-authors`, migration 517) when a public
+  document records the same ORCID on each; otherwise `AGM07`. An ORCID that only a private document
+  records is not enough, since everybody sees the merge, nor is a value without an ORCID's form and
+  check digit. The dry run lists the documents and writers that give each ORCID. The merged row
+  stays public as it was, and the ingest finds the surviving node, because the authorships that
+  record the ORCID are there. The merge and an ingest that may credit that author, by ORCID, by
+  name or by `agent_id`, wait for each other (`IngestAuthorRepository::hold_identities_conn`), so no
+  credit lands on the merged node. An `agent_id` that was merged away names the survivor. The undo
+  keeps the pair distinct, and the survivor from every other public node of that ORCID.
 * `epigraph_revert_agent_merge(merge id, code)`, maintenance only, puts every recorded row back.
   Edges written to the surviving node after the merge stay with it. If the group has ingested the
   same author again since, the newer node keeps the identity and the reverted one returns without
@@ -311,6 +358,11 @@ the authors, in one transaction. The authors considered are the source groups' n
   readers as the edge it takes away; when that is the later one, reverting its merge too leaves the
   survivor without the credit, though the earlier record is still merged. Reverting that merge as
   well restores everything.
+* When a publicize or a share merges two rows of one document, it closes a credit that the other
+  row already had. If an author merge had put both on one survivor, undoing it reopens such a
+  credit for the record that is left without it: the survivor (`paper_merge_id` in
+  `reopened_for_survivor`) or the record that comes back (counted in `edges_reopened`), migration
+  517. The same holds for a credit an ingest wrote late to a record merged earlier. One that repeated a retracted credit stays closed.
 * A link to a person (371) follows the same rule. The link of a record merged later moves to the
   survivor when the revert takes the survivor's away (`links_for_survivor`), and goes back with
   that record's own revert. After a chain of merges each revert hands the link one step back
