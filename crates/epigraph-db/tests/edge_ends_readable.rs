@@ -410,6 +410,80 @@ async fn an_untenanted_end_is_readable_and_a_missing_one_is_not(pool: PgPool) {
     );
 }
 
+/// Every entity type an edge may name is accounted for: it has a rule (a row in
+/// `NODES`, or `event`), or its ends are readable by everyone for the reason
+/// here. A type that is registered later fails this until it is placed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_registered_type_has_a_rule_or_a_reason(pool: PgPool) {
+    const NO_RULE: &[(&str, &str)] = &[
+        ("activity", "no owner in its table"),
+        ("entity", "no owner in its table"),
+        ("method", "no owner in its table"),
+        ("source_artifact", "no owner in its table"),
+        ("span", "no owner in its table"),
+        ("task", "no owner in its table"),
+        ("node", "no table"),
+        ("coalition", "no table in this schema"),
+        ("propaganda_technique", "no table in this schema"),
+        ("synthesis", "no table in this schema"),
+    ];
+    let registered: BTreeSet<String> = sqlx::query_scalar("SELECT type_name FROM entity_types")
+        .fetch_all(&pool)
+        .await
+        .expect("entity_types")
+        .into_iter()
+        .collect();
+    let placed: BTreeSet<String> = NODES
+        .iter()
+        .map(|(kind, _)| *kind)
+        .chain(NO_RULE.iter().map(|(kind, _)| *kind))
+        .map(str::to_string)
+        .chain(["event".to_string()])
+        .collect();
+    assert_eq!(registered, placed);
+}
+
+/// An event has no tenancy columns: the application role reads it by its row
+/// policy (migration 538), and an edge onto it follows.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_edge_onto_an_event_follows_the_events_own_policy(pool: PgPool) {
+    let c = cast(&pool).await;
+    let theirs = c.node(&pool, "claim", Who::Theirs).await;
+    let url = database_url_for(&pool).await;
+    let scoped =
+        ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
+            .await
+            .expect("app-role ScopedPool");
+    let mut read = scoped.read_as(&c.viewer).await.expect("read_as");
+    let hub = (c.hub, "claim");
+    for (about, want) in [(c.hub, EVERY_READ.to_vec()), (theirs, vec![])] {
+        let event: Uuid = sqlx::query_scalar(
+            "INSERT INTO events (event_type, payload, graph_version) \
+             VALUES ('eer.test', jsonb_build_object('claim_id', $1::uuid), \
+                     (SELECT COALESCE(max(graph_version), 0) + 1 FROM events)) RETURNING id",
+        )
+        .bind(about)
+        .fetch_one(&pool)
+        .await
+        .expect("seed event");
+        let event = (event, "event");
+        for (source, target) in [(event, hub), (hub, event)] {
+            let e = c.edge(&pool, source, target, false).await;
+            assert_eq!(
+                shown_by(&mut read, &c.viewer, e, source, target).await,
+                want,
+                "{} -> {}",
+                source.1,
+                target.1
+            );
+        }
+        let types = EdgeRepository::endpoint_types(&mut *read, &c.viewer, event.0)
+            .await
+            .expect("types");
+        assert_eq!(types.is_empty(), want.is_empty(), "{types:?}");
+    }
+}
+
 /// `n` public edges between the hub and new claims, `hidden(i)` of them onto
 /// another group's claim. Edge `i` is the `i`-th newest by `created_at` and the
 /// `i`-th oldest by `valid_from`, three to an instant of each. Returns

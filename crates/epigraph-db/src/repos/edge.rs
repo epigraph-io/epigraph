@@ -184,15 +184,16 @@ const TENANTED_ENDS: [(&str, &str); 12] = [
 ];
 
 /// The other entity types whose ends have a rule ([`readable_rows`]).
-const OTHER_CHECKED_ENDS: [&str; 1] = ["agent"];
+const OTHER_CHECKED_ENDS: [&str; 2] = ["agent", "event"];
 
 /// SQL: the viewer can read the entity `id` of type `ty` (both SQL
 /// expressions) at one end of an edge. It carries `{VISIBILITY:er}` markers, so
 /// pass the statement through [`crate::visibility::Viewer::splice`].
 ///
-/// An end of a type with no tenancy of its own is readable. One whose row is
-/// gone is not: on a stamped connection a row the policies hide and a missing
-/// row are the same thing.
+/// An `event` has no tenancy columns; its row policy alone decides (migration
+/// 538). An end of any other type is readable. One whose row is gone is not: on
+/// a stamped connection a row the policies hide and a missing row are the same
+/// thing.
 ///
 /// Each arm is a scalar subquery, not an `EXISTS`: the planner may answer an
 /// `EXISTS` by hashing the whole table, which a read that stops at its `LIMIT`
@@ -229,6 +230,11 @@ fn readable_rows(ty: &str) -> Option<String> {
                      CASE WHEN a.scope_group_id IS NULL THEN 'public' ELSE 'group' END \
                          AS visibility \
                 FROM agents a) er"
+                .to_string(),
+        ),
+        "event" => Some(
+            "(SELECT v.id, 'public' AS visibility, NULL::uuid AS owner_group_id \
+                FROM events v) er"
                 .to_string(),
         ),
         _ => None,
