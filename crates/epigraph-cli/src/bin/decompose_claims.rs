@@ -804,8 +804,12 @@ enum MintError {
     Request(#[from] reqwest::Error),
     #[error("token endpoint returned HTTP {0}")]
     HttpStatus(reqwest::StatusCode),
-    #[error("token endpoint response was not a usable token: {0}")]
-    MalformedResponse(String),
+    /// Without the body, which can hold a credential in another field.
+    #[error("token endpoint returned HTTP {status} with {bytes} bytes and no usable access_token")]
+    MalformedResponse {
+        status: reqwest::StatusCode,
+        bytes: usize,
+    },
 }
 
 /// Mint a bearer token from service-client credentials via the OAuth
@@ -836,17 +840,13 @@ async fn mint_service_token(
     if !status.is_success() {
         return Err(MintError::HttpStatus(status));
     }
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| MintError::MalformedResponse(e.to_string()))?;
-    json.get("access_token")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            MintError::MalformedResponse(format!(
-                "no string 'access_token' field in response body: {json}"
-            ))
+    let body = resp.bytes().await?;
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|json| Some(json.get("access_token")?.as_str()?.to_owned()))
+        .ok_or(MintError::MalformedResponse {
+            status,
+            bytes: body.len(),
         })
 }
 
@@ -2548,7 +2548,7 @@ mod tests {
         )
         .await
         .expect_err("a malformed JSON body must surface as an Err");
-        assert!(matches!(err, MintError::MalformedResponse(_)));
+        assert!(matches!(err, MintError::MalformedResponse { .. }));
     }
 
     #[tokio::test]
@@ -2558,7 +2558,7 @@ mod tests {
             .and(path("/oauth/token"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"token_type": "bearer"})),
+                    .set_body_json(serde_json::json!({"refresh_token": "marker-value"})),
             )
             .mount(&server)
             .await;
@@ -2574,7 +2574,10 @@ mod tests {
         )
         .await
         .expect_err("a response with no access_token field must be a clear error");
-        assert!(matches!(err, MintError::MalformedResponse(_)));
+        // `{"refresh_token":"marker-value"}`, of which nothing is shown.
+        let said = "token endpoint returned HTTP 200 OK with 32 bytes and no usable access_token";
+        assert_eq!(err.to_string(), said);
+        assert!(!format!("{err:?}").contains("marker"), "{err:?}");
     }
 
     /// `--provider fixture` without `DECOMPOSE_FIXTURE_PATH` must fail, not
