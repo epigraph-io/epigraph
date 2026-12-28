@@ -30,6 +30,7 @@
 //! Requires `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` at runtime
 //! unless `--provider mock`. Prefers OAuth when both are set.
 
+use epigraph_cli::enrichment::rate_limit::RateLimitBudget;
 use epigraph_cli::rerank::{
     rerank_candidates_table, rerank_global_join, ClaimScope, RerankConfig, RerankSummary,
 };
@@ -230,6 +231,7 @@ impl Args {
             scope: ClaimScope::PublicCurrent,
             limit: self.limit,
             verbose: true,
+            rate_limit: RateLimitBudget::default(),
         }
     }
 }

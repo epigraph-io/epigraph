@@ -48,8 +48,10 @@ pub enum LlmError {
     #[error("LLM returned malformed JSON: {message}")]
     MalformedResponse { message: String },
 
-    /// The provider rate-limited the request.
-    #[error("LLM rate limited, retry after {retry_after_secs}s")]
+    /// The provider rate-limited the request. `retry_after_secs` is the wait it
+    /// stated, and 0 when it stated none: the caller then chooses its own.
+    /// A refused login is never this error.
+    #[error("LLM rate limited, {}", stated_wait(*retry_after_secs))]
     RateLimited { retry_after_secs: u64 },
 
     /// The provider was selected but its credentials are missing.
@@ -64,6 +66,13 @@ pub enum LlmError {
     /// `message` says what stopped the request (e.g. a stop reason).
     #[error("LLM refused the request: {message}")]
     Refusal { message: String },
+}
+
+fn stated_wait(retry_after_secs: u64) -> String {
+    match retry_after_secs {
+        0 => "no wait stated".to_string(),
+        secs => format!("retry after {secs}s"),
+    }
 }
 
 /// Pluggable language-model backend.

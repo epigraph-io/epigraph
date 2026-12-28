@@ -333,6 +333,14 @@ pub trait VerifierClient: Send + Sync {
         Ok(ClaimCheck::default())
     }
 
+    /// Whether the provider rate limited the verifier for longer than it may
+    /// wait. It then makes no further call and its answers say nothing about a
+    /// pair, a claim or the model, so the pipeline stops asking and leaves the
+    /// rest for the next run. Once true it stays true.
+    fn rate_limited(&self) -> bool {
+        false
+    }
+
     /// Names what the verdicts depend on besides the claims: the model and the
     /// question put to it. A pair whose stored verdict came from the same
     /// verifier is not asked about again while neither claim's text has

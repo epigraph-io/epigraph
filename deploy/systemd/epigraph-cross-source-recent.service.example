@@ -59,11 +59,16 @@ Environment=RUST_LOG=info
 # needs four runs an hour apart and two of them exit 3; at 12 it took up to 15 runs, most of
 # them not 0. A claim the model declines takes about 10 calls. Several such claims
 # in one run each take their share, so leave room above 20.
-ExecStart=/usr/local/bin/epigraph-sweep-lock /usr/local/bin/cross_source_sweep --recent --window 1d --limit 25 --max-model-calls 50 --calibration ${CALIBRATION_PATH} --apply
+ExecStart=/usr/local/bin/epigraph-sweep-lock /usr/local/bin/cross_source_sweep --recent --window 1d --limit 25 --max-model-calls 50 --rate-limit-wait-mins 5 --calibration ${CALIBRATION_PATH} --apply
 # A run that fails (the verifier or the embedder is down, say) leaves its
 # claims unscanned, and the next run takes them again. Exit 3 is a run that
 # ended normally and has something to report (docs/deploy.md, step 10). Do not
 # list it in SuccessExitStatus=, or OnFailure= does not start the alert for it.
+# Exit 4 is a run that the provider rate limited for longer than
+# --rate-limit-wait-mins: the next run goes on where it stopped. With
+# SuccessExitStatus=4 it raises no alert, and neither does a limit that never
+# ends. The waiting time counts towards TimeoutStartSec=, and other sweeps find
+# the lock held meanwhile.
 TimeoutStartSec=1h
 Nice=10
 NoNewPrivileges=yes
