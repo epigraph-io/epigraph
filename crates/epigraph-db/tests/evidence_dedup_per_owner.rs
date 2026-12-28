@@ -31,6 +31,8 @@
 //!   duplicate refuses the whole batch, another owner's identical body lands;
 //! * a row another group holds on an atom with the parent's text does not
 //!   suppress that atom's derivation row.
+//! * evidence on a claim the same transaction inserted takes no lock, and an
+//!   identical second write there is still a duplicate.
 //! * no unique index on `evidence` covers `(content_hash, claim_id)` (171's
 //!   effect).
 
@@ -622,4 +624,56 @@ async fn migrated_evidence_carries_no_unique_key_over_body_and_claim(pool: PgPoo
          owners, so a write that collides with another group's hidden row is refused and \
          confirms it; de-duplication is the application's (EvidenceRepository)"
     );
+}
+
+/// Every `'epigraph.evidence_dedup'` lock this backend holds.
+async fn evidence_locks_held(conn: &mut PgConnection) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() \
+            AND classid::bigint = (hashtext('epigraph.evidence_dedup')::bigint & 4294967295)",
+    )
+    .fetch_one(conn)
+    .await
+    .expect("pg_locks")
+}
+
+/// `on_claim_inserted_here` skips the lock, not the lookup: a document ingest
+/// writes one evidence row per new claim and must not hold a lock for each.
+#[sqlx::test(migrations = "../../migrations")]
+async fn evidence_on_a_claim_inserted_in_the_same_transaction_takes_no_lock(pool: PgPool) {
+    let (agent, group) = fixture::seed_agent_with_group(&pool, "dedup-same-tx").await;
+    let claim = seed_public_claim_owned_by(&pool, agent, group).await;
+    let mut tx = pool.begin().await.expect("begin");
+    let fresh = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id) \
+         VALUES ($1, $2, $3, 0.5, $4, true, 'public', $5)",
+    )
+    .bind(fresh)
+    .bind(format!("a claim of this transaction {fresh}"))
+    .bind(digest(&fresh.to_string()).as_slice())
+    .bind(agent)
+    .bind(group)
+    .execute(&mut *tx)
+    .await
+    .expect("insert the claim");
+
+    let here = || epigraph_db::EvidenceEdge::supports(None).on_claim_inserted_here();
+    EvidenceRepository::create(&mut *tx, &document(agent, fresh, "same body"), here())
+        .await
+        .expect("the first write");
+    assert_eq!(evidence_locks_held(&mut tx).await, 0, "no lock");
+    let again =
+        EvidenceRepository::create(&mut *tx, &document(agent, fresh, "same body"), here()).await;
+    assert!(is_duplicate(&again), "still looked up: {again:?}");
+
+    EvidenceRepository::create(
+        &mut *tx,
+        &document(agent, claim, "same body"),
+        epigraph_db::EvidenceEdge::supports(None),
+    )
+    .await
+    .expect("evidence on a committed claim");
+    assert_eq!(evidence_locks_held(&mut tx).await, 1, "a committed claim's");
 }

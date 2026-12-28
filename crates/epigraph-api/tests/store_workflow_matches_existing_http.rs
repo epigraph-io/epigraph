@@ -113,6 +113,7 @@ async fn app_with_provider(
             .await
             .expect("app-role ScopedPool");
     let mut state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_embedding_service(std::sync::Arc::new(WordSetEmbedder));
     if let Some(p) = provider {
         state = state.with_embedding_provider(p);
@@ -456,6 +457,7 @@ async fn a_failed_match_read_stores_as_without_matching(pool: PgPool) {
             .await
             .expect("app-role ScopedPool");
     let state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_embedding_service(std::sync::Arc::new(OtherDimensionEmbedder));
     state
         .load_entity_type_cache()

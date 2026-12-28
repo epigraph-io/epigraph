@@ -454,6 +454,84 @@ const TIME_ORDERED_EXECUTES_READS_EXEMPT: &[(&str, &str, &str)] = &[(
      tie for the order to break.",
 )];
 
+/// `source` with each use of the shared key (`plan_order_key!()` as the last part
+/// of a `concat!`, `{PLAN_ORDER}` in a `format!`) replaced by its text, so the
+/// scan reads the SQL the database gets.
+fn with_plan_order_key(source: &str) -> String {
+    let key = epigraph_db::repos::workflow::PLAN_ORDER_KEY;
+    let mut parts = source.split("plan_order_key!()");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        // `… ORDER BY ", plan_order_key!() ), 2)`: put the key inside the quotes.
+        let before = out.trim_end();
+        if let Some(literal) = before.strip_suffix(',').and_then(|b| b.strip_suffix('"')) {
+            out = format!("{literal}{key}\"");
+        } else {
+            out.push_str("plan_order_key!()");
+        }
+        out.push_str(part);
+    }
+    out.replace("{PLAN_ORDER}", key)
+}
+
+/// Whether an `ORDER BY` list starts with the `plan_index` ordinal; only
+/// `e.source_id`, which groups a batch by workflow, may stand before it.
+fn leads_with_plan_index(order_by: &str) -> bool {
+    let bare = |s: &str| {
+        s.trim_start_matches(|c: char| c.is_whitespace() || c == '\\')
+            .to_string()
+    };
+    let list = bare(order_by);
+    let first = bare(list.strip_prefix("e.source_id,").unwrap_or(&list));
+    ["CASE WHEN ", "("]
+        .iter()
+        .filter_map(|open| first.strip_prefix(open))
+        .any(|k| {
+            k.trim_start_matches("e.")
+                .starts_with("properties->>'plan_index'")
+        })
+}
+
+/// Each `ORDER BY` of `sql` with its list: up to the `)` that closes the
+/// subquery it stands in, or the end.
+fn order_by_lists(sql: &str) -> Vec<(usize, &str)> {
+    sql.match_indices("ORDER BY")
+        .map(|(at, by)| {
+            let list = &sql[at + by.len()..];
+            let mut depth = 0i32;
+            let end = list.find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth < 0
+            });
+            (at, &list[..end.unwrap_or(list.len())])
+        })
+        .collect()
+}
+
+#[test]
+fn the_shared_plan_order_key_leads_with_plan_index() {
+    let key = epigraph_db::repos::workflow::PLAN_ORDER_KEY;
+    let (ordinal, age) = key.split_once("END,").expect("an ordinal, then an age");
+    assert!(ordinal.starts_with("CASE WHEN e.properties->>'plan_index'"));
+    assert!(leads_with_plan_index(&format!(" {key}")));
+    assert!(leads_with_plan_index(&format!(
+        " e.source_id, \\\n   {key}"
+    )));
+    assert_eq!(
+        order_by_lists("(SELECT 1 ORDER BY f(a), b) ORDER BY c"),
+        [(10, " f(a), b"), (28, " c")]
+    );
+    assert!(!leads_with_plan_index(&format!(" e.created_at ASC, {key}")));
+    assert!(!leads_with_plan_index(
+        " e.created_at, (e.properties->>'plan_index')::int"
+    ));
+    assert!(age.trim_start().starts_with("e.created_at ASC, c.id ASC"));
+    assert_eq!(
+        with_plan_order_key("concat!(\"x ORDER BY \",\n plan_order_key!()\n), 2"),
+        format!("concat!(\"x ORDER BY {key}\"\n), 2"),
+    );
+}
+
 #[test]
 fn every_time_ordered_executes_reader_leads_with_plan_index() {
     let crates_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -461,7 +539,9 @@ fn every_time_ordered_executes_reader_leads_with_plan_index() {
         .expect("crates/")
         .to_path_buf();
     let mut offenders = Vec::new();
-    let mut scanned = 0usize;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut shared = 0usize;
+    let key = epigraph_db::repos::workflow::PLAN_ORDER_KEY;
     for krate in std::fs::read_dir(&crates_root).expect("read crates/") {
         let src = krate.expect("entry").path().join("src");
         if !src.is_dir() {
@@ -478,7 +558,7 @@ fn every_time_ordered_executes_reader_leads_with_plan_index() {
                 if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                     continue;
                 }
-                let text = std::fs::read_to_string(&path).expect("read");
+                let text = with_plan_order_key(&std::fs::read_to_string(&path).expect("read"));
                 let rel = path
                     .strip_prefix(&crates_root)
                     .expect("strip")
@@ -496,29 +576,39 @@ fn every_time_ordered_executes_reader_leads_with_plan_index() {
                         }
                     }
                     let literal = &tail[..end];
-                    if !(literal.contains("ORDER BY") && literal.contains("created_at")) {
-                        continue;
+                    for (at, order_by) in order_by_lists(literal) {
+                        // One statement can name `executes` twice.
+                        if !order_by.contains("created_at") || !seen.insert((rel.clone(), idx + at))
+                        {
+                            continue;
+                        }
+                        shared += usize::from(order_by.contains(key));
+                        if leads_with_plan_index(order_by) {
+                            continue;
+                        }
+                        if TIME_ORDERED_EXECUTES_READS_EXEMPT
+                            .iter()
+                            .any(|(f, frag, _)| rel == *f && literal.contains(frag))
+                        {
+                            continue;
+                        }
+                        let line = text[..idx].matches('\n').count() + 1;
+                        offenders.push(format!("{rel}:{line}"));
                     }
-                    scanned += 1;
-                    if literal.contains("plan_index") || literal.contains("{PLAN_ORDER}") {
-                        continue;
-                    }
-                    if TIME_ORDERED_EXECUTES_READS_EXEMPT
-                        .iter()
-                        .any(|(f, frag, _)| rel == *f && literal.contains(frag))
-                    {
-                        continue;
-                    }
-                    let line = text[..idx].matches('\n').count() + 1;
-                    offenders.push(format!("{rel}:{line}"));
                 }
             }
         }
     }
     assert!(
-        scanned >= 5,
-        "found only {scanned} time-ordered `executes` reads; the scan pattern has drifted from \
-         the source and is watching nothing"
+        seen.len() >= 5,
+        "found only {} time-ordered `executes` reads; the scan pattern has drifted from \
+         the source and is watching nothing",
+        seen.len()
+    );
+    assert!(
+        shared >= 8,
+        "found only {shared} reads on `PLAN_ORDER_KEY`: the five readers of `epigraph-db` and the \
+         three of `workflow_steps.rs` sort by it"
     );
     assert!(
         offenders.is_empty(),

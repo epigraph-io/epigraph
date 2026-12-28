@@ -209,6 +209,7 @@ impl MatchBlockerRepository {
 
     /// The claims of `ids` that are eligible to match. A claim is dropped when
     ///
+    /// * it waits for review or was rejected (migration 417), always;
     /// * its `properties->>'level'` is one of [`STRUCTURAL_LEVELS`] (thesis,
     ///   section, paragraph), always; a claim with no level is kept;
     /// * or, for a non-empty `exclude_labels`, it carries one of them or a
@@ -226,6 +227,7 @@ impl MatchBlockerRepository {
         let sql = viewer.splice(
             "SELECT c.id FROM claims c
              WHERE c.id = ANY($1)
+               AND c.candidate_state = 'committed'
                AND NOT (COALESCE(btrim(c.properties->>'level'), '') = ANY($4::text[]))
                AND (NOT $3 OR (NOT (COALESCE(c.labels, '{}'::text[]) && $2::text[])
                                AND (c.properties->>'event') IS NULL))

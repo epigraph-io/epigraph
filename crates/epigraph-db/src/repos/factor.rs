@@ -58,6 +58,21 @@ fn connected_sets(links: &[(Uuid, Uuid)], ids: &[Uuid], max: usize) -> Vec<(Uuid
 // in-force `decomposes_to` out-edge to a current claim) is a query over its
 // atoms, with no belief cache of its own for BP to write.
 
+/// SQL predicate over an `edges` row aliased `edge`: TRUE when the factor mint
+/// (`epigraph_mint_edge_factor`) does not skip the edge for its relationship.
+/// It skips a decomposition, in any case (migration 262), and the neutral
+/// `refines` and `derived_from`, in those exact spellings (518): `DERIVED_FROM`
+/// is a different relationship. `edge_to_factor_type` still maps all of them,
+/// for the readers that use it as an edge weight, so a query that asks which
+/// edges can hold a factor needs this as well as the mapping.
+#[must_use]
+pub fn mints_factor_sql(edge: &str) -> String {
+    format!(
+        "(lower({edge}.relationship) <> 'decomposes_to' \
+          AND {edge}.relationship NOT IN ('refines', 'derived_from'))"
+    )
+}
+
 /// SQL predicate over a `factors` row aliased `f`: TRUE when belief
 /// propagation may read the row, FALSE for a `decomposes_to` factor (D3).
 ///
@@ -613,8 +628,8 @@ impl FactorRepository {
     /// of `ids` that has one, as CDST BP's `AltSetMembership`:
     /// `(claim, the other claims it is mutually exclusive with)`.
     ///
-    /// Seeded from `ids` and walked over `alternative_of` edges `viewer` can
-    /// read, stepping only onto claims `viewer` can read. The view it
+    /// Seeded from `ids` and walked over the in-force `alternative_of` edges
+    /// `viewer` can read (as the factors loaded beside it are), stepping only onto claims `viewer` can read. The view it
     /// replaces computed the transitive closure of every `alternative_of`
     /// edge in the corpus on every CDST run, and through the raw pool it saw
     /// only public edges (it is `security_invoker`), so a member's own
@@ -640,6 +655,7 @@ impl FactorRepository {
                    JOIN edges e ON (e.source_id = cl.b OR e.target_id = cl.b) \
                   WHERE e.relationship = 'alternative_of' \
                     AND e.source_type = 'claim' AND e.target_type = 'claim' \
+                    AND (e.valid_to IS NULL OR e.valid_to > now()) \
                     /* {EDGE_VISIBILITY:e} */ \
                     AND EXISTS (SELECT 1 FROM claims m \
                                  WHERE m.id = CASE WHEN e.source_id = cl.b THEN e.target_id \

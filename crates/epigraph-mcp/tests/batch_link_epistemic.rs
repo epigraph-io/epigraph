@@ -1035,3 +1035,63 @@ async fn overlapping_batches_in_opposite_orders_write_every_row(pool: PgPool) {
         );
     }
 }
+
+/// A batch holds every row's link locks before it holds a target's row: the
+/// commit of a candidate claim holds that claim's link lock while it waits for
+/// the claims its links target, so the other order could deadlock with it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_batch_waits_for_its_link_locks_before_it_holds_a_target(pool: PgPool) {
+    let server = server(&pool).await;
+    let (_, _, viewer) = seed_caller(&pool, &["claims:write"]).await;
+    let free = seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await;
+    let busy = seed_claim_with_belief(&pool, 0.6, 0.8, Some(0.7)).await;
+    let mut targets = [
+        seed_claim(&pool, "first target", 0.5).await,
+        seed_claim(&pool, "second target", 0.5).await,
+    ];
+    targets.sort();
+
+    // The lock a commit of `busy` holds.
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('epigraph.link_endpoint'), hashtext($1::text))",
+    )
+    .bind(busy)
+    .execute(&mut *held)
+    .await
+    .expect("hold the link lock");
+
+    let rows = vec![
+        edge(free, targets[0], "supports"),
+        edge(busy, targets[1], "supports"),
+    ];
+    let batch = run(
+        &server,
+        &viewer,
+        batch(rows, BatchLinkMode::AllOrNothing, false),
+    );
+    tokio::pin!(batch);
+    let waiting = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND wait_event = 'advisory')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the waits")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut batch => panic!("the batch did not wait for the link lock"),
+        () = waiting => {}
+    }
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(targets[0])
+        .execute(&mut *held)
+        .await
+        .expect("the waiting batch holds no target's row");
+    held.commit().await.expect("release");
+    assert_eq!(statuses(&batch.await), ["created", "created"]);
+}

@@ -160,7 +160,7 @@ fn the_auth_crate_names_the_canonical_retired_scopes() {
 async fn a_refresh_token_holding_claims_delete_refreshes_without_it(pool: PgPool) {
     let held = v(&["claims:read", "claims:delete", "edges:read"]);
     let r0 = legacy_human_chain(&pool, &held).await;
-    let st = AppState::with_db(pool.clone(), config());
+    let st = AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback();
     let jwt = st.jwt_config.clone();
     let app = create_router(st);
 
@@ -185,7 +185,7 @@ async fn a_refresh_token_holding_claims_delete_refreshes_without_it(pool: PgPool
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_refresh_requesting_a_retired_scope_narrows_it_away(pool: PgPool) {
     let held = v(&["claims:read", "claims:delete", "edges:read"]);
-    let st = AppState::with_db(pool.clone(), config());
+    let st = AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback();
     let jwt = st.jwt_config.clone();
     let app = create_router(st);
 
@@ -242,7 +242,7 @@ async fn a_client_granted_retired_scopes_mints_without_them(pool: PgPool) {
     )
     .await
     .expect("service client");
-    let st = AppState::with_db(pool.clone(), config());
+    let st = AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback();
     let jwt = st.jwt_config.clone();
     let app = create_router(st);
     let grant = |scope: Option<&str>| {
@@ -325,7 +325,7 @@ fn assert_none_retired(what: &str, scopes: &[String]) {
 /// scope.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_metadata_lists_no_retired_scope(pool: PgPool) {
-    let app = create_router(AppState::with_db(pool, config()));
+    let app = create_router(AppState::with_db(pool, config()).with_dev_jwt_fallback());
     let (status, body) = send(
         &app,
         Method::GET,
@@ -357,7 +357,7 @@ async fn a_newly_registered_client_receives_no_retired_scope(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("seed owner human client");
-    let app = create_router(AppState::with_db(pool.clone(), config()));
+    let app = create_router(AppState::with_db(pool.clone(), config()).with_dev_jwt_fallback());
     let agent_key = hex::encode(blake3::hash(b"retired-scope-agent").as_bytes());
     for (what, body) in [
         (
@@ -453,7 +453,9 @@ fn google_registry(fx: &ProviderFixture) -> Arc<ProviderRegistry> {
 #[sqlx::test(migrations = "../../migrations")]
 async fn an_auto_provisioned_client_receives_no_retired_scope(pool: PgPool) {
     let fx = ProviderFixture::new().await;
-    let st = AppState::with_db(pool.clone(), config()).with_providers(google_registry(&fx));
+    let st = AppState::with_db(pool.clone(), config())
+        .with_dev_jwt_fallback()
+        .with_providers(google_registry(&fx));
     let jwt = st.jwt_config.clone();
     let app = create_router(st);
     let now = Utc::now().timestamp();

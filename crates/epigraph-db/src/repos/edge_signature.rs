@@ -138,6 +138,22 @@ pub struct EdgeSigningKey<'a> {
     pub signer_id: Uuid,
 }
 
+impl EdgeSigningKey<'_> {
+    /// Attest a claim row about to be INSERTed with `digest` as its
+    /// `content_hash`: `(public key, v1 claim signature, signer_id)`, the shape
+    /// `ClaimRepository::create_with_id_if_absent_signed_conn` takes. It says
+    /// this server recorded the row; the author stays `claims.agent_id`.
+    #[must_use]
+    pub fn attest_claim(&self, digest: &[u8; 32]) -> ([u8; 32], [u8; 64], Uuid) {
+        (
+            self.signer.public_key(),
+            self.signer
+                .sign_entity(epigraph_crypto::SignedEntity::Claim, digest),
+            self.signer_id,
+        )
+    }
+}
+
 impl std::fmt::Debug for EdgeSigningKey<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The public half and the agent only; the signer holds a private key.
@@ -157,7 +173,8 @@ pub fn to_stored_micros(t: DateTime<Utc>) -> DateTime<Utc> {
 
 /// The `WHERE NOT EXISTS` an attested INSERT carries, if any: the symmetric
 /// dedup of the `create_symmetric_if_absent*` family (`(a, b)` and `(b, a)`
-/// with one relationship are one edge).
+/// with one relationship are one edge). Neither form matches a rejected
+/// candidate (migration 417): a rejected link never stops the live one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SymmetricGuard {
     /// Unconditional INSERT.
@@ -242,20 +259,22 @@ pub(crate) async fn insert_attested_conn(
 ) -> Result<Option<crate::repos::edge::EdgeRow>, DbError> {
     use sqlx::Acquire;
     crate::relation_types::check(&a.relationship, &a.source_type, &a.target_type)?;
+    let counts = crate::repos::candidate_state::write_sees_sql("edges");
     let guard_sql = match guard {
         SymmetricGuard::None => String::new(),
         SymmetricGuard::InForce => format!(
             " WHERE NOT EXISTS (SELECT 1 FROM edges \
                  WHERE ((source_id = $2 AND target_id = $4) \
                      OR (source_id = $4 AND target_id = $2)) \
-                   AND relationship = ANY($14) AND {})",
+                   AND relationship = ANY($14) AND {} AND {counts})",
             crate::repos::edge::EDGE_IN_FORCE_UNALIASED
         ),
-        SymmetricGuard::AnyState => " WHERE NOT EXISTS (SELECT 1 FROM edges \
+        SymmetricGuard::AnyState => format!(
+            " WHERE NOT EXISTS (SELECT 1 FROM edges \
                  WHERE ((source_id = $2 AND target_id = $4) \
                      OR (source_id = $4 AND target_id = $2)) \
-                   AND relationship = ANY($14))"
-            .to_string(),
+                   AND relationship = ANY($14) AND {counts})"
+        ),
     };
     let conflict = if on_conflict_do_nothing {
         " ON CONFLICT DO NOTHING"
@@ -322,8 +341,8 @@ pub(crate) async fn insert_attested_conn(
     })
 }
 
-/// The audited admin act a caller admitted through the workflow gate's
-/// `claims:admin` arm passes to migration 414's plan membership definer and to
+/// The audited admin act a caller that passes the workflow gate's
+/// `claims:admin` arm hands to migration 414's plan membership definer and to
 /// 482's plan link definer: the token's client record and the token's id. Each
 /// re-checks the client record's live grant (migration 111's predicate, as
 /// 237's admin definer does); the token's scope is checked by the request
@@ -465,14 +484,14 @@ pub(crate) async fn insert_plan_members_by_definer_conn(
 /// INSERT one link between two of plan `workflow_id`'s own claims (`link`: a
 /// `claim -> claim` attestation from [`new_attestation`]) through migration
 /// 482's SECURITY DEFINER `epigraph_add_plan_claim_link` (last re-stated by
-/// 505), ATTESTED AT INSERT
+/// 523), ATTESTED AT INSERT
 /// (ruling R-50) as [`insert_plan_members_by_definer_conn`] attests: the digest
 /// and the v1 edge signature over it by `key` are computed here and bound, the
 /// stored row is recomputed, and a row the database rewrote is rolled back to
 /// its savepoint and made once more over the stored values.
 ///
-/// Returns the row and whether this call wrote it; `false` is the public link
-/// already there (in force, or in any state with `any_state`), with its ends as
+/// Returns the row and whether this call wrote it; `false` is the committed
+/// public link already there (in force, or in any state with `any_state`), with its ends as
 /// stored: an `alternative_of` may be the pair's, filed the other way round.
 ///
 /// # Errors
@@ -927,7 +946,7 @@ impl EdgeSignatureRepository {
             SELECT count(*)::bigint,
                    count(*) FILTER (WHERE eg.signature IS NOT NULL)::bigint
               FROM edges eg
-             WHERE true /* {EDGE_VISIBILITY:eg} */
+             WHERE eg.candidate_state = 'committed' /* {EDGE_VISIBILITY:eg} */
             ",
             1,
         );

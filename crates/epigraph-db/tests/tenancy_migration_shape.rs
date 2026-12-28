@@ -89,6 +89,15 @@ const INDEX_MIGRATIONS: &[(&str, &str)] = &[
     ),
     // Backlog d639d492: the anti-symmetric pair key for `shifted_to`.
     ("358_shifted_to_edge_type.sql", "edges_shifted_to_pair_uniq"),
+    // Backlog d24e7189: the review queue's claim pages, then its edge pages.
+    (
+        "525_idx_claims_candidate_queue.sql",
+        "idx_claims_candidate_queue",
+    ),
+    (
+        "526_idx_edges_candidate_queue.sql",
+        "idx_edges_candidate_queue",
+    ),
 ];
 
 /// `-- no-transaction` index files whose index no longer exists at head: 312 and
@@ -913,7 +922,26 @@ async fn no_public_hnsw_index_exists(pool: PgPool) {
 /// that after the undos of the later re-statements, newest first.
 #[sqlx::test(migrations = "../../migrations")]
 async fn migration_062_is_idempotent(pool: PgPool) {
-    // 503 re-states 476's merge functions, so its undo runs first of all.
+    // 517 re-states functions of 503, 476 and 406, so its undo runs first of all.
+    let undo_517 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/517-undo.sql"),
+    )
+    .expect("517-undo.sql");
+    sqlx::raw_sql(&undo_517)
+        .execute(&pool)
+        .await
+        .expect("the 517 undo applies at head");
+    // 516 re-states 455's narrowing and calls 476's functions, so its undo runs
+    // before theirs.
+    let undo_516 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/516-undo.sql"),
+    )
+    .expect("516-undo.sql");
+    sqlx::raw_sql(&undo_516)
+        .execute(&pool)
+        .await
+        .expect("the 516 undo applies at head");
+    // 503 re-states 476's merge functions, so its undo runs next.
     let undo_503 = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/503-undo.sql"),
     )
@@ -1049,6 +1077,16 @@ async fn migration_062_is_idempotent(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("the 457 undo applies at head");
+    // 519's INSERT trigger on `provenance_log` runs 421's append-only function,
+    // which 421's undo drops, so 519's undo runs before it.
+    let undo_519 = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbooks/519-undo.sql"),
+    )
+    .expect("519-undo.sql");
+    sqlx::raw_sql(&undo_519)
+        .execute(&pool)
+        .await
+        .expect("the 519 undo applies at head");
     // 421's follow arm on `agents` names 405's `scope_group_id`, which 405's
     // undo drops, so 421's undo runs first.
     let undo_421 = std::fs::read_to_string(

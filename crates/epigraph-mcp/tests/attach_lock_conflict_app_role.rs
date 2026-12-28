@@ -8,8 +8,8 @@
 //! `share_claims_with_team` do: `LOCK_CONFLICT_RETRY`, kind `conflict`, code
 //! `lock_conflict`, and nothing written.
 //!
-//! The table raises each SQLSTATE from a trigger on the attached tables, then
-//! sends the same calls with the trigger gone and expects each to succeed, so
+//! The table raises each SQLSTATE from a trigger on the attached tables (and,
+//! for the two tools that decide candidates, on the decision), then sends the same calls with the trigger gone and expects each to succeed, so
 //! a call that never reaches its insert cannot pass. Every call goes through
 //! the real dispatcher, on the application role.
 
@@ -121,6 +121,47 @@ async fn no_fault(pool: &PgPool) {
         .expect("drop the fault");
 }
 
+/// Every decision on a candidate ends the same way (after [`fault`]).
+async fn decision_fault(pool: &PgPool) {
+    for table in ["claims", "edges"] {
+        sqlx::query(&format!(
+            "CREATE OR REPLACE TRIGGER zz_test_decision_fault \
+             BEFORE UPDATE OF candidate_state ON {table} \
+             FOR EACH ROW EXECUTE FUNCTION test_attach_fault()"
+        ))
+        .execute(pool)
+        .await
+        .expect("decision fault trigger");
+    }
+}
+
+/// A claim and a link that wait for the review of `group`.
+async fn candidates(pool: &PgPool, agent: Uuid, group: Uuid, link: (Uuid, Uuid)) -> (Uuid, Uuid) {
+    let claim = sqlx::query_scalar(
+        "INSERT INTO claims (content, content_hash, truth_value, agent_id, is_current, \
+                             visibility, owner_group_id, candidate_state) \
+         VALUES ('attach candidate', sha256('attach candidate'::bytea), 0.6, $1, true, \
+                 'public', $2, 'candidate') RETURNING id",
+    )
+    .bind(agent)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("seed a waiting claim");
+    let edge = sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship, \
+                            owner_group_id, candidate_state) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports', $3, 'candidate') RETURNING id",
+    )
+    .bind(link.0)
+    .bind(link.1)
+    .bind(group)
+    .fetch_one(pool)
+    .await
+    .expect("seed a waiting link");
+    (claim, edge)
+}
+
 async fn rows(pool: &PgPool) -> Vec<(String, i64)> {
     let mut out = Vec::new();
     for table in ATTACHED.iter().chain(&["claims", "edges"]) {
@@ -191,7 +232,7 @@ async fn calls(
     file: &TempFile,
 ) -> Vec<(&'static str, Value)> {
     let mut c = Vec::new();
-    for n in 0..5 {
+    for n in 0..7 {
         c.push(own_claim(pool, agent, group, &format!("attach target {n}")).await);
     }
     let challenge = call(
@@ -224,6 +265,8 @@ async fn calls(
         .await
         .expect("the server agent's plan");
 
+    let (waiting, waiting_link) = candidates(pool, agent, group, (c[5], c[6])).await;
+
     std::fs::write(&file.0, extraction("10.5555/attach-file", true).to_string())
         .expect("write the extraction");
     vec![
@@ -235,6 +278,14 @@ async fn calls(
             "challenge_claim",
             json!({ "claim_id": c[2], "challenge_type": "factual_error",
                     "explanation": "the figure is wrong" }),
+        ),
+        (
+            "decide_candidate_claims",
+            json!({ "ids": [waiting], "decision": "commit", "reason": "reviewed" }),
+        ),
+        (
+            "decide_candidate_edges",
+            json!({ "ids": [waiting_link], "decision": "commit", "reason": "reviewed" }),
         ),
         (
             "ingest_document",
@@ -356,6 +407,7 @@ async fn every_attach_tool_answers_a_lost_lock_conflict_as_a_retry(pool: PgPool)
         ("XX000", "attach fault marker"),
     ] {
         fault(&pool, &ATTACHED, sqlstate, message).await;
+        decision_fault(&pool).await;
         for (tool, args) in &calls {
             let got = call(&client, tool, args).await;
             if !right_answer(tool, sqlstate, &got) {
@@ -400,7 +452,8 @@ async fn an_attach_tool_that_loses_at_its_lock_step_is_told_to_retry(pool: PgPoo
         ("55P03", "canceling statement due to lock timeout"),
     ] {
         lock_step.fail(&pool, sqlstate, message).await;
-        for (tool, args) in &calls {
+        // A decision locks its rows itself, not at the attach's lock step.
+        for (tool, args) in calls.iter().filter(|c| !c.0.starts_with("decide_")) {
             let got = call(&client, tool, args).await;
             if !right_answer(tool, sqlstate, &got) {
                 wrong.push(format!("{sqlstate} {tool}: {got:?}"));
@@ -498,5 +551,49 @@ async fn a_challenge_that_loses_a_deadlock_is_told_to_retry(pool: PgPool) {
         .await
         .expect("the retry");
     assert_eq!(filed().await, 1);
+    let _ = client.cancel().await;
+}
+
+/// A decision that loses the conflict while its link is wired is told the same,
+/// writes nothing, and succeeds when called again; any other fault there stays
+/// an internal error.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_decision_that_loses_while_wiring_is_told_to_retry(pool: PgPool) {
+    let (client, agent, group) = connect(&pool).await;
+    let a = own_claim(&pool, agent, group, "wire source").await;
+    let b = own_claim(&pool, agent, group, "wire target").await;
+    sqlx::query("UPDATE claims SET belief = 0.7, plausibility = 0.9 WHERE id = $1")
+        .bind(a)
+        .execute(&pool)
+        .await
+        .expect("the source's interval");
+    let (_, link) = candidates(&pool, agent, group, (a, b)).await;
+    let args = json!({ "ids": [link], "decision": "commit", "reason": "reviewed" });
+    let tool = "decide_candidate_edges";
+    for (sqlstate, message) in [
+        ("40P01", "deadlock detected"),
+        ("55P03", "canceling statement due to lock timeout"),
+        ("XX000", "attach fault marker"),
+    ] {
+        fault(&pool, &["mass_functions"], sqlstate, message).await;
+        let got = call(&client, tool, &args).await;
+        assert!(right_answer(tool, sqlstate, &got), "{sqlstate}: {got:?}");
+        if sqlstate == "XX000" {
+            // The caller learns which link to leave out, not the fault's text.
+            let said = &got.as_ref().expect_err("refused").message;
+            assert!(said.contains(&link.to_string()), "{said}");
+            assert!(!said.contains(message), "{said}");
+        }
+        no_fault(&pool).await;
+        let state: String =
+            sqlx::query_scalar("SELECT candidate_state::text FROM edges WHERE id = $1")
+                .bind(link)
+                .fetch_one(&pool)
+                .await
+                .expect("read the state");
+        assert_eq!(state, "candidate", "{sqlstate}");
+    }
+    let got = call(&client, tool, &args).await.expect("the replay");
+    assert_eq!(got["wired_edges"], json!([link]), "{got}");
     let _ = client.cancel().await;
 }

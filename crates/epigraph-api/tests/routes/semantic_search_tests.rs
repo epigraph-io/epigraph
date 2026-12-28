@@ -1752,6 +1752,7 @@ mod integration {
 
         let scoped = viewer_fixture::scoped_pool(&pool).await;
         let state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_embedding_service(embedder);
         let token = common::mint_token_with_agent(&["claims:read"], agent);
         let request = Request::post("/api/v1/search/semantic")

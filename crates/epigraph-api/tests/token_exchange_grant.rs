@@ -84,6 +84,7 @@ async fn app(pool: &PgPool) -> (axum::Router, std::sync::Arc<epigraph_api::oauth
         .await
         .expect("application-role pool");
     let state = AppState::with_db(app_pool, config())
+        .with_dev_jwt_fallback()
         .with_token_exchange_audiences(TokenExchangeAudiences::parse(Some(EXT)));
     let jwt = state.jwt_config.clone();
     (create_router(state), jwt)

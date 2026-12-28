@@ -264,6 +264,23 @@ async fn outcome_companion_draft(
     Some((content, embedding))
 }
 
+/// Take the lock `draft`'s companion claim is inserted under, before the report
+/// updates any row on `tx` (`wo::lock_outcome_companion` says why).
+#[cfg(feature = "db")]
+async fn lock_outcome_companion_in(
+    tx: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::Viewer,
+    draft: Option<&(String, Option<String>)>,
+) -> Result<(), ApiError> {
+    // Without a principal the write below is refused before it takes the lock.
+    let (Some((content, _)), Some(author)) = (draft, viewer.principal()) else {
+        return Ok(());
+    };
+    epigraph_service::workflow_outcome::lock_outcome_companion(tx, author, content)
+        .await
+        .map_err(outcome_companion_err)
+}
+
 /// Write `draft` as the caller's companion claim on `tx`, the report's own
 /// stamped transaction, and return its id (backlog c276b834). Owner and
 /// visibility are the caller's default, resolved on `tx` by
@@ -311,18 +328,21 @@ async fn write_outcome_companion_in(
     wo::write_outcome_companion(tx, viewer, &companion, workflow_id, key, tool)
         .await
         .map(Some)
-        .map_err(|e| match e {
-            epigraph_service::errors::ServiceError::InvalidParams(message) => {
-                ApiError::BadRequest { message }
-            }
-            epigraph_service::errors::ServiceError::Denied(reason) => {
-                ApiError::Forbidden { reason }
-            }
-            epigraph_service::errors::ServiceError::Repository(db) => ApiError::from(db),
-            other => ApiError::InternalError {
-                message: format!("the outcome claim write failed: {other}"),
-            },
-        })
+        .map_err(outcome_companion_err)
+}
+
+/// A companion that was not written, by the class of its cause.
+#[cfg(feature = "db")]
+fn outcome_companion_err(e: epigraph_service::errors::ServiceError) -> ApiError {
+    use epigraph_service::errors::ServiceError;
+    match e {
+        ServiceError::InvalidParams(message) => ApiError::BadRequest { message },
+        ServiceError::Denied(reason) => ApiError::Forbidden { reason },
+        ServiceError::Repository(db) => ApiError::from(db),
+        other => ApiError::InternalError {
+            message: format!("the outcome claim write failed: {other}"),
+        },
+    }
 }
 
 #[cfg(feature = "db")]
@@ -881,6 +901,26 @@ fn workflow_recall_to_json(r: &epigraph_db::WorkflowRecallResult) -> serde_json:
     })
 }
 
+/// Give each flat workflow in `rows` that is not committed its
+/// `candidate_state` (migration 417). A committed row gets no field.
+#[cfg(feature = "db")]
+async fn mark_uncommitted(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    rows: &mut [serde_json::Value],
+) -> Result<(), ApiError> {
+    let id_of = |row: &serde_json::Value| row["workflow_id"].as_str().and_then(|s| s.parse().ok());
+    let ids: Vec<Uuid> = rows.iter().filter_map(id_of).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(conn, viewer, &ids, &[]).await?;
+    for row in rows {
+        if let Some(state) = id_of(row).and_then(|id| uncommitted.state_of(id)) {
+            row["candidate_state"] = state.into();
+        }
+    }
+    Ok(())
+}
+
 /// GET /api/v1/workflows/search - Search workflows by semantic goal similarity.
 ///
 /// Takes no portability filter, by design: see [`find_workflow_hierarchical`].
@@ -1007,6 +1047,7 @@ pub async fn search_workflows(
 
                 workflows.push(json);
             }
+            mark_uncommitted(&mut read, &viewer, &mut workflows).await?;
 
             return Ok(Json(serde_json::json!({
                 "workflows": workflows,
@@ -1071,6 +1112,7 @@ pub async fn search_workflows(
 
         workflows.push(json);
     }
+    mark_uncommitted(&mut read, &viewer, &mut workflows).await?;
 
     Ok(Json(serde_json::json!({
         "workflows": workflows,
@@ -1103,7 +1145,7 @@ pub async fn list_workflows(
     })?;
 
     let workflows =
-        epigraph_db::WorkflowRepository::list(&mut *read, &viewer, min_truth, None, limit)
+        epigraph_db::WorkflowRepository::list(&mut *read, &viewer, min_truth, None, false, limit)
             .await
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to list workflows: {e}"),
@@ -1112,7 +1154,7 @@ pub async fn list_workflows(
     // A flat workflow claim's properties carry the promotion gate's
     // `promotion.promotable` verdict; label its self-reported basis (backlog
     // 74eedb3a, `epigraph_engine::workflow_promotion`).
-    let results: Vec<serde_json::Value> = workflows
+    let mut results: Vec<serde_json::Value> = workflows
         .iter()
         .map(|w| {
             let mut properties = w.properties.clone();
@@ -1125,6 +1167,7 @@ pub async fn list_workflows(
             })
         })
         .collect();
+    mark_uncommitted(&mut read, &viewer, &mut results).await?;
 
     Ok(Json(serde_json::json!({
         "workflows": results,
@@ -1154,6 +1197,8 @@ pub async fn list_workflows(
 ///   `properties.portability` is the raw stored marker, not a run guarantee:
 ///   the digest check is MCP `start_workflow_run`'s
 /// - `canonical_name`: canonical_name (hierarchical) or `null` (flat)
+///
+/// A flat workflow that is not committed also has `candidate_state`.
 #[cfg(feature = "db")]
 pub async fn get_workflow(
     ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -1207,7 +1252,7 @@ pub async fn get_workflow(
     if let Some(p) = properties.as_mut() {
         epigraph_engine::workflow_promotion::label_promotion_basis(p);
     }
-    Ok(Json(serde_json::json!({
+    let mut answer = [serde_json::json!({
         "workflow_id": row.id,
         "content": serde_json::from_str::<serde_json::Value>(&row.content)
             .unwrap_or(serde_json::Value::String(row.content)),
@@ -1215,7 +1260,10 @@ pub async fn get_workflow(
         "truth_value": row.truth_value,
         "properties": properties,
         "canonical_name": serde_json::Value::Null,
-    })))
+    })];
+    mark_uncommitted(&mut read, &viewer, &mut answer).await?;
+    let [answer] = answer;
+    Ok(Json(answer))
 }
 
 /// GET /api/v1/workflows/:id/plan - The frozen plan of one workflow
@@ -1465,6 +1513,7 @@ pub async fn report_outcome(
     // ── ONE stamped transaction for the three writes ──
     let companion_draft = outcome_companion_draft(&state, &request).await;
     let mut tx = state.write_as(&viewer, "report_outcome").await?;
+    lock_outcome_companion_in(&mut tx, &viewer, companion_draft.as_ref()).await?;
     let refused = |e: &epigraph_db::DbError| {
         tracing::warn!(
             target: "tenancy.scoped_write",
@@ -1564,6 +1613,10 @@ pub async fn report_outcome(
     .map_err(|e| {
         if crate::errors::db_is_insufficient_privilege(&e) {
             return refused(&e);
+        }
+        // A sealed claim is not edited in place: 409 `claim_sealed`.
+        if matches!(e, epigraph_db::DbError::Refused { .. }) {
+            return e.into();
         }
         ApiError::InternalError {
             message: format!("Failed to update the workflow's counters: {e}"),
@@ -1987,6 +2040,7 @@ pub async fn report_hierarchical_outcome(
     let mut tx = state
         .write_as(&viewer, "report_hierarchical_outcome")
         .await?;
+    lock_outcome_companion_in(&mut tx, &viewer, companion_draft.as_ref()).await?;
 
     // 1-3. Lock the workflow row so two concurrent reports cannot both read
     //      `use_count = n` and write `n + 1`, answer a caller that does not
@@ -2281,8 +2335,9 @@ pub struct EvolveStepResponse {
 /// Refusals write nothing: 400 for a `level` other than 2 or 3, blank
 /// `content` or an `edge_type` other than `supersedes` / `revises`; 404 for a
 /// parent that does not exist or that the caller cannot see; 409 for
-/// `supersedes` on a parent that is no longer current or is sealed (`SEAL01`)
-/// (`revises` may still branch from either), and for a call that gave way to
+/// `supersedes` on a parent that is no longer current, is sealed (`SEAL01`),
+/// waits for review or was rejected in review
+/// (`revises` may still branch from any of them), and for a call that gave way to
 /// another change of the same steps (the text says to retry); 403 for a
 /// `supersedes` whose retire of the parent changed no row.
 #[cfg(feature = "db")]
@@ -2367,6 +2422,14 @@ pub async fn evolve_step(
     // the set re-read under the lock, admit the act and drive its records.
     let first = require_api_lineage_authority(&mut tx, &auth, &viewer, agent, parent_id).await?;
     let plans: Vec<Uuid> = first.iter().map(|(w, _)| *w).collect();
+    // The new step's dedup locks come before the plan locks, as in `add_step`.
+    epigraph_db::ClaimRepository::lock_claim_any_visibility(
+        &mut tx,
+        &epigraph_crypto::ContentHasher::hash(req.content.as_bytes()),
+        agent,
+    )
+    .await
+    .map_err(|e| step_write_err("evolve_step: could not lock the new step's content", e))?;
     epigraph_db::WorkflowRepository::lock_plans_for_evolve(&mut tx, &plans)
         .await
         .map_err(|e| step_write_err("evolve_step: could not lock the step's plans", e))?;
@@ -3741,6 +3804,7 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
             if db.is_write_authority_refusal()
                 || db.is_agent_scope_refusal()
                 || db.is_source_claim_link_refusal()
+                || db.is_lock_conflict_refusal()
                 || db.is_plan_shape_refusal()
                 || db.is_pair_link_refusal() =>
         {
@@ -3816,14 +3880,17 @@ fn workflow_ingest_error(e: epigraph_ingest_executor::IngestExecutorError) -> Ap
 /// PostgreSQL ended because it and another transaction waited for each other
 /// wrote nothing and can be sent again: 409 with
 /// [`epigraph_db::DEADLOCK_RETRY`], as `routes/challenge.rs` answers it, naming
-/// neither the plan nor the claims. Anything else is a 500 that opens with
-/// `context`.
+/// neither the plan nor the claims. So is one that waited too long for a lock.
+/// Anything else is a 500 that opens with `context`.
 #[cfg(feature = "db")]
 fn step_write_err(context: &str, e: epigraph_db::DbError) -> ApiError {
     if e.is_deadlock() {
         return ApiError::Conflict {
             reason: epigraph_db::DEADLOCK_RETRY.to_string(),
         };
+    }
+    if e.is_lock_conflict_refusal() {
+        return ApiError::from(e);
     }
     ApiError::InternalError {
         message: format!("{context}: {e}"),
@@ -4189,30 +4256,46 @@ async fn api_admin_arm(
     subject: &str,
     refuse: &(dyn Fn(String) -> ApiError + Send + Sync),
 ) -> Result<bool, ApiError> {
-    let (Some(a), Some(caller)) = (auth, caller) else {
-        return Ok(false);
-    };
-    if !a.has_scope("claims:admin") {
-        return Ok(false);
-    }
-    let live = epigraph_db::SecurityEventRepository::admin_grant_is_live(
-        &mut *conn,
-        a.client_id,
-        caller,
-        a.admin_scopes == epigraph_auth::AdminScopePosture::Armed,
-    )
-    .await
-    .map_err(|e| ApiError::InternalError {
-        message: format!("could not re-check the admin grant: {e}"),
-    })?;
-    if live {
-        return Ok(true);
+    match live_admin_grant(conn, auth, caller).await? {
+        None => return Ok(false),
+        Some(true) => return Ok(true),
+        Some(false) => {}
     }
     Err(refuse(format!(
         "{subject}; the token carries claims:admin, but its client record grants no live \
          claims:admin to this principal, so the audited admin path refused it (ADM02). Nothing \
          was written."
     )))
+}
+
+/// What the audited admin arm asks of a token (the MCP twin's
+/// `live_admin_grant`): `None` when the request holds no `claims:admin`
+/// authority (no token, no principal, no scope, or an unelevated request while
+/// the admin-scope switch is armed), else whether the token's client record
+/// still grants it to `caller`.
+#[cfg(feature = "db")]
+async fn live_admin_grant(
+    conn: &mut sqlx::PgConnection,
+    auth: Option<&crate::middleware::bearer::AuthContext>,
+    caller: Option<Uuid>,
+) -> Result<Option<bool>, ApiError> {
+    let (Some(a), Some(caller)) = (auth, caller) else {
+        return Ok(None);
+    };
+    if !a.has_scope("claims:admin") {
+        return Ok(None);
+    }
+    epigraph_db::SecurityEventRepository::admin_grant_is_live(
+        &mut *conn,
+        a.client_id,
+        caller,
+        a.admin_scopes == epigraph_auth::AdminScopePosture::Armed,
+    )
+    .await
+    .map(Some)
+    .map_err(|e| ApiError::InternalError {
+        message: format!("could not re-check the admin grant: {e}"),
+    })
 }
 
 /// Record a cross-owner workflow write admitted through the audited admin arm
@@ -4605,9 +4688,21 @@ async fn execute_admitted_ingest<'s>(
     ApiError,
 > {
     let mut admitted: Option<Uuid> = None;
-    // The audited admin act migration 414's plan membership definer re-checks
-    // when the caller was admitted over the existing row through the admin arm.
-    let mut admin_act: Option<epigraph_db::repos::PlanMemberAdminAct> = None;
+    // The audited admin act, for a row of the plan no writer arm admits: a
+    // generation the caller's own group owns may link out of a reused claim
+    // another team owns. Its own check, never implied by the gate's arm. The
+    // plan definers re-check it and audit such a row as `admin`; without it the
+    // row meets their own refusal.
+    let admin_act = match (
+        auth,
+        live_admin_grant(&mut tx, auth, viewer.principal()).await?,
+    ) {
+        (Some(a), Some(true)) => Some(epigraph_db::repos::PlanMemberAdminAct {
+            client_id: a.client_id,
+            token_jti: a.jti,
+        }),
+        _ => None,
+    };
     let result = loop {
         match epigraph_ingest_executor::execute_workflow_ingest_plan_in_group(
             &mut tx, key, plan, extraction, viewer, declared, admitted, admin_act,
@@ -4642,17 +4737,6 @@ async fn execute_admitted_ingest<'s>(
                     decision.grants.push((existing, grant));
                 }
                 admitted = Some(existing);
-                admin_act = auth
-                    .filter(|_| {
-                        decision
-                            .grants
-                            .iter()
-                            .any(|(a, g)| *a == existing && g.is_admin())
-                    })
-                    .map(|a| epigraph_db::repos::PlanMemberAdminAct {
-                        client_id: a.client_id,
-                        token_jti: a.jti,
-                    });
             }
             other => break other.map_err(workflow_ingest_error)?,
         }
@@ -4943,6 +5027,7 @@ pub async fn delete_step(
             "step_claim_id": r.step_claim_id,
             "step_lineage_id": r.step_lineage_id,
             "retired_edge_ids": r.retired_edge_ids,
+            "gap_left_open": r.gap_left_open,
         });
         // Never the admin arm: a retirement has none (ruling 99bf36ee).
         record_api_caller_workflow_write(
@@ -4965,6 +5050,7 @@ pub async fn delete_step(
         "step_claim_id": r.step_claim_id,
         "step_lineage_id": r.step_lineage_id,
         "retired_edge_ids": r.retired_edge_ids,
+        "gap_left_open": r.gap_left_open,
     })))
 }
 
@@ -6717,7 +6803,7 @@ mod tests {
         let scoped = epigraph_db::ScopedPool::connect(&url, epigraph_db::SessionGucMode::Session)
             .await
             .expect("connect a scoped pool");
-        AppState::with_scoped_pool(scoped, ApiConfig::default())
+        AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback()
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -6794,6 +6880,10 @@ mod tests {
         assert!(matches!(
             workflow_ingest_error(X::AgentCreation("preflight".into())),
             ApiError::InternalError { .. }
+        ));
+        assert!(matches!(
+            workflow_ingest_error(X::Repository(epigraph_db::bulk_claims_refusal())),
+            ApiError::Conflict { reason } if reason == epigraph_db::BULK_CLAIMS_RETRY
         ));
         assert!(matches!(
             map_step_err(S::Repo(revoked())),

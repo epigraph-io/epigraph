@@ -987,7 +987,7 @@ fn read_strip_manifest(path: &Path) -> anyhow::Result<Vec<StripLine>> {
 pub struct ReverseReport {
     pub lines: u64,
     pub restored: u64,
-    /// Lines whose claim changed since the strip (not restored).
+    /// Lines whose claim changed, or was sealed, since the strip (not restored).
     pub held: u64,
 }
 
@@ -1024,7 +1024,7 @@ pub async fn reverse(
     let r = result?;
     writeln!(
         out,
-        "{}: {} line(s); restored {}; held {} (changed since the strip)",
+        "{}: {} line(s); restored {}; held {} (changed or sealed since the strip)",
         if apply {
             "REVERSED"
         } else {
@@ -1058,15 +1058,18 @@ async fn reverse_locked(
         let mut restored = 0u64;
         for l in chunk {
             let keys: Vec<String> = l.properties.keys().cloned().collect();
-            let done = sqlx::query(
+            // A sealed claim is not edited in place: its line is held.
+            let done = sqlx::query(&format!(
                 "-- VISIBILITY-EXEMPT: the maintenance connection; a compare-and-swap restore.
                  UPDATE claims AS c \
                     SET labels = $2::text[], \
-                        properties = COALESCE(c.properties, '{}'::jsonb) || $3::jsonb \
+                        properties = COALESCE(c.properties, '{{}}'::jsonb) || $3::jsonb \
                   WHERE c.id = $1 \
-                    AND NOT (COALESCE(c.properties, '{}'::jsonb) ?| $4::text[]) \
-                    AND c.labels IS NOT DISTINCT FROM array_remove($2::text[], 'deduped')",
-            )
+                    AND NOT (COALESCE(c.properties, '{{}}'::jsonb) ?| $4::text[]) \
+                    AND c.labels IS NOT DISTINCT FROM array_remove($2::text[], 'deduped') \
+                    AND {}",
+                epigraph_db::repos::claim::not_sealed_sql("c")
+            ))
             .bind(l.claim)
             .bind(&l.labels_before)
             .bind(Value::Object(l.properties.clone()))

@@ -189,6 +189,12 @@ pub enum ApiError {
     #[error("Internal error: {message}")]
     InternalErrorStatic { message: &'static str },
 
+    /// A review commit that could not wire the link `link` into belief: nothing
+    /// was written. Answered 500 with error key `InternalError`; the caller
+    /// reads which link, and `cause` goes to the server log only.
+    #[error("{}", epigraph_engine::candidate_review::unwired_link_message(*.link))]
+    LinkNotWired { link: uuid::Uuid, cause: String },
+
     #[error("Validation error on field '{field}': {reason}")]
     ValidationError { field: String, reason: String },
 
@@ -549,7 +555,10 @@ pub struct LockConflict;
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         #[cfg(feature = "db")]
-        if let ApiError::InternalError { message } | ApiError::DatabaseError { message } = &self {
+        if let ApiError::InternalError { message }
+        | ApiError::DatabaseError { message }
+        | ApiError::LinkNotWired { cause: message, .. } = &self
+        {
             if epigraph_db::names_lock_conflict(message) {
                 let mut response = self.fault_response();
                 response.extensions_mut().insert(LockConflict);
@@ -710,6 +719,14 @@ impl ApiError {
                     Some(serde_json::json!({ "message": INTERNAL_ERROR_BODY })),
                 )
             }
+            ApiError::LinkNotWired { link, cause } => {
+                tracing::error!(target: "api.internal_error", %link, detail = %cause, "link not wired");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalError",
+                    Some(serde_json::json!({ "link_id": link })),
+                )
+            }
             ApiError::InternalErrorStatic { message } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "InternalError",
@@ -762,10 +779,15 @@ impl ApiError {
                 "Forbidden",
                 Some(serde_json::json!({ "reason": reason })),
             ),
-            // A lost lock conflict also says so in `code` and `retryable`.
+            // A lost lock conflict also says so in `code` and `retryable`, and
+            // a refused in-place edit of a sealed claim in `code`.
             ApiError::Conflict { reason } => {
                 let mut details = serde_json::Map::new();
                 epigraph_core::lock_conflict::mark(reason, &mut details);
+                #[cfg(feature = "db")]
+                if let Some(code) = epigraph_db::claim_sealed_code(reason) {
+                    details.insert("code".into(), code.into());
+                }
                 details.insert("reason".into(), reason.as_str().into());
                 (
                     StatusCode::CONFLICT,
@@ -1395,6 +1417,28 @@ mod tests {
             };
             assert_eq!(body["details"], want);
         }
+    }
+
+    /// The 409 of an in-place edit of a sealed claim carries its code, and no
+    /// `retryable`: the same call is refused until the claim is unsealed.
+    #[cfg(feature = "db")]
+    #[tokio::test]
+    async fn a_refused_edit_of_a_sealed_claim_carries_its_code() {
+        let reason = "claim_sealed: claim x is sealed";
+        let (status, body) = rendered(
+            epigraph_db::DbError::Refused {
+                kind: epigraph_db::RefusalKind::State,
+                message: reason.to_string(),
+            }
+            .into(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+        assert_eq!(
+            body["details"],
+            serde_json::json!({ "reason": reason, "code": "claim_sealed" })
+        );
     }
 
     /// A maintenance lease refused for want of a maintenance pool (backlog

@@ -14,4 +14,7 @@
 -- An older binary attributes `step_index` from the caller's own rows again, so
 -- a hidden unindexed step inside a plan's chain shifts the slots after it
 -- (the defect 259 closed).
+-- Also 259's `_sqlx_migrations` row, so `epigraph-migrate` does not run 259 again:
+-- bringing the change back is a NEW migration. While the row stays,
+-- `epigraph-tenancy-backfill verify` fails and names the dropped function.
 DROP FUNCTION IF EXISTS public.epigraph_plan_step_skeleton(uuid, uuid[]);

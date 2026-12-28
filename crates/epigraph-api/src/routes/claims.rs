@@ -250,6 +250,10 @@ pub struct ClaimResponse {
     /// typed records existed may have none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retirement: Option<RetirementView>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent on a
+    /// committed row and on the response to a write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
     /// On a create: where the claim landed, `team`, `private` or `public`
     /// (docs/tenancy/claim-visibility-controls.md). Omitted elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -601,6 +605,7 @@ impl From<Claim> for ClaimResponse {
             was_created: false,
             authored_by: None,
             retirement: None,
+            candidate_state: None,
             visibility: None,
             owner_group_id: None,
             visibility_note: None,
@@ -770,9 +775,91 @@ pub async fn create_claim(
         &viewer,
         auth_ctx.as_ref().map(|axum::Extension(a)| a),
         request,
+        false,
     )
     .await
     .map(Json)
+}
+
+/// `POST /api/v1/candidates/claims`: a claim stored for review.
+#[cfg(feature = "db")]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StageCandidateClaimRequest {
+    pub content: String,
+    /// The author; the caller when omitted.
+    #[serde(default)]
+    pub agent_id: Option<Uuid>,
+    #[serde(default)]
+    pub initial_truth: Option<f64>,
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub properties: Option<serde_json::Value>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// `team` (the default), `private` or `public`, as for a live claim.
+    #[serde(default)]
+    pub visibility: Option<String>,
+    /// The team, when `visibility` is `team`.
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
+}
+
+/// A staged claim.
+#[cfg(feature = "db")]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct StageCandidateClaimResponse {
+    #[serde(flatten)]
+    pub claim: ClaimResponse,
+    /// `candidate`.
+    pub candidate_state: &'static str,
+}
+
+/// Store a claim for review (migration 417, backlog d24e7189):
+/// [`create_claim`]'s write, except that the claim is a candidate. The edges
+/// out of it move no belief until a writer of its owning group commits it
+/// (`POST /api/v1/candidates/claims/decide`). Its authorship edge is not a
+/// candidate.
+///
+/// # Errors
+/// As [`create_claim`]; 409 when the author already has a claim with this
+/// text or it is already waiting for review, with nothing written. A claim that
+/// was rejected may be staged again.
+#[cfg(feature = "db")]
+pub async fn stage_candidate_claim(
+    ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
+    State(state): State<AppState>,
+    auth_ctx: Option<axum::Extension<crate::middleware::bearer::AuthContext>>,
+    Json(body): Json<StageCandidateClaimRequest>,
+) -> Result<Json<StageCandidateClaimResponse>, ApiError> {
+    let auth = auth_ctx.as_ref().map(|axum::Extension(a)| a);
+    let Some(agent_id) = body.agent_id.or(auth.and_then(|a| a.agent_id)) else {
+        return Err(ApiError::Unauthorized {
+            reason: "authentication required to stage a claim".to_string(),
+        });
+    };
+    let request = CreateClaimRequest {
+        content: body.content,
+        agent_id,
+        trace_id: None,
+        initial_truth: body.initial_truth,
+        content_hash: None,
+        properties: body.properties,
+        evidence_id: None,
+        privacy_tier: None,
+        group_id: body.group_id,
+        encrypted_content: None,
+        encryption_epoch: None,
+        labels: body.labels,
+        if_not_exists: false,
+        derived_from: None,
+        visibility: body.visibility,
+    };
+    let claim = create_claim_core(&state, &viewer, auth, request, true).await?;
+    Ok(Json(StageCandidateClaimResponse {
+        claim,
+        candidate_state: "candidate",
+    }))
 }
 
 /// The body of `POST /api/v1/claims`. Opens and commits its own transaction.
@@ -780,12 +867,17 @@ pub async fn create_claim(
 /// It runs no novelty gate and no calibrated truth seeding; see
 /// [`create_claim`]'s "Transport contract" (backlog 9cd904df). Do not add
 /// either one here without changing that documented contract.
+///
+/// `staged` stores the claim as a candidate ([`stage_candidate_claim`], which
+/// never asks for `if_not_exists`): only the claim row, not the edges this
+/// writes beside it.
 #[cfg(feature = "db")]
 pub(crate) async fn create_claim_core(
     state: &AppState,
     viewer: &epigraph_db::visibility::Viewer,
     auth_ctx: Option<&crate::middleware::bearer::AuthContext>,
     request: CreateClaimRequest,
+    staged: bool,
 ) -> Result<ClaimResponse, ApiError> {
     // Bind the caller FIRST, then check its scope unconditionally.
     //
@@ -1127,8 +1219,16 @@ pub(crate) async fn create_claim_core(
         {
             return Err(dup_conflict());
         }
+        if staged {
+            epigraph_db::CandidateStateRepository::arm_candidate_writes(&mut tx).await?;
+        }
         match ClaimRepository::create_strict_signed(&mut tx, &claim, decl, attest_signer_id).await {
-            Ok(c) => (c, true),
+            Ok(c) => {
+                if staged {
+                    epigraph_db::CandidateStateRepository::disarm_candidate_writes(&mut tx).await?;
+                }
+                (c, true)
+            }
             // Belt-and-suspenders: if a unique constraint on the pair is ever
             // restored and a writer that bypassed the lock wins between the
             // check above and this INSERT, still surface 409 rather than a
@@ -1493,6 +1593,7 @@ pub async fn create_claim(
         was_created: false,
         authored_by: None,
         retirement: None,
+        candidate_state: None,
         visibility: None,
         owner_group_id: None,
         visibility_note: None,
@@ -1657,9 +1758,15 @@ pub async fn get_claim(
         None => true,
     };
 
+    let candidate_state =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &[id], &[])
+            .await?
+            .state_of(id);
+
     drop(read);
 
     let mut response = claim_response_for_read(claim, labels, encryption, trace_readable);
+    response.candidate_state = candidate_state;
     // GET only: `POST /api/v1/claims/batch-get` shares the body above and
     // carries neither field (both are omitted there).
     response.authored_by = Some(authored_by.into());
@@ -1734,6 +1841,7 @@ pub async fn get_claim(
         was_created: false,
         authored_by: None,
         retirement: None,
+        candidate_state: None,
         visibility: None,
         owner_group_id: None,
         visibility_note: None,
@@ -1829,8 +1937,16 @@ pub async fn list_claims(
             .map_err(|e| ApiError::DatabaseError {
                 message: format!("Failed to query labels: {e}"),
             })?;
+        let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+            &mut read,
+            &viewer,
+            &claim_ids,
+            &[],
+        )
+        .await?;
         for item in &mut items {
             item.labels = labels_map.remove(&item.id).unwrap_or_default();
+            item.candidate_state = uncommitted.state_of(item.id);
         }
     }
 
@@ -2353,14 +2469,15 @@ pub async fn update_claim(
 
     // Update properties if provided
     if let Some(ref properties) = request.properties {
-        sqlx::query("UPDATE claims SET properties = $1 WHERE id = $2")
-            .bind(properties)
-            .bind(id)
-            .execute(&mut *tx)
+        ClaimRepository::set_properties_conn(&mut tx, claim_id, properties.clone())
             .await
             .map_err(|e| {
-                let e = epigraph_db::DbError::from(e);
-                if crate::errors::db_is_insufficient_privilege(&e) {
+                // The coded refusal of a sealed claim is a 409 with its
+                // reason; the transaction is dropped, so nothing else in this
+                // request is written either.
+                if crate::errors::db_is_insufficient_privilege(&e)
+                    || matches!(e, epigraph_db::DbError::Refused { .. })
+                {
                     return refused(e);
                 }
                 ApiError::DatabaseError {
@@ -2438,6 +2555,7 @@ pub async fn update_claim(
         (status = 401),
         (status = 403),
         (status = 404),
+        (status = 409, description = "The claim is sealed (`claim_sealed`)"),
     ),
     security(("ed25519_signature" = [])),
     tag = "claims"
@@ -2591,6 +2709,8 @@ pub async fn patch_claim(
                     field: "add_labels".to_string(),
                     reason,
                 },
+                // A sealed claim is not edited in place: 409 `claim_sealed`.
+                e @ epigraph_db::DbError::Refused { .. } => e.into(),
                 // 42501: `claims_tenancy`'s WITH CHECK refused the caller's
                 // stamp, so the caller cannot write the owning group. The
                 // transaction is dropped uncommitted: nothing was written.
@@ -2676,6 +2796,8 @@ fn admin_patch_error(e: epigraph_db::DbError, id: Uuid) -> ApiError {
                     .to_string(),
             }
         }
+        // A sealed claim is not edited in place: 409 `claim_sealed`.
+        (e @ epigraph_db::DbError::Refused { .. }, _) => e.into(),
         (other, _) => ApiError::DatabaseError {
             message: other.to_string(),
         },
@@ -2729,6 +2851,7 @@ pub struct UpdateLabelsResponse {
         (status = 401),
         (status = 403),
         (status = 404),
+        (status = 409, description = "The claim is sealed (`claim_sealed`)"),
     ),
     security(("ed25519_signature" = [])),
     tag = "claims"
@@ -2896,6 +3019,8 @@ pub async fn update_labels(
                         .to_string(),
                 }
             }
+            // A sealed claim is not edited in place: 409 `claim_sealed`.
+            e @ epigraph_db::DbError::Refused { .. } => e.into(),
             other => ApiError::DatabaseError {
                 message: other.to_string(),
             },
@@ -2946,6 +3071,8 @@ pub async fn update_labels(
                         .to_string(),
                 }
             }
+            // A sealed claim is not edited in place: 409 `claim_sealed`.
+            e @ epigraph_db::DbError::Refused { .. } => e.into(),
             other => ApiError::DatabaseError {
                 message: other.to_string(),
             },
@@ -3026,6 +3153,10 @@ pub struct ClaimByLabelsResponse {
     pub labels: Vec<String>,
     pub is_current: bool,
     pub supersedes: Option<Uuid>,
+    /// `candidate` (waiting for review) or `rejected` (migration 417); absent
+    /// on a committed row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
 }
 
 /// GET /api/v1/claims/by-labels?labels=backlog[&exclude_labels=resolved][&current_only=true]
@@ -3136,6 +3267,11 @@ pub async fn list_by_labels(
         message: e.to_string(),
     })?;
 
+    let ids: Vec<Uuid> = rows.iter().map(|(c, _)| c.id.as_uuid()).collect();
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &ids, &[])
+            .await?;
+
     let mut headers = axum::http::HeaderMap::new();
     if let Some(next) = LabelCursor::next_page(&rows, limit) {
         let value = axum::http::HeaderValue::from_str(&next.encode()).map_err(|e| {
@@ -3157,6 +3293,7 @@ pub async fn list_by_labels(
                 labels: claim_labels,
                 is_current: c.is_current,
                 supersedes: c.supersedes.map(|s| s.as_uuid()),
+                candidate_state: uncommitted.state_of(c.id.as_uuid()),
             })
             .collect(),
     );
@@ -4092,7 +4229,7 @@ mod db_tests {
             visibility: None,
         };
 
-        let result = create_claim_core(&state, &viewer, Some(&auth), request).await;
+        let result = create_claim_core(&state, &viewer, Some(&auth), request, false).await;
         match result {
             Err(ApiError::Forbidden { reason }) => {
                 assert!(
@@ -4178,7 +4315,7 @@ mod db_tests {
                 derived_from: None,
                 visibility: None,
             };
-            let result = create_claim_core(&state, &viewer, None, request).await;
+            let result = create_claim_core(&state, &viewer, None, request, false).await;
             assert!(
                 matches!(result, Err(ApiError::Unauthorized { .. })),
                 "{what}: a call with no AuthContext must be refused Unauthorized \

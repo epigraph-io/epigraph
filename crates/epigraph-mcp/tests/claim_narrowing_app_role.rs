@@ -216,9 +216,11 @@ async fn narrow_with(
         &s.server,
         &viewer(pool, agent).await,
         NarrowClaimsParams {
+            workflow_ids: Vec::new(),
             claim_ids: ids.iter().map(Uuid::to_string).collect(),
             to: to.to_string(),
-            reason: "pulled back: not ready".to_string(),
+            reason: Some("pulled back: not ready".to_string()),
+            dry_run: None,
         },
         auth,
     )

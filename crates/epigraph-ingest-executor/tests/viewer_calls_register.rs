@@ -103,11 +103,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         &["sqlx::query_scalar(SELECT).fetch_all"],
     ),
     // The ingest walk on the author-stamped transaction:
-    // * write: `create_seed_derived_conn`, `create_with_id_or_readable_twin_conn`,
-    //   `lock_new_content_hash_agents` (advisory locks, before the claims),
-    //   the three edge inserts, `insert_root`, `revive_deprecation_retired`,
+    // * write: `create_or_get_declaring_conn` (a public author's node) under
+    //   `lock_identities_conn`, `create_with_id_or_readable_twin_conn`,
+    //   `lock_new_claims` (their dedup locks), the three edge inserts,
+    //   `insert_root`, `revive_deprecation_retired`,
     //   the `UPDATE claims` of the step properties;
-    // * authority: `name_has_hidden_rows_conn`, `caller_writes_group_now`
+    // * authority: `refuse_lineage_outside_view`, `caller_writes_group_now`
     //   (twice), `resolve_caller_owner`, `default_decl_for_author`,
     //   `tenancy_on_session_conn`;
     // * stamped: `find_root_by_canonical` (twice), `resolve_ingest_parent`,
@@ -130,11 +131,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "workflow.rs",
         "execute_plan",
         &[
-            "AgentRepository::create_seed_derived_conn",
+            "AgentRepository::create_or_get_declaring_conn",
             "AgentRepository::get_by_public_key",
             "ClaimRepository::create_with_id_or_readable_twin_conn",
             "ClaimRepository::default_decl_for_author",
-            "ClaimRepository::lock_new_content_hash_agents",
+            "ClaimRepository::lock_new_claims",
             "ClaimRepository::tenancy_of_conn",
             "ClaimRepository::tenancy_on_session_conn",
             "EdgeRepository::create_if_absent_including_retracted_signed_conn",
@@ -144,11 +145,11 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "EdgeRepository::create_plan_members_by_definer_signed_conn",
             "EdgeRepository::link_sources_not_written",
             "GroupMembershipRepository::session_admits_group_write_conn",
+            "IngestAuthorRepository::lock_identities_conn",
             "SystemAgentRepository::registered_agent_ids",
             "WorkflowRepository::find_root_by_canonical",
             "WorkflowRepository::find_root_by_canonical",
             "WorkflowRepository::insert_root",
-            "WorkflowRepository::name_has_hidden_rows_conn",
             "WorkflowRepository::resolve_ingest_parent",
             "WorkflowRepository::tenancy_of",
             "get_or_create_system_agent",
@@ -156,6 +157,7 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "owner::caller_writes_group_now",
             "owner::caller_writes_group_now",
             "owner::resolve_caller_owner",
+            "refuse_lineage_outside_view",
             "revive_deprecation_retired",
             "sqlx::query(UPDATE).execute",
         ],

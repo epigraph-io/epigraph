@@ -1,6 +1,7 @@
 //! Edge repository for LPG-style relationships
 
 use crate::errors::DbError;
+use crate::repos::candidate_state::write_sees_sql;
 use crate::repos::edge_signature::{
     insert_attested_conn, new_attestation, EdgeSigningKey, SymmetricGuard,
 };
@@ -579,6 +580,10 @@ const LINK_ENDPOINT_LOCK: &str = "epigraph.link_endpoint";
 /// exclusive lock while it waits for the chain's rows, so a transaction that
 /// updated an existing head's row and then links that head deadlocks with it.
 /// A claim the transaction itself inserted is exempt: no cascade can name it.
+///
+/// The commit of a candidate claim holds the same lock EXCLUSIVELY too
+/// (`CandidateStateRepository::lock_claims_for_commit`), so of a link and the
+/// commit of one of its ends the second sees the first, and wires the link.
 pub(crate) async fn lock_link_endpoints(
     conn: &mut sqlx::PgConnection,
     source: (Uuid, &str),
@@ -587,24 +592,42 @@ pub(crate) async fn lock_link_endpoints(
     if source.1 != "claim" || target.1 != "claim" {
         return Ok(());
     }
-    // One order for every writer, two statements: a single SELECT over a set
-    // does not promise the order it locks in.
-    for id in [source.0.min(target.0), source.0.max(target.0)] {
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext($1), hashtext($2::uuid::text))")
+    EdgeRepository::lock_link_endpoints_shared(conn, &[source.0, target.0]).await
+}
+
+impl EdgeRepository {
+    /// The shared half of the per-claim link lock (`lock_link_endpoints`) on
+    /// each of `claims`, in id order, to the end of the transaction. For a
+    /// writer of several links, before the first of them: its later links'
+    /// locks are then already held, so it never waits for one while it holds a
+    /// claim row.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub async fn lock_link_endpoints_shared(
+        conn: &mut sqlx::PgConnection,
+        claims: &[Uuid],
+    ) -> Result<(), DbError> {
+        // One order for every writer, a statement per claim: a single SELECT
+        // over a set does not promise the order it locks in.
+        for id in claims.iter().collect::<std::collections::BTreeSet<_>>() {
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock_shared(hashtext($1), hashtext($2::uuid::text))",
+            )
             .bind(LINK_ENDPOINT_LOCK)
             .bind(id)
             .execute(&mut *conn)
             .await?;
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-impl EdgeRepository {
     /// The exclusive half of the per-claim link lock (`lock_link_endpoints`): a
     /// supersession cascade takes it on the claim it is about to move edges
     /// onto, and holds it to the end of its transaction. Links that name the
     /// claim and are in flight commit first; later ones wait and then see the
-    /// moved edges. One key per cascade.
+    /// moved edges. One key per cascade. The commit of a candidate claim takes
+    /// it too, on each claim it commits, before the claim's state changes.
     ///
     /// # Errors
     /// Returns [`DbError::QueryFailed`] on database errors.
@@ -1280,6 +1303,8 @@ impl EdgeRepository {
     /// principal's live workflow authority (a writer of the plan's owner
     /// group, or, with `admin`, the audited `claims:admin` arm) and that the
     /// source is the plan's own claim, and stamps the source claim's group.
+    /// That authority covers the plan's order and nesting; any other link takes
+    /// a writer of the source claim's group, or the admin arm (523).
     ///
     /// For the workflow tools' own plan edits only, after the workflow gate and
     /// after both ends' `executes` edges are written. Never for a link tool,
@@ -1291,7 +1316,9 @@ impl EdgeRepository {
     ///
     /// # Errors
     /// `DbError::QueryFailed` carrying the definer's refusal (`WFO07`: no live
-    /// workflow authority; `LNK01`: the source is not the plan's own claim;
+    /// workflow authority; `LNK01`: the source is not the plan's own claim,
+    /// or the link is not the plan's structure and the caller does not write
+    /// for the source's group;
     /// `WFO08`: an end outside the plan; `WFO01` / `WFO09` / `AGS01`), nothing
     /// written; otherwise as [`Self::create_signed_conn`].
     #[allow(clippy::too_many_arguments)]
@@ -1690,6 +1717,7 @@ impl EdgeRepository {
         // grows a duplicate every time a caller without read access re-asserts
         // a link that is already there. PR-16 owns the write-side authorization
         // that decides whether the caller may create the edge at all.
+        let counts = write_sees_sql("e");
         let ends = if is_alternative_of(relationship) {
             "((e.source_id = $1 AND e.target_id = $2) OR (e.source_id = $2 AND e.target_id = $1))"
         } else {
@@ -1699,20 +1727,24 @@ impl EdgeRepository {
             DedupProbe::InForce => format!(
                 "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path (in-force rows).\n\
                  SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                        e.relationship, e.properties, e.valid_from, e.valid_to \
+                        e.relationship, e.properties, e.valid_from, e.valid_to, \
+                        e.candidate_state = 'candidate' \
                    FROM edges e \
                   WHERE {ends} AND e.relationship = ANY($3) \
-                    AND {EDGE_IN_FORCE} \
+                    AND {EDGE_IN_FORCE} AND {counts} \
+                  ORDER BY (e.candidate_state <> 'committed') \
                   LIMIT 1"
             ),
             DedupProbe::AnyState => format!(
                 "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path \
                  (retracted rows included).\n\
                  SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                        e.relationship, e.properties, e.valid_from, e.valid_to \
+                        e.relationship, e.properties, e.valid_from, e.valid_to, \
+                        e.candidate_state = 'candidate' \
                    FROM edges e \
                   WHERE {ends} AND e.relationship = ANY($3) \
-                  ORDER BY (e.valid_to IS NULL OR e.valid_to > now()) DESC, e.created_at, e.id \
+                    AND {counts} \
+                  ORDER BY (e.candidate_state <> 'committed'), (e.valid_to IS NULL OR e.valid_to > now()) DESC, e.created_at, e.id \
                   LIMIT 1"
             ),
             DedupProbe::IngestPrincipal(_) => {
@@ -1724,9 +1756,11 @@ impl EdgeRepository {
                      fact per ingest principal; retracted and unmarked rows stop it, a \
                      declined naming does not).\n\
                      SELECT e.id, e.source_id, e.source_type, e.target_id, e.target_type, \
-                            e.relationship, e.properties, e.valid_from, e.valid_to \
+                            e.relationship, e.properties, e.valid_from, e.valid_to, \
+                            e.candidate_state = 'candidate' \
                        FROM edges e \
                       WHERE {ends} AND e.relationship = ANY($3) \
+                        AND {counts} \
                         AND ({stops} OR NOT {marked}) \
                       ORDER BY COALESCE({by} = $4, false) DESC, {EDGE_IN_FORCE} DESC, \
                                e.created_at, e.id \
@@ -1745,6 +1779,7 @@ impl EdgeRepository {
             serde_json::Value,
             Option<chrono::DateTime<chrono::Utc>>,
             Option<chrono::DateTime<chrono::Utc>>,
+            bool,
         )> = {
             let q = sqlx::query_as(&sql)
                 .bind(source_id)
@@ -1759,6 +1794,12 @@ impl EdgeRepository {
         };
 
         if let Some(row) = existing {
+            // A caller asserting the link (`InForce`) is told it waits for
+            // review. An ingest re-run converges on the waiting row instead,
+            // so one link never fails a document; the row stays a candidate.
+            if row.9 && probe == DedupProbe::InForce {
+                return Err(DbError::waiting_candidate("link", row.0));
+            }
             tx.commit().await?;
             return Ok((
                 EdgeRow {
@@ -2084,14 +2125,18 @@ impl EdgeRepository {
         lock_link_endpoints(conn, (a, "claim"), (b, "claim")).await?;
         if let Some(key) = key {
             let att = new_attestation(a, "claim", b, "claim", relationship, properties, None);
-            return Ok(
+            let inserted =
                 insert_attested_conn(conn, key, att, None, SymmetricGuard::AnyState, true)
                     .await?
-                    .is_some(),
-            );
+                    .is_some();
+            if !inserted {
+                Self::refuse_waiting_link(conn, a, b, relationship, true).await?;
+            }
+            return Ok(inserted);
         }
         crate::relation_types::check(relationship, "claim", "claim")?;
-        let result = sqlx::query(
+        let counts = write_sees_sql("edges");
+        let result = sqlx::query(&format!(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties)
              SELECT $1, 'claim', $2, 'claim', $3, $4
@@ -2100,9 +2145,10 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($5)
+                   AND {counts}
              )
-             ON CONFLICT DO NOTHING",
-        )
+             ON CONFLICT DO NOTHING"
+        ))
         .bind(a)
         .bind(b)
         .bind(canonical_relationship(relationship))
@@ -2111,7 +2157,67 @@ impl EdgeRepository {
         .execute(&mut *conn)
         .await?;
 
-        Ok(result.rows_affected() > 0)
+        let inserted = result.rows_affected() > 0;
+        if !inserted {
+            Self::refuse_waiting_link(conn, a, b, relationship, true).await?;
+        }
+        Ok(inserted)
+    }
+
+    /// Refuse a live write of the claim link `a -relationship-> b` (either
+    /// direction when `symmetric`) when the only such link in force this
+    /// session can see is a candidate waiting for review that this session
+    /// could decide ([`write_sees_sql`]).
+    async fn refuse_waiting_link(
+        conn: &mut sqlx::PgConnection,
+        a: Uuid,
+        b: Uuid,
+        relationship: &str,
+        symmetric: bool,
+    ) -> Result<(), DbError> {
+        let counts = write_sees_sql("edges");
+        let probe = format!(
+            "-- VISIBILITY-EXEMPT: dedup probe inside a WRITE path; row security on the \
+             caller's session decides which rows it sees.\n\
+             SELECT id, candidate_state = 'candidate' FROM edges \
+              WHERE ((source_id = $1 AND target_id = $2) \
+                  OR ($4 AND source_id = $2 AND target_id = $1)) \
+                AND source_type = 'claim' AND target_type = 'claim' \
+                AND relationship = ANY($3) \
+                AND {EDGE_IN_FORCE_UNALIASED} AND {counts} \
+              ORDER BY (candidate_state <> 'committed') LIMIT 1"
+        );
+        let existing: Option<(Uuid, bool)> = sqlx::query_as(&probe)
+            .bind(a)
+            .bind(b)
+            .bind(relationship_spellings(relationship))
+            .bind(symmetric)
+            .fetch_optional(&mut *conn)
+            .await?;
+        match existing {
+            Some((id, true)) => Err(DbError::waiting_candidate("link", id)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The waiting-candidate check of the deduplicating creates, for a writer
+    /// that inserts unconditionally (`POST /api/v1/edges` without
+    /// `if_not_exists`, which may repeat a committed link): refuses the live
+    /// write of a claim link that is waiting for the writer's own review.
+    /// Takes both endpoints' link locks first, as those creates do, so the
+    /// INSERT that follows waits for a commit of either end that is open.
+    ///
+    /// # Errors
+    /// `DbError::Refused` (state, [`DbError::waiting_candidate_id`]) when the
+    /// link waits; `DbError::QueryFailed` if a statement fails.
+    pub async fn refuse_waiting_claim_link_conn(
+        conn: &mut sqlx::PgConnection,
+        source_id: Uuid,
+        target_id: Uuid,
+        relationship: &str,
+    ) -> Result<(), DbError> {
+        lock_link_endpoints(conn, (source_id, "claim"), (target_id, "claim")).await?;
+        Self::refuse_waiting_link(conn, source_id, target_id, relationship, false).await
     }
 
     /// Symmetric idempotent create that also returns the edge id.
@@ -2238,6 +2344,7 @@ impl EdgeRepository {
         // new edge, never a silent `false` onto the retracted row. 091's
         // `edges_alternative_of_symmetric_uniq` covers `valid_to IS NULL` rows
         // only, so the new row does not conflict with the retracted one.
+        let counts = write_sees_sql("edges");
         let insert = format!(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties)
@@ -2247,7 +2354,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($5)
-                   AND {EDGE_IN_FORCE_UNALIASED}
+                   AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
              )
              ON CONFLICT DO NOTHING
              RETURNING id"
@@ -2277,24 +2384,27 @@ impl EdgeRepository {
         relationship: &str,
     ) -> Result<(Uuid, bool), DbError> {
         // Dedup hit — surface the id of the existing symmetric edge in force.
+        let counts = write_sees_sql("edges");
         let probe = format!(
             "-- VISIBILITY-EXEMPT: symmetric-dedup probe inside a WRITE path;
              -- same reasoning as `create_or_get`'s.
-             SELECT id FROM edges
+             SELECT id, candidate_state = 'candidate' FROM edges
              WHERE ((source_id = $1 AND target_id = $2)
                  OR (source_id = $2 AND target_id = $1))
                AND relationship = ANY($3)
-               AND {EDGE_IN_FORCE_UNALIASED}
+               AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
+             ORDER BY (candidate_state <> 'committed')
              LIMIT 1"
         );
-        let existing: Option<Uuid> = sqlx::query_scalar(&probe)
+        let existing: Option<(Uuid, bool)> = sqlx::query_as(&probe)
             .bind(a)
             .bind(b)
             .bind(relationship_spellings(relationship))
             .fetch_optional(&mut *conn)
             .await?;
         match existing {
-            Some(id) => Ok((id, false)),
+            Some((id, true)) => Err(DbError::waiting_candidate("link", id)),
+            Some((id, false)) => Ok((id, false)),
             // `ON CONFLICT DO NOTHING` met a pair key whose row this session
             // does not read.
             None if is_alternative_of(relationship) => Err(DbError::Refused {
@@ -2405,6 +2515,7 @@ impl EdgeRepository {
         // `was_created = false` onto the retracted row. 090's
         // `edges_symmetric_relationship_uniq` covers matcher-sourced
         // `valid_to IS NULL` rows only, so the new row does not conflict.
+        let counts = write_sees_sql("edges");
         let insert = format!(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties)
@@ -2414,7 +2525,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($5)
-                   AND {EDGE_IN_FORCE_UNALIASED}
+                   AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
              )
              RETURNING id, source_id, target_id"
         );
@@ -2448,20 +2559,26 @@ impl EdgeRepository {
     ) -> Result<SymmetricEdgeUpsert, DbError> {
         // Dedup hit — surface the existing row in force AS STORED, which may be
         // the reverse of the caller's (a, b).
+        let counts = write_sees_sql("edges");
         let probe = format!(
-            "SELECT id, source_id, target_id FROM edges
+            "SELECT id, source_id, target_id, candidate_state = 'candidate' FROM edges
              WHERE ((source_id = $1 AND target_id = $2)
                  OR (source_id = $2 AND target_id = $1))
                AND relationship = ANY($3)
-               AND {EDGE_IN_FORCE_UNALIASED}
+               AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
+             ORDER BY (candidate_state <> 'committed')
              LIMIT 1"
         );
-        let (edge_id, source_id, target_id): (Uuid, Uuid, Uuid) = sqlx::query_as(&probe)
-            .bind(a)
-            .bind(b)
-            .bind(relationship_spellings(relationship))
-            .fetch_one(&mut *conn)
-            .await?;
+        let (edge_id, source_id, target_id, waiting): (Uuid, Uuid, Uuid, bool) =
+            sqlx::query_as(&probe)
+                .bind(a)
+                .bind(b)
+                .bind(relationship_spellings(relationship))
+                .fetch_one(&mut *conn)
+                .await?;
+        if waiting {
+            return Err(DbError::waiting_candidate("link", edge_id));
+        }
 
         Ok(SymmetricEdgeUpsert {
             edge_id,
@@ -2569,6 +2686,7 @@ impl EdgeRepository {
 
         // In force only (migration 120), as the other link-tool forms: a
         // retracted edge asserted again is a new edge.
+        let counts = write_sees_sql("edges");
         let insert = format!(
             "INSERT INTO edges (source_id, source_type, target_id, target_type,
                                 relationship, properties, valid_from, valid_to)
@@ -2578,7 +2696,7 @@ impl EdgeRepository {
                  WHERE ((source_id = $1 AND target_id = $2)
                      OR (source_id = $2 AND target_id = $1))
                    AND relationship = ANY($7)
-                   AND {EDGE_IN_FORCE_UNALIASED}
+                   AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
              )
              RETURNING id, source_id, source_type, target_id, target_type,
                        relationship, properties, valid_from, valid_to"
@@ -2609,6 +2727,8 @@ impl EdgeRepository {
         b: Uuid,
         relationship: &str,
     ) -> Result<(EdgeRow, bool), DbError> {
+        Self::refuse_waiting_link(conn, a, b, relationship, true).await?;
+        let counts = write_sees_sql("edges");
         let probe = format!(
             "-- VISIBILITY-EXEMPT: symmetric-dedup probe inside a WRITE path;
              -- same reasoning as `create_or_get`'s.
@@ -2618,7 +2738,8 @@ impl EdgeRepository {
               WHERE ((source_id = $1 AND target_id = $2)
                   OR (source_id = $2 AND target_id = $1))
                 AND relationship = ANY($3)
-                AND {EDGE_IN_FORCE_UNALIASED}
+                AND {EDGE_IN_FORCE_UNALIASED} AND {counts}
+              ORDER BY (candidate_state <> 'committed')
               LIMIT 1"
         );
         let existing: SymmetricRow = sqlx::query_as(&probe)
@@ -3328,13 +3449,13 @@ impl EdgeRepository {
         }))
     }
 
-    /// The claim-to-claim edges `viewer` can read, as
+    /// The in-force claim-to-claim edges `viewer` can read, as
     /// `(source_id, target_id, relationship, properties)`: the edge set
     /// `POST /api/v1/reasoning/analyze` reasons over when its caller supplies
     /// none.
     ///
     /// With `among = Some(ids)` only edges whose source AND target are both in
-    /// `ids` are returned. With `None`, every readable claim-to-claim edge.
+    /// `ids` are returned. With `None`, every such edge.
     /// `limit = None` is `LIMIT NULL`, i.e. no cap.
     ///
     /// Filtered by the co-owner-aware edge predicate
@@ -3344,6 +3465,8 @@ impl EdgeRepository {
     /// stamp, and an edge stamped wider than one of its endpoints (a legacy
     /// row, a stamp forced past migration 070's trigger) would otherwise carry
     /// a hidden claim's id into the analysis (backlog 2e44a404).
+    ///
+    /// Committed links between committed claims only (migration 417).
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -3366,8 +3489,11 @@ impl EdgeRepository {
                    JOIN claims ct ON ct.id = e.target_id \
                   WHERE e.source_type = 'claim' \
                     AND e.target_type = 'claim' \
+                    AND e.candidate_state = 'committed' \
+                    AND cs.candidate_state = 'committed' AND ct.candidate_state = 'committed' \
                     AND e.source_id = ANY($1) \
                     AND e.target_id = ANY($1) \
+                    AND (e.valid_to IS NULL OR e.valid_to > now()) \
                     /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cs} */ /* {VISIBILITY:ct} */ \
                   LIMIT $2",
                 3,
@@ -3379,6 +3505,9 @@ impl EdgeRepository {
                    JOIN claims ct ON ct.id = e.target_id \
                   WHERE e.source_type = 'claim' \
                     AND e.target_type = 'claim' \
+                    AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                    AND e.candidate_state = 'committed' \
+                    AND cs.candidate_state = 'committed' AND ct.candidate_state = 'committed' \
                     /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cs} */ /* {VISIBILITY:ct} */ \
                   LIMIT $1",
                 2,
@@ -4207,7 +4336,10 @@ impl EdgeRepository {
             .collect())
     }
 
-    /// List all edges, optionally filtered by source_type and target_type
+    /// The newest `limit` edges in force ([`EDGE_IN_FORCE`]) that `viewer` can
+    /// read. The graph views built on it (`GET /api/v1/graph/edges` and
+    /// `/graph/full`) report no `valid_to`, so a retired edge must not reach
+    /// them.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -4233,6 +4365,7 @@ impl EdgeRepository {
                    OR (owner_group_id = ANY($3::uuid[])
                        AND (co_owner_group_id IS NULL
                             OR co_owner_group_id = ANY($3::uuid[]))))
+              AND (valid_to IS NULL OR valid_to > now())
             ORDER BY created_at DESC
             LIMIT $1
             "#,
@@ -4668,7 +4801,7 @@ impl EdgeRepository {
 
     /// Get claims attributed to an agent via ATTRIBUTED_TO edges.
     ///
-    /// Traverses `ATTRIBUTED_TO` edges (claim → agent) to find all claims
+    /// Traverses in-force `ATTRIBUTED_TO` edges (claim → agent) to find all claims
     /// attributed to the given agent. Supports pagination and minimum truth
     /// value filtering.
     ///
@@ -4711,6 +4844,7 @@ impl EdgeRepository {
               AND e.target_type = 'agent'
               AND e.source_type = 'claim'
               AND e.relationship IN ('attributed_to', 'ATTRIBUTED_TO')
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND {gate}
               /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:c}} */
             ORDER BY c.created_at DESC
@@ -4755,6 +4889,7 @@ impl EdgeRepository {
               AND e.target_type = 'agent'
               AND e.source_type = 'claim'
               AND e.relationship IN ('attributed_to', 'ATTRIBUTED_TO')
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               AND {gate}
               /* {{EDGE_VISIBILITY:e}} */ /* {{VISIBILITY:c}} */
             "#,

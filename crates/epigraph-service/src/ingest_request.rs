@@ -282,6 +282,50 @@ pub async fn prepare_ingest<H: IngestHost>(
     Ok((prepared, viewer))
 }
 
+/// How long a queued walk goes on asking for its share of the lock table while
+/// other large ingests run (`ClaimRepository::BULK_SLOT_WAIT` is one try). Its
+/// caller was told `queued` and would not see the refusal. Longer than a very
+/// large document takes.
+const QUEUED_WALK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// How long it pauses between two tries, holding no connection.
+const QUEUED_WALK_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `walk`, run again after `pause` as long as it is refused over a lock
+/// ([`ServiceError::is_lock_conflict_refusal`]) or ended to resolve a deadlock
+/// ([`ServiceError::is_deadlock`]), until `patience` is over. Any other answer,
+/// and the last of these, is returned.
+///
+/// Safe to repeat: the document walk is one transaction, both answers undo all
+/// of it, and after its commit it returns no error. Nothing outside the
+/// transaction is done before the commit, and the next run reads everything
+/// again.
+async fn again_while_refused<T, F>(
+    patience: std::time::Duration,
+    pause: std::time::Duration,
+    mut walk: impl FnMut() -> F,
+) -> Result<T, ServiceError>
+where
+    F: std::future::Future<Output = Result<T, ServiceError>>,
+{
+    let started = std::time::Instant::now();
+    loop {
+        match walk().await {
+            Err(e)
+                if (e.is_lock_conflict_refusal() || e.is_deadlock())
+                    && started.elapsed() < patience =>
+            {
+                tracing::info!(
+                    deadlock = e.is_deadlock(),
+                    "a queued document ingest gave way to another writer and runs again"
+                );
+                tokio::time::sleep(pause).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
 impl PreparedIngest {
     /// Whether the caller asked to wait for the walk (the default).
     #[must_use]
@@ -374,16 +418,18 @@ impl PreparedIngest {
         host.ctx().background.spawn(
             async move {
                 let _held = held;
-                let walk = ingest_document_walk(
-                    &bg,
-                    &viewer,
-                    &self.extraction,
-                    auth.as_ref(),
-                    self.choice,
-                    Some(self.paper_id),
-                    self.workflow_id,
-                    self.strict,
-                )
+                let walk = again_while_refused(QUEUED_WALK_PATIENCE, QUEUED_WALK_PAUSE, || {
+                    ingest_document_walk(
+                        &bg,
+                        &viewer,
+                        &self.extraction,
+                        auth.as_ref(),
+                        self.choice,
+                        Some(self.paper_id),
+                        self.workflow_id,
+                        self.strict,
+                    )
+                })
                 .await;
                 if let Err(e) = walk {
                     tracing::error!(
@@ -583,6 +629,95 @@ fn queued_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A database error with this SQLSTATE.
+    #[derive(Debug)]
+    struct Coded(&'static str);
+
+    impl std::fmt::Display for Coded {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Coded {}
+
+    impl sqlx::error::DatabaseError for Coded {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn coded(code: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(Coded(code)))
+    }
+
+    /// A queued walk is run again after the retryable refusal and after a
+    /// deadlock, however the error reached it, and only after those, until its
+    /// patience ends.
+    #[tokio::test]
+    async fn a_queued_walk_is_run_again_only_after_a_lock_refusal_or_a_deadlock() {
+        use std::time::Duration;
+        let busy = || internal_error(epigraph_db::bulk_claims_refusal());
+        let tries = &std::cell::Cell::new(0);
+        let run = |patience, fail_until: i32, error: fn() -> ServiceError| {
+            tries.set(0);
+            again_while_refused(patience, Duration::from_millis(1), move || {
+                tries.set(tries.get() + 1);
+                let done = tries.get() > fail_until;
+                async move {
+                    if done {
+                        Ok(())
+                    } else {
+                        Err(error())
+                    }
+                }
+            })
+        };
+        let long = Duration::from_secs(60);
+        run(long, 2, busy).await.expect("the third try succeeds");
+        assert_eq!(tries.get(), 3);
+        for deadlock in [
+            (|| internal_error(coded("40P01"))) as fn() -> ServiceError,
+            || internal_error(epigraph_db::DbError::from(coded("40P01"))),
+            || crate::errors::db_caller_error(epigraph_db::DbError::from(coded("40P01"))),
+        ] {
+            run(long, 2, deadlock).await.expect("run again");
+            assert_eq!(tries.get(), 3);
+            run(Duration::ZERO, 2, deadlock)
+                .await
+                .expect_err("no patience");
+            assert_eq!(tries.get(), 1);
+        }
+        for other in [
+            (|| invalid_params("no")) as fn() -> ServiceError,
+            || internal_error(coded("40001")),
+            || internal_error(epigraph_db::DbError::from(coded("23514"))),
+        ] {
+            run(long, 2, other)
+                .await
+                .expect_err("another error ends it");
+            assert_eq!(tries.get(), 1);
+        }
+        let last = run(Duration::ZERO, 2, busy).await.expect_err("no patience");
+        assert!(last.is_lock_conflict_refusal());
+        assert_eq!(tries.get(), 1);
+    }
 
     // --- the warn-only atomicity gate at ingest (backlog 72850d43) ---
 

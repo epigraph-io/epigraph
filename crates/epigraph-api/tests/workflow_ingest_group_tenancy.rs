@@ -127,6 +127,7 @@ impl Api {
         let embedder = std::sync::Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
         let service: std::sync::Arc<dyn EmbeddingService> = embedder.clone();
         let state = AppState::with_scoped_pool(scoped, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_embedding_service(service);
         state
             .load_entity_type_cache()

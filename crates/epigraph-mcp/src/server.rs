@@ -121,6 +121,13 @@ pub struct EpiGraphMcpFull {
     /// another MCP server) is rewritten by the first call after the entry
     /// expires, not left missing until this process restarts.
     pub(crate) seen_auth_lineage: Arc<Mutex<HashMap<uuid::Uuid, std::time::Instant>>>,
+    /// The document walks the ingest tools have in flight, waited for and
+    /// queued alike: at most a quarter of the pool in all, and one per author,
+    /// as over HTTP. A walk keeps a connection to its commit and while it waits
+    /// for another ingest's locks, so without this ten of them leave none for
+    /// any other call. Past either limit an ingest is refused, to be sent
+    /// again. Every session's clone shares it.
+    pub(crate) ingest_walks: epigraph_service::ingest_walks::IngestWalks,
     /// How long a [`Self::seen_auth_lineage`] entry short-circuits the
     /// `OPERATED_BY` write: [`DEFAULT_AUTH_LINEAGE_TTL`] unless a test sets it
     /// with [`Self::with_auth_lineage_ttl`]. It bounds how long a retracted or
@@ -369,6 +376,12 @@ pub struct SessionFactory {
     template: EpiGraphMcpFull,
 }
 
+/// [`EpiGraphMcpFull::ingest_walks`] for `pool`.
+fn ingest_walks_for(pool: &PgPool) -> epigraph_service::ingest_walks::IngestWalks {
+    use epigraph_service::ingest_walks::{ingest_walk_limit, IngestWalks};
+    IngestWalks::new(ingest_walk_limit(pool.options().get_max_connections()))
+}
+
 impl SessionFactory {
     /// Wrap a fully configured server (scoped pool, signer-identity flag and
     /// policy gate already applied) as the template every session clones.
@@ -602,8 +615,9 @@ impl EpiGraphMcpFull {
 
     /// Return a JSON array of all registered MCP tools (name, description, schema).
     ///
-    /// This is a static operation — no database access required. Used by the REST
-    /// discovery endpoint so agents can introspect available tools at runtime.
+    /// This is a static operation: no database access required. The REST
+    /// discovery endpoint serves a checked-in copy of this list
+    /// (`epigraph_service::catalog::mcp_tools`).
     #[must_use]
     pub fn all_tools_json() -> serde_json::Value {
         let tools = Self::static_tools();
@@ -1150,6 +1164,7 @@ impl EpiGraphMcpFull {
     ) -> Self {
         Self {
             tool_router: Self::tool_router(),
+            ingest_walks: ingest_walks_for(&pool),
             ctx: epigraph_service::Ctx::new(pool, Arc::new(signer), llm_identity),
             embedder: Arc::new(embedder),
             read_only,
@@ -1307,6 +1322,7 @@ impl EpiGraphMcpFull {
     ) -> Self {
         Self {
             tool_router: Self::tool_router(),
+            ingest_walks: ingest_walks_for(&pool),
             ctx: epigraph_service::Ctx::new(pool, signer, llm_identity),
             embedder,
             read_only,
@@ -1691,7 +1707,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Move PRIVATE claims (owned by your home group: your personal group, or your operator's) into a team you write, so the team's members can read them, with their saved revisions (hull: false: without). PREVIEWS by default: only dry_run: false changes anything. Visibility stays group-only; publicize_claims publishes. Only a registered PERSON, signed in as themselves, with their own live writer or admin membership of the home group (whoever wrote each claim) and of the team; every agent is refused. Refused too: public and team claims, sealed ones (or with sealed evidence, versions or edges), rejected proposals, and a share that would take the claim from someone who reads your home group but not the team. All or nothing, and audited (claim.shared_with_team, with your reason). Evidence and traces move with the claims. So do their authors' names, as recorded by the ingest (`authors` lists them; Details: docs/architecture/mcp-tool-reference.md#publicize_claims). WARNING: the team will be able to read the EARLIER VALUES of everything shared (what each edit replaced), not only the current text. Earlier versions are included by default; hull: false leaves them out, and the shared claims' own old values are still readable then. Undoing the share ends that access. Tell the person this before you send dry_run: false. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} shares a root and what it decomposes_to and supports (by default): every claim reached that you may share moves with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. Returns {results: [{claim_id, outcome: shared, revision_of}], changed, next_step, undo: {to, claim_ids}, revisions_left_behind}, and for a selection or a dry run {dry_run, plan}."
+        description = "Move PRIVATE claims (owned by your home group: your personal group, or your operator's) into a team you write, so the team's members can read them, with their saved revisions (hull: false: without). PREVIEWS by default: only dry_run: false changes anything. Visibility stays group-only; publicize_claims publishes. Only a registered PERSON, signed in as themselves, with their own live writer or admin membership of the home group (whoever wrote each claim) and of the team; every agent is refused. Refused too: public and team claims, sealed ones (or with sealed evidence, versions or edges), rejected proposals, and a share that would take the claim from someone who reads your home group but not the team. All or nothing, and audited (claim.shared_with_team, with your reason). Evidence and traces move with the claims. So do their authors' names, as recorded by the ingest (`authors` lists them; Details: docs/architecture/mcp-tool-reference.md#publicize_claims). WARNING: the team will be able to read the EARLIER VALUES of everything shared (what each edit replaced), not only the current text. Earlier versions are included by default; hull: false leaves them out, and the shared claims' own old values are still readable then. Undoing the share ends that access. Tell the person this before you send dry_run: false. Instead of claim_ids, a selection {root, edge_types, direction, max_depth} shares a root and what it decomposes_to and supports (by default): every claim reached that you may share moves with it, and every one you may not is a boundary, listed with its reason, left untouched and not walked through. A WORKFLOW: workflow_id shares a whole hierarchical workflow (every generation's row, its edges and every plan claim) or nothing; claims shared the other two ways take their workflow's row along once the team can read its whole plan, and workflows lists each row that moved or stayed, with why. Returns {results: [{claim_id, outcome: shared, revision_of}], changed, next_step, undo: {to, claim_ids, workflow_ids}, revisions_left_behind, workflows}, and for a selection or a dry run {dry_run, plan}."
     )]
     async fn share_claims_with_team(
         &self,
@@ -1704,7 +1720,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Narrow YOUR claims (yours, or an agent's you operate), or undo YOUR OWN share or publicize of someone else's: to: \"group\" takes PUBLIC claims back to their owning group (you must be a live member of it), to: \"private\" takes TEAM claims back to your home group. A person only; undoing a share or publicize needs a registered person's own sign-in. Allowed only when no current reader loses the claims (yours only), or inside the undo window of your OWN publicize_claims or share_claims_with_team of them while nobody outside the narrower audience has built on them; else refused SHR11 or SHR13 and nothing changes. All or nothing; audited. Details: docs/architecture/mcp-tool-reference.md#narrow_claims"
+        description = "Narrow YOUR claims (yours, or an agent's you operate), or undo YOUR OWN share or publicize of someone else's: to: \"group\" takes PUBLIC claims back to their owning group (you must be a live member of it), to: \"private\" takes TEAM claims back to your home group. A person only; undoing a share or publicize needs a registered person's own sign-in. Allowed only when no current reader loses the claims (yours only), or inside the undo window of your OWN publicize_claims or share_claims_with_team of them while nobody outside the narrower audience has built on them; else refused SHR11 or SHR13 and nothing changes. A workflow your share moved goes back with its claims (workflow_ids: name it; see workflows). Author names your act had shown are hidden again unless something else names them; dry_run: true without a reason lists them and changes nothing (default: acts, and needs a reason). All or nothing; audited. Details: docs/architecture/mcp-tool-reference.md#narrow_claims"
     )]
     async fn narrow_claims(
         &self,
@@ -2544,7 +2560,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Append or middle-insert a step into an existing hierarchical workflow. `position=None` appends; `position=Some(i)` inserts at the 0-indexed slot i of the `step_follows` chain, and the returned step_index is that chain slot. Plan order for find_workflow, find_workflow_hierarchical and the step_index of report_workflow_outcome / report_hierarchical_outcome is the step_follows chain, not plan_index; plan_index in the response is only the stored ordinal of the step's executes edge (null when left unindexed: every insert, and an append to a workflow with a non-public executes edge or no integer plan_index), while get_workflow_plan reports the stored plan_index order (its chain_order field lists the step_follows chain). Where the plan's step_follows pairs fork or cycle there is no single chain, and readers fall back to stored plan_index order. Idempotent on `(canonical_name, step_text)` via deterministic claim ID. All-or-nothing. The step takes the workflow's tenancy: a group-private workflow's group, or public for a public workflow. The step is scoped to this workflow. AUTHORITY: only a live writer (or admin) of the workflow's owner group, or over HTTP a claims:admin token whose client record still grants it (the audited admin path), may change it; the recorded submitter, its operator and its delegates hold no authority of their own, and anyone else is refused with nothing written, and a workflow you cannot read is answered exactly as an unknown canonical_name. On stdio this server's own agent must read the workflow and be a live writer of its owner group; no admin path. Admitted writes are audited. The calling agent (your OAuth agent over HTTP; this server's agent on stdio) authors every claim the call creates, with one AUTHORED edge each; a claim it only reuses keeps its creator's edge. Details: docs/architecture/mcp-tool-reference.md#add_step"
+        description = "Append or middle-insert a step into an existing hierarchical workflow. `position=None` appends; `position=Some(i)` inserts at the 0-indexed slot i of the `step_follows` chain, and the returned step_index is that chain slot. Plan order for find_workflow, find_workflow_hierarchical and the step_index of report_workflow_outcome / report_hierarchical_outcome is the step_follows chain, not plan_index; plan_index in the response is only the stored ordinal of the step's executes edge (null when left unindexed: an insert, unless the step is put back where the plan had it, and an append to a workflow with a non-public executes edge or no integer plan_index), while get_workflow_plan reports the stored plan_index order (its chain_order field lists the step_follows chain). Where the plan's step_follows pairs fork or cycle there is no single chain, and readers fall back to stored plan_index order. An add after which the plan would not read in the order asked for is refused with nothing written: the message names the step with two links, and appending still works. Idempotent on `(canonical_name, step_text)` via deterministic claim ID. All-or-nothing. The step takes the workflow's tenancy: a group-private workflow's group, or public for a public workflow. The step is scoped to this workflow. AUTHORITY: only a live writer (or admin) of the workflow's owner group, or over HTTP a claims:admin token whose client record still grants it (the audited admin path), may change it; the recorded submitter, its operator and its delegates hold no authority of their own, and anyone else is refused with nothing written, and a workflow you cannot read is answered exactly as an unknown canonical_name. On stdio this server's own agent must read the workflow and be a live writer of its owner group; no admin path. Admitted writes are audited. The calling agent (your OAuth agent over HTTP; this server's agent on stdio) authors every claim the call creates, with one AUTHORED edge each; a claim it only reuses keeps its creator's edge. Details: docs/architecture/mcp-tool-reference.md#add_step"
     )]
     async fn add_step(
         &self,
@@ -2559,7 +2575,7 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
-        description = "Remove a workflow step from the plan of the workflow's latest generation, by step_lineage_id. The latest generation's executes edge into the step is retired (valid_to set): find_workflow, find_workflow_hierarchical, get_workflow_plan, the outcome reports' step_index and add_step's position no longer count it, so the steps after it move up one slot. The step claim itself is not changed (its truth_value is belief, and older generations that share the claim keep it in their plans); history is preserved. A repeat call on a step the plan no longer runs is an error. The step_follows chain is kept whole: the steps before and after the removed one are linked with a new step_follows edge, so they keep their order. add_step with the same text puts the step back at the position it is given (its old step_follows edges are removed first; refused, with nothing written, when they cannot be removed or another generation's shared edges would place it elsewhere). The response lists the retired edge ids (retired_edge_ids). AUTHORITY: removing a step is a retirement: only a live ADMIN of the workflow's owner group may do it (the database re-checks exactly that on the write), and no token scope replaces that; a writer, the recorded submitter, its operator and its delegates are refused with nothing written, and a workflow you cannot read is answered exactly as an unknown canonical_name. On stdio this server's own agent must read the workflow and be a live admin of its owner group. Admitted writes are audited. Details: docs/architecture/mcp-tool-reference.md#delete_step"
+        description = "Remove a workflow step from the plan of the workflow's latest generation, by step_lineage_id. The latest generation's executes edge into the step is retired (valid_to set): find_workflow, find_workflow_hierarchical, get_workflow_plan, the outcome reports' step_index and add_step's position no longer count it, so the steps after it move up one slot. The step claim itself is not changed (its truth_value is belief, and older generations that share the claim keep it in their plans); history is preserved. A repeat call on a step the plan no longer runs is an error. The step_follows chain is kept whole: the steps before and after the removed one are linked with a new step_follows edge, so they keep their order (unless that order is another team's to state; that pair, and any other two steps the removal puts apart, is then listed in gap_left_open and read by plan_index). add_step with the same text puts the step back at the position it is given (its old step_follows edges are removed first; refused, with nothing written, when they cannot be removed or another generation's shared edges would place it elsewhere). The response lists the retired edge ids (retired_edge_ids). AUTHORITY: removing a step is a retirement: only a live ADMIN of the workflow's owner group may do it (the database re-checks exactly that on the write), and no token scope replaces that; a writer, the recorded submitter, its operator and its delegates are refused with nothing written, and a workflow you cannot read is answered exactly as an unknown canonical_name. On stdio this server's own agent must read the workflow and be a live admin of its owner group. Admitted writes are audited. Details: docs/architecture/mcp-tool-reference.md#delete_step"
     )]
     async fn delete_step(
         &self,
@@ -3062,6 +3078,73 @@ impl EpiGraphMcpFull {
         let auth = extensions.get::<epigraph_auth::AuthContext>();
         let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
         tools::matching::retire_match_candidate(self, viewer, params, auth).await
+    }
+
+    // ── Candidate review (5 tools; backlog d24e7189) ──
+
+    #[tool(
+        description = "List the claims and edges waiting for review (candidates) that you can read, oldest first. A candidate is stored but moves no belief until it is committed. Each row gives its kind and id, a claim's content and author or an edge's relationship, source_id and target_id, the owning group, and can_decide: whether you write for that group and so may decide it with decide_candidate_claims or decide_candidate_edges. Filter with kind; page with limit and after (pass back next_cursor, which is absent on the last page). These are not the cross-source match rows of list_match_candidates."
+    )]
+    async fn list_candidates(
+        &self,
+        Parameters(params): Parameters<ListCandidatesParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::list_candidates(self, viewer, params).await
+    }
+
+    #[tool(
+        description = "Commit or reject candidate claims, up to 500 in one call, all in one transaction. 'commit' makes each claim an ordinary one and gives the committed edges out of it the evidence they were waiting for, then refolds the claims those edges point at. 'reject' keeps the claim with your reason and it never moves belief. A committed claim whose text another live claim you can read already states is listed in live_twins with that claim's id; both stand. A decision is final. You can decide only claims owned by a group you write for; an id that is not a candidate claim you can decide is left as it is and listed in not_decided, without saying why. Refused, with nothing decided, when ids is empty or over 500, when decision is neither word, or when a rejection has no reason. Edges between the claims are decided separately, with decide_candidate_edges. Honours read-only mode."
+    )]
+    async fn decide_candidate_claims(
+        &self,
+        Parameters(params): Parameters<DecideCandidatesParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::decide_candidate_claims(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "Commit or reject candidate edges, up to 500 in one call, all in one transaction. 'commit' puts each edge in force as link_epistemic would have: its evidence is stored from the source claim's belief and each target is refolded once. An edge out of a claim that is itself still a candidate is committed but moves nothing until that claim is committed too (decide_candidate_claims). 'reject' keeps the edge with your reason and it never moves belief. A committed edge that repeats a live link you can read is listed in live_twins with that link's id; both stand. A decision is final. You can decide only edges owned by a group you write for; an id that is not a candidate edge you can decide is left as it is and listed in not_decided, without saying why. Refused, with nothing decided, when ids is empty or over 500, when decision is neither word, or when a rejection has no reason. Requires scope edges:write. Honours read-only mode."
+    )]
+    async fn decide_candidate_edges(
+        &self,
+        Parameters(params): Parameters<DecideCandidatesParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::decide_candidate_edges(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "Store a new claim for review instead of publishing it as settled: the claim is a candidate, and the edges out of it move no other claim's belief until a writer of its owning group commits it with decide_candidate_claims. Takes submit_claim's inputs (content, methodology, evidence_data, evidence_type and confidence are required) and stores the same evidence, trace and visibility. Readers of the owning group can already read it. Unlike submit_claim it never adds to an existing claim: content you already submitted, or a near-duplicate within novelty_threshold, is refused with the existing claim's id and nothing is written. Use submit_claim when no review is wanted. Honours read-only mode."
+    )]
+    async fn stage_candidate_claim(
+        &self,
+        Parameters(params): Parameters<SubmitClaimParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::stage_candidate_claim(self, viewer, params, auth).await
+    }
+
+    #[tool(
+        description = "Store a link between two claims for review instead of putting it in force: the edge is a candidate and moves no belief until a writer of its owning group commits it with decide_candidate_edges. Takes link_epistemic's inputs and relationships (not shifted_to), and refuses what it refuses: a claim you cannot read, a self-loop, an unknown relationship. Also refused, with nothing written, when the link already exists or is already waiting for review; a rejected one may be staged again. Returns edge_id and owned_by_caller. Use link_epistemic when no review is wanted. Requires scope edges:write. Honours read-only mode."
+    )]
+    async fn stage_candidate_edge(
+        &self,
+        Parameters(params): Parameters<LinkEpistemicParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::candidates::stage_candidate_edge(self, viewer, params, auth).await
     }
 
     // ── Elevation (3 tools; elevation plan EL-11, EL-12b) ──

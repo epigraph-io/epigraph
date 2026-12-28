@@ -140,10 +140,10 @@ async fn legacy_chain(pool: &PgPool, client: Uuid) -> String {
 
 /// `POST /oauth/token` with `body`: `(status, body)`.
 async fn token(pool: &PgPool, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
-    let app = epigraph_api::create_router(epigraph_api::AppState::with_db(
-        pool.clone(),
-        epigraph_api::ApiConfig::default(),
-    ));
+    let app = epigraph_api::create_router(
+        epigraph_api::AppState::with_db(pool.clone(), epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback(),
+    );
     let resp = app
         .oneshot(
             Request::builder()
@@ -602,10 +602,10 @@ fn printed_window_secs(stdout: &str) -> i64 {
 /// revocation denylist), so `active` is what a request bearing the token
 /// would get.
 async fn introspect(pool: &PgPool, access: &str) -> (bool, Option<i64>) {
-    let app = epigraph_api::create_router(epigraph_api::AppState::with_db(
-        pool.clone(),
-        epigraph_api::ApiConfig::default(),
-    ));
+    let app = epigraph_api::create_router(
+        epigraph_api::AppState::with_db(pool.clone(), epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback(),
+    );
     let resp = app
         .oneshot(
             Request::builder()
@@ -631,10 +631,10 @@ async fn introspect(pool: &PgPool, access: &str) -> (bool, Option<i64>) {
 /// an admitted token gets 200 and a refused one 401. This is the bearer path
 /// itself, not introspection's re-implementation of it.
 async fn bearer_admits(pool: &PgPool, access: &str) -> (StatusCode, String) {
-    let app = epigraph_api::create_router(epigraph_api::AppState::with_db(
-        pool.clone(),
-        epigraph_api::ApiConfig::default(),
-    ));
+    let app = epigraph_api::create_router(
+        epigraph_api::AppState::with_db(pool.clone(), epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback(),
+    );
     let resp = app
         .oneshot(
             Request::builder()

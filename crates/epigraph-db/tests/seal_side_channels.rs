@@ -41,8 +41,8 @@ mod viewer_fixture;
 use epigraph_db::repos::atlas_map::{AtlasHierarchy, AtlasMap, LevelDoc, NewMapRun};
 use epigraph_db::repos::privatization::{
     seal_manifest_evidence_properties, split_unsealed_evidence_properties, PrivatizationRepository,
-    SealCommitEvidence, SealCommitItem, SealCommitVersion, UnsealCommitEvidence, UnsealCommitItem,
-    UnsealCommitVersion, SEALED_EVIDENCE_CONTENT_HASH_KEY,
+    SealCommitEvidence, SealCommitItem, SealCommitVersion, SealedMemberCluster,
+    UnsealCommitEvidence, UnsealCommitItem, UnsealCommitVersion, SEALED_EVIDENCE_CONTENT_HASH_KEY,
 };
 use epigraph_db::repos::seal_map_rows::SealMapRowsRepository;
 use epigraph_db::AtlasMapRepository;
@@ -1109,7 +1109,7 @@ async fn the_seal_skips_evidence_another_group_holds_on_the_claim(pool: PgPool) 
         .expect("hold the row in the other group");
 
     let mut conn = pool.acquire().await.expect("acquire");
-    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim])
+    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim], None)
         .await
         .expect("tcb shape");
     drop(conn);
@@ -1529,7 +1529,7 @@ async fn the_tcb_shape_is_read_from_the_database_not_from_the_manifest(pool: PgP
         .unscoped_for_maintenance(epigraph_db::visibility::SystemReason::PrivatizationSelection)
         .await
         .expect("maintenance connection");
-    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim])
+    let shape = PrivatizationRepository::seal_commit_rows_conn(&mut conn, &[claim], None)
         .await
         .expect("tcb shape");
     assert_eq!(shape.len(), 1);
@@ -3357,24 +3357,40 @@ async fn clusters_with_a_centroid(pool: &PgPool) -> Vec<i32> {
     .expect("read the run's centroids")
 }
 
-/// A k-means cluster whose only member is the sealed claim stores a centroid
-/// that IS a projection of the sealed vector (the UMAP one exactly, for a
-/// one-point cluster), in a table with no tenancy and no policy. The seal
-/// deletes that row in its own transaction, and leaves the centroid of a
-/// cluster that keeps an unsealed member alone (a k-means centroid cannot be
-/// recomputed in SQL: the members' UMAP coordinates are not stored).
+/// The members of [`CLUSTER_RUN`] that still hold a membership row, as
+/// `(cluster, claim)`.
+async fn cluster_members(pool: &PgPool) -> Vec<(i32, Uuid)> {
+    sqlx::query_as(
+        "SELECT cluster_id, claim_id FROM claim_clusters WHERE cluster_run_id = $1 \
+          ORDER BY cluster_id, claim_id",
+    )
+    .bind(CLUSTER_RUN)
+    .fetch_all(pool)
+    .await
+    .expect("read the run's memberships")
+}
+
+/// A k-means centroid averages its members' vectors, the sealed one's too, in
+/// a table with no tenancy and no policy, and it cannot be recomputed in SQL
+/// (the members' UMAP coordinates are not stored). The seal therefore deletes,
+/// in its own transaction, the centroid of every cluster with a sealed member
+/// and every membership row of that cluster, an unsealed member's included. A
+/// cluster with no sealed member keeps both.
 ///
-/// Verified to fail: without the seal's cluster step, cluster 0's centroid
-/// row survives the seal.
+/// Verified to fail: without the seal's cluster step, all three centroids
+/// survive; with the step limited to clusters whose members are all sealed,
+/// cluster 1 survives; with the membership DELETE limited to the sealed
+/// claims, the unsealed member of cluster 1 keeps its row.
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_seal_deletes_the_centroid_of_a_cluster_whose_members_are_all_sealed(pool: PgPool) {
+async fn a_seal_deletes_every_cluster_with_a_sealed_member(pool: PgPool) {
     let world = seed_world(&pool).await;
     let sealed = seed_sealable_claim(&pool, &world, "the only member of cluster zero").await;
     let co_sealed = seed_sealable_claim(&pool, &world, "a sealed member of cluster one").await;
-    let kept = seed_sealable_claim(&pool, &world, "the unsealed member of cluster one").await;
-    place_in_cluster(&pool, sealed, 0).await;
-    place_in_cluster(&pool, co_sealed, 1).await;
-    place_in_cluster(&pool, kept, 1).await;
+    let beside = seed_sealable_claim(&pool, &world, "the unsealed member of cluster one").await;
+    let apart = seed_sealable_claim(&pool, &world, "the only member of cluster two").await;
+    for (claim, cluster) in [(sealed, 0), (co_sealed, 1), (beside, 1), (apart, 2)] {
+        place_in_cluster(&pool, claim, cluster).await;
+    }
     for cluster in [0, 1, 2] {
         store_cluster_centroid(&pool, cluster).await;
     }
@@ -3383,6 +3399,7 @@ async fn a_seal_deletes_the_centroid_of_a_cluster_whose_members_are_all_sealed(p
         vec![0, 1, 2],
         "CALIBRATION: every cluster of the run holds a centroid before the seal"
     );
+    assert_eq!(cluster_members(&pool).await.len(), 4, "CALIBRATION");
 
     let items = [
         seal_payload(&pool, sealed).await,
@@ -3396,41 +3413,57 @@ async fn a_seal_deletes_the_centroid_of_a_cluster_whose_members_are_all_sealed(p
 
     assert_eq!(
         clusters_with_a_centroid(&pool).await,
-        vec![1, 2],
-        "the centroid of a cluster whose every member is sealed must not survive the seal; a \
-         cluster that keeps an unsealed member (1) and one with no sealed member (2) keep theirs"
+        vec![2],
+        "a cluster with a sealed member keeps no centroid, whether its other members are sealed \
+         (0) or not (1); a cluster with none (2) keeps its own"
+    );
+    assert_eq!(
+        cluster_members(&pool).await,
+        vec![(2, apart)],
+        "nor does it keep a membership row, of a sealed or an unsealed member"
     );
 
     // A re-delivered commit finds the ciphertext rows and does nothing more.
     assert!(commit_seal(&pool, &world, &items).await.is_empty());
-    assert_eq!(clusters_with_a_centroid(&pool).await, vec![1, 2]);
+    assert_eq!(clusters_with_a_centroid(&pool).await, vec![2]);
 }
 
-/// The one-off pass for claims sealed before the seal cleared clusters: the
-/// read reports exactly the centroid rows the seal would now delete, and
-/// writes nothing; the delete removes those rows and no other.
+/// The one-off pass: the read reports exactly the clusters with a sealed
+/// member and the rows the delete then removes, and writes nothing; the delete
+/// reports the same and removes those rows and no other; a second delete finds
+/// nothing.
 ///
-/// Verified to fail: with the read's all-members-sealed test dropped, it
-/// reports cluster 1 (a sealed member beside an unsealed one) as well.
+/// Verified to fail: with the two statements' cluster text limited to clusters
+/// whose members are all sealed, cluster 1 is not reported.
 #[sqlx::test(migrations = "../../migrations")]
-async fn the_one_off_pass_finds_and_deletes_centroids_left_by_an_earlier_seal(pool: PgPool) {
+async fn the_one_off_pass_finds_and_deletes_the_clusters_with_a_sealed_member(pool: PgPool) {
     let world = seed_world(&pool).await;
-    let sealed = seed_sealable_claim(&pool, &world, "sealed before the cluster step").await;
-    let co_sealed = seed_sealable_claim(&pool, &world, "also sealed before it").await;
-    let kept = seed_sealable_claim(&pool, &world, "never sealed").await;
+    let sealed = seed_sealable_claim(&pool, &world, "alone in cluster zero").await;
+    let co_sealed = seed_sealable_claim(&pool, &world, "in cluster one").await;
+    let no_centroid = seed_sealable_claim(&pool, &world, "in cluster two").await;
+    let beside = seed_sealable_claim(&pool, &world, "never sealed, in cluster one").await;
+    let apart = seed_sealable_claim(&pool, &world, "never sealed, in cluster three").await;
     let items = [
         seal_payload(&pool, sealed).await,
         seal_payload(&pool, co_sealed).await,
+        seal_payload(&pool, no_centroid).await,
     ];
-    assert_eq!(commit_seal(&pool, &world, &items).await.len(), 2);
+    assert_eq!(commit_seal(&pool, &world, &items).await.len(), 3);
 
-    // What an earlier seal left: memberships and centroids written as the
-    // clustering script writes them, the seal having touched neither.
-    place_in_cluster(&pool, sealed, 0).await;
-    place_in_cluster(&pool, co_sealed, 1).await;
-    place_in_cluster(&pool, kept, 1).await;
-    store_cluster_centroid(&pool, 0).await;
-    store_cluster_centroid(&pool, 1).await;
+    // Memberships and centroids written after the seal, as the clustering
+    // script writes them.
+    for (claim, cluster) in [
+        (sealed, 0),
+        (co_sealed, 1),
+        (beside, 1),
+        (no_centroid, 2),
+        (apart, 3),
+    ] {
+        place_in_cluster(&pool, claim, cluster).await;
+    }
+    for cluster in [0, 1, 3] {
+        store_cluster_centroid(&pool, cluster).await;
+    }
 
     let (scoped, _viewer) = viewer_fixture::bypass(&pool).await;
     let (mut conn, _lease) = scoped
@@ -3438,26 +3471,39 @@ async fn the_one_off_pass_finds_and_deletes_centroids_left_by_an_earlier_seal(po
         .await
         .expect("maintenance connection");
 
-    let found = PrivatizationRepository::sealed_only_cluster_centroids_conn(&mut conn, None)
+    let want: Vec<SealedMemberCluster> = [(0, 1, 1), (1, 1, 2), (2, 0, 1)]
+        .into_iter()
+        .map(|(cluster_id, centroids, memberships)| SealedMemberCluster {
+            cluster_run_id: CLUSTER_RUN,
+            cluster_id,
+            centroids,
+            memberships,
+        })
+        .collect();
+    let found = PrivatizationRepository::clusters_with_sealed_members_conn(&mut conn, None)
         .await
         .expect("the dry-run read");
+    assert_eq!(found, want);
     assert_eq!(
-        found,
-        vec![(CLUSTER_RUN, 0)],
-        "the read names cluster 0 only"
-    );
-    assert_eq!(
-        clusters_with_a_centroid(&pool).await,
-        vec![0, 1],
+        (
+            clusters_with_a_centroid(&pool).await,
+            cluster_members(&pool).await.len()
+        ),
+        (vec![0, 1, 3], 5),
         "the read writes nothing"
     );
 
     let deleted =
-        PrivatizationRepository::delete_sealed_only_cluster_centroids_conn(&mut conn, None)
+        PrivatizationRepository::delete_clusters_with_sealed_members_conn(&mut conn, None)
             .await
             .expect("the delete");
-    assert_eq!(deleted, vec![(CLUSTER_RUN, 0)]);
-    assert_eq!(clusters_with_a_centroid(&pool).await, vec![1]);
+    assert_eq!(deleted, want, "the delete reports what the read did");
+    assert_eq!(clusters_with_a_centroid(&pool).await, vec![3]);
+    assert_eq!(cluster_members(&pool).await, vec![(3, apart)]);
+    let again = PrivatizationRepository::delete_clusters_with_sealed_members_conn(&mut conn, None)
+        .await
+        .expect("the second delete");
+    assert!(again.is_empty(), "{again:?}");
 }
 
 // =========================================================================

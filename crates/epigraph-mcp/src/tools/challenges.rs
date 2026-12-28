@@ -459,6 +459,9 @@ pub async fn resolve_challenge(
     )
     .await
     .map_err(|e| {
+        if e.is_lock_conflict_refusal() {
+            return crate::errors::internal_error(e);
+        }
         // Migration 471's refusals, in their own words.
         if let epigraph_db::DbError::Refused { message, .. } = &e {
             return McpError {

@@ -101,7 +101,8 @@ async fn scoped(pool: &PgPool, harness: Harness) -> ScopedPool {
 
 impl Doors {
     async fn open(pool: &PgPool, harness: Harness) -> Self {
-        let state = AppState::with_scoped_pool(scoped(pool, harness).await, ApiConfig::default());
+        let state = AppState::with_scoped_pool(scoped(pool, harness).await, ApiConfig::default())
+            .with_dev_jwt_fallback();
         state
             .load_entity_type_cache()
             .await

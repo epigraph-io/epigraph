@@ -17,6 +17,7 @@ use common::build_scoped_test_server;
 use epigraph_db::visibility::Viewer;
 use epigraph_db::{ScopedPool, SessionGucMode};
 use epigraph_mcp::tools::memory::{__test_only::recall_with_pgvec, recall};
+use epigraph_mcp::tools::recall::{__test_only::recall_with_context_with_pgvec, claim_context};
 use epigraph_mcp::EpiGraphMcpFull;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -226,4 +227,50 @@ async fn a_failed_claim_read_fails_the_call(pool: PgPool) {
         .await;
     let message = broken.expect_err("a failed claim read must fail the call");
     assert!(!message.contains("broken_by_test"), "{message}");
+}
+
+/// A failed read of the review states (migration 417) serves the page without
+/// marks and is named, by `recall` and by `recall_with_context`, whose corpus
+/// scope is read after it in the same transaction. The read is the only one of
+/// either page that compares an enum with `<>`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_candidate_state_read_keeps_the_page_and_is_named(pool: PgPool) {
+    let page = Page::new(&pool).await;
+    let vector = format!("[{}]", vec!["0.1"; 1536].join(","));
+    sqlx::query("UPDATE claims SET embedding = $1::vector")
+        .bind(&vector)
+        .execute(&pool)
+        .await
+        .expect("embed the claims");
+    let context = || async {
+        let params = json!({ "query": "quorbulator", "min_truth": 0.0, "limit": 10 });
+        let params = serde_json::from_value(params).expect("params");
+        let out =
+            recall_with_context_with_pgvec(&page.server, &page.viewer, params, 1536, &vector).await;
+        common::first_text(&out.expect("recall_with_context"))
+    };
+    for env in [
+        page.recall(&json!({}), None).await.expect("recall"),
+        context().await,
+    ] {
+        assert_eq!(hits(&env), 2, "{env}");
+        assert!(env.get("degraded").is_none(), "{env}");
+    }
+    sqlx::query("REVOKE EXECUTE ON FUNCTION enum_ne(anyenum, anyenum) FROM PUBLIC")
+        .execute(&pool)
+        .await
+        .expect("refuse the comparison");
+    let recalled = page.recall(&json!({}), None).await;
+    assert_degraded(
+        &recalled.expect("degrades, does not fail"),
+        &json!(["candidate_state"]),
+    );
+    let env = context().await;
+    assert_degraded(&env, &json!(["candidate_state"]));
+    assert!(env["corpus_scope"].is_object(), "{env}");
+    let params = json!({ "claim_id": env["results"][0]["paragraph_id"] });
+    let params = serde_json::from_value(params).expect("params");
+    let one = claim_context(&page.server, &page.viewer, params).await;
+    let one = common::first_text(&one.expect("claim_context"));
+    assert_eq!(one["degraded"], json!(["candidate_state"]), "{one}");
 }

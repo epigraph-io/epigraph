@@ -210,6 +210,7 @@ use uuid::Uuid;
 
 use crate::errors::DbError;
 use crate::repos::claim::KeysetPosition;
+use crate::repos::seal_ledger;
 use crate::visibility::Viewer;
 
 /// Edge relationships that point at CONTAINERS rather than at restated content.
@@ -1286,7 +1287,7 @@ pub const PRIVATIZATION_LOCK_KEY: &str = "epigraph.privatization";
 /// commit's TCB shape ([`PrivatizationRepository::seal_commit_rows_conn`]) and the
 /// mutation ([`PrivatizationRepository::seal_claims_conn`]) all apply it, so the
 /// set served, the set the commit must cover and the set sealed are one set.
-const SEAL_EVIDENCE_OWNER_PREDICATE: &str = "e.owner_group_id = c.owner_group_id";
+pub(crate) const SEAL_EVIDENCE_OWNER_PREDICATE: &str = "e.owner_group_id = c.owner_group_id";
 
 /// The key under which a seal manifest carries an evidence row's
 /// `evidence.content_hash` (lowercase hex) inside that row's `properties`.
@@ -1395,27 +1396,56 @@ pub fn split_unsealed_evidence_properties(
 /// it `NOT NULL`, and an INSERT written from the plan would fail at runtime.
 const SEALED_PRIVACY_TIER: &str = "fully_private";
 
-/// The `sealed_only` CTE of
-/// [`PrivatizationRepository::sealed_only_cluster_centroids_conn`] and its
-/// DELETE twin, ONE text so the dry run and the delete cannot disagree. `$1`
-/// is a `uuid[]` narrowing the sealed members looked at, or NULL for all.
-const SEALED_ONLY_CLUSTERS: &str = "\
-    WITH touched AS ( \
+/// The `touched` CTE of
+/// [`PrivatizationRepository::clusters_with_sealed_members_conn`] and its
+/// DELETE twin, ONE text so the dry run and the delete cannot disagree: the
+/// clusters with a sealed member. `$1` is a `uuid[]` narrowing the sealed
+/// members looked at, or NULL for all.
+const CLUSTERS_WITH_SEALED_MEMBERS: &str = "\
+    WITH touched AS MATERIALIZED ( \
         SELECT DISTINCT m.cluster_run_id, m.cluster_id \
           FROM public.claim_clusters m \
           JOIN public.claim_encryption ce ON ce.claim_id = m.claim_id \
          WHERE $1::uuid[] IS NULL OR m.claim_id = ANY($1::uuid[]) \
-    ), \
-    sealed_only AS ( \
-        SELECT t.cluster_run_id, t.cluster_id \
-          FROM touched t \
-         WHERE NOT EXISTS ( \
-                 SELECT 1 FROM public.claim_clusters o \
-                  WHERE o.cluster_run_id = t.cluster_run_id \
-                    AND o.cluster_id = t.cluster_id \
-                    AND NOT EXISTS (SELECT 1 FROM public.claim_encryption e \
-                                     WHERE e.claim_id = o.claim_id)) \
     )";
+
+/// The tables [`PrivatizationRepository::delete_clusters_with_sealed_members_conn`]
+/// deletes from, whole clusters at a time: rows of claims that are not sealed
+/// go too. Named in the seal preview (`routes::privatization::SEAL_DESTROYS`).
+pub const SEAL_DELETE_CLUSTER_TABLES: &[&str] = &["cluster_centroids", "claim_clusters"];
+
+/// One k-means cluster with a sealed member, and what is stored of it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct SealedMemberCluster {
+    /// The clustering run.
+    pub cluster_run_id: Uuid,
+    /// The cluster's id in that run.
+    pub cluster_id: i32,
+    /// Its `cluster_centroids` rows (one, or none).
+    pub centroids: i64,
+    /// Its `claim_clusters` rows: every member's, sealed or not.
+    pub memberships: i64,
+}
+
+/// The condition of
+/// [`PrivatizationRepository::centroids_above_their_members_conn`] and its DELETE
+/// twin over `cluster_centroids cc`, ONE text so the dry run and the delete cannot
+/// disagree.
+const CENTROID_ABOVE_ITS_MEMBERS: &str = "\
+    (SELECT count(*) FROM public.claim_clusters m \
+      WHERE m.cluster_run_id = cc.cluster_run_id AND m.cluster_id = cc.cluster_id) \
+    < GREATEST(cc.claim_count, 1)";
+
+/// A stored k-means centroid that stands for more claims than its cluster has.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct CentroidAboveItsMembers {
+    /// The clustering run.
+    pub cluster_run_id: Uuid,
+    /// The cluster's id in that run.
+    pub cluster_id: i32,
+    /// `cluster_centroids.claim_count`, as the last assignment of the run set it.
+    pub claim_count: i32,
+}
 
 /// Derived tables whose rows are DELETED rather than encrypted on seal.
 ///
@@ -1475,7 +1505,8 @@ pub struct SealManifestItem {
     pub content: String,
     /// `claims.labels`.
     pub labels: Vec<String>,
-    /// `claims.properties`.
+    /// `claims.properties`, carrying the claim's provenance-ledger rows
+    /// ([`crate::repos::seal_ledger`]).
     pub properties: serde_json::Value,
     /// Every `claim_versions` row for this claim.
     pub versions: Vec<SealManifestVersion>,
@@ -1588,7 +1619,8 @@ pub struct UnsealCommitItem {
     pub content_hash: Vec<u8>,
     /// The restored `claims.labels`.
     pub labels: Vec<String>,
-    /// The restored `claims.properties`.
+    /// The restored `claims.properties`, whole as the seal manifest served
+    /// them: the ledger rows they carry are restored too.
     pub properties: serde_json::Value,
     /// The restored `claim_versions` rows.
     pub versions: Vec<UnsealCommitVersion>,
@@ -4692,6 +4724,7 @@ impl PrivatizationRepository {
         after: Option<Uuid>,
         limit: i64,
         only: Option<&[Uuid]>,
+        signer: Option<crate::repos::EdgeSigningKey<'_>>,
     ) -> Result<Vec<SealManifestItem>, DbError> {
         let sql = viewer.splice(
             r"
@@ -4722,7 +4755,7 @@ impl PrivatizationRepository {
             .fetch_all(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
-        Self::seal_manifest_items_conn(conn, heads, "").await
+        Self::seal_manifest_items_conn(conn, heads, "", signer).await
     }
 
     /// The same rows a manifest page serves for `claim_ids`, read again by the
@@ -4739,6 +4772,7 @@ impl PrivatizationRepository {
     pub async fn seal_commit_rows_conn(
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
+        signer: Option<crate::repos::EdgeSigningKey<'_>>,
     ) -> Result<Vec<SealManifestItem>, DbError> {
         let heads = sqlx::query_as::<_, SealManifestHead>(
             "SELECT c.id, c.content, c.labels, c.properties \
@@ -4748,16 +4782,34 @@ impl PrivatizationRepository {
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
-        Self::seal_manifest_items_conn(conn, heads, "FOR NO KEY UPDATE").await
+        Self::seal_manifest_items_conn(conn, heads, "FOR NO KEY UPDATE", signer).await
     }
 
-    /// Add the version and evidence rows to `heads`. `lock` is a row-locking
+    /// [`seal_ledger::ledger_proof_refusal_conn`] as an error.
+    async fn require_ledger_proof_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+        signer: Option<crate::repos::EdgeSigningKey<'_>>,
+    ) -> Result<(), DbError> {
+        match seal_ledger::ledger_proof_refusal_conn(conn, claim_ids, signer).await? {
+            None => Ok(()),
+            Some(message) => Err(DbError::Refused {
+                kind: crate::errors::RefusalKind::State,
+                message,
+            }),
+        }
+    }
+
+    /// Add the version, evidence and provenance-ledger rows to `heads`, the last
+    /// inside the claim's `properties`, signed by `signer`
+    /// ([`crate::repos::seal_ledger`]). `lock` is a row-locking
     /// clause, or empty; one body serves the manifest and the commit so the two
     /// cannot come to describe different sets of columns.
     async fn seal_manifest_items_conn(
         conn: &mut PgConnection,
         heads: Vec<SealManifestHead>,
         lock: &'static str,
+        signer: Option<crate::repos::EdgeSigningKey<'_>>,
     ) -> Result<Vec<SealManifestItem>, DbError> {
         if heads.is_empty() {
             return Ok(Vec::new());
@@ -4810,13 +4862,31 @@ impl PrivatizationRepository {
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
 
+        // After the evidence rows are locked (at the commit), so no ledger row
+        // about them, or about the claims, can be added from here on.
+        let mut ledger: std::collections::HashMap<Uuid, Vec<seal_ledger::LedgerRow>> =
+            std::collections::HashMap::new();
+        for (claim_id, row) in seal_ledger::ledger_rows_conn(conn, &claim_ids).await? {
+            ledger.entry(claim_id).or_default().push(row);
+        }
+        if !ledger.is_empty() {
+            Self::require_ledger_proof_conn(conn, &claim_ids, signer).await?;
+        }
+
         Ok(heads
             .into_iter()
             .map(|(claim_id, content, labels, properties)| SealManifestItem {
                 claim_id,
                 content,
                 labels,
-                properties,
+                properties: seal_ledger::fold_ledger_rows(
+                    &properties,
+                    &seal_ledger::prove_ledger_rows(
+                        claim_id,
+                        ledger.remove(&claim_id).unwrap_or_default(),
+                        signer,
+                    ),
+                ),
                 versions: versions
                     .iter()
                     .filter(|(cid, ..)| *cid == claim_id)
@@ -4849,55 +4919,56 @@ impl PrivatizationRepository {
             .collect())
     }
 
-    /// The `(cluster_run_id, cluster_id)` pairs whose `cluster_centroids` row
-    /// a seal must not leave behind (backlog 06cdffaa), ordered. Reads only.
+    /// The k-means clusters with a sealed member (backlog 06cdffaa), ordered,
+    /// with the number of rows stored of each. Reads only.
     ///
-    /// A pair qualifies when a sealed claim (one with a `claim_encryption`
-    /// row) is a `claim_clusters` member of it AND every member of it is
-    /// sealed. `claims` narrows the sealed members looked at to those ids;
-    /// `None` looks at every sealed claim, which is the one-off pass for
-    /// claims sealed before the seal cleared clusters (the operator runs it
-    /// as `epigraph-operator privatization purge-sealed-centroids`).
+    /// ONE sealed member is enough (one with a `claim_encryption` row), however
+    /// many members are not sealed. `claims` narrows the sealed members looked
+    /// at to those ids; `None` looks at every sealed claim, which is the
+    /// one-off pass for claims sealed before (the operator runs it as
+    /// `epigraph-operator privatization purge-sealed-centroids`).
     ///
-    /// # Why delete, and why only these
+    /// # Why the whole cluster goes
     ///
     /// `cluster_centroids` (migrations 001, 027, 222) holds a k-means centroid
     /// per cluster of a clustering run: `umap_centroid`, a mean of member
     /// points in `scripts/cluster_claims.py`'s 32-d UMAP space, plus the
     /// legacy padded `centroid` and `centroid_3072`. It carries no tenancy
-    /// column and no policy. For a cluster whose members are all sealed, the
-    /// centroid is a projection of sealed vectors alone, and of ONE sealed
-    /// vector exactly when that is the cluster's only point. It cannot be
-    /// recomputed without the sealed members as the theme centroids are
-    /// (step 2b): the members' UMAP coordinates are not stored, and the fit
-    /// was over a sample nothing records. Nor can it be nulled: 222's CHECK
-    /// `cluster_centroids_has_a_centroid` requires one centroid column. So
-    /// the row is deleted; the script's `assign` maps a run with a deleted
-    /// cluster by its stored ids (same change), and a re-seed rebuilds it
-    /// from embedded claims only (a sealed claim has none).
+    /// column and no policy, and the sealed member's point is part of the
+    /// mean. It cannot be recomputed without the sealed members as the theme
+    /// centroids are (step 2b): the members' UMAP coordinates are not stored,
+    /// and the fit was over a sample nothing records. Nor can it be nulled:
+    /// 222's CHECK `cluster_centroids_has_a_centroid` requires one centroid
+    /// column. So the row is deleted.
     ///
-    /// Residuals, not closed here:
-    /// - a cluster that keeps an unsealed member keeps its centroid, with
-    ///   the sealed points still averaged in (diluted, not removed). Whether
-    ///   to drop those too is an operator decision;
-    /// - `claim_clusters` is `UNIQUE (claim_id)`, so a claim's membership in
-    ///   an OLDER run was overwritten when a later run assigned it: such a
-    ///   run's centroids are not linked to the sealed claim and are not found.
+    /// The cluster's `claim_clusters` rows go with it, those of its unsealed
+    /// members too: each states a distance to the deleted centroid and names a
+    /// cluster that is no longer one. `cluster_claims.py --assign-only --resume
+    /// --run-id <run>` gives the unsealed members the nearest cluster the run
+    /// has left (it maps a run with a deleted cluster by its stored ids); a
+    /// sealed claim has no embedding and gets none. Run it before
+    /// `project_to_themes.py`, which reads the memberships.
+    ///
+    /// This finds a cluster through its members as they are now. A centroid whose
+    /// members moved on is [`Self::centroids_above_their_members_conn`]'s.
     ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault.
-    pub async fn sealed_only_cluster_centroids_conn(
+    pub async fn clusters_with_sealed_members_conn(
         conn: &mut PgConnection,
         claims: Option<&[Uuid]>,
-    ) -> Result<Vec<(Uuid, i32)>, DbError> {
-        sqlx::query_as::<_, (Uuid, i32)>(&format!(
-            "{SEALED_ONLY_CLUSTERS} \
-             SELECT cc.cluster_run_id, cc.cluster_id \
-               FROM public.cluster_centroids cc \
-               JOIN sealed_only s \
-                 ON s.cluster_run_id = cc.cluster_run_id AND s.cluster_id = cc.cluster_id \
-              ORDER BY cc.cluster_run_id, cc.cluster_id"
+    ) -> Result<Vec<SealedMemberCluster>, DbError> {
+        sqlx::query_as(&format!(
+            "{CLUSTERS_WITH_SEALED_MEMBERS} \
+             SELECT t.cluster_run_id, t.cluster_id, \
+                    (SELECT count(*) FROM public.cluster_centroids cc \
+                      WHERE cc.cluster_run_id = t.cluster_run_id \
+                        AND cc.cluster_id = t.cluster_id) AS centroids, \
+                    (SELECT count(*) FROM public.claim_clusters m \
+                      WHERE m.cluster_run_id = t.cluster_run_id \
+                        AND m.cluster_id = t.cluster_id) AS memberships \
+               FROM touched t ORDER BY t.cluster_run_id, t.cluster_id"
         ))
         .bind(claims)
         .fetch_all(&mut *conn)
@@ -4905,35 +4976,102 @@ impl PrivatizationRepository {
         .map_err(|source| DbError::QueryFailed { source })
     }
 
-    /// DELETE the `cluster_centroids` rows
-    /// [`Self::sealed_only_cluster_centroids_conn`] reports, in the caller's
-    /// transaction, and return their pairs, ordered. Step 2c of
-    /// [`Self::seal_claims_conn`] calls it with the claims it sealed.
+    /// DELETE the `cluster_centroids` and `claim_clusters` rows of the clusters
+    /// [`Self::clusters_with_sealed_members_conn`] reports, in the caller's
+    /// transaction, and return the clusters with the rows deleted, ordered.
+    /// Step 2c of [`Self::seal_claims_conn`] calls it with the claims it sealed.
     ///
-    /// Needs DELETE on `cluster_centroids`, which 070 does not grant
+    /// The memberships are how the stored labels of these clusters, and of
+    /// their runs, are found ([`crate::repos::seal_map_rows`]): clear the labels
+    /// first.
+    ///
+    /// Needs DELETE on both tables, which 070 does not grant
     /// `epigraph_maintenance` (like DELETE on the tables step 7 empties): the
     /// seal, and this pass under `--apply`, run as the table owner.
     ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault (`42501` without the DELETE grant).
-    pub async fn delete_sealed_only_cluster_centroids_conn(
+    pub async fn delete_clusters_with_sealed_members_conn(
         conn: &mut PgConnection,
         claims: Option<&[Uuid]>,
-    ) -> Result<Vec<(Uuid, i32)>, DbError> {
-        let mut deleted = sqlx::query_as::<_, (Uuid, i32)>(&format!(
-            "{SEALED_ONLY_CLUSTERS} \
-             DELETE FROM public.cluster_centroids cc \
-              USING sealed_only s \
-              WHERE s.cluster_run_id = cc.cluster_run_id AND s.cluster_id = cc.cluster_id \
-             RETURNING cc.cluster_run_id, cc.cluster_id"
+    ) -> Result<Vec<SealedMemberCluster>, DbError> {
+        // One statement, so both DELETEs and `touched` read one snapshot: the
+        // memberships are what `touched` is computed from.
+        sqlx::query_as(&format!(
+            "{CLUSTERS_WITH_SEALED_MEMBERS}, \
+             gone_centroids AS ( \
+                 DELETE FROM public.cluster_centroids cc USING touched t \
+                  WHERE cc.cluster_run_id = t.cluster_run_id AND cc.cluster_id = t.cluster_id \
+                 RETURNING cc.cluster_run_id, cc.cluster_id \
+             ), \
+             gone_members AS ( \
+                 DELETE FROM public.claim_clusters m USING touched t \
+                  WHERE m.cluster_run_id = t.cluster_run_id AND m.cluster_id = t.cluster_id \
+                 RETURNING m.cluster_run_id, m.cluster_id \
+             ) \
+             SELECT t.cluster_run_id, t.cluster_id, \
+                    (SELECT count(*) FROM gone_centroids g \
+                      WHERE g.cluster_run_id = t.cluster_run_id \
+                        AND g.cluster_id = t.cluster_id) AS centroids, \
+                    (SELECT count(*) FROM gone_members g \
+                      WHERE g.cluster_run_id = t.cluster_run_id \
+                        AND g.cluster_id = t.cluster_id) AS memberships \
+               FROM touched t ORDER BY t.cluster_run_id, t.cluster_id"
         ))
         .bind(claims)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|source| DbError::QueryFailed { source })?;
-        deleted.sort_unstable();
-        Ok(deleted)
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// The `cluster_centroids` rows whose cluster has fewer `claim_clusters` rows
+    /// than `claim_count` says, or none, ordered. Reads only.
+    ///
+    /// An assignment sets `claim_count` to the memberships it wrote, and a claim
+    /// has one membership over all runs, so a lower count means that members
+    /// were moved to another cluster or run, or are gone, and the centroid is no
+    /// longer the mean of its members.
+    ///
+    /// Assigning the run again sets `claim_count` anew: look before that, not
+    /// after.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn centroids_above_their_members_conn(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<CentroidAboveItsMembers>, DbError> {
+        sqlx::query_as(&format!(
+            "SELECT cc.cluster_run_id, cc.cluster_id, cc.claim_count \
+               FROM public.cluster_centroids cc WHERE {CENTROID_ABOVE_ITS_MEMBERS} \
+              ORDER BY cc.cluster_run_id, cc.cluster_id"
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// DELETE the rows [`Self::centroids_above_their_members_conn`] reports, in
+    /// the caller's transaction, and return them, ordered. The memberships that
+    /// are left stay. Needs DELETE on `cluster_centroids`, as
+    /// [`Self::delete_clusters_with_sealed_members_conn`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault (`42501` without the DELETE grant).
+    pub async fn delete_centroids_above_their_members_conn(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<CentroidAboveItsMembers>, DbError> {
+        sqlx::query_as(&format!(
+            "WITH gone AS ( \
+                 DELETE FROM public.cluster_centroids cc WHERE {CENTROID_ABOVE_ITS_MEMBERS} \
+                 RETURNING cc.cluster_run_id, cc.cluster_id, cc.claim_count \
+             ) SELECT * FROM gone ORDER BY cluster_run_id, cluster_id"
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
     }
 
     /// THE SEAL MUTATION. The whole §6.5.4 TCB, in the caller's transaction.
@@ -4979,9 +5117,9 @@ impl PrivatizationRepository {
     ///    the theme. The theme's label is left as it is, and the ids of the
     ///    themes the seal touched are recorded for a maintenance relabel
     ///    ([`SEAL_THEMES_TOUCHED_EVENT`], backlog ab53f23d).
-    ///    Step 2c deletes the `cluster_centroids` row of every clustering
-    ///    run's cluster whose members are all sealed (backlog 06cdffaa,
-    ///    [`Self::delete_sealed_only_cluster_centroids_conn`]).
+    ///    Step 2c deletes the centroid and the memberships of every clustering
+    ///    run's cluster that has one of these claims as a member (backlog
+    ///    06cdffaa, [`Self::delete_clusters_with_sealed_members_conn`]).
     /// 3. `claim_version_encryption` + 4. `claim_versions` — the complete
     ///    plaintext version history, which is the survivor §6.5.4 names first.
     /// 5. `evidence_encryption` + 6. `evidence` — including
@@ -4991,6 +5129,9 @@ impl PrivatizationRepository {
     ///    selected by one read first, whatever evidence the commit names.
     ///    Then the rows of [`SEAL_DELETE_EVIDENCE_TABLES`] for the same
     ///    evidence, which the blanking UPDATE does not reach.
+    ///    Statement 6b then puts the provenance ledger's rows about the claim
+    ///    and that evidence in their sealed form
+    ///    ([`crate::repos::seal_ledger`], migration 519).
     /// 7. The derived-extraction DELETEs, over
     ///    [`SEAL_DELETE_TABLES`], keeping the writer-owned rows of
     ///    [`SEAL_KEEPS_WRITER_OWNED`] (an outsider's challenge, ruling R-5).
@@ -5377,19 +5518,16 @@ impl PrivatizationRepository {
         }
 
         // 2c. The k-means cluster channel (backlog 06cdffaa). See
-        //     [`Self::delete_sealed_only_cluster_centroids_conn`]: the
-        //     centroid row of every clustering run's cluster whose members are
-        //     all sealed now goes, because a one-member cluster's centroid IS
-        //     the projection of the sealed vector and `cluster_centroids` has
-        //     no tenancy that would hide it. Statement 1 already wrote this
-        //     commit's `claim_encryption` rows, so a cluster this seal empties
-        //     of unsealed members is found here.
-        let cleared = Self::delete_sealed_only_cluster_centroids_conn(conn, Some(&sealed)).await?;
+        //     [`Self::clusters_with_sealed_members_conn`]: the centroid of every
+        //     cluster one of these claims is a member of averages its vector,
+        //     so the centroid goes, with every `claim_clusters` row of the
+        //     cluster. After 1b, which finds the labels through those rows.
+        let cleared = Self::delete_clusters_with_sealed_members_conn(conn, Some(&sealed)).await?;
         if !cleared.is_empty() {
             tracing::info!(
                 clusters = ?cleared,
-                "this seal's transaction deletes the centroids of these (run, cluster) pairs, \
-                 whose every member is sealed (if it commits)"
+                "this seal's transaction deletes the centroids and memberships of these clusters, \
+                 which have a sealed member (if it commits)"
             );
         }
 
@@ -5543,6 +5681,11 @@ impl PrivatizationRepository {
                 .map_err(|source| DbError::QueryFailed { source })?;
             }
         }
+
+        // 6b. The provenance ledger's rows about these claims and this evidence,
+        //     whose values are in the ciphertext of statement 1.
+        Self::require_ledger_proof_conn(conn, &sealed, attest).await?;
+        seal_ledger::seal_ledger_rows_conn(conn, &sealed).await?;
 
         // 7. The derived extractions. Deleted, not encrypted. EXCEPT an
         //    outsider's challenge (ruling R-5): see [`SEAL_KEEPS_WRITER_OWNED`].
@@ -5779,7 +5922,8 @@ impl PrivatizationRepository {
     ///
     /// # Every statement is bound to `group_id` or to a restored claim
     ///
-    /// The server cannot verify the plaintext it is handed: `content_hash` is
+    /// But for the ledger rows (below), the server cannot verify the plaintext
+    /// it is handed: `content_hash` is
     /// BLAKE3 over the CIPHERTEXT on the seal path, the route's unseal-side hash
     /// check is self-consistent by construction, and the key that would settle
     /// the question is one the server never holds. The scoping predicates are
@@ -5822,6 +5966,15 @@ impl PrivatizationRepository {
     /// the stash (a `claim_signature_revocations` row for the sealed form or
     /// for the stashed original) comes back unsigned: restoring would undo the
     /// revocation.
+    ///
+    /// # The provenance ledger IS restored
+    ///
+    /// Every ledger row the seal put in its sealed form gets back the payload
+    /// and digest the properties carried ([`crate::repos::seal_ledger`]). They
+    /// must carry the seal's own signature over them, checked before anything
+    /// is written (`DbError::Refused`, state). If they do not cover all of the
+    /// rows, the call is refused (`DbError::Conflict`) after its first writes:
+    /// the caller must roll back.
     ///
     /// # What unseal does NOT restore
     ///
@@ -5872,8 +6025,17 @@ impl PrivatizationRepository {
             .iter()
             .map(|i| serde_json::Value::from(i.labels.clone()))
             .collect();
-        let properties: Vec<serde_json::Value> =
-            items.iter().map(|i| i.properties.clone()).collect();
+        // The seal folded the claims' ledger rows into the encrypted properties;
+        // split them back out.
+        let mut properties: Vec<serde_json::Value> = Vec::with_capacity(items.len());
+        let mut carried = std::collections::HashMap::with_capacity(items.len());
+        for item in &items {
+            let (own, rows) = seal_ledger::split_ledger_rows(&item.properties);
+            properties.push(own);
+            carried.insert(item.claim_id, rows);
+        }
+        // Before the first write: the claim rows still name the seal's signer.
+        seal_ledger::verify_carried_conn(conn, group_id, &carried).await?;
 
         // Bounded to rows that carry a ciphertext row BOUND TO THIS GROUP, so an
         // unseal can neither rewrite a claim that was never sealed nor reach a
@@ -6069,6 +6231,15 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
         }
+
+        // The provenance ledger, while the ciphertext rows are still there:
+        // migration 519 admits the change only for a sealed record.
+        let ledger: Vec<(Uuid, seal_ledger::LedgerRow)> = carried
+            .into_iter()
+            .filter(|(claim_id, _)| restored.contains(claim_id))
+            .flat_map(|(claim_id, c)| c.rows.into_iter().map(move |row| (claim_id, row)))
+            .collect();
+        seal_ledger::restore_ledger_rows_conn(conn, &restored, &ledger).await?;
 
         // The ciphertext rows go LAST. `claim_encryption` is the predicate the
         // claims UPDATE above bounds itself on, and it is also what

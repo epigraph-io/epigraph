@@ -359,8 +359,9 @@ impl ClaimRepository {
     }
 
     /// [`Self::mark_duplicate_act_conn`] with the caller's
-    /// [`DuplicateProvenance`]. Returns the id of the `same_as` identity edge
-    /// the act wrote.
+    /// [`DuplicateProvenance`]. Returns the `same_as` identity edge the act
+    /// wrote, and whether the reason was withheld: with either claim sealed the
+    /// act stands and the edge records that a reason was given, not its text.
     ///
     /// The identity edge is attested at INSERT by `key` (backlog `dae795f8`):
     /// the request transport's own key (the MCP server's, the API's), never
@@ -375,13 +376,12 @@ impl ClaimRepository {
         dup: ClaimId,
         canonical: ClaimId,
         provenance: &DuplicateProvenance,
-    ) -> Result<Uuid, DbError> {
+    ) -> Result<MarkedDuplicate, DbError> {
         use sqlx::Acquire;
         let dup_uuid: Uuid = dup.into();
         let canon_uuid: Uuid = canonical.into();
         let mut tx = conn.begin().await?;
-        let identity_edge =
-            mark_duplicate_act(&mut tx, key, dup_uuid, canon_uuid, provenance).await?;
+        let marked = mark_duplicate_act(&mut tx, key, dup_uuid, canon_uuid, provenance).await?;
         let foreign_private_canonical: bool = sqlx::query_scalar(
             r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
             SELECT NOT public.epigraph_session_is_privileged_writer()
@@ -469,7 +469,7 @@ impl ClaimRepository {
             });
         }
         tx.commit().await?;
-        Ok(identity_edge)
+        Ok(marked)
     }
 
     /// Lock every claim a batch of dedup acts is about to mark, and the
@@ -506,8 +506,9 @@ impl ClaimRepository {
     /// `DbError::NotFound` for a source missing (or not writable) under the
     /// lock; `DbError::Refused` of kind `State` naming the first source, in id
     /// order, that is no longer current or now supersedes a claim, or the
-    /// locked canonical when it is no longer current; `DbError::QueryFailed`
-    /// on a failed statement.
+    /// locked canonical when it is no longer current, or any of them that is
+    /// waiting for review or was rejected; `DbError::QueryFailed` on a failed
+    /// statement.
     pub async fn lock_dedup_sources_conn(
         conn: &mut sqlx::PgConnection,
         dups: &[Uuid],
@@ -568,7 +569,8 @@ impl ClaimRepository {
                 Some((_, None, true)) => {}
             }
         }
-        Ok(())
+        // The canonical too: a candidate does not stand for committed claims.
+        retire::refuse_uncommitted_claims(&mut *conn, &lock_ids).await
     }
 
     /// The dedup's repair, as the administrative cascade runs it after the
@@ -1385,7 +1387,8 @@ async fn legacy_mark_refusal(
 /// The checks, the one `claims` UPDATE and the identity edge of a dedup's act.
 /// The callers ([`ClaimRepository::mark_duplicate_act_attributed_conn`],
 /// [`ClaimRepository::mark_duplicate_with_repair_attributed_conn`]) own the
-/// transaction. Returns the identity edge's id. The edge is attested at
+/// transaction. Returns the identity edge and whether the reason was withheld
+/// ([`either_sealed_conn`]). The edge is attested at
 /// INSERT by `key` when one is given (backlog `dae795f8`).
 async fn mark_duplicate_act(
     conn: &mut sqlx::PgConnection,
@@ -1393,7 +1396,7 @@ async fn mark_duplicate_act(
     dup_uuid: Uuid,
     canon_uuid: Uuid,
     provenance: &DuplicateProvenance,
-) -> Result<Uuid, DbError> {
+) -> Result<MarkedDuplicate, DbError> {
     use sqlx::Acquire;
     if dup_uuid == canon_uuid {
         // Input: a claim cannot be its own duplicate.
@@ -1407,15 +1410,21 @@ async fn mark_duplicate_act(
     // has to follow or refuse. A plain read, not FOR SHARE
     // (that would take the UPDATE policy on the caller's stamped session); a
     // concurrent retirement after it makes an ordinary chain, which the
-    // un-mark already orders.
-    let canon_current: Option<bool> = sqlx::query_scalar(
+    // un-mark already orders. It must also be COMMITTED (migration 417): a mark
+    // retires a claim, and only a claim that is part of the graph may stand in
+    // its place. No lock is needed for that either, since a committed claim
+    // stays committed.
+    let canon: Option<(bool, String)> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
-        SELECT COALESCE(is_current, true) FROM claims WHERE id = $1"#,
+        SELECT COALESCE(is_current, true), candidate_state::text FROM claims WHERE id = $1"#,
     )
     .bind(canon_uuid)
     .fetch_optional(&mut *conn)
     .await?;
-    match canon_current {
+    match canon
+        .as_ref()
+        .map(|(current, state)| (*current, state.as_str()))
+    {
         None => {
             return Err(DbError::NotFound {
                 entity: "Claim".into(),
@@ -1423,7 +1432,7 @@ async fn mark_duplicate_act(
             })
         }
         // State: the canonical was retired before this mark.
-        Some(false) => {
+        Some((false, _)) => {
             return Err(DbError::Refused {
                 kind: crate::RefusalKind::State,
                 message: format!(
@@ -1432,16 +1441,28 @@ async fn mark_duplicate_act(
                 ),
             })
         }
-        Some(true) => {}
+        Some((true, "committed")) => {}
+        Some((true, "candidate")) => return Err(DbError::waiting_candidate("claim", canon_uuid)),
+        // State: a rejected claim is a record, not part of the graph.
+        Some((true, _)) => {
+            return Err(DbError::Refused {
+                kind: crate::RefusalKind::State,
+                message: format!(
+                    "mark_duplicate: canonical {canon_uuid} was rejected in review, so no claim \
+                     can be marked a duplicate of it; nothing was written"
+                ),
+            })
+        }
     }
-    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+    let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(
         r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read is part of the mutation it guards, not a disclosure to a caller.
-        SELECT supersedes, COALESCE(is_current, true) FROM claims WHERE id = $1 FOR UPDATE"#,
+        SELECT supersedes, COALESCE(is_current, true), candidate_state = 'candidate'
+          FROM claims WHERE id = $1 FOR UPDATE"#,
     )
     .bind(dup_uuid)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((existing, dup_current)) = row else {
+    let Some((existing, dup_current, dup_waits)) = row else {
         return Err(DbError::NotFound {
             entity: "Claim".into(),
             id: dup_uuid,
@@ -1469,6 +1490,12 @@ async fn mark_duplicate_act(
             ),
         });
     }
+    if dup_waits {
+        // State: a claim waiting for review leaves the queue by a decision on
+        // it. A rejected claim may be marked: nothing on it moves onto the
+        // canonical (`repair_marked_duplicate`).
+        return Err(DbError::waiting_candidate("claim", dup_uuid));
+    }
     // Null both embedding columns in the same statement as is_current=false
     // so the CHECK constraint chk_deprecated_no_embedding (migration 052)
     // is not violated mid-transaction. Dropping it from semantic search is
@@ -1492,6 +1519,17 @@ async fn mark_duplicate_act(
         .bind(provenance.marked_by)
         .execute(&mut *conn)
         .await?;
+    // The caller's words about a sealed claim are not kept. Asked here, where
+    // the transaction holds the duplicate's row, and the canonical's key share
+    // through `supersedes`' foreign key: a seal of either that was in flight
+    // has committed.
+    let mut provenance = provenance.clone();
+    let reason_withheld = provenance.reason.is_some()
+        && either_sealed_conn(&mut *conn, [dup_uuid, canon_uuid]).await?;
+    if reason_withheld {
+        provenance.reason = None;
+        provenance.reason_withheld = Some(CLAIM_SEALED.to_string());
+    }
     // The identity, as a traversable and attributed graph fact: one `same_as`
     // edge duplicate -> canonical carrying who marked it, how and when.
     // `supersedes` stays the pointer readers already follow; the edge is what
@@ -1506,7 +1544,7 @@ async fn mark_duplicate_act(
     // endpoints), so it lands on the caller's stamped transaction with the act.
     // The repair's resource and collision clauses all exclude edges whose
     // other end is the canonical, so the edge stays on the duplicate.
-    let provenance_json = serde_json::to_value(provenance).map_err(|e| DbError::InvalidData {
+    let provenance_json = serde_json::to_value(&provenance).map_err(|e| DbError::InvalidData {
         reason: format!("mark_duplicate: provenance does not serialize: {e}"),
     })?;
     // The properties are built by the database on this transaction, exactly
@@ -1545,7 +1583,10 @@ async fn mark_duplicate_act(
     .await?;
     declare_dedup_identity(&mut sp, false).await?;
     sp.commit().await?;
-    Ok(edge)
+    Ok(MarkedDuplicate {
+        identity_edge: edge,
+        reason_withheld,
+    })
 }
 
 /// Declare [`DEDUP_IDENTITY_SETTING`] on `conn`'s transaction (`on`) or clear
@@ -1569,11 +1610,50 @@ async fn declare_dedup_identity(conn: &mut sqlx::PgConnection, on: bool) -> Resu
 /// See [`ClaimRepository::mark_duplicate_with_repair`]: without the two
 /// derived-record repairs below, the collision guards ORPHAN BBAs and the
 /// retarget STRANDS them.
+///
+/// # A rejected duplicate hands nothing over
+/// Its links, evidence and frames were never accepted (migration 417), so they
+/// stay on it: the canonical believes what it did before the mark. The state
+/// is final, so the deferred replay decides the same.
 async fn repair_marked_duplicate(
     conn: &mut sqlx::PgConnection,
     dup_uuid: Uuid,
     canon_uuid: Uuid,
 ) -> Result<DedupRepair, DbError> {
+    // The act's identity edge, which keys this repair's revert record (a
+    // mark made before identity edges existed has none).
+    let identity_edge: Option<Uuid> = sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+         SELECT id FROM edges
+          WHERE source_id = $1 AND source_type = 'claim'
+            AND target_id = $2 AND target_type = 'claim'
+            AND relationship = $3 AND valid_to IS NULL AND properties ? $4
+          ORDER BY created_at DESC, id DESC LIMIT 1"#,
+    )
+    .bind(dup_uuid)
+    .bind(canon_uuid)
+    .bind(DUPLICATE_IDENTITY_RELATIONSHIP)
+    .bind(DUPLICATE_IDENTITY_PROPERTY)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let rejected: bool = sqlx::query_scalar(
+        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
+         SELECT EXISTS (SELECT 1 FROM claims WHERE id = $1 AND candidate_state = 'rejected')"#,
+    )
+    .bind(dup_uuid)
+    .fetch_one(&mut *conn)
+    .await?;
+    if rejected {
+        return Ok(DedupRepair {
+            revert: DedupRevert {
+                identity_edge,
+                ..DedupRevert::default()
+            },
+            ..DedupRepair::default()
+        });
+    }
+
     // Migrate edges off the now-non-current duplicate onto the canonical
     // claim, mirroring supersede()'s edge migration — otherwise edges to/from
     // third claims dangle at a claim that no longer surfaces. Unlike supersede
@@ -1659,23 +1739,6 @@ async fn repair_marked_duplicate(
         .map(|s| (*s).to_string())
         .chain(step_record_types)
         .collect();
-
-    // The act's identity edge, which keys this repair's revert record (a
-    // mark made before identity edges existed has none).
-    let identity_edge: Option<Uuid> = sqlx::query_scalar(
-        r#"-- VISIBILITY-EXEMPT: WRITE path, on the privileged maintenance connection.
-         SELECT id FROM edges
-          WHERE source_id = $1 AND source_type = 'claim'
-            AND target_id = $2 AND target_type = 'claim'
-            AND relationship = $3 AND valid_to IS NULL AND properties ? $4
-          ORDER BY created_at DESC, id DESC LIMIT 1"#,
-    )
-    .bind(dup_uuid)
-    .bind(canon_uuid)
-    .bind(DUPLICATE_IDENTITY_RELATIONSHIP)
-    .bind(DUPLICATE_IDENTITY_PROPERTY)
-    .fetch_optional(&mut *conn)
-    .await?;
 
     // Drop incoming dup-edges whose migrated triple already exists on canonical.
     // Alias the outer table as `e` so the correlated subquery references

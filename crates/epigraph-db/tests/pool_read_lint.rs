@@ -101,13 +101,6 @@ const POOL_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          whether a row was written.",
     ),
     (
-        "claim.rs",
-        "update_labels",
-        "WRITE. Read-modify-write of `claims.labels` for one claim id under the write-side \
-         predicate; the `SELECT ... FROM claims` CTE feeds the UPDATE and carries an in-SQL \
-         VISIBILITY-EXEMPT marker; nothing it reads is returned to a caller.",
-    ),
-    (
         "cluster_neighborhood.rs",
         "write_neighborhood_edges",
         "WRITE. Inserts one theme's `neighborhood_edges` rows for one nightly run on the \

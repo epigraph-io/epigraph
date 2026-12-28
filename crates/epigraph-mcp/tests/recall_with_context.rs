@@ -2914,6 +2914,53 @@ async fn epistemic_edges_omit_retracted_edges(pool: PgPool) {
     );
 }
 
+/// The atom-atom bridge walks only edges in force, in each direction: a bridge
+/// retired through `valid_to` is not a link, one scheduled to end still is.
+#[sqlx::test(migrations = "../../migrations")]
+async fn atom_atom_links_omit_retired_edges(pool: PgPool) {
+    let fx = fixture::build(&pool).await;
+    let ours = fx.shared_atom;
+    let mut far = Vec::new();
+    for (outgoing, offset) in [
+        (true, "-1 second"),
+        (true, "1 hour"),
+        (false, "-1 second"),
+        (false, "1 hour"),
+    ] {
+        let atom = Uuid::new_v4();
+        fixture::insert_claim(&pool, fx.agent_id, atom, "far atom", 3, None).await;
+        let (s, t) = if outgoing { (ours, atom) } else { (atom, ours) };
+        fixture::insert_edge(&pool, s, "claim", t, "claim", "supports", None).await;
+        set_edge_valid_to(&pool, s, t, "supports", offset).await;
+        far.push(atom);
+    }
+
+    let ctx = fetch_batched_context(
+        &pool,
+        &viewerfx::public_viewer(&pool).await,
+        &[fx.paragraphs[0]],
+        8,
+        4,
+        4,
+    )
+    .await
+    .expect("fetch_batched_context");
+    let linked: Vec<Uuid> = ctx.atom_atom_links_by_atom[&ours]
+        .iter()
+        .map(|(atom, _)| *atom)
+        .collect();
+    let seen: Vec<bool> = far.iter().map(|a| linked.contains(a)).collect();
+    assert_eq!(
+        seen,
+        [false, true, false, true],
+        "outgoing retired, outgoing scheduled, incoming retired, incoming scheduled"
+    );
+    assert!(
+        linked.contains(&fx.paper_b_atom),
+        "the fixture's live bridge is still a link"
+    );
+}
+
 /// A superseded neighbour (`is_current = false`) is not live argument;
 /// `dispute_batch` already joins `src.is_current` for the same page.
 #[sqlx::test(migrations = "../../migrations")]
@@ -3945,4 +3992,100 @@ async fn omitted_centroid_dim_reads_1536_even_when_most_claims_carry_3072(pool: 
         "the claim written after the re-embed is the query's exact match and must be \
          the top hit; got {results:?}"
     );
+}
+
+/// Plant review states (migration 417): a committed row does not become a
+/// candidate by an UPDATE.
+async fn plant_candidate_states(pool: &PgPool, waiting: &[Uuid], rejected: &[Uuid]) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut *conn)
+        .await
+        .expect("triggers off");
+    sqlx::query("UPDATE claims SET candidate_state = 'candidate' WHERE id = ANY($1)")
+        .bind(waiting)
+        .execute(&mut *conn)
+        .await
+        .expect("plant the waiting claims");
+    sqlx::query(
+        "UPDATE claims SET candidate_state = 'rejected', candidate_decided_by = agent_id, \
+                candidate_decided_at = now(), candidate_reason = 'no' WHERE id = ANY($1)",
+    )
+    .bind(rejected)
+    .execute(&mut *conn)
+    .await
+    .expect("plant the rejected claims");
+    sqlx::query("RESET session_replication_role")
+        .execute(&mut *conn)
+        .await
+        .expect("triggers on");
+}
+
+/// Every claim of an answer that waits for review, or was rejected by one,
+/// says so, whether it is a hit or part of a hit's context; a committed one
+/// carries no `candidate_state`. `claim_context` marks the same claims.
+#[sqlx::test(migrations = "../../migrations")]
+async fn hits_and_their_context_mark_what_is_not_committed(pool: PgPool) {
+    use serde_json::{json, Value};
+    fn mark(rows: &Value, key: &str, id: Uuid) -> Value {
+        rows.as_array()
+            .unwrap_or_else(|| panic!("no rows: {rows}"))
+            .iter()
+            .find(|r| r[key] == json!(id))
+            .unwrap_or_else(|| panic!("no {id} by {key} in {rows}"))
+            .get("candidate_state")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+    let fx = fixture::build(&pool).await;
+    let [waiting, rejected, committed] = [fx.paragraphs[0], fx.paragraphs[1], fx.paragraphs[2]];
+    plant_candidate_states(
+        &pool,
+        &[waiting, fx.section],
+        &[rejected, fx.atom_solo, fx.other_section_paragraph],
+    )
+    .await;
+
+    let mut axis = vec!["0.0"; 1536];
+    axis[0] = "0.99";
+    let query = format!("[{}]", axis.join(","));
+    let viewer = viewerfx::public_viewer(&pool).await;
+    let mut contexts = Vec::new();
+    for (id, state) in [
+        (waiting, json!("candidate")),
+        (rejected, json!("rejected")),
+        (committed, Value::Null),
+    ] {
+        let hit = recall_row_for(&pool, diverse_params(false, None, None, 10), &query, id).await;
+        assert_eq!(mark(&json!([hit]), "paragraph_id", id), state);
+        let got = claim_context_as(&pool, &viewer, id).await.expect("context");
+        assert!(got.get("degraded").is_none(), "{got}");
+        assert_eq!(mark(&json!([got["context"]]), "paragraph_id", id), state);
+        contexts.push((id, hit));
+        contexts.push((id, got["context"].clone()));
+    }
+    for (id, context) in &contexts {
+        let section = json!([context["section"]]);
+        assert_eq!(mark(&section, "section_id", fx.section), json!("candidate"));
+        let siblings = &context["siblings"];
+        for (sibling, state) in [
+            (waiting, json!("candidate")),
+            (rejected, json!("rejected")),
+            (committed, Value::Null),
+        ] {
+            if sibling != *id {
+                assert_eq!(mark(siblings, "paragraph_id", sibling), state);
+            }
+        }
+        if *id == waiting {
+            let atoms = &context["atoms"];
+            assert_eq!(mark(atoms, "atom_id", fx.atom_solo), json!("rejected"));
+            assert_eq!(mark(atoms, "atom_id", fx.shared_atom), Value::Null);
+            let near = &context["neighbor_paragraphs"];
+            assert_eq!(
+                mark(near, "paragraph_id", fx.other_section_paragraph),
+                json!("rejected")
+            );
+        }
+    }
 }

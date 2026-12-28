@@ -350,7 +350,10 @@ async fn the_identity_edge_lands_on_the_app_role_and_is_hidden_from_a_stranger(p
     let (edge, seen_by_writer, seen_by_stranger) =
         fixture::as_role(&pool, "epigraph_app", |mut conn| async move {
             stamp(&mut conn, &p, w).await;
-            let edge = ClaimRepository::mark_duplicate_act_attributed_conn(
+            let epigraph_db::MarkedDuplicate {
+                identity_edge: edge,
+                ..
+            } = ClaimRepository::mark_duplicate_act_attributed_conn(
                 &mut conn,
                 None,
                 ClaimId::from_uuid(dup),

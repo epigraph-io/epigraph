@@ -552,7 +552,10 @@ async fn the_dedup_act_still_writes_its_identity_edge_unsigned_and_signed(pool: 
     let dup2 = fixture::seed_public_claim(&pool, w, "signed act: the duplicate").await;
     let canonical2 = fixture::seed_public_claim(&pool, w, "signed act: the canonical").await;
     let mut tx = pool.begin().await.expect("begin");
-    let edge = ClaimRepository::mark_duplicate_act_attributed_conn(
+    let epigraph_db::MarkedDuplicate {
+        identity_edge: edge,
+        ..
+    } = ClaimRepository::mark_duplicate_act_attributed_conn(
         &mut tx,
         Some(EdgeSigningKey {
             signer: &signer,
@@ -594,7 +597,10 @@ async fn the_dedup_act_still_writes_its_identity_edge_unsigned_and_signed(pool: 
     // committed, to check the stored signed row.
     assert!(identity_edges(&pool, dup2).await.is_empty());
     let mut tx = pool.begin().await.expect("begin");
-    let edge2 = ClaimRepository::mark_duplicate_act_attributed_conn(
+    let epigraph_db::MarkedDuplicate {
+        identity_edge: edge2,
+        ..
+    } = ClaimRepository::mark_duplicate_act_attributed_conn(
         &mut tx,
         Some(EdgeSigningKey {
             signer: &signer,

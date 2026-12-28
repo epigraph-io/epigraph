@@ -176,6 +176,7 @@ async fn find_bridge_candidates(
             JOIN comp l2 ON l2.node_id = c2x.id AND l2.label <> l1.label
             WHERE c2x.embedding IS NOT NULL
               AND c2x.is_current
+              AND c2x.candidate_state = 'committed'
               AND c2x.visibility = 'public'
               AND c2x.id > c1.id
               AND NOT EXISTS (
@@ -188,6 +189,7 @@ async fn find_bridge_candidates(
         ) c2
         WHERE c1.embedding IS NOT NULL
           AND c1.is_current
+          AND c1.candidate_state = 'committed'
           AND c1.visibility = 'public'
           AND (1 - (c1.embedding <=> c2.embedding)) >= $2
         ORDER BY similarity DESC",
@@ -218,7 +220,7 @@ async fn find_bridge_candidates(
     Ok(candidates)
 }
 
-/// The claims of `batch` that are still public and current.
+/// The claims of `batch` that are still public, current and committed.
 async fn eligible_claims(
     pool: &sqlx::PgPool,
     batch: &[CandidatePair],
@@ -228,7 +230,8 @@ async fn eligible_claims(
         .flat_map(|p| [p.source_id, p.target_id])
         .collect();
     Ok(sqlx::query_scalar(
-        "SELECT id FROM claims WHERE id = ANY($1) AND is_current AND visibility = 'public'",
+        "SELECT id FROM claims WHERE id = ANY($1) AND is_current AND visibility = 'public' \
+            AND candidate_state = 'committed'",
     )
     .bind(&ids)
     .fetch_all(pool)
@@ -237,7 +240,7 @@ async fn eligible_claims(
     .collect())
 }
 
-/// The pairs of `batch` whose two claims are still public and current.
+/// The pairs of `batch` whose two claims are still public, current and committed.
 async fn still_eligible(
     pool: &sqlx::PgPool,
     batch: &[CandidatePair],

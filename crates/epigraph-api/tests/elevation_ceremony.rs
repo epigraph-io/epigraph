@@ -145,6 +145,7 @@ async fn spawn_on_with(
 ) -> Server {
     let state =
         epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_passkeys(passkeys.map(Arc::new));
     let jwt = state.jwt_config.clone();
     let app = epigraph_api::create_router_with_extensions(state, extensions);
@@ -2606,7 +2607,8 @@ async fn an_elevated_viewer_is_refused_outside_the_recorder(pool: PgPool) {
     .await
     .expect("app-role pool");
     let state =
-        epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default());
+        epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback();
     let jwt = state.jwt_config.clone();
     async fn probe(
         epigraph_api::middleware::bearer::ViewerExtractor(v): epigraph_api::middleware::bearer::ViewerExtractor,

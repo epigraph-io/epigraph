@@ -5,6 +5,7 @@
 //! stay in `mod.rs`.
 
 use super::*;
+use sqlx::Row as _;
 
 /// One row of the hybrid statement in
 /// [`ClaimRepository::search_hybrid_scoped_since_in_theme_conn`]: the page's
@@ -105,7 +106,165 @@ impl EmbeddingPage {
     }
 }
 
+/// What tells an operator, and a comparison, which claim one is.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ClaimBrief {
+    pub claim_id: uuid::Uuid,
+    /// Its author.
+    pub agent_id: uuid::Uuid,
+    /// BLAKE3 of its content, in hex.
+    pub content_hash: String,
+    /// The first line of its content, up to 200 characters.
+    pub first_line: String,
+    /// `candidate` (it waits for review) or `rejected` (migration 417); absent
+    /// for a committed claim. Neither of the two stands for anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_state: Option<String>,
+}
+
+/// A claim that names a git commit, see
+/// [`ClaimRepository::claims_naming_commits`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CommitNamingClaim {
+    #[serde(flatten)]
+    pub claim: ClaimBrief,
+    /// False once it was retracted or replaced.
+    pub is_current: bool,
+    /// The current claim that a claim which is not current was replaced by, in
+    /// one step or several: its revision, or the claim it was folded into as a
+    /// duplicate or in a merge. `None` for a retraction, and for a replacement
+    /// that the caller does not write.
+    pub replaced_by: Option<ClaimBrief>,
+    /// Whether its own retirement record says it was replaced, not retracted.
+    /// With no `replaced_by`, that is all the caller is told: neither which
+    /// claim replaced it nor whether that one is current.
+    pub replaced: bool,
+}
+
 impl ClaimRepository {
+    /// The claims that NAME each of `hashes` as the git ingester's do
+    /// (`source` = `git-history` and `commit_hash`), oldest first, by commit
+    /// hash. A hash that none names is absent. Only claims that `viewer` may
+    /// read, in a group it writes, are seen.
+    ///
+    /// THE RULE. A claim listed here is not thereby the commit's claim: every
+    /// live writer of the owning group may set both properties on any of its
+    /// claims, whoever wrote it. What stands for a commit is decided by what no
+    /// writer can change afterwards:
+    /// - the submit record of the caller's own principal under the key
+    ///   `git:<sha>` (migration 380), which answers a repeat; or
+    /// - the claim store's find-or-create, which takes a claim for the packet
+    ///   only when author and content are the packet's.
+    ///
+    /// So the ingester submits a commit as if this list were empty, and uses
+    /// the list only to stop: a commit with neither of the two is refused when a
+    /// current claim names it, when a claim that names it was replaced by a
+    /// current one, or when its own claim (author and content are the packet's)
+    /// is no longer current, since the submit would refuse that one part-way
+    /// through. An operator then confirms a current claim by its id, or takes
+    /// the name away. Author, content hash and first line are listed for that.
+    /// Another claim that was replaced by none the caller writes stops nothing,
+    /// because nobody could confirm it; the ingester reports it.
+    ///
+    /// A claim that waits for review, or was rejected, is no commit's claim and
+    /// cannot be confirmed as one. It is listed with its state, because the
+    /// ingester refuses the commit when such a claim names it: the submit would
+    /// refuse a text that waits, and a text that a reviewer rejected is not
+    /// stored again by a run.
+    ///
+    /// One statement for all the hashes on purpose: `properties ->>` is no index
+    /// condition under row security, so each call reads the claims of the
+    /// viewer's groups.
+    ///
+    /// # Errors
+    /// Returns [`DbError::QueryFailed`] on database errors.
+    pub async fn claims_naming_commits(
+        conn: &mut sqlx::PgConnection,
+        viewer: &crate::visibility::Viewer,
+        hashes: &[String],
+    ) -> Result<std::collections::BTreeMap<String, Vec<CommitNamingClaim>>, DbError> {
+        let mut found = std::collections::BTreeMap::<String, Vec<CommitNamingClaim>>::new();
+        if hashes.is_empty() {
+            return Ok(found);
+        }
+        let sql = viewer.splice(
+            "SELECT c.properties->>'commit_hash' AS commit_hash, \
+                    COALESCE(c.is_current, true) AS is_current, \
+                    c.id AS named_id, c.agent_id AS named_agent_id, \
+                    encode(c.content_hash, 'hex') AS named_content_hash, \
+                    left(split_part(c.content, E'\\n', 1), 200) AS named_first_line, \
+                    NULLIF(c.candidate_state::text, 'committed') AS named_candidate_state, \
+                    r.id AS by_id, r.agent_id AS by_agent_id, \
+                    encode(r.content_hash, 'hex') AS by_content_hash, \
+                    left(split_part(r.content, E'\\n', 1), 200) AS by_first_line, \
+                    NULLIF(r.candidate_state::text, 'committed') AS by_candidate_state, \
+                    COALESCE(NOT c.is_current AND c.retired_kind = ANY($3), false) \
+                         AS replaced \
+               FROM claims c \
+               LEFT JOIN LATERAL ( \
+                    WITH RECURSIVE line(id) AS ( \
+                         SELECT c.retired_into \
+                          WHERE NOT c.is_current AND c.retired_kind = ANY($3) \
+                         UNION \
+                         SELECT k.retired_into FROM line JOIN claims k ON k.id = line.id \
+                          WHERE NOT k.is_current AND k.retired_kind = ANY($3) \
+                                /* {VISIBILITY:k} */) \
+                    SELECT k.id, k.agent_id, k.content_hash, k.content, k.candidate_state \
+                      FROM line JOIN claims k ON k.id = line.id \
+                     WHERE COALESCE(k.is_current, true) AND k.owner_group_id = ANY($2) \
+                           /* {VISIBILITY:k} */ \
+                     LIMIT 1) r ON true \
+              WHERE c.owner_group_id = ANY($2) \
+                AND c.properties->>'source' = 'git-history' \
+                AND c.properties->>'commit_hash' = ANY($1) \
+                /* {VISIBILITY:c} */ \
+              ORDER BY c.created_at, c.id",
+            4,
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(hashes)
+            .bind(viewer.writable_groups())
+            .bind([
+                super::RETIRED_KIND_REVISION,
+                // A revision typed afterwards from its link (398).
+                "replaced",
+                super::RETIRED_KIND_IDENTITY,
+                super::RETIRED_KIND_MERGE,
+            ]);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        for row in q.fetch_all(conn).await? {
+            // The columns of one claim, `named_*` or `by_*`, if there is one.
+            let brief = |of: &str| -> Result<Option<ClaimBrief>, sqlx::Error> {
+                let at = |column: &str| format!("{of}_{column}");
+                let Some(claim_id) = row.try_get(at("id").as_str())? else {
+                    return Ok(None);
+                };
+                Ok(Some(ClaimBrief {
+                    claim_id,
+                    agent_id: row.try_get(at("agent_id").as_str())?,
+                    content_hash: row.try_get(at("content_hash").as_str())?,
+                    first_line: row.try_get(at("first_line").as_str())?,
+                    candidate_state: row.try_get(at("candidate_state").as_str())?,
+                }))
+            };
+            let Some(claim) = brief("named")? else {
+                continue;
+            };
+            found
+                .entry(row.try_get("commit_hash")?)
+                .or_default()
+                .push(CommitNamingClaim {
+                    claim,
+                    is_current: row.try_get("is_current")?,
+                    replaced_by: brief("by")?,
+                    replaced: row.try_get("replaced")?,
+                });
+        }
+        Ok(found)
+    }
+
     /// Hybrid retrieval over current claims: RRF-fuse a dense
     /// (`claims.embedding`, HNSW) leg and a lexical (`content_tsv`, GIN) leg in
     /// one round-trip. Both legs share the `is_current` / `labels @> tags` /

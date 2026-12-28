@@ -127,7 +127,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
             .await
             .expect("app-role ScopedPool");
     let raw = downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
         .load_entity_type_cache()
@@ -271,7 +271,7 @@ struct Client {
 /// A `client_credentials` access token, minted on a superuser-pool router.
 async fn token(pool: &PgPool, c: &Client) -> String {
     let (status, body) = call(
-        &AppState::with_db(pool.clone(), ApiConfig::default()),
+        &AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback(),
         Method::POST,
         "/oauth/token",
         "unused",

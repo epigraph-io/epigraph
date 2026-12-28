@@ -69,6 +69,7 @@ async fn submit_packet_with(
     let provider = MockProvider::new(EmbeddingConfig::local(1536));
     let service: Arc<dyn EmbeddingService> = Arc::new(provider);
     let state = AppState::with_db(pool.clone(), ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_embedding_service(service.clone());
     let app = create_router(state);
 

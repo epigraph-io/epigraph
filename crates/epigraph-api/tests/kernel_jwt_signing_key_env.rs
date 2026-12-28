@@ -5,7 +5,7 @@
 //! on its own, and the JWKS route tests inject a `JwtConfig` directly, so
 //! without this test a refactor that stopped `AppState::default_jwt_config`
 //! from reading the key would still pass every other test, and the server
-//! would quietly sign HS256 with the public dev literal.
+//! would hold no key and reject every token.
 //!
 //! This file holds ONE test on purpose: it changes the process environment,
 //! and every test in the same binary would race it.
@@ -105,4 +105,20 @@ async fn the_api_state_signs_with_the_signing_key_from_the_environment() {
 
     std::env::remove_var(JWT_SIGNING_KEY_VAR);
     std::env::remove_var("EPIGRAPH_JWT_SECRET");
+    std::env::remove_var("EPIGRAPH_ENV");
+
+    // Neither variable: the constructor installs no key. A token anyone can
+    // sign with the public dev literal is refused until the caller asks.
+    let dev_token = mint(&JwtConfig::from_secret(DEV_JWT_SECRET));
+    let state = state_from_env();
+    assert_eq!(state.jwt_config.signing_algorithm(), None);
+    assert!(
+        state.jwt_config.validate_token(&dev_token).is_err(),
+        "with no key configured the dev secret must not be a default"
+    );
+    let state = state.with_dev_jwt_fallback();
+    state
+        .jwt_config
+        .validate_token(&dev_token)
+        .expect("a state that asks for the dev secret admits its tokens");
 }

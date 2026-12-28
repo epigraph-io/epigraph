@@ -3387,6 +3387,20 @@ fn pr_ingest_args(repo: &ScratchRepo, endpoint: String, orchestrator_id: Uuid) -
         orchestrator_id: Some(orchestrator_id),
         author_key_file: Some(repo.key_file("author.key", &"a5".repeat(32))),
         orchestrator_key_file: Some(repo.key_file("orchestrator.key", &"5a".repeat(32))),
+        commit_claims: Vec::new(),
+        commit_claims_differ: Vec::new(),
+    }
+}
+
+#[test]
+fn a_commit_claim_names_a_full_hash_and_a_claim() {
+    let (sha, id) = ("AB".repeat(20), Uuid::new_v4());
+    assert_eq!(
+        parse_commit_claim(&format!("{sha}={id}")),
+        Ok((sha.to_lowercase(), id))
+    );
+    for bad in [format!("abc={id}"), sha.clone(), format!("{sha}=x")] {
+        assert!(parse_commit_claim(&bad).is_err(), "{bad}");
     }
 }
 
@@ -3409,7 +3423,7 @@ async fn stub_api(lookup: wiremock::ResponseTemplate) -> wiremock::MockServer {
         .and(path("/api/v1/agents/author-naming"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
-            "stored": false
+            "stored": false, "commit_claims": {}
         })))
         .with_priority(10)
         .mount(&server)
@@ -3575,6 +3589,84 @@ async fn a_run_whose_author_check_gets_no_answer_writes_nothing() {
     }
 }
 
+/// Whether an answer makes its git author an outside contributor. A server on
+/// a superuser login admits a key it does not know, so the verdict alone does
+/// not say it; and an unbound token says nothing about a registered author.
+#[test]
+fn an_author_without_a_linked_agent_is_an_outside_contributor() {
+    let outside = |registered: bool, verdict: &str, caller_bound: bool| {
+        AuthorNaming {
+            agent_id: registered.then(Uuid::new_v4),
+            verdict: verdict.into(),
+            caller_bound,
+            stored: false,
+            commit_claims: HashMap::new(),
+        }
+        .is_outside_author()
+    };
+    for verdict in ["unbound", "not_writable", "admitted"] {
+        assert!(outside(false, verdict, true), "unknown: {verdict}");
+    }
+    assert!(outside(true, "unbound", true));
+    assert!(!outside(true, "unbound", false));
+    for verdict in [
+        "admitted",
+        "retired",
+        "other_human",
+        "author_revoked",
+        "not_writable",
+        "no_role_holder",
+    ] {
+        assert!(!outside(true, verdict, true), "registered: {verdict}");
+    }
+}
+
+/// A server that would admit a new agent for an unknown author is not asked to
+/// make one: the only agent a run registers is the system agent.
+#[tokio::test]
+async fn a_run_registers_no_agent_for_an_unknown_author_the_server_would_admit() {
+    use wiremock::matchers::{method, path, query_param};
+    let orchestrator_id = Uuid::new_v4();
+    let server = stub_api(
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"items": [{"id": orchestrator_id}]})),
+    )
+    .await;
+    let keys = test_keys();
+    let author = hex::encode(keys.author("probe@example.com").public_key());
+    wiremock::Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .and(query_param("public_key", author.as_str()))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "agent_id": null, "verdict": "admitted", "caller_bound": false, "stored": false,
+                "commit_claims": {}
+            })),
+        )
+        .with_priority(1)
+        // About the author, then about its commit.
+        .expect(2)
+        .mount(&server)
+        .await;
+    let repo = ScratchRepo::new();
+    run_pr_ingest(&pr_ingest_args(&repo, server.uri(), orchestrator_id))
+        .await
+        .expect("the run completes");
+    let registered: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/agents")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    assert_eq!(
+        registered[0]["public_key"],
+        hex::encode(keys.repo_root().public_key())
+    );
+}
+
 #[test]
 fn only_an_unavailable_server_counts_as_a_transient_key_lookup_failure() {
     use reqwest::StatusCode;
@@ -3696,4 +3788,138 @@ async fn an_enriching_run_waits_as_long_as_its_token_allows() {
         let client = enrichment_client("limited-once", &args).unwrap();
         assert_eq!(client.complete_json("p").await.is_ok(), answered);
     }
+}
+
+#[test]
+fn only_addresses_are_taken_out_of_the_text_of_a_run() {
+    let own = [
+        "ada@example.com",
+        "ada@example.com.au",
+        "a@example.com",
+        "éva@example.com",
+        "cy@build",
+        "12345+Dee@users.noreply.github.com",
+        "o'neil@example.com",
+        "root",
+        "@",
+        "x@",
+    ];
+    let filter = EmailFilter::new(&own).unwrap();
+    let nobody = EmailFilter::new(&[]).unwrap();
+    // Spellings that only the address of an author of the run is known in.
+    for text in [
+        "ada @ example.com",
+        "ada@\n  example.com",
+        "ada at example.com",
+        "ada at example [dot] com",
+        "ada at example.com.au",
+        "cy@build",
+        "cy @ build",
+        "o&#39;neil@example.com",
+        "12345&#43;dee@users.noreply.github.com",
+        "dee at users.noreply.github.com",
+        // Of somebody else, whose address ends like that of an author.
+        "jane.ada @ example.com",
+        "jane.o'neil@example.com",
+        "lucy@build",
+    ] {
+        assert_eq!(
+            filter.text(&format!("é {text}, é")),
+            format!("é {EMAIL_WITHHELD}, é"),
+            "{text}"
+        );
+        assert_ne!(nobody.text(text), EMAIL_WITHHELD, "{text}");
+    }
+    // Those known of anyone's, also in a run by linked authors only.
+    for text in [
+        "ada@example.com",
+        "ADA@EXAMPLE.COM",
+        "ÉVA@example.com",
+        "cy@example.com",
+        "janeada@example.com",
+        "x-ada@example.com.au",
+        "ada@example.com.au",
+        "cy@mail.example.com.au",
+        "cy%40example.com",
+        "cy&#64;example.com",
+        "cy&#x40;example.com",
+        "cy&commat;example.com",
+        "cy\\@example.com",
+        "cy\u{ff20}example.com",
+        "cy[at]example.com",
+        "cy [at] example [dot] com",
+        "cy (at) example (dot) com",
+        "cy {at} example.com",
+        "cy[@]example[.]com",
+        "12345+Name@users.noreply.github.com",
+        "12345%2BName@users.noreply.github.com",
+        "o%27neil@example.com",
+        "Name@users.noreply.github.com",
+        "\"cy.x\"@example.com",
+        "cy@example.xn--p1ai",
+        "élan@exämple.com",
+    ] {
+        for filter in [&filter, &nobody] {
+            assert_eq!(
+                filter.text(&format!("é {text}, é")),
+                format!("é {EMAIL_WITHHELD}, é"),
+                "{text}"
+            );
+        }
+    }
+    for text in [
+        "cy@example.com",
+        " cy@example.com ",
+        "mailto:cy@example.com",
+        "cy@localhost",
+        "git@example.com",
+    ] {
+        assert_eq!(
+            nobody.text(&format!("a < b <{text}>")),
+            format!("a < b <{EMAIL_WITHHELD}>"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        nobody.text("<cy@example.com, dee@example.com> (cy@example.com dee@example.com)"),
+        "<(email withheld), (email withheld)> ((email withheld) (email withheld))"
+    );
+    // Not addresses: a pinned action, a link, a type, a version, a repository,
+    // a file, a unit, plain words. The last four are the limits the guide
+    // states: someone else's address with ` at `, without a dot in the host,
+    // with a space in a quoted user name, or with a hidden character.
+    for text in [
+        "uses actions/checkout@v4 (actions/checkout@v4.1) (serde@1.0.2)",
+        "pkg@1.2.3-rc.1 pkg@1.rc1",
+        "<https://example.com/@ada>",
+        "Vec<u8> <@ada> <open",
+        "git@example.com:owner/repo.git",
+        "icon@2x.png api@blue.service",
+        "run as root, data at example.com",
+        "look at the cy at build",
+        "reported by cy at example.com",
+        "reported by cy@localhost",
+        "\"cy x\"@example.com",
+        "ada\u{200b}@example.com",
+    ] {
+        assert_eq!(filter.text(text), text);
+    }
+    assert_eq!(filter.name(" Ada Example "), Some("Ada Example"));
+    for name in [
+        "",
+        " ",
+        "ada@home",
+        "Ada at example.com",
+        "cy [at] example.com",
+    ] {
+        assert_eq!(filter.name(name), None, "{name:?}");
+    }
+    assert_eq!(
+        filter.shown("by cy@example.com\u{1b}[2J\r\"x\"\nsecond line"),
+        r#""by (email withheld) [2J \"x\"""#
+    );
+    assert_eq!(
+        filter.shown(&"é".repeat(50)),
+        format!("\"{}...\"", "é".repeat(40))
+    );
 }

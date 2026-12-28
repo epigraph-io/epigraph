@@ -116,9 +116,13 @@ impl McpErrorKind {
 }
 
 /// The refusal code `message` opens with (`OPL02` of `"OPL02: ..."`), in the
-/// grammar [`coded`] admits, or `None`.
+/// grammar [`coded`] admits, or the `claim_sealed` of a refused in-place edit
+/// of a sealed claim, or `None`.
 #[must_use]
 pub fn refusal_code(message: &str) -> Option<&str> {
+    if let Some(code) = epigraph_db::claim_sealed_code(message) {
+        return Some(code);
+    }
     if !coded(message) {
         return None;
     }
@@ -200,6 +204,37 @@ pub fn deadlock_retry() -> McpError {
         data: Some(serde_json::json!({
             "error": "deadlock",
             "kind": McpErrorKind::Conflict.as_str(),
+            "retryable": true,
+        })),
+    }
+}
+
+/// The text of the refusal of an ingest when as many run as may.
+pub const TOO_MANY_WALKS: &str =
+    "as many documents are being ingested as this server runs at once; nothing was written, send \
+     the same call again later";
+
+/// The text of the refusal of an ingest while another of the same author's runs.
+pub const AUTHOR_WALK_RUNNING: &str =
+    "a document you sent is still being ingested, and this server runs one at a time for each \
+     author; nothing was written, send the same call again later";
+
+/// The answer to an ingest that may not start now, HTTP's 503: the kind is
+/// `unavailable`, with `"retryable": true` beside it. Its code is not
+/// `lock_conflict`: a client that knows that one sends the call again within
+/// seconds, and an ingest takes longer.
+#[must_use]
+pub fn walk_refused(refused: epigraph_service::ingest_walks::WalkRefused) -> McpError {
+    use epigraph_service::ingest_walks::WalkRefused;
+    McpError {
+        code: ErrorCode::INTERNAL_ERROR,
+        message: Cow::from(match refused {
+            WalkRefused::AuthorBusy => AUTHOR_WALK_RUNNING,
+            WalkRefused::Full => TOO_MANY_WALKS,
+        }),
+        data: Some(serde_json::json!({
+            "kind": McpErrorKind::Unavailable.as_str(),
+            "code": null,
             "retryable": true,
         })),
     }
@@ -359,6 +394,11 @@ use epigraph_service::errors::{
 pub fn internal_error<E: std::fmt::Display + 'static>(e: E) -> McpError {
     if let Some(text) = designed_refusal(&e) {
         log_designed_refusal(&e, &text);
+        // Not a fault, whichever helper the tool answers its errors with: the
+        // same call can be sent again.
+        if epigraph_core::lock_conflict::is_answer(&text) {
+            return refused(epigraph_db::errors::RefusalKind::State, text);
+        }
         return mcp_error(ErrorCode::INTERNAL_ERROR, designed_refusal_kind(&e), text);
     }
     tracing::error!(target: "mcp.internal_error", detail = %e, "internal error");
@@ -401,9 +441,10 @@ fn note_lock_conflict(mut e: McpError) -> McpError {
 }
 
 /// The tools that attach a row to a claim (evidence, a reasoning trace, a
-/// challenge, a frame membership or a BBA) and answer a failed attach as their
-/// own failure. Each writes everything it answers a failure for on ONE
-/// transaction, so a lock conflict that ends the call left nothing behind.
+/// challenge, a frame membership or a BBA), or commit or reject one waiting
+/// for review, and answer a failed write as their own failure. Each writes
+/// everything it answers a failure for on ONE transaction, so a lock conflict
+/// that ends the call left nothing behind.
 /// (`ingest_document` and `ingest_document_inline` wire belief best-effort
 /// after that commit: a failure there never ends the call, and the atoms left
 /// without a BBA are counted in the answer's `claims_missing_bba`.)
@@ -417,6 +458,8 @@ fn note_lock_conflict(mut e: McpError) -> McpError {
 pub const ATTACH_TOOLS: &[&str] = &[
     "batch_submit_claims",
     "challenge_claim",
+    "decide_candidate_claims",
+    "decide_candidate_edges",
     "ingest_document",
     "ingest_document_inline",
     "ingest_document_spine",
@@ -865,6 +908,13 @@ pub fn db_caller_error(e: epigraph_db::DbError) -> McpError {
             epigraph_db::DbError::Refused { kind, message } => refused(kind, message),
             other => internal_error(other),
         },
+        // A sealed claim is not edited in place (`claim_sealed`): the caller's
+        // error, answered as a sealed claim's refused supersession is.
+        epigraph_db::DbError::Refused { kind, message }
+            if epigraph_db::claim_sealed_code(&message).is_some() =>
+        {
+            refused(kind, message)
+        }
         other => internal_error(other),
     }
 }
@@ -894,6 +944,12 @@ pub fn executor_caller_error(
                 || db.is_plan_shape_refusal() =>
         {
             db_caller_error(db)
+        }
+        // A wait for a lock that took too long: retryable, in its own words.
+        epigraph_ingest_executor::IngestExecutorError::Repository(db)
+            if db.is_lock_conflict_refusal() =>
+        {
+            internal_error(db)
         }
         epigraph_ingest_executor::IngestExecutorError::Repository(db)
             if db.is_pair_link_refusal() =>
@@ -1472,6 +1528,17 @@ mod tests {
             preflight.code,
             ErrorCode::INTERNAL_ERROR,
             "#498's system-agent preflight refusal keeps its classification"
+        );
+
+        let busy = executor_caller_error(
+            "workflow ingest",
+            X::Repository(epigraph_db::bulk_claims_refusal()),
+        );
+        assert_eq!(busy.message, epigraph_db::BULK_CLAIMS_RETRY);
+        let data = busy.data.expect("marked");
+        assert_eq!(
+            (&data["code"], &data["retryable"]),
+            (&"lock_conflict".into(), &true.into())
         );
     }
     /// A driver or upstream error handed to `internal_error` stays on the
@@ -2326,6 +2393,10 @@ mod tests {
     fn refusal_code_reads_only_a_leading_code() {
         assert_eq!(refusal_code("OPL02: the write is outside"), Some("OPL02"));
         assert_eq!(refusal_code("FA07: x"), Some("FA07"));
+        assert_eq!(
+            refusal_code("claim_sealed: claim x is sealed"),
+            Some("claim_sealed")
+        );
         assert_eq!(refusal_code("claim abc: not found"), None);
         assert_eq!(refusal_code("supersede: SR09: nested"), None);
         assert_eq!(refusal_code("Forbidden: tool"), None);

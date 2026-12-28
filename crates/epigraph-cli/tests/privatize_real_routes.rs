@@ -100,6 +100,12 @@ async fn applied_plan(pool: &PgPool, world: &fx::World, claims: &[Uuid]) -> Uuid
 impl Rig {
     /// An applied seal plan over `count` claims, none sealed yet, and its server.
     async fn new(pool: &PgPool, count: usize) -> Self {
+        Self::reading_at_most(pool, count, 10 * 1024 * 1024).await
+    }
+
+    /// [`Rig::new`], with a server that reads request bodies up to `max` bytes and
+    /// says so.
+    async fn reading_at_most(pool: &PgPool, count: usize, max: usize) -> Self {
         let world = fx::World::seed(pool).await;
         let group = world.target_group;
         sqlx::query(
@@ -132,6 +138,7 @@ impl Rig {
             claims.push(claim);
         }
         let plan = applied_plan(pool, &world, &claims).await;
+        fx::register_server_key(pool).await;
 
         let way = Arc::new(Mutex::new(Way::default()));
         let on_the_way = {
@@ -141,6 +148,8 @@ impl Rig {
                 async move { pass(&way, &pool, group, request, next).await }
             }
         };
+        let mut state = fx::signing_state(pool).await;
+        state.config.max_request_size = max;
         let base = "/api/v1/admin/privatization/plans/:id";
         let app = axum::Router::new()
             .route(
@@ -161,7 +170,8 @@ impl Rig {
             )
             .layer(axum::Extension(fx::auth_for(world.actor)))
             .layer(axum::middleware::from_fn(on_the_way))
-            .with_state(fx::split_state(pool).await);
+            .layer(axum::extract::DefaultBodyLimit::max(max))
+            .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -479,4 +489,240 @@ async fn a_mistyped_key_seals_nothing(pool: PgPool) {
     .await;
     assert_eq!(rig.epochs().await, [Some(0), Some(0)]);
     rig.assert_opens_with(0).await;
+}
+
+/// The ledger, every column, as JSON text by row id.
+async fn ledger(pool: &PgPool) -> Vec<(Uuid, String)> {
+    sqlx::query_as("SELECT id, to_jsonb(p)::text FROM provenance_log p ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .expect("read the ledger")
+}
+
+/// An `oauth_clients` row for the ledger to name.
+async fn ledger_client(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO oauth_clients (id, client_id, client_name, client_type, allowed_scopes, \
+                                    granted_scopes, status, created_at, updated_at) \
+         VALUES (gen_random_uuid(), gen_random_uuid()::text, 'seal-ledger-client', 'human', \
+                 ARRAY['claims:write'], ARRAY['claims:write'], 'active', now(), now()) \
+         RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("an oauth client")
+}
+
+/// Record a change of `claim` whose ledger payload is about `bytes` long.
+async fn record_a_long_change(pool: &PgPool, claim: Uuid, bytes: usize) {
+    let client = ledger_client(pool).await;
+    let payload = serde_json::json!([
+        {"field": "properties", "before": "x".repeat(bytes), "after": null}
+    ]);
+    epigraph_db::ProvenanceRepository::append(
+        pool,
+        "claim",
+        claim,
+        "patch",
+        client,
+        client,
+        &[client],
+        "auto_policy",
+        &[7; 32],
+        &[],
+        Uuid::new_v4(),
+        &["claims:write".to_string()],
+        Some(&payload),
+    )
+    .await
+    .expect("a ledger row");
+}
+
+/// The flags of a re-seal from epoch 0 to epoch 1.
+fn reseal_flags() -> [(&'static str, String); 3] {
+    [
+        ("--old-base-key-hex", key(0)),
+        ("--new-base-key-hex", key(1)),
+        ("--first-use", name(1)),
+    ]
+}
+
+/// A page whose claims do not fit in one request together is sealed, re-sealed and
+/// opened in several, and every ledger row comes back as it was.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_page_larger_than_one_request_is_sealed_in_several(pool: PgPool) {
+    let rig = Rig::reading_at_most(&pool, 5, 64 * 1024).await;
+    for claim in &rig.claims {
+        record_a_long_change(&pool, *claim, 16 * 1024).await;
+    }
+    let before = ledger(&pool).await;
+    rig.run_ok(
+        "seal",
+        &[("--base-key-hex", key(0)), ("--first-use", name(0))],
+    )
+    .await;
+    assert_eq!(rig.epochs().await, [Some(0); 5]);
+    rotate(&pool, rig.group, 1).await;
+    rig.run_ok("reseal", &reseal_flags()).await;
+    assert_eq!(rig.epochs().await, [Some(1); 5]);
+    rig.assert_opens_with(1).await;
+    assert_eq!(ledger(&pool).await, before);
+}
+
+/// A claim whose own seal no request holds is named and left as it was, and the
+/// claims beside it are sealed.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_too_large_to_seal_is_named_and_the_others_are_sealed(pool: PgPool) {
+    let rig = Rig::reading_at_most(&pool, 3, 64 * 1024).await;
+    let large = rig.claims[1];
+    record_a_long_change(&pool, large, 60 * 1024).await;
+    let before = ledger(&pool).await;
+    let run = rig
+        .run(
+            "seal",
+            &[("--base-key-hex", key(0)), ("--first-use", name(0))],
+        )
+        .await;
+    assert!(!run.ok, "{}", run.text);
+    assert!(run.text.contains(&large.to_string()), "{}", run.text);
+    assert!(run.text.contains("65536 bytes"), "{}", run.text);
+    for other in [rig.claims[0], rig.claims[2]] {
+        assert!(!run.text.contains(&other.to_string()), "{}", run.text);
+    }
+    assert_eq!(rig.epochs().await, [Some(0), None, Some(0)]);
+    assert_eq!(ledger(&pool).await, before);
+}
+
+/// A claim that fitted when it was sealed, and about which rows were recorded
+/// since, is not opened by a re-seal it would not fit in again. The others are
+/// re-sealed, a second run finds the same, and the claim still opens.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_claim_too_large_to_seal_again_stays_sealed(pool: PgPool) {
+    let rig = Rig::reading_at_most(&pool, 3, 64 * 1024).await;
+    let large = rig.claims[1];
+    record_a_long_change(&pool, large, 26 * 1024).await;
+    rig.run_ok(
+        "seal",
+        &[("--base-key-hex", key(0)), ("--first-use", name(0))],
+    )
+    .await;
+    record_a_long_change(&pool, large, 26 * 1024).await;
+    let sealed: String = sqlx::query_scalar(
+        "SELECT to_jsonb(ce)::text FROM claim_encryption ce WHERE claim_id = $1",
+    )
+    .bind(large)
+    .fetch_one(&pool)
+    .await
+    .expect("the ciphertext");
+    rotate(&pool, rig.group, 1).await;
+    for _ in 0..2 {
+        let run = rig.run("reseal", &reseal_flags()).await;
+        assert!(!run.ok, "{}", run.text);
+        assert!(run.text.contains(&large.to_string()), "{}", run.text);
+        assert!(run.text.contains("were not opened"), "{}", run.text);
+        assert_eq!(rig.epochs().await, [Some(1), Some(0), Some(1)]);
+        let now: String = sqlx::query_scalar(
+            "SELECT to_jsonb(ce)::text FROM claim_encryption ce WHERE claim_id = $1",
+        )
+        .bind(large)
+        .fetch_one(&pool)
+        .await
+        .expect("the ciphertext");
+        assert_eq!(now, sealed, "its ciphertext was not touched");
+    }
+    rig.run_ok(
+        "unseal",
+        &[("--base-key-hex", key(0)), ("--base-key-hex", key(1))],
+    )
+    .await;
+    assert_eq!(rig.epochs().await, [None, None, None]);
+}
+
+/// A claim's labels and properties change through the patch write, are sealed,
+/// re-sealed under a new epoch and unsealed by the real client: while sealed no
+/// earlier value is in the ledger, and afterwards every ledger row, and the
+/// claim's properties, are as they were.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_a_reseal_and_an_unseal_keep_the_ledger_rows(pool: PgPool) {
+    let rig = Rig::new(&pool, 2).await;
+    let client = ledger_client(&pool).await;
+    let claim = rig.claims[0];
+    let own = serde_json::json!({"now": true});
+    sqlx::query("UPDATE claims SET properties = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(&own)
+        .execute(&pool)
+        .await
+        .expect("properties");
+    let evidence: Uuid = sqlx::query_scalar("SELECT id FROM evidence WHERE claim_id = $1")
+        .bind(claim)
+        .fetch_one(&pool)
+        .await
+        .expect("the evidence");
+    let patch = serde_json::json!([
+        {"field": "properties", "before": {"was": "an earlier value"}, "after": own},
+        {"field": "labels", "before": ["an earlier value"], "after": []},
+    ]);
+    for (kind, record, action, payload) in [
+        ("claim", claim, "create", None),
+        ("claim", claim, "patch", Some(&patch)),
+        ("evidence", evidence, "create", None),
+    ] {
+        epigraph_db::ProvenanceRepository::append(
+            &pool,
+            kind,
+            record,
+            action,
+            client,
+            client,
+            &[client],
+            "auto_policy",
+            &[7; 32],
+            &[],
+            Uuid::new_v4(),
+            &["claims:write".to_string()],
+            payload,
+        )
+        .await
+        .expect("a ledger row");
+    }
+    let before = ledger(&pool).await;
+    assert_eq!(before.len(), 3, "PREMISE");
+
+    let assert_sealed = |rows: &[(Uuid, String)]| {
+        for (id, row) in rows {
+            assert!(!row.contains("an earlier value"), "{row}");
+            assert!(!row.contains(&"07".repeat(32)), "{row}");
+            assert!(before.iter().any(|(b, _)| b == id));
+        }
+    };
+    rig.run_ok(
+        "seal",
+        &[("--base-key-hex", key(0)), ("--first-use", name(0))],
+    )
+    .await;
+    assert_sealed(&ledger(&pool).await);
+
+    rotate(&pool, rig.group, 1).await;
+    rig.run_ok(
+        "reseal",
+        &[
+            ("--old-base-key-hex", key(0)),
+            ("--new-base-key-hex", key(1)),
+            ("--first-use", name(1)),
+        ],
+    )
+    .await;
+    assert_eq!(rig.epochs().await, [Some(1), Some(1)]);
+    assert_sealed(&ledger(&pool).await);
+
+    rig.assert_opens_with(1).await;
+    assert_eq!(ledger(&pool).await, before);
+    let after: serde_json::Value =
+        sqlx::query_scalar("SELECT properties FROM claims WHERE id = $1")
+            .bind(claim)
+            .fetch_one(&pool)
+            .await
+            .expect("properties");
+    assert_eq!(after, own);
 }

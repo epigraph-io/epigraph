@@ -100,6 +100,7 @@ async fn router(pool: &PgPool) -> axum::Router {
         epigraph_embeddings::MockProvider::new(epigraph_embeddings::EmbeddingConfig::openai(1536)),
     );
     let state = AppState::with_scoped_pool(app_scoped(pool).await, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_embedding_service(embedder);
     state
         .load_entity_type_cache()

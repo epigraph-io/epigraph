@@ -57,6 +57,29 @@ impl Repo {
         self.git(&["commit", "-q", "--allow-empty", "-m", message]);
     }
 
+    fn empty_commit_by(&self, author: &str, message: &str) {
+        self.git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--author",
+            author,
+            "-m",
+            message,
+        ]);
+    }
+
+    fn rev_parse(&self, rev: &str) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.0)
+            .args(["rev-parse", rev])
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git rev-parse {rev}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
     fn run(&self, args: &[&str]) -> Run {
         let out = Command::new(BIN)
             .env_clear()
@@ -124,7 +147,7 @@ async fn stub_registration(api: &MockServer) {
         .and(path("/api/v1/agents/author-naming"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
-            "stored": false
+            "stored": false, "commit_claims": {}
         })))
         .mount(api)
         .await;
@@ -577,7 +600,8 @@ async fn a_per_author_run_with_a_refused_author_writes_nothing() {
     Mock::given(method("GET"))
         .and(path("/api/v1/agents/author-naming"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false
+            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false,
+            "commit_claims": {}
         })))
         .with_priority(1)
         .mount(&api)
@@ -612,4 +636,481 @@ async fn a_per_author_run_with_a_refused_author_writes_nothing() {
         "{}",
         r.show()
     );
+}
+
+/// The public keys an operator needs before a live run come from the dry run
+/// with the author key file; the live run names the commits it credits to the
+/// system agent, without the email. Without the file a dry run shows no key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_shows_the_authors_keys_and_a_live_run_the_commits_it_credits() {
+    let api = MockServer::start().await;
+    stub_registration(&api).await;
+    stub_submit_ok(&api).await;
+    stub_edges(&api, 201).await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    repo.empty_commit("feat(x): one commit");
+
+    let dry = repo.run_pr("", &["--dry-run"]);
+    assert_eq!(dry.code, Some(0), "{}", dry.show());
+    let line = dry
+        .stdout
+        .lines()
+        .find(|l| l.contains("git author T <t@example.com>: public_key "))
+        .unwrap_or_else(|| panic!("the author's key is shown: {}", dry.show()));
+    let key = line.rsplit(' ').next().unwrap();
+    assert_eq!(key.len(), 64, "{line}");
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .and(query_param("public_key", key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": false,
+            "commit_claims": {}
+        })))
+        .with_priority(1)
+        .mount(&api)
+        .await;
+    let live = repo.run_pr("", &["--endpoint", &api.uri()]);
+    assert_eq!(live.code, Some(0), "{}", live.show());
+    let notices: Vec<&str> = live
+        .stderr
+        .lines()
+        .filter(|l| l.starts_with("notice: "))
+        .collect();
+    assert_eq!(notices.len(), 1, "{}", live.show());
+    assert!(
+        notices[0].contains("goes to the system agent for good")
+            && notices[0].contains(key)
+            && !notices[0].contains('@'),
+        "{}",
+        live.show()
+    );
+
+    // A commit whose claim the store already has, with the packet's author and
+    // content, is neither new nor in question. One that only a retracted claim
+    // by another agent names is new.
+    let (head, system) = (repo.rev_parse("HEAD"), Uuid::new_v4());
+    let content = format!("[feat][x] one commit (commit {})", &head[..12]);
+    let answer = |claims: serde_json::Value| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": system, "verdict": "admitted", "caller_bound": true, "stored": false,
+            "commit_claims": claims
+        }))
+    };
+    let naming = || Mock::given(method("GET")).and(path("/api/v1/agents/author-naming"));
+    for (by, current) in [(system, true), (Uuid::new_v4(), false)] {
+        naming()
+            .and(query_param("commit_hashes", &head))
+            .respond_with(answer(json!({ &head: [{
+                "claim_id": Uuid::new_v4(), "agent_id": by, "is_current": current,
+                "first_line": "one commit", "replaced_by": null, "replaced": false,
+                "content_hash": blake3::hash(content.as_bytes()).to_hex().to_string()
+            }] })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&api)
+            .await;
+    }
+    naming()
+        .respond_with(answer(json!({})))
+        .with_priority(2)
+        .mount(&api)
+        .await;
+    let again = repo.run_pr("", &["--endpoint", &api.uri()]);
+    assert_eq!(again.code, Some(0), "{}", again.show());
+    assert!(!again.stderr.contains("notice: "), "{}", again.show());
+    let retracted = repo.run_pr("", &["--endpoint", &api.uri()]);
+    assert_eq!(retracted.code, Some(0), "{}", retracted.show());
+    assert!(
+        retracted.stderr.contains(notices[0]),
+        "{}",
+        retracted.show()
+    );
+
+    let missing = repo.0.join("no-such-file");
+    let dry = repo.run_pr(
+        "",
+        &["--dry-run", "--author-key-file", missing.to_str().unwrap()],
+    );
+    assert_eq!(dry.code, Some(0), "{}", dry.show());
+    assert!(!dry.stdout.contains("public_key"), "{}", dry.show());
+}
+
+/// A refused run still names every commit whose author has no linked agent,
+/// before the refusal, which lists only the agents it would write as: after a
+/// change of the key file that is where an operator sees its own people. A
+/// commit whose packet is stored gets no notice, nor does one that a claim
+/// names, which the refusal counts. The name is left out when it is the
+/// author's address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_run_names_the_authors_without_a_linked_agent_first() {
+    let api = MockServer::start().await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    for (name, email) in [
+        ("Ada", "ada@example.com"),
+        ("Bob at example.com", "bob@example.com"),
+        ("Has A Claim", "claimed@example.com"),
+        ("Has A Record", "recorded@example.com"),
+    ] {
+        repo.empty_commit_by(&format!("{name} <{email}>"), &format!("feat(x): by {name}"));
+    }
+    let answer = |stored: bool, claims: serde_json::Value| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "agent_id": null, "verdict": "unbound", "caller_bound": true, "stored": stored,
+            "commit_claims": claims
+        }))
+    };
+    let naming = || Mock::given(method("GET")).and(path("/api/v1/agents/author-naming"));
+    let agent = Uuid::new_v4();
+    let all = ["HEAD~3", "HEAD~2", "HEAD~1", "HEAD"].map(|rev| repo.rev_parse(rev));
+    let mut newest_first = all.to_vec();
+    newest_first.reverse();
+    for order in [all.to_vec(), newest_first] {
+        naming()
+            .and(query_param("commit_hashes", order.join(",")))
+            .respond_with(answer(
+                false,
+                json!({ &all[2]: [
+                {"claim_id": Uuid::new_v4(), "agent_id": agent, "content_hash": "00",
+                 "first_line": "x", "is_current": true, "replaced_by": null, "replaced": false},
+                {"claim_id": Uuid::new_v4(), "agent_id": agent, "content_hash": "00",
+                 "first_line": "x", "is_current": false, "replaced_by": null, "replaced": false}
+            ] }),
+            ))
+            .with_priority(1)
+            .mount(&api)
+            .await;
+    }
+    naming()
+        .and(query_param("idempotency_key", format!("git:{}", all[3])))
+        .respond_with(answer(true, json!({})))
+        .with_priority(1)
+        .mount(&api)
+        .await;
+    naming()
+        .respond_with(answer(false, json!({})))
+        .mount(&api)
+        .await;
+
+    let r = repo.run_pr(
+        "",
+        &["--endpoint", &api.uri(), "--rev-range", "HEAD~4..HEAD"],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    let (before, refusal) = r
+        .stderr
+        .split_once("pr-ingest failed: nothing was written")
+        .unwrap_or_else(|| panic!("the run is refused: {}", r.show()));
+    assert!(
+        refusal.contains("the repository's system agent") && refusal.contains("`notice:` line"),
+        "{}",
+        r.show()
+    );
+    assert!(
+        refusal.contains("1 claims that name commits of this run need a decision too"),
+        "{}",
+        r.show()
+    );
+    let mut notices: Vec<&str> = before
+        .lines()
+        .filter(|l| l.starts_with("notice: "))
+        .collect();
+    notices.sort_by_key(|l| l.contains("(name withheld)"));
+    assert_eq!(notices.len(), 2, "{}", r.show());
+    assert!(
+        notices[0].contains(&all[0][..12]) && notices[0].contains("git author Ada (public_key "),
+        "{}",
+        r.show()
+    );
+    assert!(
+        notices[1].contains(&all[1][..12]) && notices[1].contains("author (name withheld) ("),
+        "{}",
+        r.show()
+    );
+    assert!(!before.contains("example.com"), "{}", r.show());
+}
+
+/// The server takes 100 commits at a time, and a claim that names the 101st
+/// stops the run as one that names the first does. The refusal starts with what
+/// to do, lists a bounded number of the claims and counts all of them, so that
+/// it fits the 8,000 characters the reconciler's log keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_run_is_asked_about_whole_and_refused_in_a_message_that_fits_a_log() {
+    let api = MockServer::start().await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    for n in 0..101 {
+        repo.empty_commit(&format!("feat(x): change {n} {}", "x".repeat(100)));
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(|req: &wiremock::Request| {
+            let named: serde_json::Map<String, serde_json::Value> = req
+                .url
+                .query_pairs()
+                .filter(|(key, _)| key == "commit_hashes")
+                .flat_map(|(_, list)| list.split(',').map(String::from).collect::<Vec<_>>())
+                .map(|sha| {
+                    let claim = json!([{
+                        "claim_id": Uuid::new_v4(), "agent_id": Uuid::new_v4(),
+                        "content_hash": "00", "first_line": "y".repeat(200),
+                        "is_current": true, "replaced_by": null, "replaced": false
+                    }]);
+                    (sha, claim)
+                })
+                .collect();
+            if named.len() > 100 {
+                return ResponseTemplate::new(400);
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+                "stored": false, "commit_claims": named
+            }))
+        })
+        .mount(&api)
+        .await;
+    let r = repo.run_pr(
+        "",
+        &["--endpoint", &api.uri(), "--rev-range", "HEAD~101..HEAD"],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    assert!(!r.stderr.contains("notice: "), "{}", r.show());
+    let refusal = r
+        .stderr
+        .split_once("pr-ingest failed: ")
+        .unwrap_or_else(|| panic!("the run is refused: {}", r.show()))
+        .1;
+    assert!(
+        refusal.starts_with("nothing was written: 101 claims name commits of this run"),
+        "{}",
+        r.show()
+    );
+    assert_eq!(refusal.matches("\n  - ").count(), 10, "{}", r.show());
+    assert!(
+        refusal.trim_end().ends_with("\nand 91 more of 101"),
+        "{}",
+        r.show()
+    );
+    assert!(refusal.len() < 7_900, "{}: {}", refusal.len(), r.show());
+}
+
+/// One commit cannot be given two claims, in whatever case its hash is written.
+/// The same claim twice is one confirmation, and two commits may have one each.
+#[test]
+fn a_commit_is_confirmed_with_one_claim() {
+    let repo = Repo::new();
+    let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let run = |confirmed: &[String]| {
+        let mut args = vec!["--dry-run"];
+        for pair in confirmed {
+            args.extend(["--commit-claim", pair]);
+        }
+        repo.empty_commit("feat(x): one more");
+        repo.run(&args)
+    };
+    let sha = "ab".repeat(20);
+    let r = run(&[
+        format!("{sha}={one}"),
+        format!("{}={other}", sha.to_uppercase()),
+    ]);
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    assert!(
+        r.stderr.contains(&format!(
+            "gives commit {sha} two claims, {one} and {other}: "
+        )),
+        "{}",
+        r.show()
+    );
+    for confirmed in [
+        [format!("{sha}={one}"), format!("{sha}={one}")],
+        [
+            format!("{sha}={one}"),
+            format!("{}={other}", "cd".repeat(20)),
+        ],
+    ] {
+        let r = run(&confirmed);
+        assert_eq!(r.code, Some(0), "{}", r.show());
+    }
+}
+
+/// A claim that names a commit and was replaced by one the token does not write
+/// cannot be confirmed, so the run stores the commit and says that it passed the
+/// claim over. It says nothing about a retracted claim, or once the token has a
+/// record of the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_replaced_by_one_the_token_does_not_write_is_reported() {
+    let api = MockServer::start().await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    for header in ["replaced", "retracted", "stored"] {
+        repo.empty_commit(&format!("feat(x): {header}"));
+    }
+    let shas = ["HEAD~2", "HEAD~1", "HEAD"].map(|rev| repo.rev_parse(rev));
+    let claims = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    let named: serde_json::Map<String, serde_json::Value> = (0..3)
+        .map(|n| {
+            let claim = json!([{
+                "claim_id": claims[n], "agent_id": Uuid::new_v4(), "content_hash": "00",
+                "first_line": "a line", "is_current": false, "replaced_by": null,
+                "replaced": n != 1
+            }]);
+            (shas[n].clone(), claim)
+        })
+        .collect();
+    let stored = format!("git:{}", shas[2]);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/author-naming"))
+        .respond_with(move |req: &wiremock::Request| {
+            let asked = |key: &str, value: Option<&str>| {
+                req.url
+                    .query_pairs()
+                    .any(|(k, v)| k == key && value.is_none_or(|value| v == value))
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+                "stored": asked("idempotency_key", Some(&stored)),
+                "commit_claims": if asked("commit_hashes", None) {
+                    json!(named)
+                } else {
+                    json!({})
+                }
+            }))
+        })
+        .with_priority(1)
+        .mount(&api)
+        .await;
+    stub_registration(&api).await;
+    stub_submit_ok(&api).await;
+    stub_edges(&api, 201).await;
+    let r = repo.run_pr(
+        "",
+        &["--endpoint", &api.uri(), "--rev-range", "HEAD~3..HEAD"],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.show());
+    let notices: Vec<&str> = r
+        .stderr
+        .lines()
+        .filter(|l| l.starts_with("notice: "))
+        .collect();
+    assert_eq!(notices.len(), 1, "{}", r.show());
+    assert!(
+        notices[0].contains(&format!(
+            "commit {} is also named by claim {}",
+            &shas[0][..12],
+            claims[0]
+        )) && notices[0].contains("not by a current claim that this token writes"),
+        "{}",
+        r.show()
+    );
+}
+
+/// A commit named by both kinds of claim that nobody can confirm: one replaced by
+/// a claim the token does not write, which alone stops nothing, and one that is
+/// not committed. The second stops the run before its first write, in either
+/// order; the first is still reported, and is not listed as one to settle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_claim_does_not_hide_one_that_is_not_committed() {
+    for (state, why) in [
+        ("candidate", "waits for review"),
+        ("rejected", "was rejected in review"),
+    ] {
+        for replaced_first in [true, false] {
+            let api = MockServer::start().await;
+            let repo = Repo::new();
+            repo.empty_commit("chore(x): the base");
+            repo.empty_commit("feat(x): one commit");
+            let sha = repo.rev_parse("HEAD");
+            let (replaced, reviewed) = (Uuid::new_v4(), Uuid::new_v4());
+            let mut named = [
+                json!({"claim_id": replaced, "agent_id": Uuid::new_v4(), "content_hash": "00",
+                       "first_line": "a line", "is_current": false, "replaced_by": null,
+                       "replaced": true}),
+                json!({"claim_id": reviewed, "agent_id": Uuid::new_v4(), "content_hash": "00",
+                       "first_line": "a line", "candidate_state": state, "is_current": true,
+                       "replaced_by": null, "replaced": false}),
+            ];
+            if !replaced_first {
+                named.reverse();
+            }
+            let answer = json!({
+                "agent_id": Uuid::new_v4(), "verdict": "admitted", "caller_bound": true,
+                "stored": false, "commit_claims": { &sha: named }
+            });
+            Mock::given(method("GET"))
+                .and(path("/api/v1/agents/author-naming"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .with_priority(1)
+                .mount(&api)
+                .await;
+            stub_registration(&api).await;
+            stub_submit_ok(&api).await;
+            stub_edges(&api, 201).await;
+            let r = repo.run_pr("", &["--endpoint", &api.uri()]);
+            let shown = format!("{state}, replaced first {replaced_first}: {}", r.show());
+            assert_eq!(r.code, Some(1), "{shown}");
+            let writes = api.received_requests().await.expect("the requests");
+            assert!(
+                writes.iter().all(|w| w.method.as_str() == "GET"),
+                "a write: {shown}"
+            );
+            assert!(r.stderr.contains("1 claims name commits"), "{shown}");
+            assert!(
+                r.stderr
+                    .lines()
+                    .any(|l| l.contains(&format!("  - {sha}: claim {reviewed}"))
+                        && l.contains(why)),
+                "{shown}"
+            );
+            let of_replaced: Vec<&str> = r
+                .stderr
+                .lines()
+                .filter(|l| l.contains(&replaced.to_string()))
+                .collect();
+            assert!(
+                matches!(of_replaced[..], [one] if one.starts_with("notice: ")),
+                "{shown}"
+            );
+        }
+    }
+}
+
+/// A packet the server refuses after the first writes is named by its commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_refusal_names_the_commit() {
+    let api = MockServer::start().await;
+    let repo = Repo::new();
+    repo.empty_commit("chore(x): the base");
+    repo.empty_commit("feat(x): the first");
+    repo.empty_commit("feat(x): the second");
+    let shas = ["HEAD~1", "HEAD"].map(|rev| repo.rev_parse(rev));
+    let key = format!("git:{}", shas[1]);
+    Mock::given(method("POST"))
+        .and(path("/api/v1/submit/packet"))
+        .respond_with(move |req: &wiremock::Request| {
+            let packet: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            if packet["claim"]["idempotency_key"] == json!(key) {
+                return ResponseTemplate::new(409).set_body_json(json!({ "error": "Conflict" }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "claim_id": Uuid::new_v4(), "truth_value": 0.5, "was_duplicate": false
+            }))
+        })
+        .mount(&api)
+        .await;
+    stub_registration(&api).await;
+    stub_edges(&api, 201).await;
+    let r = repo.run_pr(
+        "",
+        &["--endpoint", &api.uri(), "--rev-range", "HEAD~2..HEAD"],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.show());
+    assert!(
+        r.stderr
+            .contains(&format!("pr-ingest failed: commit {}: submit 409", shas[1])),
+        "{}",
+        r.show()
+    );
+    assert!(!r.stderr.contains(&shas[0]), "{}", r.show());
 }

@@ -102,6 +102,7 @@ async fn router(pool: &PgPool) -> Router {
             .expect("app-role ScopedPool");
     let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
     let mut state = AppState::with_db(raw, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_embedding_service(Arc::new(BagOfWords))
         .with_embedding_provider(EmbeddingProviderKind::OpenAi);
     state.scoped = Some(scoped);

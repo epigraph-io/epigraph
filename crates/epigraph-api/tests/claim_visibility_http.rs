@@ -54,9 +54,10 @@ async fn spawn_app_with(pool: &PgPool, server_shaped: bool) -> (SocketAddr, ones
             .await
             .expect("app-role ScopedPool");
     let state = if server_shaped {
-        AppState::with_scoped_pool(scoped, ApiConfig::default())
+        AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback()
     } else {
-        let mut state = AppState::with_db(pool.clone(), ApiConfig::default());
+        let mut state =
+            AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
         state.scoped = Some(scoped);
         state
     };
@@ -788,6 +789,120 @@ async fn narrow_over_http_admits_no_reader_losing_and_refuses_shr11(pool: PgPool
     assert_eq!(status, 400, "{body}");
 }
 
+/// `dry_run: true` on `POST /api/v1/claims/narrow` answers what the narrowing would
+/// do, the author names it would hide included (migration 516), and changes
+/// nothing; without it the same body acts.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_narrow_dry_run_names_the_authors_and_changes_nothing(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let (h, home) = fixture::seed_human_operator(&pool, "http-narrow-dry").await;
+    let claim = fixture::seed_group_claim(&pool, h, home, "published too early").await;
+    let node: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents (public_key, display_name, key_kind, scope_group_id, \
+                             scoped_name_key) \
+         VALUES (sha256(gen_random_uuid()::text::bytea), 'Ada Invented', 'seed-derived', $1, \
+                 sha256('ada'::bytea)) RETURNING id",
+    )
+    .bind(home)
+    .fetch_one(&pool)
+    .await
+    .expect("author record");
+    // As the ingest credits an author: a publicize takes the author along by it.
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'agent', $2, 'claim', 'asserts')",
+    )
+    .bind(node)
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .expect("credit");
+    let (status, body) = send(
+        addr,
+        reqwest::Method::POST,
+        "/api/v1/claims/publicize",
+        h,
+        json!({"claim_ids": [claim], "reason": "ready", "dry_run": false}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["authors"][0]["outcome"], "widened", "{body}");
+
+    let hidden = json!([{"agent_id": node, "outcome": "hidden", "display_name": "Ada Invented"}]);
+    let undo = json!({"claim_ids": [claim], "to": "group", "reason": "not ready"});
+    let dry = json!({"claim_ids": [claim], "to": "group", "dry_run": true});
+    // Neither half of the rule, nor a field nobody knows, reaches the act.
+    let mut both = undo.clone();
+    both["dry_run"] = json!(true);
+    let neither = json!({"claim_ids": [claim], "to": "group"});
+    let mut unknown = undo.clone();
+    unknown["dryrun"] = json!(true);
+    for (sent, want, says) in [
+        (both, 400, "reason"),
+        (neither, 400, "reason"),
+        (unknown, 422, "dryrun"),
+    ] {
+        let (status, body) = send(
+            addr,
+            reqwest::Method::POST,
+            "/api/v1/claims/narrow",
+            h,
+            sent,
+        )
+        .await;
+        assert_eq!(status, want, "{body}");
+        assert!(body.to_string().contains(says), "{body}");
+        assert_eq!(
+            tenancy(&pool, claim).await,
+            ("public".to_string(), home),
+            "nothing changed"
+        );
+    }
+    for (sent, dry_run, tenancy_after) in [(dry, true, "public"), (undo, false, "group")] {
+        let (status, body) = send(
+            addr,
+            reqwest::Method::POST,
+            "/api/v1/claims/narrow",
+            h,
+            sent,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["dry_run"], dry_run, "{body}");
+        assert_eq!(body["authors"], hidden, "{body}");
+        assert_eq!(
+            tenancy(&pool, claim).await,
+            (tenancy_after.to_string(), home)
+        );
+        let scope: Option<Uuid> =
+            sqlx::query_scalar("SELECT scope_group_id FROM agents WHERE id = $1")
+                .bind(node)
+                .fetch_one(&pool)
+                .await
+                .expect("scope");
+        assert_eq!(scope, (!dry_run).then_some(home));
+    }
+}
+
+/// The body of `POST /api/v1/claims/narrow` before `dry_run` existed, as every
+/// server of that time reads it: a rehearsal, which leaves the reason out, is
+/// refused there, and the same body with a reason would have been the act.
+#[test]
+fn a_server_without_dry_run_refuses_a_rehearsal() {
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct NarrowClaimsRequest {
+        claim_ids: Vec<Uuid>,
+        to: String,
+        reason: String,
+    }
+    let mut body = json!({"claim_ids": [Uuid::new_v4()], "to": "group", "dry_run": true});
+    let e = serde_json::from_value::<NarrowClaimsRequest>(body.clone()).expect_err("refused");
+    assert!(e.to_string().contains("missing field `reason`"), "{e}");
+    body["reason"] = json!("not ready");
+    serde_json::from_value::<NarrowClaimsRequest>(body).expect("CALIBRATION");
+}
+
 /// Both acts are a person's own (share-with-team ruling R1): an agent
 /// client's token naming the registered person who may do both is refused
 /// 403 with nothing moved, and so is a person who was never registered; the
@@ -1003,6 +1118,87 @@ async fn a_narrowing_that_lost_a_deadlock_answers_409_retry(pool: PgPool) {
     let (status, body) = narrow().await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(tenancy(&pool, b).await, ("group".to_string(), home));
+}
+
+/// The REST twin of the MCP workflow share (migration 524): `workflow_id`
+/// moves the row with its plan, with a dry run first, and
+/// `/claims/narrow {workflow_ids}` takes both back.
+#[sqlx::test(migrations = "../../migrations")]
+async fn share_a_workflow_over_http_and_take_it_back(pool: PgPool) {
+    let (addr, _stop) = spawn_app(&pool).await;
+    let t = team(&pool, "http-wf-team").await;
+    let (alice, home) = fixture::seed_human_operator(&pool, "http-wf-alice").await;
+    add_member(&pool, t, alice, "writer").await;
+    let step = private_claim(&pool, alice, home, "http plan step").await;
+    let wf: Uuid = sqlx::query_scalar(
+        "INSERT INTO workflows (id, canonical_name, generation, goal, owner_group_id, \
+                                visibility, metadata) \
+         VALUES (gen_random_uuid(), 'http-shared-plan', 0, 'goal', $1, 'group', \
+                 jsonb_build_object('epigraph_submitted_by', $2::text)) RETURNING id",
+    )
+    .bind(home)
+    .bind(alice)
+    .fetch_one(&pool)
+    .await
+    .expect("workflow");
+    sqlx::query(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'workflow', $2, 'claim', 'executes')",
+    )
+    .bind(wf)
+    .bind(step)
+    .execute(&pool)
+    .await
+    .expect("executes edge");
+    let owner = || async {
+        sqlx::query_scalar::<_, Uuid>("SELECT owner_group_id FROM workflows WHERE id = $1")
+            .bind(wf)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+    };
+    let path = "/api/v1/claims/share-with-team";
+    let req = |dry_run: bool| json!({"workflow_id": wf, "dry_run": dry_run, "group_id": t, "reason": "share"});
+
+    let (status, body) = send(addr, reqwest::Method::POST, path, alice, req(true)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["plan"]["effects"]["workflows"][0]["outcome"], "shared",
+        "{body}"
+    );
+    assert_eq!(owner().await, home, "a dry run moves nothing");
+
+    let (status, body) = send(
+        addr,
+        reqwest::Method::POST,
+        path,
+        alice,
+        json!({"workflow_id": wf, "claim_ids": [step], "group_id": t, "reason": "both"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    let (status, body) = send(addr, reqwest::Method::POST, path, alice, req(false)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["workflows"][0]["outcome"], "shared", "{body}");
+    assert_eq!(body["unreadable_parts_left_out"], false, "{body}");
+    assert_eq!(owner().await, t);
+    assert_eq!(tenancy(&pool, step).await, ("group".to_string(), t));
+
+    let (status, body) = send(
+        addr,
+        reqwest::Method::POST,
+        "/api/v1/claims/narrow",
+        alice,
+        json!({"claim_ids": body["undo"]["claim_ids"], "workflow_ids": body["undo"]["workflow_ids"],
+               "to": "private", "reason": "undo"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["workflows"][0]["outcome"], "returned", "{body}");
+    assert_eq!(body["unreadable_parts_left_out"], false, "{body}");
+    assert_eq!(owner().await, home);
+    assert_eq!(tenancy(&pool, step).await, ("group".to_string(), home));
 }
 
 /// A share that met a claim joined to it while it ran, and held by another

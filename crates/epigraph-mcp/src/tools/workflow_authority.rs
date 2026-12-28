@@ -651,24 +651,10 @@ async fn admin_arm(
     tool_name: &'static str,
     refuse: &(dyn Fn(String) -> McpError + Send + Sync),
 ) -> Result<Option<()>, McpError> {
-    if !auth.has_scope("claims:admin") {
-        return Ok(None);
-    }
-    let live = epigraph_db::SecurityEventRepository::admin_grant_is_live(
-        &mut *conn,
-        auth.client_id,
-        caller_agent,
-        auth.admin_scopes == epigraph_auth::AdminScopePosture::Armed,
-    )
-    .await
-    .map_err(|e| {
-        internal_error_logged(
-            format!("{tool_name}: could not re-check the admin grant"),
-            e,
-        )
-    })?;
-    if live {
-        return Ok(Some(()));
+    match live_admin_grant(conn, auth, caller_agent, tool_name).await? {
+        None => return Ok(None),
+        Some(true) => return Ok(Some(())),
+        Some(false) => {}
     }
     Err(refuse(format!(
         "{subject}; caller agent {caller_agent} holds claims:admin in its token, but the token's \
@@ -676,6 +662,60 @@ async fn admin_arm(
          (ADM02). {tool_name} requires {needs}. Nothing was written.",
         auth.client_id
     )))
+}
+
+/// What the audited admin arm asks of a token: `None` when the request holds no
+/// `claims:admin` authority (no scope, or an unelevated request while the
+/// admin-scope switch is armed), else whether the token's client record still
+/// grants it to `caller_agent`.
+async fn live_admin_grant(
+    conn: &mut sqlx::PgConnection,
+    auth: &epigraph_auth::AuthContext,
+    caller_agent: uuid::Uuid,
+    tool_name: &'static str,
+) -> Result<Option<bool>, McpError> {
+    if !auth.has_scope("claims:admin") {
+        return Ok(None);
+    }
+    epigraph_db::SecurityEventRepository::admin_grant_is_live(
+        &mut *conn,
+        auth.client_id,
+        caller_agent,
+        auth.admin_scopes == epigraph_auth::AdminScopePosture::Armed,
+    )
+    .await
+    .map(Some)
+    .map_err(|e| {
+        internal_error_logged(
+            format!("{tool_name}: could not re-check the admin grant"),
+            e,
+        )
+    })
+}
+
+/// The admin act a plan write may name, by the same checks as [`admin_arm`],
+/// whichever arm admitted the caller over the workflow. The plan definers use
+/// it only for a row no writer arm admits, re-check it, and audit that row as
+/// `admin`. `None` leaves such a row to their own refusal.
+///
+/// # Errors
+/// An internal error if the grant could not be read.
+pub(crate) async fn plan_admin_act(
+    conn: &mut sqlx::PgConnection,
+    auth: Option<&epigraph_auth::AuthContext>,
+    caller: WriteIdentity,
+    tool_name: &'static str,
+) -> Result<Option<epigraph_db::repos::PlanMemberAdminAct>, McpError> {
+    let Some(auth) = auth else {
+        return Ok(None);
+    };
+    let live = live_admin_grant(conn, auth, caller.agent_id(), tool_name).await?;
+    Ok(
+        (live == Some(true)).then_some(epigraph_db::repos::PlanMemberAdminAct {
+            client_id: auth.client_id,
+            token_jti: auth.jti,
+        }),
+    )
 }
 
 /// The `details` of a `workflows.admin_write` audit row: the tool, the

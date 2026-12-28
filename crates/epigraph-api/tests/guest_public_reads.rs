@@ -60,7 +60,7 @@ async fn production_state(pool: &PgPool) -> AppState {
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("epigraph_app ScopedPool");
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback();
 
     let (user, privileged): (String, bool) = sqlx::query_as(
         "SELECT current_user::text, rolsuper OR rolbypassrls \
@@ -298,6 +298,32 @@ async fn a_guest_reads_a_public_claim_card_and_nothing_else(pool: PgPool) {
         !text.contains(&owner.to_string()),
         "the card must not name the filer: {text}"
     );
+}
+
+/// A public claim that waits for review, or was rejected by one (migration
+/// 417), says so on its card.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_guest_card_marks_a_claim_that_is_not_committed(pool: PgPool) {
+    let (owner, _) = fixture::seed_agent_with_group(&pool, "card-review").await;
+    let waiting = fixture::seed_public_claim(&pool, owner, "a waiting card").await;
+    let rejected = fixture::seed_public_claim(&pool, owner, "a rejected card").await;
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = 'candidate' WHERE id = '{waiting}'; \
+         UPDATE claims SET candidate_state = 'rejected', candidate_decided_by = agent_id, \
+                candidate_decided_at = now(), candidate_reason = 'no' WHERE id = '{rejected}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(&pool)
+    .await
+    .expect("plant the states");
+    let router = router(&pool).await;
+    for (claim, state) in [(waiting, "candidate"), (rejected, "rejected")] {
+        let path = format!("/api/v1/guest/claims/{claim}");
+        let (status, body, text) = guest_json(&router, &path).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(body["candidate_state"], state, "{text}");
+    }
 }
 
 /// THE DONE CRITERION: a signed-out read of a group-private claim is the
@@ -657,6 +683,7 @@ async fn guest_routes_are_rate_limited_per_address() {
     });
     let router = create_router(
         AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_rate_limiter(limiter)
             .with_guest_reads(GuestReads::On),
     );
@@ -742,6 +769,7 @@ async fn the_guest_default_limiter_limits_the_guest_routes_only() {
         .expect("lazy pool");
     let router = create_router(
         AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_guest_reads(GuestReads::On)
             .with_guest_rate_limiter(limiter_of(LIMIT)),
     );
@@ -807,6 +835,7 @@ async fn the_guest_default_keys_on_the_address_and_leaves_authenticated_routes_u
 ) {
     const LIMIT: u32 = 3;
     let state = AppState::with_db(pool, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_guest_reads(GuestReads::On)
         .with_guest_rate_limiter(limiter_of(LIMIT));
     let router = create_router(state.clone());
@@ -875,6 +904,7 @@ async fn a_configured_limiter_replaces_the_guest_default() {
         .expect("lazy pool");
     let router = create_router(
         AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_guest_reads(GuestReads::On)
             .with_rate_limiter(limiter_of(3))
             .with_guest_rate_limiter(limiter_of(1)),
@@ -911,7 +941,9 @@ async fn explicit_off_leaves_the_guest_routes_unlimited() {
         .connect_lazy("postgres://ratelimit:unused@127.0.0.1:1/unused")
         .expect("lazy pool");
     let router = create_router(
-        AppState::with_db(pool, ApiConfig::default()).with_guest_reads(GuestReads::On),
+        AppState::with_db(pool, ApiConfig::default())
+            .with_dev_jwt_fallback()
+            .with_guest_reads(GuestReads::On),
     );
     let path = format!("/api/v1/guest/claims/{}", Uuid::new_v4());
     for i in 0..20 {

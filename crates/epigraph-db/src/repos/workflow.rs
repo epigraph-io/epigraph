@@ -233,6 +233,27 @@ pub struct IngestAnchors {
     pub linked_parent: Option<Uuid>,
 }
 
+/// The `ORDER BY` key of a plan's `executes` edges (`e`) and their claims
+/// (`c`): the one definition of plan order before the `step_follows` walk
+/// ([`WorkflowRepository::order_by_step_follows`]).
+///
+/// The `plan_index` the ingest records on each edge, then the EDGE's age for an
+/// edge that carries none (an `add_step` it did not index, or written before
+/// the ordinal existed), then the claim id. Not the claim's age: a step that is
+/// reused, or put back, is an old claim on a new edge. Migration 523's
+/// `epigraph_plan_step_skeleton` sorts by the same key.
+macro_rules! plan_order_key {
+    () => {
+        "CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
+              THEN (e.properties->>'plan_index')::int \
+              ELSE 2147483647 END, \
+         e.created_at ASC, c.id ASC"
+    };
+}
+
+/// [`plan_order_key!`] for a reader outside this module.
+pub const PLAN_ORDER_KEY: &str = plan_order_key!();
+
 /// An `executes` edge's `plan_index` as a `bigint`, or NULL unless it is a
 /// JSON integer of at most nine digits. A `CASE`, not a `WHERE` guard plus a
 /// cast: PostgreSQL does not promise to evaluate a guard before the cast.
@@ -554,6 +575,9 @@ pub struct FlatWorkflowClaim {
     pub is_current: bool,
     /// `claims.visibility`.
     pub visibility: String,
+    /// `claims.candidate_state` (migration 417): `committed`, unless the claim
+    /// waits for review or was rejected.
+    pub candidate_state: String,
 }
 
 impl WorkflowRepository {
@@ -951,6 +975,34 @@ impl WorkflowRepository {
             .fetch_all(executor)
             .await
             .map_err(DbError::from)
+    }
+
+    /// The `plan_index` of each public, retired `executes` edge of
+    /// `workflow_id` into `step` this session can see, last retired first:
+    /// the ordinals the step had in this plan.
+    ///
+    /// # Errors
+    /// Returns `DbError` if the query fails.
+    pub async fn retired_plan_indices<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        workflow_id: Uuid,
+        step: Uuid,
+    ) -> Result<Vec<i64>, DbError> {
+        let sql = format!(
+            "SELECT {PLAN_INDEX_INT} FROM edges \
+              WHERE source_id = $1 AND source_type = 'workflow' \
+                AND target_id = $2 AND target_type = 'claim' \
+                AND relationship = 'executes' AND valid_to IS NOT NULL \
+                AND visibility::text = 'public' \
+              ORDER BY valid_to DESC, id"
+        );
+        let had: Vec<Option<i64>> = sqlx::query_scalar(&sql)
+            .bind(workflow_id)
+            .bind(step)
+            .fetch_all(executor)
+            .await
+            .map_err(DbError::from)?;
+        Ok(had.into_iter().flatten().collect())
     }
 
     /// The existing rows an ingest of `(canonical_name, generation)` with
@@ -1442,6 +1494,7 @@ impl WorkflowRepository {
                         COALESCE(( \
                             SELECT COUNT(*) FROM edges e \
                             WHERE (e.source_id = c.id OR e.target_id = c.id) \
+                              AND (e.valid_to IS NULL OR e.valid_to > now()) \
                               /* {EDGE_VISIBILITY:e} */ \
                         ), 0) AS edge_count \
                  FROM claims c, query_vec q \
@@ -1502,6 +1555,7 @@ impl WorkflowRepository {
                         COALESCE(( \
                             SELECT COUNT(*) FROM edges e \
                             WHERE (e.source_id = c.id OR e.target_id = c.id) \
+                              AND (e.valid_to IS NULL OR e.valid_to > now()) \
                               /* {EDGE_VISIBILITY:e} */ \
                         ), 0) AS edge_count \
                  FROM claims c \
@@ -1546,6 +1600,10 @@ impl WorkflowRepository {
 
     /// List workflow claims filtered by truth threshold and optional category label.
     ///
+    /// `committed_only` leaves out, before the `LIMIT`, a workflow that waits for
+    /// review or was rejected (migration 417). Without it they are returned, and
+    /// the caller marks them.
+    ///
     /// Generic over the executor so `routes/workflows.rs::list_workflows` and
     /// `routes/conventions.rs::list_skills` can each run it on the stamped
     /// connection [`crate::ScopedPool::read_as`] hands their handler. The two
@@ -1559,6 +1617,7 @@ impl WorkflowRepository {
         viewer: &crate::visibility::Viewer,
         min_truth: f64,
         category: Option<&str>,
+        committed_only: bool,
         limit: i64,
     ) -> Result<Vec<WorkflowListRow>, DbError> {
         if let Some(cat) = category {
@@ -1569,15 +1628,17 @@ impl WorkflowRepository {
                    AND $1 = ANY(c.labels) \
                    AND c.truth_value >= $2 \
                    AND (c.is_current IS NULL OR c.is_current = true) \
+                   AND (NOT $4 OR c.candidate_state = 'committed') \
                    /* {VISIBILITY:c} */ \
                  ORDER BY c.truth_value DESC \
                  LIMIT $3",
-                4,
+                5,
             );
             let mut q = sqlx::query_as::<_, WorkflowListRow>(&sql)
                 .bind(cat)
                 .bind(min_truth)
-                .bind(limit);
+                .bind(limit)
+                .bind(committed_only);
             if let Some(g) = viewer.group_bind() {
                 q = q.bind(g);
             }
@@ -1589,14 +1650,16 @@ impl WorkflowRepository {
                  WHERE 'workflow' = ANY(c.labels) \
                    AND c.truth_value >= $1 \
                    AND (c.is_current IS NULL OR c.is_current = true) \
+                   AND (NOT $3 OR c.candidate_state = 'committed') \
                    /* {VISIBILITY:c} */ \
                  ORDER BY c.truth_value DESC \
                  LIMIT $2",
-                3,
+                4,
             );
             let mut q = sqlx::query_as::<_, WorkflowListRow>(&sql)
                 .bind(min_truth)
-                .bind(limit);
+                .bind(limit)
+                .bind(committed_only);
             if let Some(g) = viewer.group_bind() {
                 q = q.bind(g);
             }
@@ -1766,16 +1829,16 @@ impl WorkflowRepository {
         // `created_at` remains the fallback so edges written before the ordinal
         // existed are ordered exactly as they were.
         let sql = viewer.splice(
+            concat!(
             "SELECT c.id, c.step_lineage_id \
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = $1 AND e.relationship = 'executes' AND (c.properties->>'level')::int = 2 \
                AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
-             ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+             ORDER BY ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut sq = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(&sql).bind(workflow_id);
@@ -1903,6 +1966,7 @@ impl WorkflowRepository {
         // it would read as a repeat and cut the plan there. Migration 364's
         // skeleton applies the same rules to the whole plan.
         let sql = viewer.splice(
+            concat!(
             "SELECT c.id, CASE WHEN (e.valid_to IS NULL OR e.valid_to > now()) THEN c.properties->>'level' END, \
                     CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
                          THEN (e.properties->>'plan_index')::int END \
@@ -1921,10 +1985,9 @@ impl WorkflowRepository {
                                  THEN (e.properties->>'plan_index')::int END) \
                        /* {EDGE_VISIBILITY:l} */)) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
-             ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+             ORDER BY ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut q =
@@ -2400,7 +2463,8 @@ impl WorkflowRepository {
         }
 
         let seed_sql = viewer.splice(
-            "SELECT \
+            concat!(
+                "SELECT \
                e.source_id AS workflow_id, \
                c.id        AS frozen_claim_id, \
                c.step_lineage_id \
@@ -2412,10 +2476,9 @@ impl WorkflowRepository {
                AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
-                      CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+                      ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut sq = sqlx::query_as::<_, StepSeedRow>(&seed_sql).bind(workflow_ids);
@@ -3388,7 +3451,8 @@ impl WorkflowRepository {
         // step is in the answer only through an edge the viewer reads, as in
         // `resolve_steps_to_heads`.
         let sql = viewer.splice(
-            "SELECT e.source_id, c.id, c.content \
+            concat!(
+                "SELECT e.source_id, c.id, c.content \
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = ANY($1) \
@@ -3397,10 +3461,9 @@ impl WorkflowRepository {
                AND (c.properties->>'level')::int = 2 \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
              ORDER BY e.source_id, \
-                      CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+                      ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut q = sqlx::query_as(&sql).bind(workflow_ids);
@@ -3857,7 +3920,8 @@ impl WorkflowRepository {
     /// for an unknown id or a claim without the label. Run it on `viewer`'s
     /// STAMPED connection (a `ScopedRead` or a `ScopedTx`), so the in-query
     /// predicate and the row security agree. A retired workflow and a private one
-    /// `viewer` reads are both answered: `is_current` and `visibility` say so.
+    /// `viewer` reads are both answered, and so is one that waits for review:
+    /// `is_current`, `visibility` and `candidate_state` say so.
     ///
     /// Moved here from two inline statements in `epigraph-api`'s
     /// `routes/workflows.rs`: `get_workflow`'s flat fallback, which already
@@ -3875,7 +3939,7 @@ impl WorkflowRepository {
     ) -> Result<Option<FlatWorkflowClaim>, DbError> {
         let sql = viewer.splice(
             "SELECT c.id, c.content, c.truth_value, c.properties, c.is_current, \
-                    c.visibility::text AS visibility \
+                    c.visibility::text AS visibility, c.candidate_state::text AS candidate_state \
              FROM claims c WHERE c.id = $1 AND 'workflow' = ANY(c.labels) /* {VISIBILITY:c} */",
             2,
         );
@@ -4099,6 +4163,12 @@ impl WorkflowRepository {
     /// generation of a public lineage the caller does not write lands in the
     /// caller's own group). Two deprecations of such a lineage would then each
     /// lock only their own row, and the write skew above would be back.
+    ///
+    /// A share of a plan, and its undo, take the same locks first
+    /// (`epigraph_engine::visibility_act`, migration 524), and so does an
+    /// ingest that extends a lineage (`epigraph_ingest_executor`, before it
+    /// reads the group the new generation takes), so no step or generation
+    /// joins the lineage while its claims and rows move.
     ///
     /// # Errors
     /// Returns `DbError` if a query fails.
@@ -4337,9 +4407,8 @@ impl WorkflowRepository {
     /// slot `i` here is `find_workflow`'s step `i`.
     ///
     /// Like those readers it drops a step whose `executes` edge is out of force
-    /// (`delete_step` retires the membership edge; backlog 99f6dd92) and reads
-    /// retracted `step_follows` pairs (a surviving retracted pair beside a
-    /// live one is a fork). It is NOT cut at the first step whose
+    /// (`delete_step` retires the membership edge; backlog 99f6dd92) and walks
+    /// the `step_follows` pairs in force. It is NOT cut at the first step whose
     /// position a hidden item leaves unproven, as the outcome reports'
     /// `step_index` resolution is: a hidden step splits the chain, and its
     /// pieces are concatenated in plan order.
@@ -4349,16 +4418,16 @@ impl WorkflowRepository {
         workflow_id: Uuid,
     ) -> Result<Vec<Uuid>, DbError> {
         let sql = viewer.splice(
-            "SELECT c.id, c.properties->>'level' \
+            concat!(
+                "SELECT c.id, c.properties->>'level' \
              FROM edges e \
              JOIN claims c ON c.id = e.target_id \
              WHERE e.source_id = $1 AND e.relationship = 'executes' \
                AND (e.valid_to IS NULL OR e.valid_to > now()) \
                /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:c} */ \
-             ORDER BY CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                           THEN (e.properties->>'plan_index')::int \
-                           ELSE 2147483647 END, \
-                      e.created_at ASC, c.id ASC",
+             ORDER BY ",
+                plan_order_key!()
+            ),
             2,
         );
         let mut q = sqlx::query_as::<_, (Uuid, Option<String>)>(&sql).bind(workflow_id);
@@ -4388,8 +4457,8 @@ impl WorkflowRepository {
     /// * a chain edge out of force is returned with `retracted` set. It is a
     ///   withdrawn statement and must not order anything, but members are
     ///   shared with other generations, so the caller compares it with the
-    ///   order it derives. The plan-order readers' walk differs: it follows
-    ///   retracted `step_follows` pairs.
+    ///   order it derives. The plan-order readers' walk leaves such a pair out
+    ///   ([`step_follows_among`]).
     ///
     /// # An evolved step
     ///
@@ -4631,6 +4700,17 @@ fn plan_level(level: Option<&str>) -> Option<i64> {
     level.and_then(|v| v.trim().parse::<i64>().ok())
 }
 
+/// A step of a plan with two `step_follows` links on one side
+/// ([`WorkflowRepository::step_follows_fork`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepFork {
+    pub step: Uuid,
+    /// Whether the two links lead from `step`, else to it.
+    pub after: bool,
+    /// The steps at their other ends.
+    pub links: [Uuid; 2],
+}
+
 /// One row of migration 259's `epigraph_plan_step_skeleton`: an `executes`
 /// edge of the plan, in plan-index order. `token` names its claim within one
 /// result (two edges onto one claim share it); `claim_id` is set only for a
@@ -4727,11 +4807,10 @@ fn common_plan_prefix(whole: &[Uuid], shown: &[Uuid]) -> Vec<Uuid> {
 }
 
 /// The `step_follows` pairs `(source, target)` with BOTH ends in `ids` that
-/// `viewer` can see, retracted rows included: the edge set
-/// [`WorkflowRepository::order_by_step_follows`] walks. Retracted rows count
-/// for the same reason `add_step`'s rewire counts them (a surviving retracted
-/// pair still describes a second successor), and any such fork sends the walk
-/// back to plan order.
+/// `viewer` can see, committed and in force: the edge set
+/// [`WorkflowRepository::order_by_step_follows`] walks. A withdrawn link
+/// orders nothing, so withdrawing a wrong one gives the plan its order back.
+/// `add_step` and migration 523's `epigraph_plan_step_skeleton` read the same.
 async fn step_follows_among<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     viewer: &crate::visibility::Viewer,
@@ -4744,6 +4823,8 @@ async fn step_follows_among<'e, E: sqlx::PgExecutor<'e>>(
         "SELECT e.source_id, e.target_id FROM edges e \
          WHERE e.relationship = 'step_follows' \
            AND e.source_id = ANY($1) AND e.target_id = ANY($1) \
+           AND (e.valid_to IS NULL OR e.valid_to > now()) \
+           AND e.candidate_state = 'committed' \
            /* {EDGE_VISIBILITY:e} */",
         2,
     );
@@ -4873,6 +4954,34 @@ impl WorkflowRepository {
         }
         paths.sort_by_key(|(earliest, _)| *earliest);
         paths.into_iter().flat_map(|(_, path)| path).collect()
+    }
+
+    /// Why [`Self::order_by_step_follows`] has no chain to follow over `steps`
+    /// and falls back to plan order: a step with two links after it, or two
+    /// before it. `None` where it follows one, and for a circle of links.
+    #[must_use]
+    pub fn step_follows_fork(steps: &[Uuid], follows: &[(Uuid, Uuid)]) -> Option<StepFork> {
+        let rank: HashMap<Uuid, usize> = steps.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let mut follows = Self::reduce_implied_follows(&rank, follows)?;
+        follows.sort_by_key(|(a, b)| (rank[a], rank[b]));
+        let ends = |of: &dyn Fn(&(Uuid, Uuid)) -> Option<Uuid>| {
+            let mut ends = follows.iter().filter_map(of);
+            Some([ends.next()?, ends.next()?])
+        };
+        steps.iter().find_map(|step| {
+            let after = ends(&|(a, b)| (a == step).then_some(*b));
+            let before = ends(&|(a, b)| (b == step).then_some(*a));
+            let (after, links) = match (after, before) {
+                (Some(links), _) => (true, links),
+                (None, Some(links)) => (false, links),
+                (None, None) => return None,
+            };
+            Some(StepFork {
+                step: *step,
+                after,
+                links,
+            })
+        })
     }
 
     /// The distinct `follows` pairs over `rank`'s members (self-pairs and

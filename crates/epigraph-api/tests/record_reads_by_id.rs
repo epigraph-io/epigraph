@@ -43,13 +43,13 @@ async fn routers(pool: &PgPool) -> [(&'static str, Router); 2] {
         "the application role must be under row security"
     );
     let url = database_url_for(pool).await;
-    let mut app_role = AppState::with_db(raw.clone(), ApiConfig::default());
+    let mut app_role = AppState::with_db(raw.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     app_role.scoped = Some(
         ScopedPool::connect_downgraded_for_tests(&url, SessionGucMode::Session, "epigraph_app")
             .await
             .expect("app-role ScopedPool"),
     );
-    let mut predicate_only = AppState::with_db(raw, ApiConfig::default());
+    let mut predicate_only = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     predicate_only.scoped = Some(scoped_pool(pool).await);
     [
         ("app role", epigraph_api::routes::create_router(app_role)),

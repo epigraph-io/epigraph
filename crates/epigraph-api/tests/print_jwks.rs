@@ -94,7 +94,7 @@ async fn print_jwks_prints_the_public_key_and_nothing_private() {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy(CLOSED_DB)
         .expect("lazy pool");
-    let mut state = AppState::with_db(pool, ApiConfig::default());
+    let mut state = AppState::with_db(pool, ApiConfig::default()).with_dev_jwt_fallback();
     state.jwt_config = std::sync::Arc::new(kernel);
     let served = create_router(state.clone())
         .oneshot(

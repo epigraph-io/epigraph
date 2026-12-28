@@ -1804,17 +1804,24 @@ async fn verify_flags_a_registry_edge_off_its_meet_and_the_registry_arm_repairs_
 /// runbook goes before those.
 /// 476 re-states 406's paper step and asks 475's principal rule, so its
 /// runbook goes before those. 503 re-states 476's merge functions, so its
-/// runbook goes first of all.
+/// runbook goes before that, and 517 re-states functions of 503, 476 and 406,
+/// so its runbook goes first of all.
+/// 516 re-states 455's narrowing and calls 476's functions, so its runbook goes
+/// before both.
 /// 482 re-states 413's edge tenancy and 455's publicize, so its runbook goes
 /// before both.
 /// 491 re-states 420's propagation (`public.` written out), so its runbook goes
 /// before 420's.
+/// 519's INSERT trigger runs 421's append-only function, so its runbook goes
+/// before 421's.
 ///
 /// Each runbook is named by its full literal path: the CI shard planner maps
 /// a literal path to the file it names, and a bare directory literal would
 /// make this test target read every runbook.
 async fn undo_to_below_258(pool: &PgPool) {
     for runbook in [
+        "../../docs/runbooks/517-undo.sql",
+        "../../docs/runbooks/516-undo.sql",
         "../../docs/runbooks/503-undo.sql",
         "../../docs/runbooks/491-undo.sql",
         "../../docs/runbooks/484-undo.sql",
@@ -1830,6 +1837,7 @@ async fn undo_to_below_258(pool: &PgPool) {
         "../../docs/runbooks/470-undo.sql",
         "../../docs/runbooks/426-undo.sql",
         "../../docs/runbooks/457-undo.sql",
+        "../../docs/runbooks/519-undo.sql",
         "../../docs/runbooks/421-undo.sql",
         "../../docs/runbooks/449-undo.sql",
         "../../docs/runbooks/420-undo.sql",

@@ -73,6 +73,16 @@
 //! projection's `atoms` CTE and filters every `edges` read, including the one
 //! it returns.
 //!
+//! # A `decomposes_to` edge counts only while it is in force
+//!
+//! Every `decomposes_to` read here also requires
+//! `(valid_to IS NULL OR valid_to > now())`, at the same place as its marker.
+//! A retired decomposition neither makes its source a compound nor hides its
+//! target behind a parent. The node projections and the edge arrays apply it
+//! alike, or one response would draw a compound with no line to anything.
+//!
+//! # Where a marker goes
+//!
 //! Each marker's placement follows one rule: the result must equal what the
 //! statement returns on a graph WITHOUT the edges the viewer cannot read.
 //!
@@ -621,7 +631,8 @@ impl GraphViewRepository {
 
     /// Edges between the clusters of run `run_id`, heaviest first, counted
     /// live over what the viewer can read: both endpoint claims and their
-    /// membership rows carry a claim marker and the edge an edge marker. The
+    /// membership rows carry a claim marker and the edge an edge marker. Only
+    /// edges in force count: one retired through `valid_to` adds nothing. The
     /// stored `cluster_edges` is NOT read; its weights count every edge
     /// (backlog 82d84fc9).
     ///
@@ -651,6 +662,7 @@ impl GraphViewRepository {
              JOIN claim_cluster_membership mb ON mb.claim_id = e.target_id AND mb.run_id = $1
              JOIN claims cb ON cb.id = mb.claim_id
              WHERE e.relationship = ANY($2)
+               AND (e.valid_to IS NULL OR e.valid_to > now())
                AND ma.cluster_id <> mb.cluster_id
                AND ($3::uuid[] IS NULL
                     OR (ma.cluster_id IN (SELECT unnest($3::uuid[]))
@@ -712,9 +724,9 @@ impl GraphViewRepository {
     /// Backs `GET /api/v1/graph/clusters/:id/expand`. `degree_relationships`
     /// is the relationship allowlist used for the degree ordering.
     ///
-    /// The degree counts only edges the viewer can read. The edge predicate is
-    /// in the `LEFT JOIN`'s `ON`, not in `WHERE`: a member whose every edge is
-    /// hidden keeps a degree of 0 instead of being dropped.
+    /// The degree counts only in-force edges the viewer can read. Both checks
+    /// are in the `LEFT JOIN`'s `ON`, not in `WHERE`: a member whose every edge
+    /// is hidden or retired keeps a degree of 0 instead of being dropped.
     ///
     /// The degree counts FACTS, not rows: one `(source, target, relationship)`
     /// counts once however many rows store it. The default allowlist includes
@@ -743,6 +755,7 @@ impl GraphViewRepository {
                 FROM claim_cluster_membership m
                 LEFT JOIN edges e ON (e.source_id = m.claim_id OR e.target_id = m.claim_id)
                                   AND e.relationship = ANY($3)
+                                  AND (e.valid_to IS NULL OR e.valid_to > now())
                                   /* {EDGE_VISIBILITY:e} */
                 WHERE m.cluster_id = $1 AND m.run_id = $2 /* {VISIBILITY:m} */
                 GROUP BY m.claim_id
@@ -774,8 +787,10 @@ impl GraphViewRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// Every edge the viewer can read between two of `node_ids`, each tagged
-    /// with whether its relationship is in `allowlist` (`None` allows all).
+    /// Every in-force edge the viewer can read between two of `node_ids`, each
+    /// tagged with whether its relationship is in `allowlist` (`None` allows
+    /// all). The row has no `valid_to`, so a retired edge is left out rather
+    /// than drawn as live.
     ///
     /// The edge carries its own marker: an edge between two readable claims
     /// can itself be private, and then neither the edge nor its count may be
@@ -796,6 +811,7 @@ impl GraphViewRepository {
                     ($2::text[] IS NULL OR e.relationship = ANY($2::text[])) AS is_allowed
              FROM edges e
              WHERE e.source_id = ANY($1) AND e.target_id = ANY($1)
+               AND (e.valid_to IS NULL OR e.valid_to > now())
                /* {EDGE_VISIBILITY:e} */",
             3,
         );
@@ -912,7 +928,8 @@ impl GraphViewRepository {
     /// summed live over what the viewer can read: both endpoint claims and
     /// their membership rows carry a claim marker and the edge an edge
     /// marker, so a private member or a private edge contributes no weight
-    /// and a pair joined only through them has no edge. Same canonical pair
+    /// and a pair joined only through them has no edge. An edge retired through
+    /// `valid_to` contributes nothing either. Same canonical pair
     /// and `forward_strength > 0` rule as the clustering job's stored
     /// `neighborhood_edges`, which is NOT read (its weights count every
     /// edge).
@@ -944,6 +961,7 @@ impl GraphViewRepository {
                AND mb.neighborhood_id = ANY($2)
                AND ma.neighborhood_id <> mb.neighborhood_id
                AND ca.is_current AND cb.is_current
+               AND (e.valid_to IS NULL OR e.valid_to > now())
                /* {VISIBILITY:ma} */ /* {VISIBILITY:ca} */
                /* {VISIBILITY:mb} */ /* {VISIBILITY:cb} */
                /* {EDGE_VISIBILITY:e} */
@@ -1051,14 +1069,18 @@ impl GraphViewRepository {
                 SELECT e.source_id AS compound_id, e.target_id AS atom_id
                 FROM edges e
                 JOIN atoms a ON a.claim_id = e.target_id
-                WHERE e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */
+                WHERE e.relationship = 'decomposes_to'
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
+                  /* {EDGE_VISIBILITY:e} */
             ),
             member_compounds AS (
                 SELECT DISTINCT a.claim_id AS id
                 FROM atoms a
                 JOIN edges ch ON ch.source_id = a.claim_id
                 JOIN claims cc ON cc.id = ch.target_id
-                WHERE ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */
+                WHERE ch.relationship = 'decomposes_to'
+                  AND (ch.valid_to IS NULL OR ch.valid_to > now())
+                  /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */
             ),
             compound_nodes AS (
                 -- COUNT(atom_id): a member_compounds row adds no atom.
@@ -1071,8 +1093,8 @@ impl GraphViewRepository {
             standalone_nodes AS (
                 SELECT a.claim_id AS id
                 FROM atoms a
-                WHERE NOT EXISTS (SELECT 1 FROM edges e JOIN claims pc ON pc.id = e.source_id WHERE e.target_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:pc} */)
-                  AND NOT EXISTS (SELECT 1 FROM edges e JOIN claims cc ON cc.id = e.target_id WHERE e.source_id = a.claim_id AND e.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cc} */)
+                WHERE NOT EXISTS (SELECT 1 FROM edges e JOIN claims pc ON pc.id = e.source_id WHERE e.target_id = a.claim_id AND e.relationship = 'decomposes_to' AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:pc} */)
+                  AND NOT EXISTS (SELECT 1 FROM edges e JOIN claims cc ON cc.id = e.target_id WHERE e.source_id = a.claim_id AND e.relationship = 'decomposes_to' AND (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cc} */)
             )
             SELECT c.id, COALESCE(c.content, c.id::text) AS label, 'compound'::text AS kind,
                    cn.atom_count, c.pignistic_prob,
@@ -1119,6 +1141,7 @@ impl GraphViewRepository {
                    COALESCE(c.content, c.id::text) AS label,
                    (SELECT e.source_id FROM edges e JOIN claims pc ON pc.id = e.source_id
                     WHERE e.target_id = c.id AND e.relationship = 'decomposes_to'
+                      AND (e.valid_to IS NULL OR e.valid_to > now())
                       /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:pc} */
                     ORDER BY e.source_id LIMIT 1) AS compound_id,
                    c.pignistic_prob,
@@ -1164,6 +1187,7 @@ impl GraphViewRepository {
             JOIN claims c ON c.id = e.source_id
             JOIN claim_neighborhood_membership m ON m.claim_id = e.target_id AND m.neighborhood_id = $1
             WHERE e.relationship = 'decomposes_to'
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {VISIBILITY:c} */ /* {VISIBILITY:m} */ /* {EDGE_VISIBILITY:e} */
             GROUP BY 1, 2
             "#,
@@ -1177,7 +1201,7 @@ impl GraphViewRepository {
     }
 
     /// Compound-to-compound edges of a compound-mode neighborhood expansion,
-    /// induced from the epistemic edges between the compounds' atoms.
+    /// induced from the in-force epistemic edges between the compounds' atoms.
     ///
     /// The `atoms` CTE is the one [`Self::neighborhood_compound_nodes`] uses
     /// (membership and the atom's own `claims` row, both filtered), and every
@@ -1208,7 +1232,9 @@ impl GraphViewRepository {
             atom_to_compound AS (
                 SELECT d.target_id AS atom_id, d.source_id AS compound_id
                 FROM edges d JOIN atoms a ON a.claim_id = d.target_id
-                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */
+                WHERE d.relationship = 'decomposes_to'
+                  AND (d.valid_to IS NULL OR d.valid_to > now())
+                  /* {EDGE_VISIBILITY:d} */
             )
             SELECT a2c_s.compound_id AS source,
                    a2c_t.compound_id AS target,
@@ -1224,6 +1250,7 @@ impl GraphViewRepository {
             WHERE a2c_s.compound_id <> a2c_t.compound_id
               AND e.relationship <> 'decomposes_to'
               AND ft.forward_strength > 0
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {EDGE_VISIBILITY:e} */
             GROUP BY 1, 2, 3
             "#,
@@ -1237,8 +1264,8 @@ impl GraphViewRepository {
     }
 
     /// Direct edges between the nodes of a compound-mode neighborhood
-    /// expansion: any edge whose two endpoints are both a compound or a
-    /// standalone of the neighborhood.
+    /// expansion: any in-force edge whose two endpoints are both a compound or
+    /// a standalone of the neighborhood.
     ///
     /// The compound/standalone classification here MUST be the one
     /// [`Self::neighborhood_compound_nodes`] makes, so it is written the same
@@ -1281,19 +1308,23 @@ impl GraphViewRepository {
                 SELECT d.source_id AS id
                 FROM edges d
                 JOIN atoms a ON a.claim_id = d.target_id
-                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */
+                WHERE d.relationship = 'decomposes_to'
+                  AND (d.valid_to IS NULL OR d.valid_to > now())
+                  /* {EDGE_VISIBILITY:d} */
                 UNION
                 SELECT a.claim_id
                 FROM atoms a
                 JOIN edges d ON d.source_id = a.claim_id
                 JOIN claims cc ON cc.id = d.target_id
-                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */ /* {VISIBILITY:cc} */
+                WHERE d.relationship = 'decomposes_to'
+                  AND (d.valid_to IS NULL OR d.valid_to > now())
+                  /* {EDGE_VISIBILITY:d} */ /* {VISIBILITY:cc} */
             ),
             neighborhood_standalones AS (
                 SELECT a.claim_id AS id
                 FROM atoms a
-                WHERE NOT EXISTS (SELECT 1 FROM edges p JOIN claims pc ON pc.id = p.source_id WHERE p.target_id = a.claim_id AND p.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:p} */ /* {VISIBILITY:pc} */)
-                  AND NOT EXISTS (SELECT 1 FROM edges ch JOIN claims cc ON cc.id = ch.target_id WHERE ch.source_id = a.claim_id AND ch.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */)
+                WHERE NOT EXISTS (SELECT 1 FROM edges p JOIN claims pc ON pc.id = p.source_id WHERE p.target_id = a.claim_id AND p.relationship = 'decomposes_to' AND (p.valid_to IS NULL OR p.valid_to > now()) /* {EDGE_VISIBILITY:p} */ /* {VISIBILITY:pc} */)
+                  AND NOT EXISTS (SELECT 1 FROM edges ch JOIN claims cc ON cc.id = ch.target_id WHERE ch.source_id = a.claim_id AND ch.relationship = 'decomposes_to' AND (ch.valid_to IS NULL OR ch.valid_to > now()) /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */)
             ),
             compound_universe AS (
                 SELECT id FROM neighborhood_compounds UNION SELECT id FROM neighborhood_standalones
@@ -1302,9 +1333,9 @@ impl GraphViewRepository {
             FROM edges e
             JOIN compound_universe u_s ON u_s.id = e.source_id
             JOIN compound_universe u_t ON u_t.id = e.target_id
-            -- No relationship filter: if both endpoints are displayed, the edge
-            -- is displayed. Users hide unwanted types via GraphControls toggles.
-            WHERE true /* {EDGE_VISIBILITY:e} */
+            -- No relationship filter: if both endpoints are displayed, an edge in
+            -- force is displayed. Users hide unwanted types via GraphControls toggles.
+            WHERE (e.valid_to IS NULL OR e.valid_to > now()) /* {EDGE_VISIBILITY:e} */
             "#,
             2,
         );
@@ -1356,7 +1387,9 @@ impl GraphViewRepository {
                 SELECT d.source_id AS parent_id, d.target_id AS atom_id
                 FROM edges d
                 JOIN atoms a ON a.claim_id = d.target_id
-                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */
+                WHERE d.relationship = 'decomposes_to'
+                  AND (d.valid_to IS NULL OR d.valid_to > now())
+                  /* {EDGE_VISIBILITY:d} */
             ),
             nbhd_compounds AS (
                 SELECT parent_id AS id FROM parent_of_atom
@@ -1365,7 +1398,9 @@ impl GraphViewRepository {
                 FROM atoms a
                 JOIN edges d ON d.source_id = a.claim_id
                 JOIN claims cc ON cc.id = d.target_id
-                WHERE d.relationship = 'decomposes_to' /* {EDGE_VISIBILITY:d} */ /* {VISIBILITY:cc} */
+                WHERE d.relationship = 'decomposes_to'
+                  AND (d.valid_to IS NULL OR d.valid_to > now())
+                  /* {EDGE_VISIBILITY:d} */ /* {VISIBILITY:cc} */
             ),
             shared_atom_pairs AS (
                 -- Compounds A,B that both parent the same atom in this neighborhood
@@ -1392,7 +1427,9 @@ impl GraphViewRepository {
                 JOIN edges pa2 ON pa2.target_id = c2.id AND pa2.relationship = 'decomposes_to'
                               AND pa1.source_id = pa2.source_id
                 JOIN claims anc ON anc.id = pa1.source_id
-                WHERE true /* {EDGE_VISIBILITY:pa1} */ /* {EDGE_VISIBILITY:pa2} */ /* {VISIBILITY:anc} */
+                WHERE (pa1.valid_to IS NULL OR pa1.valid_to > now())
+                  AND (pa2.valid_to IS NULL OR pa2.valid_to > now())
+                  /* {EDGE_VISIBILITY:pa1} */ /* {EDGE_VISIBILITY:pa2} */ /* {VISIBILITY:anc} */
                 GROUP BY 1, 2, 3
             )
             SELECT * FROM shared_atom_pairs
@@ -1408,8 +1445,9 @@ impl GraphViewRepository {
         Ok(q.fetch_all(executor).await?)
     }
 
-    /// The epistemic edges between the members of an atomic-mode neighborhood
-    /// expansion (`decomposes_to` excluded, positive `forward_strength` only).
+    /// The in-force epistemic edges between the members of an atomic-mode
+    /// neighborhood expansion (`decomposes_to` excluded, positive
+    /// `forward_strength` only).
     ///
     /// The edge carries `{EDGE_VISIBILITY:e}`, so a hidden edge between two
     /// served members is not returned. Both membership joins carry
@@ -1434,6 +1472,7 @@ impl GraphViewRepository {
             LEFT JOIN LATERAL edge_to_factor_type(e.relationship) ft ON true
             WHERE e.relationship <> 'decomposes_to'
               AND ft.forward_strength > 0
+              AND (e.valid_to IS NULL OR e.valid_to > now())
               /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:ms} */ /* {VISIBILITY:mt} */
             "#,
             2,
@@ -1470,8 +1509,8 @@ impl GraphViewRepository {
         Ok(q.fetch_optional(executor).await?)
     }
 
-    /// Compounds adjacent to `claim_id` through positive-weight epistemic
-    /// edges, aggregated by (compound, relationship).
+    /// Compounds adjacent to `claim_id` through in-force, positive-weight
+    /// epistemic edges, aggregated by (compound, relationship).
     ///
     /// Both endpoints of every epistemic edge are projected to their parent
     /// compound (or themselves if standalone); the centre's own projection is
@@ -1510,6 +1549,7 @@ impl GraphViewRepository {
                 JOIN edges e ON e.source_id = seed.center
                 JOIN claims cc ON cc.id = e.target_id
                 WHERE e.relationship = 'decomposes_to'
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
                   /* {EDGE_VISIBILITY:e} */ /* {VISIBILITY:cc} */
                 UNION
                 SELECT seed.center FROM seed
@@ -1517,6 +1557,7 @@ impl GraphViewRepository {
                     SELECT 1 FROM edges ce JOIN claims cc ON cc.id = ce.target_id
                     WHERE ce.source_id = (SELECT center FROM seed)
                     AND ce.relationship = 'decomposes_to'
+                    AND (ce.valid_to IS NULL OR ce.valid_to > now())
                     /* {EDGE_VISIBILITY:ce} */ /* {VISIBILITY:cc} */
                 )
             ),
@@ -1529,7 +1570,9 @@ impl GraphViewRepository {
                 JOIN edge_to_factor_type(e.relationship) ft ON ft.forward_strength > 0
                 JOIN center_atoms ca
                     ON ca.atom_id = e.source_id OR ca.atom_id = e.target_id
-                WHERE e.source_id != e.target_id /* {EDGE_VISIBILITY:e} */
+                WHERE e.source_id != e.target_id
+                  AND (e.valid_to IS NULL OR e.valid_to > now())
+                  /* {EDGE_VISIBILITY:e} */
             ),
             projected AS (
                 SELECT
@@ -1541,6 +1584,7 @@ impl GraphViewRepository {
                 LEFT JOIN edges d
                     ON d.target_id = ee.other_atom_id
                     AND d.relationship = 'decomposes_to'
+                    AND (d.valid_to IS NULL OR d.valid_to > now())
                     /* {EDGE_VISIBILITY:d} */
                     AND EXISTS (SELECT 1 FROM claims pc
                                 WHERE pc.id = d.source_id /* {VISIBILITY:pc} */)
@@ -1595,9 +1639,11 @@ impl GraphViewRepository {
             "SELECT \
                EXISTS (SELECT 1 FROM edges ch JOIN claims cc ON cc.id = ch.target_id \
                         WHERE ch.source_id = $1 AND ch.relationship = 'decomposes_to' \
+                          AND (ch.valid_to IS NULL OR ch.valid_to > now()) \
                           /* {EDGE_VISIBILITY:ch} */ /* {VISIBILITY:cc} */), \
                EXISTS (SELECT 1 FROM edges pa JOIN claims pc ON pc.id = pa.source_id \
                         WHERE pa.target_id = $1 AND pa.relationship = 'decomposes_to' \
+                          AND (pa.valid_to IS NULL OR pa.valid_to > now()) \
                           /* {EDGE_VISIBILITY:pa} */ /* {VISIBILITY:pc} */)",
             2,
         );
@@ -1710,10 +1756,11 @@ impl GraphViewRepository {
     /// principal (`crate::ingest_written`), and nothing else enforces triple
     /// uniqueness since migrations 017/018/053. A graph view draws a fact once,
     /// so this returns one row per fact (backlog 11402482): the oldest visible
-    /// in-force row (`valid_to` unset or in the future), else the oldest
-    /// visible row, by `created_at` then `id`. The visibility predicate sits in the
-    /// `WHERE`, before `DISTINCT ON` picks, so the representative is always a
-    /// row the viewer can read.
+    /// in-force row (`valid_to` unset or in the future), by `created_at` then
+    /// `id`. A fact whose visible rows are all retired is not returned: the row
+    /// carries no `valid_to`, so nothing would say it is retired. Both
+    /// predicates sit in the `WHERE`, before `DISTINCT ON` picks, so the
+    /// representative is always a row in force that the viewer can read.
     ///
     /// # Errors
     /// Returns `DbError::QueryFailed` if the database query fails.
@@ -1729,9 +1776,9 @@ impl GraphViewRepository {
                     relationship, properties \
              FROM edges \
              WHERE source_id = ANY($1) AND target_id = ANY($1) \
+               AND (valid_to IS NULL OR valid_to > now()) \
                /* {EDGE_VISIBILITY:edges} */ \
-             ORDER BY source_id, target_id, relationship, \
-                      (valid_to IS NOT NULL AND valid_to <= now()), created_at, id",
+             ORDER BY source_id, target_id, relationship, created_at, id",
             2,
         );
         let mut q = sqlx::query_as::<_, SubgraphEdgeRow>(&sql).bind(node_ids);
@@ -1788,7 +1835,8 @@ impl GraphViewRepository {
     /// them. The anchor table carries `{VISIBILITY:n}` (except `agents`, which
     /// has no tenancy columns, as in `load_subgraph`), and the recursive step
     /// carries `{EDGE_VISIBILITY:e}`, so the walk follows only edges the viewer
-    /// can read. Both markers bind the same group array.
+    /// can read. Both markers bind the same group array. The walk crosses only
+    /// an edge in force, as [`Self::claim_neighborhood_ids`] does.
     ///
     /// # Errors
     /// `DbError::InvalidData` for a property name outside `[A-Za-z0-9_]`, or a
@@ -1916,7 +1964,9 @@ impl GraphViewRepository {
                        SELECT CASE WHEN e.source_id = p.id THEN e.target_id ELSE e.source_id END, \
                               p.depth + 1 \
                        FROM edges e JOIN paths p ON {join} \
-                       WHERE p.depth < {max}{rel} /* {{EDGE_VISIBILITY:e}} */ \
+                       WHERE p.depth < {max}{rel} \
+                         AND (e.valid_to IS NULL OR e.valid_to > now()) \
+                         /* {{EDGE_VISIBILITY:e}} */ \
                      ) \
                      SELECT DISTINCT id FROM paths WHERE depth >= {min}",
                     max = w.max_hops,
@@ -1955,7 +2005,8 @@ impl GraphViewRepository {
     /// viewer, so the counts and the boundary inconsistency it fed were
     /// computed over other groups' claims and edges. Each hop now:
     ///
-    /// * crosses only an edge the viewer can read (`{EDGE_VISIBILITY:e}`);
+    /// * crosses only an edge that is in force and that the viewer can read
+    ///   (`{EDGE_VISIBILITY:e}`);
     /// * steps only ONTO a claim the viewer can read (`{VISIBILITY:t}`), which
     ///   the edge predicate alone does not give: an edge's own tenancy columns
     ///   can be public while an endpoint is not;
@@ -1990,6 +2041,7 @@ impl GraphViewRepository {
                     AND e.relationship IN ('supports', 'refutes', 'contradicts', \
                                            'corroborates', 'elaborates', 'specializes', \
                                            'generalizes') \
+                    AND (e.valid_to IS NULL OR e.valid_to > now()) \
                     /* {EDGE_VISIBILITY:e} */ \
                     AND EXISTS (SELECT 1 FROM claims f \
                                  WHERE f.id = n.node_id /* {VISIBILITY:f} */) \

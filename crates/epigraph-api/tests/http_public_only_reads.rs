@@ -293,6 +293,77 @@ async fn hypothesize_finds_the_members_own_private_claim(pool: PgPool) {
     );
 }
 
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// `POST /api/v1/experiments/hypothesize` computes its prior from committed
+/// claims: a claim that waits for review, or was rejected, is in neither the
+/// similar claims nor the clusters, and does not move the prior.
+#[sqlx::test(migrations = "../../migrations")]
+async fn hypothesize_computes_its_prior_from_committed_claims(pool: PgPool) {
+    let p = plant(&pool, "hyp-state").await;
+    let statement = "hypothesize committed-only probe statement";
+    let embedder: std::sync::Arc<dyn EmbeddingService> =
+        std::sync::Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
+    let vector = pgvec(&embedder.generate(statement).await.expect("mock embedding"));
+    let waiting = viewer_fixture::seed_public_claim(&pool, p.member, "hyp state: waiting").await;
+    let rejected = viewer_fixture::seed_public_claim(&pool, p.member, "hyp state: rejected").await;
+    for (c, truth) in [(p.public, 0.8), (waiting, 0.1), (rejected, 0.1)] {
+        viewer_fixture::set_claim_embedding(&pool, c, &vector).await;
+        sqlx::query("UPDATE claims SET truth_value = $2 WHERE id = $1")
+            .bind(c)
+            .bind(truth)
+            .execute(&pool)
+            .await
+            .expect("set truth_value");
+    }
+    set_review_state(&pool, waiting, "candidate").await;
+    set_review_state(&pool, rejected, "rejected").await;
+    let state = production_state(&pool)
+        .await
+        .with_embedding_service(embedder);
+
+    let Json(body) = hypothesize(
+        ViewerExtractor(viewer_for(&pool, p.member).await),
+        State(state),
+        Json(HypothesizeRequest {
+            statement: statement.to_string(),
+            search_radius: Some(0.9),
+            cluster_count: Some(1),
+        }),
+    )
+    .await
+    .expect("hypothesize");
+
+    assert_eq!(body["similar_count"], 1, "{body}");
+    assert_eq!(
+        body["similar_claims"][0]["id"],
+        serde_json::json!(p.public),
+        "{body}"
+    );
+    let prior = body["prior_belief"].as_f64().expect("prior_belief");
+    assert!((prior - 0.8).abs() < 1e-6, "the prior moved: {body}");
+    assert_eq!(
+        body["clusters"][0]["claim_ids"],
+        serde_json::json!([p.public]),
+        "{body}"
+    );
+}
+
 /// A method citing `claim`, with a paper asserting that claim. The edge inherits
 /// the claim's tenancy (migration 070), so a private claim's grounding edge is
 /// private too: only a stamped read can count it.

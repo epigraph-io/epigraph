@@ -28,15 +28,16 @@
 //! | `A2_unparseable_source_edge` | has a `source_edge_id` that is not a uuid |
 //! | `B_dangling_edge` | names an edge that does not exist |
 //! | `C1_pair_mismatch` | is not exactly its edge's sorted claim pair (or the edge is not claim-to-claim) |
-//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads |
+//! | `C2_type_mismatch` | has a type other than today's `edge_to_factor_type` of its edge's relationship (or that maps to none), or names a `decomposes_to` edge (which mints no factor since migration 262) and is one BP reads, or would be `OK` but names a `refines` or `derived_from` edge (which mints none since migration 518); the last two only when not D2 |
 //! | `C3_potential_mismatch` | has a potential other than today's mapping (with the cross-source matcher's score override) |
-//! | `D2_edge_retracted_pair_live` | would be C3 or D, names an edge no longer in force, and another in-force edge maps to the same type on the same pair |
+//! | `D2_edge_retracted_pair_live` | would be C3 or D, or C2 because its edge mints none (`decomposes_to`, `refines`, `derived_from`); names such an edge or one no longer in force; and another in-force edge that mints a factor maps to the same type on the same pair |
 //! | `D_edge_retracted` | names an edge that is no longer in force |
 //! | `OK` | matches its edge |
 //!
 //! The A-D order and their tests restate the read-only measurement the
-//! operator ran before ruling, with three differences, and every row records
-//! the class that measurement gave it (`kit_class`) so the counts reconcile:
+//! operator ran before ruling, with four differences, and every row records
+//! the class that measurement gave it (`kit_class`, but for the last) so the
+//! counts reconcile:
 //!
 //! * X. The measurement put in X every factor whose key OR whose edge's
 //!   relationship is `decomposes_to`. BP reads a factor keyed to a
@@ -45,8 +46,8 @@
 //!   and BP does not read a legacy unkeyed `directional_support` row on a
 //!   decomposition pair, which the measurement put in A. X here is the
 //!   sweep's set exactly, so no factor BP reads is left to neither tool: the
-//!   first row is C2 (its regeneration mints nothing), the second X. The dry
-//!   run prints `MEASURED-AS <class> X_decomposes_to <n>` for the first and
+//!   first row is C2 (its regeneration mints nothing) or D2, the second X. The
+//!   dry run prints `MEASURED-AS <class> X_decomposes_to <n>` for the first and
 //!   `X-FROM <measurement class> <n>` for the second.
 //! * E is decided before A-D because a factor on a missing or retired claim
 //!   can be neither kept nor regenerated (the mint skips an edge with a
@@ -59,6 +60,11 @@
 //!   in-force edge's only coupling and deleting it would decouple that edge
 //!   (backlog fc6578c3). `--class D` therefore never selects it
 //!   (`MEASURED-AS D2_... D_edge_retracted <n>`).
+//! * A factor of a `refines` or `derived_from` edge was `OK` to the
+//!   measurement, which ran before migration 518. Here it is C2, or D2 when it
+//!   holds the slot of an in-force edge that does mint, and `kit_class` says
+//!   C2 for both (as an E row does in `E-FROM`). Counts taken before 518 are
+//!   lower by these rows.
 //!
 //! The
 //! expected `(type, pair, potential)` is the edge INSERT trigger's mapping, as
@@ -80,7 +86,7 @@
 //!   the general K3 mint ([`epigraph_db::ClaimRepository::regenerate_superseded_edge_factors_conn`],
 //!   the body of the edge INSERT trigger over the listed edges), one edge at a
 //!   time in the trigger's order (`created_at`, then id). An edge whose slot
-//!   `(type, pair, frame)` another factor holds, whose relationship maps to no
+//!   `(type, pair, frame)` another factor holds, whose relationship mints no
 //!   factor any more, or with a non-current endpoint, mints nothing; the run
 //!   reports it (`REGENERATED-NONE`).
 //! * D2: keep the row and re-key it, in place, to the slot's in-force edge
@@ -181,7 +187,7 @@
 
 use super::factor_rekey::{self, ReaderChange, Rekey};
 use anyhow::{anyhow, bail, Context};
-use epigraph_db::repos::factor::bp_readable_factor_sql;
+use epigraph_db::repos::factor::{bp_readable_factor_sql, mints_factor_sql};
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
@@ -349,7 +355,7 @@ fn classify_sql(restrict: bool) -> String {
                          ELSE ARRAY[e.target_id, e.source_id] END AS edge_pair,
                     m.ft AS map_ft,
                     {potential} AS map_pot,
-                    CASE WHEN NOT {in_force} AND m.ft = f.factor_type
+                    CASE WHEN (NOT {in_force} OR NOT {mints}) AND m.ft = f.factor_type
                               AND cardinality(f.variable_ids) = 2
                          THEN {target} END AS live_edge
                FROM f
@@ -367,6 +373,7 @@ fn classify_sql(restrict: bool) -> String {
                            OR lower(j.relationship) = 'decomposes_to' THEN 'C2_type_mismatch'
                          WHEN j.potential <> j.map_pot THEN 'C3_potential_mismatch'
                          WHEN NOT j.edge_in_force THEN 'D_edge_retracted'
+                         WHEN NOT {mints_j} THEN 'C2_type_mismatch'
                          ELSE 'OK' END AS base_cls,
                     lower(COALESCE(j.properties->>'relationship', '')) = 'decomposes_to'
                       OR lower(COALESCE(j.relationship, '')) = 'decomposes_to' AS kit_x,
@@ -379,7 +386,8 @@ fn classify_sql(restrict: bool) -> String {
                     CASE WHEN k.kit_x THEN 'X_decomposes_to' ELSE k.base_cls END AS kit_cls,
                     CASE WHEN k.hidden THEN 'X_decomposes_to'
                          WHEN k.gone THEN 'E_retired_or_missing_claim'
-                         WHEN k.base_cls IN ('C3_potential_mismatch', 'D_edge_retracted')
+                         WHEN k.base_cls IN ('C2_type_mismatch', 'C3_potential_mismatch',
+                                             'D_edge_retracted')
                           AND k.live_edge IS NOT NULL THEN 'D2_edge_retracted_pair_live'
                          ELSE k.base_cls END AS cls
                FROM k
@@ -400,6 +408,8 @@ fn classify_sql(restrict: bool) -> String {
         potential = factor_rekey::EDGE_POTENTIAL_SQL,
         mapping = factor_rekey::EDGE_MAPPING_SQL,
         target = factor_rekey::target_edge_sql(),
+        mints = mints_factor_sql("e"),
+        mints_j = mints_factor_sql("j"),
     )
 }
 
@@ -414,8 +424,10 @@ pub struct Classified {
     /// key or the edge's relationship is `decomposes_to`), then the same A-D
     /// arms, and no E. It differs from `class` for E rows, for a factor
     /// keyed to a `decomposes_to` edge whose own key names another
-    /// relationship (measurement X, here C2), and for a legacy unkeyed row on
-    /// a decomposition pair (measurement A, here X).
+    /// relationship (measurement X, here C2 or D2), and for a legacy unkeyed
+    /// row on a decomposition pair (measurement A, here X). A factor of a `refines`
+    /// or `derived_from` edge is C2 here, though the measurement, older than
+    /// migration 518, counted it `OK`.
     pub kit_class: String,
     pub source_edge_id: Option<Uuid>,
     /// `trigger`, `migration_011`, `other` or `none` (from `description`).
@@ -607,7 +619,7 @@ async fn fetch_selected(
            LEFT JOIN claims lt ON lt.id = l.target_id
           CROSS JOIN LATERAL edge_to_factor_type(l.relationship) ft
           WHERE l.source_type = 'claim' AND l.target_type = 'claim'
-            AND lower(l.relationship) <> 'decomposes_to'
+            AND {mints}
             AND ft.factor_type = s.factor_type
             AND {in_force}
             AND NOT (l.id = ANY($2))
@@ -615,6 +627,7 @@ async fn fetch_selected(
           ORDER BY s.id, l.id",
         couples = factor_rekey::COUPLES_SQL,
         in_force = epigraph_db::repos::edge::EDGE_IN_FORCE.replace("e.", "l."),
+        mints = mints_factor_sql("l"),
     ))
     .bind(&ids)
     .bind(&coupled_after)
@@ -943,7 +956,8 @@ fn print_selection(
     }
     for ((class, kit), n) in &measured_as {
         let why = if class == Class::D2.name() {
-            "keyed on a retracted edge, with an in-force edge on the same slot"
+            "keyed on an edge that is retracted or mints no factor, with an in-force edge on the \
+             same slot"
         } else {
             "keyed to a decomposes_to edge, but BP reads them"
         };

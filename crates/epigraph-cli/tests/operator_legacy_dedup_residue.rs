@@ -406,6 +406,35 @@ async fn the_strip_is_exact_idempotent_and_reversible(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("touch p6");
+    // So is one sealed since: a sealed claim is not edited in place (and never
+    // public).
+    sqlx::query(
+        "UPDATE claims SET visibility = 'group', \
+                owner_group_id = (SELECT owner_group_id FROM claims WHERE id = $2) \
+          WHERE id = $1",
+    )
+    .bind(fx.p5)
+    .bind(fx.cross_target)
+    .execute(&pool)
+    .await
+    .expect("restrict p5");
+    sqlx::query(
+        "INSERT INTO group_key_epochs (group_id, epoch, status) \
+         SELECT owner_group_id, 0, 'active' FROM claims WHERE id = $1 ON CONFLICT DO NOTHING",
+    )
+    .bind(fx.p5)
+    .execute(&pool)
+    .await
+    .expect("key epoch");
+    sqlx::query(
+        "INSERT INTO claim_encryption (claim_id, group_id, epoch, privacy_tier, encrypted_content) \
+         SELECT id, owner_group_id, 0, 'fully_private', decode('0badc0de', 'hex') \
+           FROM claims WHERE id = $1",
+    )
+    .bind(fx.p5)
+    .execute(&pool)
+    .await
+    .expect("seal p5");
     let r = run_op(
         &pool,
         &[
@@ -417,9 +446,13 @@ async fn the_strip_is_exact_idempotent_and_reversible(pool: PgPool) {
     )
     .await;
     assert_eq!(r.code, 3, "{}", r.show());
-    assert!(r.stdout.contains("restored 4; held 1"), "{}", r.show());
+    assert!(r.stdout.contains("restored 3; held 2"), "{}", r.show());
     let restored = snapshot(&pool).await;
-    for id in [fx.p2, fx.p3, fx.p4, fx.p5] {
+    assert_eq!(
+        restored[&fx.p5], stripped[&fx.p5],
+        "the sealed claim changed"
+    );
+    for id in [fx.p2, fx.p3, fx.p4] {
         assert_eq!(
             restored[&id], before[&id],
             "{id} not restored byte for byte"

@@ -426,7 +426,8 @@ async fn app_role_state(pool: &sqlx::PgPool) -> epigraph_api::state::AppState {
     .expect("app-role ScopedPool");
     let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
     let mut state =
-        epigraph_api::state::AppState::with_db(raw, epigraph_api::state::ApiConfig::default());
+        epigraph_api::state::AppState::with_db(raw, epigraph_api::state::ApiConfig::default())
+            .with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
 }

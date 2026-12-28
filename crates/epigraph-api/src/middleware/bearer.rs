@@ -423,7 +423,9 @@ macro_rules! require_scope_extractor {
 }
 
 require_scope_extractor!(RequireScopeAdmin, "claims:admin");
+require_scope_extractor!(RequireScopeRead, "claims:read");
 require_scope_extractor!(RequireScopeWrite, "claims:write");
+require_scope_extractor!(RequireScopeEdgesWrite, "edges:write");
 require_scope_extractor!(RequireScopeWebhooksWrite, "webhooks:write");
 require_scope_extractor!(RequireScopeAgentsRead, "agents:read");
 require_scope_extractor!(RequireScopeAgentsWrite, "agents:write");
@@ -1136,7 +1138,7 @@ mod viewer_extractor_tests {
             .max_connections(1)
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .expect("lazy pool construction does not connect");
-        AppState::with_db(pool, crate::state::ApiConfig::default())
+        AppState::with_db(pool, crate::state::ApiConfig::default()).with_dev_jwt_fallback()
     }
 
     #[tokio::test]

@@ -871,6 +871,34 @@ pub struct AuthorNamingParams {
     /// A packet's `claim.idempotency_key`, to learn whether the caller has
     /// already stored that packet.
     pub idempotency_key: Option<String>,
+    /// Full git commit hashes, separated by commas (at most
+    /// [`MAX_COMMIT_HASHES`]), to learn which claims name them.
+    pub commit_hashes: Option<String>,
+}
+
+/// How many commits one `GET /api/v1/agents/author-naming` may ask about.
+#[cfg(feature = "db")]
+pub const MAX_COMMIT_HASHES: usize = 100;
+
+/// The hashes of `commit_hashes`, in the lower case git prints them in.
+#[cfg(feature = "db")]
+fn parse_commit_hashes(list: &str) -> Result<Vec<String>, ApiError> {
+    let hashes: Vec<String> = list
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    let is_hash =
+        |h: &String| matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit());
+    if hashes.len() > MAX_COMMIT_HASHES || !hashes.iter().all(is_hash) {
+        return Err(ApiError::ValidationError {
+            field: "commit_hashes".to_string(),
+            reason: format!(
+                "give 1 to {MAX_COMMIT_HASHES} full commit hashes (40 or 64 hex characters), \
+                 separated by commas"
+            ),
+        });
+    }
+    Ok(hashes)
 }
 
 /// `GET /api/v1/agents/author-naming`: whether the caller may name the author.
@@ -897,6 +925,12 @@ pub struct AuthorNamingResponse {
     /// `idempotency_key`. A repeat of that packet is answered from its record,
     /// whatever the verdict.
     pub stored: bool,
+    /// The claims that name each commit of `commit_hashes`, in the groups the
+    /// caller writes; a commit that none names is left out. Naming a commit
+    /// does not make a claim the commit's own, see
+    /// [`ClaimRepository::claims_naming_commits`].
+    pub commit_claims:
+        std::collections::BTreeMap<String, Vec<epigraph_db::repos::claim::CommitNamingClaim>>,
 }
 
 /// May the caller name this agent as a packet's author
@@ -914,6 +948,10 @@ pub struct AuthorNamingResponse {
 /// Nothing is written. The owner group is resolved by the submit's own code,
 /// which can provision the author's personal group, so all of it runs on one
 /// transaction that is always rolled back.
+///
+/// With `commit_hashes` it also lists the claims that name those commits, so
+/// that client can stop before it stores a second one when the author or the
+/// caller of the first run was another.
 ///
 /// It answers for the author alone. A submit also checks the packet itself:
 /// its signature, where the server requires one, and its content.
@@ -958,6 +996,13 @@ pub async fn author_naming(
         .is_some(),
         None => false,
     };
+    let commit_claims = match params.commit_hashes.as_deref() {
+        Some(list) => {
+            let hashes = parse_commit_hashes(list)?;
+            ClaimRepository::claims_naming_commits(&mut tx, &viewer, &hashes).await?
+        }
+        None => std::collections::BTreeMap::new(),
+    };
     let verdict = if agent_id.is_none() && params.agent_id.is_some() {
         "no_such_agent"
     } else {
@@ -969,6 +1014,7 @@ pub async fn author_naming(
         verdict,
         caller_bound,
         stored,
+        commit_claims,
     }))
 }
 
@@ -1287,6 +1333,10 @@ pub async fn agent_claims(
             message: format!("agent_claims: failed to read the claims' labels: {e}"),
         })?;
 
+    let uncommitted =
+        epigraph_db::CandidateStateRepository::uncommitted_among(&mut read, &viewer, &ids, &[])
+            .await?;
+
     let items: Vec<AttributedClaimResponse> = rows
         .into_iter()
         .map(|row| {
@@ -1306,6 +1356,7 @@ pub async fn agent_claims(
                 was_created: false,
                 authored_by: None,
                 retirement: None,
+                candidate_state: uncommitted.state_of(row.id),
                 visibility: None,
                 owner_group_id: None,
                 visibility_note: None,
@@ -1943,6 +1994,7 @@ mod tests {
                 was_created: false,
                 authored_by: None,
                 retirement: None,
+                candidate_state: None,
                 visibility: None,
                 owner_group_id: None,
                 visibility_note: None,

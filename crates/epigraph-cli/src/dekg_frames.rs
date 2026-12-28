@@ -25,8 +25,8 @@ use sqlx::PgConnection;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-/// The claims of `claim_ids` that a frame may quote and bind (public and
-/// current), locked until the caller's transaction ends.
+/// The claims of `claim_ids` that a frame may quote and bind (public,
+/// current and committed), locked until the caller's transaction ends.
 ///
 /// `FOR SHARE` conflicts with any update of the claim. Without it a claim
 /// restricted between this read and the commit would keep a public binding:
@@ -44,6 +44,7 @@ pub async fn lock_qualifying_claims(
     let locked: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM claims \
           WHERE id = ANY($1) AND is_current AND visibility = 'public' \
+            AND candidate_state = 'committed' \
           ORDER BY id FOR SHARE",
     )
     .bind(claim_ids)

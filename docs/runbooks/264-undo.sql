@@ -9,4 +9,9 @@
 -- append-only); detach one with `epigraph_detach_agent_from_role` if it is to go. Afterwards a
 -- successor cut off by its root's detach is restored by hand again: detach its stale copy, then
 -- attach it by name (docs/tenancy.md).
+--
+-- WHAT IT LEAVES: 264's `_sqlx_migrations` row, so `epigraph-migrate` does not run 264
+-- again: bringing the change back is a NEW migration.
+-- While the row stays, `epigraph-tenancy-backfill verify` fails and names the dropped
+-- function.
 DROP FUNCTION IF EXISTS public.epigraph_restore_role_successor(text, uuid, uuid, timestamptz, text);

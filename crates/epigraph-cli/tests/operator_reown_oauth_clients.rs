@@ -352,7 +352,7 @@ async fn a_run_names_the_new_owner_and_its_manifest_restores_the_old(pool: PgPoo
     let b = agent_row(&pool, old, "active", "a self-registered one", None).await;
     let mine = agent_client(&pool, new, "active").await;
     let unlisted = agent_client(&pool, old, "active").await;
-    let state = AppState::with_db(pool.clone(), ApiConfig::default());
+    let state = AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback();
     let before = mint(&state, &a).await;
     assert_eq!(owner_in(&state, &before), Some(old), "CALIBRATION");
     let bench = Bench::new(&pool, true).await;

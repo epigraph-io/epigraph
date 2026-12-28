@@ -161,6 +161,7 @@ pub async fn spawn_app_with_mock_embedding(
     let svc: Arc<dyn EmbeddingService> = Arc::new(provider);
     let state =
         epigraph_api::AppState::with_scoped_pool(scoped, epigraph_api::ApiConfig::default())
+            .with_dev_jwt_fallback()
             .with_embedding_service(svc);
     let app = epigraph_api::routes::create_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -271,7 +272,8 @@ fn tree_migration_head() -> i64 {
 }
 
 /// Returns a real signed JWT that the production bearer_auth_middleware will accept.
-/// Uses the same secret-fallback logic as `AppState::default_jwt_config`.
+/// Signs with `EPIGRAPH_JWT_SECRET`, else the dev secret: the key a state built with
+/// `AppState::with_dev_jwt_fallback` holds.
 #[allow(
     dead_code,
     reason = "shared integration-test fixture: `tests/common/mod.rs` is compiled into every `epigraph-api` integration-test binary, and each binary uses only the subset of helpers it needs, so `dead_code` fires in the others"

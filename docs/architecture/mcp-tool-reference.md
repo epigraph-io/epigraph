@@ -160,6 +160,13 @@ is not found until the task commits, and `check_already_ingested` is already
 true after `ingest_document_spine` or any earlier ingest of the same
 document. The queued acknowledgement carries no `authors[]`.
 
+**How many at once.** Each server runs one document ingest at a time for each
+author, `ingest_document`, `ingest_document_spine` and queued ones included,
+and at most a quarter of its connection pool's size in all (2 of the default
+10). One more is refused at once with `data.kind` `unavailable` and
+`retryable: true`, and nothing is written: send it again once the running one
+has ended. The HTTP routes have the same two limits and answer 503.
+
 **Idempotence and convergence.** Structural nodes (thesis, section,
 paragraph) are keyed on (document key, title, structural path, text) and atoms
 on content hash. (A document ingested before the key was part of the id keeps
@@ -634,6 +641,8 @@ inserts at the 0-indexed slot i of the `step_follows` chain, and the returned
 - An append to a workflow whose every `executes` edge the workflow-ingest
   stamp can read is public gets one past the largest `plan_index` it can
   read, and nothing moves.
+- A step `delete_step` took out, put back where such a workflow had it, takes
+  its old `plan_index` again.
 - Every other add (an insert; an append to a workflow with a non-public
   `executes` edge, or with no integer `plan_index`) is left unindexed:
   `plan_index` is null and no index changes. Plan order follows the
@@ -643,7 +652,11 @@ inserts at the 0-indexed slot i of the `step_follows` chain, and the returned
 - The exception: when the plan's `step_follows` pairs fork or cycle (two
   generations of one `canonical_name` sharing reordered steps) there is no
   single chain, and readers fall back to stored `plan_index` order, where an
-  unindexed step is listed last.
+  unindexed step is listed last. An add that the plan would then not read at the
+  slot asked for, or that would move another step, is refused with nothing
+  written, and the message names the step with two links. An append still works;
+  so does the insert once the wrong link is withdrawn (`delete_edge`), or one of
+  the steps is taken out (`delete_step`) and put back.
 
 **Idempotence and atomicity.** Idempotent on `(canonical_name, step_text)`
 via a deterministic claim id. All-or-nothing.
@@ -713,6 +726,14 @@ except that a workflow you cannot read is answered exactly as an unknown
 canonical_name. The database
 re-checks the same rule (`epigraph_retire_plan_members`, migration 435): a
 session that is no admin of the owner group is refused there too.
+
+**The gap.** The steps before and after the removed one are linked, so the chain
+stays whole. Where the step before belongs to another team, and that team's live
+plan, or another team's of the same name, runs both without that order, the link
+is the step's team's to write (migration 523): the removal succeeds without it, and `gap_left_open` lists the
+pair as `[before, after]`. The two are then read by their `plan_index`. It also
+lists any other two steps that stood together and no longer do: an unindexed step
+whose place only the removed one held.
 
 **Over stdio.** Over stdio (no token) this server's own agent is checked against the target workflow: it must read
 the workflow on its own stamp (a workflow it cannot read is refused without
@@ -925,9 +946,49 @@ Sealed claims are refused.
 claims; edges are narrowed, never widened. Audited as one `claim.narrowed`
 security event carrying the caller's reason.
 
-**Response.** `{results: [{claim_id, outcome: narrowed, readers_losing,
+**Workflows.** With `to: "private"`, `workflow_ids` (the share's
+`undo.workflow_ids`) takes back workflows the caller's own share moved, with
+their claims; if one cannot go back, nothing changes. A workflow whose whole
+plan goes home on the caller's own sign-in goes back without being named, when
+it can. Refused once it was built on (a generation, a step or another link; one
+made through a tool counts whoever made it, the caller included, because the
+link does not record the person), or the workflow has a run record or an outcome report the share did not list
+(`records_since`, `records_since_ids`). The response's `workflows` lists each
+one, `returned` or left and why.
+`unreadable_parts_left_out`, in this answer and in the share's, says whether a
+generation or a plan claim stayed because the caller may not read it.
+Without the person's own sign-in no row moves; `workflows` then lists the rows
+whose plan claims went to another group (`refused_needs_own_sign_in`).
+
+**Author names.** The author records your publicize or share had made readable
+with these claims are hidden again, unless something else names them to the same
+readers: another public (or team) claim, or the document itself, which stays
+public (or the team's) when it was published or shared with its claims, another
+group's work even where only that group reads it, or a link to a person.
+`authors` lists each, those listed only on such a document included: `hidden`,
+or `kept` with `why`:
+
+- `still_named`: one of the things above names it. The answer does not say which,
+  for it may be another group's private matter.
+- `principal`: it has become a person's or an agent's record.
+
+A name that an act opened before migration 516 was applied stays, and is not listed.
+
+A kept name is not looked at again when what named it goes. To hide it then,
+publicize the claim again and take it back; the claim is public in between.
+
+**Dry run.** `dry_run: true` answers what the call would do, the author names it
+would hide and the workflows it would return included, and changes nothing. It takes no `reason` and is refused
+with one; the act needs one. (A server from before `dry_run` requires a reason, so
+it refuses a dry run instead of acting.) Left out, the call acts, unlike
+`publicize_claims` and `share_claims_with_team`. An unknown field is refused.
+`AGM12` asks for a retry: other writes were using the author records, and nothing
+was changed.
+
+**Response.** `{dry_run, results: [{claim_id, outcome: narrowed, readers_losing,
 admitted_by: no_reader_loses | undo_window |
-undo_no_reader_loses}], revisions_left_behind}`: the last
+undo_no_reader_loses}], workflows, unreadable_parts_left_out,
+revisions_left_behind, authors}`: `revisions_left_behind`
 names saved revisions of these claims the wider audience still reads. To take a
 share back whole, pass every id in its `undo.claim_ids`.
 
@@ -951,7 +1012,8 @@ before: authorships, and an affiliation once everything the organization's autho
 may be read there. Every other relation keeps its readers. `identity_link_moved: true`: the merge
 moved the record's link to a person along. `other_agent_id`, the edges and the link are given only
 when you can read them, and work you cannot read never changes an outcome. Taking the act back with
-`narrow_claims` does not take a widened or merged author back.
+`narrow_claims` hides a widened author again unless something else names it, such as the document
+when it was published too; a merged author stays merged.
 
 ## find_agent
 
@@ -1064,14 +1126,19 @@ one claim restating another is `mark_duplicate`. HTTP twin:
   clock, whatever the statement supplied);
 - one `retracted_by` edge, claim -> retracting claim, attested with the
   server's key, whose `properties.retraction` records `retracted_by_agent`,
-  `tool`, `reason` and `retracted_at`.
+  `tool`, `reason` and `retracted_at`. When either claim is sealed the act
+  stands and the text of the reason is not kept: the edge carries
+  `reason_withheld: "claim_sealed"` in its place, and the answer carries
+  `reason_withheld`, which says so, and no `reason`.
 
 The retracting claim is untouched, and no claim is created.
 
 **Refusals** (nothing written): the claim names itself; an empty reason;
 either claim missing or unreadable (both answered `claim <id> not found`, so
-the answer is no existence oracle); the claim already retired; the retracting
-claim not current; the retracting claim neither public nor in a group the
+the answer is no existence oracle); the claim already retired; the claim
+waiting for review (commit or reject it first; a rejected one can be
+retracted); the retracting claim not current, or not committed (waiting for
+review, or rejected); the retracting claim neither public nor in a group the
 acting session writes (FA04). The acting session is the caller's, or on the
 `claims:admin` borrow this server agent's stamp, so a borrowing caller may name
 a private claim it can only read when the server agent writes its group.
@@ -1385,6 +1452,17 @@ has, and an un-mark cannot make a retracted claim current again. This refusal,
 "already superseded" and "canonical ... is not current" are caller errors:
 `INVALID_REQUEST` with `data.kind = "conflict"` and `data.retryable = false`.
 
+**A sealed claim.** When the duplicate or the canonical is sealed the mark
+stands and the text of the reason is not kept: `properties.dedup` carries
+`reason_withheld: "claim_sealed"` in its place, and the answer carries
+`reason_withheld`, which says so. The HTTP twin (`POST /api/v1/claims/{id}/dedup`)
+and `consolidate_claims` in mode identity do the same.
+
+**Only a committed claim can be the canonical** (backlog d24e7189). A canonical
+that waits for review, or was rejected, is refused the same way, and so is a
+duplicate that waits for review: commit or reject it first. A rejected claim
+can be marked a duplicate of a committed one.
+
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
 verbatim, history and mechanics included.
@@ -1454,8 +1532,8 @@ and `find_workflow`. Omitting it changes nothing.
 **`viewer_lens`.** As on [recall](#recall): `true` adds your own fold to each
 hit as `lensed_belief`. A paragraph hit that was decomposed into atoms is a
 compound and has none; the atoms listed under it carry no lens either. This
-response has no `degraded` field, so a lens that could not be computed is an
-absent field too.
+response's `degraded` does not name a lens, so one that could not be computed
+is an absent field too.
 
 **Candidate coverage.** `n_total_candidates` counts the well-matched
 candidates before the cut to `limit`: embedded claims you can read, inside
@@ -1486,6 +1564,13 @@ share of them this response returns (0.0-1.0; 1.0 when there are none), and
 - All three fields are absent with `diverse=true`, whose candidates come from
   themes, including when it falls back to the flat search. `claim_context`
   does not return them.
+
+**Review state.** A hit, and each section, atom, sibling and neighbor
+paragraph given with it, carries `candidate_state` (`candidate` or `rejected`)
+while it is not committed; a committed claim has no such field. `corroborates`
+and `epistemic_edges` hold committed claims only. When that read fails the page
+is served without the marks and `degraded` lists `candidate_state`.
+`claim_context` returns the same marks.
 
 **Before the 2026-12-05 trim.** The served description now carries the
 contract; the text it carried before that trim (backlog 12244c11) follows
@@ -1903,7 +1988,10 @@ answers `INVALID_REQUEST` with `data.kind="conflict"`, as does a merge of a
 source that already supersedes a claim. A merge of a sealed source answers the
 same with `data.code="SEAL01"`: a sealed claim is superseded only by an
 encrypted successor, and the merged claim is stored in plaintext. Nothing is
-written. `mode=abstract` retires no source and accepts a sealed one.
+written. `mode=abstract` retires no source and accepts a sealed one. In every
+mode a source that waits for review, or was rejected in review, answers with
+`data.kind="conflict"` and its id, and nothing is written: decide the waiting
+one first, or leave the rejected one out.
 
 ## recall
 
@@ -2207,7 +2295,7 @@ Two limits come from claims and edges being shared or incomplete:
 - `parent_claim_ids` can name a step that only another generation put the
   operation under, when both generations execute both claims.
 - A step that `add_step` appends to a plan of several phases goes under the
-  oldest phase but is chained after the last step, so the reading usually gives
+  plan's first phase but is chained after the last step, so the reading usually gives
   `step_order_not_unique` and `step_order_contradicts_phases`.
 
 A reconstructed order is not the frozen plan. It has no digest to pin, and it
@@ -2683,6 +2771,22 @@ successor, and this tool stores its replacement in plaintext, so it answers
 `INVALID_REQUEST` with `data.kind="conflict"` and `data.code="SEAL01"`, and
 nothing is written. Unseal the claim first. `evolve_step` with `supersedes`
 and `consolidate_claims` with `mode=merge` answer a sealed claim the same way.
+
+A sealed claim is not edited in place either: `patch_claim` with labels or
+properties, `update_labels`, `resolve_backlog_item` and
+`refresh_workflow_promotion` answer it the same way with
+`data.code="claim_sealed"`.
+
+`update_with_evidence` by a writer of the sealed claim's own group, with labels
+or without, is refused by the evidence guard first: an internal error code
+(`-32603`) with `data.kind="conflict"` and `data.code="EVS01"`, and nothing is
+written. Unseal the claim, add the evidence, and seal it again.
+
+**A claim that is not committed.** A claim that waits for review, or was
+rejected in review, is not superseded: `INVALID_REQUEST` with
+`data.kind="conflict"`, naming the claim, and nothing is written. Commit or
+reject the waiting one first; in place of a rejected one submit a claim of its
+own. `evolve_step` with `supersedes` answers the same way.
 
 `dependents` is computed on every path, whether the cascade was applied or
 deferred. Each entry carries `claim_id`, `edge_id`, `relationship`, `role`

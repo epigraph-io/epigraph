@@ -61,6 +61,48 @@ pub(super) async fn refuse_sealed_predecessor(
     })
 }
 
+/// Refuse to supersede or consolidate a claim that is not committed
+/// (migration 417): the successor, or the merged claim, would be live and so
+/// take the place of the review. The first of `claims`, in id order, that is
+/// current and waits for review or was rejected is named.
+///
+/// Called by every act that supersedes a claim (`supersede_act_conn`,
+/// `evolve_step_conn` with `supersedes`), by `consolidate_act_conn` in both its
+/// modes, and by `lock_dedup_sources_conn` for the mode that marks duplicates.
+/// It runs under the claims' row locks, as its own statement, so a decision
+/// that committed first is seen and one that comes later waits for the act. A
+/// claim that is not current is left to the act, which says so.
+///
+/// # Errors
+/// `DbError::Refused` of kind `State`: [`DbError::waiting_candidate`] for a
+/// waiting claim, and for a rejected one a text naming it.
+pub(super) async fn refuse_uncommitted_claims(
+    conn: &mut sqlx::PgConnection,
+    claims: &[Uuid],
+) -> Result<(), DbError> {
+    let uncommitted: Option<(Uuid, bool)> = sqlx::query_as(
+        r#"-- VISIBILITY-EXEMPT: WRITE path. PR-16 owns the write-side predicate; this read guards the mutation it precedes, not a disclosure to a caller.
+        SELECT c.id, c.candidate_state = 'rejected'
+          FROM claims c
+         WHERE c.id = ANY($1) AND c.is_current AND c.candidate_state <> 'committed'
+         ORDER BY c.id LIMIT 1"#,
+    )
+    .bind(claims)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match uncommitted {
+        None => Ok(()),
+        Some((id, false)) => Err(DbError::waiting_candidate("claim", id)),
+        Some((id, true)) => Err(DbError::Refused {
+            kind: crate::RefusalKind::State,
+            message: format!(
+                "claim {id} was rejected in review, so it cannot be superseded or consolidated \
+                 and nothing was written; submit the new text as a claim of its own"
+            ),
+        }),
+    }
+}
+
 /// The agent that PERFORMS a supersession, and the write path it came through
 /// (backlog 73085534; ownership P3, backlog 3d02368f).
 ///
@@ -373,8 +415,12 @@ impl ClaimRepository {
     /// ([`Self::migrate_superseded_edges_conn`], migration 117). The caller
     /// must run this in a transaction.
     ///
-    /// The act's two edges (`supersedes` and the actor's `AUTHORED`) are
-    /// attested at INSERT by `key` (backlog `dae795f8`): the request
+    /// It takes [`Self::lock_claim_any_visibility`] for the replacement first,
+    /// before the old claim's row lock.
+    ///
+    /// The replacement and the act's two edges (`supersedes` and the actor's
+    /// `AUTHORED`) are attested at INSERT by `key` (backlog `dae795f8`,
+    /// `953d5707`): the request
     /// transport's own key (the MCP server's, the API's), never the
     /// actor's. With `key = None` they are written unsigned (an operator CLI
     /// with no entity signer).
@@ -384,7 +430,8 @@ impl ClaimRepository {
     /// `DbError::InvalidData` if a stored edge cannot be attested; and
     /// `DbError::Refused` of kind `State` (`SEAL01`) for a sealed claim, whose
     /// replacement would be stored in plaintext ([`refuse_sealed_predecessor`]),
-    /// before anything is written.
+    /// or for one waiting for review or rejected
+    /// ([`refuse_uncommitted_claims`]), before anything is written.
     pub async fn supersede_act_conn(
         conn: &mut sqlx::PgConnection,
         key: Option<EdgeSigningKey<'_>>,
@@ -399,11 +446,13 @@ impl ClaimRepository {
         let content_hash = ContentHasher::hash(new_content.as_bytes());
         let new_truth_val = new_truth.value();
 
+        Self::lock_claim_any_visibility(&mut *conn, content_hash.as_slice(), actor.agent).await?;
         sqlx::query(LOCK_CLAIM_TO_RETIRE)
             .bind(old_uuid)
             .execute(&mut *conn)
             .await?;
         refuse_sealed_predecessor(&mut *conn, old_uuid).await?;
+        refuse_uncommitted_claims(&mut *conn, &[old_uuid]).await?;
 
         // Retire the old claim and read the labels the replacement carries in
         // ONE statement. `AND is_current` is what makes two concurrent
@@ -496,11 +545,12 @@ impl ClaimRepository {
         // claim's content differs and any stale vector would mislead semantic
         // search. Properties are NOT copied either (see above) — callers must
         // re-set them explicitly if needed.
+        let (signature, signer_id) = attested_claim_signature(key, &content_hash);
         sqlx::query(
             "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, \
-                                 supersedes, is_current, labels, \
+                                 supersedes, is_current, labels, signature, signer_id, \
                                  created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, true, $7, NOW(), NOW())",
+             VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8, $9, NOW(), NOW())",
         )
         .bind(new_uuid)
         .bind(new_content)
@@ -509,6 +559,8 @@ impl ClaimRepository {
         .bind(actor.agent)
         .bind(old_uuid)
         .bind(&old_labels)
+        .bind(signature)
+        .bind(signer_id)
         .execute(&mut *conn)
         .await?;
         let pointed = sqlx::query(

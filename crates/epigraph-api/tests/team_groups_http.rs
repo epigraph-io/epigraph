@@ -47,7 +47,7 @@ async fn spawn_app(pool: &PgPool) -> (SocketAddr, oneshot::Sender<()>) {
             .expect("app-role ScopedPool");
     // Built as `bin/server.rs` builds it, so `db_pool` is the application
     // role too.
-    let state = AppState::with_scoped_pool(scoped, ApiConfig::default());
+    let state = AppState::with_scoped_pool(scoped, ApiConfig::default()).with_dev_jwt_fallback();
     state
         .load_entity_type_cache()
         .await

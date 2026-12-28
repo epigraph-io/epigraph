@@ -34,10 +34,10 @@ use uuid::Uuid;
 const PATH: &str = "/api/v1/claims/batch-get";
 
 async fn router(pool: &PgPool) -> Router {
-    create_router(AppState::with_scoped_pool(
-        fixture::scoped_pool(pool).await,
-        ApiConfig::default(),
-    ))
+    create_router(
+        AppState::with_scoped_pool(fixture::scoped_pool(pool).await, ApiConfig::default())
+            .with_dev_jwt_fallback(),
+    )
 }
 
 fn token(agent: Uuid) -> String {
@@ -811,7 +811,7 @@ async fn app_role_router(pool: &PgPool) -> Router {
     .await
     .expect("app-role ScopedPool");
     let raw = fixture::downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     create_router(state)
 }

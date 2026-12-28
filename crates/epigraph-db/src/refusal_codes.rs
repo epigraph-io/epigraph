@@ -17,9 +17,11 @@
 //! (`tests/refusal_code_matches_ratchet.rs`): a repo converts its definers'
 //! refusals with `DbError::from_definer`, `From<sqlx::Error>` asks [`lookup`]
 //! for the codes it answers for every caller, and a route that answers a code
-//! itself compares [`route_code`] with this file's constant. The one
-//! exception is `CX03`, recognised in `epigraph-auth` (which does not depend
-//! on this crate) and registered here as well; the ratchet names it.
+//! itself compares [`route_code`] with this file's constant. The two
+//! exceptions are `CX03`, recognised in `epigraph-auth` (which does not depend
+//! on this crate), and `SLP04`, recognised by the client `epigraph-privatize`
+//! in the server's answer (its source names no database type). Both are
+//! registered here as well; the ratchet names them.
 //!
 //! # The HTTP-disclosed lists
 //!
@@ -197,11 +199,26 @@ pub const CORROBORATED_SOURCE_REFUSED: &str = "COR02";
 
 /// `LNK01: ` as `42501` (migration 482): a session inserted a link between two
 /// public claims whose SOURCE claim belongs to a group it does not write (the
-/// link would be that group's). Raised by a trigger any edge INSERT can reach,
+/// link would be that group's), or a workflow edit asked for one that is not
+/// the plan's own order or nesting (migration 523's body of the plan link
+/// definer). Raised by a trigger any edge INSERT can reach,
 /// so it is answered for every caller as an authority refusal
 /// ([`Answer::Guard`]); [`DbError::is_source_claim_link_refusal`] names it for
 /// a batch writer that leaves out the one link and goes on.
 pub const SOURCE_CLAIM_LINK_REFUSED: &str = "LNK01";
+
+/// Whether an `LNK01` text is migration 523's about a protected plan: a live one
+/// of the source claim's team, or of another team under the plan's name, runs
+/// both claims, and the link is not an order or a nesting it already has (or it
+/// is too large to tell). A step's removal leaves such a link
+/// out and still reports every other `LNK01`.
+#[must_use]
+pub fn is_plan_order_text(message: &str) -> bool {
+    message.starts_with(
+        "LNK01: a live plan of the source claim's team, or of another team under this plan's \
+         name, runs both claims, ",
+    )
+}
 
 /// `WFO08: ` as `22023` (migrations 414, 435, 482 and 505): a workflow edit asked
 /// the plan definers for a membership or a link they do not write (a claim
@@ -440,6 +457,11 @@ pub const REGISTRY: &[RefusalCode] = &[
     // the registry knows every code a caller answers (the ratchet ties the
     // two: tests/refusal_code_matches_ratchet.rs).
     in_42501("CX03", Answer::Route),
+    // No migration: the unseal route refuses to open a claim whose ledger rows
+    // are too large to seal again in one request (409, nothing opened).
+    // `epigraph-privatize` recognises the code in the server's answer (the
+    // ratchet ties the two, as for CX03).
+    prefix("SLP04", Answer::Route),
     // Migration 365: a level-2 paragraph claim of a paper whose licence does
     // not permit retention is not made public, by any statement (the
     // publicize act, a public ingest's record). Only as 42501.

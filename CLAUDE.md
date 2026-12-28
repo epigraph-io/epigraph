@@ -330,8 +330,8 @@ read of `DATABASE_URL` in test code.
   this way on `integration/<YYYYMMDD>` branches; an ad-hoc batch from a
   session does the same on `staging/<YYYYMMDD>-<tag>`. Use one of those two
   prefixes: CI runs only the affected shards on other PR heads, only lint and
-  a fixed set of cross-crate ratchets on the burndown's `fix/triage-*` heads
-  (the light plan, `.github/scripts/test-shard.py` `LIGHT_TARGETS`; it
+  the tests that only read source files on the burndown's `fix/triage-*` heads
+  (the light plan, `.github/scripts/test-shard.py` `light_targets`; it
   reports as `test (light plan)`, never as the required check `test`, and the
   `ci:full` label overrides it), and the full plan on `integration/**` and
   `staging/**`, which is what makes the staging PR the full-suite gate on the

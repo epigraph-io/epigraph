@@ -75,7 +75,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
             .await
             .expect("app-role ScopedPool");
     let raw = viewer_fixture::downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
         .load_entity_type_cache()
@@ -99,7 +99,7 @@ async fn predicate_only_state(pool: &PgPool) -> AppState {
         privileged,
         "CALIBRATION: the scoped pool must bypass row security"
     );
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
         .load_entity_type_cache()
@@ -1227,4 +1227,114 @@ async fn an_outsider_sees_items_but_no_dossier_or_ruling_by_the_predicate_alone(
     let d = docket(&pool, &w).await;
     let st = predicate_only_state(&pool).await;
     outsider_sees_no_team_companions(&st, &w, &d, "predicate only").await;
+}
+
+/// Put `claim` in the review state `state` (migration 417), as a stage or a
+/// decision leaves it.
+async fn set_review_state(pool: &PgPool, claim: Uuid, state: &str) {
+    sqlx::raw_sql(&format!(
+        "SET session_replication_role = replica; \
+         UPDATE claims SET candidate_state = '{state}', \
+                candidate_decided_by = CASE WHEN '{state}' = 'rejected' THEN agent_id END, \
+                candidate_decided_at = CASE WHEN '{state}' = 'rejected' THEN now() END, \
+                candidate_reason = CASE WHEN '{state}' = 'rejected' THEN 'no' END \
+          WHERE id = '{claim}'; \
+         RESET session_replication_role;"
+    ))
+    .execute(pool)
+    .await
+    .expect("set the review state");
+}
+
+/// A ruling or a dossier that waits for review, or was rejected, does not
+/// count: its item keeps the status it had and stays on the open list. An item
+/// that is not committed is on no list, and its detail is a 404. The control
+/// is the same rows committed, before and after.
+#[sqlx::test(migrations = "../../migrations")]
+async fn only_committed_claims_are_on_the_docket(pool: PgPool) {
+    let w = world(&pool).await;
+    let ruled = w.item(&pool, &["decision", "backlog"], 1, true).await;
+    let ruling = w
+        .ruling(
+            &pool,
+            Uuid::new_v4(),
+            &s(ruled),
+            "option-a",
+            Some(w.at(10)),
+            11,
+            true,
+        )
+        .await;
+    // On the docket through its dossier alone, and through its ruling alone.
+    let by_dossier = w.item(&pool, &["decision"], 2, true).await;
+    let dossier = w.dossier(&pool, &s(by_dossier), None, 12).await;
+    let by_ruling = w.item(&pool, &["decision"], 3, true).await;
+    let second = w
+        .ruling(
+            &pool,
+            Uuid::new_v4(),
+            &s(by_ruling),
+            "option-b",
+            Some(w.at(12)),
+            13,
+            true,
+        )
+        .await;
+    let item = w.item(&pool, &["graph_conflict"], 4, true).await;
+    let st = app_role_state(&pool).await;
+    let m = w.member;
+
+    let committed = |arm: &str| format!("{arm}: every row committed");
+    for (state, arm) in [("candidate", "waiting"), ("rejected", "rejected")] {
+        assert_eq!(
+            status_ids(&st, m, "open").await,
+            vec![s(item), s(by_dossier)],
+            "{}",
+            committed(arm)
+        );
+        assert_eq!(
+            status_ids(&st, m, "ruled").await,
+            vec![s(by_ruling), s(ruled)],
+            "{}",
+            committed(arm)
+        );
+        let clusters = get_ok(&st, m, CLUSTERS).await;
+        assert!(clusters.to_string().contains(&s(item)), "{clusters}");
+
+        for claim in [ruling, dossier, second, item] {
+            set_review_state(&pool, claim, state).await;
+        }
+        assert_eq!(
+            status_ids(&st, m, "open").await,
+            vec![s(ruled)],
+            "{arm}: open"
+        );
+        assert_eq!(
+            status_ids(&st, m, "ruled").await,
+            Vec::<String>::new(),
+            "{arm}: ruled"
+        );
+        assert_eq!(
+            status_ids(&st, m, "all").await,
+            vec![s(ruled)],
+            "{arm}: all"
+        );
+        let detail = get_ok(&st, m, &format!("{DOCKET}/{ruled}")).await;
+        assert_eq!(detail["item"]["status"], "open", "{arm}: {detail}");
+        assert_eq!(detail["item"]["ruling_count"], 0, "{arm}: {detail}");
+        assert_eq!(detail["rulings"], json!([]), "{arm}: {detail}");
+        for hidden in [by_dossier, by_ruling, item] {
+            let (status, body) = get(&st, m, &format!("{DOCKET}/{hidden}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{arm}: {body}");
+        }
+        let clusters = get_ok(&st, m, CLUSTERS).await;
+        assert!(
+            !clusters.to_string().contains(&s(item)),
+            "{arm}: {clusters}"
+        );
+
+        for claim in [ruling, dossier, second, item] {
+            set_review_state(&pool, claim, "committed").await;
+        }
+    }
 }

@@ -357,6 +357,13 @@ pub struct SideEffects {
     /// every resolution that goes with a sealed claim (migration 471).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blanks_resolutions: Option<&'static str>,
+    /// **Seal mode only.** What stays in plaintext, a sentence for each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stays_plaintext: Option<&'static [&'static str]>,
+    /// **Seal mode only.** That claims outside the plan lose their place in a
+    /// cluster too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletes_clusters: Option<&'static str>,
     /// **Seal mode only.** That the server cannot undo this by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<&'static str>,
@@ -365,7 +372,8 @@ pub struct SideEffects {
 /// The tables a `mode='seal'` plan empties of rows, named in the preview.
 ///
 /// Kept beside [`SideEffects`] rather than aliased to the repo layer's
-/// `SEAL_DELETE_TABLES`, `SEAL_DELETE_EVIDENCE_TABLES` and
+/// `SEAL_DELETE_TABLES`, `SEAL_DELETE_EVIDENCE_TABLES`,
+/// `SEAL_DELETE_CLUSTER_TABLES` and
 /// `seal_map_rows::SEAL_DELETE_MAP_TABLES`, because these are
 /// two different statements: those are what the mutation DOES, this one is what
 /// the operator is TOLD. A single shared constant would make them agree by
@@ -379,7 +387,8 @@ pub struct SideEffects {
 /// `challenges` names the INSIDER (claim-inherited) challenges: an outsider's
 /// challenge is kept by the seal (ruling R-5, the repo layer's
 /// `SEAL_KEEPS_WRITER_OWNED`), which the preview states separately in
-/// [`SEAL_KEEPS`] and [`SEAL_KEPT_ROWS`].
+/// [`SEAL_KEEPS`] and [`SEAL_KEPT_ROWS`]. The last two tables lose rows of
+/// claims outside the plan as well, which [`SEAL_DELETES_CLUSTERS`] says.
 pub const SEAL_DESTROYS: &[&str] = &[
     "triples",
     "entity_mentions",
@@ -391,6 +400,8 @@ pub const SEAL_DESTROYS: &[&str] = &[
     "claim_embeddings",
     "claim_cluster_membership",
     "claim_neighborhood_membership",
+    "cluster_centroids",
+    "claim_clusters",
 ];
 
 /// The tables of [`SEAL_DESTROYS`] whose writer-owned rows a seal KEEPS, as the
@@ -409,6 +420,13 @@ pub const SEAL_KEPT_ROWS: &str = "an OUTSIDER's challenge (challenges.writer_own
      plaintext, readable only by sessions that can read the sealed claim. Insider (inherited) \
      challenges are deleted as destroys_derived_rows says";
 
+/// What a seal does to the clusters of a clustering run, whose other members
+/// the plan does not list.
+pub const SEAL_DELETES_CLUSTERS: &str = "every cluster of a clustering run that has a sealed \
+     claim as a member is deleted whole: its centroid (cluster_centroids) and the membership \
+     (claim_clusters) of every member, claims outside this plan included; they are placed again \
+     by the next cluster assignment, and an unseal does not bring the cluster back";
+
 /// What a seal does to resolution claims, which the plan does not list and
 /// which may belong to another group (`epigraph_resolution_scrub`).
 pub const SEAL_BLANKS_RESOLUTIONS: &str = "every resolution claim about a sealed claim, or about \
@@ -419,6 +437,19 @@ pub const SEAL_BLANKS_RESOLUTIONS: &str = "every resolution claim about a sealed
      only: when the other claim is sealed its words stay in plaintext, readable to that side's \
      readers; its author, date and what it decided stay, and an unseal does not bring the words \
      back";
+
+/// What a seal leaves in plaintext, besides [`SEAL_KEPT_ROWS`].
+pub const SEAL_STAYS_PLAINTEXT: &[&str] = &[
+    "a seal covers the rows of a claim that its owning group holds. Evidence and provenance-log \
+     rows that a former group of the claim still holds stay as they are, readable to that group",
+    "the properties of the edges to and from a sealed claim, and the provenance-log rows about \
+     those edges, stay as they are, readable to whoever can read them now",
+    "text that people or programs wrote elsewhere, in other claims, comments, reasons, events or \
+     workflow runs, is not searched for words of a sealed claim and stays as it is",
+    "the audit record of an admin edit made before the seal keeps the claim's labels and \
+     properties as they were before and after that edit, readable to the admin who made it and \
+     to instance admins (where admin scopes are armed, only while elevated)",
+];
 
 /// What a seal costs that a restrict does not.
 const SEAL_NOT_SERVER_REVERSIBLE: &str = "a seal is not server-reversible: the server holds no \
@@ -738,6 +769,8 @@ pub struct ManifestQuery {
 pub struct SealManifest {
     /// The plan.
     pub plan_id: Uuid,
+    /// The largest request body this server reads. The commit has to fit in it.
+    pub max_request_bytes: usize,
     /// The active key epoch every ciphertext must be bound to.
     pub epoch: i32,
     /// The padding bucket the commit's ciphertexts must be a multiple of.
@@ -760,7 +793,8 @@ pub struct SealManifestEntry {
     pub content: String,
     /// `claims.labels`.
     pub labels: Vec<String>,
-    /// `claims.properties`.
+    /// `claims.properties`, carrying the claim's provenance-ledger rows
+    /// (`epigraph_db::repos::seal_ledger`). Encrypt it whole.
     pub properties: serde_json::Value,
     /// Every `claim_versions` row.
     pub versions: Vec<ManifestVersion>,
@@ -846,6 +880,8 @@ pub struct CommitEvidence {
 pub struct UnsealManifest {
     /// The plan.
     pub plan_id: Uuid,
+    /// The largest request body this server reads. The commit has to fit in it.
+    pub max_request_bytes: usize,
     /// BLAKE3 over this page's TCB shape.
     pub manifest_digest: String,
     /// The last `claim_id` on this page.
@@ -933,7 +969,7 @@ pub struct UnsealCommitEntry {
     pub content_hash_b64: String,
     /// The restored `claims.labels`.
     pub labels: Vec<String>,
-    /// The restored `claims.properties`.
+    /// The decrypted properties, whole as the seal manifest served them.
     pub properties: serde_json::Value,
     /// The restored `claim_versions` rows.
     pub versions: Vec<UnsealCommitVersionEntry>,
@@ -1457,6 +1493,8 @@ pub async fn create_plan(
             keeps_writer_owned_rows: (mode == "seal").then_some(SEAL_KEEPS),
             kept_rows: (mode == "seal").then_some(SEAL_KEPT_ROWS),
             blanks_resolutions: (mode == "seal").then_some(SEAL_BLANKS_RESOLUTIONS),
+            stays_plaintext: (mode == "seal").then_some(SEAL_STAYS_PLAINTEXT),
+            deletes_clusters: (mode == "seal").then_some(SEAL_DELETES_CLUSTERS),
             reversibility: (mode == "seal").then_some(SEAL_NOT_SERVER_REVERSIBLE),
         },
     };
@@ -2395,6 +2433,7 @@ pub async fn seal_manifest(
         params.cursor,
         limit,
         only.as_deref(),
+        state.edge_signing_key(),
     )
     .await?;
 
@@ -2446,6 +2485,7 @@ pub async fn seal_manifest(
 
     Ok(Json(SealManifest {
         plan_id,
+        max_request_bytes: state.config.max_request_size,
         epoch,
         pad_to: plan.pad_to,
         manifest_digest: digest,
@@ -2661,9 +2701,13 @@ pub async fn seal_commit(
     }
 
     // 6. The values the client encrypted are the values these rows hold now.
-    let rows = PrivatizationRepository::seal_commit_rows_conn(&mut tx, &claim_ids)
-        .await
-        .map_err(plan_write_error)?;
+    let rows = PrivatizationRepository::seal_commit_rows_conn(
+        &mut tx,
+        &claim_ids,
+        state.edge_signing_key(),
+    )
+    .await
+    .map_err(plan_write_error)?;
     if seal_manifest_digest(&rows)? != body.manifest_digest {
         return Err(ApiError::Conflict {
             reason: "the manifest digest does not describe these claims as they are now; a claim, \
@@ -2803,7 +2847,14 @@ pub async fn unseal_manifest(
     let active_epoch =
         PrivatizationRepository::active_epoch_conn(&mut *maint, plan.target_group_id).await?;
     let page_ids: Vec<Uuid> = items.iter().map(|i| i.claim_id).collect();
-    let seal_refusal = reseal_refusal(&mut *maint, &plan, active_epoch, &page_ids).await?;
+    let seal_refusal = reseal_refusal(
+        &mut *maint,
+        &plan,
+        active_epoch,
+        &page_ids,
+        state.edge_signing_key(),
+    )
+    .await?;
     let left_open = PrivatizationRepository::left_open_by_reseal_conn(
         &mut *maint,
         plan.target_group_id,
@@ -2859,6 +2910,7 @@ pub async fn unseal_manifest(
     let b64 = base64::engine::general_purpose::STANDARD;
     Ok(Json(UnsealManifest {
         plan_id,
+        max_request_bytes: state.config.max_request_size,
         manifest_digest: digest,
         next_cursor,
         active_epoch,
@@ -2946,7 +2998,9 @@ pub async fn unseal_manifest(
 /// BLAKE3 over the caller's own supplied plaintext, self-consistent by
 /// construction, and the server holds no key with which to check the plaintext
 /// against the ciphertext it stored. That is precisely why the scoping
-/// predicates carry the whole weight.
+/// predicates carry the whole weight. The one exception is the claim's
+/// provenance rows, which return with the server's signature over them
+/// (`epigraph_db::repos::seal_ledger`).
 ///
 /// **The evidence rows have a job of their own.** The seal nulled
 /// `evidence.embedding` too, and no backfill fills that column, so each figure of
@@ -2960,8 +3014,9 @@ pub async fn unseal_manifest(
 /// incomplete cover; `401` no auth context; `403` §6.6; `404` no such plan;
 /// `409` a plan that is not `mode='seal'` or is in a state no ceremony runs in, a
 /// claim that holds another ciphertext than the one the entry names, a claim
-/// sealed under another group's key, or a `reseal` naming a claim that could not
-/// be sealed again; `500` a database fault.
+/// sealed under another group's key, a `reseal` naming a claim that could not
+/// be sealed again or would be too large to (`SLP04`), or provenance rows that are
+/// not the seal's (`SLP01`) or whose signature cannot be checked (`SLP02`); `500` a database fault.
 #[cfg(feature = "db")]
 pub async fn unseal_commit(
     crate::middleware::bearer::ViewerExtractor(viewer): crate::middleware::bearer::ViewerExtractor,
@@ -3150,9 +3205,10 @@ pub async fn unseal_commit(
         let epoch = PrivatizationRepository::active_epoch_conn(&mut tx, plan.target_group_id)
             .await
             .map_err(plan_write_error)?;
-        if let Some(reason) = reseal_refusal(&mut tx, &plan, epoch, &claim_ids)
-            .await
-            .map_err(plan_write_error)?
+        if let Some(reason) =
+            reseal_refusal(&mut tx, &plan, epoch, &claim_ids, state.edge_signing_key())
+                .await
+                .map_err(plan_write_error)?
         {
             return Err(ApiError::Conflict {
                 reason: format!("nothing was opened for this re-seal: {reason}"),
@@ -3163,6 +3219,36 @@ pub async fn unseal_commit(
         PrivatizationRepository::unseal_claims_conn(&mut tx, plan.target_group_id, &items)
             .await
             .map_err(plan_write_error)?;
+
+    if body.reseal {
+        // 5. What was just restored still fits in one seal-commit. Read back
+        //    here and not worked out from the request, because rows can have been
+        //    recorded about the claim since it was sealed, and only the server
+        //    knows of them before it is opened.
+        let rows = PrivatizationRepository::seal_commit_rows_conn(
+            &mut tx,
+            &restored,
+            state.edge_signing_key(),
+        )
+        .await
+        .map_err(plan_write_error)?;
+        let over = too_large_to_seal(&rows, plan.pad_to, state.config.max_request_size)?;
+        if !over.is_empty() {
+            return Err(ApiError::Conflict {
+                reason: format!(
+                    "{RESEAL_TOO_LARGE}: {} claim(s) in this commit would be too large to seal \
+                     again in one request, which this server reads up to {} bytes of: {}. Nothing \
+                     was opened",
+                    over.len(),
+                    state.config.max_request_size,
+                    over.iter()
+                        .map(Uuid::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            });
+        }
+    }
 
     // A re-seal seals these claims again next, so their text is not queued for the
     // embedding provider. Of the evidence, only the kind a submission embeds is.
@@ -3290,6 +3376,7 @@ async fn reseal_refusal(
     plan: &epigraph_db::repos::privatization::PlanRow,
     active_epoch: Option<i32>,
     claim_ids: &[Uuid],
+    signer: Option<epigraph_db::repos::EdgeSigningKey<'_>>,
 ) -> Result<Option<String>, epigraph_db::DbError> {
     use epigraph_db::repos::privatization::PrivatizationRepository;
 
@@ -3317,7 +3404,78 @@ async fn reseal_refusal(
             return Ok(Some(e.to_string()));
         }
     }
-    Ok(None)
+    epigraph_db::repos::seal_ledger::ledger_proof_refusal_conn(conn, claim_ids, signer).await
+}
+
+/// The code a `reseal` that names a claim too large to seal again is refused with.
+#[cfg(feature = "db")]
+pub const RESEAL_TOO_LARGE: &str = "SLP04";
+
+/// The claims of `items` whose seal would not fit in a body of `max_request_size`
+/// bytes, or would hold a ciphertext no reader accepts.
+///
+/// A sixteenth of the limit is kept back, so that a row recorded about the claim
+/// between the two halves of the re-seal does not take it over.
+#[cfg(feature = "db")]
+fn too_large_to_seal(
+    items: &[epigraph_db::repos::privatization::SealManifestItem],
+    pad_to: i32,
+    max_request_size: usize,
+) -> Result<Vec<Uuid>, ApiError> {
+    let room = max_request_size - max_request_size / 16;
+    let mut over = Vec::new();
+    for item in items {
+        let (request, ciphertext) = seal_size_bound(item, pad_to).map_err(|e| {
+            tracing::error!(target: "tenancy.privatization", error = %e, "sizing a seal");
+            ApiError::InternalError {
+                message: "Failed to size a claim's seal".to_string(),
+            }
+        })?;
+        if request > room || ciphertext > epigraph_crypto::EncryptedPayload::MAX_BYTES {
+            over.push(item.claim_id);
+        }
+    }
+    Ok(over)
+}
+
+/// Upper bounds on the seal-commit body that carries `item` alone, and on the
+/// largest ciphertext in it.
+///
+/// It follows what the client does to each field: `labels`, `properties` and
+/// `raw_content` as JSON, padded to the bucket, encrypted, then base64.
+#[cfg(feature = "db")]
+fn seal_size_bound(
+    item: &epigraph_db::repos::privatization::SealManifestItem,
+    pad_to: i32,
+) -> Result<(usize, usize), serde_json::Error> {
+    /// The body's own fields, or one entry's: names, ids, digests, punctuation.
+    const FRAME: usize = 512;
+    /// A nonce, a tag and the padding's end mark.
+    const CIPHER_OVERHEAD: usize = 12 + 16 + 1;
+
+    fn json<T: serde::Serialize>(value: &T) -> Result<usize, serde_json::Error> {
+        serde_json::to_vec(value).map(|v| v.len())
+    }
+
+    let mut plain = vec![
+        item.content.len(),
+        json(&item.labels)?,
+        json(&item.properties)?,
+    ];
+    plain.extend(item.versions.iter().map(|v| v.content.len()));
+    for e in &item.evidence {
+        plain.push(json(&e.raw_content)?);
+        plain.push(json(&e.properties)?);
+    }
+    let bucket = usize::try_from(pad_to).unwrap_or(0).max(1);
+    let (mut request, mut largest) = (2 * FRAME, 0);
+    for len in plain {
+        let ciphertext = (len + CIPHER_OVERHEAD).next_multiple_of(bucket);
+        largest = largest.max(ciphertext);
+        request += ciphertext.div_ceil(3) * 4;
+    }
+    request += FRAME * (item.versions.len() + item.evidence.len());
+    Ok((request, largest))
 }
 
 /// Refuse a plan that cannot be sealed yet.

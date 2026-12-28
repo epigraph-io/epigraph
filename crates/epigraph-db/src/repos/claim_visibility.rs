@@ -220,24 +220,31 @@ pub struct VisibilityActOutcome {
 
 /// What a widening act did with one author record of the claims it moved and
 /// of the documents that moved with them (migration 476), from
-/// [`ClaimRepository::author_outcomes_conn`].
+/// [`ClaimRepository::author_outcomes_conn`]; or what a take-back did with a
+/// record such an act had opened (migration 516), from
+/// [`ClaimRepository::narrowed_author_outcomes_conn`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthorOutcome {
     /// The author record.
     pub agent_id: Uuid,
     /// `widened`: its name is now readable to the new audience. `merged`: it
     /// had the same ORCID as `other_agent_id`, which its papers and claims now
-    /// name. `kept`: left as it was, for the reason in `why`.
+    /// name. `hidden` (a take-back): back in its group, its name no longer
+    /// readable to the audience the claims left. `kept`: left as it was, for
+    /// the reason in `why`.
     pub outcome: String,
     /// Why it was kept: `principal`, `organisation`, `conflicting_orcid`,
     /// `author_replacement`, `narrower_reference`, `name_match`,
-    /// `kept_distinct`, `identity_held` or `declared_edge`.
+    /// `kept_distinct`, `identity_held` or `declared_edge`; on a take-back
+    /// `still_named` (something else names it to that audience; no more is
+    /// said, for it may be another group's private matter) or `principal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// The other author record concerned, when the caller may read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_agent_id: Option<Uuid>,
-    /// The name of a `widened` record, which the new audience can now read.
+    /// The name of a `widened` record, which the new audience can now read; on
+    /// a take-back, the name of every record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// The edges of this record that somebody can read after the act and could
@@ -291,6 +298,49 @@ impl NarrowTo {
             "group" => Some(Self::Group),
             "private" => Some(Self::Private),
             _ => None,
+        }
+    }
+}
+
+/// Whether [`ClaimRepository::narrow_conn`] acts, or rehearses (migration 516).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowRun<'a> {
+    /// The act, with the reason its audit event records.
+    Act { reason: &'a str },
+    /// A rehearsal: it takes no table lock, and the caller rolls it back. The
+    /// database refuses to commit one that concerned an author.
+    Rehearsal,
+}
+
+impl<'a> NarrowRun<'a> {
+    /// What a request asks for. An act needs its `reason`; a rehearsal has
+    /// none, and one that carries a reason is refused: every server from before
+    /// the rehearsal existed requires `reason`, so such a server refuses the
+    /// request instead of ignoring `dry_run` and acting.
+    ///
+    /// # Errors
+    /// What is wrong with the request, to be said about its `reason`.
+    pub const fn requested(reason: Option<&'a str>, dry_run: bool) -> Result<Self, &'static str> {
+        match (reason, dry_run) {
+            (Some(reason), false) => Ok(Self::Act { reason }),
+            (None, true) => Ok(Self::Rehearsal),
+            (Some(_), true) => Err(
+                "a dry run takes no reason: leave it out. (So that a server \
+                                    that does not know dry_run refuses the call and does not act.)",
+            ),
+            (None, false) => Err("required: why these claims are narrowed. (dry_run: true \
+                                  rehearses without one.)"),
+        }
+    }
+
+    /// The reason the definers write into the act's audit events. They refuse
+    /// an empty one, so a rehearsal, whose events are rolled back, has a word
+    /// of its own.
+    #[must_use]
+    pub const fn audited_reason(self) -> &'a str {
+        match self {
+            Self::Act { reason } => reason,
+            Self::Rehearsal => "rehearsal",
         }
     }
 }
@@ -387,7 +437,7 @@ fn label_of(visibility: Visibility, owner: Uuid, home: Uuid) -> &'static str {
 /// Map a migration-206/209 refusal (`VIS01`..`VIS06`) to a designed refusal
 /// of the kind the refusal-code registry gives it, and anything else to the
 /// ordinary conversion, a deadlock as [`deadlock_as_retry`] answers it.
-fn map_vis_error(e: sqlx::Error) -> DbError {
+pub(super) fn map_vis_error(e: sqlx::Error) -> DbError {
     deadlock_as_retry(DbError::from_definer(e, crate::refusal_codes::Family::Vis))
 }
 
@@ -477,10 +527,53 @@ fn outcomes_or_refusal(
         .collect())
 }
 
+/// The author report an act left in the transaction setting `setting`, in the
+/// act's order. The names of the records that `named` picks are read on the
+/// caller's own session, so one it may not read is left out.
+async fn author_report(
+    conn: &mut PgConnection,
+    setting: &str,
+    named: fn(&AuthorOutcome) -> bool,
+) -> Result<Vec<AuthorOutcome>, DbError> {
+    let report: Option<String> =
+        sqlx::query_scalar("SELECT NULLIF(pg_catalog.current_setting($1, true), '')")
+            .bind(setting)
+            .fetch_one(&mut *conn)
+            .await?;
+    let Some(report) = report else {
+        return Ok(Vec::new());
+    };
+    let mut authors: Vec<AuthorOutcome> =
+        serde_json::from_str(&report).map_err(|e| DbError::InvalidData {
+            reason: format!("{setting}: {e}"),
+        })?;
+    let ids: Vec<Uuid> = authors
+        .iter()
+        .filter(|a| named(a))
+        .map(|a| a.agent_id)
+        .collect();
+    if !ids.is_empty() {
+        let names: std::collections::HashMap<Uuid, Option<String>> =
+            sqlx::query_as::<_, (Uuid, Option<String>)>(
+                "SELECT id, display_name FROM agents WHERE id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+        for a in &mut authors {
+            a.display_name = names.get(&a.agent_id).cloned().flatten();
+        }
+    }
+    Ok(authors)
+}
+
 /// The refusal for a narrowing's classification, or its outcomes when every
 /// claim was narrowed. As [`outcomes_or_refusal`]: `not_found` first, as a
 /// missing claim; then every refused claim with its reason, and the readers
-/// it would remove where the definer counted them.
+/// it would remove where the definer counted them. A claim that could go but
+/// for the others is not listed.
 fn narrow_outcomes_or_refusal(
     rows: Vec<(Uuid, String, Option<i64>, Option<String>)>,
 ) -> Result<Vec<NarrowOutcome>, DbError> {
@@ -504,8 +597,11 @@ fn narrow_outcomes_or_refusal(
                     | "refused_no_home"
             )
         });
+        // `narrow` is a claim that could go: it stays because the act takes
+        // all or nothing, and it is not a reason.
         let detail = refused
             .iter()
+            .filter(|(_, o, ..)| o != "narrow")
             .map(|(id, o, losing, _)| match losing {
                 Some(n) if *n > 0 && o != "refused_undo_not_human" => {
                     format!("{id}: {} ({n} reader(s) would lose it)", refusal_text(o))
@@ -638,7 +734,7 @@ pub fn undo_needs_own_sign_in(outcomes: &[NarrowOutcome]) -> Option<DbError> {
     })
 }
 
-fn refusal_text(outcome: &str) -> &'static str {
+pub(super) fn refusal_text(outcome: &str) -> &'static str {
     match outcome {
         "refused_not_admin" => {
             "only a live admin of the claim's owning group may publish it (owner decision D-V2)"
@@ -1303,11 +1399,17 @@ impl ClaimRepository {
     /// narrower audience has built on it since). A claim someone else wrote
     /// is admitted by that window alone, and only while no later act has
     /// replaced the caller's (migration 455).
-    /// All or nothing; one `claim.narrowed` audit row.
+    /// All or nothing; one `claim.narrowed` audit row. A
+    /// [`NarrowRun::Rehearsal`] is the same narrowing, for the caller to roll
+    /// back.
     ///
     /// Nothing is refolded: a cached belief folded for a wider audience leaks
     /// nothing to a narrower one, so no `epigraph_engine` step follows the
     /// definer here.
+    ///
+    /// The author records a publicize or share had opened go back with the
+    /// claims, unless something else names them (migration 516):
+    /// [`Self::narrowed_author_outcomes_conn`].
     ///
     /// # Errors
     /// `DbError::NotFound` for a claim the caller cannot read (as if missing);
@@ -1321,15 +1423,23 @@ impl ClaimRepository {
         conn: &mut PgConnection,
         claim_ids: &[Uuid],
         to: NarrowTo,
-        reason: &str,
+        run: NarrowRun<'_>,
     ) -> Result<Vec<NarrowOutcome>, DbError> {
+        let rehearsal = match run {
+            NarrowRun::Act { .. } => "off",
+            NarrowRun::Rehearsal => "on",
+        };
+        sqlx::query("SELECT pg_catalog.set_config('epigraph.narrowing_rehearsal', $1, true)")
+            .bind(rehearsal)
+            .execute(&mut *conn)
+            .await?;
         let rows = sqlx::query_as::<_, (Uuid, String, Option<i64>, Option<String>)>(
             "SELECT claim_id, outcome, readers_losing, admitted_by \
                FROM public.epigraph_narrow_claims($1, $2, $3)",
         )
         .bind(claim_ids)
         .bind(to.as_str())
-        .bind(reason)
+        .bind(run.audited_reason())
         .fetch_all(&mut *conn)
         .await
         .map_err(map_vis_error)?;
@@ -1400,38 +1510,23 @@ impl ClaimRepository {
     pub async fn author_outcomes_conn(
         conn: &mut PgConnection,
     ) -> Result<Vec<AuthorOutcome>, DbError> {
-        let report: Option<String> = sqlx::query_scalar(
-            "SELECT NULLIF(pg_catalog.current_setting('epigraph.author_widening_report', true), '')",
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        let Some(report) = report else {
-            return Ok(Vec::new());
-        };
-        let mut authors: Vec<AuthorOutcome> =
-            serde_json::from_str(&report).map_err(|e| DbError::InvalidData {
-                reason: format!("epigraph.author_widening_report: {e}"),
-            })?;
-        let widened: Vec<Uuid> = authors
-            .iter()
-            .filter(|a| a.outcome == "widened")
-            .map(|a| a.agent_id)
-            .collect();
-        if !widened.is_empty() {
-            let names: std::collections::HashMap<Uuid, Option<String>> =
-                sqlx::query_as::<_, (Uuid, Option<String>)>(
-                    "SELECT id, display_name FROM agents WHERE id = ANY($1)",
-                )
-                .bind(&widened)
-                .fetch_all(&mut *conn)
-                .await?
-                .into_iter()
-                .collect();
-            for a in &mut authors {
-                a.display_name = names.get(&a.agent_id).cloned().flatten();
-            }
-        }
-        Ok(authors)
+        author_report(conn, "epigraph.author_widening_report", |a| {
+            a.outcome == "widened"
+        })
+        .await
+    }
+
+    /// What the take-back that just ran on this transaction did with the
+    /// author records (migration 516's report); empty when it touched none, and
+    /// on a database below 516. The narrowing clears the report of an earlier
+    /// one itself.
+    ///
+    /// # Errors
+    /// As [`Self::author_outcomes_conn`].
+    pub async fn narrowed_author_outcomes_conn(
+        conn: &mut PgConnection,
+    ) -> Result<Vec<AuthorOutcome>, DbError> {
+        author_report(conn, "epigraph.author_narrowing_report", |_| true).await
     }
 
     /// Saved revisions of `claim_ids` (the `supersedes` neighbours and the

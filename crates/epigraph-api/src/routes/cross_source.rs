@@ -215,8 +215,15 @@ pub struct PendingCandidateOut {
     pub id: String,
     pub claim_a: String,
     pub claim_a_excerpt: String,
+    /// `candidate` or `rejected` while claim A is not committed (migration
+    /// 417), absent once it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_a_candidate_state: Option<String>,
     pub claim_b: String,
     pub claim_b_excerpt: String,
+    /// The same for claim B.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_b_candidate_state: Option<String>,
     pub score: f32,
     /// The verifier was last asked about the pair and gave no verdict.
     pub verifier_declined: bool,
@@ -313,6 +320,13 @@ pub async fn list_candidates(
     let content_by_id: HashMap<Uuid, String> =
         epigraph_db::ClaimRepository::contents_by_ids_any_version(&mut *read, &viewer, &claim_ids)
             .await?;
+    let uncommitted = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut read,
+        &viewer,
+        &claim_ids,
+        &[],
+    )
+    .await?;
     crate::routes::finish_scoped_read(read, "list_candidates").await?;
 
     let out = rows
@@ -320,8 +334,10 @@ pub async fn list_candidates(
         .map(|r| PendingCandidateOut {
             id: r.id.to_string(),
             claim_a_excerpt: excerpt(content_by_id.get(&r.claim_a)),
+            claim_a_candidate_state: uncommitted.state_of(r.claim_a),
             claim_a: r.claim_a.to_string(),
             claim_b_excerpt: excerpt(content_by_id.get(&r.claim_b)),
+            claim_b_candidate_state: uncommitted.state_of(r.claim_b),
             claim_b: r.claim_b.to_string(),
             score: r.score,
             verifier_declined: r.verifier_declined,

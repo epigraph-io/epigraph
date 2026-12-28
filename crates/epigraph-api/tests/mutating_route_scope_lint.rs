@@ -113,6 +113,8 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("challenge::resolve_challenge", Scope("claims:write")),
     ("challenge::submit_challenge", Scope("claims:write")),
     ("challenge::withdraw_challenge", Scope("claims:write")),
+    ("candidates::decide_claims", Scope("claims:write")),
+    ("candidates::decide_edges", Scope("edges:write")),
     (
         "claim_visibility::narrow_claims",
         Via("claims:write", "require_write"),
@@ -135,6 +137,10 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ),
     (
         "claims::create_claim",
+        Via("claims:write", "create_claim_core"),
+    ),
+    (
+        "claims::stage_candidate_claim",
         Via("claims:write", "create_claim_core"),
     ),
     ("claims::patch_claim", Scope("claims:write")),
@@ -184,6 +190,7 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     ("crud::update_evidence", Scope("evidence:write")),
     ("crud::upsert_cluster", Scope("claims:admin")),
     ("edges::create_edge", Scope("edges:write")),
+    ("edges::stage_candidate_edge", Scope("edges:write")),
     ("edges::create_hierarchical_edge", Scope("edges:write")),
     ("edges::delete_edge", Scope("edges:write")),
     ("edges::patch_edge", Scope("edges:write")),
@@ -326,7 +333,9 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
 
 /// The `RequireScope*` extractors of `middleware::bearer`, and their scope.
 const EXTRACTORS: &[(&str, &str)] = &[
+    ("RequireScopeRead", "claims:read"),
     ("RequireScopeWrite", "claims:write"),
+    ("RequireScopeEdgesWrite", "edges:write"),
     ("RequireScopeAdmin", "claims:admin"),
     ("RequireScopeWebhooksWrite", "webhooks:write"),
     ("RequireScopeAgentsRead", "agents:read"),
@@ -631,8 +640,12 @@ const CHECK_TOKENS: &[&str] = &["check_scopes(", "has_scope(", "RequireScope", "
 
 /// The functions that may read `claims:admin` without asking for it: for one
 /// verdict, or for acting on another agent's record. It is not a way in.
+/// `live_admin_grant` is `api_admin_arm`'s question alone, with no refusal of
+/// its own: it answers whether the arm is open, and the ingest hands that to the
+/// plan definers, which check the grant again and refuse without it.
 const ADMIN_READERS: &[&str] = &[
     "api_admin_arm",
+    "live_admin_grant",
     "retract_bba",
     "unretract_bba",
     "update_agent",

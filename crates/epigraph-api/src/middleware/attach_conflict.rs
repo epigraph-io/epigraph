@@ -9,6 +9,9 @@
 //! fault. Its `details` carry the code a client knows it by
 //! ([`epigraph_core::lock_conflict`]).
 //!
+//! A decision of the review queue takes the same locks (it wires what it
+//! commits), so its two routes answer the same.
+//!
 //! [`ATTACH_ROUTES`] is the list of those routes. Each writes everything it
 //! answers a failure for on one transaction, so the refusal's "nothing was
 //! changed" is true of all of them.
@@ -32,9 +35,12 @@ use axum::{
 
 use crate::errors::{ApiError, LockConflict};
 
-/// Every route that attaches a row to a claim and answers a failed attach as
-/// its own failure, by method and route pattern.
+/// Every route that attaches a row to a claim, or commits or rejects one that
+/// waits for review, and answers a failed write as its own failure, by method
+/// and route pattern.
 pub const ATTACH_ROUTES: &[(Method, &str)] = &[
+    (Method::POST, "/api/v1/candidates/claims/decide"),
+    (Method::POST, "/api/v1/candidates/edges/decide"),
     (Method::POST, "/api/v1/challenges/:id/resolve"),
     (Method::POST, "/api/v1/claims/:id/assess"),
     (Method::POST, "/api/v1/claims/:id/challenge"),

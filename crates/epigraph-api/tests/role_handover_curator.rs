@@ -552,6 +552,7 @@ async fn world(pool: &PgPool) -> World {
     let c2 = curator(pool, 0xC2, h2).await;
     arm(pool).await;
     let state = AppState::with_scoped_pool(app_scoped(pool).await, ApiConfig::default())
+        .with_dev_jwt_fallback()
         .with_run_tokens(RunTokens::On);
     state
         .load_entity_type_cache()

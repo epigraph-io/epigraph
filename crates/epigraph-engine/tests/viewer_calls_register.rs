@@ -308,11 +308,12 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "edge_source_is_intra",
         ],
     ),
-    // keyed: whether the edge the caller just wrote is in force. In the
-    // refold-policy form `auto_wire_edge_if_epistemic` delegates to.
+    // keyed: whether the edge the caller just wrote is in force. In the form
+    // that reports a failure, which `auto_wire_edge_if_epistemic` runs under
+    // its savepoint.
     (
         "edge_factor.rs",
-        "auto_wire_edge_if_epistemic_with",
+        "wire_edge_if_epistemic",
         &["EdgeRepository::is_in_force"],
     ),
     // calibration (`fold_profile`) + narrows.
@@ -697,11 +698,18 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     // write: 396's definer decides which of the claims the stamped session may
-    // take back; the revisions left behind are read through the viewer.
+    // take back; the revisions left behind are read through the viewer. Then the
+    // transaction setting migration 516's step leaves its author report in, as
+    // `apply` above.
     (
         "visibility_act.rs",
         "narrow_claims",
-        &["ClaimRepository::narrow_conn"],
+        &[
+            "ClaimRepository::narrow_conn",
+            "WorkflowRepository::return_rows_conn",
+            "lock_plans",
+            "ClaimRepository::narrowed_author_outcomes_conn",
+        ],
     ),
     // write: the act, after `scoped_keys` read the claims through the viewer;
     // the repo act decides the caller's authority itself.
@@ -716,11 +724,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
     // id that names no claim makes it return before it writes, inside a
     // savepoint always rolled back (`ClaimRepository::preview_*_conn`). It
     // returns only the ids it was handed, with an outcome word; an unreadable
-    // root is `not_found` and answered as missing (backlog 02d9e9a1).
+    // root is `not_found` and answered as missing (backlog 02d9e9a1). For a
+    // workflow it is asked about the operation atoms `plan_to_share` read
+    // through the viewer.
     (
         "visibility_act.rs",
         "plan",
         &[
+            "classify_for_walk",
             "classify_for_walk",
             "classify_for_walk",
             "preview",
@@ -755,16 +766,31 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "refold_moved",
         &["ClaimRepository::claims_not_writable_on_session"],
     ),
-    // write, after the lock of the caller's own home group (it reads no claim)
-    // and after the act's own preview names the revisions it will take
-    // (their scoped keys are read through the viewer before it runs).
+    // write, after the lock of the caller's own home group (it reads no claim);
+    // then the rows' definer (524), which decides on the session's principal.
+    // The claims whose scoped keys are read through the viewer before it runs
+    // are named by `claims_taken`, and the workflows are locked by `lock_plans`,
+    // whose lock definer (237) answers nothing to the caller.
     (
         "visibility_act.rs",
         "share_claims_with_team",
         &[
             "ClaimRepository::lock_share_home_group_conn",
-            "ClaimRepository::preview_share_with_team_conn",
             "ClaimRepository::share_with_team_conn",
+            "WorkflowRepository::share_rows_conn",
+            "claims_taken",
+            "lock_plans",
+        ],
+    ),
+    // session: the locks of a share that names a workflow, taken before its plan
+    // is read. They return nothing to the caller.
+    (
+        "visibility_act.rs",
+        "lock_workflow_share",
+        &[
+            "ClaimRepository::lock_share_home_group_conn",
+            "claims_taken",
+            "lock_plans",
         ],
     ),
 ];

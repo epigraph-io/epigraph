@@ -85,7 +85,7 @@ async fn app_role_state_with_embedder(pool: &PgPool) -> AppState {
             .await
             .expect("app-role ScopedPool");
     let raw = downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
         .load_entity_type_cache()
@@ -164,7 +164,7 @@ async fn allowlisted_writer(pool: &PgPool) -> (AppState, String, Uuid, Uuid) {
 /// minted on a superuser-pool router (the mint is not under test here).
 async fn client_credentials_token(pool: &PgPool, client_id: &str, secret: &str) -> String {
     let (status, body) = send(
-        &AppState::with_db(pool.clone(), ApiConfig::default()),
+        &AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback(),
         None,
         "/oauth/token",
         serde_json::json!({

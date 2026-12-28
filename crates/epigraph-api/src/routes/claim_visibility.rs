@@ -6,23 +6,29 @@
 //!   team admins only (owner decision D-V2), never an operated agent
 //!   (migration 242);
 //! * `POST /api/v1/claims/share-with-team`
-//!   `{claim_ids | selection, dry_run?, hull?, group_id, reason}`:
+//!   `{claim_ids | selection | workflow_id, dry_run?, hull?, group_id, reason}`:
 //!   private → a team the caller writes by its own membership, never by an
-//!   operated agent (migration 242);
-//! * `POST /api/v1/claims/narrow` `{claim_ids, to: group | private, reason}`:
+//!   operated agent (migration 242); a workflow's row moves with its plan
+//!   (migration 524);
+//! * `POST /api/v1/claims/narrow`
+//!   `{claim_ids, workflow_ids?, to: group | private, reason}`, or without
+//!   `reason` and with `dry_run: true` to rehearse:
 //!   a person takes claims back from public to their group, or from a team
 //!   to their home group, admitted when the claims are their own and no
 //!   current reader loses them, or inside the undo window of their own
 //!   publicize or share (migration 396; refused `SHR11` / `SHR13` otherwise).
 //!   Taking a publicize or a share back needs a registered person's own
-//!   sign-in, as those acts do (migration 455);
+//!   sign-in, as those acts do (migration 455). The author names such an act
+//!   had shown are hidden again unless something else names them (migration
+//!   516): `authors` lists them;
 //! * `PUT /api/v1/agents/me/default-group` `{group_id}` | `{private: true}` |
 //!   `{}` / `null`: the caller's default (D-V1; private since migration 209);
 //! * `PUT /api/v1/agents/:id/default-group`, the same body: the default of an
 //!   agent the caller operates through a live, non-retired operator link (or
 //!   of the caller itself), migration 209.
 //!
-//! Publicize and share PREVIEW by default: they act only on `dry_run: false`.
+//! Publicize and share PREVIEW by default: they act only on `dry_run: false`. Narrow
+//! acts by default and previews on `dry_run: true`.
 //!
 //! A share lets the team read the EARLIER values of everything shared, not only
 //! the current text. Earlier versions are included by default; `hull: false`
@@ -47,7 +53,7 @@ use crate::errors::ApiError;
 use crate::state::AppState;
 use epigraph_db::{ClaimRepository, DefaultGroupSetting};
 use epigraph_engine::visibility_act::{
-    self, ActReport, ActTarget, NarrowTo, Selection, WideningAct,
+    self, ActReport, ActTarget, NarrowRun, NarrowTo, Selection, WideningAct,
 };
 
 const fn yes() -> bool {
@@ -87,6 +93,12 @@ pub struct ShareClaimsWithTeamRequest {
     /// 02d9e9a1).
     #[serde(default)]
     pub selection: Option<SelectionRequest>,
+    /// Instead of both: a hierarchical workflow (any generation), shared whole
+    /// or not at all: every generation's row, its edges and every plan claim
+    /// (migration 524). So do the operation atoms only it uses;
+    /// the others are listed in `plan.workflow.operation_atoms_left`.
+    #[serde(default)]
+    pub workflow_id: Option<Uuid>,
     /// `true` (the default): change nothing, return the plan. `false`: act.
     #[serde(default = "yes")]
     pub dry_run: bool,
@@ -102,16 +114,31 @@ pub struct ShareClaimsWithTeamRequest {
     pub reason: String,
 }
 
-/// `POST /api/v1/claims/narrow` (migration 396).
+/// `POST /api/v1/claims/narrow` (migration 396). An unknown field is refused, so
+/// that one this build does not know never turns a rehearsal into an act.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NarrowClaimsRequest {
-    /// 1 to 500 of the caller's own claim ids. All or nothing.
+    /// 1 to 500 of the caller's own claim ids. All or nothing. May be empty
+    /// with `workflow_ids`.
+    #[serde(default)]
     pub claim_ids: Vec<Uuid>,
+    /// With `to: private`: workflows the caller's own share moved, to take back
+    /// with their claims (`undo.workflow_ids`). Nothing changes if one cannot.
+    #[serde(default)]
+    pub workflow_ids: Vec<Uuid>,
     /// `group` (leave public, keep the owning group) or `private` (leave a
     /// team, back to the caller's home group).
     pub to: String,
-    /// Required; recorded in the `claim.narrowed` audit event.
-    pub reason: String,
+    /// `true`: say what would happen, the author names that would be hidden
+    /// included, and change nothing. `false`, the default, acts.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Why; recorded in the `claim.narrowed` audit event. Required to act, and
+    /// refused with `dry_run: true`: a server that does not know `dry_run`
+    /// requires a reason, and so refuses a rehearsal instead of acting.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// One narrowed claim.
@@ -129,10 +156,28 @@ pub struct NarrowClaimsItem {
 /// The response of `POST /api/v1/claims/narrow`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NarrowClaimsResponse {
+    /// Whether this was a dry run: nothing was changed, and `results` and
+    /// `authors` say what would happen.
+    pub dry_run: bool,
     pub results: Vec<NarrowClaimsItem>,
     /// Saved revisions of these claims still with the wider audience.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<Uuid>,
+    /// The workflows these claims are the plan of: `returned`, or still with
+    /// the team and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
+    /// When a workflow's rows moved: whether some of its parts were left out
+    /// because the caller may not read them. Never how many, or which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
+    /// The authors the caller's publicize or share had made readable with these
+    /// claims, `{agent_id, outcome, why?, display_name?}`: `hidden`, or `kept`
+    /// with why (`epigraph_db::AuthorOutcome`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub authors: Vec<epigraph_db::AuthorOutcome>,
 }
 
 /// A root claim and the closure to walk from it
@@ -223,6 +268,15 @@ pub struct VisibilityActResponse {
     /// Saved revisions the caller reads that the new audience cannot open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revisions_left_behind: Vec<Uuid>,
+    /// A share's workflows: `shared` when the row moved with its plan, or
+    /// still in the caller's home group and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Object>)]
+    pub workflows: Vec<epigraph_db::WorkflowRowOutcome>,
+    /// When a workflow's rows moved: whether some of its parts were left out
+    /// because the caller may not read them. Never how many, or which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_parts_left_out: Option<bool>,
     /// The authors of what moved, `{agent_id, outcome, why?, other_agent_id?,
     /// display_name?}`: `widened`, `merged` or `kept`; on a dry run, what
     /// would happen to them (`epigraph_db::AuthorOutcome`).
@@ -323,6 +377,7 @@ fn target_of(
 fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActResponse>, ApiError> {
     let changed = report.changed();
     let next_step = report.next_step(dry_run);
+    let unreadable_parts_left_out = report.unreadable_parts_left_out();
     let plan = report
         .plan
         .map(serde_json::to_value)
@@ -346,6 +401,8 @@ fn respond(report: ActReport, dry_run: bool) -> Result<Json<VisibilityActRespons
         next_step,
         undo: report.undo,
         revisions_left_behind: report.revisions_left_behind,
+        unreadable_parts_left_out,
+        workflows: report.workflows,
         authors: report.authors,
     }))
 }
@@ -423,10 +480,18 @@ pub async fn narrow_claims(
 ) -> Result<Json<NarrowClaimsResponse>, ApiError> {
     let own_sign_in = is_own_sign_in(auth_ctx.as_ref());
     require_write(auth_ctx, "POST /api/v1/claims/narrow")?;
-    bounded(&body.claim_ids)?;
+    if !body.claim_ids.is_empty() || body.workflow_ids.is_empty() {
+        bounded(&body.claim_ids)?;
+    }
     let to = NarrowTo::parse(&body.to).ok_or_else(|| ApiError::ValidationError {
         field: "to".to_string(),
         reason: "\"group\" (leave public) or \"private\" (leave a team)".to_string(),
+    })?;
+    let run = NarrowRun::requested(body.reason.as_deref(), body.dry_run).map_err(|reason| {
+        ApiError::ValidationError {
+            field: "reason".to_string(),
+            reason: reason.to_string(),
+        }
     })?;
     let mut tx = state.write_as(&viewer, "narrow_claims").await?;
     let report = visibility_act::narrow_claims(
@@ -434,16 +499,26 @@ pub async fn narrow_claims(
         &viewer,
         &body.claim_ids,
         to,
-        &body.reason,
+        run,
         own_sign_in,
+        &body.workflow_ids,
     )
     .await
     .map_err(act_error)?;
-    tx.commit().await.map_err(|e| ApiError::DatabaseError {
+    let done = if body.dry_run {
+        tx.rollback().await
+    } else {
+        tx.commit().await
+    };
+    done.map_err(|e| ApiError::DatabaseError {
         message: format!("Failed to commit: {e}"),
     })?;
     Ok(Json(NarrowClaimsResponse {
+        dry_run: body.dry_run,
         revisions_left_behind: report.revisions_left_behind,
+        unreadable_parts_left_out: epigraph_db::unreadable_parts_left_out(&report.workflows),
+        workflows: report.workflows,
+        authors: report.authors,
         results: report
             .results
             .into_iter()
@@ -469,7 +544,18 @@ pub async fn share_claims_with_team(
 ) -> Result<Json<VisibilityActResponse>, ApiError> {
     require_write(auth_ctx.clone(), "POST /api/v1/claims/share-with-team")?;
     require_person(auth_ctx, "share_claims_with_team")?;
-    let target = target_of(&body.claim_ids, body.selection.as_ref())?;
+    let target = match body.workflow_id {
+        None => target_of(&body.claim_ids, body.selection.as_ref())?,
+        Some(id) if body.claim_ids.is_empty() && body.selection.is_none() => {
+            ActTarget::Workflow(id)
+        }
+        Some(_) => {
+            return Err(ApiError::ValidationError {
+                field: "workflow_id".to_string(),
+                reason: "give workflow_id, claim_ids or selection, only one of them".to_string(),
+            })
+        }
+    };
     let mut tx = state.write_as(&viewer, "share_claims_with_team").await?;
     let report = visibility_act::act(
         &mut tx,

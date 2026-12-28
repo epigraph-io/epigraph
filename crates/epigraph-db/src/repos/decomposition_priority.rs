@@ -151,6 +151,7 @@ impl DecompositionPriorityRepository {
                 FROM claims c
                 WHERE
                   COALESCE(c.is_current, true) = true
+                  AND c.candidate_state = 'committed'
                   AND length(c.content) > 10
                   AND NOT ('telemetry' = ANY(c.labels))
                   AND (c.properties ->> 'event') IS NULL
@@ -205,6 +206,7 @@ impl DecompositionPriorityRepository {
                       AND e.source_type = 'claim' AND e.target_type = 'claim'
                       AND (e.valid_to IS NULL OR e.valid_to > now())
                       AND COALESCE(s.is_current, true) = true
+                      AND e.candidate_state = 'committed' AND s.candidate_state = 'committed'
                       /* {EDGE_VISIBILITY:e} */
                       /* {VISIBILITY:s} */
                     GROUP BY e.target_id
@@ -216,6 +218,7 @@ impl DecompositionPriorityRepository {
                 JOIN conflict k ON k.target_id = c.id
                 WHERE
                   COALESCE(c.is_current, true) = true
+                  AND c.candidate_state = 'committed'
                   AND length(c.content) > 10
                   AND NOT ('telemetry' = ANY(c.labels))
                   AND (c.properties ->> 'event') IS NULL
@@ -267,6 +270,7 @@ impl DecompositionPriorityRepository {
                 JOIN claims c ON c.id = want.id
                 WHERE
                   COALESCE(c.is_current, true) = true
+                  AND c.candidate_state = 'committed'
                   AND length(c.content) > 10
                   AND NOT ('telemetry' = ANY(c.labels))
                   AND (c.properties ->> 'event') IS NULL
@@ -320,6 +324,7 @@ impl DecompositionPriorityRepository {
                 JOIN claims c ON c.id = want.id
                 WHERE
                   COALESCE(c.is_current, true) = true
+                  AND c.candidate_state = 'committed'
                   AND length(c.content) > 10
                   AND NOT ('telemetry' = ANY(c.labels))
                   AND (c.properties ->> 'event') IS NULL
@@ -491,6 +496,8 @@ impl DecompositionPriorityRepository {
               AND (e.valid_to IS NULL OR e.valid_to > now())
               AND COALESCE(s.is_current, true) = true
               AND COALESCE(p.is_current, true) = true
+              AND e.candidate_state = 'committed' AND s.candidate_state = 'committed'
+              AND p.candidate_state = 'committed'
               AND ($3::bool
                    OR NOT (e.properties ? 'retargeted_to')
                    OR (e.properties -> 'retarget_unwired' IS NOT NULL
@@ -558,6 +565,7 @@ impl DecompositionPriorityRepository {
               AND d.target_type = 'claim'
               AND (d.valid_to IS NULL OR d.valid_to > now())
               AND COALESCE(a.is_current, true) = true
+              AND a.candidate_state = 'committed'
               /* {EDGE_VISIBILITY:d} */
               /* {VISIBILITY:a} */
             ORDER BY d.source_id, a.id

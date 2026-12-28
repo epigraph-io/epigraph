@@ -37,9 +37,11 @@
 //!   same lock, and clears its own run when a claim left the map since it read
 //!   it ([`SealMapRowsRepository::clear_atlas_run_since_conn`]).
 //!
-//! `claim_clusters` (the k-means membership) is READ here, to find the labels,
-//! as `PrivatizationRepository::sealed_only_cluster_centroids_conn` reads it to
-//! find the centroids.
+//! `claim_clusters` (the k-means membership) is READ here, to find the labels.
+//! `PrivatizationRepository::delete_clusters_with_sealed_members_conn` deletes
+//! the rows of a cluster with a sealed member, so labels are cleared first: at
+//! the seal, and in the operator's centroid pass, which calls
+//! [`SealMapRowsRepository::clear_sealed_labels_conn`] in its transaction.
 //!
 //! The seal and the operator's one-off pass
 //! (`epigraph-operator privatization clear-sealed-map-rows`) run on the
@@ -464,12 +466,15 @@ impl SealMapRowsRepository {
         Ok(changed)
     }
 
-    /// The map rows [`Self::clear_sealed_conn`] would clear. Reads only.
+    /// The labels [`Self::clear_sealed_labels_conn`] would replace; the other
+    /// fields are empty. Reads only.
     ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault.
-    pub async fn find_sealed_conn(conn: &mut PgConnection) -> Result<SealedMapRows, DbError> {
+    pub async fn find_sealed_labels_conn(
+        conn: &mut PgConnection,
+    ) -> Result<SealedMapRows, DbError> {
         let labels = sqlx::query_as(&format!(
             "SELECT l.cluster_run_id, l.cluster_id, {HAS_SEALED_IN_RUN} \
                FROM public.cluster_labels l \
@@ -478,7 +483,37 @@ impl SealMapRowsRepository {
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
-        let mut found = SealedMapRows::with_labels(labels);
+        Ok(SealedMapRows::with_labels(labels))
+    }
+
+    /// Replace with the placeholder every stored cluster label of a run that
+    /// holds a sealed claim ([`HAS_SEALED_IN_RUN`]) and every [`UNTRACED`] one,
+    /// and return them; the other fields are empty.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault (`42501` on a login without the grants).
+    pub async fn clear_sealed_labels_conn(
+        conn: &mut PgConnection,
+    ) -> Result<SealedMapRows, DbError> {
+        let labels = sqlx::query_as(&format!(
+            "UPDATE public.cluster_labels l SET label = {PLACEHOLDER} \
+              WHERE l.label <> {PLACEHOLDER} AND ({HAS_SEALED_IN_RUN} OR {UNTRACED}) \
+             RETURNING l.cluster_run_id, l.cluster_id, {HAS_SEALED_IN_RUN}"
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })?;
+        Ok(SealedMapRows::with_labels(labels))
+    }
+
+    /// The map rows [`Self::clear_sealed_conn`] would clear. Reads only.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn find_sealed_conn(conn: &mut PgConnection) -> Result<SealedMapRows, DbError> {
+        let mut found = Self::find_sealed_labels_conn(conn).await?;
         found.neighborhoods = sqlx::query_scalar(&format!(
             "SELECT h.id FROM public.graph_neighborhoods h \
               WHERE {NAMED_WITH_SEALED_MEMBER} ORDER BY h.id"
@@ -514,22 +549,14 @@ impl SealMapRowsRepository {
 
     /// Clear the map rows of EVERY sealed claim, in the caller's transaction,
     /// and return what was cleared: the one-off pass for claims sealed before
-    /// the seal did this itself. It replaces every label of a run that holds a
-    /// sealed claim ([`HAS_SEALED_IN_RUN`]) and every [`UNTRACED`] one.
+    /// the seal did this itself. The labels are those of
+    /// [`Self::clear_sealed_labels_conn`].
     ///
     /// # Errors
     ///
     /// [`DbError`] for a query fault (`42501` on a login without the grants).
     pub async fn clear_sealed_conn(conn: &mut PgConnection) -> Result<SealedMapRows, DbError> {
-        let labels = sqlx::query_as(&format!(
-            "UPDATE public.cluster_labels l SET label = {PLACEHOLDER} \
-              WHERE l.label <> {PLACEHOLDER} AND ({HAS_SEALED_IN_RUN} OR {UNTRACED}) \
-             RETURNING l.cluster_run_id, l.cluster_id, {HAS_SEALED_IN_RUN}"
-        ))
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|source| DbError::QueryFailed { source })?;
-        let mut cleared = SealedMapRows::with_labels(labels);
+        let mut cleared = Self::clear_sealed_labels_conn(conn).await?;
         (cleared.neighborhoods, cleared.memberships) =
             Self::clear_graph_rows_conn(conn, None).await?;
         cleared.atlas_levels = Self::clear_atlas_text_conn(conn, None).await?;

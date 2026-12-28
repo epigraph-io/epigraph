@@ -70,7 +70,7 @@ async fn app_role_state(pool: &PgPool) -> AppState {
             .await
             .expect("app-role ScopedPool");
     let raw = downgraded_pool(pool, "epigraph_app").await;
-    let mut state = AppState::with_db(raw, ApiConfig::default());
+    let mut state = AppState::with_db(raw, ApiConfig::default()).with_dev_jwt_fallback();
     state.scoped = Some(scoped);
     state
         .load_entity_type_cache()
@@ -159,24 +159,26 @@ async fn post_packet_with_token(
 /// A `client_credentials` access token for the service client `client_id`,
 /// minted on a superuser-pool router.
 async fn client_credentials_token(pool: &PgPool, client_id: &str, secret: &str) -> String {
-    let resp = create_router(AppState::with_db(pool.clone(), ApiConfig::default()))
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/oauth/token")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "grant_type": "client_credentials",
-                        "client_id": client_id,
-                        "client_secret": secret,
-                    })
-                    .to_string(),
-                ))
-                .expect("request"),
-        )
-        .await
-        .expect("response");
+    let resp = create_router(
+        AppState::with_db(pool.clone(), ApiConfig::default()).with_dev_jwt_fallback(),
+    )
+    .oneshot(
+        Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "grant_type": "client_credentials",
+                    "client_id": client_id,
+                    "client_secret": secret,
+                })
+                .to_string(),
+            ))
+            .expect("request"),
+    )
+    .await
+    .expect("response");
     let status = resp.status();
     let bytes = resp.into_body().collect().await.expect("body").to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("token body is JSON");
