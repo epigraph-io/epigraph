@@ -37,6 +37,12 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
    includes a `decomposes_to` row and a framed factor with no source edge,
    from which belief propagation serves nothing for that edge.
 
+   The header also names the live links that should hold a belief entry of
+   their own and do not (`edge_entry_missing_ids`; the output counts them,
+   `EDGE-ENTRIES-MISSING`). The entry is written apart from the factor, so a
+   link can miss one and hold the other. No class of this command writes
+   either: see "Links that miss a factor or a belief entry".
+
        epigraph-operator factor-audit --class A,A2,B,C1,C2,C3,D,D2,E --operator <person> --manifest-out baseline.jsonl
 
 5. D2 first, and alone. Dry run, review, then apply that review:

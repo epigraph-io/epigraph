@@ -122,6 +122,13 @@
 //! after its writes and names each new one (`UNCOUPLED-NEW`). A dry run
 //! before an apply is the baseline to compare a later dry run with.
 //!
+//! A link's belief entry (its edge slot in `mass_functions`) is written apart
+//! from its factor, so every run also counts the live links that should hold
+//! one and do not (`EDGE-ENTRIES-MISSING`; the header names them,
+//! `edge_entry_missing_ids`; `crate::edge_entries`). Reported only: no class
+//! selects them and no apply writes them.
+//! `backfill_factors --phase missing-factors` repairs both kinds from a list.
+//!
 //! # Dry run, review, apply
 //!
 //! A dry run (the default) is one `REPEATABLE READ READ ONLY` transaction: it
@@ -186,6 +193,7 @@
 //! before the run either.
 
 use super::factor_rekey::{self, ReaderChange, Rekey};
+use crate::edge_entries::links_without_entry;
 use anyhow::{anyhow, bail, Context};
 use epigraph_db::repos::factor::{bp_readable_factor_sql, mints_factor_sql};
 use serde_json::{json, Value};
@@ -1287,6 +1295,15 @@ pub async fn run(
          none, now, in no class; the manifest's header names them)",
         uncoupled.len()
     )?;
+    let entries = links_without_entry(&mut tx).await?;
+    writeln!(
+        out,
+        "EDGE-ENTRIES-MISSING\t{}\t(live links that carry belief and have no belief entry of \
+         their own; the manifest's header names them; {} more are due none: their source has no \
+         belief, or too little to pass on)",
+        entries.missing.len(),
+        entries.not_due
+    )?;
     let header = json!({
         "kind": MANIFEST_KIND,
         "mode": if opts.apply { "apply" } else { "dry_run" },
@@ -1299,6 +1316,7 @@ pub async fn run(
         "by_class": report.by_class,
         "x_from": x_from,
         "uncoupled_edge_ids": uncoupled,
+        "edge_entry_missing_ids": entries.missing,
         "created_at": chrono::Utc::now().to_rfc3339(),
     });
     // `ManifestFile::line` writes the header with `serde_json::to_writer`,
