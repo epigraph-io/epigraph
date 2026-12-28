@@ -153,12 +153,18 @@ async fn claim(pool: &PgPool, agent: Uuid, n: u128, interval: Option<(f64, f64)>
 }
 
 async fn supports(pool: &PgPool, source: Uuid, target: Uuid) -> Uuid {
+    link(pool, source, target, "supports").await
+}
+
+/// A link stored as is: no dedup, no belief entry.
+async fn link(pool: &PgPool, source: Uuid, target: Uuid, relationship: &str) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
-         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+         VALUES ($1, 'claim', $2, 'claim', $3) RETURNING id",
     )
     .bind(source)
     .bind(target)
+    .bind(relationship)
     .fetch_one(pool)
     .await
     .expect("seed edge")
@@ -486,5 +492,147 @@ async fn the_phase_refuses_flags_that_do_not_apply(pool: PgPool) {
             r.code,
             r.all
         );
+    }
+}
+
+const REPEATS: &str = "none due (repeats link ";
+
+/// A link that repeats one which holds the entry gets none, and the target's
+/// belief stays what the first link made it. The repeat is recognised in the
+/// other stored spelling, and the other way round where the relationship is
+/// symmetric; a different relationship over the pair is a fact of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repeated_link_is_not_counted_twice(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let believed = Some((0.8, 0.9));
+    let source = claim(&pool, agent, 1, believed).await;
+    let target = claim(&pool, agent, 10, None).await;
+    let first = supports(&pool, source, target).await;
+    let r = repair(&pool, &[first], &["--apply"]).await;
+    assert_eq!(halves(&pool, first).await, (1, 1), "{}", r.all);
+    let once = belief(&pool, target).await.expect("folded");
+    assert!((once - 0.448).abs() < 0.0005, "PREMISE: {once}");
+
+    let same = supports(&pool, source, target).await;
+    let upper = link(&pool, source, target, "SUPPORTS").await;
+    let r = repair(&pool, &[same, upper], &["--apply"]).await;
+    assert_eq!(r.code, Some(0), "{}", r.all);
+    for repeat in [same, upper] {
+        assert!(
+            r.line(repeat)
+                .ends_with(&format!("belief entry: {REPEATS}{first}, which has one)")),
+            "{}",
+            r.all
+        );
+        assert_eq!(halves(&pool, repeat).await.1, 0, "{}", r.all);
+    }
+    assert!(
+        r.stdout
+            .contains("belief_entries=0 beliefs_changed=0 repeats=2"),
+        "{}",
+        r.all
+    );
+    assert_eq!(belief(&pool, target).await, Some(once), "{}", r.all);
+
+    let other = link(&pool, source, target, "corroborates").await;
+    let r = repair(&pool, &[other], &["--apply"]).await;
+    assert_eq!(halves(&pool, other).await.1, 1, "{}", r.all);
+
+    // Symmetric, the other way round: both ends hold a belief.
+    let a = claim(&pool, agent, 3, believed).await;
+    let b = claim(&pool, agent, 4, believed).await;
+    let forth = link(&pool, a, b, "contradicts").await;
+    let back = link(&pool, b, a, "contradicts").await;
+    let r = repair(&pool, &[forth], &["--apply"]).await;
+    assert_eq!(halves(&pool, forth).await.1, 1, "{}", r.all);
+    let r = repair(&pool, &[back], &["--apply"]).await;
+    assert!(r.line(back).contains(REPEATS), "{}", r.all);
+    assert_eq!(halves(&pool, back).await.1, 0, "{}", r.all);
+    // A directional one the other way round is another fact.
+    let forth = supports(&pool, a, b).await;
+    let back = supports(&pool, b, a).await;
+    let r = repair(&pool, &[forth, back], &["--apply"]).await;
+    assert_eq!(halves(&pool, forth).await.1, 1, "{}", r.all);
+    assert_eq!(halves(&pool, back).await.1, 1, "{}", r.all);
+}
+
+/// Two listed repeats that both lack the entry get one between them, and a
+/// repeat whose twin was retracted states the fact alone, so it gets its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn repeats_that_all_lack_the_entry_get_one(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let source = claim(&pool, agent, 1, Some((0.8, 0.9))).await;
+    let target = claim(&pool, agent, 10, None).await;
+    let first = supports(&pool, source, target).await;
+    let second = supports(&pool, source, target).await;
+    let r = repair(&pool, &[second, first], &["--apply"]).await;
+    assert_eq!(r.code, Some(0), "{}", r.all);
+    assert!(r.stdout.contains("belief_entries=1 "), "{}", r.all);
+    assert!(r.line(second).contains(REPEATS), "{}", r.all);
+    assert_eq!(halves(&pool, first).await.1, 1, "{}", r.all);
+    assert_eq!(halves(&pool, second).await.1, 0, "{}", r.all);
+
+    exec(
+        &pool,
+        "UPDATE edges SET valid_to = now() - interval '1 hour' WHERE id = $1",
+        first,
+    )
+    .await;
+    let r = repair(&pool, &[second], &["--apply"]).await;
+    assert_eq!(halves(&pool, second).await.1, 1, "{}", r.all);
+}
+
+/// Repairs that run at once, each over another copy of one fact, store one
+/// entry between them. The copies of the symmetric fact have different targets,
+/// so the targets' own locks do not order them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn repairs_at_once_store_one_entry_per_fact(pool: PgPool) {
+    let agent = agent(&pool).await;
+    let believed = Some((0.8, 0.9));
+    for round in 0..4_u128 {
+        let a = claim(&pool, agent, 100 + 2 * round, believed).await;
+        let b = claim(&pool, agent, 101 + 2 * round, believed).await;
+        for (one, two) in [
+            (supports(&pool, a, b).await, supports(&pool, a, b).await),
+            (
+                link(&pool, a, b, "contradicts").await,
+                link(&pool, b, a, "contradicts").await,
+            ),
+        ] {
+            let list = [List::of(&[one]), List::of(&[two])];
+            // Processes, started together: `backfill` blocks until its run ends.
+            let url = fixture::database_url_for(&pool).await;
+            let api = health();
+            let runs: Vec<_> = list
+                .iter()
+                .map(|l| {
+                    Command::new(env!("CARGO_BIN_EXE_backfill_factors"))
+                        .env_clear()
+                        .env("PATH", std::env::var("PATH").unwrap_or_default())
+                        .env("DATABASE_URL", &url)
+                        .env("EPIGRAPH_API_URL", &api)
+                        .current_dir(std::env::temp_dir())
+                        .args(["--phase", "missing-factors", "--apply", "--edges-from"])
+                        .arg(&l.0)
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .expect("start backfill_factors")
+                })
+                .collect();
+            for run in runs {
+                let out = run.wait_with_output().expect("backfill_factors ends");
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert_eq!(
+                halves(&pool, one).await.1 + halves(&pool, two).await.1,
+                1,
+                "round {round}: {one} and {two} state one fact"
+            );
+        }
     }
 }

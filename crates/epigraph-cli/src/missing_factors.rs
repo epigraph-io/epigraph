@@ -19,7 +19,9 @@
 //!   `epigraph_engine::edge_factor::auto_wire_ds_for_edge`, under the source
 //!   claim's author, as the `edges` phase does. It refolds the target's cached
 //!   belief. A link that holds an entry, a withdrawn one included, is left
-//!   alone, and so is one marked `"moves_belief": false`.
+//!   alone, and so is one marked `"moves_belief": false`. So is one that
+//!   repeats another link in force which holds the fact's entry
+//!   (`epigraph_db::repos::link_repeat`): the report names that link.
 //!
 //! # A dry run is the run, rolled back
 //!
@@ -64,6 +66,8 @@ pub enum Half {
     Present,
     /// Nothing to write, and why.
     NotDue(&'static str),
+    /// Nothing to write: this other link states the same and holds the entry.
+    Repeats(Uuid),
 }
 
 /// What happened to one link of the list.
@@ -88,10 +92,7 @@ pub struct Report {
 
 impl Report {
     fn written(&self, half: impl Fn(&LinkOutcome) -> Option<&Half>) -> usize {
-        self.links
-            .iter()
-            .filter(|(_, o)| matches!(half(o), Some(Half::Written(_))))
-            .count()
+        self.count(|o| matches!(half(o), Some(Half::Written(_))))
     }
 
     /// How many factors were minted.
@@ -111,6 +112,24 @@ impl Report {
             LinkOutcome::Skipped(_) => None,
         })
     }
+
+    /// How many links repeat one that holds the entry.
+    #[must_use]
+    pub fn repeats(&self) -> usize {
+        self.count(|o| {
+            matches!(
+                o,
+                LinkOutcome::Checked {
+                    entry: Half::Repeats(_),
+                    ..
+                }
+            )
+        })
+    }
+
+    fn count(&self, is: impl Fn(&LinkOutcome) -> bool) -> usize {
+        self.links.iter().filter(|(_, o)| is(o)).count()
+    }
 }
 
 impl fmt::Display for Report {
@@ -120,6 +139,7 @@ impl fmt::Display for Report {
             Half::Written(what) => format!("{verb} {what}"),
             Half::Present => "present".to_string(),
             Half::NotDue(why) => format!("none due ({why})"),
+            Half::Repeats(link) => format!("none due (repeats link {link}, which has one)"),
         };
         for (link, outcome) in &self.links {
             match outcome {
@@ -142,7 +162,8 @@ impl fmt::Display for Report {
         }
         write!(
             f,
-            "missing-factors phase{}: links={} factors={} belief_entries={} beliefs_changed={}",
+            "missing-factors phase{}: links={} factors={} belief_entries={} \
+             beliefs_changed={} repeats={}",
             if self.applied {
                 ""
             } else {
@@ -151,7 +172,8 @@ impl fmt::Display for Report {
             self.links.len(),
             self.factors(),
             self.entries(),
-            self.beliefs.len()
+            self.beliefs.len(),
+            self.repeats()
         )
     }
 }
@@ -254,6 +276,12 @@ pub async fn run_missing_factors(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    // The locks a repeat is decided under, before any claim's row: another
+    // run or a normal write that would store the same fact's entry waits.
+    let ids: Vec<Uuid> = links.iter().map(|(link, _)| *link).collect();
+    EdgeRepository::lock_symmetric_link_ends_conn(&mut tx, &ids)
+        .await
+        .context("locking the ends of the symmetric links")?;
     // The targets first, in id order, then each link's row: the wire's order.
     for target in &targets {
         MassFunctionRepository::lock_claim_for_refold(&mut tx, viewer, *target)
@@ -334,6 +362,10 @@ async fn repair(conn: &mut PgConnection, viewer: &Viewer, id: Uuid) -> anyhow::R
         Half::Present
     } else if !link.moves_belief {
         Half::NotDue("the link is marked as moving no belief")
+    } else if let Some(counted) =
+        EdgeRepository::counted_repeat_locked_conn(&mut *conn, viewer, id).await?
+    {
+        Half::Repeats(counted)
     } else {
         let wired = auto_wire_ds_for_edge(
             &mut *conn,

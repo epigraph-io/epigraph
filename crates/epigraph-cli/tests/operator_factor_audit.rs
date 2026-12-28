@@ -2086,6 +2086,8 @@ async fn factor_audit_names_the_links_without_a_belief_entry(pool: PgPool) {
     let against = edge(&pool, source, c[2], "CONTRADICTS", "{}").await;
     let held = edge(&pool, source, c[3], "supports", "{}").await;
     entry(&pool, held, c[3], false).await;
+    // The same fact again, in the other stored spelling: it is counted.
+    let repeat = edge(&pool, source, c[3], "SUPPORTS", "{}").await;
     let withdrawn = edge(&pool, source, c[4], "supports", "{}").await;
     entry(&pool, withdrawn, c[4], true).await;
     let unmoving = edge(
@@ -2121,7 +2123,8 @@ async fn factor_audit_names_the_links_without_a_belief_entry(pool: PgPool) {
         manifest_header(&out)["edge_entry_missing_ids"],
         serde_json::json!(want),
         "held={held} withdrawn={withdrawn} unmoving={unmoving} retired={retired} \
-         candidate={candidate} to_old={to_old} neutral={neutral} beliefless={beliefless}\n{}",
+         candidate={candidate} \
+         repeat={repeat} to_old={to_old} neutral={neutral} beliefless={beliefless}\n{}",
         r.show()
     );
     let line = r
@@ -2130,7 +2133,9 @@ async fn factor_audit_names_the_links_without_a_belief_entry(pool: PgPool) {
         .find(|l| l.starts_with("EDGE-ENTRIES-MISSING\t"))
         .unwrap_or_else(|| panic!("the count: {}", r.show()));
     assert!(
-        line.starts_with("EDGE-ENTRIES-MISSING\t2\t") && line.contains(" 1 more are due none"),
+        line.starts_with("EDGE-ENTRIES-MISSING\t2\t")
+            && line.contains(" 1 more are due none")
+            && line.contains(" 1 more repeat a link that has one"),
         "{line}"
     );
     std::fs::remove_dir_all(&dir).ok();

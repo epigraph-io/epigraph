@@ -125,7 +125,8 @@
 //! A link's belief entry (its edge slot in `mass_functions`) is written apart
 //! from its factor, so every run also counts the live links that should hold
 //! one and do not (`EDGE-ENTRIES-MISSING`; the header names them,
-//! `edge_entry_missing_ids`; `crate::edge_entries`). Reported only: no class
+//! `edge_entry_missing_ids`; `crate::edge_entries`). A link that repeats one
+//! which holds the entry is counted apart, not listed. Reported only: no class
 //! selects them and no apply writes them.
 //! `backfill_factors --phase missing-factors` repairs both kinds from a list.
 //!
@@ -1300,9 +1301,10 @@ pub async fn run(
         out,
         "EDGE-ENTRIES-MISSING\t{}\t(live links that carry belief and have no belief entry of \
          their own; the manifest's header names them; {} more are due none: their source has no \
-         belief, or too little to pass on)",
+         belief, or too little to pass on; {} more repeat a link that has one)",
         entries.missing.len(),
-        entries.not_due
+        entries.not_due,
+        entries.repeats
     )?;
     let header = json!({
         "kind": MANIFEST_KIND,
