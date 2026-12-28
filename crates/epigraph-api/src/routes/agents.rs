@@ -1611,19 +1611,17 @@ pub struct UpdateAgentRequest {
 /// PUT /api/v1/agents/:id
 ///
 /// Updates mutable fields on an agent. The public key is immutable.
-/// Caller must be the target agent (auth.agent_id == :id) or have `claims:admin`.
+/// Caller must be the target agent (auth.agent_id == :id): row security
+/// (`agents_self_update`) lets an agent's record be changed by that agent only,
+/// so `claims:admin` adds nothing here.
 ///
 /// # Errors
 ///
 /// - 401 Unauthorized: Missing or invalid Bearer token
-/// - 403 Forbidden: Missing scope or caller is not the target agent. Also a
-///   `claims:admin` caller editing another agent on a deployment whose request
-///   connection is the application role: row security (`agents_self_update`)
-///   admits an agent's own row only.
-/// - 404 Not Found: Agent does not exist
+/// - 403 Forbidden: Missing scope or caller is not the target agent, whether or
+///   not that agent exists
 ///
-/// `profile_visibility` (`"public"` | `"group"`) is self only: 403 when `:id`
-/// is not the caller, even for `claims:admin`, and 403 (PVS05) when the caller
+/// `profile_visibility` (`"public"` | `"group"`): 403 (PVS05) when the caller
 /// is not a person; 400 for another value. A request carrying only that field
 /// writes nothing else.
 #[cfg(feature = "db")]
@@ -1641,22 +1639,15 @@ pub async fn update_agent(
         });
     };
     crate::middleware::scopes::check_scopes(auth, &["agents:write"])?;
-    // Caller must be the target agent OR have claims:admin
-    if !auth.has_scope("claims:admin") && auth.agent_id != Some(id) {
+    if auth.agent_id != Some(id) {
         return Err(ApiError::Forbidden {
             reason: "can only mutate your own agent record".into(),
         });
     }
 
-    // The profile opt-in is the person's own act ("set BY H"): no admin arm.
     // Checked before anything is written.
     let profile = match request.profile_visibility.as_deref() {
         None => None,
-        Some(_) if auth.agent_id != Some(id) => {
-            return Err(ApiError::Forbidden {
-                reason: "profile_visibility is set only on your own record, by you".into(),
-            });
-        }
         Some(raw) => Some(epigraph_db::ProfileVisibility::parse(raw).ok_or_else(|| {
             ApiError::ValidationError {
                 field: "profile_visibility".to_string(),

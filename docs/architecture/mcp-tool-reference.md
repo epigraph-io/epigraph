@@ -324,9 +324,9 @@ A later paper that spells the author otherwise is ingested as usual and does
 not rename the node: the entry reports the node's name in `stored_name`, so
 check then that the ORCID is that person's. `query_paper`, a claim's `paper`
 block and `GET /api/v1/papers` list each paper's author under that paper's own
-spelling; the agent card and the graph views show the node's name. An
-administrator (`agents:write` with `claims:admin`) corrects the name of a
-public node with `PUT /api/v1/agents/:id`.
+spelling; the agent card and the graph views show the node's name. No route
+renames an author node: `PUT /api/v1/agents/:id` changes the caller's own
+record only, for an administrator too.
 
 **Refused before any write:** an unknown id, a system identity, a role node,
 an id on a placeholder name, the same id twice, an id that is another entry's

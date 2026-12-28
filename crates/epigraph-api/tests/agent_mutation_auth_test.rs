@@ -169,11 +169,13 @@ async fn update_agent_self_returns_200() {
 }
 
 // ---------------------------------------------------------------------------
-// update_agent — 200 (admin override)
+// update_agent — claims:admin edits no other agent
 // ---------------------------------------------------------------------------
 
+/// `claims:admin` changes no record but the caller's own, whichever database
+/// login the server uses, and the answer is the same for an id no agent has.
 #[tokio::test(flavor = "multi_thread")]
-async fn update_agent_admin_override_returns_200() {
+async fn update_agent_by_an_admin_is_the_same_403_whether_or_not_the_agent_exists() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL set");
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -181,28 +183,36 @@ async fn update_agent_admin_override_returns_200() {
         .await
         .unwrap();
     let (addr, _shutdown) = common::spawn_app(&url).await;
-
     let (agent_id, _) = seed_agent_with_key(&pool).await;
-
-    // Admin token with a DIFFERENT agent_id (or None), but has claims:admin
     let token = common::test_bearer_token_with_scopes(&["agents:write", "claims:admin"]);
 
-    let body = serde_json::json!({"display_name": "admin updated"});
-    let resp = reqwest::Client::new()
-        .put(format!("http://{addr}/api/v1/agents/{agent_id}"))
-        .bearer_auth(&token)
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(
-        resp.status(),
-        200,
-        "expected 200 for admin override, got {} — {}",
-        resp.status(),
-        resp.text().await.unwrap_or_default()
-    );
+    let mut answers = Vec::new();
+    for id in [agent_id, Uuid::new_v4()] {
+        for body in [
+            serde_json::json!({"display_name": "admin updated"}),
+            serde_json::json!({"profile_visibility": "public"}),
+        ] {
+            let resp = reqwest::Client::new()
+                .put(format!("http://{addr}/api/v1/agents/{id}"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403, "{id} {body}");
+            answers.push(resp.text().await.unwrap());
+        }
+    }
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "one answer for all: {answers:?}");
+    let renamed: bool = sqlx::query_scalar(
+        "SELECT display_name IS NOT DISTINCT FROM 'admin updated' FROM agents WHERE id = $1",
+    )
+    .bind(agent_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!renamed, "nothing was written");
 }
 
 // ---------------------------------------------------------------------------
