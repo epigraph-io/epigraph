@@ -753,6 +753,32 @@ async fn a_lock_conflict_that_does_not_end_stops_the_wiring(pool: PgPool) {
     assert!(again.get("belief_wiring_stopped").is_none(), "{again}");
 }
 
+/// The edges are wired in several transactions; one that fails in the first
+/// holds back an edge behind it in the next.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_failed_edge_holds_back_a_later_transactions_edges(pool: PgPool) {
+    let viewer = fixture::public_viewer(&pool).await;
+    let server = make_server(&pool).await;
+    // A -> B -> ... -> L: eleven edges, one more than a transaction wires.
+    let letters: Vec<char> = ('A'..='L').collect();
+    let chain: Vec<(char, char)> = letters.windows(2).map(|w| (w[0], w[1])).collect();
+    let mut json = document_json("long", &between_atoms(&chain));
+    let paragraph = &mut json["sections"][0]["paragraphs"][0];
+    paragraph["atoms"] = letters.iter().map(|l| atom("long", *l)).collect();
+    paragraph["generality"] = letters.iter().map(|_| 1).collect();
+    let doc = parsed(json);
+    fail_belief_rows(&pool, &row_on("edge", &atom("long", 'B')), REFUSED, None).await;
+
+    let response = ingest(&server, &viewer, &doc).await;
+    assert_eq!(response["claims_missing_bba"], 0, "{response}");
+    assert_eq!(response["edges_missing_factor"], 11, "{response}");
+    let (k, l) = (
+        id_of(&pool, &atom("long", 'K')).await,
+        id_of(&pool, &atom("long", 'L')).await,
+    );
+    assert_eq!(factor_mass(&pool, k, l).await, None, "from K, behind B");
+}
+
 /// `document(tag)` as another paper: its atoms are the same claims.
 fn twin(tag: &str, n: u32, supports: &[(String, String)]) -> DocumentExtraction {
     let mut json = document_json(tag, supports);

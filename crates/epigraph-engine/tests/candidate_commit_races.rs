@@ -336,10 +336,63 @@ async fn a_link_the_cascade_moves_from_a_claim_being_committed_is_wired_once(poo
         }
         let (bbas, factors) = w.wired(edge, target).await;
         assert_eq!(factors, 1, "{case}");
-        // A commit that came first wrote no mass: a retired claim takes none.
+        // A commit that came first wrote its mass on the retired claim, where
+        // the link still ended.
         if into_old && !commit_first {
             assert_eq!(bbas, 1, "{case}");
         }
+    }
+}
+
+/// The cascade takes its link locks in id order, whether the replacement's id
+/// or the waiting claim's is the first: while it waits for the first it does not
+/// hold the second.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_cascade_locks_its_links_ends_in_id_order(pool: PgPool) {
+    const TRY_LOCK: &str = "SELECT pg_try_advisory_xact_lock( \
+         hashtext('epigraph.link_endpoint'), hashtext($1::uuid::text))";
+    let w = world(pool).await;
+    let maintenance = fixture::downgraded_pool(&w.pool, "epigraph_maintenance").await;
+    let (_scoped, bypass) = fixture::bypass(&w.pool).await;
+    for replacement_first in [true, false] {
+        let case = format!("the replacement's id first: {replacement_first}");
+        let (old, new, waiting) = loop {
+            let old = w.claim("committed").await;
+            let waiting = w.claim("candidate").await;
+            let new = superseded(&w, old).await;
+            if (new < waiting) == replacement_first {
+                break (old, new, waiting);
+            }
+        };
+        let mut tx = w.app.begin_as(&w.viewer).await.expect("begin");
+        w.link(&mut tx, Writer::CreateOrGet, waiting, old).await;
+        tx.commit().await.expect("commit the link");
+
+        let mut holder = w.pool.begin().await.expect("begin");
+        let held: bool = sqlx::query_scalar(TRY_LOCK)
+            .bind(new.min(waiting))
+            .fetch_one(&mut *holder)
+            .await
+            .expect("hold the first claim's lock");
+        assert!(held, "PREMISE: {case}");
+        let cascade = async {
+            let mut conn = maintenance.acquire().await.expect("acquire maintenance");
+            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+            ClaimRepository::migrate_superseded_edges_to_head_conn(&mut tx, &bypass, old, new)
+                .await
+                .expect("move the links");
+            tx.commit().await.expect("commit the cascade");
+        };
+        blocked_until(&w, &case, cascade, async {
+            let free: bool = sqlx::query_scalar(TRY_LOCK)
+                .bind(new.max(waiting))
+                .fetch_one(&mut *holder)
+                .await
+                .expect("try the second claim's lock");
+            holder.rollback().await.expect("let the cascade go on");
+            assert!(free, "{case}: the second claim's lock is held");
+        })
+        .await;
     }
 }
 
