@@ -993,6 +993,51 @@ async fn a_theme_that_fails_is_carried_and_the_night_completes(pool: PgPool) {
     assert_eq!(params["themes"]["carried"], serde_json::json!([c.t1]));
 }
 
+/// A carried theme keeps its levels, not the names in them: an agent whose
+/// name changed is labelled there as in a theme built that night.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_carried_theme_labels_its_agents_as_they_are_shown_now(pool: PgPool) {
+    let (_scoped, viewer) = fixture::bypass(&pool).await;
+    let c = Corpus::new(&pool).await;
+    build_all(&pool, &viewer, &c).await;
+    let backend = namer();
+    night(&pool, &viewer, &backend, &opts()).await;
+    let a_map = AtlasMap::Team(c.a_team);
+    let labels = |stored: BTreeMap<(String, Uuid), (Uuid, Value)>| -> BTreeSet<String> {
+        stored
+            .values()
+            .filter(|(theme, _)| *theme == c.t1)
+            .filter_map(|(_, payload)| match parse(payload) {
+                LevelDocument::Leaf(l) => Some(l.nodes),
+                LevelDocument::Group(_) => None,
+            })
+            .flatten()
+            .filter_map(|n| match n {
+                Node::Agent(a) if a.id == c.fa => Some(a.label),
+                _ => None,
+            })
+            .collect()
+    };
+    let before = labels(levels(&pool, latest(&pool, a_map).await).await);
+    assert_eq!(before, BTreeSet::from(["Filer A".to_string()]), "PREMISE");
+
+    sqlx::query("UPDATE agents SET display_name = 'Filer Anew' WHERE id = $1")
+        .bind(c.fa)
+        .execute(&pool)
+        .await
+        .expect("change the name");
+    break_t1_and_grow_t2(&pool, &c).await;
+    let summary = night(&pool, &viewer, &backend, &opts()).await;
+    let r = map_report(&summary, a_map);
+    assert_eq!(
+        r["themes"]["carried"][0]["theme_id"],
+        serde_json::json!(c.t1),
+        "PREMISE: t1 is carried: {r:#}"
+    );
+    let after = labels(levels(&pool, latest(&pool, a_map).await).await);
+    assert_eq!(after, BTreeSet::from(["Filer Anew".to_string()]));
+}
+
 /// Backlog 9de2ebad: `edges` takes any non-empty relationship name, and a
 /// leaf used to serve the stored one, so ONE edge named outside the
 /// contract's pattern (`has-part`) failed its whole theme on every night.

@@ -420,6 +420,10 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "sqlx::query(SELECT).execute",
         ],
     ),
+    // disclosure on the caller's stamped `read_as` connection
+    // (`AgentDisclosureRepository::names`): the name each agent of the leaf is
+    // shown under to the session, after the viewer's own reads chose the nodes.
+    ("atlas_maps.rs", "served_level", &["label_agents"]),
     // stamped (backlog 8a168dd6): the read runs on `AppState::read_as` with the
     // caller's viewer; `security_events` has no in-query viewer predicate, so
     // row security (`security_events_read`) is the filter, by design.

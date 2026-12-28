@@ -6,7 +6,9 @@ use std::path::Path;
 
 use anyhow::{ensure, Context};
 use epigraph_atlas::atlas_flow::weigh_leaf_edges;
-use epigraph_atlas_contract::{Hierarchy, LevelDocument, SCHEMA_VERSION};
+use epigraph_atlas_contract::{
+    agent_label, Hierarchy, LevelDocument, Node, PlainNode, SCHEMA_VERSION,
+};
 use epigraph_db::repos::atlas_leaf::{
     assemble_leaf, AtlasLeafRepository, LeafNodeKind, LeafOutcome,
 };
@@ -567,6 +569,10 @@ async fn unplaced_only(
 /// check, not equality, so the skeleton leaves of an operator build (claims
 /// only, no edges) carry on the first night too; what arrived since is
 /// simply not in the carried levels.
+///
+/// An agent's label is not carried: it is the name the agent is shown under
+/// to the map's audience now, as in a leaf built tonight. A name may be
+/// changed or withdrawn while the agent stays on the map.
 async fn carry_theme(
     tx: &mut PgConnection,
     viewer: &Viewer,
@@ -617,7 +623,37 @@ async fn carry_theme(
             l.level_id
         );
     }
+    relabel_agents(tx, viewer, map, &mut docs).await?;
     Ok(docs)
+}
+
+/// Label every agent of `docs` with the name it is shown under to `map`'s
+/// audience now.
+async fn relabel_agents(
+    tx: &mut PgConnection,
+    viewer: &Viewer,
+    map: AtlasMap,
+    docs: &mut [LevelDocument],
+) -> anyhow::Result<()> {
+    let mut nodes: Vec<&mut PlainNode> = docs
+        .iter_mut()
+        .filter_map(|d| match d {
+            LevelDocument::Leaf(l) => Some(l),
+            LevelDocument::Group(_) => None,
+        })
+        .flat_map(|l| &mut l.nodes)
+        .filter_map(|n| match n {
+            Node::Agent(a) => Some(a),
+            Node::Claim(_) | Node::Evidence(_) => None,
+        })
+        .collect();
+    let ids: BTreeSet<Uuid> = nodes.iter().map(|a| a.id).collect();
+    let ids: Vec<Uuid> = ids.into_iter().collect();
+    let (names, _) = AtlasLeafRepository::node_labels(tx, viewer, map, &ids, &[]).await?;
+    for a in &mut nodes {
+        a.label = agent_label(a.id, names.get(&a.id).map(String::as_str));
+    }
+    Ok(())
 }
 
 /// The stored row of `doc`.
