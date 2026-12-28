@@ -1,5 +1,6 @@
 #![cfg(unix)]
-//! A setting whose default is the weaker mode is refused at start when its value is not Unicode: never read as
+//! A setting whose default is the weaker mode, or sends text to another
+//! service, is refused at start when its value is not Unicode: never read as
 //! unset, and named without its value. On every transport, through the
 //! compiled binary; the DSN names a port nothing listens on.
 
@@ -29,7 +30,7 @@ fn boot(args: &[&str], var: &str, value: &[u8]) -> (Option<i32>, String, String)
 }
 
 #[test]
-fn an_unreadable_guard_stops_the_start() {
+fn an_unreadable_guard_or_endpoint_stops_the_start() {
     let listen = [
         "--listen",
         "127.0.0.1:0",
@@ -41,6 +42,7 @@ fn an_unreadable_guard_stops_the_start() {
         ("EPIGRAPH_CONTRADICT_COMPOUND_GUARD", "refuse"),
         ("EPIGRAPH_ATOM_FOLD", "aef"),
         ("EPIGRAPH_BP_APPLY", "off"),
+        ("RERANK_ENDPOINT", "https://MARKER.invalid/"),
     ] {
         for args in [&[][..], &listen] {
             let refusal = format!("ERROR: {var} is set, but its value is not valid Unicode");

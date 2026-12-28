@@ -744,8 +744,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    // A setting whose default is the weaker one must be readable when it is set.
-    if let Err(reason) = epigraph_engine::belief_modes::check_unicode() {
+    // A setting whose default is the weaker one, or sends text elsewhere, must
+    // be readable when it is set.
+    if let Err(reason) = epigraph_engine::belief_modes::check_unicode()
+        .and_then(|()| epigraph_engine::rerank::check_endpoint_env())
+    {
         eprintln!("ERROR: {reason}");
         std::process::exit(1);
     }

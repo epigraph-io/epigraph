@@ -286,7 +286,8 @@ impl fmt::Debug for EnvPosture {
 /// 7. a resource-metadata URL that cannot be embedded in a header;
 /// 8. an Explorer address that cannot be redirected to.
 ///
-/// `EPIGRAPH_REQUIRE_SIGNATURES` and the belief-mode flags are read here too:
+/// `EPIGRAPH_REQUIRE_SIGNATURES`, `RERANK_ENDPOINT` and the belief-mode flags
+/// are read here too:
 /// any text is a value of theirs, so none of it is refused.
 ///
 /// A variable these gates read that is set but is not Unicode is refused too,
@@ -390,6 +391,9 @@ pub fn check_env_gates_from(
 
     let require_packet_signatures = get("EPIGRAPH_REQUIRE_SIGNATURES")
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    // Read per request by the rerank client; here so that one that is not
+    // Unicode refuses the start.
+    get(epigraph_engine::rerank::RERANK_ENDPOINT_ENV);
     // `belief_modes::current` parses these; read here so that one that is not
     // Unicode is refused. Its default is the weaker mode of either guard.
     for flag in epigraph_engine::belief_modes::env_vars() {
@@ -622,6 +626,7 @@ mod env_gate_tests {
             epigraph_auth::JWT_SIGNING_KEY_VAR,
             "EPIGRAPH_JWT_SECRET",
             "EPIGRAPH_REQUIRE_SIGNATURES",
+            "RERANK_ENDPOINT",
             "EPIGRAPH_COMPOUND_WRITE_GUARD",
             "EPIGRAPH_CONTRADICT_COMPOUND_GUARD",
         ]
