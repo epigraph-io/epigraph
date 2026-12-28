@@ -34,6 +34,8 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use epigraph_db::repos::edge::EDGE_IN_FORCE;
+// The readers' own key, so an edit counts slots in the order a plan is shown in.
+use epigraph_db::repos::workflow::PLAN_ORDER_KEY as PLAN_ORDER;
 use epigraph_ingest::common::ids::{compound_claim_id, compound_content_hash, content_hash};
 use epigraph_ingest::workflow::builder::{
     CONTENT_HASH_SCOPE_CANONICAL_NAME, CONTENT_HASH_SCOPE_KEY,
@@ -202,20 +204,6 @@ pub async fn find_workflow_head(
     .await?;
     row.ok_or_else(|| StepOpError::WorkflowNotFound(canonical_name.to_string()))
 }
-
-/// SQL `ORDER BY` key for a workflow's `executes` edges in PLAN order.
-///
-/// The `plan_index` ordinal `execute_workflow_ingest_plan` records on each edge,
-/// then `(c.created_at, c.id)` for edges that carry none (written before the
-/// ordinal existed, or by an [`add_step`] it did not index). `c.created_at` cannot lead: the
-/// executor writes a whole plan in ONE transaction, so every claim and every
-/// edge of it shares one `NOW()`, and the order would fall through to `c.id` — a
-/// content-derived UUID. See the comment on the `executes` loop in
-/// `workflow.rs`.
-const PLAN_ORDER: &str = "CASE WHEN e.properties->>'plan_index' ~ '^[0-9]{1,9}$' \
-                               THEN (e.properties->>'plan_index')::int \
-                               ELSE 2147483647 END, \
-                          c.created_at ASC, c.id ASC";
 
 /// First level-1 phase claim under a workflow, in PLAN order (migrate
 /// convention: one phase; for a multi-phase workflow, the plan's first).
@@ -517,6 +505,40 @@ fn restored_placement(
             && before.iter().filter_map(index).all(|b| b < *k)
             && after.iter().filter_map(index).all(|a| a > *k)
     })
+}
+
+/// Why an added step was refused its slot: the fork that keeps the plan from
+/// following its links, if there is one, and what the caller can do.
+fn misplaced(
+    canonical_name: &str,
+    (step, created, position): (Uuid, bool, usize),
+    placed: &[Uuid],
+    follows: &[(Uuid, Uuid)],
+) -> String {
+    let verb = if created { "added" } else { "put back" };
+    let head = format!("step {step} cannot be {verb} at position {position} of {canonical_name:?}");
+    match epigraph_db::WorkflowRepository::step_follows_fork(placed, follows) {
+        Some(fork) => {
+            let [one, two] = fork.links;
+            let (side, ends) = if fork.after {
+                ("after", "to")
+            } else {
+                ("before", "from")
+            };
+            format!(
+                "{head}: step {} would have two step_follows links {side} it, {ends} {one} and \
+                 {two}, so the plan has no one order to put the step in; nothing was written. \
+                 Append the step instead, or first withdraw the wrong link (delete_edge) or take \
+                 one of the steps out (delete_step) and put it back",
+                fork.step
+            )
+        }
+        None => format!(
+            "{head}: the step_follows order the plan's steps share with another generation of \
+             this workflow would place it, or another step, elsewhere; nothing was written. Add \
+             it at another position, or ingest a new generation"
+        ),
+    }
 }
 
 /// Whether a workflow other than `workflow_id` executes both `prev` and
@@ -1088,7 +1110,6 @@ pub async fn add_step_as(
     } else {
         vec![(chain[chain.len() - 1], step_claim_id)]
     };
-    let mut link_left_out = false;
     for (before, after) in new_links {
         match write_plan_link(
             &mut *conn,
@@ -1101,30 +1122,25 @@ pub async fn add_step_as(
         .await
         {
             Ok(()) => {}
-            Err(e) if e.is_plan_order_refusal() => link_left_out = true,
+            Err(e) if e.is_plan_order_refusal() => {}
             Err(e) => return Err(plan_refusal(e)),
         }
     }
 
-    // An existing claim can carry `step_follows` edges this call may not
-    // remove (another generation of the name executes both ends). If those
-    // put it anywhere but `position`, the slot this call would report is not
-    // the one the readers show: refuse, and the caller's transaction is
-    // rolled back.
-    if !claim_created || link_left_out {
-        let placed = ordered_steps(&mut *conn, workflow_id).await?;
-        // Without one of its links the step must also leave every other one
-        // where it was.
-        let mut whole = chain.clone();
-        whole.insert(position, step_claim_id);
-        if placed.get(position) != Some(&step_claim_id) || (link_left_out && placed != whole) {
-            return Err(StepOpError::Invalid(format!(
-                "step {step_claim_id} cannot be put back at position {position} of \
-                 {canonical_name:?}: the step_follows order it shares with another generation of \
-                 this workflow would place it elsewhere; nothing was written. Add it at another \
-                 position, or ingest a new generation"
-            )));
-        }
+    // The plan as the readers now show it must be the one asked for, every
+    // step in its place, else the caller's transaction is rolled back. Links
+    // this call may not remove, or may not write, can decide otherwise: those
+    // another generation of the name shares, and a fork among the plan's own.
+    let (placed, follows) = ordered_steps_with_follows(&mut *conn, workflow_id).await?;
+    let mut whole = chain;
+    whole.insert(position, step_claim_id);
+    if placed != whole {
+        return Err(StepOpError::Invalid(misplaced(
+            canonical_name,
+            (step_claim_id, claim_created, position),
+            &placed,
+            &follows,
+        )));
     }
 
     Ok(AddStepResult {
@@ -1330,6 +1346,34 @@ mod tests {
         );
         assert_eq!(plan_placement(true, &plan(Some(999_999_999), true)), None);
         assert_eq!(plan_placement(true, &plan(Some(u32::MAX), true)), None);
+    }
+
+    /// A step put back takes an ordinal it had in the plan, the last retired
+    /// first, only where that ordinal is free and lies between its neighbours'.
+    #[test]
+    fn a_step_put_back_takes_its_old_index_only_at_its_old_place() {
+        let v = ids(4);
+        let plan = |all_public| PlanEdges {
+            // The third step is unindexed; an operation holds index 5.
+            by_target: [
+                (v[0], Some(2)),
+                (v[1], Some(7)),
+                (v[2], None),
+                (v[3], Some(5)),
+            ]
+            .into(),
+            max_index: Some(7),
+            all_public,
+        };
+        let at = |had: &[i64], position| restored_placement(had, position, &v[..3], &plan(true));
+        assert_eq!(at(&[4], 1), Some(4));
+        assert_eq!(at(&[6, 4], 1), Some(6), "the last retired first");
+        assert_eq!(at(&[4], 0), None, "above the step after it");
+        assert_eq!(at(&[4], 2), None, "below a step before it");
+        assert_eq!(at(&[5], 1), None, "taken");
+        assert_eq!(at(&[5, 4], 1), Some(4), "taken, then free");
+        assert_eq!(at(&[], 1), None);
+        assert_eq!(restored_placement(&[4], 1, &v[..3], &plan(false)), None);
     }
 
     fn ids(n: u128) -> Vec<Uuid> {
