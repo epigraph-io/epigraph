@@ -119,6 +119,7 @@ pub mod diverse_retrieval;
 pub mod diverse_select;
 pub mod ds_divergence;
 pub mod edge_factor;
+pub mod env_text;
 pub mod epistemic_interval;
 pub mod error_mass;
 pub mod errors;

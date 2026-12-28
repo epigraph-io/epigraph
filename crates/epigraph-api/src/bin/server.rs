@@ -33,6 +33,22 @@ async fn main() {
         return;
     }
 
+    // The start's own verdict on the JWT keys, before a restart: no gate, no
+    // connection, and never a key or a part of one.
+    if args.iter().any(|arg| arg == "--check-jwt-keys") {
+        match epigraph_api::boot::check_jwt_keys(
+            std::env::var_os(epigraph_auth::JWT_SIGNING_KEY_VAR),
+            std::env::var_os("EPIGRAPH_JWT_SECRET"),
+        ) {
+            Ok(()) => println!("ok"),
+            Err(reason) => {
+                eprintln!("ERROR: --check-jwt-keys: {reason}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     // Initialize tracing subscriber for structured logging.
     //
     // When the `otel` feature is enabled and OTEL_EXPORTER_OTLP_ENDPOINT is

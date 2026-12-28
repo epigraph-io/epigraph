@@ -497,6 +497,79 @@ fn the_boot_installs_the_gates_jwt_config_and_cursor_key() {
     }
 }
 
+/// The fn holding each use of `with_dev_jwt_fallback` in `src`, test modules
+/// and whole-line comments aside: every occurrence of the name but its own
+/// definition, so a method call, a path call
+/// (`AppState::with_dev_jwt_fallback(state)`) and the fn passed as a value
+/// (`.map(AppState::with_dev_jwt_fallback)`) all count.
+fn dev_secret_requests(src: &str) -> Vec<String> {
+    const NAME: &str = "with_dev_jwt_fallback";
+    let lines: Vec<&str> = src.lines().collect();
+    let keep = non_test_lines(&lines);
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if !keep[i] || t.starts_with("//") {
+            continue;
+        }
+        for (at, _) in line.match_indices(NAME) {
+            let (before, after) = (&line[..at], &line[at + NAME.len()..]);
+            if before.ends_with(is_ident)
+                || after.starts_with(is_ident)
+                || before.trim_end().ends_with("fn")
+            {
+                continue;
+            }
+            let func = declared_fn(t)
+                .or_else(|| enclosing_fn(&lines[..i], indent(line)))
+                .unwrap_or("<not in a fn>");
+            out.push(func.to_string());
+        }
+    }
+    out
+}
+
+#[test]
+fn every_way_to_ask_for_the_dev_secret_is_seen() {
+    let sample = "\
+impl AppState {
+    pub fn with_dev_jwt_fallback(self) -> Self {
+        self
+    }
+}
+fn method(s: AppState) -> AppState {
+    s.with_dev_jwt_fallback()
+}
+fn path(s: AppState) -> AppState {
+    AppState::with_dev_jwt_fallback(s)
+}
+fn broken_line(s: AppState) -> AppState {
+    crate::state::AppState::with_dev_jwt_fallback(
+        s,
+    )
+}
+fn value(s: Option<AppState>) -> Option<AppState> {
+    s.map(AppState::with_dev_jwt_fallback)
+}
+fn one_line(s: AppState) -> AppState { AppState::with_dev_jwt_fallback(s) }
+fn other(s: AppState) -> AppState {
+    // s.with_dev_jwt_fallback()
+    s.with_dev_jwt_fallback_off()
+}
+#[cfg(test)]
+mod tests {
+    fn t(s: AppState) -> AppState {
+        AppState::with_dev_jwt_fallback(s)
+    }
+}
+";
+    assert_eq!(
+        dev_secret_requests(sample),
+        ["method", "path", "broken_line", "value", "one_line"]
+    );
+}
+
 /// The development secret is public, so a library path that asked for it would
 /// admit tokens anyone can sign (backlog 70a92fc5). Outside test modules only
 /// the `build_app_for_tests*` fixtures in `lib.rs` call the opt-in.
@@ -509,15 +582,8 @@ fn only_the_test_fixtures_ask_for_the_dev_secret() {
     let mut callers = Vec::new();
     for path in files {
         let src = std::fs::read_to_string(&path).expect("read source");
-        let lines: Vec<&str> = src.lines().collect();
-        let keep = non_test_lines(&lines);
-        for (i, line) in lines.iter().enumerate() {
-            let t = line.trim_start();
-            if !keep[i] || t.starts_with("//") || !t.contains(".with_dev_jwt_fallback(") {
-                continue;
-            }
-            let func = enclosing_fn(&lines[..i], indent(line)).unwrap_or("<not in a fn>");
-            let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy();
+        let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy();
+        for func in dev_secret_requests(&src) {
             callers.push(format!("{rel}: {func}"));
         }
     }

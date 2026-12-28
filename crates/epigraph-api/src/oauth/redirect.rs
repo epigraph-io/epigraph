@@ -132,9 +132,12 @@ impl RedirectOrigins {
     /// [`Self::parse`] of [`REDIRECT_ORIGINS_ENV`]. For a binary's boot only.
     ///
     /// # Errors
-    /// As [`Self::parse`].
+    /// As [`Self::parse`]; and a value that is not Unicode.
     pub fn from_env() -> Result<Self, String> {
-        Self::parse(std::env::var(REDIRECT_ORIGINS_ENV).ok().as_deref())
+        let raw =
+            crate::unicode_value(REDIRECT_ORIGINS_ENV, std::env::var_os(REDIRECT_ORIGINS_ENV))
+                .map_err(|var| crate::not_unicode(&var))?;
+        Self::parse(raw.as_deref())
     }
 
     /// The configured origins, serialised (`https://host[:port]`), in order.

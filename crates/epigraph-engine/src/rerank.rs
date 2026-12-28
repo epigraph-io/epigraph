@@ -98,6 +98,9 @@ pub enum RerankError {
     Malformed(String),
     #[error("groundedness LLM error: {0}")]
     Llm(#[from] LlmError),
+    /// `RERANK_ENDPOINT` cannot be read.
+    #[error("{0}")]
+    Endpoint(String),
     #[error("rerank feature not enabled (compile with --features rerank)")]
     FeatureDisabled,
 }
@@ -278,17 +281,35 @@ impl RerankClient for HttpRerankClient {
     }
 }
 
+/// Where a candidate's text is sent to be scored.
+pub const RERANK_ENDPOINT_ENV: &str = "RERANK_ENDPOINT";
+
+/// Refuse a [`RERANK_ENDPOINT_ENV`] that is set but is not Unicode, with or
+/// without a key. For a process's boot.
+///
+/// # Errors
+/// The refusal, without the value.
+pub fn check_endpoint_env() -> Result<(), String> {
+    crate::env_text::check(RERANK_ENDPOINT_ENV)
+}
+
 /// Build a rerank client from env, returning `None` when no key is present so
 /// the caller degrades to flat-pool order (advisor item #5). Reads
 /// `RERANK_API_KEY`, `RERANK_ENDPOINT` (default Cohere v2), `RERANK_MODEL`
 /// (default `rerank-english-v3.0`). Returns `None` (not Err) on absent key;
-/// `Some(Err)` only on construction failure (feature off).
+/// `Some(Err)` on construction failure (feature off), and on an endpoint that
+/// is set but is not Unicode: the default service is for an UNSET endpoint, so
+/// nothing meant for the operator's own is ever sent there. A server refuses to
+/// start on that ([`check_endpoint_env`]).
 #[must_use]
 pub fn build_rerank_client_from_env() -> Option<Result<HttpRerankClient, RerankError>> {
     let api_key = std::env::var("RERANK_API_KEY")
         .ok()
         .filter(|k| !k.is_empty())?;
-    let endpoint = std::env::var("RERANK_ENDPOINT")
+    if let Err(refusal) = check_endpoint_env() {
+        return Some(Err(RerankError::Endpoint(refusal)));
+    }
+    let endpoint = std::env::var(RERANK_ENDPOINT_ENV)
         .unwrap_or_else(|_| "https://api.cohere.com/v2/rerank".to_string());
     let model = std::env::var("RERANK_MODEL").unwrap_or_else(|_| "rerank-english-v3.0".to_string());
     Some(HttpRerankClient::new(RerankProviderConfig {

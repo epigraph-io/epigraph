@@ -2492,14 +2492,18 @@ impl AppState {
     /// as the accept-only HS256 window), else HS256 from the secret. With
     /// neither there is no key: no token is signed or admitted, and when
     /// `EPIGRAPH_ENV` is set to anything but a known non-production name the
-    /// constructor panics; see [`jwt_config_from_env_values`].
+    /// constructor panics; see [`jwt_config_from_env_values`]. It panics too
+    /// when one of the variables is set to something that is not Unicode.
     ///
     /// `bin/server.rs` does not serve with this config: it replaces it with
     /// the one the boot gates built ([`Self::with_jwt_config`]). It stands for
     /// a library caller that installs none. A test that needs tokens asks for
     /// the development secret with [`Self::with_dev_jwt_fallback`].
     fn default_jwt_config() -> Arc<crate::oauth::JwtConfig> {
-        jwt_config_from_lookup(|name| std::env::var(name).ok())
+        jwt_config_from_lookup(|name| {
+            crate::unicode_value(name, std::env::var_os(name))
+                .unwrap_or_else(|var| panic!("FATAL: {}", crate::not_unicode(&var)))
+        })
     }
 
     /// The admin-scope switch for one request (elevation plan EL-10): read on

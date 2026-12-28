@@ -239,13 +239,13 @@ pub use repos::{AuthorNaming, AuthorNamingFacts};
 pub use repos::{
     CeremonyEnrollment, EnrollmentAnchor, PasskeyCeremony, PendingEnrollment, VerifiedPasskey,
 };
+pub use repos::{
+    ChainFault, CreatedRun, NewRun, RevisedRun, RunChain, RunFields, RunRecording, RunRepository,
+    RunRevision, RunRow, RUN_KINDS,
+};
 pub use repos::{ClaimWithdrawalRepository, NewClaimWithdrawal, ReviveOutcome, WITHDRAWAL_KIND};
 pub use repos::{CompromisedRevoke, PasskeyEnrollmentRow, PasskeyRepository, PasskeyRow};
 pub use repos::{CountersignDecision, CountersignRepository, CountersignedRow};
-pub use repos::{
-    CreatedRun, NewRun, RevisedRun, RunFields, RunRecording, RunRepository, RunRevision, RunRow,
-    RUN_KINDS,
-};
 pub use repos::{
     DelegationLive, RunTokens, SignerAgentType, KEY_KIND_SEED_DERIVED, RUN_TOKENS_ENV,
 };

@@ -352,8 +352,8 @@ pub use recall_event::{
 };
 pub use resolution::{ResolutionPlan, ResolutionRepository, ResolutionSubject, ResolutionView};
 pub use run::{
-    CreatedRun, NewRun, RevisedRun, RunFields, RunRecording, RunRepository, RunRevision, RunRow,
-    RUN_KINDS,
+    ChainFault, CreatedRun, NewRun, RevisedRun, RunChain, RunFields, RunRecording, RunRepository,
+    RunRevision, RunRow, RUN_KINDS,
 };
 pub use scoped_belief::ScopedBeliefRepository;
 pub use semantic_link::SemanticLinkRepository;
