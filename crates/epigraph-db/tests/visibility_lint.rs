@@ -5008,6 +5008,14 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
          the stamped principal (AIL01). Returns the link it ended.",
     ),
     (
+        "ingest_author.rs",
+        "correct_name_conn",
+        "WRITE through migration 556's SECURITY DEFINER `epigraph_correct_author_name` on the \
+         caller's STAMPED transaction: the definer admits only a live instance admin read from \
+         the stamped principal (AIL01), and answers one id for a record that is no public author \
+         record and for an unknown one. Returns the two names of the record it corrected.",
+    ),
+    (
         "agent.rs",
         "author_key_refusal",
         "READ of one `agents` row's public key, name and ORCID (`agents_identity` is USING \

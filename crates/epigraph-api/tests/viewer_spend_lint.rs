@@ -295,6 +295,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "unlink_agent_identity",
         &["AgentIdentityLinkRepository::unlink_conn"],
     ),
+    // stamped: the author name correction (migration 556), as
+    // `unlink_agent_identity`: the definer's admin gate reads the stamp.
+    (
+        "agents.rs",
+        "correct_author_name",
+        &["IngestAuthorRepository::correct_name_conn"],
+    ),
     // stamped: `GET /agents/me` (backlog 076e94cc) reads only the principal's
     // OWN agent row, the one the token acts as, on `read_as(viewer)`; the id
     // comes from the viewer, never from the request, so there is no other

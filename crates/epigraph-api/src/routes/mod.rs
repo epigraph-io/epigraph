@@ -885,6 +885,12 @@ pub fn create_router_with_extensions(
             "/api/v1/admin/agents/:id/identity-links/:link_id",
             delete(agents::unlink_agent_identity),
         )
+        // Migration 556: an instance admin corrects an ingested author's name.
+        // MCP twin `correct_author_name`.
+        .route(
+            "/api/v1/admin/agents/:id/author-name",
+            put(agents::correct_author_name),
+        )
         // entity_types registry: register a non-core type (entity-types:write scope)
         .route(
             "/api/v1/admin/entity-types",

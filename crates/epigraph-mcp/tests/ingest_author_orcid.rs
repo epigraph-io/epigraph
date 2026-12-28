@@ -1158,6 +1158,78 @@ async fn a_renamed_node_is_no_author_of_a_third_name(pool: PgPool) {
     assert_ne!(node(&unknown[0]), id, "{unknown:?}");
 }
 
+/// An admin's correction of a name (migration 556) changes neither who an
+/// ingest finds nor what may be linked to a person. A document with the
+/// corrected name and no ORCID gets a record of its own.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_corrected_name_leaves_the_author_findable_as_before(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let who = agent(&pool, "name-correct").await;
+    let (admin, _) = fixture::seed_human_operator(&pool, "Custodian").await;
+    fixture::make_custodian(&pool, admin).await;
+    let admin = Viewer::resolve(&pool, admin).await.expect("viewer");
+    let correct = |id: Uuid, name: &'static str| {
+        let (server, admin) = (&server, &admin);
+        async move {
+            let r = tools::agent_lookup::correct_author_name(
+                server,
+                admin,
+                tools::agent_lookup::CorrectAuthorNameParams {
+                    agent_id: id.to_string(),
+                    name: name.to_string(),
+                    reason: "misspelt".to_string(),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {}", e.message));
+            text(&r)
+        }
+    };
+    let (wrong, right) = ("\u{d6}zg\u{fc}r Kyaa", "\u{d6}zg\u{fc}r Kaya");
+    let named = |n: &str| json!([{"name": n}]);
+    let id = node(&ingest(&pool, &server, who, "10.9999/corrected-1", named(wrong)).await[0]);
+    assert_eq!(
+        correct(id, right).await,
+        json!({"agent_id": id, "old_name": wrong, "new_name": right})
+    );
+
+    let again = ingest(&pool, &server, who, "10.9999/corrected-1", named(wrong)).await;
+    assert_eq!(node(&again[0]), id, "{again:?}");
+    let same = ingest(&pool, &server, who, "10.9999/corrected-2", named(wrong)).await;
+    assert_eq!(node(&same[0]), id, "{same:?}");
+    let own = ingest(&pool, &server, who, "10.9999/corrected-3", named(right)).await;
+    assert_ne!(node(&own[0]), id, "{own:?}");
+
+    let (person, _) = fixture::seed_human_operator(&pool, "Kaya").await;
+    tools::agent_lookup::link_agent_identity(
+        &server,
+        &admin,
+        tools::agent_lookup::LinkAgentIdentityParams {
+            ingest_agent_id: id.to_string(),
+            human_agent_id: person.to_string(),
+            reason: "the same person".to_string(),
+        },
+    )
+    .await
+    .expect("a corrected record is still an author record");
+    // And back, linked or not.
+    assert_eq!(correct(id, wrong).await["new_name"], wrong);
+
+    let entry = json!([{"name": "Ada Qiull", "orcid": ORCID_A}]);
+    let by_orcid =
+        node(&ingest(&pool, &server, who, "10.9999/corrected-4", entry.clone()).await[0]);
+    correct(by_orcid, "Ada Quill").await;
+    let later = ingest(&pool, &server, who, "10.9999/corrected-5", entry).await;
+    assert_eq!(later[0]["action"], "reused_orcid", "{later:?}");
+    assert_eq!(node(&later[0]), by_orcid);
+    let stored: String = sqlx::query_scalar("SELECT display_name FROM agents WHERE id = $1")
+        .bind(by_orcid)
+        .fetch_one(&pool)
+        .await
+        .expect("name");
+    assert_eq!(stored, "Ada Quill", "an ingest renames nobody");
+}
+
 /// Two names one derived key stands for are two authors, also when one of
 /// them is given by `agent_id`.
 #[sqlx::test(migrations = "../../migrations")]

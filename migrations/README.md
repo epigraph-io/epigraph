@@ -8601,6 +8601,19 @@ the commit that closes it. No block is open.
   ingest onto another group's paper is refused (42501, nothing written). **Validated on throwaway
   databases only.**
 
+- **556**: `correct_ingested_author_name` (backlog wave M1222, E-14). A definer,
+  `epigraph_correct_author_name(agent, name, reason)`, with which a live instance admin (elevated
+  while admin scopes are armed) corrects the display name of a PUBLIC author record that a document
+  ingest recorded. It writes one `platform.custodial_act` row, act `agent.name_correct`, with both
+  names. The key, the ORCID, the edges and the ingest's record stay, so a later document finds the
+  same record as before; one that gives the corrected name and no ORCID may get a record of its own.
+  A group's own record is answered like an unknown id (`AIL02`); a principal, an organization, a
+  record of two ORCIDs and a merged record are refused (`AIL03`). Pinned by
+  `epigraph-db/tests/author_name_correction_556.rs` and
+  `epigraph-mcp/tests/ingest_author_orcid.rs`. Undo: `docs/runbooks/556-undo.sql` (idempotent);
+  corrected names stay. **Deploy order:** after 476, before the binaries whose route and tool call
+  it. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`

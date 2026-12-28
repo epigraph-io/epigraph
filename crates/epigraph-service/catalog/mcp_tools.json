@@ -671,6 +671,33 @@
     "name": "consolidate_claims"
   },
   {
+    "description": "Correct the name of an author record that a document ingest created (a misspelling, a lost accent). Admin only (a live instance admin). Audited with both names; changes only the shown name, no edge, claim, key or ORCID. A later document is still matched on the ORCID or name its earlier documents gave: one that gives the corrected name and no ORCID may get an author record of its own. Refusals: AIL01 not admin, AIL02 bad name or reason, or not a public author record, AIL03 a principal, an organization, a record of two ORCIDs or a merged one. REST: PUT /api/v1/admin/agents/:id/author-name.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "agent_id": {
+          "description": "The author record's agent id (find_agent, or query_paper's authors).",
+          "type": "string"
+        },
+        "name": {
+          "description": "The author's name as it should read, 1 to 255 characters.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is corrected (recorded in the audit trail).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id",
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "correct_author_name"
+  },
+  {
     "description": "Countersign an authorship another ingester named you on: confirm or decline it. When an ingest names an author it neither is nor operates, that authorship is the ingester's word, marked pending_countersign (query_paper, get_claim's pending_authors, the agent card's pending_authored_papers). Only the named agent itself, or its live human operator (its operator link while not retired, else its unrevoked client allowance; pass agent_id), may act on it. confirm: the naming stops being pending everywhere (the card counts the paper under authored_papers, get_claim lists you as a primary author where that ingest recorded you, query_paper clears the flag); the ingester's asserts it never wrote for you are not added, so asserted_claims does not move. decline: the naming is retracted and is never shown again; it never stops your own later ingest of the document. The signed edge is not edited: the decision is recorded beside it, and every act is audited. Returns {paper_id, decision, changed: [{edge_id, ingested_by, outcome}]}; nothing pending (never pending, already confirmed or declined) returns changed: [] with a message and writes nothing. The id of a paper since merged into another copy of the same document acts on that copy when you can read both: paper_id is then the surviving paper and resolved_from the id you gave. Refused, with nothing written, for anyone else.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

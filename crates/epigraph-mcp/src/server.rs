@@ -1517,6 +1517,19 @@ impl EpiGraphMcpFull {
     }
 
     #[tool(
+        description = "Correct the name of an author record that a document ingest created (a misspelling, a lost accent). Admin only (a live instance admin). Audited with both names; changes only the shown name, no edge, claim, key or ORCID. A later document is still matched on the ORCID or name its earlier documents gave: one that gives the corrected name and no ORCID may get an author record of its own. Refusals: AIL01 not admin, AIL02 bad name or reason, or not a public author record, AIL03 a principal, an organization, a record of two ORCIDs or a merged one. REST: PUT /api/v1/admin/agents/:id/author-name."
+    )]
+    async fn correct_author_name(
+        &self,
+        Parameters(params): Parameters<crate::tools::agent_lookup::CorrectAuthorNameParams>,
+        extensions: rmcp::model::Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let auth = extensions.get::<epigraph_auth::AuthContext>();
+        let viewer = &crate::tools::viewer::request_viewer(self, auth).await?;
+        tools::agent_lookup::correct_author_name(self, viewer, params).await
+    }
+
+    #[tool(
         description = "Retrieve a single epistemic claim by its UUID, including full epistemic state, `open_challenge_count` (open challenges on it that you may read: pending or under_review; they change no belief; list_challenges returns them), `source_urls` (URLs of its evidence), `datasets` (its dataset evidence: {evidence_id, type: \"dataset\", root_uri, manifest_uri, manifest_blob_id, manifest_hash, hash_algorithm, file_count, total_bytes, sample_id, blob_ids}), and `authored_by`, tagged by `source`. `source: \"agent\"` (the filer is the author): `agent` {id, display_name}; `human` {id, display_name}, the human the agent was bound to WHEN IT FILED the claim (null when none), never inferred from an OPERATED_BY edge; `prompt_snapshot` {snapshot_id, model, prompt_hash, started_at}, shown only to the agent's linked human and admins. `source: \"literature\"` (the creating ingest recorded that a document created it): `paper` {paper {id, doi, title}, authors (the primary authors the creating ingest recorded, or an operator's replacement of one), pending_authors (named, not yet countersigned, never primary), added_authors (added by a later ingest, never primary), authors_truncated} and `ingested_by` {agent, human, prompt_snapshot}. Both carry `corroborated_by` (other readable documents that recorded the claim, at most 10), `corroborated_by_truncated`, `ingesters` [{agent, human, paper_id, created_claim, recorded_at}] and `ingesters_truncated`. Every id is shown; a display_name only to readers that person is named to (else its oauth:<client row id> placeholder). A part you may not see is null, exactly as a part that does not exist. workflow_attribution names are never authors. Details: docs/architecture/mcp-tool-reference.md#get_claim"
     )]
     async fn get_claim(

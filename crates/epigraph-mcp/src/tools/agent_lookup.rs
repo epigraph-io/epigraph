@@ -176,7 +176,20 @@ pub struct UnlinkAgentIdentityParams {
     pub reason: String,
 }
 
-/// A refusal of migration 371's verbs, by kind (operator ruling R-55): an
+/// `correct_author_name` parameters.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CorrectAuthorNameParams {
+    #[schemars(
+        description = "The author record's agent id (find_agent, or query_paper's authors)."
+    )]
+    pub agent_id: String,
+    #[schemars(description = "The author's name as it should read, 1 to 255 characters.")]
+    pub name: String,
+    #[schemars(description = "Why it is corrected (recorded in the audit trail).")]
+    pub reason: String,
+}
+
+/// A refusal of migration 371's or 556's verbs, by kind (operator ruling R-55): an
 /// input refusal is `invalid_params` (HTTP 400), an authority or state one
 /// `INVALID_REQUEST` (a denial), each with the database's coded words.
 fn identity_link_error(e: epigraph_db::DbError) -> McpError {
@@ -253,5 +266,38 @@ pub async fn unlink_agent_identity(
     tx.commit().await.map_err(internal_error)?;
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&ended).map_err(internal_error)?,
+    )]))
+}
+
+/// MCP `correct_author_name` (`claims:admin`): an instance admin corrects the
+/// name of a document ingest's public author record
+/// (`IngestAuthorRepository::correct_name_conn`, migration 556, on the caller's
+/// stamped transaction). Only the shown name changes.
+///
+/// # Errors
+/// `invalid_params` for a malformed id and the definer's input refusals (AIL02,
+/// AIL03); `INVALID_REQUEST` for a caller that is not a live instance admin
+/// (AIL01).
+pub async fn correct_author_name(
+    server: &EpiGraphMcpFull,
+    viewer: &epigraph_db::visibility::Viewer,
+    params: CorrectAuthorNameParams,
+) -> Result<CallToolResult, McpError> {
+    let author = parse_uuid(&params.agent_id)?;
+    let mut tx = scoped(server, "correct_author_name")?
+        .begin_as(viewer)
+        .await
+        .map_err(crate::errors::db_caller_error)?;
+    let corrected = epigraph_db::IngestAuthorRepository::correct_name_conn(
+        &mut tx,
+        author,
+        &params.name,
+        &params.reason,
+    )
+    .await
+    .map_err(identity_link_error)?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        serde_json::to_string_pretty(&corrected).map_err(internal_error)?,
     )]))
 }

@@ -100,6 +100,8 @@ const ROUTE_GATES: &[(&str, Gate)] = &[
     // Migration 371 (backlog 9e24553e): the identity-link admin routes.
     ("agents::link_agent_identity", Scope("claims:admin")),
     ("agents::unlink_agent_identity", Scope("claims:admin")),
+    // Migration 556: the author name correction.
+    ("agents::correct_author_name", Scope("claims:admin")),
     // Writes nothing, but spends the server's LLM credential on the caller's
     // prompt (backlog f2973ec9).
     ("analyze::unconstrained_analysis", Scope("claims:admin")),

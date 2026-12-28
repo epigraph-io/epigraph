@@ -214,6 +214,7 @@ pub const TWINS: &[Twin] = &[
     same("list_my_groups", "GET /api/v1/groups/mine", GROUPS_READ),
     same("link_agent_identity", "POST /api/v1/admin/agents/:id/identity-links", ADMIN),
     same("unlink_agent_identity", "DELETE /api/v1/admin/agents/:id/identity-links/:link_id", ADMIN),
+    same("correct_author_name", "PUT /api/v1/admin/agents/:id/author-name", ADMIN),
     same("retire_match_candidate", "POST /api/v1/match_candidates/:id/decide", Http::ForAct("claims:admin", &["claims:write"])),
     // Filing, retracting and restoring belief evidence asks for evidence:write
     // on both transports.

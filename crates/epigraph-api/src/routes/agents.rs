@@ -1886,6 +1886,50 @@ pub async fn unlink_agent_identity(
     Ok(Json(ended))
 }
 
+/// Body of `PUT /api/v1/admin/agents/:id/author-name` (MCP
+/// `correct_author_name`).
+#[derive(Debug, Deserialize)]
+pub struct CorrectAuthorNameRequest {
+    /// The author's name as it should read.
+    pub name: String,
+    /// Why it is corrected (recorded in the audit trail).
+    pub reason: String,
+}
+
+/// Correct the name of `:id`, a public author record of a document ingest
+/// (migration 556; MCP `correct_author_name`).
+///
+/// PUT /api/v1/admin/agents/:id/author-name
+///
+/// `claims:admin` and a live instance admin, as [`link_agent_identity`]. Only
+/// the shown name changes: no edge, claim, key or ORCID, and an ingest goes on
+/// finding the author by what its documents gave. Audited with both names. 200
+/// with `{agent_id, old_name, new_name}`. Refusals: 400 (AIL02 for an unusable
+/// name or reason and for an id that is no public author record, AIL03 for a
+/// record that is not one person's or was merged), 403 (AIL01, and a token
+/// without `claims:admin`).
+#[cfg(feature = "db")]
+pub async fn correct_author_name(
+    State(state): State<AppState>,
+    ViewerExtractor(viewer): ViewerExtractor,
+    _admin: crate::middleware::bearer::RequireScopeAdmin,
+    Path(id): Path<Uuid>,
+    Json(request): Json<CorrectAuthorNameRequest>,
+) -> Result<Json<epigraph_db::AuthorNameCorrection>, ApiError> {
+    let mut tx = state.write_as(&viewer, "correct_author_name").await?;
+    let corrected = epigraph_db::IngestAuthorRepository::correct_name_conn(
+        &mut tx,
+        id,
+        &request.name,
+        &request.reason,
+    )
+    .await?;
+    tx.commit().await.map_err(|e| ApiError::InternalError {
+        message: format!("Failed to commit the corrected name: {e}"),
+    })?;
+    Ok(Json(corrected))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

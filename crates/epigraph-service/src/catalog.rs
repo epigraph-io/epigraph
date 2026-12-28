@@ -343,6 +343,9 @@ pub const SCOPE_MAP: &[(&str, &str)] = &[
     // TWINS); the definer also requires a live instance admin.
     ("link_agent_identity", CLAIMS_ADMIN),
     ("unlink_agent_identity", CLAIMS_ADMIN),
+    // Migration 556: an instance admin corrects an ingested author's name, on
+    // both transports alike.
+    ("correct_author_name", CLAIMS_ADMIN),
 ];
 
 /// Who is asking for the manifest, as [`listed`] needs it.
