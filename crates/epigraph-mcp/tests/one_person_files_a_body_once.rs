@@ -181,6 +181,43 @@ async fn writer_owned(pool: &PgPool, claim: Uuid) -> Vec<bool> {
         .expect("evidence rows")
 }
 
+/// A withdrawn entry still says who filed the team's row: leaving the team does
+/// not bring back, under the writer's own name, evidence that was taken out.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_withdrawn_text_does_not_come_back_under_another_owner(pool: PgPool) {
+    let server = app_role_server(&pool).await;
+    let (team, claim) = team_with_public_claim(&pool).await;
+    let (writer, _) = fixture::seed_agent_with_group(&pool, "e11-withdraws").await;
+    join(&pool, team, writer).await;
+    assert!(file(&server, &pool, writer, claim, "the reading was 7").await);
+    let withdrawn = sqlx::query(
+        "UPDATE mass_functions SET retracted_at = now(), retracted_by = $2, \
+                retract_reason = 'fixture' \
+          WHERE claim_id = $1 AND evidence_id IS NOT NULL",
+    )
+    .bind(claim)
+    .bind(writer)
+    .execute(&pool)
+    .await
+    .expect("withdraw the entry")
+    .rows_affected();
+    assert_eq!(withdrawn, 1, "CALIBRATION: one filing, one entry");
+
+    leave(&pool, team, writer).await;
+    assert!(
+        !file(&server, &pool, writer, claim, "the reading was 7").await,
+        "the same person's same text, withdrawn"
+    );
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mass_functions WHERE claim_id = $1 AND retracted_at IS NULL",
+    )
+    .bind(claim)
+    .fetch_one(&pool)
+    .await
+    .expect("live entries");
+    assert_eq!(live, 0, "nothing counts on the claim");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn joining_or_leaving_the_team_does_not_make_the_same_text_new_evidence(pool: PgPool) {
     let server = app_role_server(&pool).await;
