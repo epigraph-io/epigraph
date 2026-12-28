@@ -4063,6 +4063,10 @@ mod db_tests {
         )
     }
 
+    /// The type registry only: this pool is the harness superuser, whom row
+    /// security does not bind. An application session reads no source artifact
+    /// (537), so it is refused a new edge with an artifact end; pinned by
+    /// `epigraph-db/tests/source_artifacts_activities_537.rs`.
     #[sqlx::test(migrations = "../../migrations")]
     async fn used_and_based_on_are_written_between_their_registered_types(pool: PgPool) {
         let agent_id = ensure_system_agent(&pool).await;

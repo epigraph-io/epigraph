@@ -293,6 +293,11 @@ const EXCLUDED: &[(&str, &str)] = &[
         "tasks (485): bypass-only, no application reader or writer; the application role holds \
          SELECT and its one policy admits no application row",
     ),
+    (
+        "source_artifacts",
+        "source artifacts (537): bypass-only, no application writer; the application role holds \
+         SELECT for the edge existence checks and its one policy admits no application row",
+    ),
 ];
 
 /// THE READ-PATH WRITE CENSUS (plan §1.5), checked in. An elevated READ breaks

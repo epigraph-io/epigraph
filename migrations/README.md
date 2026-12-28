@@ -8508,6 +8508,21 @@ the commit that closes it. No block is open.
   before `271-undo.sql` when both run. **Deploy order:** none against the binaries. No row is read or
   changed and `edges` is not locked. **Validated on throwaway databases only.**
 
+- **537**: `source_artifacts_maintenance_activity_grants` (backlog 75d6dd3c, a part of it).
+  `source_artifacts` (001) names no owner and nothing in this repository writes it, so it gets 485's
+  class: ENABLE and FORCE row security with one bypass-only policy, `source_artifacts_bypass_only`.
+  The application role keeps SELECT, reading zero rows, for the two checks that ask whether an edge's
+  end exists. So an application session can no longer insert an edge with a `source_artifact` end or
+  re-point one onto an artifact (23503); an existing edge keeps its readers and its owner can still
+  end, edit or re-point it (530). On `activities` the role loses DELETE and the table-wide UPDATE and
+  gets UPDATE on `ended_at` and `properties`, what `ActivityRepository::complete` sets; the table has
+  no row security, because its rows have no owner yet. Refuses (55000) over another policy or a
+  tenancy column on `source_artifacts`. Names no column of that table, so the other shape (478) is
+  classified too. `FORCE_PROTECTED_SET` lists the table, so the binary requires 537. Pinned by
+  `epigraph-db/tests/source_artifacts_activities_537.rs`. Undo: `docs/runbooks/537-undo.sql` (roll
+  the binary back FIRST), before `530-undo.sql`. **Deploy order:** after 530; migrate before, or
+  with, the binary; an older binary keeps serving. **Validated on throwaway databases only.**
+
 ## `-- no-transaction` migrations
 
 Migration `063_idx_claims_group_current.sql` is the **first `-- no-transaction`
