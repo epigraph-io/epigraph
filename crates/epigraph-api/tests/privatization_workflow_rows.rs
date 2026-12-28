@@ -582,6 +582,31 @@ async fn a_row_left_by_one_revert_returns_with_its_last_claim(pool: PgPool) {
     assert_eq!(row(&pool, other).await, before);
 }
 
+/// The links of a row an earlier plan moved come back with it when a later
+/// plan's revert restores it, on the earlier plan's record of them.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_row_restored_for_an_earlier_plan_gets_its_links_back(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let (_, owner) = viewer_fixture::seed_agent_with_group(&pool, "wf-links-owner").await;
+    let one = structural_claim(&pool, &world, "links one", 2).await;
+    let two = structural_claim(&pool, &world, "links two", 2).await;
+    let atom = structural_claim(&pool, &world, "links atom", 3).await;
+    let workflow = workflow_row(&pool, "wf-links", "public", owner).await;
+    for (claim, level) in [(one, 2), (two, 2), (atom, 3)] {
+        executes(&pool, workflow, claim, level).await;
+    }
+    let before = workflow_edges(&pool, workflow).await;
+    let first = apply(&pool, &world, &scoped, &[one, two]).await;
+    fx::publicize(&pool, &world, one).await;
+    let second = apply(&pool, &world, &scoped, &[one]).await;
+    fx::run_plan(&pool, &world, &scoped, first, "reverting").await;
+    assert_eq!(row(&pool, workflow).await.0, "group", "CALIBRATION");
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(row(&pool, workflow).await, ("public".to_string(), owner));
+    assert_eq!(workflow_edges(&pool, workflow).await, before);
+}
+
 /// The row stays while ANY claim that was public before the plan is private at
 /// that moment: one its owner took back after an earlier batch restored it, and
 /// one that has left the target group for another.

@@ -305,7 +305,7 @@ const UNGATED_REPO_WRITES: &[(&str, &str)] = &[
     // are listed so the argument is re-read whenever the set changes, not
     // because a marker is missing.
     (
-        "privatization.rs::recompute_boundary_meet_conn",
+        "privatization.rs::remeet_conn",
         "privatization apply",
     ),
     (

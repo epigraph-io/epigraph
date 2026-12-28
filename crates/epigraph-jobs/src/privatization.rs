@@ -1248,6 +1248,16 @@ async fn run_batch(
             )
             .await?;
             let moved_workflows: Vec<Uuid> = workflows.iter().map(|w| w.workflow_id).collect();
+            // What this plan's revert may make public again.
+            PrivatizationRepository::record_public_links_conn(
+                &mut tx,
+                plan.id,
+                dispatched_by,
+                Some(correlation_id),
+                &moves.public_links,
+                &[changed.as_slice(), &moved_workflows].concat(),
+            )
+            .await?;
             (changed, passed_over, moved_workflows)
         }
         Direction::Revert => {
@@ -1291,9 +1301,24 @@ async fn run_batch(
     // `restrict_plan_workflows_conn`; the re-run is idempotent), so every
     // DECLARED edge the batch kept off its meet (migration 260) is recorded in
     // the plan's audit trail on this transaction.
-    let mut touched = ids.clone();
-    touched.extend(moved_workflows);
-    let meet = PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &touched).await?;
+    //
+    // Only what the batch MOVED: a claim it passed over stands by another
+    // decision, and so do its links.
+    let touched = [changed.as_slice(), &moved_workflows].concat();
+    let meet = match direction {
+        Direction::Apply => {
+            PrivatizationRepository::recompute_boundary_meet_conn(&mut tx, &touched).await?
+        }
+        Direction::Revert => {
+            PrivatizationRepository::give_back_boundary_meet_conn(
+                &mut tx,
+                &touched,
+                &[plan.id],
+                plan.target_group_id,
+            )
+            .await?
+        }
+    };
     PrivatizationRepository::record_edge_holds_conn(
         &mut tx,
         plan.id,

@@ -2074,6 +2074,33 @@ const CONN_WITHOUT_VIEWER: &[(&str, &str, &str)] = &[
     ),
     (
         "privatization.rs",
+        "give_back_boundary_meet_conn",
+        "WRITE of `edges` tenancy: `recompute_boundary_meet_conn` for a plan's revert, on the same \
+         maintenance transaction and for the same reason. The plans and the group come from the \
+         job's own plan row.",
+    ),
+    (
+        "privatization.rs",
+        "remeet_conn",
+        "The statement of `recompute_boundary_meet_conn` and `give_back_boundary_meet_conn`: \
+         same table, same maintenance transaction and the same reason.",
+    ),
+    (
+        "privatization.rs",
+        "public_links_conn",
+        "READ of `edges` ids on an apply batch's maintenance transaction, for the plan's audit \
+         trail: which links are public before the batch moves their ends. A viewer predicate \
+         would leave a link out of the record, and the revert would then not give it back.",
+    ),
+    (
+        "privatization.rs",
+        "record_public_links_conn",
+        "WRITE (INSERT) of `privatization_audit` rows recording the links an apply batch took out \
+         of public. Same table and argument as `record_item_audit_conn`; the ids come from \
+         `public_links_conn`, not from a caller.",
+    ),
+    (
+        "privatization.rs",
         "sealed_item_count_conn",
         "READ of `claim_encryption` joined to `privatization_plan_items`, returning a COUNT and no \
          ids. It answers ops-F13's question — may this plan be reverted — and the count is the \

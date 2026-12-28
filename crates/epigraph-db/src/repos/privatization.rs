@@ -635,6 +635,9 @@ pub struct PlanWorkItem {
 pub struct PlanItemMoves {
     /// Rows this statement moved into the target group.
     pub moved: Vec<Uuid>,
+    /// The links the move can take out of public, as they stood before it
+    /// ([`PrivatizationRepository::record_public_links_conn`]).
+    pub public_links: Vec<Uuid>,
     /// Rows that already stood in the target group.
     pub already_in_target: Vec<Uuid>,
     /// Rows whose visibility or owner is no longer the item's `before_*` pair,
@@ -3386,7 +3389,10 @@ impl PrivatizationRepository {
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
 
-        let mut out = PlanItemMoves::default();
+        let mut out = PlanItemMoves {
+            public_links: Self::public_links_conn(conn, claim_ids).await?,
+            ..PlanItemMoves::default()
+        };
         let mut movable = Vec::with_capacity(rows.len());
         let mut conflicts = Vec::new();
         for (claim_id, owner, in_target, as_previewed, private) in rows {
@@ -3853,7 +3859,7 @@ impl PrivatizationRepository {
         correlation_id: Option<&str>,
         target_group_id: Uuid,
     ) -> Result<u64, DbError> {
-        let restored: Vec<Uuid> = sqlx::query_scalar(
+        let restored: Vec<(Uuid, Uuid)> = sqlx::query_as(
             r#"
             WITH own AS (
                 SELECT DISTINCT ON (a.entity_id)
@@ -3933,7 +3939,7 @@ impl PrivatizationRepository {
             SELECT r.plan_id, $3, 'item.revert', 'workflow', r.id, 'group', $2,
                    r.before_visibility, r.before_owner_group_id, $4
               FROM restored r
-            RETURNING entity_id
+            RETURNING entity_id, plan_id
             "#,
         )
         .bind(plan_id)
@@ -3948,10 +3954,13 @@ impl PrivatizationRepository {
         // now that the row is back (widening allowed, as for the claims'; a
         // DECLARED edge goes back on its declaration, migration 260, and is
         // recorded in the plan's audit trail).
-        let meet = Self::recompute_boundary_meet_conn(conn, &restored).await?;
+        // Each row's own plan says which of its links it found public.
+        let (rows, mut plans): (Vec<Uuid>, Vec<Uuid>) = restored.into_iter().unzip();
+        plans.push(plan_id);
+        let meet = Self::give_back_boundary_meet_conn(conn, &rows, &plans, target_group_id).await?;
         Self::record_edge_holds_conn(conn, plan_id, actor_agent_id, correlation_id, &meet.held)
             .await?;
-        Ok(restored.len() as u64)
+        Ok(rows.len() as u64)
     }
 
     /// Lock one revert batch's claims and say which of them this plan's revert
@@ -4280,11 +4289,12 @@ impl PrivatizationRepository {
     /// [`BoundaryMeet::held`]; the callers that hold a plan record them in its
     /// audit trail ([`Self::record_edge_holds_conn`]).
     ///
-    /// # The analyses of the moved claims
+    /// # The analyses, experiments and results of the moved claims
     ///
     /// An analysis carries the tenancy of the claims it concludes on (migration
-    /// 472), so its edges to another conclusion or to its evidence moved too
-    /// (migration 546). They are re-met with the claims' own.
+    /// 472), an experiment its hypothesis's and a result its experiment's (426),
+    /// so their edges to anything else moved too (migration 546). They are
+    /// re-met with the claims' own.
     ///
     /// # Locks
     ///
@@ -4299,18 +4309,58 @@ impl PrivatizationRepository {
         conn: &mut PgConnection,
         entity_ids: &[Uuid],
     ) -> Result<BoundaryMeet, DbError> {
+        Self::remeet_conn(conn, entity_ids, None).await
+    }
+
+    /// [`Self::recompute_boundary_meet_conn`] for a plan's REVERT, which makes a
+    /// link from a claim or a workflow to a claim or a workflow public only when
+    ///
+    /// * one of `plan_ids` found it public when it moved an end of it
+    ///   ([`Self::record_public_links_conn`]); or
+    /// * the group that would own the public link (its source's, migrations 413
+    ///   and 482) is the plan's own `target_group_id`, whose admin dispatched
+    ///   the revert, the personal group of whoever stated the link, or the world.
+    ///
+    /// Any other link keeps the tuple it has. This is the question
+    /// `edges_tenancy_source_link_hold` (migration 546) asks of a publish; a
+    /// plan's job names no principal there, so it is asked here. A plan applied
+    /// before the record existed gives back only the links of the second kind.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn give_back_boundary_meet_conn(
+        conn: &mut PgConnection,
+        entity_ids: &[Uuid],
+        plan_ids: &[Uuid],
+        target_group_id: Uuid,
+    ) -> Result<BoundaryMeet, DbError> {
+        Self::remeet_conn(conn, entity_ids, Some((plan_ids, target_group_id))).await
+    }
+
+    /// The statement of both. `give_back` is `(plans, target group)` on a revert.
+    async fn remeet_conn(
+        conn: &mut PgConnection,
+        entity_ids: &[Uuid],
+        give_back: Option<(&[Uuid], Uuid)>,
+    ) -> Result<BoundaryMeet, DbError> {
         if entity_ids.is_empty() {
             return Ok(BoundaryMeet::default());
         }
-        let analyses: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT a.id FROM public.analyses a \
-              WHERE a.concluded_claim_ids && $1 ORDER BY a.id",
+        let followers: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT a.id FROM public.analyses a WHERE a.concluded_claim_ids && $1 \
+             UNION ALL \
+             SELECT x.id FROM public.experiments x WHERE x.hypothesis_id = ANY($1) \
+             UNION ALL \
+             SELECT r.id FROM public.experiment_results r \
+               JOIN public.experiments x ON x.id = r.experiment_id \
+              WHERE x.hypothesis_id = ANY($1)",
         )
         .bind(entity_ids)
         .fetch_all(&mut *conn)
         .await
         .map_err(|source| DbError::QueryFailed { source })?;
-        let entity_ids = [entity_ids, &analyses].concat();
+        let entity_ids = [entity_ids, &followers].concat();
         let entity_ids = entity_ids.as_slice();
         crate::DeclaredEdge::lock_touching(&mut *conn, entity_ids).await?;
         let (updated, held_ids, held_meet, held_unmet): (i64, Vec<Uuid>, Vec<String>, Vec<bool>) =
@@ -4393,6 +4443,17 @@ impl PrivatizationRepository {
                  AND d.g IS NOT NULL
                  AND (e.visibility, e.owner_group_id, e.co_owner_group_id)
                      IS DISTINCT FROM (d.v, d.g, d.co)
+                 AND NOT ($2::uuid[] IS NOT NULL
+                          AND e.visibility = 'group' AND d.v = 'public'
+                          AND e.source_type IN ('claim', 'workflow')
+                          AND e.target_type IN ('claim', 'workflow')
+                          AND d.g <> '00000000-0000-0000-0000-000000000000'::uuid
+                          AND d.g IS DISTINCT FROM $3
+                          AND d.g IS DISTINCT FROM e.writer_group_id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM public.privatization_audit a
+                               WHERE a.entity_id = e.id AND a.kind = 'edge'
+                                 AND a.action = 'edge.apply' AND a.plan_id = ANY($2)))
               RETURNING e.id
             ), held AS (
               SELECT d.id, d.mv::text AS mv, d.unmet
@@ -4408,6 +4469,8 @@ impl PrivatizationRepository {
             "#,
             )
             .bind(entity_ids)
+            .bind(give_back.map(|(plans, _)| plans))
+            .bind(give_back.map(|(_, group)| group))
             .fetch_one(&mut *conn)
             .await
             .map_err(|source| DbError::QueryFailed { source })?;
@@ -4425,6 +4488,87 @@ impl PrivatizationRepository {
             updated: u64::try_from(updated).unwrap_or(0),
             held,
         })
+    }
+
+    /// The public links between claims and workflows that touch `claim_ids`, or
+    /// a public `workflows` row executing one of them: every link an apply batch
+    /// over these claims can take out of public. Read under the batch's locks,
+    /// before its first write. A declared link is not one of them.
+    async fn public_links_conn(
+        conn: &mut PgConnection,
+        claim_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, DbError> {
+        sqlx::query_scalar(
+            r#"
+            WITH ends AS (
+                SELECT unnest($1::uuid[]) AS id
+                UNION
+                SELECT w.id
+                  FROM public.edges e
+                  JOIN public.workflows w ON w.id = e.source_id AND w.visibility = 'public'
+                 WHERE e.source_type = 'workflow' AND e.target_type = 'claim'
+                   AND e.relationship = 'executes' AND e.target_id = ANY($1)
+            ), touching AS (
+                SELECT e.* FROM ends JOIN public.edges e ON e.source_id = ends.id
+                UNION ALL
+                SELECT e.* FROM ends JOIN public.edges e ON e.target_id = ends.id
+            )
+            SELECT DISTINCT t.id FROM touching t
+             WHERE t.visibility = 'public' AND t.declared_owner_group_id IS NULL
+               AND t.source_type IN ('claim', 'workflow')
+               AND t.target_type IN ('claim', 'workflow')
+             ORDER BY t.id
+            "#,
+        )
+        .bind(claim_ids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|source| DbError::QueryFailed { source })
+    }
+
+    /// Record, in the plan's audit trail, which of `public_links`
+    /// ([`PlanItemMoves::public_links`]) the batch took out of public by moving
+    /// `moved_ids` (claims and `workflows` rows): one row each, `kind = 'edge'`,
+    /// action `edge.apply`, `public` to `group`. The plan's revert reads them
+    /// ([`Self::give_back_boundary_meet_conn`]). The owner columns stay NULL, for
+    /// [`Self::record_edge_holds_conn`]'s reason. Written on the batch's
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError`] for a query fault.
+    pub async fn record_public_links_conn(
+        conn: &mut PgConnection,
+        plan_id: Uuid,
+        actor_agent_id: Uuid,
+        correlation_id: Option<&str>,
+        public_links: &[Uuid],
+        moved_ids: &[Uuid],
+    ) -> Result<u64, DbError> {
+        if public_links.is_empty() || moved_ids.is_empty() {
+            return Ok(0);
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO public.privatization_audit
+                   (plan_id, actor_agent_id, action, kind, entity_id,
+                    before_visibility, after_visibility, correlation_id)
+            SELECT $1, $2, 'edge.apply', 'edge', e.id, 'public', 'group', $5
+              FROM public.edges e
+             WHERE e.id = ANY($3) AND e.visibility = 'group'
+               AND (e.source_id = ANY($4) OR e.target_id = ANY($4))
+             ORDER BY e.id
+            "#,
+        )
+        .bind(plan_id)
+        .bind(actor_agent_id)
+        .bind(public_links)
+        .bind(moved_ids)
+        .bind(correlation_id)
+        .execute(&mut *conn)
+        .await
+        .map(|r| r.rows_affected())
+        .map_err(|source| DbError::QueryFailed { source })
     }
 
     /// Record, in a plan's audit trail, the declared edges a re-meet kept off

@@ -855,6 +855,228 @@ async fn a_revert_gives_back_the_links_of_an_analysis_of_its_claims(pool: PgPool
     assert_eq!(of().await, before);
 }
 
+async fn link(pool: &PgPool, source: Uuid, target: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+         VALUES ($1, 'claim', $2, 'claim', 'supports') RETURNING id",
+    )
+    .bind(source)
+    .bind(target)
+    .fetch_one(pool)
+    .await
+    .expect("write the link")
+}
+
+async fn link_pair(pool: &PgPool, edge: Uuid) -> (String, Uuid) {
+    sqlx::query_as("SELECT visibility::text, owner_group_id FROM edges WHERE id = $1")
+        .bind(edge)
+        .fetch_one(pool)
+        .await
+        .expect("read the link")
+}
+
+/// A public claim of a team the plan's admin does not write for: `(claim, team)`.
+async fn another_teams_claim(pool: &PgPool) -> (Uuid, Uuid) {
+    let (admin, _) = viewer_fixture::seed_human_operator(pool, "546-another").await;
+    let team = viewer_fixture::verb_team_group(pool, "546 another", admin).await;
+    let claim = viewer_fixture::seed_public_claim(pool, admin, "another team's claim").await;
+    sqlx::query("UPDATE claims SET owner_group_id = $2 WHERE id = $1")
+        .bind(claim)
+        .bind(team)
+        .execute(pool)
+        .await
+        .expect("give the claim to its team");
+    (claim, team)
+}
+
+/// An apply that passes a claim over leaves its links as they are.
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_apply_leaves_the_links_of_a_claim_it_passed_over(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let (source, _) = another_teams_claim(&pool).await;
+    let draft =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "draft").await;
+    let edge = link(&pool, source, draft).await;
+    let held = ("group".to_string(), world.target_group);
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[draft]).await;
+    fx::publicize(&pool, &world, draft).await;
+    assert_eq!(link_pair(&pool, edge).await, held, "CALIBRATION");
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    assert_eq!(output["skipped"]["changed_since_preview"], 1, "{output}");
+    assert_eq!(fx::tenancy(&pool, draft).await.0, "public", "CALIBRATION");
+    assert_eq!(link_pair(&pool, edge).await, held);
+}
+
+/// So does a revert.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_leaves_the_links_of_a_claim_it_passed_over(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let (source, _) = another_teams_claim(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "claim").await;
+    // Public when the plan moved the claim, so the record is there: it is the
+    // claim standing by a later decision that keeps the link.
+    let edge = link(&pool, source, claim).await;
+    let held = ("group".to_string(), world.target_group);
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    fx::publicize(&pool, &world, claim).await;
+    assert_eq!(link_pair(&pool, edge).await, held, "CALIBRATION");
+    let output = fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(output["skipped"]["left_target"], 1, "{output}");
+    assert_eq!(link_pair(&pool, edge).await, held);
+}
+
+/// A revert that puts a claim back makes public the links the plan found public,
+/// and the links of its own team. Another team's link that was not public when
+/// the plan ran, or was stated since, keeps the pair it has. The record is the
+/// plan's: what an earlier plan found public says nothing for this one.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_gives_back_the_links_the_plan_found_public(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let (source, team) = another_teams_claim(&pool).await;
+    let draft =
+        viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "draft").await;
+    let own = viewer_fixture::seed_group_claim(&pool, world.actor, world.target_group, "own").await;
+    let held = ("group".to_string(), world.target_group);
+    let not_public = link(&pool, source, draft).await;
+    fx::publicize(&pool, &world, own).await;
+    fx::publicize(&pool, &world, draft).await;
+    let public = link(&pool, source, draft).await;
+    assert_eq!(link_pair(&pool, not_public).await, held, "CALIBRATION");
+    let theirs = ("public".to_string(), team);
+    assert_eq!(link_pair(&pool, public).await, theirs, "CALIBRATION");
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[draft]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    let since = link(&pool, source, draft).await;
+    let own_since = link(&pool, own, draft).await;
+    for e in [not_public, public, since, own_since] {
+        assert_eq!(link_pair(&pool, e).await, held, "CALIBRATION");
+    }
+    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, draft).await.0, "public", "CALIBRATION");
+    assert_eq!(link_pair(&pool, public).await, theirs);
+    assert_eq!(
+        link_pair(&pool, own_since).await,
+        ("public".to_string(), world.target_group)
+    );
+    for e in [not_public, since] {
+        assert_eq!(link_pair(&pool, e).await, held);
+    }
+    assert_eq!(
+        fx::audit_pairs(&pool, plan, public, "edge.apply").await,
+        [(Some("public".to_string()), Some("group".to_string()))]
+    );
+    assert!(fx::audit_pairs(&pool, plan, not_public, "edge.apply")
+        .await
+        .is_empty());
+
+    // The owner takes the claim back and publishes it: the link stays private,
+    // and a second plan over the claim gives back no more than it found.
+    let outcome = fx::visibility_act(
+        &pool,
+        &world,
+        "SELECT outcome FROM public.epigraph_narrow_claims($1::uuid[], 'group', 'test')",
+        draft,
+    )
+    .await;
+    assert_eq!(outcome, "narrowed", "CALIBRATION");
+    fx::publicize(&pool, &world, draft).await;
+    assert_eq!(link_pair(&pool, public).await, held, "CALIBRATION");
+    let (second, _) = fx::create_plan(&pool, &world, &[draft]).await;
+    fx::run_plan(&pool, &world, &scoped, second, "applying").await;
+    fx::run_plan(&pool, &world, &scoped, second, "reverting").await;
+    assert_eq!(fx::tenancy(&pool, draft).await.0, "public", "CALIBRATION");
+    assert_eq!(link_pair(&pool, public).await, held);
+}
+
+/// A person's own link, stated while the claim was private, is public with it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_makes_public_a_link_its_writer_owns(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let claim = viewer_fixture::seed_public_claim(&pool, world.actor, "claim").await;
+    let (person, own) = viewer_fixture::seed_human_operator(&pool, "546-person").await;
+    let source = viewer_fixture::seed_owned_public_claim(&pool, person, own, "source").await;
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[claim]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    let edge = link(&pool, source, claim).await;
+    let unstated = link(&pool, source, claim).await;
+    sqlx::query("UPDATE edges SET writer_group_id = $2 WHERE id = $1")
+        .bind(edge)
+        .bind(own)
+        .execute(&pool)
+        .await
+        .expect("record the writer");
+    let held = ("group".to_string(), world.target_group);
+    assert_eq!(link_pair(&pool, edge).await, held, "CALIBRATION");
+    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    assert_eq!(link_pair(&pool, edge).await, ("public".to_string(), own));
+    assert_eq!(link_pair(&pool, unstated).await, held);
+}
+
+/// The links of an experiment, and of its result, go private with the
+/// hypothesis and come back with it.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_revert_gives_back_the_links_of_an_experiment_and_its_result(pool: PgPool) {
+    let world = fx::World::seed(&pool).await;
+    let scoped = fx::scoped(&pool).await;
+    let hypothesis = viewer_fixture::seed_public_claim(&pool, world.actor, "hypothesis").await;
+    let other = viewer_fixture::seed_public_claim(&pool, world.actor, "other").await;
+    let experiment: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by, protocol) \
+         VALUES ($1, $2, 'p') RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(world.actor)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the experiment");
+    let result: Uuid = sqlx::query_scalar(
+        "INSERT INTO experiment_results (experiment_id, data_source) \
+         VALUES ($1, 'manual') RETURNING id",
+    )
+    .bind(experiment)
+    .fetch_one(&pool)
+    .await
+    .expect("seed the result");
+    let mut links = Vec::new();
+    for (source, kind) in [(experiment, "experiment"), (result, "experiment_result")] {
+        let edge: Uuid = sqlx::query_scalar(
+            "INSERT INTO edges (source_id, source_type, target_id, target_type, relationship) \
+             VALUES ($1, $2, $3, 'claim', 'supports') RETURNING id",
+        )
+        .bind(source)
+        .bind(kind)
+        .bind(other)
+        .fetch_one(&pool)
+        .await
+        .expect("seed the link");
+        let before = link_pair(&pool, edge).await;
+        assert_eq!(before.0, "public", "CALIBRATION");
+        links.push((edge, before));
+    }
+
+    let (plan, _) = fx::create_plan(&pool, &world, &[hypothesis]).await;
+    fx::run_plan(&pool, &world, &scoped, plan, "applying").await;
+    for (edge, _) in &links {
+        assert_eq!(
+            link_pair(&pool, *edge).await,
+            ("group".to_string(), world.target_group)
+        );
+    }
+    fx::run_plan(&pool, &world, &scoped, plan, "reverting").await;
+    for (edge, before) in &links {
+        assert_eq!(&link_pair(&pool, *edge).await, before);
+    }
+}
+
 /// An apply moves only the rows that still stand where the preview froze them,
 /// so the pre-image of every row it moved is where the row came from. Whether a
 /// revert may still use that pre-image is a second question, which
