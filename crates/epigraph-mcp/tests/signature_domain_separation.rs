@@ -403,6 +403,7 @@ async fn update_with_evidence_signs_its_evidence_under_v1(pool: PgPool) {
         &server,
         &viewer,
         UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),

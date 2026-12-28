@@ -511,8 +511,11 @@ pub async fn list_events(
         //    `overfetch` rows afterwards, the pre-U045 shape, lost the oldest
         //    whenever more than `overfetch` events sat after the cursor).
         let overfetch = (limit.saturating_add(offset)).saturating_mul(2).max(limit);
+        //    On the caller's stamped connection: row security on `events` (538)
+        //    judges a row by the session's groups.
+        let mut read = super::open_scoped_read(&_state, &viewer, "list_events").await?;
         let rows = epigraph_db::EventRepository::list_query(
-            &_state.db_pool,
+            &mut *read,
             &viewer,
             &epigraph_db::EventQuery {
                 event_type: filter.event_type.as_deref(),
@@ -525,6 +528,7 @@ pub async fn list_events(
         )
         .await
         .map_err(list_error)?;
+        super::finish_scoped_read(read, "list_events").await?;
 
         let mut events: Vec<GraphEvent> = rows.into_iter().map(GraphEvent::from).collect();
 
@@ -828,8 +832,8 @@ pub async fn create_event(
         }
         // Who the event is attributed to, decided on the caller's stamped
         // connection before anything is written. The INSERT itself stays on
-        // the pool: `events` has no row security, and this file's raw-pool
-        // sites are held unconverted (`no_unscoped_pool.rs`).
+        // the pool: row security on `events` (538) accepts one from every
+        // session, and nothing is read back.
         let actor_id = {
             let mut read = _state.read_as(&_viewer).await.map_err(|e| {
                 tracing::error!(
@@ -913,7 +917,8 @@ pub async fn create_event(
 /// route event into the table), this handler reads the table alone and never
 /// reaches a Rust-side filter. The suppression predicate inside
 /// `EventRepository::list` is the *entire* tenancy control over the event ROWS
-/// this handler returns, and `events` itself carries no RLS. That makes this a
+/// this handler returns, and since migration 538 the row policies on `events`
+/// state the same rule for the caller's stamped connection. That makes this a
 /// third caller of that function — the PR-25 scope recon named only two — and it
 /// inherits both halves of the consequence: the repair reaches this route
 /// without a code change here, and a binary carrying that repair on a
@@ -923,7 +928,7 @@ pub async fn create_event(
 /// Two scope limits on that "entire tenancy control" sentence, both deliberate:
 /// it covers the event rows, NOT `SnapshotResponse.current_version`, which comes
 /// from the viewer-less `EventRepository::get_latest_version` and is a single
-/// global write counter over an un-tenanted table (see that function's doc); and
+/// global write counter over the whole log (see that function's doc); and
 /// the predicate itself classifies payload uuids against `claims` and, since
 /// migration 450, `edges`, so a payload naming a row in another tenanted table
 /// is not classified — recorded
@@ -952,7 +957,8 @@ pub async fn graph_snapshot(
 
     #[cfg(feature = "db")]
     {
-        let current = epigraph_db::EventRepository::get_latest_version(&_state.db_pool)
+        let mut read = super::open_scoped_read(&_state, &viewer, "graph_snapshot").await?;
+        let current = epigraph_db::EventRepository::get_latest_version(&mut *read)
             .await
             .map_err(|e| ApiError::InternalError {
                 message: format!("Failed to get latest version: {e}"),
@@ -967,7 +973,7 @@ pub async fn graph_snapshot(
 
         // One more than is served, so a cut snapshot says so.
         let mut rows = epigraph_db::EventRepository::list_query(
-            &_state.db_pool,
+            &mut *read,
             &viewer,
             &epigraph_db::EventQuery {
                 max_version: Some(version),
@@ -979,6 +985,7 @@ pub async fn graph_snapshot(
         .map_err(|e| ApiError::InternalError {
             message: format!("Failed to fetch events for snapshot: {e}"),
         })?;
+        super::finish_scoped_read(read, "graph_snapshot").await?;
         let truncated = rows.len() > MAX_SNAPSHOT_EVENTS;
         rows.truncate(MAX_SNAPSHOT_EVENTS);
         let events: Vec<GraphEvent> = rows

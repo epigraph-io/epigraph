@@ -21,14 +21,16 @@ pub const VERDICT_BASIS_KEY: &str = "verdict_basis";
 /// It is no verdict, and says nothing about the pair's status. Like
 /// [`VERDICT_BASIS_KEY`] it is the matcher's own note, read by
 /// [`MatchCandidateRepo::declined`]; a reader of the row sees
-/// [`MatchCandidateRow::verifier_declined`].
+/// [`MatchCandidateRow::verifier_declined`]. Empty where a claim of the pair is
+/// sealed: the pair was declined, and nothing made from its text is kept.
 pub const DECLINED_BASIS_KEY: &str = "declined_basis";
 
 /// The key of `match_candidates.features` under which the matcher keeps what it
 /// asked when the call about the pair, or about one of its claims, failed on a
 /// verifier that works, with the number of failures counted and the time of the
 /// last one: `{"digest": ..., "runs": n, "at": ...}`. A note without `at` is an
-/// old one, of unknown age. Like [`DECLINED_BASIS_KEY`] it is no verdict.
+/// old one, of unknown age. The digest is empty where a claim of the pair is
+/// sealed. Like [`DECLINED_BASIS_KEY`] it is no verdict.
 /// [`MatchCandidateRepo::failed`] reads it; a reader of the row sees [`MatchCandidateRow::verifier_failed`]. A row
 /// has one of the two notes at most.
 pub const FAILED_BASIS_KEY: &str = "failed_basis";
@@ -375,6 +377,11 @@ impl MatchCandidateRepo {
     /// retirement waits for both. The pool form above delegates here, so there
     /// is one statement.
     ///
+    /// A caller that brings neither a rationale nor a note in `features` must
+    /// lock both claims (`FOR KEY SHARE`, in id order) first: the row may hold a
+    /// rationale that is kept, and migration 542's trigger then locks the claims
+    /// after the row, against the order of a seal.
+    ///
     /// # Errors
     /// The statement's error.
     #[allow(clippy::too_many_arguments)]
@@ -445,9 +452,11 @@ impl MatchCandidateRepo {
     }
 
     /// Clear the verifier's words from every candidate of `sealed`: the
-    /// rationale, and the three notes in `features` that carry a digest of the
-    /// claims' text. The verdict, the score, the status and the scorer's
-    /// features stay.
+    /// rationale, [`VERDICT_BASIS_KEY`], and the digest of the claims' text in
+    /// [`DECLINED_BASIS_KEY`] and [`FAILED_BASIS_KEY`]. Those two notes stay, so
+    /// [`Self::promote_if_pending_conn`] refuses the pair as before. The verdict,
+    /// the score, the status and the scorer's features stay. The number of
+    /// candidates that held any; none on a second call.
     ///
     /// For the seal, on its connection, after it locked the claims. The
     /// candidates are locked in id order, so two seals that share some do not
@@ -464,15 +473,29 @@ impl MatchCandidateRepo {
             "WITH held AS MATERIALIZED (
                  SELECT m.id FROM match_candidates m
                  WHERE (m.claim_a = ANY($1) OR m.claim_b = ANY($1))
-                   AND (m.verifier_rationale IS NOT NULL OR m.features ?| $2)
+                   AND (m.verifier_rationale IS NOT NULL
+                        OR m.features ? $2::text
+                        OR m.features ->> $3::text <> ''
+                        OR m.features -> $4::text ->> 'digest' <> '')
                  ORDER BY m.id FOR UPDATE
              )
              UPDATE match_candidates m
-                SET verifier_rationale = NULL, features = m.features - $2
+                SET verifier_rationale = NULL,
+                    features = m.features - ARRAY[$2, $3, $4]
+                        || CASE WHEN m.features ? $3
+                                THEN jsonb_build_object($3, '') ELSE '{}'::jsonb END
+                        || CASE WHEN m.features ? $4
+                                THEN jsonb_build_object($4, jsonb_strip_nulls(jsonb_build_object(
+                                        'digest', '',
+                                        'runs', m.features -> $4 -> 'runs',
+                                        'at', m.features -> $4 -> 'at')))
+                                ELSE '{}'::jsonb END
                FROM held WHERE m.id = held.id",
         )
         .bind(sealed)
-        .bind(&[VERDICT_BASIS_KEY, DECLINED_BASIS_KEY, FAILED_BASIS_KEY][..])
+        .bind(VERDICT_BASIS_KEY)
+        .bind(DECLINED_BASIS_KEY)
+        .bind(FAILED_BASIS_KEY)
         .execute(&mut *conn)
         .await?;
         Ok(done.rows_affected())

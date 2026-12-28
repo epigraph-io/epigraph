@@ -404,6 +404,9 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // `retract_conn` retires the caller's own pre-link assessment row, read
     // through the viewer (`get_for_claim_frame`); its definer decides on the
     // stamped session principal and audits it.
+    // refusal: `refuse_unlisted_words_on_sealed_claim`, on the write transaction
+    // after the claim's lock: whether this claim is sealed, a boolean read under
+    // row security, never a row.
     (
         "assess.rs",
         "assess_claim",
@@ -416,6 +419,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "ScopedBeliefRepository::upsert",
             "belief::create_edge_under_savepoint",
             "derivation_scope::retain_for_cache",
+            "sealed_bba::refuse_unlisted_words_on_sealed_claim",
             "sqlx::query(INSERT).execute",
             "sqlx::query(SELECT).execute",
         ],
@@ -473,10 +477,13 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // narrows: the source count
     // keeps only the cache-admissible rows of `get_for_claim_frame`, read
     // through the viewer just before it. write (backlog 8fcc36a0): the
-    // submission's events INSERT into `events` (no tenancy columns, no row
-    // security; `EventRepository::list` filters readers by payload) and read
+    // submission's events INSERT into `events` (no tenancy columns; an
+    // insert is open to every session, readers are filtered by payload) and read
     // nothing: `contradiction.predicted` on the write transaction, the rest
     // through `record_event` after the commit.
+    // refusal: `refuse_unlisted_words_on_sealed_claim`, on the write transaction
+    // after the claim's lock: whether this claim is sealed, a boolean read under
+    // row security, never a row.
     (
         "belief.rs",
         "submit_evidence",
@@ -501,6 +508,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
             "record_event",
             "record_event",
             "record_event",
+            "sealed_bba::refuse_unlisted_words_on_sealed_claim",
             "sqlx::query(INSERT).execute",
             "sqlx::query_as(SELECT).fetch_all",
             "sqlx::query_as(SELECT).fetch_all",
@@ -637,8 +645,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     ),
     // write, on a transaction stamped from the viewer: the caller's principal is
     // the community's creator (one `groups` insert, no read), and its `community.formed` event (one `events` insert,
-    // backlog 8fcc36a0; `events` has no row security, readers are filtered by
-    // `EventRepository::list`).
+    // backlog 8fcc36a0; `events` accepts an insert from every session, readers
+    // are filtered by `EventRepository::list` and its row policy, 538).
     (
         "community.rs",
         "create_community",
@@ -676,7 +684,8 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // claims are first read with the viewer (`require_readable_claims`,
     // `admission_of`); the resolution itself, claim and challenge both, is
     // `epigraph_service::resolutions::resolve`, which receives the viewer.
-    // `learning_events` and `events` are untenanted.
+    // `learning_events` and `events` have no tenancy columns, and their row
+    // policies (538) accept an insert from a session that is not elevated.
     (
         "conflicts.rs",
         "resolve_conflict",
@@ -1146,18 +1155,20 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
     // stamped: `groups`, `group_memberships` and `group_key_epochs` have row
     // security (077), and each route runs on ONE connection stamped with the
     // caller's viewer; the group-admin check is the database's, for the caller.
-    // add_member and remove_member: the admin check first, then the group, its
-    // epoch and the roster write. create_group: the INSERT's `WITH CHECK` binds
-    // the creator to the stamped principal. get_group: the caller's own
+    // add_member and remove_member: the admin check first, then the group and the
+    // roster write (add_member's locks and compares the epoch). add_member and
+    // rotate_key ask the admin check again once the roster is locked.
+    // create_group: the INSERT's `WITH CHECK` binds the creator to the stamped
+    // principal. get_group: the caller's own
     // membership first (a non-member is refused before existence is told),
     // then the group, its roster and epoch under row security.
     (
         "groups.rs",
         "add_member",
         &[
-            "GroupKeyEpochRepository::get_current_epoch_conn",
             "GroupMembershipRepository::add_member_conn",
             "GroupRepository::get_by_id_conn",
+            "group_authz::require_group_admin_conn",
             "group_authz::require_group_admin_conn",
         ],
     ),
@@ -1198,6 +1209,7 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "rotate_key",
         &[
             "GroupKeyEpochRepository::rotate_conn",
+            "group_authz::require_group_admin_conn",
             "group_authz::require_group_admin_conn",
         ],
     ),
@@ -1581,6 +1593,16 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "attributed_agent",
         &["AgentRepository::speaks_for"],
     ),
+    // version counter: one number over the whole event log, no row and no
+    // payload. It runs on the caller's stamped connection and calls migration
+    // 538's SECURITY DEFINER version function: a maximum over the rows
+    // the caller reads would move the snapshot's default version per caller.
+    // The rows themselves come from `list_query`, which takes the viewer.
+    (
+        "events.rs",
+        "graph_snapshot",
+        &["EventRepository::get_latest_version"],
+    ),
     // stamped: timeline.rs reads on the caller's stamped connection, and only
     // for the agent itself or a session the administrator probe admits
     // (backlog 02b9337d). `security_events` row security filters its half;
@@ -1912,17 +1934,11 @@ const REVIEWED: &[(&str, &str, &[&str])] = &[
         "propagate_to_dependents",
         &["sqlx::query_as(SELECT).fetch_all"],
     ),
-    // no SQL: the acquire is mechanical and unstamped (graph_query.rs is an
-    // unconverted no_unscoped_pool.rs site); every projection in
-    // load_subgraph_conn splices the viewer except `agents` (untenanted), whose
-    // names it reads through migration 309's disclosure on the caller's
-    // connection (`AgentDisclosureRepository::names`, a definer that applies
-    // its own audience: the session stamp; an unstamped call is the outsider).
-    (
-        "graph_query_utils.rs",
-        "load_subgraph",
-        &["db_pool.acquire"],
-    ),
+    // stamped by both callers: every projection splices the viewer except
+    // `agents` (untenanted), whose names it reads through migration 309's
+    // disclosure on the caller's connection (`AgentDisclosureRepository::names`,
+    // a definer that applies its own audience: the session stamp; an unstamped
+    // call is the outsider).
     (
         "graph_query_utils.rs",
         "load_subgraph_conn",

@@ -26,6 +26,7 @@ use axum::{
 };
 use epigraph_api::routes;
 use epigraph_api::state::{ApiConfig, AppState};
+use epigraph_cli::enrichment::api_token::ApiToken;
 use epigraph_cli::enrichment::llm_client::FixtureLlmClient;
 use epigraph_cli::retarget::{
     apply_retarget, run_retarget, verdict, AtomRef, EdgeApiClient, RetargetOptions,
@@ -235,7 +236,7 @@ async fn serve_api_hanging(
                 .build()
                 .unwrap(),
             api_base: format!("http://{addr}"),
-            token: "test-token".to_string(),
+            token: ApiToken::fixed("test-token".to_string()),
         },
         hits,
         TestServer { shutdown, task, db },

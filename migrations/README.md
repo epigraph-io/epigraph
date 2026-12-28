@@ -8492,6 +8492,75 @@ the commit that closes it. No block is open.
   Undo: `docs/runbooks/527-undo.sql` (md5-guarded, idempotent), BEFORE `272-undo.sql`. **Deploy
   order:** after 272; none against the binaries. **Validated on throwaway databases only.**
 
+- **530**: `edge_update_checks_changed_ends` (backlog 75d6dd3c, a part of it). Re-states 001's
+  `trigger_validate_edge_refs()`, the function of `edges_validate_refs`: an UPDATE of an edge looks
+  up an end only when its id or type changes, and both ends when it changes the edge's declaration
+  (`declared_owner_group_id`, `declared_co_owner_group_id`), or its audience (`visibility`,
+  `owner_group_id`, `co_owner_group_id`) by more than adding a co-owner to a private edge. So an
+  edge with an end the session does not read, or whose row is gone, can be ended and edited (not a
+  held one, 470, whose private end was deleted), and undoing an author merge (503) takes one back
+  with the rest unless the move would take an owner away. The audience arm stays because
+  `epigraph_node_tenancy` counts a missing end as public: without it an edge whose private end was
+  deleted would lose that end's group when its audience is next computed. An INSERT checks both ends
+  as before, the row an upsert proposes included; its update half follows the rule for an UPDATE. Still SECURITY INVOKER, on 271's path; the trigger
+  does not change. Refuses (55000) over a body that is neither 001's nor its own. Pinned by
+  `epigraph-db/tests/edge_update_checks_changed_ends_530.rs`. Undo: `docs/runbooks/530-undo.sql`,
+  before `271-undo.sql` when both run. **Deploy order:** none against the binaries. No row is read or
+  changed and `edges` is not locked. **Validated on throwaway databases only.**
+- **531**: `drop_same_source_papers` (backlog wave M1222-268). Drops 041's
+  `same_source_papers(uuid, uuid)`: nothing calls it, and its walk follows retired lateral edges
+  (`same_source` and the like), which the matcher's own
+  (`epigraph-engine::matching::source_key::derive_source_key`) does not. No
+  CASCADE, so an object with a recorded dependency (a view) refuses the drop (2BP01). A call inside
+  a PL/pgSQL body is not recorded: look for callers first (query in `docs/deploy.md`). Pinned by
+  `epigraph-db/tests/drop_same_source_papers_531.rs`. Undo: `docs/runbooks/531-undo.sql`. **Deploy
+  order:** none. **Validated on throwaway databases only.**
+
+- **532**, **533**, **534**, **535**: `claim_neighborhood_membership (neighborhood_id)` and
+  `(claim_id)`, `neighborhood_edges (neighborhood_a)` and `(neighborhood_b)` (backlog wave
+  M1222-268), each a single-statement `-- no-transaction` `CREATE INDEX CONCURRENTLY IF NOT EXISTS`.
+  The foreign keys of 026's tables cascade by one column, and each existing index started with
+  `run_id`. On a throwaway database with 60,000 neighbourhoods, 900,000 memberships and 600,000
+  links, a delete of 50 themes went from 179 s to 0.11 s, a claim's lookup of its memberships from
+  58 ms to under 1 ms, and each index took under half a second to build.
+  `graph_neighborhoods (theme_id)` was measured too and left out: 3 ms of those 0.11 s. Pinned by
+  `epigraph-db/tests/neighborhood_fk_indexes.rs` and `tenancy_migration_shape.rs`. Undo:
+  `docs/runbooks/532-undo.sql` to `535-undo.sql`, in any order. **Deploy order:** none; no binary
+  needs them. **Validated on throwaway databases only.**
+
+- **537**: `source_artifacts_maintenance_activity_grants` (backlog 75d6dd3c, a part of it).
+  `source_artifacts` (001) names no owner and nothing in this repository writes it, so it gets 485's
+  class: ENABLE and FORCE row security with one bypass-only policy, `source_artifacts_bypass_only`.
+  The application role keeps SELECT, reading zero rows, for the two checks that ask whether an edge's
+  end exists. So an application session can no longer insert an edge with a `source_artifact` end or
+  re-point one onto an artifact (23503); an existing edge keeps its readers and its owner can still
+  end, edit or re-point it (530). On `activities` the role loses DELETE and the table-wide UPDATE and
+  gets UPDATE on `ended_at` and `properties`, what `ActivityRepository::complete` sets; the table has
+  no row security, because its rows have no owner yet. Refuses (55000) over another policy or a
+  tenancy column on `source_artifacts`. Names no column of that table, so the other shape (478) is
+  classified too. `FORCE_PROTECTED_SET` lists the table, so the binary requires 537. Pinned by
+  `epigraph-db/tests/source_artifacts_activities_537.rs`. Undo: `docs/runbooks/537-undo.sql` (roll
+  the binary back FIRST), before `530-undo.sql`. **Deploy order:** after 530; migrate before, or
+  with, the binary; an older binary keeps serving. **Validated on throwaway databases only.**
+
+- **538**: `event_log_row_security` (backlog wave M1222-266). ENABLE+FORCE row security on `events`
+  and `learning_events`, which name no owner: a row is read with the records it names. `events`: a
+  restrictive `events_session_kind` (a `tool.invoked` row is its actor's only, an `edge.*` row needs
+  its edge to exist) and the permissive `events_read` (every claim and edge a uuid in the payload
+  names is readable by the session) or `events_elevated_read`; a row that names neither is read by
+  every session. `learning_events`: its challenge, the challenged claim and each conflict claim are
+  readable. INSERT on both stays open to every session (an elevated one writes no lesson), UPDATE and
+  DELETE stay with maintenance. NEW functions: `epigraph_event_subjects_readable`,
+  `epigraph_event_edge_exists` (both INVOKER), and the definers `epigraph_events_latest_version()` and
+  `epigraph_event_log_bounds(xid8, bigint, uuid)`, the two answers about the whole log. The application
+  role's UPDATE on `workflow_executions` (506) becomes the four columns its repository updates. The
+  policies and `EventRepository`'s predicates are measured against each other in
+  `epigraph-db/tests/event_log_row_security_538.rs`. Undo: `docs/runbooks/538-undo.sql`. **Deploy
+  order:** after 530 (an edge with an `event` end its writer does not read can be ended only with it),
+  before the binaries built with it, and replace every older binary in the same window. Policy DDL
+  under `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on
+  throwaway databases only.**
+
 - **541**: `privatization_guards_count_live_admins` (follow-up audit row 4). 081's two guards on
   `privatization_plans` (`epigraph_privatization_plan_guard`, `epigraph_privatization_approver_guard`)
   read 273's `epigraph_group_live_roster(target_group_id)`, the roster the API route and the dispatch
@@ -8505,10 +8574,12 @@ the commit that closes it. No block is open.
 
 - **542**: `matcher_words_of_sealed_claims` (follow-up audit row 250d). A BEFORE trigger on
   `match_candidates` (`epigraph_match_candidate_sealed_words`, a definer body owned by
-  `epigraph_maintenance`) stores a candidate without the verifier's rationale and its three notes
-  when either claim is sealed, after waiting for a seal in progress; one UPDATE clears them from the
-  candidates of claims sealed already. The write itself goes through: verdict, score, status and the
-  scorer's features are stored. A seal clears the words itself
+  `epigraph_maintenance`) stores a candidate without the verifier's rationale and without the text
+  digests in its notes when either claim is sealed, after waiting for a seal in progress; one UPDATE
+  does the same to the candidates of claims sealed already, and changes nothing on a second run.
+  `declined_basis` and `failed_basis` stay, with an empty digest, so a promotion is refused as before.
+  The write itself goes through: verdict, score, status and the scorer's features are stored. A seal
+  clears the words itself
   (`MatchCandidateRepo::clear_words_of_sealed_conn`). Pinned by
   `epigraph-db/tests/matcher_text_of_sealed_claims.rs`. Undo: `docs/runbooks/542-undo.sql`
   (md5-guarded, idempotent); it brings no words back. **Deploy order:** none against the binaries;
@@ -8604,8 +8675,10 @@ rerun the migration.
 ### Recovery from a failed `CREATE INDEX CONCURRENTLY`
 
 There is no transaction, so a failure leaves an **INVALID index** behind and no
-`_sqlx_migrations` row. Re-running the migration is safe (`IF NOT EXISTS`) but
-will *not* rebuild the invalid index — an operator must drop it first:
+`_sqlx_migrations` row. An operator must drop it BEFORE running the migrator
+again: `IF NOT EXISTS` skips the invalid index, so a re-run without the drop
+builds nothing and still records the migration as applied. If that has happened,
+drop the index and apply the file by hand. To find one:
 
 ```sql
 SELECT c.relname FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
@@ -8613,7 +8686,7 @@ SELECT c.relname FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
 ```
 
 ```sql
-DROP INDEX CONCURRENTLY <name>;   -- then re-run the migration
+DROP INDEX CONCURRENTLY <name>;   -- only then re-run the migration
 ```
 
 ### Production window

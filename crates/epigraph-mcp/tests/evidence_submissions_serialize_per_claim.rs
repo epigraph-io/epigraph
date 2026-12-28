@@ -196,6 +196,7 @@ async fn call_as(
                 &w.server,
                 &viewer,
                 UpdateWithEvidenceParams {
+                    submission_id: None,
                     claim_id: claim.to_string(),
                     canonical_name: None,
                     step_index: None,

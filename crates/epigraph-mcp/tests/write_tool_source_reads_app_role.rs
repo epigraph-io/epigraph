@@ -420,6 +420,7 @@ async fn private_workflow(pool: &PgPool, submitter: Uuid, group: Uuid) -> Privat
 
 fn uwe_by_name(canonical: &str, data: &str) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         canonical_name: Some(canonical.to_string()),
         step_index: Some(0),
         claim_id: String::new(),

@@ -3,9 +3,10 @@
 //!
 //! A candidate row holds the verifier's `verifier_rationale`, written from both
 //! claims' text, and three notes in `features` that carry a digest of it. The
-//! seal clears them on every candidate with a sealed end; a trigger keeps a
-//! later or concurrent write from putting them back. The verdict, score, status
-//! and scorer features stay.
+//! seal clears the text and the digests on every candidate with a sealed end; a
+//! trigger keeps a later or concurrent write from putting them back. The verdict,
+//! score, status and scorer features stay, and so does the fact that the verifier
+//! declined or failed on the pair, which a promotion asks for.
 //!
 //! [`every_file_that_handles_the_matchers_words_is_listed`] keeps the list of
 //! places that store, return, print or send those words complete.
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 use epigraph_db::repos::match_blocker::MatchBlockerRepository;
 use epigraph_db::repos::match_candidate::{
-    MatchCandidateRepo, DECLINED_BASIS_KEY, FAILED_BASIS_KEY, VERDICT_BASIS_KEY,
+    DecideOutcome, MatchCandidateRepo, DECLINED_BASIS_KEY, FAILED_BASIS_KEY, VERDICT_BASIS_KEY,
 };
 use epigraph_db::repos::privatization::PrivatizationRepository;
 use serde_json::{json, Value};
@@ -93,7 +94,115 @@ fn kept() -> Row {
 
 fn cleared() -> Row {
     let verdict = Some("paraphrase".to_string());
-    (None, json!({"cos": 0.5}), verdict, "pending".into(), 0.8)
+    let features = json!({
+        "cos": 0.5,
+        DECLINED_BASIS_KEY: "",
+        FAILED_BASIS_KEY: {"digest": "", "runs": 1, "at": "2026-01-01T00:00:00Z"},
+    });
+    (None, features, verdict, "pending".into(), 0.8)
+}
+
+/// Each piece made from the text, alone on its row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Piece {
+    Rationale,
+    Verdict,
+    Declined,
+    Failed,
+}
+
+const PIECES: [Piece; 4] = [
+    Piece::Rationale,
+    Piece::Verdict,
+    Piece::Declined,
+    Piece::Failed,
+];
+
+impl Piece {
+    fn features(self) -> Value {
+        match self {
+            Self::Rationale => json!({"cos": 0.5}),
+            Self::Verdict => json!({"cos": 0.5, VERDICT_BASIS_KEY: {"digest": "d"}}),
+            Self::Declined => json!({"cos": 0.5, DECLINED_BASIS_KEY: "d"}),
+            Self::Failed => json!({"cos": 0.5, FAILED_BASIS_KEY:
+                {"digest": "d", "runs": 3, "at": "2026-01-01T00:00:00Z"}}),
+        }
+    }
+
+    fn words(self) -> Option<String> {
+        (self == Self::Rationale).then(|| WORDS.to_string())
+    }
+
+    fn cleared(self) -> (Option<String>, Value) {
+        let features = match self {
+            Self::Rationale | Self::Verdict => json!({"cos": 0.5}),
+            Self::Declined => json!({"cos": 0.5, DECLINED_BASIS_KEY: ""}),
+            Self::Failed => json!({"cos": 0.5, FAILED_BASIS_KEY:
+                {"digest": "", "runs": 3, "at": "2026-01-01T00:00:00Z"}}),
+        };
+        (None, features)
+    }
+
+    /// What a promotion of the pair answers when a note forbids it.
+    fn refusal(self) -> Option<DecideOutcome> {
+        match self {
+            Self::Rationale | Self::Verdict => None,
+            Self::Declined => Some(DecideOutcome::VerifierDeclined),
+            Self::Failed => Some(DecideOutcome::VerifierFailed),
+        }
+    }
+}
+
+/// A pair for each piece, all with the claim `shared`.
+async fn pieces(pool: &PgPool, w: &World, shared: Uuid) -> Vec<(Piece, Uuid)> {
+    let mut out = Vec::new();
+    for piece in PIECES {
+        let (a, b) = pair(
+            shared,
+            w.claim(pool, &format!("other end of {piece:?}")).await,
+        );
+        let id = sqlx::query_scalar(
+            "INSERT INTO match_candidates (claim_a, claim_b, score, features, status, \
+                                           verifier_rationale) \
+             VALUES ($1, $2, 0.8, $3, 'pending', $4) RETURNING id",
+        )
+        .bind(a)
+        .bind(b)
+        .bind(piece.features())
+        .bind(piece.words())
+        .fetch_one(pool)
+        .await
+        .expect("a candidate with one piece");
+        out.push((piece, id));
+    }
+    out
+}
+
+/// No text is left on the rows, and a promotion the note refused is refused.
+async fn assert_cleared_and_refused(pool: &PgPool, rows: &[(Piece, Uuid)], what: &str) {
+    let mut conn = pool.acquire().await.expect("acquire");
+    for (piece, id) in rows {
+        let (words, features, ..) = row(pool, *id).await;
+        assert_eq!((words, features), piece.cleared(), "{what}: {piece:?}");
+        if let Some(refusal) = piece.refusal() {
+            let got = promote(&mut conn, *id).await;
+            assert_eq!(got, refusal, "{what}: {piece:?}");
+        }
+    }
+}
+
+async fn promote(conn: &mut PgConnection, id: Uuid) -> DecideOutcome {
+    MatchCandidateRepo::promote_if_pending_conn(
+        conn,
+        None,
+        id,
+        None,
+        None,
+        "CORROBORATES",
+        json!({"source": "cross_source_matcher"}),
+    )
+    .await
+    .expect("promote")
 }
 
 struct World {
@@ -131,6 +240,13 @@ impl World {
     }
 }
 
+async fn without_the_trigger(conn: &mut PgConnection) {
+    sqlx::query("ALTER TABLE match_candidates DISABLE TRIGGER match_candidate_sealed_words")
+        .execute(conn)
+        .await
+        .expect("disable the trigger");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn a_seal_clears_the_matchers_words_about_the_claim(pool: PgPool) {
     let w = World::new(&pool).await;
@@ -142,16 +258,68 @@ async fn a_seal_clears_the_matchers_words_about_the_claim(pool: PgPool) {
     for id in [as_b, as_a, elsewhere] {
         assert_eq!(row(&pool, id).await, kept(), "CONTROL: stored");
     }
+    let alone = pieces(&pool, &w, middle).await;
     // The seal clears the words itself, not through 542's trigger.
-    sqlx::query("ALTER TABLE match_candidates DISABLE TRIGGER match_candidate_sealed_words")
-        .execute(&mut *conn)
-        .await
-        .expect("disable the trigger");
+    without_the_trigger(&mut conn).await;
 
     w.seal(&mut conn, middle).await;
     assert_eq!(row(&pool, as_b).await, cleared(), "sealed as claim_b");
     assert_eq!(row(&pool, as_a).await, cleared(), "sealed as claim_a");
     assert_eq!(row(&pool, elsewhere).await, kept(), "neither end is sealed");
+    assert_cleared_and_refused(&pool, &alone, "sealed").await;
+
+    let again = MatchCandidateRepo::clear_words_of_sealed_conn(&mut conn, &[middle])
+        .await
+        .expect("clear again");
+    assert_eq!(again, 0, "a second run finds nothing to clear");
+}
+
+/// Two seals that share candidates lock them in one order, whatever the order
+/// they lie in on disk.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_seal_locks_the_candidates_in_id_order(pool: PgPool) {
+    let w = World::new(&pool).await;
+    let [low, middle, high] = w.three(&pool).await;
+    // The larger id is stored first.
+    let [small, large] = [1u128, 2].map(Uuid::from_u128);
+    for (id, a, b) in [(large, low, middle), (small, middle, high)] {
+        sqlx::query(
+            "INSERT INTO match_candidates (id, claim_a, claim_b, score, features, status, \
+                                           verifier_rationale) \
+             VALUES ($1, $2, $3, 0.8, '{}', 'pending', $4)",
+        )
+        .bind(id)
+        .bind(a)
+        .bind(b)
+        .bind(WORDS)
+        .execute(&pool)
+        .await
+        .expect("a candidate");
+    }
+    let lock = "SELECT 1 FROM match_candidates WHERE id = $1 FOR UPDATE NOWAIT";
+    let mut other = pool.begin().await.expect("begin");
+    sqlx::query(lock)
+        .bind(small)
+        .execute(&mut *other)
+        .await
+        .expect("another writer holds the smaller id");
+
+    let mut seal = pool.acquire().await.expect("acquire");
+    {
+        let mut sealing = std::pin::pin!(w.seal(&mut seal, middle));
+        let early = tokio::time::timeout(Duration::from_millis(700), &mut sealing).await;
+        assert!(early.is_err(), "the seal waits for the smaller id");
+        sqlx::query(lock)
+            .bind(large)
+            .execute(&mut *other)
+            .await
+            .expect("and holds no larger one yet");
+        other.commit().await.expect("commit");
+        sealing.await;
+    }
+    for id in [small, large] {
+        assert_eq!(row(&pool, id).await.0, None);
+    }
 }
 
 /// As the application role, which cannot see the ciphertext row of a group it is
@@ -178,31 +346,95 @@ async fn no_words_are_stored_about_a_sealed_claim(pool: PgPool) {
     assert_eq!(row(&pool, ids[1]).await, cleared(), "sealed as claim_a");
     assert_eq!(row(&pool, ids[2]).await, kept(), "neither end is sealed");
 
-    // Each piece of text on its own, so the trigger looks for every one.
-    for (what, features, words) in [
-        ("rationale", json!({"cos": 0.5}), Some(WORDS)),
-        ("verdict", json!({"cos": 0.5, VERDICT_BASIS_KEY: 1}), None),
-        ("declined", json!({"cos": 0.5, DECLINED_BASIS_KEY: 1}), None),
-        ("failed", json!({"cos": 0.5, FAILED_BASIS_KEY: 1}), None),
-    ] {
+    // Each piece on its own: a new row, and a change of a row without words.
+    let alone = pieces(&pool, &w, middle).await;
+    assert_cleared_and_refused(&pool, &alone, "a new row").await;
+    for (piece, id) in &alone {
         sqlx::query(
             "UPDATE match_candidates SET features = $2, verifier_rationale = $3 WHERE id = $1",
         )
-        .bind(ids[0])
-        .bind(features)
-        .bind(words)
+        .bind(id)
+        .bind(piece.features())
+        .bind(piece.words())
         .execute(&pool)
         .await
         .expect("write one piece");
-        assert_eq!(row(&pool, ids[0]).await, cleared(), "{what}");
     }
+    assert_cleared_and_refused(&pool, &alone, "a changed row").await;
 
-    // The two notes a run writes without a verdict.
-    let repo = MatchCandidateRepo::new(pool.clone());
-    repo.note_declined((low, middle), 0.8, json!({}), Uuid::new_v4(), "digest")
+    // A row whose claim is replaced by the sealed one, at either end.
+    let mut conn = pool.acquire().await.expect("acquire");
+    sqlx::query("DELETE FROM match_candidates")
+        .execute(&pool)
         .await
-        .expect("note_declined");
-    assert_eq!(row(&pool, ids[0]).await, cleared(), "note_declined");
+        .expect("empty the table");
+    for column in ["claim_a", "claim_b"] {
+        let id = store(&mut conn, low, high).await;
+        sqlx::query(&format!(
+            "UPDATE match_candidates SET {column} = $2 WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(middle)
+        .execute(&pool)
+        .await
+        .expect("replace a claim");
+        assert_eq!(row(&pool, id).await, cleared(), "{column}");
+    }
+}
+
+/// The two notes a run writes without a verdict, about a claim sealed after the
+/// run chose the pair: both are stored without the digest, neither is an error.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_note_about_a_sealed_pair_is_stored_without_its_digest(pool: PgPool) {
+    let w = World::new(&pool).await;
+    let [low, middle, high] = w.three(&pool).await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    w.seal(&mut conn, middle).await;
+    let repo = MatchCandidateRepo::new(pool.clone());
+    let run = Uuid::new_v4();
+    let features = || json!({"cos": 0.5});
+
+    let declined = (low, middle);
+    let failed = (middle, high);
+    // Twice: the INSERT, then the row it left.
+    for _ in 0..2 {
+        repo.note_declined(declined, 0.8, features(), run, "digest")
+            .await
+            .expect("note_declined");
+        let runs = repo
+            .note_failed(failed, 0.8, features(), run, "digest")
+            .await
+            .expect("note_failed");
+        assert_eq!(runs, Some(1));
+    }
+    for ((a, b), refusal) in [
+        (declined, DecideOutcome::VerifierDeclined),
+        (failed, DecideOutcome::VerifierFailed),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM match_candidates WHERE claim_a = $1 AND claim_b = $2",
+        )
+        .bind(a)
+        .bind(b)
+        .fetch_one(&pool)
+        .await
+        .expect("the candidate");
+        assert!(!row(&pool, id)
+            .await
+            .1
+            .to_string()
+            .contains("\"digest\":\"d"));
+        assert_eq!(promote(&mut conn, id).await, refusal);
+    }
+    // The readers of the notes answer.
+    assert_eq!(
+        repo.declined(&[declined]).await.expect("declined")[&declined],
+        ""
+    );
+    assert_eq!(
+        repo.failed(&[failed]).await.expect("failed")[&failed].digest,
+        ""
+    );
 }
 
 /// The verifier answers while the claim is being sealed: its words arrive after
@@ -324,6 +556,7 @@ async fn the_542_migration_clears_stored_words_and_its_undo_restores_the_catalog
     let as_a = store(&mut conn, middle, high).await;
     let elsewhere = store(&mut conn, low, high).await;
     drop(conn);
+    let alone = pieces(&pool, &w, middle).await;
     assert_eq!(
         row(&pool, as_b).await,
         kept(),
@@ -334,6 +567,15 @@ async fn the_542_migration_clears_stored_words_and_its_undo_restores_the_catalog
     assert_eq!(row(&pool, as_b).await, cleared(), "sealed as claim_b");
     assert_eq!(row(&pool, as_a).await, cleared(), "sealed as claim_a");
     assert_eq!(row(&pool, elsewhere).await, kept(), "neither end is sealed");
+    assert_cleared_and_refused(&pool, &alone, "542").await;
+    let update = migration
+        .rfind("UPDATE public.match_candidates m")
+        .expect("542's UPDATE");
+    let again = sqlx::raw_sql(&migration[update..])
+        .execute(&pool)
+        .await
+        .expect("the UPDATE again");
+    assert_eq!(again.rows_affected(), 0, "a second run changes no row");
 
     let at = catalog(&pool).await;
     assert_eq!(
@@ -438,7 +680,25 @@ const HANDLERS: &[(&str, &str)] = &[
         "crates/epigraph-cli/src/bin/retire_match_candidates.rs",
         "writes whole rows to the operator's undo file",
     ),
+    ("crates/epigraph-db/src/lib.rs", "re-exports the row's type"),
+    (
+        "crates/epigraph-db/src/repos/mod.rs",
+        "re-exports the row's type",
+    ),
+    // Whole rows of other tables, in a file that also names this one.
+    (
+        "crates/epigraph-db/src/repos/workflow.rs",
+        "whole rows of workflow searches",
+    ),
     // A person's or another program's reason, not the matcher's.
+    (
+        "services/explorer/src/pages/rulings.rs",
+        "a docket recommendation",
+    ),
+    (
+        "services/explorer/src/upstream/rulings.rs",
+        "a docket recommendation",
+    ),
     (
         "crates/epigraph-api/src/routes/edges.rs",
         "an example edge in a test",
@@ -530,15 +790,52 @@ const HANDLERS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Code lines (comments dropped) that name the words or take a whole row.
+/// Whether the code (comments dropped) names the words, the notes made from the
+/// text or the type of a whole row, or reads whole rows and names the table.
 fn handles(source: &str) -> bool {
-    source.lines().map(str::trim_start).any(|l| {
-        !l.starts_with("//")
-            && !l.starts_with('#')
-            && (l.contains("rationale")
-                || l.contains("* FROM match_candidates")
-                || (l.contains("to_jsonb(") && l.contains("match_candidates")))
-    })
+    let code: String = source
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//") && !l.trim_start().starts_with('#'))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    let any = |names: &[&str]| names.iter().any(|n| code.contains(n));
+    any(&[
+        "rationale",
+        "MatchCandidateRow",
+        "_BASIS_KEY",
+        VERDICT_BASIS_KEY,
+        DECLINED_BASIS_KEY,
+        FAILED_BASIS_KEY,
+    ]) || (code.contains("match_candidates")
+        && any(&["to_jsonb(", "row_to_json(", "* FROM", ".*", "RETURNING *"]))
+}
+
+#[test]
+fn the_scan_sees_whole_rows_and_notes() {
+    for (what, source) in [
+        ("the row type", "fn f(rows: Vec<MatchCandidateRow>) {}"),
+        (
+            "a note",
+            "\"SELECT m.features -> 'verdict_basis'\n FROM match_candidates m\"",
+        ),
+        ("a note by its constant", "features.get(FAILED_BASIS_KEY)"),
+        (
+            "a whole row",
+            "\"SELECT to_jsonb(m)\n FROM match_candidates m\"",
+        ),
+        ("the column", "row.verifier_rationale"),
+    ] {
+        assert!(handles(source), "{what}");
+    }
+    for (what, source) in [
+        ("a comment", "// verifier_rationale"),
+        (
+            "other columns",
+            "\"SELECT id, status FROM match_candidates\"",
+        ),
+    ] {
+        assert!(!handles(source), "{what}");
+    }
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -563,8 +860,11 @@ fn every_file_that_handles_the_matchers_words_is_listed() {
     let root = root().canonicalize().expect("the workspace");
     let mut files = Vec::new();
     walk(&root.join("scripts"), &mut files);
-    for krate in std::fs::read_dir(root.join("crates")).expect("crates") {
-        walk(&krate.expect("a crate").path().join("src"), &mut files);
+    walk(&root.join("experiments"), &mut files);
+    for top in ["crates", "services"] {
+        for part in std::fs::read_dir(root.join(top)).expect(top) {
+            walk(&part.expect("a crate").path().join("src"), &mut files);
+        }
     }
     assert!(files.len() > 200, "CONTROL: {} files read", files.len());
     let found: BTreeSet<String> = files

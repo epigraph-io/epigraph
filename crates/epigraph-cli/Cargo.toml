@@ -761,6 +761,8 @@ ndarray = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
+# A paused clock for the waits after rate limits.
+tokio = { workspace = true, features = ["test-util"] }
 # Atlas W6: the contract's fixture levels, for `atlas_layout::fill`'s tests.
 epigraph-atlas-contract = { workspace = true, features = ["check"] }
 sqlx = { workspace = true }

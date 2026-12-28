@@ -181,7 +181,9 @@ pub const CLAIM_VERSIONS_FROZEN: &str = "CVF01";
 /// `EVS01: ` as `42501` (migration 477): a plaintext evidence row of the claim's
 /// own group, inserted under, re-pointed to or re-owned under a sealed claim. Raised by a
 /// trigger any evidence write can reach, and about the claim's state rather than
-/// the caller's authority ([`Answer::Guard`]).
+/// the caller's authority ([`Answer::Guard`]). MCP `update_with_evidence` answers
+/// the same code before the row is written, and says how to give the evidence
+/// without text.
 pub const EVIDENCE_UNDER_SEAL_REFUSED: &str = "EVS01";
 
 /// `EVS02: ` as `42501` (migration 477): an owner change of a sealed claim to a

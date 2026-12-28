@@ -251,6 +251,28 @@ pub fn assessment_slot_perspective(owner: Option<Uuid>) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+/// The evidence slot of one submission without text: `agent`'s, on `claim`,
+/// under the `submission` id the agent chose. The same three give the same
+/// slot, so a repeat finds the first one's BBA; the id itself is not stored,
+/// because its bytes are the caller's own and the claim is sealed.
+#[must_use]
+pub fn submission_slot(claim: Uuid, agent: Uuid, submission: Uuid) -> Uuid {
+    let hash = blake3::hash(
+        format!("epigraph/textless-evidence-slot/v1/{claim}/{agent}/{submission}").as_bytes(),
+    );
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+    Uuid::from_bytes(bytes)
+}
+
+/// The BBA that holds an evidence slot
+/// ([`MassFunctionRepository::evidence_slot_holder`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct SlotHolder {
+    pub id: Uuid,
+    pub retracted: bool,
+}
+
 /// Whether a BBA keyed `(source_agent_id, perspective_id)` would sit in an
 /// assessment slot (see [`assessment_slot_perspective`]). Writers other than
 /// `/claims/:id/assess` refuse such a row.
@@ -1259,6 +1281,46 @@ impl MassFunctionRepository {
         }
         let held: Option<bool> = q.fetch_one(executor).await?;
         Ok(held.unwrap_or(false))
+    }
+
+    /// The BBA `source_agent_id` holds in evidence slot `slot` on `claim_id`,
+    /// on whichever frame it was filed, retracted or not: a retracted
+    /// submission was still made. `None` when `viewer` may not read it.
+    ///
+    /// Ask it after [`Self::lock_claim_for_refold`] in the transaction that
+    /// files the BBA, so that a concurrent call with the same slot is waited
+    /// for and seen.
+    ///
+    /// # Errors
+    /// Returns `DbError::QueryFailed` if the database query fails.
+    #[instrument(skip(executor, viewer))]
+    pub async fn evidence_slot_holder<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &crate::visibility::Viewer,
+        claim_id: Uuid,
+        source_agent_id: Uuid,
+        slot: Uuid,
+    ) -> Result<Option<SlotHolder>, DbError> {
+        let sql = viewer.splice(
+            r#"
+            SELECT id, retracted_at IS NOT NULL AS retracted
+              FROM mass_functions
+             WHERE claim_id = $1 AND source_agent_id = $2
+               AND slot_kind = 'evidence' AND slot_id = $3
+               /* {VISIBILITY:mass_functions} */
+             ORDER BY created_at, id
+             LIMIT 1
+            "#,
+            4,
+        );
+        let mut q = sqlx::query_as::<_, SlotHolder>(&sql)
+            .bind(claim_id)
+            .bind(source_agent_id)
+            .bind(slot);
+        if let Some(g) = viewer.group_bind() {
+            q = q.bind(g);
+        }
+        Ok(q.fetch_optional(executor).await?)
     }
 
     /// Retract ONE mass function (migration 184, ruling R-79): mark it

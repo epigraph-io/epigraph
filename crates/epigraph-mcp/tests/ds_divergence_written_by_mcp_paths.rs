@@ -161,6 +161,7 @@ fn sde(claim: Uuid, frame: Uuid) -> SubmitDsEvidenceParams {
 
 fn uwe(claim: Uuid, data: &str) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         canonical_name: None,
         step_index: None,
         claim_id: claim.to_string(),
