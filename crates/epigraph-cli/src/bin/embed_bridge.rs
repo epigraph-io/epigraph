@@ -24,6 +24,7 @@
 //! - `anthropic` (default) — direct API, requires `ANTHROPIC_API_KEY` or OAuth token
 //! - `mock` — returns empty results (for testing)
 
+use epigraph_cli::enrichment::api_token::ApiToken;
 use epigraph_cli::enrichment::llm_client::{typed_answer, LlmProvider};
 use epigraph_cli::enrichment::rate_limit::create_patient_llm_client;
 use serde::{Deserialize, Serialize};
@@ -567,17 +568,6 @@ async fn main() {
         .map(|w| w[1].as_str())
         .unwrap_or("epigraph");
 
-    // Resolve LLM provider via the kernel registry (interfaces). Built-ins
-    // are installed once from `register_builtin_llm_providers`; private
-    // extensions register themselves earlier in `main`.
-    let llm: std::sync::Arc<dyn LlmProvider> = match create_patient_llm_client(provider) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("ERROR: Failed to resolve LLM provider: {e}");
-            std::process::exit(1);
-        }
-    };
-
     // Before the corpus read and the first model call: without a token every
     // edge would be refused after the calls are paid for.
     let api = if dry_run {
@@ -596,6 +586,21 @@ async fn main() {
                 );
                 std::process::exit(1);
             }
+        }
+    };
+
+    // No wait lasts beyond the token the edges are submitted with.
+    let until = api
+        .as_ref()
+        .and_then(|api| ApiToken::fixed(api.token.clone()).wait_until());
+    // Resolve LLM provider via the kernel registry (interfaces). Built-ins
+    // are installed once from `register_builtin_llm_providers`; private
+    // extensions register themselves earlier in `main`.
+    let llm: std::sync::Arc<dyn LlmProvider> = match create_patient_llm_client(provider, until) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: Failed to resolve LLM provider: {e}");
+            std::process::exit(1);
         }
     };
 

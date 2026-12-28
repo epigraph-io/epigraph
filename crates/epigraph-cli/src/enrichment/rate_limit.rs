@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 
 use super::llm_client::{create_llm_client, LlmError, LlmProvider};
@@ -37,6 +38,8 @@ type Sleep = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 #[derive(Clone)]
 pub struct RateLimitBudget {
     total: Duration,
+    /// No wait lasts beyond this time.
+    until: Option<DateTime<Utc>>,
     sleep: Sleep,
     state: Arc<Mutex<State>>,
 }
@@ -76,9 +79,25 @@ impl RateLimitBudget {
     ) -> Self {
         Self {
             total,
+            until: None,
             sleep: Arc::new(sleep),
             state: Arc::default(),
         }
+    }
+
+    /// The same budget, with every wait over by `until`, if there is one: see
+    /// [`super::api_token::ApiToken::wait_until`].
+    #[must_use]
+    pub fn ending_by(self, until: Option<DateTime<Utc>>) -> Self {
+        Self { until, ..self }
+    }
+
+    /// The waiting time left.
+    fn left(&self, waited: Duration) -> Duration {
+        let left = self.total.saturating_sub(waited);
+        self.until.map_or(left, |until| {
+            left.min((until - Utc::now()).to_std().unwrap_or_default())
+        })
     }
 
     fn state(&self) -> State {
@@ -118,7 +137,7 @@ impl RateLimitBudget {
         };
         let next = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let left = self.total.saturating_sub(state.waited);
+            let left = self.left(state.waited);
             let next = (!state.used_up)
                 .then(|| {
                     next_wait(
@@ -142,7 +161,11 @@ impl RateLimitBudget {
         let Some(wait) = next else {
             eprintln!(
                 "  Rate limited ({stated}): the next wait does not fit the budget ({waited}s of \
-                 {total}s used). No further model call in this run."
+                 {total}s used{}). No further model call in this run.",
+                match self.until {
+                    Some(_) => ", and the wait must end while the API token is good",
+                    None => "",
+                }
             );
             return false;
         };
@@ -208,13 +231,19 @@ fn next_wait(stated_secs: u64, before: u32, left: Duration, chance: f64) -> Opti
 }
 
 /// [`create_llm_client`], with the default budget for rate limits. For a program
-/// that asks batch after batch.
+/// that asks batch after batch. No wait lasts beyond `until`: a program that then
+/// writes with an API token passes its
+/// [`wait_until`](super::api_token::ApiToken::wait_until).
 ///
 /// # Errors
 /// Those of [`create_llm_client`].
-pub fn create_patient_llm_client(provider: &str) -> Result<Arc<dyn LlmProvider>, LlmError> {
+pub fn create_patient_llm_client(
+    provider: &str,
+    until: Option<DateTime<Utc>>,
+) -> Result<Arc<dyn LlmProvider>, LlmError> {
     let llm = create_llm_client(provider)?;
-    Ok(Arc::new(PatientLlm::new(llm, RateLimitBudget::default())))
+    let budget = RateLimitBudget::default().ending_by(until);
+    Ok(Arc::new(PatientLlm::new(llm, budget)))
 }
 
 /// A provider whose calls wait out rate limits within a [`RateLimitBudget`].
@@ -329,6 +358,21 @@ mod tests {
         fresh.answered();
         assert!(fresh.wait(1).await);
         assert!(fresh.waited() < Duration::from_secs(5), "{fresh:?}");
+    }
+
+    /// Whichever ends first counts, the budget or the time it is given.
+    #[tokio::test]
+    async fn no_wait_lasts_beyond_the_time_given() {
+        for (stated, minutes, waits) in [(400, Some(10), true), (700, Some(10), false)] {
+            let until = minutes.map(|m| Utc::now() + chrono::Duration::minutes(m));
+            let budget = budget(1_200).0.ending_by(until);
+            assert_eq!(budget.wait(stated).await, waits, "{stated}");
+        }
+        let past = Some(Utc::now() - chrono::Duration::minutes(1));
+        assert!(!budget(1_200).0.ending_by(past).wait(0).await);
+        let far = Some(Utc::now() + chrono::Duration::hours(9));
+        assert!(!budget(1_200).0.ending_by(far).wait(1_201).await);
+        assert!(budget(1_200).0.ending_by(None).wait(1_200).await);
     }
 
     #[tokio::test]

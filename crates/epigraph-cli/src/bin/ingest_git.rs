@@ -729,6 +729,21 @@ impl CommitEnricher for LlmEnricher {
     }
 }
 
+/// The model client of an enriching run. It waits out rate limits, but not beyond
+/// the end of the token the commits are then submitted with.
+fn enrichment_client(
+    provider: &str,
+    args: &Args,
+) -> Result<
+    std::sync::Arc<dyn epigraph_cli::enrichment::llm_client::LlmProvider>,
+    epigraph_cli::enrichment::llm_client::LlmError,
+> {
+    use epigraph_cli::enrichment::{api_token::ApiToken, rate_limit::create_patient_llm_client};
+    let token = args.token.clone().filter(|_| !args.dry_run);
+    let until = token.and_then(|token| ApiToken::fixed(token).wait_until());
+    create_patient_llm_client(provider, until)
+}
+
 /// Which enricher to use (selected via CLI flag)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnricherMode {
@@ -3231,8 +3246,9 @@ async fn main() {
     let enricher: Box<dyn CommitEnricher> = match args.enricher {
         EnricherMode::Noop => Box::new(NoopEnricher),
         EnricherMode::Llm => {
-            let client = epigraph_cli::enrichment::rate_limit::create_patient_llm_client(
+            let client = enrichment_client(
                 &std::env::var("ENRICHMENT_LLM_PROVIDER").unwrap_or_else(|_| "epigraph".into()),
+                &args,
             )
             .unwrap_or_else(|e| {
                 eprintln!("Failed to create LLM client: {e}");
