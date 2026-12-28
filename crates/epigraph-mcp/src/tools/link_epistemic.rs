@@ -534,9 +534,16 @@ pub(crate) async fn wire_link_belief(
         let already_wired = if was_created {
             Some(false)
         } else {
-            MassFunctionRepository::exists_for_edge(&mut *probe, viewer, edge_id)
-                .await
-                .ok()
+            match MassFunctionRepository::exists_for_edge(&mut *probe, viewer, edge_id).await {
+                // The fact is wired on another edge that states it.
+                Ok(false) => {
+                    EdgeRepository::counted_repeat_locked_conn(&mut probe, viewer, edge_id)
+                        .await
+                        .ok()
+                        .map(|repeat| repeat.is_some())
+                }
+                own => own.ok(),
+            }
         };
         probe.rollback().await.map_err(internal_error)?;
         (in_force, already_wired)

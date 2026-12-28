@@ -1249,6 +1249,85 @@ async fn one_act_runs_only_after_its_confirmation(pool: PgPool) {
     );
 }
 
+/// The ceremonies end to end (a passkey enrolled, a ticket opened, confirmed
+/// and redeemed, an act proposed over REST and over MCP, one confirmed, the
+/// elevation ended) log each ticket, session, act and enrollment by its tag:
+/// no line, and no span a line stands in, shows an id. The tag is the one SQL
+/// computes (docs/deploy.md).
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_log_names_a_ceremony_by_its_tag(pool: PgPool) {
+    use tracing_subscriber::fmt::format::FmtSpan;
+
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_span_events(FmtSpan::NEW)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    let s = spawn(&pool).await;
+    let mut auth = SoftAuthenticator::new(MODEL);
+    let p = custodian(&pool, &s, "P", &mut auth).await;
+    let (_, elevated) = sudo(&pool, &s, &p, &mut auth).await;
+    let propose = json!({"kind": "passkey.register",
+                         "args": {"person": p.person.to_string(), "label": null,
+                                  "reason": "a second key"},
+                         "reason": "a second key"});
+    let (status, body) = s
+        .post("/api/v1/admin/acts", Some(&elevated), &propose)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let act = body["act_id"].as_str().unwrap().to_string();
+    let answer = s.call(&elevated, "propose_admin_act", propose).await;
+    assert!(served(&answer), "{answer}");
+    let (status, options) = s
+        .post(&format!("/elevate/act/{act}/challenge"), None, &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let assertion = auth.authenticate(ORIGIN, options).await;
+    let (status, body) = s
+        .post(&format!("/elevate/act/{act}/assert"), None, &assertion)
+        .await;
+    assert_eq!(status, StatusCode::OK, "confirmation: {body}");
+    let (status, body) = s
+        .post("/api/v1/elevation/end", Some(&elevated), &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ended"], true, "{body}");
+    drop(guard);
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).expect("utf-8");
+
+    let ids: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT kind, id::text, left(encode(sha256(convert_to(id::text, 'UTF8')), 'hex'), 12) \
+           FROM (SELECT 'ticket' AS kind, id FROM elevation_tickets \
+                 UNION ALL SELECT 'session', id FROM elevation_sessions \
+                 UNION ALL SELECT 'act', id FROM pending_admin_acts \
+                 UNION ALL SELECT 'enrollment', id FROM passkey_enrollments) i",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the ceremonies' ids");
+    assert_eq!(ids.len(), 5, "CALIBRATION: one of each, two acts: {ids:?}");
+    for (kind, _, tag) in &ids {
+        assert!(
+            log.contains(&format!("{kind}={tag}")),
+            "CALIBRATION: the {kind} is logged by its tag {tag}:\n{log}"
+        );
+    }
+    let shown: Vec<&str> = log
+        .lines()
+        .filter(|l| ids.iter().any(|(_, id, _)| l.contains(id.as_str())))
+        .collect();
+    assert!(
+        shown.is_empty(),
+        "lines that show an id:\n{}",
+        shown.join("\n")
+    );
+}
+
 // =====================================================================
 // 6. After unsudo, expiry or de-registration, P equals C again
 // =====================================================================

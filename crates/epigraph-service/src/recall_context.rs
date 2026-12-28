@@ -1387,7 +1387,8 @@ pub async fn recall_with_context_core(
                 }
                 read = host.read_as(viewer, "recall_with_context").await?;
             }
-            _ => tracing::warn!("rerank requested but RERANK_API_KEY absent/disabled; flat order"),
+            Some(Err(e)) => tracing::warn!("rerank not possible, using flat order: {e}"),
+            None => tracing::warn!("rerank requested but RERANK_API_KEY absent; flat order"),
         }
     }
     // Stage 4.6: the `min_truth` belief floor, over the WHOLE ranked pool and

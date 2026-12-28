@@ -1183,7 +1183,8 @@ pub async fn apply_after_widening(
     trigger: &CascadeTrigger,
     limit: usize,
 ) -> CascadeStatus {
-    walk_after_widening(admin, admin_viewer, trigger, limit, false).await
+    let one_pass = None::<fn(&CascadeReport, usize)>;
+    walk_after_widening(admin, admin_viewer, trigger, limit, one_pass).await
 }
 
 /// The most claims one transaction of [`follow_operator_move`] locks and
@@ -1196,24 +1197,29 @@ const MAX_FOLLOW_DOWNSTREAM: usize = 250;
 /// replay's own passes ([`apply_after_widening`]), one after the other. Call it
 /// on the maintenance connection right after the batch has committed, outside any
 /// transaction. What it does not finish, or a command that dies before it leaves,
-/// is the scheduled replay's: the record is the same.
+/// is the scheduled replay's: the record is the same. `each_part` is called after
+/// each part but the last, with what is done and how many claims are left to go on
+/// from.
 pub async fn follow_operator_move(
     admin: &mut sqlx::PgConnection,
     admin_viewer: &Viewer,
     act_event_id: Uuid,
+    each_part: impl FnMut(&CascadeReport, usize),
 ) -> CascadeStatus {
     let trigger = CascadeTrigger::new(CascadeCause::Widening, None, None, act_event_id, None);
-    walk_after_widening(admin, admin_viewer, &trigger, MAX_FOLLOW_DOWNSTREAM, true).await
+    let limit = MAX_FOLLOW_DOWNSTREAM;
+    walk_after_widening(admin, admin_viewer, &trigger, limit, Some(each_part)).await
 }
 
-/// [`apply_after_widening`]; with `all_passes`, a pass that leaves something is
-/// followed by the next one.
+/// [`apply_after_widening`]; with `each_part`, a pass that leaves something is
+/// followed by the next one, and `each_part` is told what is done and how many
+/// claims are left to go on from.
 async fn walk_after_widening(
     admin: &mut sqlx::PgConnection,
     admin_viewer: &Viewer,
     trigger: &CascadeTrigger,
     limit: usize,
-    all_passes: bool,
+    mut each_part: Option<impl FnMut(&CascadeReport, usize)>,
 ) -> CascadeStatus {
     let mut report = CascadeReport::default();
     loop {
@@ -1226,14 +1232,17 @@ async fn walk_after_widening(
                 add_pass(&mut report, pass);
                 continue;
             }
-            Ok((pass, WalkEnd::Part)) if all_passes => {
-                add_pass(&mut report, pass);
-                continue;
-            }
-            Ok((pass, WalkEnd::Part)) => (
-                pass,
-                "a part of the repair committed; the next replay goes on from it",
-            ),
+            Ok((pass, WalkEnd::Part(left))) => match each_part.as_mut() {
+                Some(tell) => {
+                    add_pass(&mut report, pass);
+                    tell(&report, left);
+                    continue;
+                }
+                None => (
+                    pass,
+                    "a part of the repair committed; the next replay goes on from it",
+                ),
+            },
             Ok((pass, WalkEnd::Waits)) => (
                 pass,
                 "the repair waits for client transactions that were open when a value changed",
@@ -1279,8 +1288,8 @@ enum WalkEnd {
     Settled,
     /// The walk ended, and another one is to follow.
     Again,
-    /// The pass left claims to the next one.
-    Part,
+    /// The pass left so many claims to the next one to go on from.
+    Part(usize),
     /// Client transactions have to end first.
     Waits,
 }
@@ -1378,7 +1387,11 @@ async fn walk_once(
     };
     record_progress(&mut tx, trigger, &progress, Some(&pass.report)).await?;
     tx.commit().await?;
-    let end = if part { WalkEnd::Part } else { WalkEnd::Again };
+    let end = if part {
+        WalkEnd::Part(progress.next.len())
+    } else {
+        WalkEnd::Again
+    };
     Ok((pass.report, end))
 }
 

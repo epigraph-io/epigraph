@@ -759,6 +759,36 @@ pub async fn widening_progress<'e, E: sqlx::PgExecutor<'e>>(
         })
 }
 
+/// The claims that give one of `holders` a BBA over an edge while a widening act
+/// has yet to derive that edge anew, as `(source, holder)`: the BBA is of the
+/// value the source had for other readers. `except` are sources to leave out.
+/// An act has claims to follow until its repair is recorded as applied, also
+/// where it failed or was retired: those it moved and those a record of its
+/// progress names, which an operator's batch begins with. A claim a plan's revert
+/// gave back as the plan had taken it ([`unchanged_while_held`]) is none of them.
+/// A walk that is only to be repeated counts too, since a client may have
+/// committed a BBA of the earlier value meanwhile.
+///
+/// The rule is the database's (`epigraph_unfollowed_feeders`, migration 555). The
+/// maintenance connection gets every pair; a caller's own session those of the
+/// holders it writes, over sources and edges it reads.
+///
+/// # Errors
+/// `DbError::QueryFailed` on a failed query.
+pub async fn unfollowed_feeders(
+    conn: &mut sqlx::PgConnection,
+    holders: &[Uuid],
+    except: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT source_id, holder_id FROM public.epigraph_unfollowed_feeders($1, $2) ORDER BY 1, 2",
+    )
+    .bind(holders)
+    .bind(except)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
 /// `opn AS (...)`: the open client transactions that can have written a claim or
 /// a BBA, or hold a row a repair locks, by id and server process. Such a
 /// transaction has an id of its own and holds a lock on `claims`, `edges` or

@@ -113,6 +113,92 @@ async fn the_repository_insert_stores_the_kind_on_the_app_role(pool: PgPool) {
     assert!(matches!(err, DbError::DuplicateKey { .. }), "{err:?}");
 }
 
+/// A public identifier whose key another row holds records the key it stands for
+/// and is found by it on the application role. Only a public row of the
+/// server's kind counts, for that key alone, and the first one stored.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_public_identifier_is_found_by_the_key_it_stands_for(pool: PgPool) {
+    let app = viewer_fixture::downgraded_pool(&pool, "epigraph_app").await;
+    let (_, group) = viewer_fixture::seed_agent_with_group(&pool, "stands-for").await;
+    let key = |name: &str| epigraph_crypto::did_key::group_author_key(None, name);
+    let mut conn = app.acquire().await.expect("acquire");
+    let wanted = key("Linnea Varga");
+    let agent = || Agent::new(wanted, Some("Linnea Varga".to_string()));
+    let find = |key: [u8; 32]| {
+        let app = app.clone();
+        async move {
+            let mut conn = app.acquire().await.expect("acquire");
+            AgentRepository::public_identifier_conn(&mut conn, &key)
+                .await
+                .expect("find")
+        }
+    };
+    let properties = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT properties FROM agents WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("properties")
+        }
+    };
+
+    let own = AgentRepository::create_public_identifier_conn(&mut conn, agent())
+        .await
+        .expect("under its own key");
+    assert_eq!(find(wanted).await, Some(own));
+    assert_eq!(properties(own).await, serde_json::json!({}));
+
+    // The row that holds the key becomes a group's.
+    let narrow = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE agents SET scope_group_id = $2, scoped_name_key = $3 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(group)
+            .bind(id.as_bytes().repeat(2))
+            .execute(&pool)
+            .await
+            .expect("narrow");
+        }
+    };
+    narrow(own).await;
+    assert_eq!(find(wanted).await, None);
+    let stands = AgentRepository::create_public_identifier_conn(&mut conn, agent())
+        .await
+        .expect("under a fresh key");
+    assert_eq!(find(wanted).await, Some(stands));
+    assert_eq!(find(key("Linnea Vargo")).await, None);
+    let record = serde_json::json!({
+        epigraph_db::repos::agent::STANDS_FOR_KEY: hex::encode(wanted)
+    });
+    assert_eq!(properties(stands).await, record);
+
+    let later = AgentRepository::create_public_identifier_conn(&mut conn, agent())
+        .await
+        .expect("a second one");
+    assert_eq!(find(wanted).await, Some(stands), "the first one stored");
+    narrow(stands).await;
+    // Asked by a session that reads every row, so that not row security but the
+    // lookup leaves the group's node out.
+    let mut all = pool.acquire().await.expect("acquire");
+    let found = AgentRepository::public_identifier_conn(&mut all, &wanted)
+        .await
+        .expect("find");
+    assert_eq!(found, Some(later), "a group's node is not public");
+    sqlx::query("UPDATE agents SET key_kind = 'ed25519' WHERE id = $1")
+        .bind(later)
+        .execute(&pool)
+        .await
+        .expect("another kind");
+    assert_eq!(find(wanted).await, None, "a signer is no identifier");
+}
+
 /// 161's re-runnable `epigraph_backfill_legacy_agent_keys()` gives every agent
 /// without one an ACTIVE `identity-legacy` row, an ATTESTED key that
 /// `verify_claim` binds signatures to. Since 230 it skips a seed-derived agent

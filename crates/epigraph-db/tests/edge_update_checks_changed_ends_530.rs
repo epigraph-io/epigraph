@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 const FILE: &str = "migrations/530_edge_update_checks_changed_ends.sql";
 const UNDO: &str = "docs/runbooks/530-undo.sql";
+/// 538 hides rows that edges name, so 530's undo is refused while it is applied.
+const UNDO_538: &str = "docs/runbooks/538-undo.sql";
 const REFUSED: Option<&str> = Some("23503");
 
 type End<'a> = (Uuid, &'a str);
@@ -183,6 +185,7 @@ async fn an_edge_with_an_unread_or_missing_end_can_be_ended_and_edited(pool: PgP
     let app = scoped(&pool).await;
     let viewer = Viewer::resolve(&pool, agent).await.expect("viewer");
 
+    apply(&pool, UNDO_538).await.expect("538's undo");
     for (body, file, expected) in [("001", UNDO, REFUSED), ("530", FILE, None)] {
         apply(&pool, file).await.expect(body);
         for (n, e) in edges.into_iter().enumerate() {
@@ -536,6 +539,7 @@ async fn catalog(pool: &PgPool) -> Vec<String> {
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_undo_returns_001s_body_and_the_file_puts_530_back(pool: PgPool) {
     let head = catalog(&pool).await;
+    apply(&pool, UNDO_538).await.expect("538's undo");
     for run in ["first", "second"] {
         apply(&pool, UNDO).await.expect(run);
         let undone = catalog(&pool).await;

@@ -766,9 +766,26 @@ impl fmt::Display for BatchError {
                 }
                 Ok(())
             }
-            Self::Db(e) => write!(f, "{e:#}"),
+            Self::Db(e) => {
+                write!(f, "{e:#}")?;
+                if lost_a_lock(e) {
+                    f.write_str(RUN_AGAIN)?;
+                }
+                Ok(())
+            }
         }
     }
+}
+
+/// What a batch that lost a lock to another session says besides.
+const RUN_AGAIN: &str = " (another session held rows this batch needs; nothing of the batch was \
+                         kept: run the command again)";
+
+/// Whether PostgreSQL ended the batch as a deadlock's victim or for a lock it
+/// waited too long for. The engine's errors carry the message only.
+fn lost_a_lock(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    text.contains("deadlock detected") || text.contains("due to lock timeout")
 }
 
 impl From<anyhow::Error> for BatchError {
@@ -1558,4 +1575,22 @@ pub fn validate(opts: &Options) -> anyhow::Result<()> {
         bail!("--batch-size must be at least 1");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BatchError;
+
+    #[test]
+    fn a_batch_that_lost_a_lock_says_to_run_the_command_again() {
+        for (message, again) in [
+            ("claim 1: deadlock detected", true),
+            ("canceling statement due to lock timeout", true),
+            ("canceling statement due to statement timeout", false),
+        ] {
+            let said = BatchError::from(anyhow::anyhow!("{message}")).to_string();
+            assert!(said.starts_with(message), "{said}");
+            assert_eq!(said.contains("run the command again"), again, "{said}");
+        }
+    }
 }

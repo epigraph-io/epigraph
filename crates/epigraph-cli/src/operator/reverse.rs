@@ -666,6 +666,8 @@ pub struct Report {
     /// Restrict and regroup manifests: claims whose belief follows the readers a
     /// claim has again, counted per batch.
     pub beliefs_refolded: usize,
+    /// What of that the maintenance replay has to do.
+    pub beliefs_left: super::BeliefsLeft,
     pub batch_failures: Vec<(usize, String)>,
     /// Hide manifests: rows unpinned and put back on their prior tenancy.
     pub evidence_unhidden: usize,
@@ -1081,6 +1083,7 @@ pub async fn run(
     if report.beliefs_refolded > 0 {
         let what = if opts.apply { "refolded" } else { "to refold" };
         writeln!(out, "  beliefs {what}: {}", report.beliefs_refolded)?;
+        report.beliefs_left.write(out)?;
     }
     if report.clustering_followed > 0 {
         writeln!(

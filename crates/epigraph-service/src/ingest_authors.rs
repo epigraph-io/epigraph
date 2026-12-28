@@ -787,7 +787,6 @@ pub async fn resolve_document_authors(
     writer: Uuid,
     paper_id: Uuid,
     tool_name: &'static str,
-    paper_title: &str,
 ) -> Result<Vec<ResolvedAuthor>, ServiceError> {
     let orcids = parse_author_orcids(authors)?;
     let explicit = check_explicit_author_ids(conn, authors, writer).await?;
@@ -1097,8 +1096,7 @@ pub async fn resolve_document_authors(
         if author.is_placeholder() {
             if !author.name.trim().is_empty() {
                 tracing::warn!(
-                    paper = %paper_title,
-                    name = %author.name,
+                    paper = %paper_id,
                     author_index = idx,
                     "{tool_name}: dropping placeholder author name"
                 );

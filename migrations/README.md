@@ -5078,8 +5078,8 @@ restart.
   body field) first refuses an author the caller may not name, with the claims trigger's own
   codes (`AgentRepository::author_naming`; `OPL02` for another human's agent, before any team is
   read), so the refusals cannot list another human's agent's teams on an armed database. Not
-  changed: 081's privatization triggers still count raw admin rows (the API and job checks now
-  refuse a lapsed admin first). Pinned by `epigraph-db/tests/membership_definers_bound.rs` (the
+  changed: 081's privatization triggers (the API and job checks
+  refuse a lapsed admin first; 541 moves the triggers onto the same roster). Pinned by `epigraph-db/tests/membership_definers_bound.rs` (the
   operator arm, 209 on the app role, the viewer resolve and the visibility resolution on the
   app role, the lapsed admin's predicate, re-key mark and privatization checks, the undo and
   the precondition), `live_memberships_principal_bound.rs` (the flipped residual test, the
@@ -6046,8 +6046,8 @@ the commit that closes it. No block is open.
   `epigraph_app`: INSERT and UPDATE on `source_digest` only (255's ratchet holds the role to INSERT
   on every column but `licence`; the ingest walk sets the digest through
   `PaperRepository::set_source_digest_if_null`, whose UPDATE is guarded on `IS NULL` and reports a
-  different stored value instead of meeting the trigger). First writer wins on a PUBLIC row, as for
-  the fill-only title (246's `papers_update` admits any session there). Operator correction: as the
+  different stored value instead of meeting the trigger). First writer wins, as for
+  the fill-only title; since 543 only a writer of the row's owner group records one. Operator correction: as the
   migration login, disable the trigger, UPDATE, re-enable, in one transaction. Pinned by
   `epigraph-db/tests/papers_source_digest_377.rs` (the application role sets a NULL digest on its
   own paper, the same value is a no-op, another is reported and kept; PSD01 for a move or a clear
@@ -8560,6 +8560,46 @@ the commit that closes it. No block is open.
   before the binaries built with it, and replace every older binary in the same window. Policy DDL
   under `lock_timeout = '3s'` (a busy table fails the migration fast; re-run it). **Validated on
   throwaway databases only.**
+
+- **541**: `privatization_guards_count_live_admins` (follow-up audit row 4). 081's two guards on
+  `privatization_plans` (`epigraph_privatization_plan_guard`, `epigraph_privatization_approver_guard`)
+  read 273's `epigraph_group_live_roster(target_group_id)`, the roster the API route and the dispatch
+  check read, so an admin row that is still stored but has lapsed counts for neither the two other
+  admins nor the approver. The roster is a subset of the rows read before, so nobody gains a right.
+  Every other check, its order, the texts, the codes, the owners and the grants are unchanged; the
+  `search_path` is `pg_catalog, pg_temp`. Refuses (55000) over any bodies but 081's. Pinned by
+  `epigraph-db/tests/privatization_live_admins.rs`. Undo: `docs/runbooks/541-undo.sql` (md5-guarded,
+  idempotent), BEFORE `273-undo.sql` and `271-undo.sql`. **Deploy order:** after 271 and 273; none
+  against the binaries. **Validated on throwaway databases only.**
+
+- **542**: `matcher_words_of_sealed_claims` (follow-up audit row 250d). A BEFORE trigger on
+  `match_candidates` (`epigraph_match_candidate_sealed_words`, a definer body owned by
+  `epigraph_maintenance`) stores a candidate without the verifier's rationale and without the text
+  digests in its notes when either claim is sealed, after waiting for a seal in progress; one UPDATE
+  does the same to the candidates of claims sealed already, and changes nothing on a second run.
+  `declined_basis` and `failed_basis` stay, with an empty digest, so a promotion is refused as before.
+  The write itself goes through: verdict, score, status and the scorer's features are stored. A seal
+  clears the words itself
+  (`MatchCandidateRepo::clear_words_of_sealed_conn`). Pinned by
+  `epigraph-db/tests/matcher_text_of_sealed_claims.rs`. Undo: `docs/runbooks/542-undo.sql`
+  (md5-guarded, idempotent); it brings no words back. **Deploy order:** none against the binaries;
+  after a seal by an older binary, run the UPDATE again. **Validated on throwaway databases only.**
+
+- **543**: `papers_update_owner_writes` (backlog 9491240b). 246's `papers_update` policy with its
+  `WITH CHECK` on the groups the session WRITES, the rule `papers_insert` and `papers_delete_owner`
+  already have. `USING` stays on the groups it reads, because row security applies it to
+  `SELECT ... FOR UPDATE` too: a second team's ingest of a public document must find and lock the
+  shared row, and changes nothing in it. `PaperRepository::get_or_create_stored` fills a missing
+  title or journal, and `set_source_digest_if_null` records a digest, only where the session writes
+  the owner group; elsewhere they return the row as it is, still locked. A paper owned by the world
+  group has no writer but a maintenance session. The definers that write papers (255, 376, 406, 517)
+  keep the maintenance arm. Refuses (55000) over any policy but 246's. Pinned by
+  `epigraph-db/tests/papers_update_policy_543.rs` (each kind of session against each kind of paper,
+  the lock, the list of SQL functions that write papers, the undo) and
+  `epigraph-mcp/tests/paper_tenancy_app_role.rs`. Undo: `docs/runbooks/543-undo.sql` (idempotent),
+  BEFORE `246-undo.sql`. **Deploy order:** the binaries first or together; an older one's public
+  ingest onto another group's paper is refused (42501, nothing written). **Validated on throwaway
+  databases only.**
 
 - **554**: `named_evidence_owner` (backlog burndown E-12). A writer can record evidence for a team on
   a public claim the team does not own. An INSERT into `evidence` with `owner_group_id` and without

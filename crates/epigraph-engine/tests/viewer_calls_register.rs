@@ -537,6 +537,14 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
         "settle_rederived",
         &["is_compound_target"],
     ),
+    // maintenance: which claims that feed the ones this pass locks were moved by
+    // another act whose refold is still to come; the pass derives their edges'
+    // masses anew.
+    (
+        "retraction_cascade.rs",
+        "lock_replay_pass",
+        &["admin_cascade::unfollowed_feeders"],
+    ),
     // maintenance: the act's own audit row (which claims it moved, and when),
     // and for a plan's revert which claims nobody changed while the plan held
     // them, read by the replay on the maintenance connection.
@@ -715,8 +723,17 @@ const REVIEWED_CALLS: &[(&str, &str, &[&str])] = &[
             "ScopedBeliefRepository::delete_folds_of_claim",
             "admin_cascade::record_operator_move",
             "admin_cascade::unchanged_while_held",
+            "admin_cascade::unfollowed_feeders",
             "may_count",
         ],
+    ),
+    // session: which claims feeding the act's another act has yet to follow up.
+    // Migration 555's definer answers for the session it runs in: a caller hears
+    // only of holders it writes, over sources, edges and BBAs it reads.
+    (
+        "visibility_act.rs",
+        "refold_for_new_audience",
+        &["admin_cascade::unfollowed_feeders"],
     ),
     // session: clears, then reads, the transaction setting migration 476's act
     // leaves its author report in. The names it adds are read on the caller's

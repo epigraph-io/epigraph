@@ -277,12 +277,17 @@ async fn the_app_role_still_registers_and_fills_papers(pool: PgPool) {
     )
     .await
     .expect("get_or_create inserts on the application role");
-    // ... and an existing row whose NULL title it fills (the UPDATE arm).
-    let bare: Uuid = sqlx::query_scalar("INSERT INTO papers (doi) VALUES ($1) RETURNING id")
-        .bind("10.9999/t67-bare")
-        .fetch_one(&pool)
-        .await
-        .expect("seed bare paper");
+    // ... and an existing row of its group whose NULL title it fills (the
+    // UPDATE arm; migration 543 leaves another group's row as it is).
+    let bare: Uuid = sqlx::query_scalar(
+        "INSERT INTO papers (doi, visibility, owner_group_id) VALUES ($1, 'public', $2) \
+         RETURNING id",
+    )
+    .bind("10.9999/t67-bare")
+    .bind(group)
+    .fetch_one(&pool)
+    .await
+    .expect("seed bare paper");
     let hit = PaperRepository::get_or_create(
         &mut app.acquire().await.expect("acquire"),
         "10.9999/t67-bare",

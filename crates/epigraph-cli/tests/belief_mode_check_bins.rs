@@ -2023,3 +2023,37 @@ async fn restore_edge_factors_leaves_each_committed_batch_on_disk(pool: PgPool) 
         rows_pre
     );
 }
+
+/// A flag of the run's own that is not Unicode is refused by name before the
+/// API or the database is reached, dry run and `--allow-mode-skew` included:
+/// which mode was meant is unknown.
+#[cfg(unix)]
+#[test]
+fn a_flag_that_is_not_unicode_refuses_every_run() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (api, hits) = fixture_health_counted(health_with(legacy_modes()));
+    for args in [&["--dry-run"][..], &["--allow-mode-skew"]] {
+        let out = Command::new(BACKFILL_FACTORS)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("DATABASE_URL", "postgres://nobody:nothing@127.0.0.1:1/nope")
+            .env("EPIGRAPH_API_URL", &api)
+            .env(
+                "EPIGRAPH_COMPOUND_WRITE_GUARD",
+                std::ffi::OsStr::from_bytes(b"refuse\xff"),
+            )
+            .args(args)
+            .current_dir(std::env::temp_dir())
+            .output()
+            .expect("run the binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), REFUSED, "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(
+                "EPIGRAPH_COMPOUND_WRITE_GUARD is set, but its value is not valid Unicode"
+            ),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the API was asked");
+}

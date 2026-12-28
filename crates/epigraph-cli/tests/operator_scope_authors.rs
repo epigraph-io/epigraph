@@ -1222,6 +1222,10 @@ async fn an_author_credited_only_on_claims_is_narrowed_and_restored(pool: PgPool
     credit(&pool, by(authored), "AUTHORED", on(step)).await;
     let attributed = author(&pool, "Cedany Thorne").await;
     credit(&pool, on(step), "ATTRIBUTED_TO", by(attributed)).await;
+    // Under the name's own key, as a public workflow stores its author.
+    let own = epigraph_crypto::did_key::group_author_key(None, "Maren Tolliver");
+    let own_key = author_under(&pool, "Maren Tolliver", own).await;
+    credit(&pool, by(own_key), "asserts", on(step)).await;
 
     let with_public = author(&pool, "Ludo Marsh").await;
     let with_theirs = author(&pool, "Piers Holloway").await;
@@ -1255,7 +1259,7 @@ async fn an_author_credited_only_on_claims_is_narrowed_and_restored(pool: PgPool
     let group = g.to_string();
     let dry = run_with(&["scope-authors", "--group", &group], &dsn);
     assert_eq!(dry.code, 0, "{}", dry.show());
-    for id in [asserted, authored, attributed] {
+    for id in [asserted, authored, attributed, own_key] {
         assert!(
             dry.stdout.contains(&format!("narrow: node {id}")),
             "{}",
@@ -1291,7 +1295,7 @@ async fn an_author_credited_only_on_claims_is_narrowed_and_restored(pool: PgPool
     let before = node(&pool, asserted).await;
     let read = digest(&group, "10", &dsn);
     let manifest = scratch("credited.jsonl");
-    let r = run_with(&apply_args(&group, "3", &read, &manifest), &dsn);
+    let r = run_with(&apply_args(&group, "4", &read, &manifest), &dsn);
     assert_eq!(r.code, 0, "{}", r.show());
     let (scope, scoped_key, ..) = node(&pool, asserted).await;
     assert_eq!(scope, Some(g));

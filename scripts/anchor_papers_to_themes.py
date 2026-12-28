@@ -185,7 +185,7 @@ def judge_via_claude(paper_text: str, label: str, description: str) -> dict:
     text = text.strip().strip("`").lstrip("json").strip()
     parsed = json.loads(text)
     if parsed.get("verdict") not in {"yes", "maybe", "no"}:
-        raise RuntimeError(f"bad verdict: {parsed}")
+        raise RuntimeError(f"bad verdict in an answer of {len(text)} characters")
     return parsed
 
 

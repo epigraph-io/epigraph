@@ -18,6 +18,10 @@
 //! - the drain is bounded: a request still in flight when the grace ends
 //!   does not hold the exit, which comes no sooner than the grace.
 //!
+//! It also starts the binary on every broken TLS setting and requires a refusal
+//! that names the variable, never plain HTTP. (`boot_tls_unbuilt.rs`: a build
+//! without the feature.)
+//!
 //! Run: `cargo test -p epigraph-api --features tls --test boot_tls_served`.
 //!
 //! Verified to fail: serving the TLS path with `into_make_service()` (no
@@ -32,6 +36,7 @@ mod served;
 #[path = "viewer_fixture.rs"]
 mod fixture;
 
+use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,12 +77,15 @@ fn p256_key() -> PKey<Private> {
 }
 
 /// A certificate for `subject_key`: a CA when `issuer` is `None`, else a leaf
-/// for `localhost` signed by `issuer`.
+/// for `localhost` signed by `issuer`. Valid over `days` from now.
 fn cert(
     cn: &str,
     subject_key: &PKeyRef<Private>,
     issuer: Option<(&X509, &PKeyRef<Private>)>,
+    days: (i64, i64),
 ) -> X509 {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    let day = |d: i64| Asn1Time::from_unix(now + d * 86_400).unwrap();
     let mut serial = BigNum::new().unwrap();
     serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
     let mut b = X509::builder().unwrap();
@@ -86,10 +94,8 @@ fn cert(
         .unwrap();
     b.set_subject_name(&name(cn)).unwrap();
     b.set_pubkey(subject_key).unwrap();
-    b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    b.set_not_after(&Asn1Time::days_from_now(2).unwrap())
-        .unwrap();
+    b.set_not_before(&day(days.0)).unwrap();
+    b.set_not_after(&day(days.1)).unwrap();
     let signing_key = match issuer {
         Some((ca, ca_key)) => {
             b.set_issuer_name(ca.subject_name()).unwrap();
@@ -120,10 +126,15 @@ struct Pki {
 
 impl Pki {
     fn new() -> Self {
+        Self::valid_over((0, 2))
+    }
+
+    /// A pair whose leaf is valid over `days` from now.
+    fn valid_over(days: (i64, i64)) -> Self {
         let ca_key = p256_key();
-        let root = cert("epigraph tls boot test root", &ca_key, None);
+        let root = cert("epigraph tls boot test root", &ca_key, None, (0, 2));
         let leaf_key = p256_key();
-        let leaf = cert("localhost", &leaf_key, Some((&root, &ca_key)));
+        let leaf = cert("localhost", &leaf_key, Some((&root, &ca_key)), days);
         let dir = std::env::temp_dir().join(format!("epigraph-tls-boot-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut chain = leaf.to_pem().unwrap();
@@ -378,4 +389,247 @@ async fn a_request_still_in_flight_when_the_grace_ends_does_not_hold_the_tls_exi
         "exited {took:?} after SIGTERM, before the 2s grace: it did not drain:\n{log}"
     );
     assert!(log.contains("SIGTERM received"), "{log}");
+}
+
+/// How a boot with these TLS variables ends: the whole log of a refusal with
+/// exit status 1, else what happened instead. `--check-tls`, given the two
+/// variables alone, must say the same.
+async fn outcome(pool: &PgPool, cert: Option<OsString>, key: Option<OsString>) -> String {
+    let db_url = fixture::database_url_for(pool).await;
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = served::base_command(&db_url);
+        let mut check = std::process::Command::new(env!("CARGO_BIN_EXE_server"));
+        check
+            .arg("--check-tls")
+            .env_clear()
+            .current_dir(std::env::temp_dir());
+        for (var, value) in [("EPIGRAPH_TLS_CERT", cert), ("EPIGRAPH_TLS_KEY", key)] {
+            if let Some(value) = value {
+                cmd.env(var, &value);
+                check.env(var, value);
+            }
+        }
+        let checked = check.output().expect("run --check-tls");
+        let stdout = String::from_utf8_lossy(&checked.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&checked.stderr).into_owned();
+        let started = match served::boot(cmd) {
+            served::Boot::Exited { status, log } if status.code() == Some(1) => {
+                log.trim_end().to_string()
+            }
+            served::Boot::Exited { status, log } => {
+                format!("[{status}] {}", log.lines().rev().nth(1).unwrap_or(""))
+            }
+            served::Boot::Serving(s) if s.boot_log.contains("TLS enabled") => {
+                "[serves HTTPS]".to_string()
+            }
+            served::Boot::Serving(_) => "[serves plain HTTP]".to_string(),
+        };
+        let want = match started.as_str() {
+            "[serves HTTPS]" => (Some(0), "ok: HTTPS\n".to_string(), String::new()),
+            "[serves plain HTTP]" => (Some(0), "ok: plain HTTP\n".to_string(), String::new()),
+            refusal => (
+                Some(1),
+                String::new(),
+                refusal.replace("FATAL: HTTPS is misconfigured:", "ERROR: --check-tls:") + "\n",
+            ),
+        };
+        assert_eq!((checked.status.code(), stdout, stderr), want, "{started}");
+        started
+    })
+    .await
+    .expect("join")
+}
+
+/// Every broken setting stops the start with exactly one line, which names the
+/// variable and the fault. The whole log is compared, so nothing else can
+/// stand in it.
+///
+/// Mutation: any one refusal of `tls.rs` removed, or any other text
+/// put into the message, fails its case.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_broken_tls_setting_stops_the_start(pool: PgPool) {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let pki = Pki::new();
+    let good_cert = std::fs::read(pki.cert_path()).unwrap();
+    let good_key = std::fs::read(pki.key_path()).unwrap();
+    let file = |name: &str, content: &[u8]| {
+        let path = pki.dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path.into_os_string()
+    };
+    let (cert, key) = (
+        pki.cert_path().into_os_string(),
+        pki.key_path().into_os_string(),
+    );
+    let one_line: Vec<u8> = good_key.iter().copied().filter(|b| *b != b'\n').collect();
+    let not_der = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    let garbage_leaf = file("garbage-leaf.pem", not_der.as_bytes());
+    let garbage_link = file(
+        "garbage-link.pem",
+        &[&good_cert, not_der.as_bytes()].concat(),
+    );
+    let no_pem = file("no-pem.pem", b"not PEM\n");
+    let cut_cert = file("cut-cert.pem", &good_cert[..good_cert.len() / 4]);
+    let cut_key = file("cut-key.pem", &good_key[..good_key.len() / 2]);
+    let one_line = file("one-line-key.pem", &one_line);
+    let other_key = file(
+        "other-key.pem",
+        &p256_key().private_key_to_pem_pkcs8().unwrap(),
+    );
+    let missing = pki.dir.join("missing.pem").into_os_string();
+    let directory = pki.dir.clone().into_os_string();
+    let raw = |b: &[u8]| OsString::from_vec(b.to_vec());
+
+    let c = "EPIGRAPH_TLS_CERT";
+    let k = "EPIGRAPH_TLS_KEY";
+    let named = |var: &str, path: &OsString, what: &str| {
+        format!("{var}: {}: {what}", path.to_string_lossy())
+    };
+    let unicode = "is set, but its value is not valid Unicode; refusing to read it as unset";
+    let unread = "the file it names cannot be read:";
+    let cases: Vec<(&str, Option<&OsString>, Option<&OsString>, String)> = vec![
+        (
+            "certificate only",
+            Some(&cert),
+            None,
+            format!("{c} is set without {k}; HTTPS needs both"),
+        ),
+        (
+            "key only",
+            None,
+            Some(&key),
+            format!("{k} is set without {c}; HTTPS needs both"),
+        ),
+        (
+            "certificate missing",
+            Some(&missing),
+            Some(&key),
+            format!("{c}: {unread} entity not found"),
+        ),
+        (
+            "key missing",
+            Some(&cert),
+            Some(&missing),
+            format!("{k}: {unread} entity not found"),
+        ),
+        (
+            "certificate unreadable",
+            Some(&directory),
+            Some(&key),
+            format!("{c}: {unread} is a directory"),
+        ),
+        (
+            "key unreadable",
+            Some(&cert),
+            Some(&directory),
+            format!("{k}: {unread} is a directory"),
+        ),
+        (
+            "certificate not PEM",
+            Some(&no_pem),
+            Some(&key),
+            named(c, &no_pem, "no PEM certificate found"),
+        ),
+        (
+            "certificate cut short",
+            Some(&cut_cert),
+            Some(&key),
+            named(c, &cut_cert, "malformed PEM"),
+        ),
+        (
+            "leaf not a certificate",
+            Some(&garbage_leaf),
+            Some(&key),
+            named(c, &garbage_leaf, "a certificate in it does not parse"),
+        ),
+        (
+            "later link not a certificate",
+            Some(&garbage_link),
+            Some(&key),
+            named(c, &garbage_link, "a certificate in it does not parse"),
+        ),
+        (
+            "key not PEM",
+            Some(&cert),
+            Some(&no_pem),
+            named(k, &no_pem, "no unencrypted PEM private key found"),
+        ),
+        (
+            "key cut short",
+            Some(&cert),
+            Some(&cut_key),
+            named(k, &cut_key, "malformed PEM"),
+        ),
+        (
+            "key without its line breaks",
+            Some(&cert),
+            Some(&one_line),
+            named(k, &one_line, "malformed PEM"),
+        ),
+        (
+            "another certificate's key",
+            Some(&cert),
+            Some(&other_key),
+            format!(
+                "{c} / {k}: {} / {}: the private key does not belong to the first certificate",
+                cert.to_string_lossy(),
+                other_key.to_string_lossy()
+            ),
+        ),
+    ];
+    let mut runs: Vec<(String, Option<OsString>, Option<OsString>, String)> = cases
+        .into_iter()
+        .map(|(name, a, b, want)| (name.to_string(), a.cloned(), b.cloned(), want))
+        .collect();
+    for (fault, value, why) in [
+        ("not Unicode", raw(b"/MARKER\xff"), unicode),
+        ("blank", raw(b"  "), "is set, but blank"),
+        ("empty", raw(b""), "is set, but blank"),
+    ] {
+        runs.push((
+            format!("certificate {fault}"),
+            Some(value.clone()),
+            Some(key.clone()),
+            format!("{c} {why}"),
+        ));
+        runs.push((
+            format!("key {fault}"),
+            Some(cert.clone()),
+            Some(value.clone()),
+            format!("{k} {why}"),
+        ));
+        runs.push((
+            format!("both {fault}"),
+            Some(value.clone()),
+            Some(value),
+            format!("{c} {why}"),
+        ));
+    }
+
+    let mut wrong = Vec::new();
+    for (name, cert, key, want) in runs {
+        let got = outcome(&pool, cert, key).await;
+        if got != format!("FATAL: HTTPS is misconfigured: {want}") {
+            wrong.push(format!("{name}: {got}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not refused as stated:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Outside the refusals: no TLS variable is plain HTTP, and an expired
+/// certificate still serves (its clients refuse it).
+#[sqlx::test(migrations = "../../migrations")]
+async fn no_tls_variable_and_an_expired_certificate_still_start(pool: PgPool) {
+    assert_eq!(outcome(&pool, None, None).await, "[serves plain HTTP]");
+    let pki = Pki::valid_over((-3, -1));
+    let (cert, key) = (pki.cert_path().into(), pki.key_path().into());
+    assert_eq!(
+        outcome(&pool, Some(cert), Some(key)).await,
+        "[serves HTTPS]"
+    );
 }

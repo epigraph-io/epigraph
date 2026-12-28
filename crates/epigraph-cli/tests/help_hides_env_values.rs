@@ -132,6 +132,11 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
         "src/bin/hypothesis_fold_census.rs",
     ),
     (
+        "method_search",
+        Some(env!("CARGO_BIN_EXE_method_search")),
+        "src/bin/method_search.rs",
+    ),
+    (
         "model_dependence_census",
         Some(env!("CARGO_BIN_EXE_model_dependence_census")),
         "src/bin/model_dependence_census.rs",
@@ -145,6 +150,11 @@ const BINS: &[(&str, Option<&str>, &str)] = &[
         "epigraph-privatize",
         Some(env!("CARGO_BIN_EXE_epigraph-privatize")),
         "src/bin/privatize.rs",
+    ),
+    (
+        "protocol_gen",
+        Some(env!("CARGO_BIN_EXE_protocol_gen")),
+        "src/bin/protocol_gen.rs",
     ),
     (
         "prune_recall_events",

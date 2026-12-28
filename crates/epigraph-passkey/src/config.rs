@@ -60,7 +60,8 @@
 //!
 //! Neither combines with [`ENV_ALLOW_SOFTWARE_ATTESTATION`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use url::Url;
@@ -252,6 +253,27 @@ pub enum ConfigError {
     /// [`ENV_ATTESTATION_CA_FILE`] could not be read or holds no certificate.
     #[error("{ENV_ATTESTATION_CA_FILE}: {0}")]
     CaFile(String),
+    /// This variable is set to something that is not valid Unicode.
+    #[error("{0} is set, but its value is not valid Unicode")]
+    NotUnicode(&'static str),
+}
+
+/// The value of each of `vars` through `get_os`, refusing one that is set but
+/// is not Unicode: read as unset, it would turn passkeys off in silence.
+fn unicode_vars(
+    vars: &[&'static str],
+    get_os: impl Fn(&str) -> Option<OsString>,
+) -> Result<HashMap<&'static str, String>, ConfigError> {
+    let mut out = HashMap::new();
+    for var in vars {
+        if let Some(raw) = get_os(var) {
+            let value = raw
+                .into_string()
+                .map_err(|_| ConfigError::NotUnicode(var))?;
+            out.insert(*var, value);
+        }
+    }
+    Ok(out)
 }
 
 /// `1`/`true`/`yes` is on, `0`/`false`/`no` or empty is off (trimmed,
@@ -289,9 +311,10 @@ impl PasskeyConfig {
     /// Read the configuration from the process environment.
     ///
     /// # Errors
-    /// See [`PasskeyConfig::from_lookup`].
+    /// [`ConfigError::NotUnicode`], and see [`PasskeyConfig::from_lookup`].
     pub fn from_env() -> Result<Option<Self>, ConfigError> {
-        Self::from_lookup(|k| std::env::var(k).ok(), |p| std::fs::read(p))
+        let vars = unicode_vars(ALL_ENV, |k| std::env::var_os(k))?;
+        Self::from_lookup(|k| vars.get(k).cloned(), |p| std::fs::read(p))
     }
 
     /// Read the configuration through `get` (a variable's value; empty counts
@@ -497,9 +520,10 @@ impl RelyingParty {
     /// Read [`ENV_RP_ID`] and [`ENV_ORIGIN`] from the process environment.
     ///
     /// # Errors
-    /// See [`RelyingParty::from_lookup`].
+    /// [`ConfigError::NotUnicode`], and see [`RelyingParty::from_lookup`].
     pub fn from_env() -> Result<Option<Self>, ConfigError> {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        let vars = unicode_vars(&[ENV_RP_ID, ENV_ORIGIN], |k| std::env::var_os(k))?;
+        Self::from_lookup(|k| vars.get(k).cloned())
     }
 
     /// Read [`ENV_RP_ID`] and [`ENV_ORIGIN`] through `get` (empty counts as

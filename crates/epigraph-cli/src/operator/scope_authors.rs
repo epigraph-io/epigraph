@@ -280,7 +280,8 @@ async fn classify(conn: &mut PgConnection, group: Uuid, ids: &[Uuid]) -> anyhow:
         // Nothing says who the node is but its key.
         let unexplained = orcids.is_empty()
             && names.is_empty()
-            && public_key != epigraph_crypto::did_key::did_key_for_author(None, &name).1;
+            && public_key != epigraph_crypto::did_key::did_key_for_author(None, &name).1
+            && public_key != epigraph_crypto::did_key::group_author_key(None, &name);
         let author = GroupAuthor::new(&name, orcids.first().map(String::as_str));
         let why = if row.try_get::<Option<Uuid>, _>("scope_group_id")?.is_some() {
             Some("it is a group's node already".to_string())

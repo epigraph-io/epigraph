@@ -2098,7 +2098,8 @@ async fn no_policy_arm_is_session_independent(pool: PgPool) {
              restrictive policy is AND-ed with the permissive `security_events_read` and \
              `security_events_elevated_read`, so every other row still needs one of their session \
              arms; those two also need the session arm beside it (`epigraph_bypass()`), i.e. the \
-             maintenance session.",
+             maintenance session, or, for `cascade.widening_continued` alone (555), a definer \
+             running as `epigraph_maintenance` (`epigraph_definer_bypass()`).",
         ),
         (
             "security_events_widening_repair_read",

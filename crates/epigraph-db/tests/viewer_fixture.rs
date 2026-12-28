@@ -837,6 +837,64 @@ pub async fn seed_group_claim(pool: &PgPool, agent: Uuid, group: Uuid, content: 
     seed_claim(pool, agent, content, "group", group).await
 }
 
+/// An applied seal plan of `group` over `claims`, made `age_hours` ago: until it
+/// expires it may still seal them. Put in place as it is, past the guards on who
+/// may plan what.
+pub async fn seed_seal_plan(
+    pool: &PgPool,
+    actor: Uuid,
+    group: Uuid,
+    claims: &[Uuid],
+    age_hours: i32,
+) -> Uuid {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("past the plan guards");
+    let plan: Uuid = sqlx::query_scalar(
+        "INSERT INTO privatization_plans \
+                (state, mode, target_group_id, selector, created_by, created_at) \
+         VALUES ('applied', 'seal', $1, '{}'::jsonb, $2, now() - make_interval(hours => $3)) \
+         RETURNING id",
+    )
+    .bind(group)
+    .bind(actor)
+    .bind(age_hours)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed a seal plan");
+    sqlx::query(
+        "INSERT INTO privatization_plan_items (plan_id, kind, entity_id, depth, \
+                before_visibility, before_owner_group_id, before_had_embedding, state) \
+         SELECT $1, 'claim', c, 0, 'group', $3, false, 'applied' FROM unnest($2::uuid[]) c",
+    )
+    .bind(plan)
+    .bind(claims)
+    .bind(group)
+    .execute(&mut *tx)
+    .await
+    .expect("seed the plan's items");
+    tx.commit().await.expect("commit");
+    plan
+}
+
+/// The audit row that records `action` (`item.seal`, `item.unseal`,
+/// `item.reseal_open`) on `claim` under `plan`.
+pub async fn seed_plan_act(pool: &PgPool, plan: Uuid, actor: Uuid, claim: Uuid, action: &str) {
+    sqlx::query(
+        "INSERT INTO privatization_audit (plan_id, actor_agent_id, action, kind, entity_id) \
+         VALUES ($1, $2, $3, 'claim', $4)",
+    )
+    .bind(plan)
+    .bind(actor)
+    .bind(action)
+    .bind(claim)
+    .execute(pool)
+    .await
+    .expect("seed a plan act");
+}
+
 /// Give a seeded claim an `embedding`, so vector-ranked and vector-aggregating
 /// reads can see it. `vec` is pgvector literal text, e.g. `"[0,1,...]"`.
 ///

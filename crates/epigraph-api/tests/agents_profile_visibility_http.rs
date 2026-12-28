@@ -307,7 +307,7 @@ async fn put_profile_visibility_is_self_service_for_a_person_only(pool: PgPool) 
     .expect("audit");
     assert_eq!(audited, 1);
 
-    // An admin may edit other agents' records, but never this field.
+    // An admin sets it for nobody else.
     let (admin, _) = viewer_fixture::seed_agent_with_group(&pool, "put-admin").await;
     let (status, body) = put(
         &state,
@@ -404,10 +404,8 @@ async fn put_profile_visibility_mixed_with_an_edit_is_refused_whole(pool: PgPool
 
 /// Review findings correctness#7, leaks#4a, tests#2: a non-privileged
 /// `claims:admin` caller's edit of ANOTHER agent never answers with a name
-/// the rule withholds from it. Today the edit itself moves no row on the
-/// unstamped pool (spec R8) and answers 404; the response is also redacted
-/// on the caller's stamped read, so a later fix of R8 cannot start echoing
-/// the name. CALIBRATION: the admin's GET of the person shows only the
+/// the rule withholds from it: it is refused as any other caller's.
+/// CALIBRATION: the admin's GET of the person shows only the
 /// `oauth:<client row id>` placeholder (operator ruling C7; the admin is not
 /// privileged), and the person's own PUT echoes its name.
 #[sqlx::test(migrations = "../../migrations")]
@@ -444,6 +442,7 @@ async fn an_admin_edit_of_an_unnamed_person_answers_no_name(pool: PgPool) {
         serde_json::json!({"labels": ["edited-by-admin"]}),
     )
     .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(
         !body.to_string().contains("Quintessa"),
         "an admin edit echoed a withheld name ({status}): {body}"

@@ -930,11 +930,13 @@ async fn invalidate_and_rewire(
             && auto_wire_edge_if_epistemic_with(
                 &mut sp,
                 viewer,
-                // Past the wake-up gate when retracted rows of OTHER keys remain
-                // on the edge: the gate counts any row as "wired". With none
-                // left this is `false`, as before.
+                // Past the wake-up gate: this edge held a BBA until it was
+                // deleted above (or by the caller), and is given it again. The
+                // gate would count a retracted row of another key, or a repeat
+                // of this link that holds a BBA too, as "wired", and it would
+                // ask for a pair's lock while this walk holds claim rows.
                 /* was_created */
-                kept > 0 || rows == EdgeRows::Emptied,
+                true,
                 *edge_id,
                 source_id,
                 "claim",
@@ -1696,6 +1698,15 @@ pub(crate) struct Downstream {
     /// A replay only: source and holder of every live edge BBA downstream of
     /// the starting claims, also beyond this pass.
     arcs: BTreeSet<(Uuid, Uuid)>,
+    /// Sources of `claims` that another act has yet to follow
+    /// (`epigraph_db::repos::admin_cascade::unfollowed_feeders`). The BBAs their
+    /// edges give `claims` are derived anew here, from what they show now, so
+    /// that no fold counts what they showed other readers. The walk locks no such
+    /// source and leaves the rest of its edges to that act. An act fails where it
+    /// cannot derive one of them into a claim it moves anew.
+    given: BTreeSet<Uuid>,
+    /// An operator's batch only: an edge that cannot be derived anew fails it.
+    whole: bool,
 }
 
 impl Downstream {
@@ -1708,6 +1719,30 @@ impl Downstream {
             claims: all,
             ..Self::default()
         }
+    }
+
+    /// The claims an operator's batch moved, with the BBAs of `given` derived anew.
+    pub(crate) fn of_batch(claims: &[Uuid], given: BTreeSet<Uuid>) -> Self {
+        Self {
+            given,
+            whole: true,
+            ..Self::only(claims)
+        }
+    }
+
+    /// The same, with the BBAs `given` give its claims derived anew.
+    pub(crate) fn with_given(&self, given: BTreeSet<Uuid>) -> Self {
+        Self {
+            given,
+            ..self.clone()
+        }
+    }
+
+    /// Its claims, `moved` among them.
+    pub(crate) fn with(&self, moved: &[Uuid]) -> Vec<Uuid> {
+        let mut all = self.claims.clone();
+        all.extend(moved);
+        all.into_iter().collect()
     }
 
     /// Its claims other than `moved`.
@@ -1854,6 +1889,8 @@ async fn lock_replay_pass(
         }
     }
     found.later = roots.into_iter().collect();
+    // Compounds an operator's batch named (`also_fed`) are locked whole, not
+    // counted into `limit`: their caches stay and only stored rows are rewritten.
     found.fed =
         EdgeRepository::targets_with_refold_since(&mut *conn, viewer, &found.roots, acted_at)
             .await?
@@ -1866,6 +1903,16 @@ async fn lock_replay_pass(
             .collect();
     found.claims.extend(&found.fed);
     lock_claims_then_edges(&mut *conn, viewer, &found.claims, &edges).await?;
+    // Read once the claims are locked. A move of a source this pass follows
+    // itself is no other act's.
+    let claims: Vec<Uuid> = found.claims.iter().copied().collect();
+    let follow: Vec<Uuid> = found.follow.iter().copied().collect();
+    found.given =
+        epigraph_db::repos::admin_cascade::unfollowed_feeders(&mut *conn, &claims, &follow)
+            .await?
+            .into_iter()
+            .map(|(source, _)| source)
+            .collect();
     Ok(found)
 }
 
@@ -1936,7 +1983,8 @@ pub(crate) struct Widened {
 /// Unlike the other cascades: the text of a failure that would leave a claim
 /// without a BBA it should hold, or on an old value. The caller must roll
 /// back. It names no claim but a moved one. In an act, an edge the caller
-/// cannot repair is no error: it is left whole, for the replay.
+/// cannot repair is no error: it is left whole, for the replay, unless it is one
+/// of [`Downstream::given`] into a moved claim.
 pub(crate) async fn cascade_after_widening(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::visibility::Viewer,
@@ -1954,6 +2002,7 @@ pub(crate) async fn cascade_after_widening(
         done.settled.extend(&acting);
     }
     let mut follow = reach.follow.clone();
+    follow.extend(&reach.given);
     follow.extend(acting.iter().copied());
     let sources: Vec<Uuid> = follow.iter().copied().collect();
     let graph = EdgeRepository::live_edge_bbas_sourced_by(&mut *conn, viewer, &sources)
@@ -1974,6 +2023,7 @@ pub(crate) async fn cascade_after_widening(
         WideningWalk::Act => moved.to_vec(),
         WideningWalk::Replay { .. } => reach.roots.clone(),
     };
+    frontier.extend(&reach.given);
     done.drained.extend(&frontier);
     while !frontier.is_empty() {
         let holders =
@@ -2039,6 +2089,20 @@ pub(crate) async fn cascade_after_widening(
         WideningWalk::Act => {
             if let Some(e) = done.report.errors.iter().find(|e| is_deadlock(e)) {
                 return Err(downstream_failed("repair the claims downstream", e));
+            }
+            let may_not_stay = |edge: &Uuid| {
+                reach.whole
+                    || graph.iter().any(|r| {
+                        r.edge_id == *edge
+                            && reach.given.contains(&r.source_id)
+                            && acting.contains(&r.holder_id)
+                    })
+            };
+            if done.refused.iter().any(may_not_stay) {
+                return Err(downstream_failed(
+                    "derive the edges into a moved claim anew",
+                    &done.report.errors.join("; "),
+                ));
             }
         }
         WideningWalk::Replay { .. } => {
@@ -2216,7 +2280,7 @@ fn left_to_walk(
     now_other: &BTreeSet<Uuid>,
     mut walked: HashSet<Uuid>,
 ) -> (Vec<Uuid>, Vec<Uuid>) {
-    walked.extend(&done.drained);
+    walked.extend(done.drained.iter().filter(|c| !reach.given.contains(c)));
     let mut next = reach.later.clone();
     next.extend(
         now_other
@@ -2349,7 +2413,7 @@ async fn empty_edges_of(
         .collect();
     done.left_outside.extend(
         rows.iter()
-            .filter(|r| outside.contains(&r.edge_id))
+            .filter(|r| outside.contains(&r.edge_id) && !reach.given.contains(&r.source_id))
             .map(|r| r.source_id),
     );
     rows.retain(|r| !outside.contains(&r.edge_id) && !done.refused.contains(&r.edge_id));

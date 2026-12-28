@@ -1952,6 +1952,8 @@ async fn run_batch(
 pub struct RunReport {
     /// Claims whose belief follows the batches, counted per batch.
     pub beliefs_refolded: usize,
+    /// What of that the maintenance replay has to do.
+    pub beliefs_left: super::BeliefsLeft,
     pub requested: usize,
     pub eligible: usize,
     pub already: usize,
@@ -2427,7 +2429,8 @@ pub async fn run(
                     b.claims_moved
                 )?;
                 if opts.apply {
-                    super::follow_beliefs(conn, viewer, b.beliefs, out).await?;
+                    let left = super::follow_beliefs(conn, viewer, b.beliefs, out).await?;
+                    report.beliefs_left.add(left);
                 }
             }
             Err(e) => {
@@ -2492,6 +2495,7 @@ pub async fn run(
         if opts.apply { "refolded" } else { "to refold" },
         report.beliefs_refolded
     )?;
+    report.beliefs_left.write(out)?;
     writeln!(
         out,
         "  co-owned edges: {} (an edge whose other end is not in the target)",
@@ -2748,7 +2752,9 @@ async fn reverse_batch(
     // A clustering row written since stands on its claim's tuple and goes back
     // with it (`tables::CLUSTERING_TABLES`), and so does a row a belief recompute
     // wrote anew, which is refolded below.
-    let belief_rows = tables::belief_rows(conn, &attached, |k| res.rows.contains_key(k)).await?;
+    // A community may have set its masses on a recorded row since.
+    let recorded = |k: &RowKey| res.rows.contains_key(k);
+    let belief_rows = tables::belief_rows(conn, &attached, recorded, rc.ran_after).await?;
     let follows = |k: &RowKey, a: &Attached| {
         !res.rows.contains_key(k)
             && now.get(&a.claim).is_some_and(|c| {
@@ -2762,7 +2768,7 @@ async fn reverse_batch(
         let cur = RowState::of(a);
         let why = match res.rows.get(k) {
             Some(_) if decl.contains(k) => decl.refusal(k),
-            Some(prior) => {
+            Some(prior) => belief_rows.set_since(k).or_else(|| {
                 let p = RowState::of_record(prior);
                 let q = res.row_posts.get(k).map(RowState::of_record);
                 // A partial reversal leaves an edge on the meet of its current
@@ -2787,7 +2793,7 @@ async fn reverse_batch(
                             .map_or_else(|| "unchanged".to_string(), ToString::to_string)
                     )
                 })
-            }
+            }),
             None if follows(k, a) => None,
             None => Some(format!(
                 "{} {} is {cur} and was written after the regroup; restoring the claim would \
@@ -3404,7 +3410,8 @@ pub async fn reverse_manifest(
                 report.clustering_followed += o.clustering_followed;
                 report.beliefs_refolded += o.beliefs.to_refold;
                 if opts.apply {
-                    super::follow_beliefs(conn, rc.viewer, o.beliefs, out).await?;
+                    let left = super::follow_beliefs(conn, rc.viewer, o.beliefs, out).await?;
+                    report.beliefs_left.add(left);
                 }
                 for e in &o.settled_ids {
                     still_deferred.remove(e);

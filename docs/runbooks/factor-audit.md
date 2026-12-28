@@ -37,6 +37,12 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
    includes a `decomposes_to` row and a framed factor with no source edge,
    from which belief propagation serves nothing for that edge.
 
+   The header also names the live links that should hold a belief entry of
+   their own and do not (`edge_entry_missing_ids`; the output counts them,
+   `EDGE-ENTRIES-MISSING`). The entry is written apart from the factor, so a
+   link can miss one and hold the other. No class of this command writes
+   either: see "Links that miss a factor or a belief entry".
+
        epigraph-operator factor-audit --class A,A2,B,C1,C2,C3,D,D2,E --operator <person> --manifest-out baseline.jsonl
 
 5. D2 first, and alone. Dry run, review, then apply that review:
@@ -76,6 +82,52 @@ Both read `EPIGRAPH_OPERATOR_MAINTENANCE_DSN` only.
 
 Resume the writers only after the last check, and after deciding whether to
 undo. Keep the review and the apply manifest of every run.
+
+## Links that miss a factor or a belief entry
+
+Take the ids from the header of a current dry run, one per line, and look at
+what the repair would do. Without `--apply` it writes nothing:
+
+    backfill_factors --phase missing-factors --edges-from links.txt
+    backfill_factors --phase missing-factors --edges-from links.txt --apply
+
+It connects as the other phases of `backfill_factors` do, not with this
+command's DSN. For each link it prints the factor and the belief entry apart:
+present, written, or none due and why. Then it prints each target claim whose
+belief changes, before and after. A withdrawn entry counts as present and is
+not stored again.
+
+- **One fact, one entry.** A link that repeats another link in force (same
+  claims, same relationship) which holds an entry is due none, and the output
+  names that link. The dry run of step 4 counts such links apart and does not
+  list them. Of repeats that all hold none, it lists each, and the repair stores
+  one entry.
+- **Sealed links are repaired like others.** A seal of a claim or of a link
+  leaves its factors and belief entries in place, and so does a normal write.
+  Their lines end in `sealed`, and the last line counts them (`sealed=`).
+- `--apply` refuses (exit 2) when the calibration file does not load.
+- The whole list is one transaction, in the dry run too. It holds locks on the
+  target claims until it ends and gives up after ten seconds on a lock another
+  writer holds, so keep a list to a few hundred links.
+- Any failure names its link and writes nothing of the list.
+- **`--apply` writes no undo record**, and `factor-audit-reverse` does not undo
+  it. Before every `--apply`, save a copy of the rows it affects: the `factors`
+  and `mass_functions` rows of the listed links and of their target claims, the
+  targets' `claim_frames` rows, and the targets' `claims` rows, which hold the
+  stored belief it recomputes. Without that copy there is nothing to restore
+  from.
+- Undoing takes two steps: put the old values back into the rows in the copy,
+  and delete the rows the repair added, which are not in the copy: the listed
+  links' `factors` and `mass_functions` rows, and the targets' `claim_frames`
+  rows. Restoring the old values alone leaves the new entries, and the next
+  recompute counts them again. A row of another link that is not in the copy
+  came from another writer since: keep it, and recompute that target instead of
+  restoring its `claims` row.
+- It also writes three tables that need no copy: `frames` (one row, only when
+  the frame an entry needs does not exist yet), `belief_recompute_queue`
+  (requests to recompute the same targets) and `mass_function_masses_writes`
+  (a log of writes to `mass_functions`).
+- Keep its output, and take a dry run of step 4 before and after.
 
 ## Undo
 

@@ -381,7 +381,7 @@ async fn label_resolved_claim(
             tracing::warn!(
                 target: "tenancy.scoped_write",
                 claim_id = %claim_id,
-                labels = ?labels,
+                labels = labels.len(),
                 "ingest resolved to an existing claim owned by a group this agent cannot write; \
                  its document labels were NOT added (the paper still asserts it)"
             );
@@ -468,7 +468,7 @@ async fn labels_for_resolved_claim<'l>(
         claim_id = %claim_id,
         owner_group = ?owner_group,
         ingesting_agent = %agent_id,
-        withheld = ?&claim_labels[1..],
+        withheld = claim_labels.len() - 1,
         "ingest resolved to a claim owned by a group this agent does not write; the caller's \
          labels were NOT added to it (only the document's doi: label is)"
     );
@@ -514,6 +514,18 @@ impl IngestTx<'_> {
         match self {
             Self::Stamped(tx) => tx.commit().await.map_err(internal_error),
             Self::Privileged(tx) => tx.commit().await.map_err(internal_error),
+        }
+    }
+
+    /// End the transaction and give up its locks now, not when the pool next
+    /// takes the connection.
+    async fn rollback(self) {
+        let ended = match self {
+            Self::Stamped(tx) => tx.rollback().await.map_err(internal_error),
+            Self::Privileged(tx) => tx.rollback().await.map_err(internal_error),
+        };
+        if let Err(e) = ended {
+            tracing::warn!("ingest could not roll back a transaction: {e}");
         }
     }
 
@@ -1289,8 +1301,11 @@ fn factor_runs(edges: &[PlanEdgeForDs]) -> Vec<(Vec<usize>, bool)> {
 /// What the DS half made of an edge it was to give a factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FactorState {
-    /// The half stopped before the edge, or the wire failed or carried nothing.
+    /// The half stopped before the edge, held it back because its source's
+    /// belief is incomplete, or the wire carried nothing.
     Missing,
+    /// The wire failed, and was undone alone.
+    Failed,
     /// The source holds no belief to propagate.
     SourceFactorless,
     /// The edge has its factor.
@@ -1330,6 +1345,94 @@ fn factors_missing(
     }
 }
 
+/// Add to `claims` every claim that an edge of `edges` leads to from one of
+/// them, through any number of edges.
+fn close_downstream(claims: &mut HashSet<Uuid>, edges: &[PlanEdgeForDs]) {
+    if claims.is_empty() {
+        return;
+    }
+    let mut outgoing: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for e in edges {
+        outgoing.entry(e.source_id).or_default().push(e.target_id);
+    }
+    let mut open: Vec<Uuid> = claims.iter().copied().collect();
+    while let Some(claim) = open.pop() {
+        for &next in outgoing.get(&claim).into_iter().flatten() {
+            if claims.insert(next) {
+                open.push(next);
+            }
+        }
+    }
+}
+
+/// Whether a write failed because the BBA that holds its key was retracted
+/// (`RT07`): a person's decision, which leaves the claim's belief as it is
+/// meant to be, not incomplete.
+fn is_withdrawn(cause: &str) -> bool {
+    cause.contains(epigraph_db::errors::RETRACTED_BBA_REWRITE_PREFIX)
+}
+
+/// How often a batch of the DS half that lost a lock conflict is repeated, and
+/// the pause before the first repeat (each later one waits that much longer).
+const DS_BATCH_REPEATS: u32 = 4;
+const DS_BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether a batch that ended with `cause` lost a lock conflict and is to be
+/// repeated: after a pause, and [`DS_BATCH_REPEATS`] times at most.
+async fn gives_way(cause: &str, repeats: &mut u32) -> bool {
+    if *repeats >= DS_BATCH_REPEATS || !epigraph_db::names_lock_conflict(cause) {
+        return false;
+    }
+    *repeats += 1;
+    tokio::time::sleep(DS_BATCH_PAUSE * *repeats).await;
+    true
+}
+
+/// What the caller is told of the `cause` that stopped the DS half. A fixed
+/// word: the cause itself may quote what the database was given.
+fn stop_reason(cause: &str) -> &'static str {
+    if epigraph_db::names_lock_conflict(cause) {
+        "lock_conflict"
+    } else {
+        "error"
+    }
+}
+
+/// How many of `edges` had their factor before this ingest (`states`: `None`)
+/// from a belief it has since added to: their source was given a mass or a
+/// factor here, or such an edge leads to it. A factor is taken once, so each
+/// still carries the earlier belief.
+fn factors_outdated(
+    edges: &[PlanEdgeForDs],
+    states: &[Option<FactorState>],
+    wired_atoms: Vec<Uuid>,
+) -> usize {
+    let mut moved: HashSet<Uuid> = wired_atoms.into_iter().collect();
+    moved.extend(
+        edges
+            .iter()
+            .zip(states)
+            .filter(|(_, state)| **state == Some(FactorState::Wired))
+            .map(|(e, _)| e.target_id),
+    );
+    close_downstream(&mut moved, edges);
+    edges
+        .iter()
+        .zip(states)
+        .filter(|(e, state)| state.is_none() && moved.contains(&e.source_id))
+        .count()
+}
+
+/// What [`DsHalfRun::edge_batch`] committed.
+struct EdgeBatch {
+    /// How many edges it covered.
+    len: usize,
+    /// What it made of each, by its index.
+    states: Vec<(usize, FactorState)>,
+    /// [`DsHalfRun::incomplete`] after it.
+    incomplete: HashSet<Uuid>,
+}
+
 /// What [`DsHalfRun::run`] stored.
 #[derive(Default)]
 struct DsHalf {
@@ -1337,6 +1440,10 @@ struct DsHalf {
     /// were none to wire, or no batch of them committed.
     atoms: Option<usize>,
     frame_id: Option<Uuid>,
+    /// The atoms given their BBA here.
+    wired_atoms: Vec<Uuid>,
+    /// The atoms and edges whose write failed.
+    failures: Vec<BeliefWriteFailure>,
     /// Why the half stopped early, if it did. What it had committed stays.
     stopped: Option<String>,
 }
@@ -1360,8 +1467,12 @@ struct DsHalf {
 /// A batch that cannot be stored stops the half: an edge after it could take
 /// its factor from a source that is not settled, and an edge that has a factor
 /// is never wired again. A re-ingest takes up what is left, in the same order.
-/// Within a batch the half is best-effort: an atom or an edge that fails is
-/// logged, undone alone and not counted.
+/// A batch that lost a lock conflict is repeated first ([`DS_BATCH_REPEATS`]).
+///
+/// An atom or an edge that fails otherwise is undone alone, logged and reported
+/// ([`DsHalf::failures`]), and the claim it was for is `incomplete`, with every
+/// claim the document's edges lead to from it: no factor is taken from the
+/// belief of one, so those edges wait for the re-ingest that completes it.
 struct DsHalfRun<'a> {
     server: &'a Ctx,
     author: crate::write_identity::WriteIdentity,
@@ -1371,6 +1482,8 @@ struct DsHalfRun<'a> {
     /// One per edge of `edges`; `None` where it needs no factor.
     states: Vec<Option<FactorState>>,
     not_lockable: HashSet<Uuid>,
+    /// The claims whose belief lacks a part this half failed to store.
+    incomplete: HashSet<Uuid>,
 }
 
 impl<'a> DsHalfRun<'a> {
@@ -1386,7 +1499,7 @@ impl<'a> DsHalfRun<'a> {
         });
         let wired = async {
             self.wire_atoms(viewer, &atoms, &mut half).await?;
-            self.wire_edges(viewer).await
+            self.wire_edges(viewer, &mut half).await
         }
         .await;
         half.stopped = wired.err();
@@ -1394,11 +1507,15 @@ impl<'a> DsHalfRun<'a> {
     }
 
     /// Begin the batch that writes the first of `claims`: its transaction,
-    /// holding its claims, and how many of `claims` it covers.
+    /// holding its claims, and how many of `claims` it covers. `edges` are the
+    /// edges it wires, one per claim, or empty: the pairs of its symmetric ones
+    /// are locked before the claims (`EdgeRepository::lock_symmetric_pairs_conn`
+    /// states the order).
     async fn begin_batch(
         &mut self,
         viewer: &epigraph_db::visibility::Viewer,
         claims: &[Uuid],
+        edges: &[usize],
     ) -> Result<(IngestTx<'a>, usize), String> {
         loop {
             let len = ds_batch_len(claims, &self.not_lockable);
@@ -1407,6 +1524,15 @@ impl<'a> DsHalfRun<'a> {
                 begin_ingest_tx(self.server, self.author, "ingest_document_ds", self.grant)
                     .await
                     .map_err(|e| e.to_string())?;
+            let pairs: Vec<(Uuid, Uuid, &str)> = edges
+                .iter()
+                .take(len)
+                .map(|&i| &self.edges[i])
+                .map(|e| (e.source_id, e.target_id, e.relationship.as_str()))
+                .collect();
+            EdgeRepository::lock_symmetric_pairs_conn(&mut tx, &pairs)
+                .await
+                .map_err(|e| e.to_string())?;
             let locked: HashSet<Uuid> =
                 ClaimRepository::current_state_locked(&mut *tx, viewer, batch)
                     .await
@@ -1433,36 +1559,89 @@ impl<'a> DsHalfRun<'a> {
         let claims: Vec<Uuid> = atoms.iter().map(|a| a.claim_id).collect();
         let mut done = 0_usize;
         while done < atoms.len() {
-            let (mut tx, len) = self.begin_batch(viewer, &claims[done..]).await?;
-            let batch = &atoms[done..done + len];
-            let (frame_id, wired) =
-                ds_auto::auto_wire_ds_batch(&mut tx, viewer, batch, self.agent_id).await?;
-            tx.commit().await.map_err(|e| e.to_string())?;
-            *half.atoms.get_or_insert(0) += wired;
-            half.frame_id = Some(frame_id);
+            let mut repeats = 0;
+            let (len, batch) = loop {
+                match self
+                    .atom_batch(viewer, &claims[done..], &atoms[done..])
+                    .await
+                {
+                    Err(e) if gives_way(&e, &mut repeats).await => {}
+                    answer => break answer?,
+                }
+            };
+            *half.atoms.get_or_insert(0) += batch.wired.len();
+            half.frame_id = Some(batch.frame_id);
+            half.wired_atoms.extend(batch.wired);
+            for (claim_id, cause) in batch.failed {
+                if !is_withdrawn(&cause) {
+                    self.incomplete.insert(claim_id);
+                }
+                half.failures
+                    .push(BeliefWriteFailure::new("claim", claim_id));
+            }
             done += len;
         }
+        close_downstream(&mut self.incomplete, self.edges);
         Ok(())
     }
 
-    async fn wire_edges(&mut self, viewer: &epigraph_db::visibility::Viewer) -> Result<(), String> {
+    /// One batch of [`Self::wire_atoms`], the first of `atoms` (`claims`: their
+    /// claims): how many it covered, and what it made of them.
+    async fn atom_batch(
+        &mut self,
+        viewer: &epigraph_db::visibility::Viewer,
+        claims: &[Uuid],
+        atoms: &[BatchDsEntry],
+    ) -> Result<(usize, ds_auto::DsBatch), String> {
+        let (mut tx, len) = self.begin_batch(viewer, claims, &[]).await?;
+        let batch =
+            ds_auto::auto_wire_ds_batch_reporting(&mut tx, viewer, &atoms[..len], self.agent_id)
+                .await?;
+        // A lost lock conflict is not one atom's: the batch gives way whole,
+        // and its locks go with it.
+        if let Some((_, cause)) = batch
+            .failed
+            .iter()
+            .find(|(_, cause)| epigraph_db::names_lock_conflict(cause))
+        {
+            tx.rollback().await;
+            return Err(cause.clone());
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok((len, batch))
+    }
+
+    async fn wire_edges(
+        &mut self,
+        viewer: &epigraph_db::visibility::Viewer,
+        half: &mut DsHalf,
+    ) -> Result<(), String> {
         for (mut open, cyclic) in factor_runs(self.edges) {
             loop {
                 let mut wired_any = false;
                 let targets: Vec<Uuid> = open.iter().map(|&i| self.edges[i].target_id).collect();
                 let mut done = 0_usize;
                 while done < open.len() {
-                    let (mut tx, len) = self.begin_batch(viewer, &targets[done..]).await?;
-                    let mut states = Vec::with_capacity(len);
-                    for &i in &open[done..done + len] {
-                        states.push((i, self.wire_edge(viewer, &mut tx, &self.edges[i]).await?));
-                    }
-                    tx.commit().await.map_err(|e| e.to_string())?;
-                    for (i, state) in states {
+                    let mut repeats = 0;
+                    let batch = loop {
+                        match self
+                            .edge_batch(viewer, &targets[done..], &open[done..])
+                            .await
+                        {
+                            Err(e) if gives_way(&e, &mut repeats).await => {}
+                            answer => break answer?,
+                        }
+                    };
+                    for (i, state) in batch.states {
                         wired_any |= state == FactorState::Wired;
+                        if state == FactorState::Failed {
+                            half.failures
+                                .push(BeliefWriteFailure::new("edge", self.edges[i].edge_id));
+                        }
                         self.states[i] = Some(state);
                     }
-                    done += len;
+                    self.incomplete = batch.incomplete;
+                    done += batch.len;
                 }
                 // On a cycle an edge wired later in the step may be what gives
                 // an earlier edge's source its belief; elsewhere the source is
@@ -1476,17 +1655,66 @@ impl<'a> DsHalfRun<'a> {
         Ok(())
     }
 
+    /// One batch of [`Self::wire_edges`], the first of `open` (`targets`: their
+    /// targets).
+    async fn edge_batch(
+        &mut self,
+        viewer: &epigraph_db::visibility::Viewer,
+        targets: &[Uuid],
+        open: &[usize],
+    ) -> Result<EdgeBatch, String> {
+        let (mut tx, len) = self.begin_batch(viewer, targets, open).await?;
+        let mut batch = EdgeBatch {
+            len,
+            states: Vec::with_capacity(len),
+            incomplete: self.incomplete.clone(),
+        };
+        for &i in &open[..len] {
+            let edge = &self.edges[i];
+            if batch.incomplete.contains(&edge.source_id) {
+                batch.states.push((i, FactorState::Missing));
+                continue;
+            }
+            let state = match self.wire_edge(viewer, &mut tx, edge).await {
+                Ok(Ok(state)) => state,
+                Ok(Err(cause)) => {
+                    tracing::warn!(
+                        edge = %edge.edge_id,
+                        target = %edge.target_id,
+                        relationship = %edge.relationship,
+                        "ingest could not wire an edge's factor: {cause}; it was undone alone"
+                    );
+                    batch.incomplete.insert(edge.target_id);
+                    close_downstream(&mut batch.incomplete, self.edges);
+                    FactorState::Failed
+                }
+                Err(e) => {
+                    tx.rollback().await;
+                    return Err(e);
+                }
+            };
+            batch.states.push((i, state));
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(batch)
+    }
+
+    /// Wire one edge, in a savepoint of its own. The inner error is the
+    /// edge's, which was undone alone; the outer one is the batch's: a lost
+    /// lock conflict, or a transaction that can no longer be used.
     async fn wire_edge(
         &self,
         viewer: &epigraph_db::visibility::Viewer,
         conn: &mut sqlx::PgConnection,
         e: &PlanEdgeForDs,
-    ) -> Result<FactorState, String> {
+    ) -> Result<Result<FactorState, String>, String> {
+        use sqlx::Acquire;
+        let mut sp = conn.begin().await.map_err(|e| e.to_string())?;
         // `was_created: false`: another walk of the document may have wired
         // the edge since this one's walk committed, so its factor is looked
         // for whoever created it.
-        let outcome = ds_auto::auto_wire_edge_if_epistemic(
-            &mut *conn,
+        let wired = epigraph_engine::edge_factor::wire_edge_if_epistemic(
+            &mut sp,
             viewer,
             false,
             e.edge_id,
@@ -1496,9 +1724,24 @@ impl<'a> DsHalfRun<'a> {
             &e.target_type,
             &e.relationship,
             self.agent_id,
+            epigraph_engine::edge_factor::TargetRefold::Immediate,
+            None,
         )
         .await;
-        Ok(match outcome {
+        let outcome = match wired {
+            Ok(wire) => {
+                sp.commit().await.map_err(|e| e.to_string())?;
+                wire.map(|wire| wire.outcome)
+            }
+            Err(cause) => {
+                sp.rollback().await.map_err(|e| e.to_string())?;
+                if epigraph_db::names_lock_conflict(&cause) {
+                    return Err(cause);
+                }
+                return Ok(Err(cause));
+            }
+        };
+        Ok(Ok(match outcome {
             Some(ds_auto::EdgeFactorOutcome::Wired) => FactorState::Wired,
             Some(ds_auto::EdgeFactorOutcome::SourceFactorless) => FactorState::SourceFactorless,
             Some(_) => FactorState::Missing,
@@ -1508,13 +1751,19 @@ impl<'a> DsHalfRun<'a> {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-                if wired {
+                // Wired on this edge, or on another one that states its fact.
+                if wired
+                    || EdgeRepository::counted_repeat_locked_conn(&mut *conn, viewer, e.edge_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                {
                     FactorState::Wired
                 } else {
                     FactorState::Missing
                 }
             }
-        })
+        }))
     }
 }
 
@@ -1703,11 +1952,15 @@ async fn ingest_document_walk_reporting<H: IngestHost>(
         claims_missing_bba: walk.claims_missing_bba,
         atom_bbas_backfilled: walk.atom_bbas_backfilled,
         edges_missing_factor: walk.edges_missing_factor,
+        belief_write_failures: walk.belief_write_failures,
+        belief_wiring_stopped: walk.belief_wiring_stopped,
+        edges_outdated_factor: walk.edges_outdated_factor,
         converged_atoms_retired: walk.converged_atoms_retired,
         converged_claims_unlabelled: walk.converged_unlabelled,
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.claims_written == walk.claims_converged && walk.claims_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
+        source_digest_not_recorded: walk.source_digest_not_recorded,
         refused_root_attach: walk.refused_root_attach,
         waiting_candidates: walk.waiting_candidates,
         refused_source_links: walk.refused_source_links,
@@ -1800,7 +2053,7 @@ struct DocumentWalk {
     /// The document's readable rows in other scopes, and their warning.
     other_scope_copies: Vec<DocumentCopy>,
     other_scope_warning: Option<String>,
-    stored_title: String,
+    stored_title: Option<String>,
     doi: String,
     author_responses: Vec<IngestAuthorReport>,
     agent_id: Uuid,
@@ -1831,11 +2084,19 @@ struct DocumentWalk {
     /// Edges that needed a DS factor and have none after the DS half; `None`
     /// for a spine walk, which has no DS half.
     edges_missing_factor: Option<usize>,
+    /// See `IngestDocumentResponse::belief_write_failures`.
+    belief_write_failures: Vec<BeliefWriteFailure>,
+    /// See `IngestDocumentResponse::belief_wiring_stopped`.
+    belief_wiring_stopped: Option<&'static str>,
+    /// See `IngestDocumentResponse::edges_outdated_factor`.
+    edges_outdated_factor: usize,
     /// Atoms it converged on that are retired claims ([`count_retired`]).
     converged_atoms_retired: usize,
     /// The paper already recorded another source digest
     /// ([`record_source_digest`]).
     source_digest_mismatch: Option<SourceDigestMismatch>,
+    /// The paper has no source digest and this walk may not give it one.
+    source_digest_not_recorded: bool,
     /// Plan `decomposes_to` edges the database refused and the walk skipped
     /// ([`write_claim_link`]).
     refused_root_attach: Vec<RefusedRootAttach>,
@@ -1871,25 +2132,35 @@ fn source_digest_of(extraction: &DocumentExtraction) -> Option<String> {
 
 /// Record a Tier-1 ingest's [`source_digest_of`] on its paper row, on the
 /// walk's transaction, when the row has none
-/// (`PaperRepository::set_source_digest_if_null`). A row that already records
+/// (`PaperRepository::set_source_digest_if_null`) and the author writes its
+/// owner group. A row that already records
 /// ANOTHER digest keeps it (set once) and the ingest goes on: the answer is
 /// the mismatch, for the response, and a WARN for the detached walk whose
-/// response nobody reads.
+/// response nobody reads. The flag beside it says that the row has no digest
+/// and, belonging to a group the author does not write, got none.
 async fn record_source_digest(
     conn: &mut sqlx::PgConnection,
     extraction: &DocumentExtraction,
     paper_id: Uuid,
     tool_name: &str,
-) -> Result<Option<SourceDigestMismatch>, ServiceError> {
+) -> Result<(Option<SourceDigestMismatch>, bool), ServiceError> {
     let Some(computed) = source_digest_of(extraction) else {
-        return Ok(None);
+        return Ok((None, false));
     };
     match PaperRepository::set_source_digest_if_null(conn, paper_id, &computed)
         .await
         .map_err(internal_error)?
     {
         epigraph_db::repos::SourceDigestSet::Set
-        | epigraph_db::repos::SourceDigestSet::Unchanged => Ok(None),
+        | epigraph_db::repos::SourceDigestSet::Unchanged => Ok((None, false)),
+        epigraph_db::repos::SourceDigestSet::NotWritable => {
+            tracing::info!(
+                paper = %paper_id,
+                "{tool_name}: the paper records no source digest and belongs to another group; \
+                 none is recorded"
+            );
+            Ok((None, true))
+        }
         epigraph_db::repos::SourceDigestSet::Mismatch { stored } => {
             tracing::warn!(
                 paper = %paper_id,
@@ -1898,7 +2169,7 @@ async fn record_source_digest(
                 "{tool_name}: the paper records another source digest; it keeps the first, \
                  and this ingest's text is not the one its digest commits to"
             );
-            Ok(Some(SourceDigestMismatch { stored, computed }))
+            Ok((Some(SourceDigestMismatch { stored, computed }), false))
         }
     }
 }
@@ -2163,12 +2434,10 @@ async fn walk_document(
             .unwrap_or_default();
         if parsed_fallback.is_empty() {
             tracing::warn!(
-                paper = %paper_title,
                 "{tool_name}: source.authors empty or placeholder-only and no byline recovered from body; paper will have no author agents"
             );
         } else {
             tracing::info!(
-                paper = %paper_title,
                 count = parsed_fallback.len(),
                 "{tool_name}: source.authors empty or placeholder-only; recovered authors from body byline fallback"
             );
@@ -2198,12 +2467,13 @@ async fn walk_document(
     let paper_id = paper.id;
     // The source digest (migration 377), on this transaction, so a walk that
     // fails records none.
-    let source_digest_mismatch =
+    let (source_digest_mismatch, source_digest_not_recorded) =
         record_source_digest(&mut tx, extraction, paper_id, tool_name).await?;
     // The title the row HOLDS, for the response only (backlog 288801f8): the
     // upsert is fill-only, so a re-ingest under another title keeps the stored
-    // one. Evidence text and provenance keep the extraction's.
-    let stored_title = paper.title.unwrap_or_else(|| paper_title.clone());
+    // one. Evidence text and provenance keep the extraction's. `None`: the row
+    // has no title and belongs to a group the author does not write.
+    let stored_title = paper.title;
     // The source's recorded licence decides whether evidence may keep the
     // verbatim passage (backlog 8709d128). Read once, from the row, never
     // from the extraction.
@@ -2262,7 +2532,6 @@ async fn walk_document(
         agent_id,
         paper_id,
         tool_name,
-        &paper_title,
     )
     .await?;
     // The document's authors as THIS walk resolved them, in the extraction's
@@ -2643,6 +2912,8 @@ async fn walk_document(
     //
     // A converged claim that is waiting for review (migration 417) stays a
     // candidate and is never given belief here; it is reported.
+    lock_waiting_link_ends(&mut tx, viewer, &plan.edges, &id_map, &converged_ids).await?;
+    lock_links_between_stored(&mut tx, &plan.edges, &id_map, &converged_ids).await?;
     let mut waiting_candidates =
         waiting_candidates_of(&mut tx, viewer, &converged_ids, &[]).await?;
     converged_atoms.retain(|a| {
@@ -2890,8 +3161,8 @@ async fn walk_document(
     // half is best-effort by this tool's contract, so a DS failure must not roll
     // back a document that landed. Several short ones, not one: see `DsHalfRun`.
     // Inside each the per-edge and per-entry work is SAVEPOINT-wrapped by
-    // `auto_wire_edge_if_epistemic` / `auto_wire_ds_batch`, so one bad entry does
-    // not abort the rest of its batch.
+    // `DsHalfRun::wire_edge` / `auto_wire_ds_batch_reporting`, so one bad entry
+    // does not abort the rest of its batch.
     //
     // On the unstamped pool this half was refused at `claim_frames` on BOTH
     // schema configurations, so `claims_ds_wired` was never non-zero there.
@@ -2902,6 +3173,9 @@ async fn walk_document(
     // walk's new atoms and the backfill), how many have none once this half is
     // done or has stopped. `edges_missing_factor`: the same, of the edges that
     // need a factor (`factors_missing`).
+    let mut belief_write_failures = Vec::new();
+    let mut belief_wiring_stopped = None;
+    let mut edges_outdated_factor = 0;
     let (claims_ds_wired, ds_frame_id, claims_missing_bba, edges_missing_factor) =
         if levels == IngestLevels::Spine {
             (None, None, None, None)
@@ -2918,8 +3192,11 @@ async fn walk_document(
                     .map(|e| e.needs_factor.then_some(FactorState::Missing))
                     .collect(),
                 not_lockable: HashSet::new(),
+                incomplete: HashSet::new(),
             };
             let half = run.run(viewer, ds_entries).await;
+            belief_write_failures = half.failures;
+            edges_outdated_factor = factors_outdated(&factor_edges, &run.states, half.wired_atoms);
             let ends: Vec<(Uuid, Uuid)> = factor_edges
                 .iter()
                 .map(|e| (e.source_id, e.target_id))
@@ -2933,6 +3210,7 @@ async fn walk_document(
             let missing_bbas = queued_bbas.saturating_sub(half.atoms.unwrap_or(0));
             let missing_factors = factors_missing(&ends, &run.states, &structural);
             if let Some(e) = &half.stopped {
+                belief_wiring_stopped = Some(stop_reason(e));
                 tracing::warn!(
                     paper_id = %paper_id,
                     missing_bbas,
@@ -2977,12 +3255,115 @@ async fn walk_document(
         claims_missing_bba,
         atom_bbas_backfilled,
         edges_missing_factor,
+        belief_write_failures,
+        belief_wiring_stopped,
+        edges_outdated_factor,
         converged_atoms_retired,
         source_digest_mismatch,
+        source_digest_not_recorded,
         refused_root_attach,
         waiting_candidates,
         refused_source_links,
     })
+}
+
+/// Before a walk writes the links of `edges`: the shared half of the per-claim
+/// link lock on each of their ends that is waiting for review, of the claims in
+/// `converged`, to the end of the walk.
+///
+/// The commit of a waiting claim holds that lock exclusively and gives the
+/// claim's links their factors (`CandidateStateRepository::lock_claims_for_commit`).
+/// So a commit that comes second finds the walk's links; after one that came
+/// first the walk, which reads the states again, finds the claim committed and
+/// wires its links itself. `decomposes_to` carries no belief, so a claim that
+/// only that edge reaches is not locked.
+async fn lock_waiting_link_ends(
+    conn: &mut sqlx::PgConnection,
+    viewer: &epigraph_db::visibility::Viewer,
+    edges: &[epigraph_ingest::common::plan::PlannedEdge],
+    id_map: &HashMap<Uuid, Uuid>,
+    converged: &[Uuid],
+) -> Result<(), ServiceError> {
+    let ends: HashSet<Uuid> = edges
+        .iter()
+        .filter(|e| {
+            e.source_type == "claim"
+                && e.target_type == "claim"
+                && e.relationship != "decomposes_to"
+        })
+        .flat_map(|e| [e.source_id, e.target_id])
+        .filter_map(|planned| id_map.get(&planned).copied())
+        .collect();
+    let converged: Vec<Uuid> = converged
+        .iter()
+        .copied()
+        .filter(|id| ends.contains(id))
+        .collect();
+    if converged.is_empty() {
+        return Ok(());
+    }
+    let waiting: Vec<Uuid> = epigraph_db::CandidateStateRepository::uncommitted_among(
+        &mut *conn,
+        viewer,
+        &converged,
+        &[],
+    )
+    .await
+    .map_err(internal_error)?
+    .waiting()
+    .map(|(_, id)| id)
+    .collect();
+    EdgeRepository::lock_link_endpoints_shared(conn, &waiting)
+        .await
+        .map_err(internal_error)
+}
+
+/// Before a walk writes the links of `edges`: the link's own lock
+/// (`EdgeRepository::lock_missing_link_facts`) on each one between two claims of
+/// `converged` that is not stored yet, to the end of the walk. Another ingest or
+/// a link tool may be storing the same link; the one that comes second then
+/// finds it. Nobody else can link a claim this walk creates before it commits.
+///
+/// All at once and in one order, so that two documents that state the same links
+/// wait for each other here and not at the links' factors, which they write in
+/// their own order. The document's own structure (`decomposes_to`,
+/// `continues_argument`, `section_follows`) is left out: it carries no belief,
+/// two ingests of one document wait for each other at its paper's row, and a
+/// large one has very many such links.
+async fn lock_links_between_stored(
+    conn: &mut sqlx::PgConnection,
+    edges: &[epigraph_ingest::common::plan::PlannedEdge],
+    id_map: &HashMap<Uuid, Uuid>,
+    converged: &[Uuid],
+) -> Result<(), ServiceError> {
+    let converged: HashSet<Uuid> = converged.iter().copied().collect();
+    let stored = |planned: &Uuid| {
+        id_map
+            .get(planned)
+            .copied()
+            .filter(|id| converged.contains(id))
+    };
+    let links: Vec<(Uuid, Uuid, &str)> = edges
+        .iter()
+        .filter(|e| {
+            e.source_type == "claim"
+                && e.target_type == "claim"
+                && !matches!(
+                    e.relationship.as_str(),
+                    "decomposes_to" | "continues_argument" | "section_follows"
+                )
+        })
+        .filter_map(|e| {
+            Some((
+                stored(&e.source_id)?,
+                stored(&e.target_id)?,
+                e.relationship.as_str(),
+            ))
+        })
+        .collect();
+    EdgeRepository::lock_missing_link_facts(conn, &links)
+        .await
+        .map_err(internal_error)
 }
 
 /// The candidates waiting for review among the rows a walk converged on, as
@@ -3158,8 +3539,6 @@ pub fn resolve_doi(extraction: &DocumentExtraction) -> String {
             return canonical_document_key(d);
         }
         tracing::warn!(
-            doi = %d,
-            title = %extraction.source.title,
             "ingest: placeholder DOI treated as absent; synthesizing a stable document key (issue #356). Pass source.external_id to control this key."
         );
     }
@@ -3698,6 +4077,7 @@ pub async fn spine_walk<H: IngestHost>(
         converged_claims_caller_labels_withheld: walk.caller_labels_withheld,
         already_ingested: walk.paragraphs_new == 0 && walk.paragraphs_converged > 0,
         source_digest_mismatch: walk.source_digest_mismatch,
+        source_digest_not_recorded: walk.source_digest_not_recorded,
         refused_root_attach: walk.refused_root_attach,
         waiting_candidates: walk.waiting_candidates,
         refused_source_links: walk.refused_source_links,
@@ -3844,7 +4224,8 @@ pub struct AuthorCandidate {
 #[derive(Debug, Serialize)]
 pub struct IngestDocumentSpineResponse {
     pub paper_id: String,
-    pub paper_title: String,
+    /// See `IngestDocumentResponse::paper_title`.
+    pub paper_title: Option<String>,
     pub doi: String,
     /// `true` when `doi` is a `urn:epigraph:doc:*` key synthesized because the
     /// document carries no DOI — it is this document's identity, not a real DOI
@@ -3887,6 +4268,9 @@ pub struct IngestDocumentSpineResponse {
     /// See `IngestDocumentResponse::source_digest_mismatch`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_digest_mismatch: Option<SourceDigestMismatch>,
+    /// See `IngestDocumentResponse::source_digest_not_recorded`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub source_digest_not_recorded: bool,
     /// See `IngestDocumentResponse::refused_root_attach`: a spine walk writes
     /// only structural edges, so this is empty unless a structural node it
     /// converged on is another group's root.
@@ -3921,7 +4305,10 @@ pub struct SourceDigestMismatch {
 #[derive(Debug, Serialize)]
 pub struct IngestDocumentResponse {
     pub paper_id: String,
-    pub paper_title: String,
+    /// The title the paper holds after this ingest, which can be an earlier
+    /// ingest's. `null` when it holds none and belongs to a group the ingesting
+    /// agent does not write: this ingest then gave it no title.
+    pub paper_title: Option<String>,
     pub doi: String,
     /// `true` when `doi` is a `urn:epigraph:doc:*` key synthesized because the
     /// document carries no DOI — it is this document's identity, not a real DOI
@@ -3977,6 +4364,29 @@ pub struct IngestDocumentResponse {
     /// the same agent, into the same scope, wires what is left.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edges_missing_factor: Option<usize>,
+    /// The atoms and relationships whose own belief write failed in this
+    /// ingest. Each is counted in `claims_missing_bba` or
+    /// `edges_missing_factor`; so are the relationships that were not tried
+    /// because a failure leaves the belief of their source incomplete. A
+    /// re-ingest tries all of them again; only the write of a mass function
+    /// that a person retracted (RT07) fails each time, and stays listed. The
+    /// cause is in the server log. Absent when nothing failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub belief_write_failures: Vec<BeliefWriteFailure>,
+    /// Why the belief wiring stopped before it reached every atom and
+    /// relationship: `lock_conflict` (another writer held the same claims
+    /// through every repeat) or `error` (the cause is in the server log). What
+    /// it had stored stays; `claims_missing_bba` and `edges_missing_factor`
+    /// count the rest, which a re-ingest wires. Absent when it ran to the end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belief_wiring_stopped: Option<&'static str>,
+    /// Relationships of the document that had their factor before this ingest,
+    /// taken from a belief that this ingest then added to (it gave their
+    /// source, or a claim that leads to it, a mass or a factor an earlier
+    /// ingest had left out). A factor is taken once, so they still carry the
+    /// earlier belief, and no later ingest counts them again. Absent when 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub edges_outdated_factor: usize,
     /// Atoms whose text only a RETIRED claim holds (superseded, or marked a
     /// duplicate): this ingest converged on it, so the paper asserts a claim
     /// that is no longer current. A current claim with the text is always
@@ -4019,11 +4429,19 @@ pub struct IngestDocumentResponse {
     /// the BLAKE3 of this ingest's text: the paper keeps the first digest
     /// (set once) and the ingest completed as usual. Absent for a Tier-2
     /// ingest, for a paper this ingest gave its first digest, for one that
-    /// already recorded the same digest, and for a chunked ingest
-    /// (`source.metadata.chapter_index`), whose text is one chunk of the
+    /// already recorded the same digest, for one that records none and gets
+    /// none from this ingest (`source_digest_not_recorded`), and for a chunked
+    /// ingest (`source.metadata.chapter_index`), whose text is one chunk of the
     /// document and is not recorded. A `wait: false` walk logs it instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_digest_mismatch: Option<SourceDigestMismatch>,
+    /// `true` only for a Tier-1 ingest of a paper that records no
+    /// `source_digest` and belongs to a group the ingesting agent does not
+    /// write: the ingest completed, the paper's fields are its owner's, and it
+    /// still records no digest. Absent otherwise. A `wait: false` walk logs it
+    /// instead.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub source_digest_not_recorded: bool,
     /// Plan `decomposes_to` edges this ingest did NOT write because the
     /// database refused them (`DCR01`, migration 407): the target is a claim
     /// this ingest converged on that is the ROOT of a tree (no public parent)
@@ -4061,6 +4479,31 @@ pub struct IngestDocumentResponse {
     /// The warning for `other_scope_copies`; absent when it is empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub other_scope_warning: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+const fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// A belief write of a document ingest that failed (see
+/// [`IngestDocumentResponse::belief_write_failures`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BeliefWriteFailure {
+    /// `claim` (an atom's own mass function) or `edge` (a relationship's
+    /// factor).
+    pub kind: &'static str,
+    /// The claim or edge.
+    pub id: String,
+}
+
+impl BeliefWriteFailure {
+    fn new(kind: &'static str, id: Uuid) -> Self {
+        Self {
+            kind,
+            id: id.to_string(),
+        }
+    }
 }
 
 /// One plan `decomposes_to` edge a document ingest skipped because the
@@ -4123,6 +4566,19 @@ mod tests {
             relationships: Vec::new(),
             source_text: None,
             labels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_caller_is_told_a_fixed_word_for_why_the_wiring_stopped() {
+        for (cause, told) in [
+            (
+                "recompute: error returned from database: canceling statement due to lock timeout",
+                "lock_conflict",
+            ),
+            ("error returned from database: some text", "error"),
+        ] {
+            assert_eq!(stop_reason(cause), told, "{cause}");
         }
     }
 
