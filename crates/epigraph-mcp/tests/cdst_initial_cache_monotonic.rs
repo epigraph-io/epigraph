@@ -71,6 +71,7 @@ async fn adding_supporting_evidence_does_not_drop_cached_betp(pool: sqlx::PgPool
         &server,
         &viewer,
         UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),

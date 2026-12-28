@@ -529,6 +529,12 @@ pub struct UpdateWithEvidenceParams {
     )]
     #[serde(default)]
     pub labels: Vec<String>,
+
+    #[schemars(
+        description = "Required on a sealed claim, ignored on any other: a new random UUID for this submission. A retry reuses it and is refused as already recorded, so it counts once; a new observation takes a new one. Only a hash of it is stored"
+    )]
+    #[serde(default)]
+    pub submission_id: Option<String>,
 }
 
 // ── Provenance ──

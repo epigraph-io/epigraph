@@ -220,6 +220,7 @@ async fn memorize_stores_a_supports_edge(pool: PgPool) {
 
 fn uwe(claim: &str, supports: bool) -> UpdateWithEvidenceParams {
     UpdateWithEvidenceParams {
+        submission_id: None,
         canonical_name: None,
         step_index: None,
         claim_id: claim.to_string(),

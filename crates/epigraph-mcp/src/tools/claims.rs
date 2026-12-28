@@ -1573,6 +1573,12 @@ pub(crate) async fn wire_attached_evidence_in_tx(
 /// written, and the refusal names the fields to leave out. On a claim that is
 /// not sealed `evidence_data` stays required.
 ///
+/// An open claim refuses a repeated `evidence_data`; without text there is
+/// nothing to recognise a repeat by, so a sealed claim requires the caller's
+/// `submission_id`, a UUID. The BBA's slot is derived from claim, author and
+/// that id, the id itself is stored nowhere, and a slot that is taken is
+/// refused as `duplicate_evidence`.
+///
 /// Authorship gates only the LABELS such a call carries (over HTTP every
 /// label, on every transport the retirement label), below.
 ///
@@ -1805,7 +1811,22 @@ pub async fn update_with_evidence(
         if !text_fields.is_empty() {
             return Err(sealed_claim_takes_no_text(claim_id, &text_fields));
         }
-        ds_auto::EvidenceSource::Textless(Uuid::new_v4())
+        let slot = epigraph_db::repos::mass_function::submission_slot(
+            claim_id,
+            agent_id,
+            submission_id_of(claim_id, params.submission_id.as_deref())?,
+        );
+        // Under the claim's lock, so of two calls with one id the second sees
+        // the first one's BBA.
+        if let Some(filed) = epigraph_db::MassFunctionRepository::evidence_slot_holder(
+            &mut *tx, viewer, claim_id, agent_id, slot,
+        )
+        .await
+        .map_err(internal_error)?
+        {
+            return Err(submission_already_recorded(claim_id, filed));
+        }
+        ds_auto::EvidenceSource::Textless(slot)
     } else {
         if !has_evidence_data {
             return Err(invalid_params(format!(
@@ -1996,24 +2017,21 @@ pub async fn update_with_evidence(
         ));
     }
     if !foreign_claim && !truth_written {
-        let again = if sealed {
-            "Do not send this evidence again: with no text to recognise it by, it would count a \
-             second time"
-        } else {
-            "Sending this evidence again is refused as a repeat and does not write truth_value"
-        };
-        warnings.push(format!(
+        warnings.push(
             "truth_value was not written: that needs scope claims:write, which this token does \
              not have. The evidence and its BBA are stored, and belief, plausibility and \
-             pignistic_prob in this response include them. {again}; the next new evidence sent \
+             pignistic_prob in this response include them. Sending this evidence again is \
+             refused as a repeat and does not write truth_value; the next new evidence sent \
              with claims:write writes it from the recombined belief."
-        ));
+                .to_string(),
+        );
     }
     if sealed {
         warnings.push(format!(
             "claim {claim_id} is sealed, so no evidence row was written (evidence_id is null): \
              the strength and direction are stored as the BBA mass_function_id, and \
-             evidence_type was checked but not stored. A repeat of this call is counted again."
+             evidence_type was checked but not stored. The same submission_id sent again is \
+             refused as a repeat; a new one counts as a new observation."
         ));
     }
     // Migration 114: a non-owner refreshes a claim's cached belief only on the
@@ -2790,8 +2808,56 @@ fn evidence_data_already_on_claim(claim_id: Uuid) -> McpError {
     )
 }
 
+/// The `data.rule` of [`submission_already_recorded`].
+pub const SUBMISSION_ID_ALREADY_RECORDED_RULE: &str = "submission_id_already_recorded";
+
+/// The caller's `submission_id` for evidence on a sealed claim. Its value is
+/// never repeated: a UUID's bytes are the caller's own.
+fn submission_id_of(claim_id: Uuid, given: Option<&str>) -> Result<Uuid, McpError> {
+    let given = given.map(str::trim).filter(|id| !id.is_empty());
+    let problem = match given.map(Uuid::parse_str) {
+        Some(Ok(id)) => return Ok(id),
+        Some(Err(_)) => "must be a UUID",
+        None => "is required",
+    };
+    Err(invalid_params(format!(
+        "submission_id {problem}: claim {claim_id} is sealed, and its evidence has no text to \
+         recognise a repeat by; nothing was written. Send the call again with submission_id set \
+         to a new random UUID. A retry of the same submission reuses that UUID and is counted \
+         once; a new observation takes a new one"
+    )))
+}
+
+/// The refusal of a `submission_id` this author has used on this sealed claim,
+/// with whatever numbers: the `duplicate_evidence` an open claim answers a
+/// repeated `evidence_data` with. It names the BBA the first call stored, which
+/// a caller that lost that call's answer does not have.
+fn submission_already_recorded(
+    claim_id: Uuid,
+    filed: epigraph_db::repos::mass_function::SlotHolder,
+) -> McpError {
+    let mut err = duplicate_evidence(
+        claim_id,
+        format!(
+            "claim {claim_id} already holds the evidence sent with this submission_id, as BBA \
+             {}{}; nothing was written. A new observation takes a new submission_id",
+            filed.id,
+            if filed.retracted {
+                ", which was retracted since"
+            } else {
+                ""
+            },
+        ),
+    );
+    if let Some(serde_json::Value::Object(data)) = err.data.as_mut() {
+        data.insert("rule".into(), SUBMISSION_ID_ALREADY_RECORDED_RULE.into());
+        data.insert("mass_function_id".into(), filed.id.to_string().into());
+    }
+    err
+}
+
 /// `INVALID_PARAMS` with `message` and the `duplicate_evidence` data every
-/// refusal of a repeated evidence body carries.
+/// refusal of repeated evidence carries.
 fn duplicate_evidence(claim_id: Uuid, message: String) -> McpError {
     let mut err = invalid_params(message);
     if let Some(serde_json::Value::Object(data)) = err.data.as_mut() {
@@ -2880,6 +2946,8 @@ fn readable_text_fields(params: &UpdateWithEvidenceParams) -> Vec<&'static str> 
         strength: _,
         source_url,
         labels,
+        // Parsed as a UUID, and only a hash of it is stored.
+        submission_id: _,
     } = params;
     [
         ("evidence_data", !evidence_data.trim().is_empty()),
@@ -2903,9 +2971,9 @@ fn sealed_claim_takes_no_text(claim_id: Uuid, fields: &[&str]) -> McpError {
         epigraph_db::errors::RefusalKind::State,
         format!(
             "{}: claim {claim_id} is sealed, and evidence on a sealed claim carries no readable \
-             text; nothing was written. Send it again without {}: evidence_type, supports and \
-             strength are enough, and they move the claim's truth_value as on a claim that is \
-             not sealed",
+             text; nothing was written. Send it again without {}: evidence_type, supports, \
+             strength and a submission_id (a UUID) are enough, and they move the claim's \
+             truth_value as on a claim that is not sealed",
             epigraph_db::refusal_codes::EVIDENCE_UNDER_SEAL_REFUSED,
             fields.join(", "),
         ),

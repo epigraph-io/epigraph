@@ -853,9 +853,9 @@ pub enum EvidenceSource {
     /// An `evidence` row: the BBA takes that row's slot and cites it.
     Row(Uuid),
     /// Evidence given without text, for which no `evidence` row exists (a
-    /// sealed claim takes none, migration 477): a slot id made for this one
-    /// submission, and no row cited. The fold reads it as evidence whose row
-    /// names no source.
+    /// sealed claim takes none, migration 477): the submission's own slot id
+    /// (`mass_function::submission_slot`), and no row cited. The fold reads it
+    /// as evidence whose row names no source.
     Textless(Uuid),
 }
 

@@ -311,6 +311,7 @@ async fn update_with_evidence_rejects_unexpanded_label_before_writing_evidence(p
         &server,
         &viewer,
         epigraph_mcp::types::UpdateWithEvidenceParams {
+            submission_id: None,
             canonical_name: None,
             step_index: None,
             claim_id: claim_id.to_string(),

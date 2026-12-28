@@ -1885,11 +1885,12 @@ gets none.
 ## update_with_evidence
 
 **A sealed claim.** The evidence of a sealed claim is given without text: send
-`evidence_type`, `supports` and `strength`, and leave out `evidence_data`,
-`source_url` and `labels`. The claim's `truth_value` and cached belief then move
-by the same numbers as on a claim that is not sealed, for the same callers: a
-writer of the group that owns the claim, or an agent whose operator writes it.
-`truth_value` needs `claims:write` as well, as everywhere.
+`evidence_type`, `supports`, `strength` and a `submission_id`, and leave out
+`evidence_data`, `source_url` and `labels`. The claim's `truth_value` and cached
+belief then move by the same numbers as on a claim that is not sealed, for the
+same callers: a writer of the group that owns the claim, or an agent whose
+operator writes it, and under armed agent scopes only with `evidence_write` and
+`edge_write` there. `truth_value` needs `claims:write` as well, as everywhere.
 
 - A call that carries any of the three text fields answers `INVALID_REQUEST`
   with `data.kind="conflict"` and `data.code="EVS01"`, names the fields to leave
@@ -1898,9 +1899,20 @@ writer of the group that owns the claim, or an agent whose operator writes it.
 - No evidence row is written: `evidence_id` is `null`, and the evidence is the
   BBA `mass_function_id`. `evidence_type` is checked against its fixed list and
   not stored.
-- There is no text to recognise a repeat by, so every call counts. Undo one with
-  `retract_bba` on its `mass_function_id`; the reason given there is stored
-  readable.
+- There is no text to recognise a repeat by, so `submission_id` is required: a
+  random UUID you choose for this submission. A retry reuses it and a new
+  observation takes a new one. The same agent sending the same id to the same
+  claim again, with whatever numbers, is refused like a repeated
+  `evidence_data` on an open claim: `INVALID_PARAMS`,
+  `data.error="duplicate_evidence"`,
+  `data.rule="submission_id_already_recorded"`, with the first call's
+  `mass_function_id`, and nothing is written. Of two such calls at the same
+  moment one counts. An id whose BBA was retracted stays used. Only a hash of
+  claim, agent and id is stored. A call without one, or with one that is not a
+  UUID, is `INVALID_PARAMS` and writes nothing. On a claim that is not sealed the
+  field is ignored.
+- Undo a submission with `retract_bba` on its `mass_function_id`; the reason
+  given there is stored readable.
 - On a claim that is not sealed `evidence_data` is required, and a call without
   it (or with a blank one) is `INVALID_PARAMS`.
 

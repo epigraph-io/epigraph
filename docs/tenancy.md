@@ -2989,9 +2989,13 @@ plaintext is one `pg_dump` away.
   they stay readable and writable, because a sealed claim's truth value is meant
   to follow changes in its evidence.
 - **Evidence on a sealed claim is given without text.** MCP
-  `update_with_evidence` with `evidence_type`, `supports` and `strength` alone
-  moves the claim's truth value and belief as on an open claim, for the same
-  callers. It writes a BBA and no evidence row. With `evidence_data`,
+  `update_with_evidence` with `evidence_type`, `supports`, `strength` and a
+  `submission_id` moves the claim's truth value and belief as on an open claim,
+  for the same callers and under the same armed agent scopes (`evidence_write`
+  and `edge_write`). It writes a BBA and no evidence row. The `submission_id` is
+  a UUID the caller chooses; the same one from the same agent on the same claim
+  is refused as already recorded, so a retry counts once, and only a hash of it
+  is stored. With `evidence_data`,
   `source_url` or `labels` it is refused (`EVS01`) and writes nothing.
 - **A belief input on a sealed claim carries no words of the caller's own.** MCP
   `submit_ds_evidence`, `POST /api/v1/frames/:id/evidence` and

@@ -6,9 +6,13 @@
 //!   evidence with text; no evidence row is written and the sealed row keeps
 //!   its sentinel;
 //! * who may is who may on an open claim of the same owner: a writer who is not
-//!   the author, and an operated agent of a team its operator writes (under
-//!   armed scopes, with `evidence_write` only), may; a reader is refused by
-//!   name, another team gets "not found", and neither writes anything;
+//!   the author, and an operated agent of a team its operator writes, may; a
+//!   reader is refused by name, another team gets "not found", and neither
+//!   writes anything; under armed scopes every set of declarations gets the
+//!   answer it gets on an open claim;
+//! * a `submission_id` counts once per author and claim, also for two calls at
+//!   the same moment and after a retraction; it is required, and kept in no
+//!   table;
 //! * a token without `claims:write` leaves `truth_value` alone;
 //! * each field that holds text is refused with `EVS01`, by name, never
 //!   repeated, and is kept in no table; a seal that commits while the call
@@ -16,14 +20,17 @@
 //! * the BBA is retracted like any other;
 //! * an open claim still needs `evidence_data`;
 //! * `submit_ds_evidence` on a sealed claim takes an `evidence_type` and a
-//!   `locality_tag` from their fixed lists only.
+//!   `locality_tag` from their fixed lists only, and a repeat of it moves a
+//!   sealed claim no more than an open one.
 //!
 //! # Verified to fail
 //!
 //! With `claim_is_sealed_conn` answering `Ok(false)`, the text-free calls are
 //! refused and the refusals of text are the evidence guard's own, with no word
 //! on how to send it. With `may_add_own_evidence` answering `Ok(true)`, the
-//! armed-scope test and the reader's refusal fail.
+//! armed-scope tests and the reader's refusal fail; without its `edge_write`
+//! question the armed-scope tests fail. With a fresh slot for every call the
+//! `submission_id` tests fail.
 
 #[path = "viewer_fixture.rs"]
 mod fixture;
@@ -183,13 +190,14 @@ fn token(agent: Uuid, scopes: &[&str]) -> AuthContext {
 
 const WRITES: &[&str] = &["claims:read", "claims:write", "evidence:write"];
 
-/// Evidence without text; `extra` adds or replaces fields.
+/// Evidence without text, as a new submission; `extra` adds or replaces fields.
 fn textless(claim: Uuid, supports: bool, strength: f64, extra: Value) -> UpdateWithEvidenceParams {
     let mut params = json!({
         "claim_id": claim.to_string(),
         "evidence_type": "empirical",
         "supports": supports,
         "strength": strength,
+        "submission_id": Uuid::new_v4(),
     });
     for (key, value) in extra.as_object().expect("fields") {
         params[key] = value.clone();
@@ -477,19 +485,215 @@ async fn nobody_else_moves_a_sealed_claims_truth(pool: PgPool) {
 async fn a_token_without_claims_write_leaves_the_truth(pool: PgPool) {
     let w = world(&pool).await;
     let auth = token(w.human, &["claims:read", "evidence:write"]);
-    let params = textless(w.sealed, true, 0.9, json!({}));
+    let id = json!({ "submission_id": Uuid::new_v4() });
+    let params = textless(w.sealed, true, 0.9, id.clone());
     let said = send(&w, &pool, w.human, Some(&auth), params)
         .await
         .expect("the evidence lands");
     assert_eq!(said["truth_written"], json!(false), "{said}");
     let warning = said["warning"].as_str().expect("warned");
-    assert!(warning.contains("would count a second time"), "{warning}");
-    assert!(!warning.contains("refused as a repeat"), "{warning}");
+    assert!(warning.contains("refused as a repeat"), "{warning}");
     let now = belief(&pool, w.sealed).await;
     assert!((now.0 - TRUTH).abs() < 1e-9 && now.3.is_some(), "{now:?}");
+    let params = textless(w.sealed, true, 0.9, id);
+    let err = send(&w, &pool, w.human, Some(&auth), params)
+        .await
+        .expect_err("as the warning says");
+    assert_repeat(&err, &said["mass_function_id"], "without claims:write");
+    assert_eq!(belief(&pool, w.sealed).await, now);
+}
+
+/// The refusal of a `submission_id` already used, naming the BBA it filed.
+fn assert_repeat(err: &McpError, filed: &Value, what: &str) {
+    assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{what}: {err:?}");
+    let data = err.data.as_ref().expect("data");
+    assert_eq!(data["error"], "duplicate_evidence", "{what}: {err:?}");
+    assert_eq!(data["rule"], "submission_id_already_recorded", "{what}");
+    assert!(filed.is_string(), "{what}: {filed}");
+    assert_eq!(&data["mass_function_id"], filed, "{what}: {err:?}");
+    let next = "A new observation takes a new submission_id";
+    assert!(err.message.contains(next), "{what}: {err:?}");
+}
+
+/// A repeat is not new evidence, on a sealed claim as on an open one; the open
+/// claim's identical repeat is the CONTROL.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_submission_id_counts_once(pool: PgPool) {
+    let w = world(&pool).await;
+    let auth = token(w.human, WRITES);
+    let id = Uuid::new_v4();
+    let same = |supports: bool, strength: f64| {
+        let id = json!({ "submission_id": id });
+        send(
+            &w,
+            &pool,
+            w.human,
+            Some(&auth),
+            textless(w.sealed, supports, strength, id),
+        )
+    };
+    let open = || {
+        let text = json!({ "evidence_data": "measured once" });
+        let params = textless(w.open, false, 0.8, text);
+        send(&w, &pool, w.human, Some(&auth), params)
+    };
+    let said = same(false, 0.8).await.expect("the first");
+    open().await.expect("CONTROL: the first");
+    let first = (belief(&pool, w.sealed).await, rows(&pool, w.sealed).await);
+    assert!((first.0 .0 - TRUTH).abs() > 1e-6, "PREMISE: {first:?}");
+    let repeat = open().await.expect_err("CONTROL: an identical repeat");
+    let data = repeat.data.as_ref().expect("data");
+    assert_eq!(data["error"], "duplicate_evidence", "{repeat:?}");
+
+    // The same id with other numbers is a repeat too.
+    for (supports, strength) in [(false, 0.8), (false, 0.8), (true, 0.9)] {
+        let what = format!("supports {supports}, strength {strength}");
+        let err = same(supports, strength).await.expect_err(&what);
+        assert_repeat(&err, &said["mass_function_id"], &what);
+        assert!(!err.message.contains(&id.to_string()), "{err:?}");
+        let now = (belief(&pool, w.sealed).await, rows(&pool, w.sealed).await);
+        assert_eq!(now, first, "{what}");
+    }
+    assert_same(first.0, belief(&pool, w.open).await, "after the repeats");
+
+    // A new id is a new observation, and counts.
+    let params = textless(w.sealed, false, 0.8, json!({}));
+    send(&w, &pool, w.human, Some(&auth), params)
+        .await
+        .expect("a new id");
+    let now = belief(&pool, w.sealed).await;
+    assert!((now.0 - first.0 .0).abs() > 1e-6, "{now:?} after {first:?}");
+}
+
+/// The id is the author's own, per claim: a colleague who picks the same one,
+/// and the same author on another claim, are not refused.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_submission_id_is_per_author_and_claim(pool: PgPool) {
+    let w = world(&pool).await;
+    let (colleague, _) = fixture::seed_agent_with_group(&pool, "sealed-ev-same-id").await;
+    join(&pool, w.team, colleague, "writer").await;
+    let other = claim(&pool, w.human, w.team, "sealed too").await;
+    seal(&pool, other, w.team).await;
+    let id = json!({ "submission_id": Uuid::new_v4() });
+    for (who, claim) in [(w.human, w.sealed), (colleague, w.sealed), (w.human, other)] {
+        let before = belief(&pool, claim).await.0;
+        let auth = token(who, WRITES);
+        let params = || textless(claim, false, 0.6, id.clone());
+        let said = send(&w, &pool, who, Some(&auth), params())
+            .await
+            .expect("not a repeat");
+        assert!((belief(&pool, claim).await.0 - before).abs() > 1e-6);
+        let err = send(&w, &pool, who, Some(&auth), params())
+            .await
+            .expect_err("a repeat");
+        assert_repeat(&err, &said["mass_function_id"], "their own");
+    }
+}
+
+/// Two calls with one id at the same moment: both wait for the claim, one is
+/// counted, the other is told so.
+#[sqlx::test(migrations = "../../migrations")]
+async fn one_submission_id_at_the_same_moment_counts_once(pool: PgPool) {
+    let w = world(&pool).await;
+    let auth = token(w.human, WRITES);
+    let id = json!({ "submission_id": Uuid::new_v4() });
+    let call = || {
+        let params = textless(w.sealed, false, 0.8, id.clone());
+        send(&w, &pool, w.human, Some(&auth), params)
+    };
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM claims WHERE id = $1 FOR UPDATE")
+        .bind(w.sealed)
+        .execute(&mut *tx)
+        .await
+        .expect("hold the claim");
+    let release = async {
+        for _ in 0..200 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("activity");
+            if waiting >= 2 {
+                tx.commit().await.expect("release the claim");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("PREMISE: the two calls never both waited for the claim");
+    };
+    let (a, b, ()) = tokio::join!(call(), call(), release);
+    let (said, err) = match (a, b) {
+        (Ok(said), Err(err)) | (Err(err), Ok(said)) => (said, err),
+        other => panic!("one of the two counts: {other:?}"),
+    };
+    assert_repeat(&err, &said["mass_function_id"], "at the same moment");
+    let text = json!({ "evidence_data": "measured once" });
+    let params = textless(w.open, false, 0.8, text);
+    send(&w, &pool, w.human, Some(&auth), params)
+        .await
+        .expect("CONTROL: one submission on the open claim");
+    let (sealed, open) = (belief(&pool, w.sealed).await, belief(&pool, w.open).await);
+    assert_same(sealed, open, "as one submission");
+    // The BBA of the submission, and the seed of the authored truth.
+    let filed = (rows(&pool, w.sealed).await.1, rows(&pool, w.open).await.1);
+    assert_eq!(filed.0, filed.1, "the BBAs of one submission");
+}
+
+/// Without the id, or with one that is no UUID, nothing is written, and the
+/// refusal says what to send. A usable id is kept in no table.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_submission_id_is_required_and_not_kept(pool: PgPool) {
+    let w = world(&pool).await;
+    let auth = token(w.human, WRITES);
+    let before = (belief(&pool, w.sealed).await, rows(&pool, w.sealed).await);
+    for (id, problem) in [
+        (Value::Null, "submission_id is required"),
+        (json!("  "), "submission_id is required"),
+        (json!(WORD), "submission_id must be a UUID"),
+    ] {
+        let params = textless(w.sealed, true, 0.9, json!({ "submission_id": id }));
+        let err = send(&w, &pool, w.human, Some(&auth), params)
+            .await
+            .expect_err(problem);
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
+        for part in [
+            problem,
+            "submission_id set to a new random UUID",
+            "A retry of the same submission reuses that UUID and is counted once",
+            "a new observation takes a new one",
+        ] {
+            assert!(err.message.contains(part), "{part}: {err:?}");
+        }
+        assert!(!err.message.contains(WORD), "{err:?}");
+        let now = (belief(&pool, w.sealed).await, rows(&pool, w.sealed).await);
+        assert_eq!(now, before, "{problem}");
+        assert_eq!(tables_with(&pool, WORD).await, Vec::<String>::new());
+    }
+    let id = Uuid::new_v4();
+    let params = textless(w.sealed, true, 0.9, json!({ "submission_id": id }));
+    send(&w, &pool, w.human, Some(&auth), params)
+        .await
+        .expect("a usable id");
+    assert_eq!(
+        tables_with(&pool, &id.to_string()).await,
+        Vec::<String>::new()
+    );
+    let claim = tables_with(&pool, &w.sealed.to_string()).await;
+    assert!(
+        claim.contains(&"mass_functions".into()),
+        "CONTROL: {claim:?}"
+    );
 }
 
 async fn tables_with_word(pool: &PgPool) -> Vec<String> {
+    tables_with(pool, WORD).await
+}
+
+/// The tables with a row that holds `needle` in any column.
+async fn tables_with(pool: &PgPool, needle: &str) -> Vec<String> {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
           WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1",
@@ -504,7 +708,7 @@ async fn tables_with_word(pool: &PgPool) -> Vec<String> {
             "SELECT EXISTS (SELECT 1 FROM public.\"{table}\" t \
                              WHERE to_jsonb(t)::text LIKE '%' || $1 || '%')"
         ))
-        .bind(WORD)
+        .bind(needle)
         .fetch_one(pool)
         .await
         .expect("search");
@@ -542,7 +746,7 @@ async fn no_text_reaches_a_sealed_claim(pool: PgPool) {
             );
             for part in [
                 format!("Send it again without {field}: ").as_str(),
-                "evidence_type, supports and strength are enough",
+                "evidence_type, supports, strength and a submission_id (a UUID) are enough",
             ] {
                 assert!(err.message.contains(part), "{field}: {err:?}");
             }
@@ -607,22 +811,24 @@ async fn a_seal_that_commits_first_is_seen(pool: PgPool) {
 async fn evidence_without_text_is_retracted_by_its_bba(pool: PgPool) {
     let w = world(&pool).await;
     let auth = token(w.human, WRITES);
-    let refute = || textless(w.sealed, false, 0.8, json!({}));
-    send(&w, &pool, w.human, Some(&auth), refute())
+    let second = json!({ "submission_id": Uuid::new_v4() });
+    let params = textless(w.sealed, false, 0.8, json!({}));
+    send(&w, &pool, w.human, Some(&auth), params)
         .await
         .expect("first");
     let first = belief(&pool, w.sealed).await;
-    let said = send(&w, &pool, w.human, Some(&auth), refute())
+    let params = || textless(w.sealed, false, 0.8, second.clone());
+    let said = send(&w, &pool, w.human, Some(&auth), params())
         .await
         .expect("second");
     assert_ne!(belief(&pool, w.sealed).await.3, first.3, "counted again");
     let viewer = Viewer::resolve(&pool, w.human).await.expect("viewer");
-    let params: RetractBbaParams = serde_json::from_value(json!({
+    let retract: RetractBbaParams = serde_json::from_value(json!({
         "mass_function_id": said["mass_function_id"],
         "reason": "sent twice",
     }))
     .expect("params");
-    retract_bba(&w.server, &viewer, params, Some(&auth))
+    retract_bba(&w.server, &viewer, retract, Some(&auth))
         .await
         .expect("retract");
     let back = belief(&pool, w.sealed).await;
@@ -630,6 +836,60 @@ async fn evidence_without_text_is_retracted_by_its_bba(pool: PgPool) {
         (back.3.expect("betp") - first.3.expect("betp")).abs() < 1e-9,
         "{back:?} against {first:?}"
     );
+    // A retry does not bring back what was retracted.
+    let err = send(&w, &pool, w.human, Some(&auth), params())
+        .await
+        .expect_err("a retracted submission");
+    assert_repeat(&err, &said["mass_function_id"], "retracted");
+    assert!(err.message.contains("retracted since"), "{err:?}");
+    assert_eq!(belief(&pool, w.sealed).await, back);
+}
+
+async fn binary_frame(pool: &PgPool) -> Uuid {
+    sqlx::query(
+        "INSERT INTO frames (id, name, hypotheses) \
+         VALUES ($1, 'binary_truth', ARRAY['TRUE','FALSE']::text[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await
+    .expect("the binary frame");
+    sqlx::query_scalar("SELECT id FROM frames WHERE name = 'binary_truth'")
+        .fetch_one(pool)
+        .await
+        .expect("frames")
+}
+
+/// `submit_ds_evidence` needs no `submission_id`: an author has one BBA in a
+/// frame, so sending it again moves neither claim.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_repeated_submitted_bba_moves_no_claim(pool: PgPool) {
+    let w = world(&pool).await;
+    let auth = token(w.human, WRITES);
+    let viewer = Viewer::resolve(&pool, w.human).await.expect("viewer");
+    let frame = binary_frame(&pool).await;
+    for claim in [w.sealed, w.open] {
+        let mut first = None;
+        for n in 0..3 {
+            let params: SubmitDsEvidenceParams = serde_json::from_value(json!({
+                "claim_id": claim.to_string(),
+                "frame_id": frame.to_string(),
+                "hypothesis_index": 0,
+                "masses": { "1": 0.6, "0,1": 0.4 },
+                "evidence_type": "empirical",
+            }))
+            .expect("params");
+            submit_ds_evidence(&w.server, &viewer, params, Some(&auth))
+                .await
+                .expect("submitted");
+            let now = (belief(&pool, claim).await, rows(&pool, claim).await);
+            assert_eq!(now.1 .1, 1, "call {n}: one BBA");
+            assert!(now.0 .3.is_some(), "PREMISE: {now:?}");
+            assert_eq!(*first.get_or_insert(now), now, "call {n}");
+        }
+    }
+    let (sealed, open) = (belief(&pool, w.sealed).await, belief(&pool, w.open).await);
+    assert_same(sealed, open, "sealed as open");
 }
 
 /// `submit_ds_evidence` stores both strings readable beside the claim.
@@ -638,19 +898,7 @@ async fn a_submitted_bba_on_a_sealed_claim_carries_no_word(pool: PgPool) {
     let w = world(&pool).await;
     let auth = token(w.human, WRITES);
     let viewer = Viewer::resolve(&pool, w.human).await.expect("viewer");
-    let frame: Uuid = sqlx::query_scalar("SELECT id FROM frames WHERE name = 'binary_truth'")
-        .fetch_optional(&pool)
-        .await
-        .expect("frames")
-        .unwrap_or_else(Uuid::new_v4);
-    sqlx::query(
-        "INSERT INTO frames (id, name, hypotheses) \
-         VALUES ($1, 'binary_truth', ARRAY['TRUE','FALSE']::text[]) ON CONFLICT DO NOTHING",
-    )
-    .bind(frame)
-    .execute(&pool)
-    .await
-    .expect("the binary frame");
+    let frame = binary_frame(&pool).await;
     let submit = |claim: Uuid, kind: &str, tag: &str| {
         let params: SubmitDsEvidenceParams = serde_json::from_value(json!({
             "claim_id": claim.to_string(),
